@@ -418,6 +418,7 @@ go_test(
         "handler_sessions_client_writes_test.go",
         "handler_sessions_closed_state_test.go",
         "handler_sessions_test.go",
+        "handler_sling_bd_env_test.go",
         "handler_sling_cli_parity_test.go",
         "handler_sling_graph_binding_test.go",
         "handler_sling_partial_test.go",

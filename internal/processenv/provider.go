@@ -5,6 +5,7 @@ package processenv
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 
@@ -263,5 +264,39 @@ func ProviderProcessPassthroughEnv() map[string]string {
 	for _, key := range DemandSpawnEnvKeys {
 		m[key] = ""
 	}
+	for _, key := range BeadsRemoteSelectorEnvKeys {
+		m[key] = ""
+	}
 	return m
+}
+
+// BeadsRemoteSelectorEnvKeys are bd's ambient remote selectors (BD_REMOTE,
+// beads 1.5): bd follows a saved remote named there for a call whose
+// environment names no workspace (BEADS_DIR, BEADS_DB or BD_DB), ahead of
+// workspace discovery. A city-scoped session starts with BEADS_DIR unset, so a
+// copy the controller inherited from an operator's shell would point that
+// agent's bd at another service. They are pinned empty for every session, as
+// ProviderProcessPassthroughEnv pins DemandSpawnEnvKeys; a config-authored
+// layer merged later can still set one deliberately.
+// internal/beads.BDRemoteSelectorEnvKeys is this list, for gc's own bd
+// children.
+var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
+
+// IsBeadsRemoteSelectorEnv reports whether key is one of
+// BeadsRemoteSelectorEnvKeys. Windows environment names are case-insensitive,
+// and bd there reads bd_remote as BD_REMOTE, so the match ignores case on
+// Windows and is exact elsewhere.
+func IsBeadsRemoteSelectorEnv(key string) bool {
+	return isBeadsRemoteSelectorEnvOn(goruntime.GOOS, key)
+}
+
+// isBeadsRemoteSelectorEnvOn is IsBeadsRemoteSelectorEnv under goos's rule
+// for environment names, so both rules are testable on any host.
+func isBeadsRemoteSelectorEnvOn(goos, key string) bool {
+	for _, selector := range BeadsRemoteSelectorEnvKeys {
+		if key == selector || (goos == "windows" && strings.EqualFold(key, selector)) {
+			return true
+		}
+	}
+	return false
 }

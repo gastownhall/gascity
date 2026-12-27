@@ -555,9 +555,12 @@ func (s *Server) slingRunner() sling.SlingRunner {
 	}
 }
 
-// mergeEnvForSling merges extra env vars into the current process env.
+// mergeEnvForSling merges extra env vars into the current process env. A
+// sling query runs bd against the scope's store, so the result carries
+// neither bd's migrate consent nor a bd remote selector, as gc's other bd
+// child envs (cmd/gc mergeRuntimeEnv) do not.
 func mergeEnvForSling(extra map[string]string) []string {
-	return execenv.MergeMap(os.Environ(), extra)
+	return beads.WithoutBDRemoteSelectorEnv(beads.WithoutBDMigrateConsentEnv(execenv.MergeMap(os.Environ(), extra)))
 }
 
 // apiAgentResolver implements sling.AgentResolver for the API context.

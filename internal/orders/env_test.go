@@ -44,3 +44,41 @@ func TestValidateExecEnvOverridesRejectsBdContributorRouting(t *testing.T) {
 		t.Fatal("ValidateExecEnvOverrides() = nil, want error for reserved BD_ROUTING_MODE override")
 	}
 }
+
+// TestReservedExecEnvKeysIncludeBdRemoteSelector: gc resolves the order's store
+// itself, so an order's [order.env] cannot point its bd at a saved remote
+// (beads 1.5 BD_REMOTE); it is refused loudly rather than dropped.
+func TestReservedExecEnvKeysIncludeBdRemoteSelector(t *testing.T) {
+	if !IsReservedExecEnvKey("BD_REMOTE") {
+		t.Fatal(`IsReservedExecEnvKey("BD_REMOTE") = false, want true`)
+	}
+	order := Order{Name: "o", Env: map[string]string{"BD_REMOTE": "work"}}
+	if err := ValidateExecEnvOverrides(order); err == nil {
+		t.Fatal("ValidateExecEnvOverrides() = nil, want error for reserved BD_REMOTE override")
+	}
+}
+
+// TestMergeConditionEnvDropsBdRemoteSelectorAndMigrateConsent: a condition
+// check inherits the controller's environment, so an exported BD_REMOTE or
+// migrate consent must not survive the merge, whichever side carries it.
+func TestMergeConditionEnvDropsBdRemoteSelectorAndMigrateConsent(t *testing.T) {
+	environ := []string{"PATH=/usr/bin", "BD_REMOTE=work", "BD_ALLOW_MIGRATE=1"}
+	extra := []string{"BEADS_DIR=/x/.beads", "BD_REMOTE=other"}
+	got := mergeConditionEnv(environ, extra)
+	for _, entry := range got {
+		for _, key := range []string{"BD_REMOTE=", "BD_ALLOW_MIGRATE="} {
+			if len(entry) >= len(key) && entry[:len(key)] == key {
+				t.Errorf("mergeConditionEnv kept %q", entry)
+			}
+		}
+	}
+	foundDir := false
+	for _, entry := range got {
+		if entry == "BEADS_DIR=/x/.beads" {
+			foundDir = true
+		}
+	}
+	if !foundDir {
+		t.Errorf("mergeConditionEnv dropped BEADS_DIR: %v", got)
+	}
+}

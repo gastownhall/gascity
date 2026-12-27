@@ -93,6 +93,13 @@ set -e
 # verb is its own consent, given only for a database this init bootstraps.
 unset BD_ALLOW_MIGRATE BD_ALLOW_REMOTE_MIGRATE
 
+# Nor a bd remote selector (beads 1.5): BD_REMOTE names a saved remote that bd
+# follows for a call whose environment names no workspace (BEADS_DIR, BEADS_DB
+# or BD_DB). This script names the scope in BEADS_DIR for its store work, which
+# bd ranks ahead of BD_REMOTE; the unset keeps every other call off an
+# operator's exported remote too.
+unset BD_REMOTE
+
 # --- Configuration ---
 
 # DOLT_PORT is set after derived paths are resolved (see allocate_port below).

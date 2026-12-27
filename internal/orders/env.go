@@ -32,6 +32,7 @@ func IsReservedExecEnvKey(key string) bool {
 		"BEADS_DOLT_SYNC_CLI_REMOTES",
 		"BEADS_ROUTING_MODE",
 		"BD_DOLT_SYNC_CLI_REMOTES",
+		"BD_REMOTE",
 		"BD_ROUTING_MODE",
 		"GC_BEADS",
 		"GC_BEADS_PREFIX",
