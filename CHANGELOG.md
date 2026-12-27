@@ -1851,6 +1851,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   demand is reported partial, which keeps sessions rather than draining them.
   The skip is logged once per wait, not once per assignee.
 
+- **The v2 reconciler's once-a-minute demand repairs no longer re-read a store
+  whose live demand read just failed.** This closes a gap in the backoff above
+  for v2 cities: the repairs re-read every work store's open work and ready set
+  live without it, so a store that kept failing was still read at least once a
+  minute. Their reads now share the store's wait with the v2 reconciler's other
+  live demand reads: a failed repairs read holds those too, which keep serving
+  the store's last good read while it is fresh, and a successful read clears
+  the wait. A process that runs no controller reads as before.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the
