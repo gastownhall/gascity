@@ -1,22 +1,23 @@
 ---
 title: "Authenticate a City to Beads Cloud"
-description: Give a city's bead store, its agents and its gates one Beads Cloud API key through bd's credentials file, and share one short-lived token between them.
+description: Give a city's bead store, its agents, gates and orders one Beads Cloud API key through bd's credentials file, and share one short-lived token between them.
 ---
 
-A city whose workspace is connected to Beads Cloud reaches it from several
-places at once:
+Beads Cloud allows 60 token exchanges per API key per minute. A city that
+authenticates with a token command spends one exchange in every `bd` process
+it starts, so a busy city with hundreds of sessions runs out.
+
+A city reaches Beads Cloud from several places at once:
 
 - the orchestrator, which opens the bead store in process;
 - every `bd` your agents run;
 - every `bd` that gates and orders run.
 
-All of them read the same **credentials file**: bd's per-user file of
-`[host:port]` sections. So one section configures the whole city.
-
-With Beads 1.5, that section can hold an API key instead of a token. Each
-process then exchanges the key for a short-lived token, and **every process
-shares that token**. A city of hundreds of sessions makes about one exchange
-per key every 80 seconds, however many processes it runs.
+All of them read the same **credentials file**, bd's per-user file of
+`[host:port]` sections. From Beads 1.5, a section can name your API key and
+let `bd` exchange it for a short-lived token. Every one of those processes
+then shares the token through a cache: a city makes about one exchange per
+key every 80 seconds, however many processes it runs.
 
 ## What you need
 
@@ -42,7 +43,9 @@ never a credential.
 
    Editing the file keeps the key out of your shell history.
 
-2. Add a section for the Beads Cloud host to `~/.config/beads/credentials`:
+2. Add a section for the Beads Cloud host to `~/.config/beads/credentials`,
+   and keep that file private too (`chmod 600 ~/.config/beads/credentials`;
+   `bd` warns on every read when other users can read it):
 
    ```ini
    [api.gascity.com:443]
@@ -52,60 +55,72 @@ never a credential.
    client_id          = <key id>
    # an absolute path to the file from step 1
    client_secret_file = /home/you/.config/beads/beads-cloud.key
-   scope              = beads:issues.read beads:issues.create beads:issues.update beads:issues.close beads:issues.reopen beads:issues.claim beads:issues.claimnext beads:issues.release beads:issues.metadata.cas beads:issues.batchapply beads:issues.batchclose beads:dependencies.add beads:dependencies.remove beads:config.read beads:config.set beads:config.unset beads:memories.read beads:memories.remember beads:memories.forget beads:events.read beads:events.stream
+   scope              = beads:issues.read beads:issues.create beads:issues.update beads:issues.close beads:issues.reopen beads:issues.claim beads:issues.claimnext beads:issues.release beads:issues.delete beads:issues.sweep beads:issues.metadata.cas beads:issues.batchapply beads:issues.batchclose beads:dependencies.add beads:dependencies.remove beads:config.read beads:config.set beads:config.unset beads:memories.read beads:memories.remember beads:memories.forget beads:events.read beads:events.stream
    audience           = beads
    ```
 
-   Some rules for this file:
+   Rules for this file:
 
    - `#` starts a comment anywhere on a line, so no value can contain `#`.
-   - `bd` refuses a secret written inline; the secret always lives in its own file.
-   - `bd` refuses a secret file that other users can read.
+   - The secret always lives in its own file: `bd` refuses a secret written
+     inline, and a secret file that other users can read.
    - Use `client_secret_file`. The `client_secret_env` form names an
      environment variable that Gas City does not carry to the supervisor,
      sessions or gates.
+   - The token carries only the scopes both requested here and granted to the
+     key. Gas City's own cleanup needs `beads:issues.delete` and
+     `beads:issues.sweep`.
 
-3. Check that the key works. Neither command prints a token or the key.
+3. Check that the key works. A token environment variable outranks the file,
+   so run the checks with those variables unset. Neither command prints a
+   token or the key.
 
    ```bash
-   bd auth login https://api.gascity.com          # exchanges the key once and prints when the token expires
-   bd auth status https://api.gascity.com --check # which section and method answer, and whether the server accepts them
+   env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND \
+     bd auth login https://api.gascity.com          # exchanges the key once and prints when the token expires
+   env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND \
+     bd auth status https://api.gascity.com --check # which section and method answer, and whether the server accepts them
    ```
 
    `gc bd auth status --check` does the same for the city's own workspace,
    without naming the URL. It runs in your shell's environment, so it checks
-   what the city sees only when your shell and the supervisor name the same
-   credentials file.
+   what the city sees only when your shell and the supervisor read the same
+   credentials file and set no token variable.
 
 ## Where each part of the city finds it
 
 | Process | How it finds the credentials file |
 |---|---|
 | The orchestrator's in-process bead store | Your home directory's default path, `~/.config/beads/credentials`. The supervisor service carries `HOME`. |
-| Agents' `bd` | The same default path. Agent sessions run with your home directory. |
-| Gates and conditions | Gas City passes them the credentials file's absolute path, because they run with `HOME` set to the city directory. |
-| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, as an **absolute** path. Gas City passes it on to the supervisor, sessions and gates. |
+| Agents' `bd` | The same file, passed to each session by its absolute path. |
+| Gates and conditions | The same file by its absolute path, because gates run with `HOME` set to the city directory. |
+| Orders | The same file by its absolute path. |
+| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an **absolute** path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, sessions, gates and orders. |
 
-A relative `BEADS_CREDENTIALS_FILE` still works, but each process then caches
-its token alone instead of sharing it. On Windows the default path is under
-`%APPDATA%\beads\` rather than your home directory.
+Use an absolute path: `bd` resolves a relative `BEADS_CREDENTIALS_FILE` against
+each process's own working directory, and turns its token cache off for it. On
+Windows the default path is `%APPDATA%\beads\credentials` rather than one under
+your home directory.
 
-Behind an egress proxy, the supervisor needs `HTTPS_PROXY` (and `NO_PROXY`) as
-well; Gas City carries them to the supervisor, sessions and gates of a city
-with a Beads Cloud store.
+The supervisor serves every city you run and reads one credentials file, and
+a section names a host and port, not a city. So each Beads Cloud host gets
+one API key per user account on the machine. Gas City ignores a
+`BEADS_CREDENTIALS_FILE` set for one city in `[workspace.env]` or in an
+agent's environment: the orchestrator and that city's agents both use the file
+named in the environment `gc start` runs in, and `gc` warns once.
 
-One supervisor serves every city you run, and it reads one credentials file.
-So each Beads Cloud host gets **one API key per user account on the machine**:
-a section names a host and port, not a city. A `BEADS_CREDENTIALS_FILE` set
-for one city in `[workspace.env]` reaches that city's agents but not the
-orchestrator, so `gc` warns about it.
+Behind an egress proxy, set `HTTPS_PROXY` (and `NO_PROXY`) in the environment
+`gc start` runs in. Gas City carries them to the supervisor, sessions and gates
+of a city with a Beads Cloud store. The supervisor then uses the proxy for all
+of its outbound traffic, and keeps the value it captured until the service
+file is rewritten.
 
 ## How the token is shared
 
 Each process reuses a token until shortly before it expires; a 90-second token
 is reused for about 80 seconds. Processes running as the same user share it
-through a cache file under the credentials file's directory, in `auth/cc/`.
-That directory is created mode 0700 and each entry 0600.
+through a cache file in the `auth/cc/` directory beside the credentials file.
+That directory is created mode 0700, and each entry 0600.
 
 When the server refuses a token, `bd` drops it from the cache, exchanges the
 key once, and retries once. A burst of refusals still causes only one exchange.
@@ -130,27 +145,36 @@ The helper's documentation lists the `helper.<key>` settings it reads.
 your terminal.
 
 Keep the city on its workspace connection and the credentials file. Tokens
-that `bd remote login` stores in the system keychain are not reachable from
+that `bd remote login` stores in the system keychain cannot be reached from
 the supervisor service, from gates, or over SSH.
 
-## Moving off the token command
+## Move off the token command
 
 A city can also authenticate with `BEADS_HTTP_TOKEN_COMMAND`, a command that
-exchanges the key with `curl` and prints a token. That still works with `bd`
-1.4 and earlier. But every `bd` process runs the command for itself, and a
-busy city can exceed the 60 exchanges per key per minute that Beads Cloud
-allows. Replace it with the `client_credentials` section above.
+exchanges the key with `curl` and prints a token. That also works with `bd`
+1.4, but every `bd` process runs the command for itself.
 
-`BEADS_HTTP_TOKEN` and `BEADS_HTTP_TOKEN_COMMAND` take precedence over the
-credentials file, so a leftover copy keeps the old command in use. Once the
-section works:
+A leftover `BEADS_HTTP_TOKEN_COMMAND` or `BEADS_HTTP_TOKEN` outranks the
+credentials file and keeps the old command in use. Once the section works:
 
-1. Remove `BEADS_HTTP_TOKEN_COMMAND` (and any `BEADS_HTTP_TOKEN`) from your
-   shell profile, from `$GC_HOME/secrets.env`, and on macOS from
-   `launchctl getenv`.
-2. Run `gc start` again so the supervisor service is rewritten without it,
-   then restart the supervisor and the city's sessions.
-3. Check from an agent session that `bd auth status --check` names the
+1. Remove both variables everywhere they are set:
+   - your shell profile;
+   - `$GC_HOME/secrets.env` (by default `~/.gc/secrets.env`);
+   - on macOS, the launchd environment (`launchctl unsetenv BEADS_HTTP_TOKEN_COMMAND`);
+   - `GC_SUPERVISOR_ENV`, if it names either one;
+   - a city's `[workspace.env]`, or a provider's or agent's environment, which
+     would still win in that city's sessions.
+2. Rewrite the supervisor service and restart it, then restart the city:
+
+   ```bash
+   gc supervisor install                      # rewrites the service file
+   gc supervisor stop && gc supervisor start  # the supervisor picks up the new environment
+   gc restart
+   ```
+
+   New sessions start with any token variable the supervisor no longer holds
+   unset.
+3. From an agent session, check that `bd auth status --check` names the
    `client_credentials` method.
 
 ## When something is refused
@@ -164,10 +188,13 @@ section works:
   while the city runs a `bd` older than 1.5.0, unless the section also keeps a
   `password` for that older `bd`. `GC_BD_VERSION_GUARD=warn` turns the
   refusal into a warning.
-- **A private certificate authority** is set per workspace with
-  `bd connect --ca-file`. The orchestrator's in-process store reads the CA
-  from the workspace connection only, not from `BEADS_HTTP_CA_FILE`.
+- **A private certificate authority** needs two settings that name the same
+  file. The orchestrator's in-process store reads the CA from the workspace
+  connection (`bd connect --ca-file /abs/ca.pem`). The key exchange reads it
+  only from the environment
+  (`BEADS_HTTP_CA_FILE=api.gascity.com=/abs/ca.pem`, set where `gc start`
+  runs). `bd` refuses the two if they name different files.
 - **To send every bead-store operation through `bd`**, set
   `native_transport = "off"` in `[beads]`. The orchestrator then stops
-  opening the store in process. This is a way to isolate a problem, not a
-  fix: both paths read the same credentials file.
+  opening the store in process. This isolates a problem rather than fixing
+  it: both paths read the same credentials file.

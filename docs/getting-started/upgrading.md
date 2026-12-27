@@ -85,7 +85,8 @@ open a migrated database.
 
 <Note>
 A city on Beads Cloud can replace its token command with an API key in the
-credentials file once every `bd` it runs is 1.5.0 or newer. See
+credentials file once it runs `gc` 1.6.0 or newer and every `bd` it runs is
+1.5.0 or newer. See
 [Authenticate a City to Beads Cloud](/guides/beads-cloud-credentials).
 </Note>
 
