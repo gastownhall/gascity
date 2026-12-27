@@ -1609,6 +1609,14 @@ func isBdClaimConflictMessage(msg string) bool {
 		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error()))
 }
 
+// IsBdClaimConflictText reports whether text is bd's refusal of a claim
+// because of the bead's own state (isBdClaimConflictMessage). It is exported
+// for the `gc bd update --claim` passthrough, which reads bd's output rather
+// than going through BdStore.Claim.
+func IsBdClaimConflictText(text string) bool {
+	return isBdClaimConflictMessage(text)
+}
+
 // mapBdStatus maps bd's statuses to Gas City's 3. bd uses: open,
 // in_progress, blocked, review, testing, closed. Gas City uses:
 // open, in_progress, closed.
