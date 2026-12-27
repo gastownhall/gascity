@@ -46,14 +46,22 @@ carries a non-empty `metadata.gc.routed_to`, nudges that target with
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a
 pool-routed bead's `routed_to` is the members' `template`, not a name
-`gc session nudge` can resolve. The script handles both: it enumerates the
-pool's active members via `gc session list --template <routed_to>` and nudges
-each, falling back to a direct `gc session nudge <routed_to>` when the target
-has no members (a single-session agent or an explicit slot). Without this,
-nudges to a pool base silently no-op — defeating the warm-idle pool wake this
-order exists to provide.
+`gc session nudge` can resolve. The script counts active members via
+`gc session list --template <routed_to>` once per target per run:
 
-**Idempotence.** A `(bead, routed_to)` pair is nudged at most once. The
+- **More than one active member (a pool):** this order sends no nudge.
+  The controller binds the routed work to one eligible slot, and its
+  idle-claim backstop (`nudgeStalledPoolClaims`: 90s grace, 3m backoff,
+  at most 3 attempts) wakes that slot if it does not claim the work on
+  its own. Nudging every member would also wake busy siblings that
+  cannot claim it. A warm pool member can take about 90s to wake.
+- **Exactly one active member:** that member is nudged once.
+- **No members, or a failed or unreadable lookup:** the target itself is
+  nudged directly. A failed lookup is never treated as a handled pool.
+
+**Idempotence.** A `(bead, routed_to)` pair is handled at most once: either
+nudged, or — for a pool left to the backstop — recorded without a nudge.
+A failed nudge is not recorded, so the next run retries it. The
 reconciler re-emits `bead.updated` for an actively-routed bead, so the dedup
 state's last-seen timestamp is refreshed on every sighting and the pair is
 never pruned-then-renudged while the routing is live.
@@ -111,10 +119,10 @@ pool base (`NormalizePoolRouteTarget`), which is the members' `template`,
 not a name `gc session nudge` can resolve. The order enumerates the pool's
 active members via `gc session list --template <routed_to>` and nudges each,
 falling back to a direct `gc session nudge <routed_to>` when the target has
-no members (a single-session agent or an explicit slot) — the same
-resolution `nudge-on-route` applies at route time. A dependent with both an
-assignee and a route is nudged at its assignee only: a claimed bead belongs
-to its session.
+no members (a single-session agent or an explicit slot). Unlike
+`nudge-on-route`, this order still nudges every active member. A dependent
+with both an assignee and a route is nudged at its assignee only: a claimed
+bead belongs to its session.
 
 Either way, it skips a dependent that a `blocks` blocker still holds as gc's
 readiness rule judges it

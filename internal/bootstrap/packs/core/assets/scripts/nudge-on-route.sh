@@ -10,8 +10,11 @@
 #
 # This order is exactly that workaround, shipped. It subscribes to
 # bead.updated events; whenever a bead carries a gc.routed_to target it
-# runs `gc session nudge <target> "<message>"`. Idempotent: a given
-# (bead, routed_to) pair is nudged at most once. Dedup state lives in
+# nudges that target, except a pool base with more than one active member,
+# which it leaves to the controller's idle-claim backstop (see
+# nudge_routed_target). A warm pool member can take about 90s to wake.
+# Idempotent: a given (bead, routed_to) pair is handled at most once.
+# Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
 # pack-scoped — multi-city installs never cross-pollinate.
 #
@@ -68,30 +71,90 @@ duration_to_seconds() {
     esac
 }
 
-# Nudge the session(s) named by a routed_to target. A multi-session pool
+# Nudge the session named by a routed_to target. A multi-session pool
 # routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
 # which is the members' `template`, not a session name — `gc session nudge`
-# resolves a single session and cannot target a pool base. So enumerate the
-# pool's active members by template and nudge each; a target with no members
-# (a single-session agent, or an explicit slot name) is nudged directly.
-# Returns 0 if at least one nudge succeeded, non-zero otherwise.
+# resolves a single session and cannot target a pool base. Count the active
+# members once per target per run, and do not fan out:
+#   - more than one: send nothing and succeed, so the pair is recorded.
+#     The controller binds the work to one slot. Its idle-claim backstop
+#     (nudgeStalledPoolClaims: 90s grace, 3m backoff, 3 attempts) wakes
+#     that slot if it does not claim on its own. A warm pool member can
+#     take about 90s to wake.
+#   - exactly one: nudge that member.
+#   - none, or a failed or unreadable lookup: nudge the target itself.
+#     A failed lookup is never treated as a handled pool.
+# Returns 0 when the route was handled. A failed nudge returns non-zero
+# so the pair is not recorded and the next run retries it. _NUDGE_SENT is
+# 1 only when a nudge was actually delivered.
+TARGET_LOOKUPS='{}'
+
+remember_target() {
+    _remember_target="$1"
+    _remember_kind="$2"
+    _remember_name="$3"
+    TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
+        --arg t "$_remember_target" --arg k "$_remember_kind" --arg n "$_remember_name" \
+        '.[$t] = {kind:$k, name:$n}')"
+}
+
+lookup_target() {
+    _target="$1"
+    if printf '%s\n' "$TARGET_LOOKUPS" | jq -e --arg t "$_target" 'has($t)' >/dev/null 2>&1; then
+        return 0
+    fi
+    _raw=""
+    _list_rc=0
+    _raw="$(gc session list --json --state active --template "$_target" 2>/dev/null)" || _list_rc=$?
+    _member_count=""
+    _name=""
+    if [ "$_list_rc" -eq 0 ]; then
+        _member_count="$(printf '%s\n' "$_raw" | jq -r \
+            'if type == "object" then ((.sessions // []) | length | tostring) else empty end' 2>/dev/null)" || _member_count=""
+    fi
+    case "$_member_count" in
+        ''|*[!0-9]*|0)
+            remember_target "$_target" direct ""
+            ;;
+        1)
+            _name="$(printf '%s\n' "$_raw" | jq -r '(.sessions // [])[0] | .name // .id // empty' 2>/dev/null)" || _name=""
+            if [ -n "$_name" ]; then
+                remember_target "$_target" one "$_name"
+            else
+                remember_target "$_target" direct ""
+            fi
+            ;;
+        *)
+            if [ "$_member_count" -gt 1 ]; then
+                remember_target "$_target" pool ""
+            else
+                remember_target "$_target" direct ""
+            fi
+            ;;
+    esac
+}
+
 nudge_routed_target() {
     _target="$1"
-    _members="$(gc session list --json --state active --template "$_target" 2>/dev/null \
-        | jq -r '(.sessions // [])[] | .name // .id' 2>/dev/null)" || _members=""
-    if [ -n "$_members" ]; then
-        _any=1
-        while IFS= read -r _m; do
-            [ -n "$_m" ] || continue
-            if gc session nudge "$_m" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
-                _any=0
-            fi
-        done <<MEMBERS
-$_members
-MEMBERS
-        return "$_any"
+    _NUDGE_SENT=0
+    lookup_target "$_target"
+    _kind="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" '.[$t].kind')"
+    if [ "$_kind" = "pool" ]; then
+        return 0
     fi
-    gc session nudge "$_target" "$NUDGE_MESSAGE" >/dev/null 2>&1
+    if [ "$_kind" = "one" ]; then
+        _members="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" '.[$t].name')"
+        if gc session nudge "$_members" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
+            _NUDGE_SENT=1
+            return 0
+        fi
+        return 1
+    fi
+    if gc session nudge "$_target" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
+        _NUDGE_SENT=1
+        return 0
+    fi
+    return 1
 }
 
 # Pull recent events. Best-effort: a read failure (API down) must not crash
@@ -170,9 +233,13 @@ while IFS="$(printf '\t')" read -r bead_id routed_to; do
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
         continue
     fi
+    # A multi-member pool also returns 0. No nudge is sent; recording the
+    # pair is what lets this run move on. _NUDGE_SENT counts real nudges.
     if nudge_routed_target "$routed_to"; then
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
-        NUDGED=$((NUDGED + 1))
+        if [ "$_NUDGE_SENT" -eq 1 ]; then
+            NUDGED=$((NUDGED + 1))
+        fi
     fi
 done <<EOF
 $PAIRS

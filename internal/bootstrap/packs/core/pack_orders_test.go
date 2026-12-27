@@ -119,22 +119,34 @@ func TestCascadeNudgeRoutesCrossRig(t *testing.T) {
 	}
 }
 
-// TestNudgeOnRouteResolvesPoolMembers guards the pool-base fan-out: a
+// TestNudgeOnRouteResolvesPoolMembers guards pool-base routing. A
 // multi-session pool routes to the pool BASE (sling's NormalizePoolRouteTarget
 // collapses slot -> base), which is the members' template, not a session name
-// `gc session nudge` can resolve. The script must therefore enumerate pool
-// members by template before nudging — a naive `gc session nudge "$routed_to"`
-// silently no-ops for exactly the warm-idle pool workers this order targets.
+// `gc session nudge` can resolve. More than one active member is not nudged:
+// the controller's idle-claim backstop wakes the one slot bound to the work,
+// and a warm pool member can take about 90s to wake. Exactly one active
+// member is nudged by name. A target with no members, or a failed or
+// unreadable member lookup, is nudged directly.
 func TestNudgeOnRouteResolvesPoolMembers(t *testing.T) {
 	data, err := fs.ReadFile(PackFS, "assets/scripts/nudge-on-route.sh")
 	if err != nil {
 		t.Fatalf("reading nudge-on-route.sh: %v", err)
 	}
 	body := string(data)
-	for _, want := range []string{"gc session list", "--template"} {
+	for _, want := range []string{
+		"gc session list",
+		"--template",
+		"about 90s",
+		`if [ "$_member_count" -gt 1 ]`,
+		`gc session nudge "$_members"`,
+		`gc session nudge "$_target"`,
+	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("nudge-on-route.sh must resolve pool members; missing %q", want)
+			t.Errorf("nudge-on-route.sh must defer multi-member pools and keep direct nudges; missing %q", want)
 		}
+	}
+	if strings.Contains(body, `gc session nudge "$_m"`) {
+		t.Error("nudge-on-route.sh must not nudge every active pool member")
 	}
 }
 

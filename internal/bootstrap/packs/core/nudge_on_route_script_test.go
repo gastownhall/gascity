@@ -3,6 +3,7 @@
 package core
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -219,6 +220,181 @@ func TestNudgeOnRouteSeqCutAndCreatedEvents(t *testing.T) {
 		}
 		if got := readSeq(t, stateDir); got != "3" {
 			t.Fatalf("seq mark = %q, want 3 after reset", got)
+		}
+	})
+}
+
+// routeEvent is one bead.updated routing in the nested payload shape.
+func routeEvent(seq int, id, target string) string {
+	return fmt.Sprintf(`{"seq":%d,"type":"bead.updated","payload":{"bead":{"id":%q,"status":"open","metadata":{"gc.routed_to":%q}}}}`, seq, id, target)
+}
+
+// sessionsJSON is a gc session list payload. Names are active member session names.
+func sessionsJSON(names ...string) string {
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = `{"name":"` + name + `"}`
+	}
+	return `{"sessions":[` + strings.Join(parts, ",") + `]}`
+}
+
+// gcSessionsFake is a gc shim body: events come from eventsPath, session list
+// prints sessions (or exits 1 when listFails), and session nudge succeeds.
+func gcSessionsFake(eventsPath, sessions string, listFails bool) string {
+	list := "printf '%s\\n' '" + sessions + "'"
+	if listFails {
+		list = "exit 1"
+	}
+	return `case "$1" in
+events) cat '` + eventsPath + `' ;;
+session)
+  if [ "$2" = list ]; then
+    ` + list + `
+  fi
+  ;;
+esac
+exit 0
+`
+}
+
+func countGCPrefix(t *testing.T, logPath, prefix string) int {
+	t.Helper()
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read gc log: %v", err)
+	}
+	n := 0
+	for _, line := range strings.Split(string(logged), "\n") {
+		if strings.HasPrefix(line, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestNudgeOnRoutePoolBranches pins member-count routing. A pool with several
+// active members is recorded and left to the idle-claim backstop. One member
+// is nudged by name. A named target, and a failed or unreadable member lookup,
+// is nudged directly. Two routings to one target look that target up once.
+func TestNudgeOnRoutePoolBranches(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; nudge-on-route.sh requires it")
+	}
+
+	const target = "city/workers"
+	seven := []string{"m1", "m2", "m3", "m4", "m5", "m6", "m7"}
+
+	run := func(t *testing.T, events []string, sessions string, listFails bool) (logPath, stateDir string) {
+		t.Helper()
+		dir := t.TempDir()
+		eventsPath := filepath.Join(dir, "events.jsonl")
+		if err := os.WriteFile(eventsPath, []byte(strings.Join(events, "\n")+"\n"), 0o644); err != nil {
+			t.Fatalf("write events: %v", err)
+		}
+		var binDir string
+		binDir, logPath = fakeGCBin(t, gcSessionsFake(eventsPath, sessions, listFails))
+		stateDir = filepath.Join(dir, "state")
+		out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
+			[]string{"GC_PACK_STATE_DIR=" + stateDir})
+		if err != nil {
+			t.Fatalf("nudge-on-route.sh failed: %v\n%s", err, out)
+		}
+		return logPath, stateDir
+	}
+	readSeq := func(t *testing.T, stateDir string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-seq"))
+		if err != nil {
+			t.Fatalf("read seq mark: %v", err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	stateHas := func(t *testing.T, stateDir, key string) bool {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-state.json"))
+		if err != nil {
+			t.Fatalf("read state: %v", err)
+		}
+		return strings.Contains(string(data), `"`+key+`"`)
+	}
+
+	t.Run("seven active members records the pair and the head without nudging", func(t *testing.T) {
+		logPath, stateDir := run(t, []string{routeEvent(9, "work-a", target)}, sessionsJSON(seven...), false)
+		if got, logged := countNudges(t, logPath); got != 0 {
+			t.Fatalf("nudges = %d, want 0; gc calls:\n%s", got, logged)
+		}
+		if got := countGCPrefix(t, logPath, "gc session list "); got != 1 {
+			t.Fatalf("session list calls = %d, want 1", got)
+		}
+		if !stateHas(t, stateDir, "work-a|"+target) {
+			t.Fatal("pair was not recorded")
+		}
+		if got := readSeq(t, stateDir); got != "9" {
+			t.Fatalf("seq mark = %q, want 9", got)
+		}
+	})
+
+	t.Run("one member is nudged by name", func(t *testing.T) {
+		logPath, stateDir := run(t, []string{routeEvent(4, "work-a", target)}, sessionsJSON("slot-1"), false)
+		if got, logged := countNudges(t, logPath); got != 1 || countNudgesTo(t, logPath, "slot-1") != 1 {
+			t.Fatalf("nudges = %d, want 1 to slot-1; gc calls:\n%s", got, logged)
+		}
+		if countNudgesTo(t, logPath, target) != 0 {
+			t.Fatal("nudged the pool target instead of its only member")
+		}
+		if !stateHas(t, stateDir, "work-a|"+target) {
+			t.Fatal("pair was not recorded")
+		}
+	})
+
+	t.Run("named seat is nudged directly", func(t *testing.T) {
+		const seat = "city/builder"
+		logPath, stateDir := run(t, []string{routeEvent(2, "work-a", seat)}, sessionsJSON(), false)
+		if got, logged := countNudges(t, logPath); got != 1 || countNudgesTo(t, logPath, seat) != 1 {
+			t.Fatalf("nudges = %d, want 1 to %s; gc calls:\n%s", got, seat, logged)
+		}
+		if !stateHas(t, stateDir, "work-a|"+seat) {
+			t.Fatal("pair was not recorded")
+		}
+	})
+
+	t.Run("two routings to one target look it up once", func(t *testing.T) {
+		logPath, stateDir := run(t, []string{
+			routeEvent(3, "work-a", target),
+			routeEvent(8, "work-b", target),
+		}, sessionsJSON("slot-1"), false)
+		if got := countGCPrefix(t, logPath, "gc session list "); got != 1 {
+			logged, _ := os.ReadFile(logPath)
+			t.Fatalf("session list calls = %d, want 1; gc calls:\n%s", got, logged)
+		}
+		if got, logged := countNudges(t, logPath); got != 2 || countNudgesTo(t, logPath, "slot-1") != 2 {
+			t.Fatalf("nudges = %d, want 2 to slot-1; gc calls:\n%s", got, logged)
+		}
+		if !stateHas(t, stateDir, "work-a|"+target) || !stateHas(t, stateDir, "work-b|"+target) {
+			t.Fatal("both pairs should be recorded")
+		}
+		if got := readSeq(t, stateDir); got != "8" {
+			t.Fatalf("seq mark = %q, want 8", got)
+		}
+	})
+
+	t.Run("failed lookup nudges the target directly", func(t *testing.T) {
+		logPath, stateDir := run(t, []string{routeEvent(6, "work-a", target)}, "", true)
+		if got, logged := countNudges(t, logPath); got != 1 || countNudgesTo(t, logPath, target) != 1 {
+			t.Fatalf("nudges = %d, want 1 direct nudge to %s; gc calls:\n%s", got, target, logged)
+		}
+		if !stateHas(t, stateDir, "work-a|"+target) {
+			t.Fatal("a successful direct nudge should record the pair")
+		}
+		if got := readSeq(t, stateDir); got != "6" {
+			t.Fatalf("seq mark = %q, want 6", got)
+		}
+	})
+
+	t.Run("unreadable lookup nudges the target directly", func(t *testing.T) {
+		logPath, _ := run(t, []string{routeEvent(6, "work-a", target)}, "not-json", false)
+		if got, logged := countNudges(t, logPath); got != 1 || countNudgesTo(t, logPath, target) != 1 {
+			t.Fatalf("nudges = %d, want 1 direct nudge to %s; gc calls:\n%s", got, target, logged)
 		}
 	})
 }
