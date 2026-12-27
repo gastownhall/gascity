@@ -288,7 +288,7 @@ var wakeSources = []wakeSource{
 		after:  func(w *controllerWake, _ wakeInput) { w.Enqueue(wakeReasonTrace, reconcilekey.Allocator()) },
 	},
 	{
-		site:   "controller.go:watchConfigTargets",
+		site:   "controller.go:watchConfigTargetsWithConstructor",
 		call:   "WakeMaintenance()",
 		before: func(p, _ chan<- struct{}, _ wakeInput) { legacyEnqueue(p, nil, allocatorKey...) },
 		after:  func(w *controllerWake, _ wakeInput) { w.WakeMaintenance() },
