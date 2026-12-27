@@ -13,11 +13,13 @@ A city reaches Beads Cloud from several places at once:
 - every `bd` your agents run;
 - every `bd` that gates and orders run.
 
-All of them read the same **credentials file**, bd's per-user file of
-`[host:port]` sections. From Beads 1.5, a section can name your API key and
-let `bd` exchange it for a short-lived token. Every one of those processes
-then shares the token through a cache: a city makes about one exchange per
-key every 80 seconds, however many processes it runs.
+On the controller's machine, all of them read the same **credentials file**,
+bd's per-user file of `[host:port]` sections. From Beads 1.5, a section can
+name your API key and let `bd` exchange it for a short-lived token. Every one
+of those processes then shares the token through a cache: a city makes about
+one exchange per key every 80 seconds, however many processes it runs. Each
+agent box that runs elsewhere, such as a Kubernetes pod, adds its own
+exchanges (see [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 
 ## What you need
 
@@ -92,11 +94,11 @@ never a credential.
 | Process | How it finds the credentials file |
 |---|---|
 | The orchestrator's in-process bead store | Your home directory's default path, `~/.config/beads/credentials`. The supervisor service carries `HOME`. |
-| Agents' `bd` | The same file, passed to each session by its absolute path. |
+| Agents' `bd` on the controller's machine | The same file, passed to each session by its absolute path. |
 | Gates and conditions | The same file by its absolute path, because gates run with `HOME` set to the city directory. |
 | Orders | The same file by its absolute path. |
-| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, sessions, gates and orders. |
-| Agents in Kubernetes pods, on ssh boxes, or under an exec runtime that does not declare its boxes local | Not from the controller. Gas City sends these sessions none of its own credential settings and never a raw `BEADS_HTTP_TOKEN`, because they name files and a network on the controller's machine. Put a credentials file on the box (for Kubernetes, mount it through `[session.k8s] secret_mounts`) and set `BEADS_CREDENTIALS_FILE` to its path in the agent's env. Gas City 1.6.0 does not test these session providers with a Beads Cloud store. |
+| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, gates, orders and the sessions on this machine. |
+| Agents in Kubernetes pods, on ssh boxes, or under an exec runtime whose `protocol` handshake does not declare `"locality": "local"` (the bundled `gc-session-k8s` and `gc-session-docker` among them) | Not from the controller. See [Sessions that run elsewhere](#sessions-that-run-elsewhere). |
 
 Use an absolute path: `bd` resolves a relative `BEADS_CREDENTIALS_FILE` against
 each process's own working directory, and turns its token cache off for it. On
@@ -105,19 +107,54 @@ your home directory.
 
 The supervisor serves every city you run and reads one credentials file, and
 a section names a host and port, not a city. So each Beads Cloud host gets
-one API key per user account on the machine. Gas City ignores a
+one API key per user account on the machine. For the orchestrator and that
+city's agents on the controller's machine, Gas City ignores a
 `BEADS_CREDENTIALS_FILE` set for one city in `[workspace.env]`, or in a
-provider's or an agent's environment: the orchestrator and that city's agents
-on this machine both use the file named in the environment `gc start` runs in,
-and `gc` warns once. Only agents whose sessions run elsewhere, in the last row
-of the table, use the value you set.
+provider's or an agent's environment: they use the file named in the
+environment `gc start` runs in, and `gc` warns once. Agents whose sessions run
+elsewhere use the value you set (see
+[Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 
 Behind an egress proxy, set `HTTPS_PROXY` (and `NO_PROXY`) in the environment
 `gc start` runs in. Gas City carries them to the supervisor, sessions and gates
 of a city with a Beads Cloud store. The supervisor then uses the proxy for all
 of its outbound traffic, and keeps the value it captured until the service
-file is rewritten. Sessions that run elsewhere get a proxy only from
-`[workspace.env]` or the agent's env.
+file is rewritten.
+
+## Sessions that run elsewhere
+
+Gas City does not send sessions in Kubernetes pods, on ssh boxes, or under an
+exec runtime whose `protocol` handshake does not declare `"locality": "local"`
+the controller's credentials file, token command, CA file, plain-http consent
+or proxy settings, because those name files and a network on the controller's
+machine. It never sends them a raw `BEADS_HTTP_TOKEN`, which would be stored
+in a pod spec or on the box. They get those settings only as `[workspace.env]`,
+a provider's or an agent's env sets them, and otherwise use the box's own. To
+authenticate `bd` there:
+
+- Put a credentials file and its key file on the box, in a directory that the
+  user `bd` runs as owns and can write. Make the key file mode 600, and have
+  `client_secret_file` name its path on the box. `bd` keeps its token cache in
+  that directory, so each box makes its own exchanges.
+- Set `BEADS_CREDENTIALS_FILE` in the agent's env to the file's absolute path
+  on the box, written out in full: Gas City expands `$HOME` in an env value
+  from the controller's environment.
+- Run `bd` 1.5.0 or newer on the box. `gc start` and `gc doctor` check only
+  the controller's `bd`.
+- Kubernetes mounts a Secret read-only, with root-owned files of mode 0644, so
+  `bd` refuses a key file there and keeps no token cache beside a credentials
+  file there. With the native Kubernetes provider, mount the Secret at another
+  path through `[session.k8s] secret_mounts`, and copy both files out with
+  `install -m 600` in the agent's `pre_start`, which runs in the pod. List
+  `{ secret = "claude-credentials", mount_path = "/tmp/claude-secret" }` too,
+  because a non-empty `secret_mounts` replaces that default. The bundled
+  `gc-session-k8s` mounts only `claude-credentials`, so the files must come
+  from its image or be copied out of that secret the same way.
+- Behind a proxy or a private certificate authority, set `HTTPS_PROXY` and
+  `NO_PROXY`, or `BEADS_HTTP_CA_FILE`, in the same env, naming the box's proxy
+  and files.
+
+Gas City 1.6.0 does not test these session providers with a Beads Cloud store.
 
 ## How the token is shared
 
