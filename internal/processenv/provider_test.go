@@ -167,6 +167,21 @@ func TestProviderProcessPassthroughEnvWithholdsInheritedDemandSpawnKeys(t *testi
 	}
 }
 
+// An unmarked session's empty GC_CLAIMS_ROUTED_WORK keeps it out of the routed
+// pool work the origin gate admits a marked session to, so a runtime must
+// keep that pin durable. The key is spelled out rather than read from
+// WorkAdmissionEnvKeys, so a key dropped from the list fails here.
+func TestIsWorkAdmissionEnvMatchesExactNames(t *testing.T) {
+	if !IsWorkAdmissionEnv("GC_CLAIMS_ROUTED_WORK") {
+		t.Error(`IsWorkAdmissionEnv("GC_CLAIMS_ROUTED_WORK") = false, want true`)
+	}
+	for _, key := range []string{"GC_CLAIMS_ROUTED", "GC_CLAIMS_ROUTED_WORK_X", "GC_SESSION_ORIGIN", ""} {
+		if IsWorkAdmissionEnv(key) {
+			t.Errorf("IsWorkAdmissionEnv(%q) = true, want false (exact names only)", key)
+		}
+	}
+}
+
 // Pinning the keys is not enough on its own: config-authored values are expanded
 // against the controller process, so "$GC_CONTROLLER_TOKEN" would copy the token
 // into a session variable no key-level guard is watching.

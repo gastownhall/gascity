@@ -2750,6 +2750,7 @@ func TestHumaHandleSessionCreateUsesACPTransportCommandForAgentTemplate(t *testi
 	if got := bead.Metadata["session_origin"]; got != "ephemeral" {
 		t.Fatalf("session_origin = %q, want ephemeral for Huma agent create", got)
 	}
+	assertAgentCreateClaimsRoutedWork(t, bead)
 }
 
 func TestHandleSessionCreateRejectsACPAgentWithoutACPRouting(t *testing.T) {
