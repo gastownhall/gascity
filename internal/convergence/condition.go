@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,7 +40,7 @@ const (
 var ErrConditionNotRegular = errors.New("not a regular file")
 
 // ErrConditionNotExecutable reports that a gate condition path resolved to a
-// regular file with no execute permission bit set.
+// regular file the platform does not run as a program.
 var ErrConditionNotExecutable = errors.New("file is not executable")
 
 // conditionGCHome resolves the gc state directory for gate subprocesses. Gate
@@ -115,7 +116,7 @@ func conditionPATH() string {
 	for _, dir := range strings.Split(SafePATH, ":") {
 		addDir(dir)
 	}
-	return strings.Join(dirs, ":")
+	return strings.Join(dirs, string(os.PathListSeparator))
 }
 
 // conditionToolLinkDir returns a directory under gcHome holding one symlink
@@ -516,11 +517,24 @@ func ResolveConditionPath(envelope, base, conditionPath string) (string, error) 
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("resolving gate condition path: %w: %s", ErrConditionNotRegular, resolved)
 	}
-	if info.Mode().Perm()&0o111 == 0 {
+	if !fsys.IsExecutable(info) || !startsDirectly(resolved) {
 		return "", fmt.Errorf("resolving gate condition path: %w: %s", ErrConditionNotExecutable, resolved)
 	}
 
 	return resolved, nil
+}
+
+// startsDirectly reports whether RunCondition can start path itself. PATHEXT also
+// lists types such as .js and .vbs, which Windows opens through a script host.
+func startsDirectly(path string) bool {
+	if runtime.GOOS != "windows" {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".com", ".exe", ".bat", ".cmd":
+		return true
+	}
+	return false
 }
 
 // IsConditionUnlaunchable reports whether err, as returned by
