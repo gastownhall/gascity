@@ -109,12 +109,7 @@ func withScopeDoltConn(cityPath, scope string, fn func(ctx context.Context, conn
 		return false, nil
 	}
 	// Pooled handle owned by internal/doltpool; do not Close.
-	var db *sql.DB
-	if target.Socket != "" {
-		db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
-	} else {
-		db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
-	}
+	db, err := openScopeDoltDatabase(cityPath, scope, target, target.Database)
 	if err != nil {
 		return false, err
 	}
@@ -260,12 +255,7 @@ func preflightDatabaseProjectIDReader(cityPath string) func(scope string) (strin
 			return "", false, nil
 		}
 		// Pooled handle owned by internal/doltpool; do not Close.
-		var db *sql.DB
-		if target.Socket != "" {
-			db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
-		} else {
-			db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
-		}
+		db, err := openScopeDoltDatabase(cityPath, scope, target, target.Database)
 		if err != nil {
 			return "", false, err
 		}
