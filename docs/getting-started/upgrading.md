@@ -148,12 +148,19 @@ whose schema differs from the one built into `gc`, with the command that
 migrates it:
 
 ```text
-gc start: warning: bd schema: rig "my-project" database "mp" on 127.0.0.1:3307 is at schema v53/11 (main/ignored migration lanes), behind v66/26, the schema of the beads library linked into gc (the pinned bd reports "bd version 1.3.4"). … an operator migrates it with a bd at that schema: gc bd --city /home/me/my-city --rig my-project migrate schema
+gc start: warning: bd schema: rig "my-project" database "mp" on 127.0.0.1:3307 is at schema v53/11 (main/ignored migration lanes), behind v66/26, the schema of the beads library linked into gc (the pinned bd reports "bd version 1.3.4"). … an operator migrates it with a bd at that schema: cd /home/me/my-project && BEADS_DIR=/home/me/my-project/.beads bd migrate schema (from a shell with no BEADS_DOLT_* variables set)
 ```
 
-On a city that splits its storage the line gives the pinned `bd` itself, run
-in the rig's directory with `BEADS_DIR` set to it. Run that from a shell with
-no `BEADS_DOLT_*` variables set, or `bd` may reach another server.
+The command is the pinned `bd` itself, run in the scope's directory with
+`BEADS_DIR` set to it. Run it from a shell with no `BEADS_DOLT_*` variables
+set, or `bd` may reach another server.
+
+A database `bd` serves through its own proxy, the default for a new city, is
+read only while that proxy is running; Gas City never starts one to check.
+When it cannot read such a database, `gc doctor` names it and says why. If
+`bd` itself refuses to open a database until you consent to migrating it, the
+failure Gas City reports keeps `bd`'s message and adds the same `bd schema:`
+line with the command to run.
 
 ### Migrate both lanes
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -23,8 +24,11 @@ import (
 // at the schema it has and says so instead. gc start, the bead lifecycle a
 // start or reload runs, and gc reload's reply each carry a notice for it, and
 // gc doctor's bd-schema check lists it (bdSchemaDoctorCheck). All of them
-// compare the database's migration cursors, read over SQL, with the schema of
-// the beads library linked into this binary. The pinned bd can differ from
+// compare the database's migration cursors, read over SQL (for a proxied
+// scope, through its live proxy, which gc never starts to read it), with the
+// schema of the beads library linked into this binary. Where nothing could be
+// read, bd's own refusal to migrate without consent names the scope and its
+// command instead (withBdMigrateConsentRemediation). The pinned bd can differ from
 // that library (an OSS city can pin any bd), so the notice also names what the
 // pinned bd reports. A rig whose database the pinned bd cannot open at all is
 // left unserved rather than failing the city (bdSchemaUnservedError).
@@ -39,6 +43,11 @@ type bdSchemaScope struct {
 	root string
 	// rig is the rig's name, empty for the city scope.
 	rig string
+	// proxied reports a scope bd serves through its proxied-server proxy. Its
+	// cursors are read through the proxy's own endpoint record, and only
+	// while that proxy is live (bdSchemaProxiedProbe): gc never starts a
+	// proxy to read a schema.
+	proxied bool
 }
 
 // bdSchemaGap is a bd scope whose database is not at the schema of the beads
@@ -81,9 +90,6 @@ func bdSchemaCursors(c proxyendpoint.Cursors) string {
 // bdSchemaCity is what a notice needs to know about the city a gap is in.
 type bdSchemaCity struct {
 	path string
-	// split reports a city whose gc bd is an allowlist that refuses
-	// `migrate` (see bd_split_allowlist.go).
-	split bool
 	// allowBehind reports the city's beads.allow_schema_behind_migrate
 	// opt-in, under which gc's own store open migrates a behind database
 	// whose main cursor is at or above seriesFloor.
@@ -103,7 +109,6 @@ type bdSchemaCity struct {
 func newBdSchemaCity(cityPath string, cfg *config.City) bdSchemaCity {
 	city := bdSchemaCity{
 		path:        cityPath,
-		split:       workStoreClassHolds(cfg) != nil,
 		allowBehind: cityAllowSchemaBehindMigrate(cityPath, cfg),
 		seriesFloor: beads.SchemaCursorSeriesFloor,
 	}
@@ -113,20 +118,13 @@ func newBdSchemaCity(cityPath string, cfg *config.City) bdSchemaCity {
 	return city
 }
 
-// defaultMigrateCommand is gc's own command for migrating the gap's database
-// with the pinned bd. Where gc bd forwards `migrate`, it is gc bd, which projects the
-// scope's own store, server and credentials over whatever the shell holds.
-// A split city's gc bd refuses `migrate`, so there it is the pinned bd itself,
-// run from the scope directory with BEADS_DIR pinned to the scope; bd also
-// takes a server from BEADS_DOLT_* variables, which the notice says to leave
-// unset.
-func (g bdSchemaGap) defaultMigrateCommand(city bdSchemaCity, bdPath string) string {
-	if !city.split {
-		if g.scope.rig == "" {
-			return fmt.Sprintf("gc bd --city %s migrate schema", shellQuotePOSIXPath(city.path))
-		}
-		return fmt.Sprintf("gc bd --city %s --rig %s migrate schema", shellQuotePOSIXPath(city.path), shellQuotePOSIXPath(g.scope.rig))
-	}
+// defaultMigrateCommand is gc's default command for migrating the gap's
+// database: the pinned bd itself, run from the scope directory with BEADS_DIR
+// pinned to the scope, so bd reads the scope's own store binding. It is bd's
+// consent verb, `bd migrate schema` (bare `bd migrate` only reconciles
+// metadata). bd also takes a server from BEADS_DOLT_* variables, which the
+// notice says to leave unset.
+func (g bdSchemaGap) defaultMigrateCommand(bdPath string) string {
 	bd := "bd"
 	if strings.TrimSpace(bdPath) != "" {
 		bd = shellQuotePOSIXPath(bdPath)
@@ -140,17 +138,13 @@ func (g bdSchemaGap) defaultMigrateCommand(city bdSchemaCity, bdPath string) str
 // city's beads.migrate_command rendered for the database when it is set, else
 // gc's default command. A configured command almost always runs bd itself,
 // which takes a server and database from BEADS_DOLT_* variables over the
-// scope's own, so it carries the same shell note as a split city's default.
+// scope's own, so it carries the same shell note as the default.
 // A configured template that does not render for this database (config load
 // renders it for sample databases, so this is rare) falls back to the default
 // command and says why.
 func (g bdSchemaGap) migrateCommand(city bdSchemaCity, bdPath string) string {
 	if city.migrateCommand == "" {
-		command := g.defaultMigrateCommand(city, bdPath)
-		if city.split {
-			command += " (from a shell with no BEADS_DOLT_* variables set)"
-		}
-		return command
+		return g.defaultMigrateCommand(bdPath) + " (from a shell with no BEADS_DOLT_* variables set)"
 	}
 	bd := strings.TrimSpace(bdPath)
 	if bd == "" {
@@ -230,15 +224,24 @@ func (g bdSchemaGap) notice(city bdSchemaCity, bdPath, bdVersion string) string 
 
 // bdSchemaScopesFor lists the city and each rig in rigs whose database the bd
 // pack's init adopts on a Dolt server (bdSchemaScopeEligible).
+// It also lists each one bd serves through its proxied-server proxy
+// (bdSchemaProxiedScopeEligible), the default for a fresh scope: bd 1.5
+// refuses to open a database it would have to migrate without an operator's
+// consent, so a proxied scope needs the notice as much as a direct one.
 func bdSchemaScopesFor(cityPath string, rigs []config.Rig) []bdSchemaScope {
 	var scopes []bdSchemaScope
-	if bdSchemaScopeEligible(cityPath, cityPath) {
-		scopes = append(scopes, bdSchemaScope{label: "city", root: cityPath})
-	}
-	for _, rig := range rigs {
-		if bdSchemaScopeEligible(cityPath, rig.Path) {
-			scopes = append(scopes, bdSchemaScope{label: fmt.Sprintf("rig %q", rig.Name), root: rig.Path, rig: rig.Name})
+	add := func(scope bdSchemaScope) {
+		switch {
+		case bdSchemaScopeEligible(cityPath, scope.root):
+			scopes = append(scopes, scope)
+		case bdSchemaProxiedScopeEligible(cityPath, scope.root):
+			scope.proxied = true
+			scopes = append(scopes, scope)
 		}
+	}
+	add(bdSchemaScope{label: "city", root: cityPath})
+	for _, rig := range rigs {
+		add(bdSchemaScope{label: fmt.Sprintf("rig %q", rig.Name), root: rig.Path, rig: rig.Name})
 	}
 	return scopes
 }
@@ -273,6 +276,96 @@ func bdSchemaScopeEligible(cityPath, root string) bool {
 	return true
 }
 
+// bdSchemaProxiedScopeEligible reports whether root is a bd store-contract
+// scope bd serves through its proxied-server proxy on Dolt: not DoltLite, not
+// embedded, not bound to a store gc does not serve (an opaque or
+// library-extension binding, or bd's own direct-external one), and in a city
+// that does not reach its store through a hosted credential provider. Such a
+// scope is provider-owned, so bdSchemaScopeEligible leaves it out, but its
+// database is a Dolt database bd migrates only with an operator's consent. As
+// there, a predicate that cannot answer leaves the scope out.
+func bdSchemaProxiedScopeEligible(cityPath, root string) bool {
+	if strings.TrimSpace(root) == "" || !scopeUsesManagedBdStoreContract(cityPath, root) || cityUsesDoltliteBeadsBackend(cityPath) {
+		return false
+	}
+	if skips, err := scopeSkipsManagedDoltForInit(cityPath, root); err != nil || skips {
+		return false
+	}
+	if embedded, err := scopeMetadataRecordsEmbeddedDolt(fsys.OSFS{}, root); err != nil || embedded {
+		return false
+	}
+	if !scopeUsesProxiedDoltMode(cityPath, root) {
+		return false
+	}
+	if hosted, err := citySelectsHostedBeadsCredentialProvider(cityPath); err != nil || hosted {
+		return false
+	}
+	return true
+}
+
+// bdSchemaProxiedProbe reads a proxied scope's migration cursors through the
+// proxied lane's own probe, swapped by tests: it resolves the proxy root the
+// way bd does, reads and liveness-checks the proxy's endpoint record, and
+// spends one read-only session on the data port only when the record proves
+// bd's live proxy for that root. It never starts, adopts or wakes a proxy,
+// and never runs bd.
+type bdSchemaProxiedProbe struct {
+	root     func(scopeRoot string) (string, error)
+	inspect  func(root string) proxyendpoint.Endpoint
+	probe    func(ctx context.Context, ep proxyendpoint.Endpoint, database string) proxyendpoint.ProbeResult
+	database func(cityPath, scopeRoot string) string
+}
+
+// liveBdSchemaProxiedProbe reads the real process table and proxy.
+var liveBdSchemaProxiedProbe = bdSchemaProxiedProbe{
+	root: proxyendpoint.ProviderRoot,
+	inspect: func(root string) proxyendpoint.Endpoint {
+		return proxyendpoint.Inspect(root, proxyendpoint.DefaultProcessTable())
+	},
+	probe:    proxyendpoint.ProbeEndpoint,
+	database: proxiedScopeDatabase,
+}
+
+// read compares a proxied scope's cursors with the linked library's, the way
+// readBdScopeSchemaGap does for a direct one. The database is the one the
+// scope's metadata names (proxiedScopeDatabase, as the proxied opener
+// resolves it), and the endpoint is the proxy's loopback listener. A proxy
+// that is not live, that serves only bd's BDPROXY1 handshake, or that does not
+// serve the probe is an error: the scope could not be read.
+func (p bdSchemaProxiedProbe) read(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+	database := p.database(cityPath, scope.root)
+	if database == "" {
+		return bdSchemaGap{}, false, errors.New("proxied scope: no database name resolves from its metadata")
+	}
+	root, err := p.root(scope.root)
+	if err != nil {
+		return bdSchemaGap{}, false, fmt.Errorf("proxied scope: resolving its proxy root: %w", err)
+	}
+	ep := p.inspect(root)
+	if !ep.Verdict.Live() {
+		reason := fmt.Sprintf("proxied scope: no live bd proxy (%s)", ep.Verdict)
+		if ep.Err != nil {
+			reason += ": " + ep.Err.Error()
+		}
+		return bdSchemaGap{}, false, errors.New(reason + "; gc does not start one to read its schema")
+	}
+	addr := fmt.Sprintf("%s:%d", proxyendpoint.Host, ep.Record.Port)
+	result := p.probe(context.Background(), ep, database)
+	if result.Outcome != proxyendpoint.ProbeServed {
+		if errors.Is(result.Err, proxyendpoint.ErrDataAuthRequired) {
+			return bdSchemaGap{}, false, fmt.Errorf("proxied scope: the bd proxy on %s serves only bd's own handshake, so gc cannot read its schema: %w", addr, result.Err)
+		}
+		reason := fmt.Sprintf("proxied scope: the bd proxy on %s did not serve the schema probe (%s)", addr, result.Outcome)
+		if result.Err != nil {
+			return bdSchemaGap{}, false, fmt.Errorf("%s: %w", reason, result.Err)
+		}
+		return bdSchemaGap{}, false, errors.New(reason)
+	}
+	target := contract.DoltConnectionTarget{Host: proxyendpoint.Host, Port: strconv.Itoa(ep.Record.Port), Database: database}
+	gap, found := bdSchemaGapFromReport(scope, target, proxyendpoint.CursorReport{Cursors: result.Cursors, Reality: result.Reality, Head: result.Head})
+	return gap, found, nil
+}
+
 // errBdSchemaNoEndpoint is the read error for a scope whose database has no
 // direct SQL endpoint to read: its scope config is not authoritative, or it
 // turned out to be proxied.
@@ -284,6 +377,9 @@ var errBdSchemaNoEndpoint = errors.New("no direct Dolt endpoint resolves for thi
 // will). It returns found=false for a database at the library's schema, and
 // an error when the database could not be read.
 func readBdScopeSchemaGap(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+	if scope.proxied {
+		return liveBdSchemaProxiedProbe.read(cityPath, scope)
+	}
 	var (
 		gap   bdSchemaGap
 		found bool
@@ -472,9 +568,15 @@ func writeBdSchemaNotices(w io.Writer, prefix string, notices []string) {
 // store will not open, rather than failing the whole city for it.
 type bdSchemaUnservedError struct {
 	err error
+	// remediation, when not empty, is the line bdMigrateConsentRemediation
+	// built from the pinned bd's own refusal, naming the command itself.
+	remediation string
 }
 
 func (e *bdSchemaUnservedError) Error() string {
+	if e.remediation != "" {
+		return fmt.Sprintf("waiting for initialized bead scope readiness: %v; %s", e.err, e.remediation)
+	}
 	return fmt.Sprintf("waiting for initialized bead scope readiness: %v (the database is not at the schema of the beads library linked into gc; gc doctor's bd-schema check names the command that migrates it)", e.err)
 }
 
@@ -484,9 +586,107 @@ func (e *bdSchemaUnservedError) Unwrap() error { return e.err }
 // wait. It is a bdSchemaUnservedError when the scope's database reads as not
 // at the linked library's schema, the likely reason the pinned bd refused it,
 // and a plain error otherwise, including when the database cannot be read.
+//
+// When the database cannot be read, the pinned bd's own refusal still says
+// it: a bd that refuses to migrate without consent (bdMigrateConsentRefused)
+// refused the database for its schema, so the error is a bdSchemaUnservedError
+// carrying the command that migrates it.
 func scopeReadinessError(cityPath, dir string, err error) error {
 	if _, found, readErr := liveBdSchemaDeps.read(cityPath, bdSchemaScope{root: dir}); readErr == nil && found {
 		return &bdSchemaUnservedError{err: err}
 	}
+	if bdMigrateConsentRefused(err) {
+		return &bdSchemaUnservedError{err: err, remediation: bdMigrateConsentRemediation(cityPath, dir)}
+	}
 	return fmt.Errorf("waiting for initialized bead scope readiness: %w", err)
+}
+
+// bdMigrateConsentRefusalMarkers are the phrases bd prints when it refuses to
+// open a database whose schema it would have to migrate, because migrating
+// needs an operator's explicit consent (beads 1.5 and later,
+// internal/storage/schema/migrate_consent.go: MigrateConsentError and its
+// UserMessage). A refusal fails the open, so a gc that reads none of the
+// database's cursors still knows from it what the operator has to run.
+var bdMigrateConsentRefusalMarkers = []string{
+	"no longer migrates a database without explicit consent",
+	"no longer upgrades a database automatically",
+}
+
+// bdMigrateConsentRefused reports whether err carries bd's refusal to migrate
+// a database without an operator's consent.
+func bdMigrateConsentRefused(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	for _, marker := range bdMigrateConsentRefusalMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// bdMigrateConsentCityConfig loads the city's config for a consent
+// remediation line, nil when it cannot; swapped by tests.
+var bdMigrateConsentCityConfig = func(cityPath string) *config.City {
+	cfg, _, err := config.LoadWithIncludesOptions(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), skipRevisionSnapshot)
+	if err != nil {
+		return nil
+	}
+	return cfg
+}
+
+// bdMigrateConsentRemediation is the operator's line for a scope whose
+// database the pinned bd refused to migrate without consent: which scope it
+// is and the command that migrates it, the same command a schema notice names
+// (honoring beads.migrate_command). gc never runs it.
+func bdMigrateConsentRemediation(cityPath, scopeRoot string) string {
+	cfg := bdMigrateConsentCityConfig(cityPath)
+	city := newBdSchemaCity(cityPath, cfg)
+	scope := bdSchemaScope{label: "city", root: cityPath}
+	if !samePath(cityPath, scopeRoot) {
+		scope = bdSchemaScope{label: fmt.Sprintf("scope %q", scopeRoot), root: scopeRoot}
+		var rigs []config.Rig
+		if cfg != nil {
+			rigs = cfg.Rigs
+		}
+		if name, ok := rigNameForScopeDir(cityPath, scopeRoot, rigs); ok {
+			scope.label, scope.rig = fmt.Sprintf("rig %q", name), name
+		}
+	}
+	gap := bdSchemaGap{scope: scope}
+	if target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scopeRoot); err == nil {
+		gap.database = strings.TrimSpace(target.Database)
+		gap.host = strings.TrimSpace(target.Host)
+		gap.port = strings.TrimSpace(target.Port)
+		gap.socket = strings.TrimSpace(target.Socket)
+	}
+	return fmt.Sprintf("bd schema: %s database needs an operator's migration: the pinned bd refuses to migrate a database without explicit consent, and gc migrates only a database it is bootstrapping. Once every client of this database runs a bd that knows the new schema, an operator migrates it, moving both lanes, main and ignored: %s",
+		scope.label, gap.migrateCommand(city, liveBdSchemaDeps.binary(cityPath, scopeRoot)))
+}
+
+// bdMigrateConsentError is a failure whose text carries bd's refusal to
+// migrate without consent, with the remediation appended to bd's own text.
+// It unwraps to the failure, so every caller that classifies it still can.
+type bdMigrateConsentError struct {
+	err         error
+	remediation string
+}
+
+func (e *bdMigrateConsentError) Error() string { return e.err.Error() + "; " + e.remediation }
+
+func (e *bdMigrateConsentError) Unwrap() error { return e.err }
+
+// withBdMigrateConsentRemediation returns err with the scope's remediation
+// appended when it carries bd's consent refusal, and err unchanged otherwise.
+func withBdMigrateConsentRemediation(cityPath, scopeRoot string, err error) error {
+	if !bdMigrateConsentRefused(err) {
+		return err
+	}
+	var already *bdMigrateConsentError
+	if errors.As(err, &already) {
+		return err
+	}
+	return &bdMigrateConsentError{err: err, remediation: bdMigrateConsentRemediation(cityPath, scopeRoot)}
 }

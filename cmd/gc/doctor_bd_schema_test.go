@@ -108,7 +108,7 @@ func TestBdSchemaDoctorCheck(t *testing.T) {
 		if len(r.Details) != 3 {
 			t.Fatalf("details = %q, want the two notices and the unreadable database", r.Details)
 		}
-		if !strings.Contains(r.Details[0], `bd schema: city database "hq"`) || !strings.HasSuffix(r.Details[0], "gc bd --city /city migrate schema") {
+		if !strings.Contains(r.Details[0], `bd schema: city database "hq"`) || !strings.HasSuffix(r.Details[0], "cd /city && BEADS_DIR=/city/.beads /opt/beads/bd migrate schema (from a shell with no BEADS_DOLT_* variables set)") {
 			t.Fatalf("first detail is not the city's notice with its command: %q", r.Details[0])
 		}
 		if !strings.Contains(r.Details[1], `bd schema: rig "a" database "mp"`) || !strings.Contains(r.Details[1], "ahead of "+want) {

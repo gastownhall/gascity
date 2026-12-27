@@ -342,8 +342,11 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 			// a database it is bootstrapping). Leave that rig unserved, as
 			// the runtime leaves any rig whose store will not open, rather
 			// than take the whole city down for it.
-			var unserved *bdSchemaUnservedError
-			if errors.As(err, &unserved) {
+			var (
+				unserved *bdSchemaUnservedError
+				consent  *bdMigrateConsentError
+			)
+			if errors.As(err, &unserved) || errors.As(err, &consent) {
 				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until its database is migrated\n", cfg.Rigs[i].Name, err) //nolint:errcheck // best-effort stderr
 				continue
 			}
@@ -1546,7 +1549,9 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 		"BEADS_DIR":               filepath.Join(scopeRoot, ".beads"),
 		"GC_BEADS_PROVIDER_OWNED": "1",
 	})
-	return runProviderOwnedOpStrict(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op)
+	// bd's own refusal to migrate without consent stays as bd wrote it; the
+	// scope and the command that migrates it are appended.
+	return withBdMigrateConsentRemediation(cityPath, scopeRoot, runProviderOwnedOpStrict(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op))
 }
 
 func runProviderOwnedScopesLifecycleOp(cityPath, op string) error {
@@ -1740,7 +1745,7 @@ func runProviderOwnedScopeInit(cityPath, dir, prefix, script string) (bool, erro
 		return false, err
 	}
 	if err := runProviderOwnedOpStrict(context.Background(), providerOwnedOpTimeout("init", proxied), script, env, args...); err != nil {
-		return false, err
+		return false, withBdMigrateConsentRemediation(cityPath, dir, err)
 	}
 	return true, nil
 }
