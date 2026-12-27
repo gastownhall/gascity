@@ -3252,6 +3252,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sessions through the supervisor API instead: `POST
   /v0/city/<city>/session/<id>/suspend` or `.../wake`, with an `X-GC-Request`
   header (any value).
+- **Pack orders that walk `gc bd list` by metadata read the whole store on
+  Beads Cloud.** Today's Beads Cloud cells do not apply metadata filters, so an
+  order that runs `gc bd list --status open --metadata-field ...` reads every
+  open bead each time, and one that runs `--all --metadata-field ...` reads
+  every bead, closed ones included. The gastownhall/workflows pack's PR and bug
+  orders are the main example (gastownhall/workflows#196). Cell-side filtering
+  and the structural fix (#10321) are planned.
 
 ## [1.5.3] - 2026-12-16
 
