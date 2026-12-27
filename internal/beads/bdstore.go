@@ -1614,9 +1614,10 @@ func isExactIDQueryable(id string) bool {
 // direct and proxied-server update paths. From bd 1.5 a claim of an issue
 // with a live local blocker is refused too, as ErrClaimBlocked's text
 // ("cannot claim blocked issue: <id> is blocked by [<blockers>]");
-// bdClaimBlockedRefusalText spells it because the beads library gc links
-// (1.4.x) does not have the sentinel. Every one of these refusals wrote
-// nothing.
+// bdClaimBlockedRefusalText spells that text out. The beads 1.4.x library
+// had no such sentinel; the beads 1.5 library gc links now exports it as
+// issueops.ErrClaimBlocked, with the same text. Every one of these refusals
+// wrote nothing.
 func isBdClaimConflictMessage(msg string) bool {
 	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "already assigned") ||
