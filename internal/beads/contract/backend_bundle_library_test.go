@@ -39,18 +39,15 @@ func writeMetadataForTest(t *testing.T, body string) string {
 }
 
 // Without distribution wiring the linked library registers no extension
-// backend, so a converted remote workspace is refused exactly as before.
-func TestRecognizeBackendRefusesHTTPWithoutLibraryRegistration(t *testing.T) {
+// backend. A `bd connect` workspace is still recognized, because gc serves http
+// itself through the bd CLI (#10095), but it is not an extension: the factory
+// routes it to the bd subprocess store, not to an in-process library open.
+func TestRecognizeBackendAdmitsHTTPWithoutLibraryRegistration(t *testing.T) {
 	if beadsbackend.Registered("http") {
-		t.Skip("this build's beads library registers http; the OSS refusal does not apply")
+		t.Skip("this build's beads library registers http; the bd CLI lane does not apply")
 	}
-	err := RecognizeBackend("http")
-	if !errors.Is(err, ErrUnknownBackend) {
-		t.Fatalf("RecognizeBackend(http) error = %v, want ErrUnknownBackend", err)
-	}
-	want := `unsupported backend "http" (supported: dolt, doltlite); ` + BackendNotOpenedGuarantee
-	if err.Error() != want {
-		t.Fatalf("refusal = %q, want %q", err.Error(), want)
+	if err := RecognizeBackend("http"); err != nil {
+		t.Fatalf("RecognizeBackend(http) error = %v, want nil", err)
 	}
 	if IsLibraryExtensionBackend("http") {
 		t.Fatal("IsLibraryExtensionBackend(http) = true without library registration")
@@ -59,10 +56,8 @@ func TestRecognizeBackendRefusesHTTPWithoutLibraryRegistration(t *testing.T) {
 
 func TestRecognizeBackendAcceptsLibraryRegisteredExtension(t *testing.T) {
 	const name = "http"
-	if !beadsbackend.Registered(name) {
-		if err := RecognizeBackend(name); !errors.Is(err, ErrUnknownBackend) {
-			t.Fatalf("RecognizeBackend(%q) before registration error = %v, want ErrUnknownBackend", name, err)
-		}
+	if !beadsbackend.Registered(name) && IsLibraryExtensionBackend(name) {
+		t.Fatalf("IsLibraryExtensionBackend(%q) before registration = true, want false", name)
 	}
 	registerLibraryBackendForTest(t, name)
 
@@ -72,13 +67,13 @@ func TestRecognizeBackendAcceptsLibraryRegisteredExtension(t *testing.T) {
 	if !IsLibraryExtensionBackend(name) {
 		t.Fatalf("IsLibraryExtensionBackend(%q) = false, want true", name)
 	}
-	// The enumeration names what gc itself implements; library-served names
-	// never join it.
+	// The enumeration names what gc itself implements. http is listed because
+	// gc serves it through the bd CLI when no library registration exists.
 	names, err := RegisteredBackends()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"dolt", "doltlite"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"dolt", "doltlite", "http"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("RegisteredBackends() = %v, want %v", names, want)
 	}
 
