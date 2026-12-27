@@ -180,7 +180,9 @@ or twice as long as it ran, whichever is longer, doubling per consecutive
 failure up to 5 minutes; while both of a store's reads are failing, each
 waits for the longer window, and a read that has not failed is never held
 (`cmd/gc/demand_live_backoff.go`). A skipped read is served like its
-failure.
+failure. The demand repairs step's live re-reads of the legs go through the
+same backoff, so a failed repairs read holds the lane's reads of that store
+too.
 
 `gc doctor` has a `daemon-session-reconciler` check:
 

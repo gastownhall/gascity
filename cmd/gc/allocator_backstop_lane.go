@@ -61,13 +61,16 @@ import (
 // (POOL-019/020), at most once a minute from the end of
 // the last run, in legacy order over every leg: the session stamp, the
 // control-dispatcher route repair (which emits control.dispatcher_scope_gap
-// itself), and the four migration repairs. The four stay in the lane by owner
-// decision (2026-10-05): ops step G′'s counts were never taken, and the doctor
-// --fix move is re-measured after cutover. Those writes run only under v2;
-// legacy keeps them in its tick, so the two never both run. The planner
-// runtime adds C8's waits, nudges and orphan-release steps
-// (reconcile_steps_*.go). A closed wait dependency runs the waits step alone,
-// without reading the legs (GUAR-010).
+// itself), and the four migration repairs. Its live re-reads of the legs go
+// through the same live-read backoff as the sources: a repairs read that fails
+// holds the sources' reads of that store, whose last good result the pass
+// keeps serving (keepLastGood), and the steps stay gated until a read answers.
+// The four stay in the lane by owner decision (2026-10-05): ops step G′'s
+// counts were never taken, and the doctor --fix move is re-measured after
+// cutover. Those writes run only under v2; legacy keeps them in its tick, so
+// the two never both run. The planner runtime adds C8's waits, nudges and
+// orphan-release steps (reconcile_steps_*.go). A closed wait dependency runs
+// the waits step alone, without reading the legs (GUAR-010).
 //
 // A pass reads every leg, suspended city or not (CONTRACT v5 R4), so a
 // suspended city's drains keep their work reads. Its custom scale_checks and
@@ -923,9 +926,14 @@ func (l *externalReadsLane) runStep(ctx context.Context, env externalReadsEnv, s
 }
 
 // demandRepairs is the demand repairs step: legacy's repair sequence, then
-// one control.dispatcher_scope_gap event per scope gap the run found.
+// one control.dispatcher_scope_gap event per scope gap the run found. Its live
+// reads go through the city's live-read backoff, as the lane's sources do
+// (sources), so a store whose read just failed, here or in a source, is not
+// read again inside its window, and a failure here holds the sources' reads of
+// that store too.
 func (l *externalReadsLane) demandRepairs(ctx context.Context, env externalReadsEnv) {
-	gaps := runBackstopDemandRepairs(ctx, env, l.stderr)
+	reads := legacyDemandReads{backoff: demandLiveBackoffFor(env.CityPath), patrol: l.interval}
+	gaps := runBackstopDemandRepairs(ctx, env, reads, l.stderr)
 	emitControlDispatcherScopeGapEvents(l.events, env.CityName, gaps, l.now())
 }
 
@@ -935,17 +943,18 @@ func (l *externalReadsLane) demandRepairs(ctx context.Context, env externalReads
 // the unassigned collection sees the assigned repairs' writes, and the work
 // dir repair runs before the stamp that must get the last word. It stops
 // between the halves once ctx ends (shutdown or the step deadline), and
-// returns the control dispatcher scope gaps it found.
-func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, stderr io.Writer) []ControlDispatcherScopeGap {
+// returns the control dispatcher scope gaps it found. Both collections read
+// through reads; nil is legacy's reads, unchanged.
+func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, reads demandReads, stderr io.Writer) []ControlDispatcherScopeGap {
 	cfg := env.Cfg
-	assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCache())
+	assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCacheWithReads(reads))
 	repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
 	stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
 	canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
 	if ctx.Err() != nil {
 		return nil
 	}
-	routed, routedStores, routedRefs, _ := collectOpenUnassignedRoutedWork(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, nil)
+	routed, routedStores, routedRefs, _ := collectOpenUnassignedRoutedWork(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, reads)
 	repairPoolSlotWorkDirClobber(cfg, routed, routedStores, stderr)
 	canonicalizeLegacyBoundUnassignedRoutedWork(cfg, routed, routedStores, stderr)
 	collapseSlotSuffixedRoutedWork(cfg, routed, routedStores, stderr)
