@@ -51,11 +51,14 @@ bd anchor gc keeps with it.
 - Contract corpus: re-vendored from the release (`make sync-bd-corpus`'s
   steps). The 34 blobs gc had are byte-identical to v1.4.2's. 1.5 adds 62
   blobs, and the manifest grows accordingly.
-- Binary size: the link adds about 250 KB to the hermetic `//cmd/gc`
-  (measured locally: 228,210,512 bytes at the base, 228,460,464 with the
-  link). CI measured 231,165,584 bytes for the PR merged onto main, over the
-  230,000,000 cap, so `check_native_dependency_surface_test` is re-baselined
-  to 244,000,000 (the same ~5.5% headroom).
+- Binary size: CI measured the hermetic `//cmd/gc` at 231,165,584 bytes for
+  the PR merged onto main, over the 230,000,000 cap that main itself still
+  met. On current main the link adds about 1.2-1.7 MB, mostly beads 1.5's
+  larger HTTP client (`internal/httpapi/spec` and the `httpclient` packages),
+  which main links since #10174. Against the PR's base, from before #10174,
+  it adds only about 330 KB, which is what this PR's first local measurement
+  saw. `check_native_dependency_surface_test` is re-baselined to 244,000,000,
+  the same ~5.5% headroom over the CI measurement.
 - `BD_PREV_VERSION` and the floor stay at v1.4.0. gc never migrates a store
   across a beads series, so a bd 1.4.x store stays at v74/31. The native-store
   preflight blocks a store behind the linked v75/32 and falls back to the

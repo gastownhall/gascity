@@ -66,11 +66,12 @@ sh_test(
 # 230,000,000 keeps ~5.5% headroom, about 30 days of that growth.
 #
 # Re-baselined 2026-12-27 for the beads v1.5.0-rc.1 link (#10314). CI measured
-# 231,165,584 bytes for that PR merged onto main, over the 230,000,000 cap.
-# The link itself adds about 250 KB (measured locally: 228,210,512 bytes at
-# a389789c52, 228,460,464 with the link); the rest is main's growth since the
-# last re-baseline. 244,000,000 keeps the same ~5.5% headroom over the CI
-# measurement.
+# 231,165,584 bytes for that PR merged onto main, over the 230,000,000 cap that
+# main itself still met. On current main the link adds about 1.2-1.7 MB,
+# mostly beads 1.5's larger HTTP client (internal/httpapi/spec and the
+# httpclient packages), which main links since #10174; against a base from
+# before #10174 it adds only about 330 KB. 244,000,000 keeps the same ~5.5%
+# headroom over the CI measurement.
 sh_test(
     name = "check_native_dependency_surface_test",
     srcs = ["check-native-dependency-surface.sh"],

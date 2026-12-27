@@ -4491,8 +4491,11 @@ dump_bd_init_forensics() {
     fi
 }
 
-# Every bd init this script runs carries BD_NO_REMOTE_ADOPT=1, and only bd
-# init does (bd dolt push and bd sync read it too). Given no remote, bd 1.5
+# Every bd init this script runs carries BD_NO_REMOTE_ADOPT=1. No other bd
+# command needs it: bd dolt push and bd sync read it too, and this script runs
+# neither, so a shell that keeps a prefix assignment after the function
+# returns (macOS /bin/sh, bash 3.2) and hands it to later bd commands of the
+# same op changes nothing. Given no remote, bd 1.5
 # derives one from git origin and refuses a non-interactive init whose origin
 # already has Dolt history (gastownhall/beads#8353); a rig is often a clone of
 # a project that has some. gc's stores never adopt a remote: gc picks their
