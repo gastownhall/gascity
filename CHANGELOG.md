@@ -1700,12 +1700,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read that pushes `--metadata-field` or `--unassigned` / `--no-assignee` now
   re-applies those predicates with jq before anything uses the rows. That
   covers the routed, workflow-root migration and graph-anchor tiers, the
-  pool-demand count, and `on_boot`'s two reads. Output jq cannot parse fails
+  pool-demand count, and `on_boot`'s two reads. The re-check matches what the
+  server matches: a value bd stored as typed JSON (a route `42`, `true` or
+  `null`) still matches `42`, `true` or `null`. Output jq cannot parse fails
   the query instead of being served. When rows are dropped the query writes a
-  `gc work query: warning:` line, which `gc hook` forwards. The bd and native
-  bead stores re-apply a read's metadata and unassigned predicates too, and log
-  the first drop once per store. Federated cities, which read through
-  `gc ready`, already filtered client-side and run the same commands as before.
+  `gc work query: warning:` line naming the ignored flag, which `gc hook`
+  forwards. The bd and native bead stores re-apply a read's metadata and
+  unassigned predicates too, and log the first drop once per scope. Federated
+  cities, which read through `gc ready`, already filtered client-side; their
+  work queries are unchanged, and only their `on_boot` hook, which always reads
+  through `bd list`, gains the re-check.
   A server that ignores the metadata filter but honors `--limit` can thin a
   routed tier to a false "no work" (a liveness cost, never a wrong claim) until
   the server is fixed.

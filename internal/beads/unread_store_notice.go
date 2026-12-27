@@ -406,11 +406,11 @@ func listReadIsWholeLedger(q ListQuery) bool {
 }
 
 // noteServerFilterDrops records that a read dropped rows outside the
-// --metadata-field filter it sent bd. The first drop on this store writes one
-// notice to noticeWriter (serverFilterGuard); a read that dropped nothing is
-// silent.
+// --metadata-field filter it sent bd. The first drop on this store's scope
+// writes one notice to noticeWriter (serverFilterGuardForScope); a read that
+// dropped nothing is silent.
 func (s *BdStore) noteServerFilterDrops(dropped int, metadata map[string]string, unassigned bool) {
-	if dropped == 0 || !s.serverFilter.claim() {
+	if dropped == 0 || !serverFilterGuardForScope(s.dir).claim() {
 		return
 	}
 	_, _ = io.WriteString(s.noticeWriter(), serverFilterWarning(s.dir, dropped, metadata, unassigned)+"\n")

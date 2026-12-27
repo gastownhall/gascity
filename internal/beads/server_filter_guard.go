@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -21,6 +22,22 @@ import (
 // polling reader writes to on every tick.
 type serverFilterGuard struct {
 	warned atomic.Bool
+}
+
+// serverFilterScopeGuards memoizes one serverFilterGuard per bd scope
+// directory. cmd/gc builds a throwaway BdStore for each context-bound read
+// (unread_store_notice.go), so a latch on the instance would warn on every
+// read; the scope is what the defect belongs to. Same shape as scopeGuards.
+var serverFilterScopeGuards sync.Map // map[string]*serverFilterGuard
+
+// serverFilterGuardForScope returns the shared guard for the bd scope dir.
+func serverFilterGuardForScope(dir string) *serverFilterGuard {
+	key := scopeGuardKey(dir)
+	if g, ok := serverFilterScopeGuards.Load(key); ok {
+		return g.(*serverFilterGuard)
+	}
+	g, _ := serverFilterScopeGuards.LoadOrStore(key, &serverFilterGuard{})
+	return g.(*serverFilterGuard)
 }
 
 // claim reports whether this call is the first drop on the store, which is the
@@ -75,4 +92,16 @@ func countOutsideMetadata(rows []Bead, metadata map[string]string) int {
 		}
 	}
 	return n
+}
+
+// metadataKeys returns the union of the keys of maps, for a warning that
+// names the predicates a read pushed.
+func metadataKeys(maps ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, m := range maps {
+		for k := range m {
+			out[k] = ""
+		}
+	}
+	return out
 }

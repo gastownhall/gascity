@@ -123,10 +123,13 @@ func workQueryReadFailure(reader string) string {
 
 // workQueryParseFailure returns the clause a generated query appends to the jq
 // check over a read whose output only jq ever sees (the ephemeral `bd query`
-// snapshot). Unparseable output there used to make every jq filter over it come
-// back empty, so the tier silently read as empty. Reads whose output is served
-// as-is (the bd list / bd ready tiers) need no check: the hook already treats
-// a non-JSON answer as work, never as an empty queue.
+// snapshot), and to the client-side metadata re-check of a single-store read
+// (pushedReadFilter.clientFilterScript). Unparseable output there used to make
+// every jq filter over it come back empty, so the tier silently read as empty.
+// Reads whose output is served as-is (the federated `gc ready` tiers, and the
+// single-store reads that push no metadata or unassigned predicate) need no
+// check: the hook already treats a non-JSON answer as work, never as an empty
+// queue.
 func workQueryParseFailure(reader string) string {
 	return workQueryFailureClause("jq", reader+" output is not valid JSON")
 }
@@ -416,18 +419,57 @@ func (f pushedReadFilter) jqArgs() string {
 	return args
 }
 
-// jqSelect renders the jq select(...) clause admitting exactly the rows the
-// read asked for: each metadata key equal to its value as a string, and an
-// empty or null assignee when the read asked for unassigned rows.
-func (f pushedReadFilter) jqSelect() string {
-	conds := make([]string, 0, len(f.metadata)+1)
+// jqMetadataCond renders the jq boolean that is true when the row in scope
+// carries every metadata pair the read pushed. It matches exactly what the
+// server and gc's Go decoders accept: bd compares
+// JSON_UNQUOTE(JSON_EXTRACT(metadata, '$."k"')) = v, and `bd --set-metadata`
+// stores number-, boolean- and null-looking values as typed JSON, so a
+// stored 42, true or null matches "42", "true" or "null" (the text
+// BdStore's StringMap and NativeDoltStore's metadataValueText give them).
+// A string compares as itself, any other value as its JSON text (tojson).
+// An absent key never matches (SQL NULL = 'v' is not true), and neither does
+// a row or a metadata value that is not an object, so one malformed row is
+// dropped rather than failing the whole query.
+func (f pushedReadFilter) jqMetadataCond() string {
+	conds := []string{`type == "object"`, `(.metadata | type) == "object"`}
 	for i, m := range f.metadata {
-		conds = append(conds, `(.metadata["`+m.key+`"] == $`+jqArgVar(i)+`)`)
+		conds = append(conds, `(.metadata | has("`+m.key+`"))`,
+			`((.metadata["`+m.key+`"] | if type == "string" then . else tojson end) == $`+jqArgVar(i)+`)`)
+	}
+	return `(` + strings.Join(conds, ` and `) + `)`
+}
+
+// jqUnassignedCond renders the jq boolean that is true when the row in scope
+// has an empty or null assignee, as the reader's unassigned flag asks.
+func jqUnassignedCond() string {
+	return `(type == "object" and ((.assignee // "") == ""))`
+}
+
+// jqSelect renders the jq select(...) clause admitting exactly the rows the
+// read asked for (jqMetadataCond, and jqUnassignedCond when the read asked
+// for unassigned rows).
+func (f pushedReadFilter) jqSelect() string {
+	conds := make([]string, 0, 2)
+	if len(f.metadata) > 0 {
+		conds = append(conds, f.jqMetadataCond())
 	}
 	if f.unassignedFlag != "" {
-		conds = append(conds, `((.assignee // "") == "")`)
+		conds = append(conds, jqUnassignedCond())
 	}
 	return `select(` + strings.Join(conds, ` and `) + `)`
+}
+
+// jqDroppedByJQ renders the jq expression naming, comma-separated, the pushed
+// flags that some row of $gc_rows fails: the predicates the store ignored.
+func (f pushedReadFilter) jqDroppedByJQ() string {
+	var parts []string
+	if len(f.metadata) > 0 {
+		parts = append(parts, `(if any($gc_rows[]; `+f.jqMetadataCond()+` | not) then "--metadata-field" else empty end)`)
+	}
+	if f.unassignedFlag != "" {
+		parts = append(parts, `(if any($gc_rows[]; `+jqUnassignedCond()+` | not) then "`+f.unassignedFlag+`" else empty end)`)
+	}
+	return `[` + strings.Join(parts, `, `) + `] | join(",")`
 }
 
 // WorkQueryFilterWarningPrefix starts the stderr line a generated work query
@@ -440,15 +482,19 @@ const WorkQueryFilterWarningPrefix = "gc work query: warning:"
 // in shellVar, BEFORE anything else reads it. It runs on every non-empty
 // answer, so a store that ignored the read's predicates cannot hand its
 // unfiltered rows to the tier; when it drops rows it writes one
-// WorkQueryFilterWarningPrefix line to stderr naming the count.
+// WorkQueryFilterWarningPrefix line to stderr naming the ignored flags and the
+// count.
 //
-// Output jq cannot parse — or anything other than one JSON array (null reads
-// as empty) — fails the query with workQueryParseFailure, like a failed read,
-// rather than being served or read as empty. A read that printed nothing, or
-// "[]", costs no jq process.
+// Output jq cannot parse — or anything other than one JSON array — fails the
+// query with workQueryParseFailure, like a failed read, rather than being
+// served or read as empty. "null" reads as "[]". A read that printed nothing,
+// or "[]", costs no jq process.
 //
-// jq prints "<dropped> <compact array>" on one line and the shell splits it
-// with parameter expansion, so the count costs no second process.
+// On a store that honors the predicates nothing is dropped: jq prints "0" and
+// shellVar is left exactly as the reader printed it, so a large answer is
+// parsed once and never re-serialized. When rows are dropped jq prints
+// "<dropped> <flags> <compact array>" on one line and the shell splits it with
+// parameter expansion, so the count costs no second process.
 func (f pushedReadFilter) clientFilterScript(shellVar, reader string) string {
 	if f.empty() {
 		return ""
@@ -456,12 +502,17 @@ func (f pushedReadFilter) clientFilterScript(shellVar, reader string) string {
 	prog := `if length != 1 then error("expected one JSON value") else .[0] end` +
 		` | if . == null then [] elif type == "array" then . else error("expected a JSON array") end` +
 		` | . as $gc_rows | [.[] | ` + f.jqSelect() + `] as $gc_kept` +
-		` | "\(($gc_rows | length) - ($gc_kept | length)) \($gc_kept | tojson)"`
+		` | (($gc_rows | length) - ($gc_kept | length)) as $gc_n` +
+		` | if $gc_n == 0 then "0" else "\($gc_n) \(` + f.jqDroppedByJQ() + `) \($gc_kept | tojson)" end`
 	v := `"$` + shellVar + `"`
-	return `if [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
+	return `if [ ` + v + ` = "null" ]; then ` + shellVar + `="[]"; ` +
+		`elif [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
 		`gc_mf_out=$(printf "%s" ` + v + ` | jq -rs` + f.jqArgs() + ` ` + shellquote.Quote(prog) + `)` + workQueryParseFailure(reader) + `; ` +
-		`gc_mf_dropped="${gc_mf_out%% *}"; ` + shellVar + `="${gc_mf_out#* }"; ` +
-		`if [ "$gc_mf_dropped" != "0" ]; then printf "` + WorkQueryFilterWarningPrefix + ` the bead store ignored --metadata-field; %s rows filtered client-side\n" "$gc_mf_dropped" >&2; fi; ` +
+		`gc_mf_dropped="${gc_mf_out%% *}"; ` +
+		`if [ "$gc_mf_dropped" != "0" ]; then ` +
+		`gc_mf_out="${gc_mf_out#* }"; gc_mf_flags="${gc_mf_out%% *}"; ` + shellVar + `="${gc_mf_out#* }"; ` +
+		`printf "` + WorkQueryFilterWarningPrefix + ` the bead store ignored %s; %s rows filtered client-side\n" "$gc_mf_flags" "$gc_mf_dropped" >&2; ` +
+		`fi; ` +
 		`fi; `
 }
 
@@ -726,9 +777,11 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 // roots, the never-expanded launch targets, available as fallbacks behind
 // executable routed work. The claim hook consumes candidates in order; without
 // that preference an older root can be returned forever while its ready child
-// waits behind it. A malformed reader payload is preserved for the hook's
-// existing fail-open handling rather than being converted into false-empty
-// demand; the claim matcher still refuses any latch it carries.
+// waits behind it. On a federated city a malformed reader payload is
+// preserved for the hook's existing fail-open handling rather than being
+// converted into false-empty demand; on a single-store city the read's
+// client-side re-check (clientFilterScript) has already failed the query on
+// one. The claim matcher still refuses any latch it carries.
 func preferExecutablePoolDemandScript() string {
 	predicate := graphWorkflowAnchorJQPredicate()
 	preferJQ := `[.[] | ` + executableWorkflowTopologyJQ() + `]` +

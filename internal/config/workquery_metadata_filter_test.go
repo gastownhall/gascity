@@ -130,7 +130,7 @@ func TestGeneratedRoutedTierRechecksMetadataOnFilterIgnoringStore(t *testing.T) 
 				if ids := mfIDs(t, stdout); !slices.Equal(ids, []string{"gcg-mine"}) {
 					t.Fatalf("routed tier served %v, want only [gcg-mine] (stdout %q)", ids, stdout)
 				}
-				if !strings.Contains(stderr, WorkQueryFilterWarningPrefix+" the bead store ignored --metadata-field; 5 rows filtered client-side") {
+				if !strings.Contains(stderr, WorkQueryFilterWarningPrefix+" the bead store ignored --metadata-field,--unassigned; 5 rows filtered client-side") {
 					t.Errorf("stderr = %q, want the client-side filter warning naming 5 dropped rows", stderr)
 				}
 			})
@@ -315,7 +315,8 @@ func TestPushedReadFilterRendersFlagsAndPredicatesFromOneValue(t *testing.T) {
 			if !strings.Contains(args, `--metadata-field "`+m.key+`=`+m.value+`"`) {
 				t.Errorf("%s: flags %q lack %s", name, args, m.key)
 			}
-			if !strings.Contains(sel, `.metadata["`+m.key+`"] == $`+jqArgVar(i)) {
+			if !strings.Contains(sel, `(.metadata | has("`+m.key+`"))`) ||
+				!strings.Contains(sel, `((.metadata["`+m.key+`"] | if type == "string" then . else tojson end) == $`+jqArgVar(i)+`)`) {
 				t.Errorf("%s: predicate %q does not check %s against $%s", name, sel, m.key, jqArgVar(i))
 			}
 			if !strings.Contains(jqArgs, `--arg `+jqArgVar(i)+` "`+m.value+`"`) {

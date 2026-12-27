@@ -2,6 +2,7 @@ package beads_test
 
 import (
 	"bytes"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -43,8 +44,11 @@ func bdRowIDs(rows []beads.Bead) []string {
 
 func TestBdStoreListRefiltersAndWarnsOnceOnRowsOutsideThePushedMetadata(t *testing.T) {
 	var notices bytes.Buffer
-	s := beads.NewBdStore("/city", filterIgnoringBdRunner(t), beads.WithBdStoreNoticeSink(&notices))
+	// The latch is per scope, and cmd/gc builds a fresh BdStore for each
+	// context-bound read: two instances over one scope still warn once.
+	scope := filepath.Join(t.TempDir(), "city")
 	for range 2 {
+		s := beads.NewBdStore(scope, filterIgnoringBdRunner(t), beads.WithBdStoreNoticeSink(&notices))
 		got, err := s.List(beads.ListQuery{Metadata: map[string]string{"gc.routed_to": "pool/me"}})
 		if err != nil {
 			t.Fatalf("List: %v", err)
@@ -56,7 +60,7 @@ func TestBdStoreListRefiltersAndWarnsOnceOnRowsOutsideThePushedMetadata(t *testi
 	if n := strings.Count(notices.String(), "outside the requested metadata filter"); n != 1 {
 		t.Fatalf("warning fired %d times across two reads, want once:\n%s", n, notices.String())
 	}
-	for _, want := range []string{"/city", "returned 2 rows", "gc.routed_to"} {
+	for _, want := range []string{scope, "returned 2 rows", "gc.routed_to"} {
 		if !strings.Contains(notices.String(), want) {
 			t.Errorf("warning does not contain %q:\n%s", want, notices.String())
 		}

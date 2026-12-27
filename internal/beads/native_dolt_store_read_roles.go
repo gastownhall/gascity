@@ -246,6 +246,7 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 		var beads []Bead
 		seen := make(map[string]bool)
 		outside := 0
+		var pushed []map[string]string
 		for _, req := range plan {
 			if req.IssueType != "" && s.typePushdownOff.Load() {
 				req.IssueType = ""
@@ -263,16 +264,18 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 					}
 					return err
 				}
-				if len(req.MetadataFields) > 0 && !matchesMetadata(bead, req.MetadataFields) {
-					// ApplyListQuery below drops the row; counted here only
-					// because the request pushed the filter it fails.
-					outside++
-				}
 				if len(plan) > 1 {
 					if seen[bead.ID] {
 						continue
 					}
 					seen[bead.ID] = true
+				}
+				if len(req.MetadataFields) > 0 && !matchesMetadata(bead, req.MetadataFields) {
+					// ApplyListQuery below drops the row; counted here only
+					// because the request pushed the filter it fails, and
+					// after the fan-out de-dupe so a row counts once.
+					outside++
+					pushed = append(pushed, req.MetadataFields)
 				}
 				beads = append(beads, bead)
 			}
@@ -285,7 +288,7 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 			sortBeadsNativeListDefaultOrder(beads)
 		}
 		out = ApplyListQuery(beads, query)
-		s.noteServerFilterDrops(outside, query.Metadata, false)
+		s.noteServerFilterDrops(outside, metadataKeys(pushed...), false)
 		return nil
 	})
 	s.listCounters.commit(tally)

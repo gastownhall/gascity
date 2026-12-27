@@ -588,10 +588,6 @@ type BdStore struct {
 	unreadStore *unreadStoreGuard
 	// noticeSink redirects operator notices away from stderr; nil is stderr.
 	noticeSink io.Writer
-	// serverFilter latches the one notice this store writes when bd answers
-	// a read with rows outside a --metadata-field filter the read pushed; see
-	// server_filter_guard.go.
-	serverFilter serverFilterGuard
 
 	// inlineDeps records whether bd's list JSON has been seen to carry each
 	// row's dependency edges beside it, which is what lets a CachingStore over

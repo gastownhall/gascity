@@ -242,6 +242,7 @@ go_test(
         "workquery_mail_starves_routed_test.go",
         "workquery_metadata_filter_genshell_test.go",
         "workquery_metadata_filter_test.go",
+        "workquery_metadata_typed_test.go",
         "workquery_named_routed_gate_test.go",
         "workquery_parity_test.go",
         "workquery_patterns_test.go",

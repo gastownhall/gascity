@@ -65,3 +65,28 @@ func TestGeneratedRecheckRunsInTheEmbeddedInterpreter(t *testing.T) {
 		})
 	}
 }
+
+// runGenshellWithFakeBd runs command in the embedded interpreter with bdScript
+// as the only program on PATH and env added, failing on a non-zero exit.
+func runGenshellWithFakeBd(t *testing.T, command, bdScript string, env []string) (stdout, stderr string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := genshell.Parse(command)
+	if err != nil {
+		t.Fatalf("genshell.Parse: %v", err)
+	}
+	var out, errOut strings.Builder
+	err = prog.Run(context.Background(), genshell.Options{
+		Env:    append([]string{"PATH=" + dir}, env...),
+		Stdout: &out,
+		Stderr: &errOut,
+		Exec:   genshelltest.ScriptFakes,
+	})
+	if err != nil {
+		t.Fatalf("genshell run: %v (stderr %q)", err, errOut.String())
+	}
+	return out.String(), errOut.String()
+}
