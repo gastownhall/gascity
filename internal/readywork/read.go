@@ -517,8 +517,9 @@ type legBlockers struct {
 // whose every unreleased copy is closed blocked as BlockerClosedBlocked; every
 // blocked_by reader treats both as gated: such a blocker blocks its row, and
 // never fails the tier. An "external:<rig>:<capability>" target names no bead
-// and is omitted, as bd omits it. A blocker READ that fails still fails the
-// answer.
+// and is omitted, as bd omits it. A ':'-holding target bd files as external to
+// its row (beads.BlockingTargetIsExternalLiteral) is not read and answers as
+// one no store holds. A blocker READ that fails still fails the answer.
 func readLegBlockers(ctx context.Context, cs *crossStore, legs []Leg, own int, ids []string) legBlockers {
 	leg := legs[own]
 	out := legBlockers{blockers: make(map[string][]ReadyBeadBlocker, len(ids)), errs: make(map[string]error)}
@@ -531,22 +532,23 @@ func readLegBlockers(ctx context.Context, cs *crossStore, legs []Leg, own int, i
 		}
 		deps[i], depErrs[i] = live.DepList(ids[i], "down")
 	})
-	var targets []string
-	seen := make(map[string]bool)
+	var edges []blockerEdge
+	seen := make(map[blockerEdge]bool)
 	for i, id := range ids {
 		if depErrs[i] != nil {
 			out.errs[id] = fmt.Errorf("%s store: listing dependencies of %q: %w", leg.Label, id, depErrs[i])
 			continue
 		}
 		for _, dep := range deps[i] {
-			if !beads.IsReadyBlockingDependencyType(dep.Type) || seen[dep.DependsOnID] {
+			e := blockerEdge{row: id, raw: dep.DependsOnID}
+			if !beads.IsReadyBlockingDependencyType(dep.Type) || seen[e] {
 				continue
 			}
-			seen[dep.DependsOnID] = true
-			targets = append(targets, dep.DependsOnID)
+			seen[e] = true
+			edges = append(edges, e)
 		}
 	}
-	verdicts, verr := blockerStatuses(ctx, cs, legs, own, targets)
+	verdicts, verr := blockerStatuses(ctx, cs, legs, own, edges)
 	for i, id := range ids {
 		if depErrs[i] != nil {
 			continue
@@ -561,7 +563,7 @@ func readLegBlockers(ctx context.Context, cs *crossStore, legs []Leg, own int, i
 				blockers = nil
 				break
 			}
-			v, ok := verdicts[dep.DependsOnID]
+			v, ok := verdicts[blockerEdge{row: id, raw: dep.DependsOnID}]
 			if !ok {
 				// Not a blocker of this row (blockerStatuses): a capability
 				// ref, or on a city with no binding one bd never blocks on.

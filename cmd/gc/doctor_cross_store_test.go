@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1201,11 +1202,12 @@ func (s *refusesColonIDs) List(q beads.ListQuery) ([]beads.Bead, error) {
 	return s.Store.List(q)
 }
 
-// TestDanglingBlockingEdgesRepairsALiteralAStoreRefusesToRead: the typed
-// literal names no bead, so neither the scan nor the re-check before the fix
-// asks a store for it. A store that refuses such an id must not hide the edge
-// from the scan or block its removal: that edge is the one the check exists
-// to repair.
+// TestDanglingBlockingEdgesRepairsALiteralAStoreRefusesToRead: bd files the
+// typed literal as external to the row (its prefix is "discovered-", not the
+// row's), so the scan's batched read never carries it, and the re-check before
+// the fix asks each store for it with a Get of its own. A store that refuses
+// such an id must not hide the edge from the scan or block its removal: that
+// edge is the one the check exists to repair.
 func TestDanglingBlockingEdgesRepairsALiteralAStoreRefusesToRead(t *testing.T) {
 	cityPath := t.TempDir()
 	sessionSplitRoutes(t, cityPath)
@@ -1218,10 +1220,10 @@ func TestDanglingBlockingEdgesRepairsALiteralAStoreRefusesToRead(t *testing.T) {
 	check := newDanglingBlockingEdgesCheck(nil, cityPath, func(string) (beads.Store, error) { return work, nil })
 	edges, skipped := check.collect()
 	if len(skipped) != 0 {
-		t.Fatalf("skipped = %q; a literal no store holds needs no store read", skipped)
+		t.Fatalf("skipped = %q; a literal bd files as external rides in no batched read", skipped)
 	}
-	if len(edges) != 1 || edges[0].target != literal || edges[0].action != danglingRemove {
-		t.Fatalf("edges = %+v; want the literal reported for removal", edges)
+	if len(edges) != 1 || edges[0].target != literal || edges[0].action != danglingRemove || !edges[0].external {
+		t.Fatalf("edges = %+v; want the literal reported for removal, as a target bd files as external", edges)
 	}
 	if err := fixDanglingEdge(edges[0], check.stillAbsent); err != nil {
 		t.Fatal(err)
@@ -1231,11 +1233,12 @@ func TestDanglingBlockingEdgesRepairsALiteralAStoreRefusesToRead(t *testing.T) {
 	}
 }
 
-// TestDanglingBlockingEdgesFixKeepsALiteralShapedIDAStoreHolds: bd does not
-// enforce the id convention beads.NamesNoBead relies on, so a bead created
-// with an explicit or imported id may hold a ':'. The scan reads no store for
-// such an id, but the re-check before the fix asks each store with a live
-// Get, and keeps the edge when one returns the bead.
+// TestDanglingBlockingEdgesFixKeepsALiteralShapedIDAStoreHolds: bd accepts an
+// explicit or imported id holding a ':', so a store may hold a bead under the
+// very id a typed literal spells. The scan reads no store for a target bd
+// files as external to its row, and says so rather than claim no store holds
+// it; the re-check before the fix asks each store with a live Get, and keeps
+// the edge when one returns the bead.
 func TestDanglingBlockingEdgesFixKeepsALiteralShapedIDAStoreHolds(t *testing.T) {
 	cityPath := t.TempDir()
 	sessionSplitRoutes(t, cityPath)
@@ -1251,14 +1254,212 @@ func TestDanglingBlockingEdgesFixKeepsALiteralShapedIDAStoreHolds(t *testing.T) 
 	}
 	check := newDanglingBlockingEdgesCheck(nil, cityPath, func(string) (beads.Store, error) { return work, nil })
 	edges, _ := check.collect()
-	if len(edges) != 1 || edges[0].target != odd {
-		t.Fatalf("edges = %+v; want the scan to report the literal-shaped target", edges)
+	if len(edges) != 1 || edges[0].target != odd || !edges[0].external {
+		t.Fatalf("edges = %+v; want the scan to report the literal-shaped target as one bd files as external", edges)
+	}
+	if got := edges[0].describe(); strings.Contains(got, "which no store holds") {
+		t.Errorf("describe() = %q; the scan read no store for %s, so it must not say no store holds it", got, odd)
 	}
 	if err := fixDanglingEdge(edges[0], check.stillAbsent); err != nil {
 		t.Fatal(err)
 	}
 	if deps, _ := work.DepList(row.ID, "down"); len(deps) != 1 || deps[0].DependsOnID != odd {
 		t.Fatalf("deps = %+v; want the edge to the bead the store holds kept", deps)
+	}
+}
+
+// TestDanglingBlockingEdgesReadsASamePrefixTargetHoldingAColon: a ':'-holding
+// target with the row's own bd prefix is an issues-table edge in bd, a bead id
+// bd accepts (`bd create --id gc-a:b`), so the scan reads it like any other
+// target. Held, it is not dangling, and the check does not report an edge to
+// a bead a store holds.
+func TestDanglingBlockingEdgesReadsASamePrefixTargetHoldingAColon(t *testing.T) {
+	cityPath := t.TempDir()
+	sessionSplitRoutes(t, cityPath)
+	work := beads.NewMemStore()
+	work.HonorExplicitIDs = true
+	row, _ := work.Create(beads.Bead{Title: "row", Type: "task"})
+	const odd = "gc-a:b"
+	if beads.BdIDPrefix(row.ID) != beads.BdIDPrefix(odd) {
+		t.Fatalf("fixture: %s and %s do not share bd's prefix", row.ID, odd)
+	}
+	if _, err := work.Create(beads.Bead{ID: odd, Title: "explicit id", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.DepAdd(row.ID, odd, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	check := newDanglingBlockingEdgesCheck(nil, cityPath, func(string) (beads.Store, error) { return work, nil })
+	if edges, skipped := check.collect(); len(edges) != 0 || len(skipped) != 0 {
+		t.Fatalf("edges = %+v, skipped = %q; %s is held, so its edge is not dangling", edges, skipped, odd)
+	}
+	if res := check.Run(nil); res.Status != doctor.StatusOK {
+		t.Fatalf("Run = %+v, want OK", res)
+	}
+}
+
+// idReadFails answers every by-id read of id with err.
+type idReadFails struct {
+	beads.Store
+	id  string
+	err error
+}
+
+func (s *idReadFails) Get(id string) (beads.Bead, error) {
+	if id == s.id {
+		return beads.Bead{}, s.err
+	}
+	return s.Store.Get(id)
+}
+
+// TestDanglingBlockingEdgesFixKeepsALiteralWhileAStoreCannotBeAsked: the
+// re-check before the fix asks each store for a literal with a Get of its
+// own, and a store that refuses the id itself holds no bead under it. A
+// failure of the request (a rate limit here; an unreachable store, a failed
+// credential, a 5xx and a deadline alike) proves nothing, so the fix fails
+// for that row and keeps the edge: --fix acts never while a store could not
+// be read.
+func TestDanglingBlockingEdgesFixKeepsALiteralWhileAStoreCannotBeAsked(t *testing.T) {
+	cityPath := t.TempDir()
+	sessionSplitRoutes(t, cityPath)
+	mem := beads.NewMemStore()
+	row, _ := mem.Create(beads.Bead{Title: "row", Type: "task"})
+	const literal = "discovered-from:gc-77"
+	if err := mem.DepAdd(row.ID, literal, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	limited := errors.New(`exit status 1: show: bd serve at https://bd.example answered 429 RATE_LIMITED: slow down`)
+	work := &idReadFails{Store: mem, id: literal, err: limited}
+	check := newDanglingBlockingEdgesCheck(nil, cityPath, func(string) (beads.Store, error) { return work, nil })
+	edges, skipped := check.collect()
+	if len(skipped) != 0 || len(edges) != 1 || edges[0].target != literal {
+		t.Fatalf("edges = %+v, skipped = %q; want the literal reported", edges, skipped)
+	}
+	err := fixDanglingEdge(edges[0], check.stillAbsent)
+	if !errors.Is(err, limited) {
+		t.Fatalf("fixDanglingEdge = %v, want the store's rate-limit refusal: it proves nothing about the id", err)
+	}
+	if deps, _ := mem.DepList(row.ID, "down"); len(deps) != 1 || deps[0].DependsOnID != literal {
+		t.Fatalf("deps = %+v; want the literal kept while a store could not be asked", deps)
+	}
+}
+
+// TestDanglingBlockingEdgesFixReReadsALiteralInEveryScope: the re-check before
+// the fix asks every store the scan read, not only the first. A literal-shaped
+// id only a rig holds keeps the edge.
+func TestDanglingBlockingEdgesFixReReadsALiteralInEveryScope(t *testing.T) {
+	cityPath := t.TempDir()
+	sessionSplitRoutes(t, cityPath)
+	work := beads.NewMemStore()
+	rig := beads.NewMemStore()
+	rig.HonorExplicitIDs = true
+	row, _ := work.Create(beads.Bead{Title: "row", Type: "task"})
+	const odd = "discovered-from:gc-77"
+	if _, err := rig.Create(beads.Bead{ID: odd, Title: "imported", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.DepAdd(row.ID, odd, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Rigs: []config.Rig{{Name: "rg", Path: "rigs/rg", Prefix: "rg"}}}
+	check := newDanglingBlockingEdgesCheck(cfg, cityPath, func(p string) (beads.Store, error) {
+		if p == "rigs/rg" {
+			return rig, nil
+		}
+		return work, nil
+	})
+	edges, skipped := check.collect()
+	if len(skipped) != 0 || len(edges) != 1 || edges[0].target != odd {
+		t.Fatalf("edges = %+v, skipped = %q; want the literal-shaped target reported", edges, skipped)
+	}
+	if len(check.scopes) < 2 || check.scopes[0].store == rig {
+		t.Fatalf("fixture: scopes = %+v; the rig must not be the first scope", check.scopes)
+	}
+	if err := fixDanglingEdge(edges[0], check.stillAbsent); err != nil {
+		t.Fatal(err)
+	}
+	if deps, _ := work.DepList(row.ID, "down"); len(deps) != 1 || deps[0].DependsOnID != odd {
+		t.Fatalf("deps = %+v; want the edge kept: rig rg holds %s", deps, odd)
+	}
+}
+
+// TestDanglingBlockingEdgesFixRewriteReReadsTheLiteral: a literal whose bead
+// the row's own store holds is rewritten as the typed edge it meant, but only
+// once no store holds a bead under the literal's own id, which the scan reads
+// no store for. A rig that holds one keeps the literal as it is.
+func TestDanglingBlockingEdgesFixRewriteReReadsTheLiteral(t *testing.T) {
+	cityPath := t.TempDir()
+	sessionSplitRoutes(t, cityPath)
+	work := beads.NewMemStore()
+	rig := beads.NewMemStore()
+	rig.HonorExplicitIDs = true
+	origin, _ := work.Create(beads.Bead{Title: "origin", Type: "task"})
+	row, _ := work.Create(beads.Bead{Title: "row", Type: "task"})
+	literal := "discovered-from:" + origin.ID
+	if _, err := rig.Create(beads.Bead{ID: literal, Title: "imported", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.DepAdd(row.ID, literal, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Rigs: []config.Rig{{Name: "rg", Path: "rigs/rg", Prefix: "rg"}}}
+	check := newDanglingBlockingEdgesCheck(cfg, cityPath, func(p string) (beads.Store, error) {
+		if p == "rigs/rg" {
+			return rig, nil
+		}
+		return work, nil
+	})
+	edges, skipped := check.collect()
+	if len(skipped) != 0 || len(edges) != 1 || edges[0].action != danglingRewrite {
+		t.Fatalf("edges = %+v, skipped = %q; want the literal reported for a rewrite", edges, skipped)
+	}
+	if err := check.Fix(nil); err != nil {
+		t.Fatalf("Fix: %v", err)
+	}
+	if deps, _ := work.DepList(row.ID, "down"); len(deps) != 1 || deps[0].DependsOnID != literal || deps[0].Type != "blocks" {
+		t.Fatalf("deps = %+v; want the literal kept as it is: rig rg holds %s", deps, literal)
+	}
+}
+
+// TestDanglingBlockingEdgesFixReReadsALiteralLive: the re-check before the fix
+// asks each store's live handle, past its read cache. A literal-shaped id the
+// backing store holds, which the cache primed before it existed does not,
+// keeps the edge. The bead is closed, so the scan's live listing of open and
+// in-progress rows, which refreshes the cache with every row it lists, never
+// carries it into the cache.
+func TestDanglingBlockingEdgesFixReReadsALiteralLive(t *testing.T) {
+	cityPath := t.TempDir()
+	sessionSplitRoutes(t, cityPath)
+	mem := beads.NewMemStore()
+	mem.HonorExplicitIDs = true
+	row, _ := mem.Create(beads.Bead{Title: "row", Type: "task"})
+	const odd = "discovered-from:gc-77"
+	if err := mem.DepAdd(row.ID, odd, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	work := beads.NewCachingStoreForTest(mem, nil)
+	if err := work.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Create(beads.Bead{ID: odd, Title: "imported", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Close(odd); err != nil {
+		t.Fatal(err)
+	}
+	check := newDanglingBlockingEdgesCheck(nil, cityPath, func(string) (beads.Store, error) { return work, nil })
+	edges, skipped := check.collect()
+	if len(skipped) != 0 || len(edges) != 1 || edges[0].target != odd {
+		t.Fatalf("edges = %+v, skipped = %q; want the literal-shaped target reported", edges, skipped)
+	}
+	if _, err := beads.HandlesFor(work).Cached.Get(odd); !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("fixture: the cache's Get(%s) after the scan = %v, want a miss: it primed before the bead existed", odd, err)
+	}
+	if err := fixDanglingEdge(edges[0], check.stillAbsent); err != nil {
+		t.Fatal(err)
+	}
+	if deps, _ := mem.DepList(row.ID, "down"); len(deps) != 1 || deps[0].DependsOnID != odd {
+		t.Fatalf("deps = %+v; want the edge kept: the store holds %s, whatever its cache says", deps, odd)
 	}
 }
 

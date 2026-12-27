@@ -200,62 +200,53 @@ func TestGetManyOverACachedNativeLegIsKeyed(t *testing.T) {
 	}
 }
 
-// TestNamesNoBead: a minted bd id never holds a ':' or whitespace (Unicode
-// spaces included), so a target with one (a typed dependency literal stored
-// as a blocks target, a capability ref) names no bead; a plain, child,
-// hyphenated, uppercase or underscored-prefix id does.
-func TestNamesNoBead(t *testing.T) {
-	for id, want := range map[string]bool{
-		"":                        true,
-		"  ":                      true,
-		"discovered-from:gc-2":    true,
-		"related:gc-2":            true,
-		"external:rig:capability": true,
-		"gc 2":                    true,
-		"gc\v2":                   true,
-		"gc\u00a02":               true, // a Unicode space TrimSpace would trim
-		"Ops_X-a1b2":              false,
-		"gc-2\n":                  false, // trimmed, as ExternalBlockerTarget trims
-		"gc-2":                    false,
-		"gc-2.1":                  false,
-		"my-rig-a1b2c3":           false,
-		"discovered-from-gc-2":    false,
+// TestBlockingTargetIsExternalLiteral pins the rule to bd's own
+// (issueops.IsExternalDepTarget: a target whose bd prefix differs from its
+// dependent's is external), restricted to targets holding a ':'. Every typed
+// literal has its type's prefix, so it is external to its dependent; a
+// same-prefix target is an issues-table edge bd files under a foreign key, a
+// bead id, whatever it holds; a cross-prefix target with no ':' is a bead
+// another store may hold. Whitespace decides nothing.
+func TestBlockingTargetIsExternalLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		dependent, target string
+		want              bool
+	}{
+		{"gc-1", "discovered-from:gc-2", true},
+		{"gc-1", "related:gc-2", true},
+		{"bd-dependent", "discovered-from:bd-origin", true},
+		{"gc-1", "external:gc-2", true}, // bd's other external shape, as bd judges it raw
+		{"gc-1", "external:rig:capability", true},
+		{"gc-1", "ops-a:b", true}, // a cross-prefix ':' id: bd files it external and never blocks on it
+		{"gc-1", "noprefix:x", true},
+		{"gc-1", "gc-a:b", false}, // same prefix: bd's issues table, under a foreign key
+		{"gc-1", "gc-relic:1", false},
+		{"bd-dependent", "bd-a:b", false},
+		{"gc-ops-1", "gc-a:b", false}, // bd's prefix stops at the first '-'
+		{"discovered-x", "discovered-from:gc-2", false},
+		{"gc-1", "ops-2", false}, // cross-prefix, no ':': read on a split city
+		{"gc-1", "gc-2", false},
+		{"gc-1", "gc 2", false},
+		{"gc-1", "", false},
 	} {
-		if got := beads.NamesNoBead(id); got != want {
-			t.Errorf("NamesNoBead(%q) = %v, want %v", id, got, want)
+		if got := beads.BlockingTargetIsExternalLiteral(tc.dependent, tc.target); got != tc.want {
+			t.Errorf("BlockingTargetIsExternalLiteral(%q, %q) = %v, want %v", tc.dependent, tc.target, got, tc.want)
 		}
 	}
 }
 
-// colonRefusingBdRunner is showOnlyBdRunner over a transport that refuses an
-// id holding a ':' outright, failing the whole `bd show` it rides in, with an
-// error that is not a bead-level not-found — the way a remote store answers a
-// ':' in a URL path.
-type colonRefusingBdRunner struct{ showOnlyBdRunner }
-
-func (r *colonRefusingBdRunner) run(dir, name string, args ...string) ([]byte, error) {
-	for _, a := range args {
-		if strings.Contains(a, ":") {
-			r.mu.Lock()
-			r.calls = append(r.calls, name+" "+strings.Join(args, " "))
-			r.mu.Unlock()
-			return nil, errors.New("404 ROUTE_NOT_FOUND")
-		}
-	}
-	return r.showOnlyBdRunner.run(dir, name, args...)
-}
-
-// TestGetManyNeverReadsATargetThatNamesNoBead: a typed literal stored as a
-// blocks target ("discovered-from:<id>") is absent from every store by
-// construction. It must not ride in the batch read of real ids: a store that
-// refuses it would fail the whole read, and with it every gate pass that
-// reads the batch, forever. It reads as absent, with no command when it is
-// the only id.
-func TestGetManyNeverReadsATargetThatNamesNoBead(t *testing.T) {
-	runner := &colonRefusingBdRunner{showOnlyBdRunner{rows: map[string]string{
-		"gc-1": `{"id":"gc-1","title":"one","status":"open","issue_type":"task"}`,
-		"gc-2": `{"id":"gc-2","title":"two","status":"closed","issue_type":"task"}`,
-	}}}
+// TestGetManyReadsAnIDHoldingAColon: GetMany reads every id it is given, ':'
+// or not, in one batch. A bead id bd accepts but never mints ("gc-a:b", a
+// drain control or a manifest row created with an explicit id) is a bead like
+// any other, and a caller that acts on its absence (a gate retired for a drain
+// control the read skipped) would act on a read never made. The one target a
+// reader leaves out is the one beads.BlockingTargetIsExternalLiteral names,
+// and that is the caller's to leave out.
+func TestGetManyReadsAnIDHoldingAColon(t *testing.T) {
+	runner := &showOnlyBdRunner{rows: map[string]string{
+		"gc-1":     `{"id":"gc-1","title":"one","status":"open","issue_type":"task"}`,
+		"gc-ctl:1": `{"id":"gc-ctl:1","title":"drain control","status":"open","issue_type":"task"}`,
+	}}
 	bd := beads.NewBdStore("/city", runner.run)
 	for _, leg := range []struct {
 		name  string
@@ -265,22 +256,15 @@ func TestGetManyNeverReadsATargetThatNamesNoBead(t *testing.T) {
 		{"cached", beads.NewCachingStoreForTest(bd, nil)},
 	} {
 		runner.took()
-		found, err := beads.GetMany(leg.store, []string{"gc-1", "discovered-from:gc-2", "related:gc-1"})
+		found, err := beads.GetMany(leg.store, []string{"gc-1", "gc-ctl:1", "gc-a:b"})
 		if err != nil {
 			t.Fatalf("%s: GetMany: %v", leg.name, err)
 		}
-		if len(found) != 1 || found["gc-1"].Status != "open" {
-			t.Errorf("%s: GetMany = %+v, want only gc-1: a typed literal names no bead, not the bead after its colon", leg.name, found)
+		if len(found) != 2 || found["gc-1"].Status != "open" || found["gc-ctl:1"].Status != "open" {
+			t.Errorf("%s: GetMany = %+v, want gc-1 and gc-ctl:1, both open, and gc-a:b absent", leg.name, found)
 		}
-		if got, want := runner.took(), []string{"bd show --json gc-1"}; !slices.Equal(got, want) {
-			t.Errorf("%s: GetMany ran %q, want only %q", leg.name, got, want)
-		}
-		found, err = beads.GetMany(leg.store, []string{"discovered-from:gc-2"})
-		if err != nil || len(found) != 0 {
-			t.Errorf("%s: GetMany(literal only) = %+v, %v; want empty and no error", leg.name, found, err)
-		}
-		if got := runner.took(); len(got) != 0 {
-			t.Errorf("%s: GetMany(literal only) ran %q, want no command", leg.name, got)
+		if got, want := runner.took(), []string{"bd show --json gc-1 gc-ctl:1 gc-a:b"}; !slices.Equal(got, want) {
+			t.Errorf("%s: GetMany ran %q, want %q: every id is read", leg.name, got, want)
 		}
 	}
 }

@@ -2844,13 +2844,15 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 	}
 }
 
-// TestBdStoreReadyNeverLooksUpABlockerThatNamesNoBead: a ready row whose
+// TestBdStoreReadyNeverLooksUpAnExternalLiteralBlocker: a ready row whose
 // blocks edges include a typed dependency literal ("discovered-from:<id>",
-// written by bd before v1.4) next to a real blocker. The work-outcome lookup
-// reads the real blocker only. A store that refuses an id holding a ':' (as a
-// remote transport does) would otherwise fail the lookup, and with it every
-// Ready, on every read, since the edge never goes away by itself.
-func TestBdStoreReadyNeverLooksUpABlockerThatNamesNoBead(t *testing.T) {
+// written by bd before v1.4) next to a real blocker. bd files the literal as
+// external to the row (its prefix is "discovered-", not "bd-") and never
+// blocks on it, so the work-outcome lookup reads the real blocker only. A
+// store that refuses an id holding a ':' (as a remote transport does) would
+// otherwise fail the lookup, and with it every Ready, on every read, since the
+// edge never goes away by itself.
+func TestBdStoreReadyNeverLooksUpAnExternalLiteralBlocker(t *testing.T) {
 	var looked []string
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		call := name + " " + strings.Join(args, " ")
@@ -2877,7 +2879,7 @@ func TestBdStoreReadyNeverLooksUpABlockerThatNamesNoBead(t *testing.T) {
 	s := beads.NewBdStore("/city", runner)
 	got, err := s.Ready()
 	if err != nil {
-		t.Fatalf("Ready() = %v; a blocker that names no bead must not fail the lookup", err)
+		t.Fatalf("Ready() = %v; a blocker bd files as external must not fail the lookup", err)
 	}
 	if len(got) != 1 || got[0].ID != "bd-dependent" {
 		t.Fatalf("Ready() = %+v, want [bd-dependent]", got)
@@ -2888,12 +2890,51 @@ func TestBdStoreReadyNeverLooksUpABlockerThatNamesNoBead(t *testing.T) {
 			continue
 		}
 		if strings.Contains(call, "discovered-from") {
-			t.Errorf("Ready() looked up %q: a typed literal names no bead and is never read", call)
+			t.Errorf("Ready() looked up %q: a typed literal bd files as external is never read", call)
 		}
 		sawBlocker = sawBlocker || strings.Contains(call, "bd-blocker")
 	}
 	if !sawBlocker {
 		t.Errorf("Ready() ran %q, never reading the real blocker bd-blocker", looked)
+	}
+}
+
+// TestBdStoreReadyVetoesOnASamePrefixBlockerHoldingAColon: bd accepts a bead
+// id holding a ':' (`bd create --id bd-a:b`), and a blocks edge to one with
+// its dependent's prefix is an issues-table edge bd judged closed. Closed with
+// gc.work_outcome=blocked, it releases nothing, so the dependent is vetoed as
+// for any other blocker: only a ':'-holding target bd files as external to
+// its dependent goes unread.
+func TestBdStoreReadyVetoesOnASamePrefixBlockerHoldingAColon(t *testing.T) {
+	var shown []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("unexpected command: %s", name)
+		}
+		switch args[0] {
+		case "ready":
+			return []byte(`[
+				{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
+				 "dependency_count":1,
+				 "dependencies":[{"issue_id":"bd-dependent","depends_on_id":"bd-a:b","type":"blocks"}]}
+			]`), nil
+		case "show":
+			shown = append(shown, strings.Join(args, " "))
+			return []byte(`[{"id":"bd-a:b","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+		case "query":
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+	}
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: blocker bd-a:b closed with gc.work_outcome=blocked holds its same-prefix dependent", got)
+	}
+	if len(shown) != 1 || !strings.Contains(shown[0], "bd-a:b") {
+		t.Fatalf("blocker lookups = %q, want one bd show of bd-a:b", shown)
 	}
 }
 

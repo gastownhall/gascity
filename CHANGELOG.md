@@ -1984,17 +1984,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of timing out on every retry. The reaper now recognises a Dolt child launched from
   `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
   for `config.yaml` and `proxy-child.runtime-config.yaml`.
-- **gc no longer sends a blocking edge target that can name no bead to a
-  store.** A blocks edge whose target is a typed dependency literal
-  (`discovered-from:<id>`, `related:<id>`), which bd before v1.4 stored as a
-  target id, is now treated as absent without a read by every batched
-  by-id read (the split-city cross-store gate, the ready-work and dispatch
-  cross-store blocker checks, rig import, storage reverse and snapshot
-  restore), by bd Ready's work-outcome filter, and by the
-  `dangling-blocking-edges` doctor check's scan. A store
-  that refuses such an id no longer fails the whole read on every pass, and
-  `gc doctor --fix` can remove the edge there; the fix still re-reads the id
-  in each store first and keeps the edge if one holds it.
+- **gc no longer sends a typed dependency literal stored as a blocks target
+  to a store.** bd before v1.4 stored `bd dep add <row> discovered-from:<id>`
+  (or `related:<id>`) as a blocks edge to that whole string. bd files such a
+  target as an external reference, since its bd id prefix (`discovered-`) is
+  not its dependent's, and never blocks on it. gc now gives an edge of
+  exactly that shape, a target that holds a ':' and that bd files as
+  external, the answer it gives a target no store holds, without reading it:
+  on a split city the ready gate holds the row and the in-progress tier
+  reports the blocker unresolved, a drain holds its item behind a
+  cross-store gate the release pass keeps open as unresolved, and the
+  `dangling-blocking-edges` doctor scan reports the edge; on a city with no
+  class binding the in-progress tier omits it, as bd does; and bd Ready's
+  work-outcome veto ignores it. A store that refuses such an id (a ':' in a
+  URL path) no longer fails the whole read, or the drain, on every pass.
+  `gc doctor --fix` re-reads the id with a live read of its own in every
+  store before it removes the edge: it keeps the edge when a store returns
+  the bead, and keeps it and reports the row while a store cannot be asked
+  (unreachable, a failed credential command, a 401, 403, 407 or 429, a 5xx,
+  a deadline). Every other id is read as before, including an id holding a
+  ':' with its dependent's prefix (bd accepts `bd create --id gc-a:b`) and
+  every drain-control, manifest and row id.
 - **The opt-in proxied native lane declines a bd 1.4 proxy cleanly.** With
   `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate` window
   that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
