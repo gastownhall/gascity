@@ -70,10 +70,7 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 		if err != nil {
 			return nil, err
 		}
-		credentialsFile := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
-		if credentialsFile == "" && !hosted {
-			credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
-		}
+		credentialsFile := completeBindingCredentialsFile(env, cityPath, hosted)
 		setExecProjectedBackendEnvEmpty(env)
 		if credentialsFile != "" {
 			env["BEADS_CREDENTIALS_FILE"] = credentialsFile
@@ -87,6 +84,30 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 		}
 		return runner(dir, name, args...)
 	}
+}
+
+// completeBindingCredentialsFile returns the BEADS_CREDENTIALS_FILE a bd child
+// of a complete storage binding at scopeRoot must name: env's value, else
+// (outside the hosted provider, whose bindings take nothing ambient) the
+// controller's own, always made absolute against the controller's working
+// directory, since the child runs elsewhere. A library-extension (http) scope
+// also names bd's default file when it exists, so every bd gc spawns for it
+// (gc bd, hooks and their claims, work queries, orders, the city runner) reads
+// the file the controller's in-process client reads and shares bd's token
+// cache beside it. FilterInherited strips the key from inherited env, so the
+// caller sets it as an override; "" means none.
+func completeBindingCredentialsFile(env map[string]string, scopeRoot string, hosted bool) string {
+	credentialsFile := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
+	if credentialsFile == "" && !hosted {
+		credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
+	}
+	if credentialsFile != "" {
+		return doltauth.ResolveCredentialsFile(credentialsFile)
+	}
+	if !hosted && scopeNamesLibraryExtensionBackend(scopeRoot) {
+		return libraryBackendCredentialFile()
+	}
+	return ""
 }
 
 // workspacePinnedBdBinary resolves the pinned bd executable in the order
@@ -752,10 +773,7 @@ func applyCompleteNonDoltStorageBindingEnv(env map[string]string, cityPath, scop
 	if err != nil {
 		return true, err
 	}
-	credentialsFile := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
-	if credentialsFile == "" && !hosted {
-		credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
-	}
+	credentialsFile := completeBindingCredentialsFile(env, scopeRoot, hosted)
 	setExecProjectedBackendEnvEmpty(env)
 	if credentialsFile != "" {
 		env["BEADS_CREDENTIALS_FILE"] = credentialsFile
