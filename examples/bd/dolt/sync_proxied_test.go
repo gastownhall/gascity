@@ -109,6 +109,10 @@ case "$q" in
     esac
     printf '%%s\n' "$q" >> "$state/$db.pushes"
     printf 'status,message\n0,\n' ;;
+  "SELECT hash FROM dolt_branches WHERE name = '"*|"SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/"*)
+    # Post-push tip verification: the local and remote-tracking tips match,
+    # modeling a push that landed.
+    printf 'hash\npushedtip\n' ;;
   *)
     echo "fake gc: unexpected query: $q" >&2
     exit 98 ;;

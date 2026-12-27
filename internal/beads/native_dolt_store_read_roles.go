@@ -150,10 +150,79 @@ func (s *NativeDoltStore) Get(id string) (Bead, error) {
 	return out, err
 }
 
+// RemoteLedgerScanDeadline bounds a full scan of a library-extension store —
+// a remote one, such as http — that its caller asks for by name
+// (ListFullScan): the storage-class containment census and the cache's
+// prime and reconcile. Such a read is one request per page of rows, so it
+// takes the page count times the store's latency: a few thousand beads
+// against a hosted store that answers a page in two seconds already approach
+// the 90s read budget with nothing wrong, and a store answering more slowly
+// than usual would fail every such read, whatever the ledger held, and throw
+// away everything the server had already read for it. The retry window stays
+// the read budget, so a store that keeps failing is given up on as fast as
+// before; only a read that keeps making progress may run this long. Ten
+// minutes is the containment lease's own cap on how stale a verdict may be
+// (cmd/gc's strandRecheckFreshCap): a census that took longer could not seed
+// a lease anyone accepts.
+const RemoteLedgerScanDeadline = 10 * time.Minute
+
+// IsFullScan reports whether query reads every row of the store its tier and
+// closed-ness admit: a scan with no filter (ParentIDs included) and no limit.
+// ListFullScan gives only such a query the full-scan deadline.
+func IsFullScan(query ListQuery) bool {
+	return query.AllowScan && !query.HasFilter() && len(query.ParentIDs) == 0 && query.Limit <= 0
+}
+
+// FullScanLister is a store that can run a full scan its caller names as
+// one (ListFullScan) under a longer read deadline than an ordinary List:
+// NativeDoltStore, for a library-extension store, and the wrappers that
+// forward it.
+type FullScanLister interface {
+	ListFullScan(query ListQuery) ([]Bead, error)
+}
+
+// ListFullScan runs query, a full scan (IsFullScan) its caller vouches for —
+// the storage-class containment census, the cache's prime and reconcile —
+// through the store's FullScanLister when it is one, and through List
+// otherwise. On a library-extension store the read runs to
+// RemoteLedgerScanDeadline rather than the read budget, which still bounds
+// its retries; every other read, and every other store, keeps its own.
+func ListFullScan(lister interface {
+	List(query ListQuery) ([]Bead, error)
+}, query ListQuery,
+) ([]Bead, error) {
+	if full, ok := lister.(FullScanLister); ok {
+		return full.ListFullScan(query)
+	}
+	return lister.List(query)
+}
+
+var _ FullScanLister = (*NativeDoltStore)(nil)
+
+// ListFullScan is List for a full scan its caller names as one: on a
+// library-extension store a query that IsFullScan runs to
+// RemoteLedgerScanDeadline, with the read budget still bounding its retries.
+// Any other query, or any other store, reads exactly as List does.
+func (s *NativeDoltStore) ListFullScan(query ListQuery) ([]Bead, error) {
+	if !s.libraryExtension || !IsFullScan(query) {
+		return s.List(query)
+	}
+	budget := s.readRetryBudget()
+	return s.list(query, func(fn func(context.Context, beadslib.Storage) error) error {
+		return s.withReadRetryWindow(context.Background(), max(RemoteLedgerScanDeadline, budget), budget, fn)
+	})
+}
+
 // List returns beads matching the query, through the reader role's listing.
 // It sends NativeListPlan's requests over the store's own pushable type set;
 // see NativeListPlan for what a fanned-out plan reads.
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
+	return s.list(query, s.withReadRetry)
+}
+
+// list is List with the read's retry chain supplied: withReadRetry for List,
+// the full-scan deadline for ListFullScan.
+func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context, beadslib.Storage) error) error) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
@@ -168,7 +237,7 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 		out   []Bead
 		tally nativeListTally
 	)
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		tally = nativeListTally{}
 		reader, err := storage.IssueReader()
 		if err != nil {
@@ -176,6 +245,8 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 		}
 		var beads []Bead
 		seen := make(map[string]bool)
+		outside := 0
+		var pushed []map[string]string
 		for _, req := range plan {
 			if req.IssueType != "" && s.typePushdownOff.Load() {
 				req.IssueType = ""
@@ -199,6 +270,13 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 					}
 					seen[bead.ID] = true
 				}
+				if len(req.MetadataFields) > 0 && !matchesMetadata(bead, req.MetadataFields) {
+					// ApplyListQuery below drops the row; counted here only
+					// because the request pushed the filter it fails, and
+					// after the fan-out de-dupe so a row counts once.
+					outside++
+					pushed = append(pushed, req.MetadataFields)
+				}
 				beads = append(beads, bead)
 			}
 		}
@@ -210,6 +288,7 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 			sortBeadsNativeListDefaultOrder(beads)
 		}
 		out = ApplyListQuery(beads, query)
+		s.noteServerFilterDrops(outside, metadataKeys(pushed...), false)
 		return nil
 	})
 	s.listCounters.commit(tally)
@@ -328,10 +407,18 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 	now := time.Now().UTC()
 	var beads []Bead
 	seen := make(map[string]bool, len(page.Items))
+	outside := 0
 	for _, row := range page.Items {
 		bead, err := beadFromNativeIssueRow(row)
 		if err != nil {
 			return nil, false, err
+		}
+		// The predicates req pushed are re-applied before anything counts the
+		// row, so ReadyOrdered's limit is filled with rows that satisfy them
+		// and grows its page past the rows a filter-ignoring server returned.
+		if !readyPushedPredicatesMatch(bead, req.Unassigned, req.MetadataFields) {
+			outside++
+			continue
 		}
 		if !IsReadyCandidateForTier(bead, now, q.TierMode) || seen[bead.ID] {
 			continue
@@ -339,6 +426,7 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 		seen[bead.ID] = true
 		beads = append(beads, bead)
 	}
+	s.noteServerFilterDrops(outside, req.MetadataFields, req.Unassigned)
 	beads, err = s.filterReadyByWorkOutcome(ctx, storage, beads)
 	if err != nil {
 		return nil, false, err
@@ -995,4 +1083,14 @@ func nativeReadNotFound(id string, err error) error {
 		return fmt.Errorf("bead %q: %w: %w", id, ErrNotFound, err)
 	}
 	return nativeStoreError(id, err)
+}
+
+// noteServerFilterDrops records that a read re-filtered dropped rows outside
+// the metadata or unassigned predicates it pushed. The first drop on this store
+// logs one warning (serverFilterGuard); a read that dropped nothing is silent.
+func (s *NativeDoltStore) noteServerFilterDrops(dropped int, metadata map[string]string, unassigned bool) {
+	if dropped == 0 || !s.serverFilter.claim() {
+		return
+	}
+	s.listLogger().Warn(serverFilterWarning(s.idPrefix, dropped, metadata, unassigned), "prefix", s.idPrefix)
 }

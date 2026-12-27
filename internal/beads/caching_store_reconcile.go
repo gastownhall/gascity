@@ -94,8 +94,9 @@ func (c *CachingStore) reconcileLoop(ctx context.Context, stagger time.Duration)
 	}
 }
 
-// reconcileIfDue runs one reconcile when one is due, none is in flight, and
-// the reconcile gate (WithReconcileGate), if any, allows it.
+// reconcileIfDue runs one reconcile when one is due, none is in flight, no
+// full prime is in flight (beginReconcile), and the reconcile gate
+// (WithReconcileGate), if any, allows it.
 func (c *CachingStore) reconcileIfDue(now time.Time) {
 	// Counted before the gate is asked: the owner either sees this cycle in
 	// flight or the cycle sees the gate closed (WithStoreWork).
@@ -103,10 +104,27 @@ func (c *CachingStore) reconcileIfDue(now time.Time) {
 	if c.reconcileGate != nil && !c.reconcileGate() {
 		return
 	}
-	if c.nextReconcileDelay(now) == 0 && c.reconciling.CompareAndSwap(false, true) {
+	if c.nextReconcileDelay(now) == 0 && c.beginReconcile() {
 		c.runReconciliation()
 		c.reconciling.Store(false)
 	}
+}
+
+// beginReconcile claims the reconcile slot, unless a reconcile or a full
+// prime is already in flight. A reconcile and a full prime read the same
+// full scan (cacheFullScanQuery) and install the same snapshot, so two of
+// them at once only double the backing's load for one answer, and on a
+// remote store, whose full scan may run to RemoteLedgerScanDeadline, that is
+// a second slot held for minutes. The claim is taken under primeMu, which
+// beginLazyFullPrime holds to see it, so the two never both start; a reconcile
+// skipped here runs at its next poll.
+func (c *CachingStore) beginReconcile() bool {
+	c.primeMu.Lock()
+	defer c.primeMu.Unlock()
+	if c.primeRunning {
+		return false
+	}
+	return c.reconciling.CompareAndSwap(false, true)
 }
 
 func (c *CachingStore) adaptiveIntervalLocked() time.Duration {
@@ -351,7 +369,7 @@ func (c *CachingStore) runReconciliation() {
 	c.mu.RUnlock()
 
 	bdStart := time.Now()
-	fresh, err := c.backing.List(cacheFullScanQuery())
+	fresh, err := ListFullScan(c.backing, cacheFullScanQuery())
 	if err != nil {
 		bdLatency := time.Since(bdStart)
 		c.mu.Lock()

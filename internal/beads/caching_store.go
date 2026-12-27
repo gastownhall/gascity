@@ -798,6 +798,12 @@ func (c *CachingStore) clockNow() time.Time {
 	return c.now()
 }
 
+// cachePrimeRetryWindow is how long into a full prime its failed full scan
+// may still be retried at once: three attempts that each fail at the read
+// budget fit, as they always did, while a scan that ran longer before failing
+// is left to the reconciler's backoff (prime).
+const cachePrimeRetryWindow = 3 * nativeReadRetryBudget
+
 func defaultCachePrimeRetryDelay(attempt int) time.Duration {
 	return time.Duration(attempt*5) * time.Second
 }
@@ -1127,7 +1133,7 @@ func (c *CachingStore) absorbReadyProjectionLocked(id string, bead Bead, opts ab
 		// Nothing was lost: a row that never carried a verdict keeps answering
 		// from the dependency-derived predicate, which is all the cache ever
 		// had for it. Marking these would decline readiness for every store
-		// with no projection at all (MemStore, DoltLite) and for the rows the
+		// with no projection at all (DoltLite) and for the rows the
 		// projection skips by design (message and gc:nudge rows).
 		return bead
 	}
@@ -1241,7 +1247,7 @@ func effectiveAbsorbDeps(cached []Dep, bead Bead, opts absorbOpts) []Dep {
 //
 // Two conditions, and both are needed. The row must have LOST a verdict this
 // cache held — deliberately narrower than "IsBlocked == nil", which is the
-// NORMAL state for a backing with no projection at all (MemStore, DoltLite) and
+// NORMAL state for a backing with no projection at all (DoltLite) and
 // for the rows every projection skips (closed, message, gc:nudge); declining
 // those would send every readiness read to a live backing scan, the
 // multi-second stall the projection exists to remove. And the row's own edges
@@ -1685,8 +1691,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	var all []Bead
 	var err error
 	var partialErr error
+	primeStart := c.clockNow()
 	for attempt := 1; attempt <= 3; attempt++ {
-		all, err = c.backing.List(cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
+		all, err = ListFullScan(c.backing, cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
 		if err == nil {
 			break
 		}
@@ -1697,6 +1704,14 @@ func (c *CachingStore) prime(ctx context.Context) error {
 			break
 		}
 		c.recordProblem(fmt.Sprintf("prime cache attempt %d/3", attempt), err)
+		if attempt < 3 && c.clockNow().Sub(primeStart) >= cachePrimeRetryWindow {
+			// A full scan that ran this long before failing — a remote store's
+			// may run to RemoteLedgerScanDeadline — is not read again at once:
+			// the reconciler, started once this returns, retries it on its own
+			// failure backoff. That bounds a failing prime to about one long
+			// attempt instead of three.
+			break
+		}
 		if attempt < 3 {
 			delay := defaultCachePrimeRetryDelay(attempt)
 			if c.primeRetryDelay != nil {
@@ -1955,6 +1970,13 @@ func (c *CachingStore) beginLazyFullPrime(now time.Time) (*fullPrimeCycle, bool,
 	defer c.primeMu.Unlock()
 	if c.primeRunning {
 		return c.primeCycle, false, state != cacheUninitialized
+	}
+	if c.reconciling.Load() {
+		// A reconcile in flight reads the same full scan and installs the
+		// same snapshot (beginReconcile); starting a prime beside it would
+		// only read the store twice for one answer. Its caller takes the
+		// live backing, as for any suppressed prime.
+		return nil, false, true
 	}
 	if c.lastFullPrimeStartedAt.IsZero() {
 		return c.startFullPrimeLocked(), true, false

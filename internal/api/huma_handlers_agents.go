@@ -151,7 +151,7 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 	runtimeSessions := s.newAgentSessionResolver(ctx, cfg, cityName)
 
 	pools := newRequestSessionListing(sp)
-	activeWork := newActiveWorkLookup(ctx)
+	activeWork := s.newActiveWorkLookup(ctx)
 	var agents []agentResponse
 	var partialErrors []string
 	for _, a := range cfg.Agents {

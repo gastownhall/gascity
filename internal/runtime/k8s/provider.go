@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -70,6 +71,7 @@ type Provider struct {
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
+	httpTokenWarned    sync.Map           // agent names already warned about a dropped BEADS_HTTP_TOKEN
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -222,6 +224,22 @@ func resolvePodID(envName, configName string, configured *int64, envValue string
 	}
 	resolved := *value
 	return &resolved, nil
+}
+
+// ValidateStaticConfig checks provider settings that do not need Kubernetes
+// credentials or a live API client. A managed worker dispatcher uses it before
+// deferring client construction to the controller.
+func ValidateStaticConfig(config PodSecurityConfig) error {
+	if _, err := resolvePodSecurityConfig(config); err != nil {
+		return err
+	}
+	if _, _, err := managedServiceAlias(); err != nil {
+		return err
+	}
+	if _, err := parseSchedulingEnv(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func parseSchedulingEnv() (schedulingFields, error) {

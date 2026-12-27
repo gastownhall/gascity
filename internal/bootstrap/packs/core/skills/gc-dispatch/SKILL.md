@@ -187,7 +187,8 @@ gc sling <agent> <bead-id> --on mol-polecat-commit
 **mol-polecat-report** — Report-only variant. No git checkout, no feature
 branch, no push, no PR. The agent investigates, writes findings as bead
 notes, and exits. Use for analysis or investigation tasks where the output
-is a written report, not a code change.
+is a written report, not a code change. Its steps share one session, so it
+cannot be routed to a `lifecycle = "one_shot"` pool agent.
 
 ```
 gc sling <agent> <bead-id> --on mol-polecat-report

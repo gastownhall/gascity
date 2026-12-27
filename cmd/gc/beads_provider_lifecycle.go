@@ -767,6 +767,57 @@ func providerOwnedScopeCustomTypesEnv(cityPath, dir string) (map[string]string, 
 	return env, nil
 }
 
+// libraryExtensionScopeCustomTypesEnv builds registerScopeCustomTypes' env for
+// a scope the linked beads library opens in process as an extension backend
+// (scopeSelectsLibraryExtensionBackend: a `bd connect`ed folder once the http
+// backend is registered). It is the provider projection every other bd call in
+// this file uses, then the scope's OWN opaque binding over it: an http rig can
+// sit under a Dolt city, and the city's Dolt projection does not describe a
+// store bd reaches over http. bd then reads the scope's metadata.json, its
+// sidecar and its credentials itself, with no backend env forced on it.
+func libraryExtensionScopeCustomTypesEnv(cityPath, dir string) (map[string]string, error) {
+	env, err := providerOwnedScopeCustomTypesEnv(cityPath, dir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := applyCompleteNonDoltStorageBindingEnv(env, cityPath, dir); err != nil {
+		return nil, err
+	}
+	env["BEADS_DIR"] = filepath.Join(dir, ".beads")
+	return env, nil
+}
+
+// scopeSelectsLibraryExtensionBackend reports whether scopeRoot's own
+// .beads/metadata.json names a backend the linked beads library registered as
+// a self-sufficient extension (contract.IsLibraryExtensionBackend: "http" once
+// registerHTTPBackend ran) and carries no storage-binding fields. That is the
+// folder `bd connect` leaves, and the same test the store factory applies
+// before it opens the scope in process (internal/beads libraryExtensionBackend).
+// It answers from the scope's own file only: such a workspace is never
+// inherited, because bd resolves the remote target from the sidecar beside
+// that file.
+func scopeSelectsLibraryExtensionBackend(scopeRoot string) bool {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return false
+	}
+	data, err := fsys.OSFS{}.ReadFile(scopeMetadataJSONPath(scopeRoot))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		Backend         string          `json:"backend"`
+		StorageEndpoint json.RawMessage `json:"storage_endpoint"`
+		StorageDatabase json.RawMessage `json:"storage_database"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	if len(meta.StorageEndpoint) != 0 || len(meta.StorageDatabase) != 0 {
+		return false
+	}
+	return contract.IsLibraryExtensionBackend(strings.TrimSpace(meta.Backend))
+}
+
 // embeddedScopeCustomTypesEnv builds registerScopeCustomTypes' env for a scope
 // whose metadata.json records embedded Dolt: doctor's custom-types store
 // projection, the one `gc doctor --fix` registers under, which aims bd at the
@@ -1055,6 +1106,16 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if skipsManagedDolt, err := scopeSkipsManagedDoltForInit(cityPath, dir); err != nil {
 		return err
 	} else if skipsManagedDolt {
+		if scopeSelectsLibraryExtensionBackend(dir) {
+			// A hosted project (Beads Cloud, any `bd serve` reached through
+			// `bd connect`) validates issue types server-side and starts with
+			// none of gc's: register them through bd under the scope's own
+			// binding, as provider-owned scopes do, or convoy and molecule
+			// creation answer 400 until `gc doctor --fix` (#10096). bd init
+			// never runs here; it would disconnect the folder. Best-effort; the
+			// failure names `gc doctor --fix`.
+			registerScopeCustomTypes(cityPath, dir, libraryExtensionScopeCustomTypesEnv)
+		}
 		if err := installBeadHooks(dir, cityPath); err != nil {
 			return fmt.Errorf("install hooks at %s: %w", dir, err)
 		}
@@ -3361,10 +3422,14 @@ func syncConfiguredDoltPortFiles(cityPath string, cityDolt config.DoltConfig, ci
 	}
 
 	for i := range rigs {
-		rig := normalizedRigConfig(cityPath, rigs[i])
-		if strings.TrimSpace(rig.Path) == "" {
+		// An unbound rig (no path on this machine) has no scope to reconcile.
+		// Test the raw path: normalizedRigConfig maps an empty path onto the
+		// city root, which would reconcile the rig AS the city scope and
+		// overwrite the city's own prefix with the rig's.
+		if strings.TrimSpace(rigs[i].Path) == "" {
 			continue
 		}
+		rig := normalizedRigConfig(cityPath, rigs[i])
 		rigProviderOwned, err := scopeProviderOwned(cityPath, rig.Path)
 		if err != nil {
 			return fmt.Errorf("classifying rig %q provider ownership: %w", rig.Name, err)

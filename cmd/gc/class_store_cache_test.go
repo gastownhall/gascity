@@ -167,6 +167,11 @@ var cacheOmittedCapabilities = map[string]func(beads.Store) bool{
 	// unwraps the cache and applies the activation predicate.
 	"EventsJournalActive":   nil,
 	"ReadEventsJournalPage": nil,
+	// The cache reads its own snapshot with the full-scan deadline (its prime
+	// and reconcile call beads.ListFullScan on the backing). A caller asking
+	// the cache itself for a full scan gets List, which serves that snapshot
+	// while it is live.
+	"ListFullScan": nil,
 }
 
 // TestControllerBindingCacheForwardsEveryEngineCapability holds the cache to

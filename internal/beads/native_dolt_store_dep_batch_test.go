@@ -300,6 +300,43 @@ func TestDepListBatchReportsAFailedChunkRatherThanAPartialAnswer(t *testing.T) {
 	}
 }
 
+// TestDepListBatchMarksARequestLevelFailureRefused keeps the in-process store
+// on the same contract as BdStore: a chunk the store refused, failed with a
+// server error, or never answered is ErrDepListBatchRefused, so a caller does
+// not fall back to one per-anchor read after another against the same store.
+// A failure about the request's content is not a refusal. The texts are the
+// library http backend's renderings, which match bd's.
+func TestDepListBatchMarksARequestLevelFailureRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     string
+		refused bool
+	}{
+		{"rate limited", "read edges: bd serve at https://store.example.test answered 429 RATE_LIMITED: slow down", true},
+		{"forbidden", "read edges: bd serve at https://store.example.test answered 403 FORBIDDEN: no access", true},
+		{"server error", "read edges: bd serve at https://store.example.test answered 503 DB_UNAVAILABLE: try again", true},
+		{"unreachable", "cannot reach bd serve at https://store.example.test: dial tcp: lookup store.example.test: no such host", true},
+		{"credential", "read edges: refreshing the credential for bd serve at https://store.example.test: helper exited", true},
+		{"bad request", "read edges: bd serve at https://store.example.test answered 400 INVALID_ARGUMENT: at most 100 issue_id values", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, reader := newEdgeFixtureStore(map[string][]*issueops.Dependency{"gc-1": nil})
+			reader.err = errors.New(tc.err)
+
+			got, err := store.DepListBatch([]string{"gc-1", "gc-2"})
+			if err == nil || got != nil {
+				t.Fatalf("DepListBatch = %+v, %v; want no map and an error", got, err)
+			}
+			if refused := errors.Is(err, ErrDepListBatchRefused); refused != tc.refused {
+				t.Errorf("errors.Is(err, ErrDepListBatchRefused) = %v, want %v: %v", refused, tc.refused, err)
+			}
+			if !errors.Is(err, reader.err) {
+				t.Errorf("DepListBatch lost the store's error: %v", err)
+			}
+		})
+	}
+}
+
 // TestDepListBatchOverNoAnchorsAsksNothing keeps a caller that filtered its list
 // to nothing from paying a round trip to be told so.
 func TestDepListBatchOverNoAnchorsAsksNothing(t *testing.T) {

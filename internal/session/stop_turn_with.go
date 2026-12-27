@@ -74,8 +74,9 @@ type StopTurnOptions struct {
 	// an error wrapping ErrPendingInteraction and runtime.ErrTurnNotEnded,
 	// with Settle too: the stop reads its waits' error before Settle replaces
 	// it. A restart once decided runs apart from ctx, within
-	// stopTurnRestartBound. As with Still, whether the runtime runs is a
-	// fresh liveness read's (StopTurnWith).
+	// stopTurnRestartBound; a running pool worker with no stored session key
+	// gets none (restartAfterFailedInterruptLocked). As with Still, whether
+	// the runtime runs is a fresh liveness read's (StopTurnWith).
 	Restart *StopTurnRestart
 }
 
@@ -384,11 +385,18 @@ func waitReadNothing(err error) bool {
 // the interrupt was sent, its turn was not seen to end, and the runtime is
 // as the stop left it. A start that fails once the runtime stopped is an
 // error wrapping ErrRestartNotStarted and no other sentinel, the start's
-// error in its text.
+// error in its text. A pool worker with no stored session key, whose resume
+// would start a fresh conversation (#9608), is neither stopped nor started
+// unless a fresh read shows its agent gone, as interrupt_now's timeout
+// restart (keylessRestartWithheld): the error wraps ErrInterruptOutcomeUnknown
+// and runtime.ErrRuntimeUnavailable.
 func (m *Manager) restartAfterFailedInterruptLocked(ctx context.Context, by Actor, id string, b beads.Bead, sessName string, r *StopTurnRestart) error {
+	what := fmt.Sprintf("restarting session %s after its interrupted turn was not seen to end", id)
+	if err := m.keylessRestartWithheld(b, sessName, r.Hints.ProcessNames, what, runtime.ErrTurnNotEnded); err != nil {
+		return err
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTurnRestartBound)
 	defer cancel()
-	what := fmt.Sprintf("restarting session %s after its interrupted turn was not seen to end", id)
 	if err := runtime.StopForCleanup(m.sp, sessName); err != nil {
 		return TurnNotEndedError(what+": stopping it", err)
 	}

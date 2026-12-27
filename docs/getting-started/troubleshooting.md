@@ -387,6 +387,19 @@ single-store instead (previous section). These are refused:
 | `gc init --file` of a split config, or `gc init --from` of a split source whose copy keeps the split, into a name that derives a reserved prefix | `--prefix` is refused with both; give the city another name: `gc init --from examples/gastown --name city-ops ~/gas-city-ops` |
 | `gc rig add` on a split city, for a rig whose prefix is reserved | Give the rig a prefix of its own: `gc rig add --prefix gqlgen ~/src/graphql-code-generator`, or the `prefix` field of an HTTP rig create |
 
+## `gc start` Refuses: Another Live City Uses a Bead Store
+
+`another live city uses a bead store of city "..."` means a store this city
+uses (its city store or a rig's) holds the presence record of another running
+city, as the same rig or as a city store. Two cities on one store adopt each
+other's sessions and claim each other's work, so `gc start` refuses, and
+`gc rig add` refuses a rig the same way. The message names the other city, its
+host and directory, and the fix: rename the rig in one city, attach one city to
+a store of its own, or stop the other city. A city that crashed stops counting
+ten minutes after its last refresh, at the time the message shows. `gc doctor`
+reports the same thing as its `shared-bead-store` check. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
+
 ## `gc bd` Refuses a Command on a Split City
 
 On a split city, `gc bd` forwards only the commands and flags it has vetted,
@@ -720,6 +733,17 @@ BEADS_DOLT_POOL_WRITE_TIMEOUT=90s
 These values also reach the `bd` commands and agent sessions that inherit the
 supervisor's environment, where they take precedence over the per-workspace
 `.beads/` settings.
+
+For a Beads Cloud (`bd connect`) store, the service file also carries the
+inputs `gc`'s in-process client and `bd` read from the environment, each only
+when it is set in the shell that regenerates the file:
+`BEADS_CREDENTIALS_FILE` (made absolute), `BEADS_HTTP_TOKEN_COMMAND`,
+`BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE`, and `HTTP_PROXY`,
+`HTTPS_PROXY` and `NO_PROXY` in upper and lower case. The raw
+`BEADS_HTTP_TOKEN` is never written unless you name it in
+`GC_SUPERVISOR_ENV`. A proxy set this way applies to all of the supervisor's
+outbound HTTP, not only the bead store, and it stays in the service file until
+the file is regenerated from a shell without it.
 
 Apply the change by regenerating the service file:
 
@@ -1168,6 +1192,28 @@ check the free space first:
 ```bash
 git -C "$ARCHIVE" -c pack.windowMemory=64m -c pack.threads=1 gc
 ```
+
+### Leftover export temp files
+
+Each run writes its work files into one scratch directory,
+`<archive>/.jsonl-export.tmp.XXXXXX`, and removes it when the run exits,
+including on `TERM`, `INT` and `HUP`. A run that is killed outright (`SIGKILL`,
+a power loss) leaves the directory behind, and the next run removes any such
+directory older than 60 minutes. A directory that holds a path Git tracks is
+kept whole, and the run prints one line naming it. Older versions wrote their
+temp files inside each scope directory; the next run also deletes any
+untracked `*/export.jsonl.tmp.*`, `*/issues.jsonl.tmp.*` and
+`*/.~export.jsonl.tmp.*` it finds in a scope directory (never inside a
+`.jsonl-export.tmp.*` run directory). If an old snapshot already committed such a
+file, remove it by hand:
+
+```bash
+git -C <archive> rm --ignore-unmatch -- '*/export.jsonl.tmp.*' '*/issues.jsonl.tmp.*' '*/.~export.jsonl.tmp.*'
+git -C <archive> commit -m "remove committed export temp files"
+```
+
+This removes the files from the current snapshot only. Earlier commits, and any
+remote the archive was already pushed to, still contain them.
 
 ### Enabling off-box backup
 

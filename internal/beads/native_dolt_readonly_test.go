@@ -59,6 +59,7 @@ var nativeStoreMethodKinds = map[string]nativeStoreMethodKind{
 	"GetExactBatch":  nativeStoreRead,
 	"DepListBatch":   nativeStoreRead,
 	"List":           nativeStoreRead,
+	"ListFullScan":   nativeStoreRead,
 	"ListOpen":       nativeStoreRead,
 	"Ready":          nativeStoreRead,
 	"ReadyOrdered":   nativeStoreRead,

@@ -161,6 +161,11 @@ or rigs pointing at a shared/external Dolt cluster. Add
 `--adopt-unverified` if you need to record the endpoint before the
 target is reachable.
 
+A database another live city already uses as the same rig, or as its
+city store, is one store for two cities, and they take each other's
+work: `gc start` refuses the city while that lasts. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
+
 ### Inspect current state
 
 ```bash

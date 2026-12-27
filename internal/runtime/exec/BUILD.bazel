@@ -19,6 +19,7 @@ go_library(
         "seams.go",
         "server.go",
         "startup_ladder.go",
+        "wire_env.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/runtime/exec",
     visibility = ["//:__subpackages__"],
@@ -70,6 +71,7 @@ go_test(
         "startup_ladder_test.go",
         "testenv_import_test.go",
         "v2_conformance_test.go",
+        "wire_env_test.go",
     ],
     embed = [":exec"],
     deps = [
