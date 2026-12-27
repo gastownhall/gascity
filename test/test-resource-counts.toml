@@ -2203,6 +2203,18 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/beads/library_backend_delegated_auth_integration_test.go"
+resource = "fixed_sleep"
+calls = 2
+tagged = true
+
+[[count]]
+path = "internal/beads/library_backend_delegated_auth_integration_test.go"
+resource = "subprocess"
+calls = 6
+tagged = true
+
+[[count]]
 path = "internal/beads/native_dolt_store_claim_role_test.go"
 resource = "fixed_sleep"
 calls = 1
