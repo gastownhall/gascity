@@ -56,6 +56,7 @@ func TestNestedHookRunKeepsTheEarlierDeadline(t *testing.T) {
 	t.Cleanup(func() { hookRunExecutable = originalExecutable })
 	hookRunExecutable = func() (string, error) { return exe, nil }
 	deadlineLine := regexp.MustCompile(`(?m)^` + hookDeadlineEnv + `=(.*)$`)
+	storeDeadlineLine := regexp.MustCompile(`(?m)^` + beads.StoreOpenDeadlineEnv + `=(.*)$`)
 
 	for _, tc := range []struct {
 		name          string
@@ -83,6 +84,10 @@ func TestNestedHookRunKeepsTheEarlierDeadline(t *testing.T) {
 				t.Fatalf("child env carries %d %s entries, want 1:\n%s", len(lines), hookDeadlineEnv, stdout.String())
 			}
 			got := strings.TrimSpace(lines[0][1])
+			storeLines := storeDeadlineLine.FindAllStringSubmatch(stdout.String(), -1)
+			if len(storeLines) != 1 || strings.TrimSpace(storeLines[0][1]) != got {
+				t.Fatalf("child env %s entries = %q, want exactly one equal to %s=%s", beads.StoreOpenDeadlineEnv, storeLines, hookDeadlineEnv, got)
+			}
 			if tc.wantInherited {
 				if got != inherited {
 					t.Fatalf("%s = %s, want the inherited %s", hookDeadlineEnv, got, inherited)

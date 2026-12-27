@@ -143,11 +143,18 @@ func (g *libraryOpenRetryGateState) refusedAgain(key string, now time.Time) {
 	g.cooldown[key] = now.Add(libraryOpenRetryCooldown)
 }
 
-// coolingDown reports whether any store is cooling down, so a first-try
-// success pays for no key lookup in the common case.
-func (g *libraryOpenRetryGateState) coolingDown() bool {
+// coolingDown reports whether any store is cooling down at now, so a
+// first-try success pays for no key lookup in the common case. It prunes the
+// cooldowns that have ended, so a store that refused once does not cost every
+// later open a key lookup.
+func (g *libraryOpenRetryGateState) coolingDown(now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	for key, until := range g.cooldown {
+		if !now.Before(until) {
+			delete(g.cooldown, key)
+		}
+	}
 	return len(g.cooldown) > 0
 }
 
@@ -223,7 +230,7 @@ func (opts StoreOpenOptions) openLibraryExtensionNative(ctx context.Context, bac
 	start := libraryOpenRetryNow()
 	store, err = opts.openNativeStore(ctx)
 	if err == nil {
-		if libraryOpenRetryGate.coolingDown() {
+		if libraryOpenRetryGate.coolingDown(libraryOpenRetryNow()) {
 			libraryOpenRetryGate.opened(libraryOpenRetryKey(opts.ScopeRoot))
 		}
 		return store, "", nil
@@ -236,14 +243,18 @@ func (opts StoreOpenOptions) openLibraryExtensionNative(ctx context.Context, bac
 	attempt := now.Sub(start)
 	wait := libraryOpenRetryWait(prob)
 	end := now.Add(wait + attempt)
+	retry := fmt.Sprintf("a retry after %s", wait.Round(time.Millisecond))
+	if prob.RetryAfter > 0 {
+		retry += fmt.Sprintf(" (the server's Retry-After is %s)", prob.RetryAfter)
+	}
 	if end.Sub(start) > libraryOpenRetryBudget {
-		return nil, fmt.Sprintf("not retried: a retry after %s would end past the %s open budget", wait.Round(time.Millisecond), libraryOpenRetryBudget), err
+		return nil, fmt.Sprintf("not retried: %s would end past the %s open budget", retry, libraryOpenRetryBudget), err
 	}
 	if deadline, ok := ctx.Deadline(); ok && end.After(deadline) {
-		return nil, fmt.Sprintf("not retried: a retry after %s would end past the caller's deadline", wait.Round(time.Millisecond)), err
+		return nil, fmt.Sprintf("not retried: %s would end past the caller's deadline", retry), err
 	}
 	if deadline, ok := processOpenDeadline(now); ok && end.After(deadline) {
-		return nil, fmt.Sprintf("not retried: a retry after %s would end past this process's deadline", wait.Round(time.Millisecond)), err
+		return nil, fmt.Sprintf("not retried: %s would end past this process's deadline", retry), err
 	}
 	key := libraryOpenRetryKey(opts.ScopeRoot)
 	release, refusal := libraryOpenRetryGate.reserve(key, now)

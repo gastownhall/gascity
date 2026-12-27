@@ -1697,9 +1697,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Retry-After when that is longer, but only when that attempt, taking as long
   as the first, would end within 15s of the open's start, inside the caller's
   deadline, and inside the deadline `gc hook run` or an order's condition
-  check hands its command (`GC_STORE_OPEN_DEADLINE`). A process makes one such attempt at a time, and
-  after one is refused again it makes none for that store for 30s. A 4xx, any
-  other error, and a local Dolt open are not retried.
+  check hands its command (`GC_STORE_OPEN_DEADLINE`). A process makes one
+  such attempt at a time, and after one is refused again it makes none for
+  that store for 30s. A 4xx, any other error, and a local Dolt open are not
+  retried.
 
 - **gc commands on a split city no longer each re-read the whole work store
   when the controller's containment lease is unavailable.** A one-shot command

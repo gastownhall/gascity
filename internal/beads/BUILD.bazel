@@ -385,6 +385,7 @@ go_test(
         "//internal/events",
         "//internal/execenv",
         "//internal/fsys",
+        "//internal/nudgepoller",
         "//internal/platform/filelock",
         "//internal/rollout/gate",
         "//internal/runproj",

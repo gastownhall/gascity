@@ -9,12 +9,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/nudgepoller"
 	bdhttp "github.com/steveyegge/beads/backend/http"
 )
 
@@ -155,11 +158,19 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// libraryBackendScopeAt writes a library-backend scope whose target names url.
+// libraryBackendScopeAt writes a library-backend scope whose target names url
+// and project proj-1.
 func libraryBackendScopeAt(t *testing.T, url string) string {
 	t.Helper()
+	return libraryBackendScopeFor(t, url, "proj-1")
+}
+
+// libraryBackendScopeFor writes a library-backend scope whose target names url
+// and project.
+func libraryBackendScopeFor(t *testing.T, url, project string) string {
+	t.Helper()
 	scope := libraryBackendScopeFixture(t)
-	target := fmt.Sprintf(`{"url":%q,"expect_project_id":"proj-1","api":"v0"}`, url)
+	target := fmt.Sprintf(`{"url":%q,"expect_project_id":%q,"api":"v0"}`, url, project)
 	if err := os.WriteFile(filepath.Join(scope, ".beads", "http_target.json"), []byte(target), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +317,7 @@ func TestLibraryBackendOpenHonoursRetryAfterOrGivesUp(t *testing.T) {
 				t.Fatalf("backoff sleeps = %v, want %v", clock.Sleeps(), tc.wantSleeps)
 			}
 			if tc.wantSleeps == nil {
-				if calls() != 1 || err == nil || !strings.Contains(err.Error(), "a retry after 14s would end past") {
+				if calls() != 1 || err == nil || !strings.Contains(err.Error(), "a retry after 14s (the server's Retry-After is 14s) would end past the 15s open budget") {
 					t.Fatalf("calls = %d, err = %v; want 1 call and a give-up naming the 14s wait", calls(), err)
 				}
 				return
@@ -477,6 +488,7 @@ func TestLibraryBackendOpenCoolsDownAStoreThatRefusedTheRetry(t *testing.T) {
 	scope := libraryBackendScopeAt(t, "https://a.example.test")
 	sibling := libraryBackendScopeAt(t, "https://a.example.test")
 	other := libraryBackendScopeAt(t, "https://b.example.test")
+	otherProject := libraryBackendScopeFor(t, "https://a.example.test", "proj-2")
 	refusing := func() (func() (Store, error), func() int) {
 		return scriptedOpener(clock, time.Second, nil, unavailable(), unavailable())
 	}
@@ -492,9 +504,11 @@ func TestLibraryBackendOpenCoolsDownAStoreThatRefusedTheRetry(t *testing.T) {
 			t.Fatalf("%s in cooldown: calls = %d, err = %v; want 1 call and a cooldown note", name, calls(), err)
 		}
 	}
-	open, calls = refusing()
-	if _, _ = openScope(context.Background(), t, other, nil, open); calls() != 2 {
-		t.Fatalf("another store: calls = %d, want its own retry", calls())
+	for name, s := range map[string]string{"another server": other, "another project on the server": otherProject} {
+		open, calls = refusing()
+		if _, _ = openScope(context.Background(), t, s, nil, open); calls() != 2 {
+			t.Fatalf("%s: calls = %d, want its own retry", name, calls())
+		}
 	}
 
 	clock.Advance(libraryOpenRetryCooldown)
@@ -511,6 +525,33 @@ func TestLibraryBackendOpenCoolsDownAStoreThatRefusedTheRetry(t *testing.T) {
 	open, calls = refusing()
 	if _, _ = openScope(context.Background(), t, scope, nil, open); calls() != 2 {
 		t.Fatalf("after a success: calls = %d, want the retry back", calls())
+	}
+}
+
+// An ended cooldown is pruned the next time the gate is asked, so it costs
+// later opens nothing.
+func TestLibraryOpenRetryGatePrunesEndedCooldowns(t *testing.T) {
+	installRetryClock(t, noJitter)
+	gate := &libraryOpenRetryGateState{}
+	start := time.Now()
+	gate.refusedAgain("store", start)
+	if !gate.coolingDown(start.Add(libraryOpenRetryCooldown - time.Nanosecond)) {
+		t.Fatal("coolingDown = false inside the cooldown")
+	}
+	if gate.coolingDown(start.Add(libraryOpenRetryCooldown)) || len(gate.cooldown) != 0 {
+		t.Fatalf("coolingDown after the cooldown left %v, want it pruned", gate.cooldown)
+	}
+}
+
+// The process deadline's name is the one the detached-process scrubs drop:
+// a long-lived process started from inside a hook must not inherit it.
+func TestStoreOpenDeadlineIsScrubbedFromDetachedProcesses(t *testing.T) {
+	if !slices.Contains(execenv.SessionScopedEnvKeys, StoreOpenDeadlineEnv) {
+		t.Fatalf("execenv.SessionScopedEnvKeys lacks %s", StoreOpenDeadlineEnv)
+	}
+	entry := StoreOpenDeadlineEnvEntry(time.Now())
+	if got := nudgepoller.ChildEnv([]string{entry}); len(got) != 0 {
+		t.Fatalf("nudgepoller.ChildEnv kept %q", got)
 	}
 }
 
