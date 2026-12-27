@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -76,14 +77,29 @@ func (c *bdSchemaDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult 
 	linked := bdSchemaCursors(proxyendpoint.Cursors{Main: main, Ignored: ignored})
 	report := collectBdSchemaReport(c.city(ctx.CityPath, c.cfg), scopes, c.deps)
 	var unreadable []string
+	handshake := 0
 	for _, u := range report.unreadable {
-		unreadable = append(unreadable, fmt.Sprintf("%s: not checked: %v", u.label, u.err))
+		detail := fmt.Sprintf("%s: not checked: %v", u.label, u.err)
+		if errors.Is(u.err, proxyendpoint.ErrDataAuthRequired) {
+			// gc cannot read this database, but the pinned bd can: a read
+			// command warns when it reads through a pending migration.
+			handshake++
+			detail += fmt.Sprintf("; check it with `%s`, which warns when the database needs a migration", bdSchemaGap{scope: u.scope}.scopeBdCommand(c.deps.binary(ctx.CityPath, u.scope.root), "list"))
+		}
+		unreadable = append(unreadable, detail)
 	}
 	checked := len(scopes) - len(report.unreadable)
 	switch {
-	case len(report.gaps) > 0:
+	case len(report.notices) == 0 && handshake > 0:
+		// A database behind a proxy that serves only bd's own handshake is
+		// the default local city's: not knowing its schema is not OK.
 		r.Status = doctor.StatusWarning
-		r.Message = fmt.Sprintf("%d bd database(s) not at %s, the schema of the beads library linked into gc", len(report.gaps), linked)
+		r.Message = fmt.Sprintf("%d bd database(s) behind a bd proxy that serves only bd's own handshake could not be checked by gc", handshake)
+		r.Details = unreadable
+		r.FixHint = "run the bd command each detail names: the pinned bd reads the database and says whether it needs a migration, and with what steps"
+	case len(report.notices) > 0:
+		r.Status = doctor.StatusWarning
+		r.Message = fmt.Sprintf("%d bd database(s) not at %s, the schema of the beads library linked into gc, or flagged by the pinned bd", len(report.notices), linked)
 		r.Details = append(append([]string{}, report.notices...), unreadable...)
 		r.FixHint = "once every client of a database is ready, an operator migrates it with the command its detail names, then reruns this check, which reads both migration lanes (see \"Upgrading an Existing City\" in the docs)"
 	case checked == 0:

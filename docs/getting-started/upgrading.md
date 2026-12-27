@@ -148,37 +148,55 @@ whose schema differs from the one built into `gc`, with the command that
 migrates it:
 
 ```text
-gc start: warning: bd schema: rig "my-project" database "mp" on 127.0.0.1:3307 is at schema v53/11 (main/ignored migration lanes), behind v66/26, the schema of the beads library linked into gc (the pinned bd reports "bd version 1.3.4"). … an operator migrates it with a bd at that schema: cd /home/me/my-project && BEADS_DIR=/home/me/my-project/.beads bd migrate schema (from a shell with no BEADS_DOLT_* variables set)
+gc start: warning: bd schema: rig "my-project" database "mp" on 127.0.0.1:3307 is at schema v53/11 (main/ignored migration lanes), behind v66/26, the schema of the beads library linked into gc (the pinned bd reports "bd version 1.3.4"). … an operator migrates it with a bd at that schema: run `cd /home/me/my-project && BEADS_DIR=/home/me/my-project/.beads bd migrate schema` (from a shell with none of BEADS_DOLT_SERVER_HOST, BEADS_DOLT_SERVER_PORT, BEADS_DOLT_SERVER_SOCKET, BEADS_DOLT_SHARED_SERVER, BD_DOLT_SHARED_SERVER set), once, from one workspace. …
 ```
 
 The command is the pinned `bd` itself, run in the scope's directory with
-`BEADS_DIR` set to it. Run it from a shell with no `BEADS_DOLT_*` variables
-set, or `bd` may reach another server.
+`BEADS_DIR` set to it. Run it from a shell with none of the variables the
+line names set, or `bd` may reach another server. If the Dolt server needs a
+password, export it as `BEADS_DOLT_PASSWORD` first: plain `bd` in a rig's
+directory does not read the city's `.beads/.env`.
 
-A database `bd` serves through its own proxy, the default for a new city, is
-read only while that proxy is running; Gas City never starts one to check.
-When it cannot read such a database, `gc doctor` names it and says why. For
-such a database `bd` refuses a plain `bd migrate schema`, because migrating
-changes the schema under every program connected to the proxy, Gas City's
-own included. A database with a Dolt remote also takes only a forced
-migration, from one clone. For both, the line gives `bd`'s steps in order:
+The steps depend on how the database is served, and follow the Beads upgrade
+guide:
 
-1. Stop every client of the database (`gc stop`).
-2. If the database has a Dolt remote, run `bd list` first. If it prints a
-   stop (adopt, pull first, or forked schema), follow it instead of forcing.
-3. In the scope, on one clone per remote, run `bd migrate schema --force`.
-4. If the database has a Dolt remote, publish the migrated schema with
-   `bd dolt push`, so the other clones see it. Behind a proxy, run it from a
-   workspace with direct access to the database: the proxied workspace
-   refuses it.
-5. Restart the clients (`gc start`).
+- **Server mode, no Dolt remote:** run `bd migrate schema` once, from one
+  workspace. Leave the city running: `gc stop` would stop the Dolt server the
+  command needs.
+- **Server mode with a Dolt remote:** migrate from exactly one machine. Run
+  `bd migrate schema` there first; a read such as `bd list` does not show
+  the remote-migrate stops in server mode. If it prints an adopt, pull-first
+  or forked-schema stop, follow that stop instead of forcing (an adopt stop
+  means another clone already migrated the remote). If it refuses and names
+  `--force` for the designated migrator, run `bd migrate schema --force`.
+  Then publish with `bd dolt push`. Every other clone of that remote does not
+  migrate: after the push, it runs `bd dolt pull` with the `bd` release that
+  created the database, then uses the new `bd`.
+- **Behind `bd`'s own proxy** (the default for a new city), where `bd`
+  refuses a plain `bd migrate schema` because migrating changes the schema
+  under every program connected to the proxy, Gas City's own included:
+  1. Stop every client of the workspace (`gc stop`).
+  2. If the database has a Dolt remote, run `bd list` first. If it prints a
+     stop (adopt, pull first, or forked schema), follow it instead of forcing.
+  3. In the workspace (with a Dolt remote, on one clone of that remote only),
+     run `bd migrate schema --force`.
+  4. Restart the clients (`gc start`).
+  5. If the database has a Dolt remote, publish with `bd dolt push` from a
+     workspace with direct access to the database: the proxied workspace
+     refuses it. Every other clone of that remote does not migrate; it pulls
+     the migrated database on the server host.
+- **Owned by a team server:** the server's operator upgrades the database;
+  the line names no client step.
 
-A database a team server owns is migrated by upgrading that server, so the
-line names no command for it.
-
-If `bd` itself refuses to open a database until you consent to migrating it,
+Gas City reads a database behind `bd`'s proxy only while that proxy is
+running, and never starts one to check. When the proxy serves only `bd`'s
+own handshake, Gas City cannot read it at all: `gc start`, `gc reload` and
+`gc doctor` then name it from the warning `bd` printed when Gas City's own
+readiness check read through the pending migration, and until that check has
+run, `gc doctor` warns and names the `bd list` command that shows it. When `bd` refuses to open a database instead,
 the failure Gas City reports keeps `bd`'s message and adds the same
-`bd schema:` line with the steps to take.
+`bd schema:` line with the steps; when `bd`'s message is an adopt, pull-first
+or forked-schema stop, follow that stop.
 
 ### Migrate both lanes
 

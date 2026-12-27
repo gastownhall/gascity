@@ -132,10 +132,8 @@ func TestBdSchemaGapFromReportKeepsASocketEndpoint(t *testing.T) {
 // TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand pins the operator's
 // line: it names the scope, the database and its server, both schemas, what
 // the pinned bd reports, why gc leaves the database alone, and the exact
-// command an operator runs. Where gc bd forwards `migrate` the command is gc
-// the pinned bd itself (never gc bd), run from the scope directory with
-// BEADS_DIR pinned, quoted for the shell, in a single-store and a split city
-// alike. An ahead database gets the other remedy, and a city that opted
+// command an operator runs: the pinned bd itself (never gc bd), run from the
+// scope directory with BEADS_DIR pinned, quoted for the shell. An ahead database gets the other remedy, and a city that opted
 // in to beads.allow_schema_behind_migrate is told its own setting consents.
 func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 	linked := linkedCursorsForTest()
@@ -148,7 +146,7 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 		direction: beads.ProxiedSkewDirBehind,
 	}
 	single := bdSchemaCity{path: "/srv/my-city"}
-	const shellNote = " (from a shell with no BEADS_DOLT_* variables set)"
+	shellNote := " " + bdShellNote()
 	observed := fmt.Sprintf("v%d/%d", linked.Main-5, linked.Ignored-4)
 	want := fmt.Sprintf("v%d/%d", linked.Main, linked.Ignored)
 
@@ -159,7 +157,7 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 			"behind " + want + ", the schema of the beads library linked into gc",
 			`the pinned bd reports "bd version 1.3.4 (abc123def456)"`,
 			"gc migrates a database only while bootstrapping it",
-			"Once every client of this database runs a bd that knows " + want + ", an operator migrates it with a bd at that schema: cd /srv/my-project && BEADS_DIR=/srv/my-project/.beads /opt/beads/bd migrate schema" + shellNote,
+			"Once every client of this database runs a bd that knows " + want + ", an operator migrates it with a bd at that schema: run `cd /srv/my-project && BEADS_DIR=/srv/my-project/.beads /opt/beads/bd migrate schema`" + shellNote + ", once, from one workspace.",
 		} {
 			if !strings.Contains(got, part) {
 				t.Fatalf("notice missing %q:\n%s", part, got)
@@ -173,7 +171,7 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 		cityGap := rigGap
 		cityGap.scope = bdSchemaScope{label: "city", root: "/srv/my-city"}
 		got := cityGap.notice(single, "", "")
-		if !strings.HasSuffix(got, "an operator migrates it with a bd at that schema: cd /srv/my-city && BEADS_DIR=/srv/my-city/.beads bd migrate schema"+shellNote) {
+		if !strings.Contains(got, "an operator migrates it with a bd at that schema: run `cd /srv/my-city && BEADS_DIR=/srv/my-city/.beads bd migrate schema`"+shellNote+", once, from one workspace.") {
 			t.Fatalf("expected bd run in the city's directory:\n%s", got)
 		}
 		if strings.Contains(got, "pinned bd reports") {
@@ -184,7 +182,7 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 		spaced := rigGap
 		spaced.scope.root = "/srv/my project"
 		got := spaced.notice(single, "/opt/my bd/bd", "")
-		if !strings.Contains(got, "cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads '/opt/my bd/bd' migrate schema"+shellNote) {
+		if !strings.Contains(got, "`cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads '/opt/my bd/bd' migrate schema`"+shellNote) {
 			t.Fatalf("the command is not the pinned bd with BEADS_DIR pinned, quoted for the shell:\n%s", got)
 		}
 	})
@@ -192,8 +190,8 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 		remote := rigGap
 		remote.hasRemote = true
 		got := remote.notice(single, "/opt/beads/bd", "")
-		if !strings.Contains(got, "--force") || !strings.Contains(got, "bd dolt push") {
-			t.Fatalf("a remote-backed database's notice must say what bd will ask:\n%s", got)
+		if !strings.Contains(got, "migrate schema --force") || !strings.Contains(got, "bd dolt push") || strings.Contains(got, "gc stop") {
+			t.Fatalf("a remote-backed database's notice must give bd's designated-migrator steps, without stopping the city:\n%s", got)
 		}
 	})
 	t.Run("behind within the series, city opted in to schema-behind migration", func(t *testing.T) {
@@ -215,7 +213,7 @@ func TestBdSchemaGapNoticeNamesTheGapAndTheOperatorCommand(t *testing.T) {
 		}
 		for _, part := range []string{
 			"never migrates a database across a beads series",
-			"an operator migrates it with a bd at that schema: cd /srv/my-project && BEADS_DIR=/srv/my-project/.beads /opt/beads/bd migrate schema",
+			"an operator migrates it with a bd at that schema: run `cd /srv/my-project && BEADS_DIR=/srv/my-project/.beads /opt/beads/bd migrate schema`",
 		} {
 			if !strings.Contains(got, part) {
 				t.Fatalf("notice missing %q:\n%s", part, got)
@@ -279,10 +277,9 @@ func TestBdSchemaGapNoticeCautionsThatAMigratorMovesBothLanes(t *testing.T) {
 
 // TestBdSchemaGapNoticeNamesTheConfiguredMigrateCommand pins [beads]
 // migrate_command: when it is set, every behind notice names it, rendered
-// for that database, in place of gc's default command, followed by the note to run it with no other
-// BEADS_DOLT_* variables set (it runs bd itself, which takes them over the
-// scope's own). A
-// template that fails to render (load validation keeps one from getting
+// for that database, in place of gc's default command, followed by the note to
+// run it with no server-selection variable set (it runs bd itself, which
+// takes them over the scope's own). A template that fails to render (load validation keeps one from getting
 // here) falls back to the default command and says why, rather than printing
 // nothing an operator can run.
 func TestBdSchemaGapNoticeNamesTheConfiguredMigrateCommand(t *testing.T) {
@@ -299,13 +296,13 @@ func TestBdSchemaGapNoticeNamesTheConfiguredMigrateCommand(t *testing.T) {
 		linked:    linked,
 		direction: beads.ProxiedSkewDirBehind,
 	}
-	const shellNote = " (from a shell with no other BEADS_DOLT_* variables set)"
+	shellNote := " " + bdShellNote()
 	wantRig := "cd '/srv/my project' && BEADS_DIR='/srv/my project/.beads' BEADS_DOLT_SERVER_HOST=127.0.0.1 BEADS_DOLT_SERVER_PORT=3307 " +
 		"/opt/migrator/bd migrate schema # /srv/my-city my-project mp  /opt/beads/bd"
 
 	t.Run("rig of a single-store city", func(t *testing.T) {
 		got := rigGap.notice(bdSchemaCity{path: "/srv/my-city", migrateCommand: tmpl}, "/opt/beads/bd", "")
-		if !strings.HasSuffix(got, "an operator migrates it with a bd at that schema: "+wantRig+shellNote) {
+		if !strings.Contains(got, "an operator migrates it with a bd at that schema: run `"+wantRig+"`"+shellNote+", once, from one workspace.") {
 			t.Fatalf("notice does not end with the configured command rendered for the rig:\n%s", got)
 		}
 		if strings.Contains(got, "BEADS_DIR='/srv/my project'/.beads") {
@@ -319,13 +316,13 @@ func TestBdSchemaGapNoticeNamesTheConfiguredMigrateCommand(t *testing.T) {
 		got := cityGap.notice(bdSchemaCity{path: "/srv/my-city", migrateCommand: tmpl}, "", "")
 		want := "cd /srv/my-city && BEADS_DIR=/srv/my-city/.beads BEADS_DOLT_SERVER_HOST= BEADS_DOLT_SERVER_PORT= " +
 			"/opt/migrator/bd migrate schema # /srv/my-city  mp /run/dolt.sock bd"
-		if !strings.HasSuffix(got, ": "+want+shellNote) {
+		if !strings.Contains(got, ": run `"+want+"`"+shellNote) {
 			t.Fatalf("notice does not end with the configured command rendered for the city:\n%s", got)
 		}
 	})
 	t.Run("opted in to behind migrate", func(t *testing.T) {
 		got := rigGap.notice(bdSchemaCity{path: "/srv/my-city", allowBehind: true, migrateCommand: tmpl}, "/opt/beads/bd", "")
-		if !strings.Contains(got, "To migrate it first") || !strings.HasSuffix(got, ": "+wantRig+shellNote) {
+		if !strings.Contains(got, "To migrate it first") || !strings.Contains(got, ": run `"+wantRig+"`"+shellNote) {
 			t.Fatalf("an opted-in city's notice does not name the configured command:\n%s", got)
 		}
 	})
@@ -333,13 +330,13 @@ func TestBdSchemaGapNoticeNamesTheConfiguredMigrateCommand(t *testing.T) {
 		remote := rigGap
 		remote.hasRemote = true
 		got := remote.notice(bdSchemaCity{path: "/srv/my-city", migrateCommand: tmpl}, "/opt/beads/bd", "")
-		if !strings.Contains(got, "3. in the scope, on one clone per remote, run "+wantRig+shellNote+"; 4. publish the migrated schema with `cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads /opt/beads/bd dolt push`, so the other clones see it; 5. restart") {
-			t.Fatalf("a remote-backed database's notice must put the configured command in bd's forced steps:\n%s", got)
+		if !strings.Contains(got, "1. run `"+wantRig+"`"+shellNote+" there first") || !strings.Contains(got, "3. publish with `cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads /opt/beads/bd dolt push`") {
+			t.Fatalf("a remote-backed database's notice must put the configured command in bd's designated-migrator steps:\n%s", got)
 		}
 	})
 	t.Run("template that fails to render", func(t *testing.T) {
 		got := rigGap.notice(bdSchemaCity{path: "/srv/my-city", migrateCommand: "bd {{.Nope}}"}, "/opt/beads/bd", "")
-		if !strings.Contains(got, "cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads /opt/beads/bd migrate schema (from a shell with no BEADS_DOLT_* variables set) (beads.migrate_command did not render:") {
+		if !strings.Contains(got, "run `cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads /opt/beads/bd migrate schema (beads.migrate_command did not render:") {
 			t.Fatalf("a failed render must fall back to the default command and say why:\n%s", got)
 		}
 	})
@@ -373,7 +370,7 @@ func TestNewBdSchemaCityCarriesTheConfiguredMigrateCommand(t *testing.T) {
 		t.Fatalf("a city whose config did not load got migrate command %q", got.migrateCommand)
 	}
 	report := collectBdSchemaReport(city, []bdSchemaScope{{label: "city", root: cityPath}}, deps)
-	if len(report.notices) != 1 || !strings.HasSuffix(report.notices[0], ": /opt/migrator/bd --db hq migrate schema (from a shell with no other BEADS_DOLT_* variables set)") {
+	if len(report.notices) != 1 || !strings.Contains(report.notices[0], ": run `/opt/migrator/bd --db hq migrate schema` "+bdShellNote()) {
 		t.Fatalf("notices = %q, want the configured command rendered for hq", report.notices)
 	}
 }

@@ -1,0 +1,444 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
+)
+
+// What the pinned bd says about a database's schema, read from its own
+// output. gc's cursor read (bd_schema_gap.go) cannot see every database: a
+// proxy that serves only bd's handshake is closed to it, and the pinned bd can
+// know a newer schema than the beads library linked into gc. bd says so
+// itself, on stderr: a read-only open warns and carries on (a provider-owned
+// scope's `bd ping`, which exits 0), and a write or a migrate refuses. gc
+// recognizes those messages here, in one table, and turns each into the
+// scope's remedy, keeping bd's own text beside it so the two cannot drift.
+
+// bdSchemaRefusalKind is what bd's message asks of an operator.
+type bdSchemaRefusalKind int
+
+const (
+	// bdRefusalNone is output that says nothing about a pending migration.
+	bdRefusalNone bdSchemaRefusalKind = iota
+	// bdRefusalMigrate is a migration bd applies only with explicit
+	// consent: bd's consent gate (MigrateConsentError), a schema-behind read
+	// refusal, and the proxied front door's refusal of the bare
+	// `bd migrate schema`.
+	bdRefusalMigrate
+	// bdRefusalShared is the shared-store gate's no-remote arm: a migration
+	// bd applies only with explicit consent, on a database bd has found to
+	// have no Dolt remote.
+	bdRefusalShared
+	// bdRefusalRemote is the remote-migrate gate's plain stop for a database
+	// with a Dolt remote: one designated clone migrates and publishes.
+	bdRefusalRemote
+	// bdRefusalStop is a remote-migrate gate stop that must not be answered
+	// with a migration: adopt, lossless adopt, forked schema, or a clone
+	// behind its remote in data. bd's own text is the remedy.
+	bdRefusalStop
+	// bdRefusalServerOwned is a database whose schema a team or gateway
+	// server owns: bd never migrates it, and no client step applies.
+	bdRefusalServerOwned
+)
+
+// bdSchemaRefusalMarker is one bd message: every fragment in all appears in
+// it. The fragments are bd's own text, rendered by the linked library's
+// exported error types in the tests (beads.MigrateConsentError,
+// beads.RemoteMigrateGateError) wherever it exports them.
+type bdSchemaRefusalMarker struct {
+	all  []string
+	kind bdSchemaRefusalKind
+}
+
+// bdSchemaRefusalMarkers is gc's one list of bd's schema-migration messages,
+// first match wins: the stops before the plain remote stop whose first line
+// a data-behind stop shares. gc-beads-bd.sh matches the remote-gate lines of
+// it on its bootstrap path (TestGcBeadsBdRemoteGatePatternsAreGcMarkers pins
+// that list to this one). A schema-skew error ("binary knows up to", a
+// database ahead of bd) matches none of them.
+var bdSchemaRefusalMarkers = []bdSchemaRefusalMarker{
+	// RemoteMigrateGateError's data-behind body and note.
+	{all: []string{"This clone is BEHIND the remote"}, kind: bdRefusalStop},
+	{all: []string{"this clone is behind the remote in data commits"}, kind: bdRefusalStop},
+	// RemoteMigrateGateError's adopt, adopt-ff and fork-skew decisions.
+	{all: []string{"refusing to migrate a remote-backed database"}, kind: bdRefusalStop},
+	// SchemaBehindError's gateway arm, and the team-server front door.
+	{all: []string{"server owns this database's schema and bd never migrates it"}, kind: bdRefusalServerOwned},
+	{all: []string{"the team server owns the schema"}, kind: bdRefusalServerOwned},
+	// RemoteMigrateGateError's blunt remote-backed stop.
+	{all: []string{"refusing to auto-apply ", " to a remote-backed database"}, kind: bdRefusalRemote},
+	// RemoteMigrateGateError's shared-no-remote decision.
+	{all: []string{"refusing to auto-apply ", " to a shared server database"}, kind: bdRefusalShared},
+	// MigrateConsentError (Error and UserMessage).
+	{all: []string{"bd no longer migrates a database without explicit consent"}, kind: bdRefusalMigrate},
+	{all: []string{"bd no longer upgrades a database automatically"}, kind: bdRefusalMigrate},
+	// SchemaBehindError.
+	{all: []string{"bd does not migrate a database without explicit consent"}, kind: bdRefusalMigrate},
+	// The proxied front door's migrateSchemaRefusal (cmd/bd).
+	{all: []string{"migrate schema is not supported in proxied-server mode without --force"}, kind: bdRefusalMigrate},
+}
+
+// classifyBdSchemaOutput finds bd's schema-migration message in text: its
+// kind, and the line it starts on (-1 for none).
+func classifyBdSchemaOutput(text string) (bdSchemaRefusalKind, int) {
+	for _, marker := range bdSchemaRefusalMarkers {
+		matched := true
+		for _, fragment := range marker.all {
+			if !strings.Contains(text, fragment) {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		first := len(text)
+		for _, fragment := range marker.all {
+			if i := strings.Index(text, fragment); i < first {
+				first = i
+			}
+		}
+		return marker.kind, strings.Count(text[:first], "\n")
+	}
+	return bdRefusalNone, -1
+}
+
+// bdSchemaRefusal is what bd said about one scope's schema: the kind of
+// message and bd's own text, from the line it starts on.
+type bdSchemaRefusal struct {
+	kind bdSchemaRefusalKind
+	text string
+	// observed is when bd said it, zero for a message read from an error.
+	observed time.Time
+}
+
+// parseBdSchemaRefusal reads bd's schema-migration message out of output,
+// nil when there is none. The text is the line the message starts on; for a
+// stop it runs to the end of the output, because the remedy is bd's own,
+// printed under it, while for a migration gc's steps replace bd's.
+func parseBdSchemaRefusal(output string) *bdSchemaRefusal {
+	kind, line := classifyBdSchemaOutput(output)
+	if kind == bdRefusalNone {
+		return nil
+	}
+	lines := strings.Split(output, "\n")
+	text := lines[line]
+	if kind == bdRefusalStop {
+		text = strings.Join(lines[line:], "\n")
+	}
+	return &bdSchemaRefusal{kind: kind, text: strings.TrimSpace(text)}
+}
+
+// What the pinned bd last said about each scope's schema is kept per city in
+// bdSchemaObservedFile: provider-owned ops record it from bd's stderr
+// (noteBdSchemaOutput), in whichever process ran them (the supervisor, for a
+// city it runs), and the notices gc start, the boot lifecycle, gc reload and
+// gc doctor print read it back (observedBdSchemaRefusal). Reading it costs no
+// bd run: the op that wrote it ran anyway.
+
+// bdSchemaObservedFile is where a city keeps it, under its runtime directory.
+func bdSchemaObservedFile(cityPath string) string {
+	return filepath.Join(citylayout.RuntimeDataDir(cityPath), "bd-schema-observed.json")
+}
+
+// bdSchemaObservedEntry is one scope's record in bdSchemaObservedFile.
+type bdSchemaObservedEntry struct {
+	Kind     bdSchemaRefusalKind `json:"kind"`
+	Text     string              `json:"text"`
+	Observed time.Time           `json:"observed"`
+}
+
+// bdSchemaObservedMu serializes this process's read-modify-write of a city's
+// file; the write itself is atomic, so a reader in another process sees the
+// file whole.
+var bdSchemaObservedMu sync.Mutex
+
+func readBdSchemaObserved(cityPath string) map[string]bdSchemaObservedEntry {
+	entries := map[string]bdSchemaObservedEntry{}
+	data, err := os.ReadFile(bdSchemaObservedFile(cityPath))
+	if err != nil {
+		return entries
+	}
+	if json.Unmarshal(data, &entries) != nil {
+		return map[string]bdSchemaObservedEntry{}
+	}
+	return entries
+}
+
+// bdSchemaOpensDatabase are the provider-owned ops whose bd run opens the
+// scope's database (a `bd ping`), so output with no schema message from one
+// of them means bd no longer has anything to say about it.
+var bdSchemaOpensDatabase = map[string]bool{
+	"start": true, "ensure-ready": true, "health": true, "probe": true, "recover": true, "init": true,
+}
+
+// bdSchemaNow is the clock an observation is stamped with; swapped by tests.
+var bdSchemaNow = time.Now
+
+// noteBdSchemaOutput records what a provider-owned op's bd said on stderr
+// about scopeRoot's schema, and, when an op that opens the database says
+// nothing, that bd read it with nothing to say (an entry of kind
+// bdRefusalNone, stamped when that started). It writes the city's file only
+// when that changes what the file says. A city with no runtime directory yet
+// records nothing.
+func noteBdSchemaOutput(cityPath, scopeRoot, op, stderr string) {
+	refusal := parseBdSchemaRefusal(stderr)
+	if refusal == nil && !bdSchemaOpensDatabase[op] {
+		return
+	}
+	key := normalizePathForCompare(scopeRoot)
+	bdSchemaObservedMu.Lock()
+	defer bdSchemaObservedMu.Unlock()
+	entries := readBdSchemaObserved(cityPath)
+	old, had := entries[key]
+	switch {
+	case refusal != nil && had && old.Kind == refusal.kind && old.Text == refusal.text:
+		return
+	case refusal != nil:
+		entries[key] = bdSchemaObservedEntry{Kind: refusal.kind, Text: refusal.text, Observed: bdSchemaNow().UTC()}
+	case had && old.Kind == bdRefusalNone:
+		return
+	default:
+		entries[key] = bdSchemaObservedEntry{Kind: bdRefusalNone, Observed: bdSchemaNow().UTC()}
+	}
+	data, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(bdSchemaObservedFile(cityPath))
+	if _, err := os.Stat(dir); err != nil {
+		return
+	}
+	_ = fsys.WriteFileAtomic(fsys.OSFS{}, bdSchemaObservedFile(cityPath), data, 0o600) //nolint:errcheck // best-effort observation
+}
+
+// observedBdSchemaRefusal returns what the pinned bd last said about
+// scopeRoot's schema in cityPath: its message, nil when it said none, and
+// clean when its last open of the database said nothing about the schema.
+func observedBdSchemaRefusal(cityPath, scopeRoot string) (refusal *bdSchemaRefusal, clean bool) {
+	bdSchemaObservedMu.Lock()
+	defer bdSchemaObservedMu.Unlock()
+	entry, ok := readBdSchemaObserved(cityPath)[normalizePathForCompare(scopeRoot)]
+	switch {
+	case !ok:
+		return nil, false
+	case entry.Kind == bdRefusalNone:
+		return nil, true
+	default:
+		return &bdSchemaRefusal{kind: entry.Kind, text: entry.Text, observed: entry.Observed}, false
+	}
+}
+
+// notice is the operator's line for a scope whose schema bd itself flagged:
+// gc's scope-and-directory line with the remedy, then bd's message verbatim.
+func (r *bdSchemaRefusal) notice(city bdSchemaCity, scope bdSchemaScope, bdPath string) string {
+	when := ""
+	if !r.observed.IsZero() {
+		when = " at " + r.observed.Format(time.RFC3339)
+	}
+	line := bdSchemaRefusalLine(city, bdSchemaGap{scope: scope}, bdPath, r.kind) + " The pinned bd reported" + when + ": "
+	if !strings.Contains(r.text, "\n") {
+		return line + r.text
+	}
+	// A stop's remedy is bd's own multi-line body, kept as bd printed it.
+	return line + "\n    " + strings.ReplaceAll(r.text, "\n", "\n    ")
+}
+
+// bdSchemaRefusalLine is gc's line for a scope whose database bd flagged:
+// which scope and directory, and what to do for the kind of message, in the
+// steps the scope's topology takes (migrateInstruction). A stop gets no
+// migrate command, and a server-owned schema no client step.
+func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind bdSchemaRefusalKind) string {
+	scope := gap.scope
+	head := fmt.Sprintf("bd schema: %s database (scope directory %s)", scope.label, shellQuotePOSIXPath(scope.root))
+	switch {
+	case kind == bdRefusalServerOwned || scope.teamServer:
+		return head + " is behind the pinned bd's schema, and its server owns that schema: bd never migrates it, so there is no client-side step. The server's operator upgrades the database (`bts migrate` for a team server)."
+	case kind == bdRefusalStop:
+		return head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
+	}
+	if !scope.proxied {
+		switch {
+		case kind == bdRefusalRemote:
+			gap.hasRemote = true
+		case kind == bdRefusalMigrate && !gap.hasRemote:
+			gap.remoteUnknown = true
+		}
+	}
+	line := fmt.Sprintf("%s waits for an operator's migration: the pinned bd migrates a database only with explicit consent, and gc migrates only a database it is bootstrapping. Once every client of this database runs that bd, an operator migrates it, moving both lanes, main and ignored: %s.",
+		head, gap.migrateInstruction(city, bdPath))
+	if !scope.proxied {
+		line += gap.bdCredentialNote(city)
+	}
+	return line
+}
+
+// bdSchemaRefusalCityConfig loads the city's config for a remediation line,
+// nil when it cannot; swapped by tests.
+var bdSchemaRefusalCityConfig = func(cityPath string) *config.City {
+	cfg, _, err := config.LoadWithIncludesOptions(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), skipRevisionSnapshot)
+	if err != nil {
+		return nil
+	}
+	return cfg
+}
+
+// bdSchemaScopeForRoot resolves the scope at scopeRoot the way a notice names
+// it: its label, its rig, and its topology.
+func bdSchemaScopeForRoot(cityPath, scopeRoot string, cfg *config.City) bdSchemaScope {
+	scope := bdSchemaScope{label: "city", root: cityPath}
+	if !samePath(cityPath, scopeRoot) {
+		scope = bdSchemaScope{label: fmt.Sprintf("scope %q", scopeRoot), root: scopeRoot}
+		var rigs []config.Rig
+		if cfg != nil {
+			rigs = cfg.Rigs
+		}
+		if name, ok := rigNameForScopeDir(cityPath, scopeRoot, rigs); ok {
+			scope.label, scope.rig = fmt.Sprintf("rig %q", name), name
+		}
+	}
+	if proxied, err := scopeBindingIsProviderOwnedProxied(scopeRoot); (err == nil && proxied) || scopeUsesProxiedDoltMode(cityPath, scopeRoot) {
+		scope.proxied = true
+		scope.teamServer = scopeMetadataRecordsTeamServer(scopeRoot)
+	}
+	return scope
+}
+
+// bdSchemaRefusalRemediation is the remediation line for a failure carrying
+// bd's schema message of kind for the scope at scopeRoot, resolved from the
+// city's config and the scope's own files. gc never runs the command it names.
+func bdSchemaRefusalRemediation(cityPath, scopeRoot string, kind bdSchemaRefusalKind) string {
+	cfg := bdSchemaRefusalCityConfig(cityPath)
+	gap := bdSchemaGap{scope: bdSchemaScopeForRoot(cityPath, scopeRoot, cfg)}
+	if target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scopeRoot); err == nil {
+		gap.database = strings.TrimSpace(target.Database)
+		gap.host = strings.TrimSpace(target.Host)
+		gap.port = strings.TrimSpace(target.Port)
+		gap.socket = strings.TrimSpace(target.Socket)
+	}
+	return bdSchemaRefusalLine(newBdSchemaCity(cityPath, cfg), gap, liveBdSchemaDeps.binary(cityPath, scopeRoot), kind)
+}
+
+// bdSchemaRefusalError is a failure whose text carries bd's schema message,
+// with the scope's remediation appended to bd's own text. It unwraps to the
+// failure, so every caller that classifies it still can.
+type bdSchemaRefusalError struct {
+	err         error
+	remediation string
+	kind        bdSchemaRefusalKind
+	serverOwned bool
+}
+
+func (e *bdSchemaRefusalError) Error() string { return e.err.Error() + "; " + e.remediation }
+
+func (e *bdSchemaRefusalError) Unwrap() error { return e.err }
+
+// unservedUntil is what the bead lifecycle says a rig refused this way waits
+// for.
+func (e *bdSchemaRefusalError) unservedUntil() string {
+	switch {
+	case e.serverOwned:
+		return "until its server is upgraded"
+	case e.kind == bdRefusalStop:
+		return "until the stop bd printed is followed"
+	default:
+		return "until its database is migrated"
+	}
+}
+
+// withBdSchemaRefusalRemediation returns err with the scope's remediation
+// appended when it carries bd's schema message, and err unchanged otherwise.
+func withBdSchemaRefusalRemediation(cityPath, scopeRoot string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var already *bdSchemaRefusalError
+	if errors.As(err, &already) {
+		return err
+	}
+	kind, _ := classifyBdSchemaOutput(err.Error())
+	if kind == bdRefusalNone {
+		return err
+	}
+	cfg := bdSchemaRefusalCityConfig(cityPath)
+	scope := bdSchemaScopeForRoot(cityPath, scopeRoot, cfg)
+	return &bdSchemaRefusalError{
+		err:         err,
+		remediation: bdSchemaRefusalRemediation(cityPath, scopeRoot, kind),
+		kind:        kind,
+		serverOwned: kind == bdRefusalServerOwned || scope.teamServer,
+	}
+}
+
+// bdSchemaUnservedError is a scope whose init succeeded but whose database
+// the pinned bd could not open afterwards, while the database's schema is not
+// the linked library's or bd said why. gc migrates only a database it is
+// bootstrapping, so such a database stays as it is until an operator acts.
+// The bead lifecycle leaves a rig in that state unserved, as it leaves any
+// rig whose store will not open, rather than failing the whole city for it.
+type bdSchemaUnservedError struct {
+	err error
+	// refusal, when set, is bd's own message turned into the scope's
+	// remediation (withBdSchemaRefusalRemediation).
+	refusal *bdSchemaRefusalError
+}
+
+func (e *bdSchemaUnservedError) Error() string {
+	if e.refusal != nil {
+		return fmt.Sprintf("waiting for initialized bead scope readiness: %v", e.refusal)
+	}
+	return fmt.Sprintf("waiting for initialized bead scope readiness: %v (the database is not at the schema of the beads library linked into gc; gc doctor's bd-schema check names the command that migrates it)", e.err)
+}
+
+func (e *bdSchemaUnservedError) Unwrap() error { return e.err }
+
+// unservedUntil is what the bead lifecycle says a rig refused this way waits
+// for.
+func (e *bdSchemaUnservedError) unservedUntil() string {
+	if e.refusal != nil {
+		return e.refusal.unservedUntil()
+	}
+	return "until its database is migrated"
+}
+
+// scopeReadinessError wraps the failure of a scope's post-init readiness
+// wait. It is a bdSchemaUnservedError when the scope's database reads as not
+// at the linked library's schema, the likely reason the pinned bd refused it,
+// or when the failure carries bd's own schema message, which then names the
+// scope's remediation; and a plain error otherwise, including when the
+// database cannot be read.
+func scopeReadinessError(cityPath, dir string, err error) error {
+	if _, found, readErr := liveBdSchemaDeps.read(cityPath, bdSchemaScope{root: dir}); readErr == nil && found {
+		return &bdSchemaUnservedError{err: err}
+	}
+	var refusal *bdSchemaRefusalError
+	if errors.As(withBdSchemaRefusalRemediation(cityPath, dir, err), &refusal) {
+		return &bdSchemaUnservedError{err: err, refusal: refusal}
+	}
+	return fmt.Errorf("waiting for initialized bead scope readiness: %w", err)
+}
+
+// bdSchemaUnservedUntil reports whether err leaves a rig unserved for its
+// schema, and what the rig then waits for.
+func bdSchemaUnservedUntil(err error) (string, bool) {
+	var unserved *bdSchemaUnservedError
+	if errors.As(err, &unserved) {
+		return unserved.unservedUntil(), true
+	}
+	var refusal *bdSchemaRefusalError
+	if errors.As(err, &refusal) {
+		return refusal.unservedUntil(), true
+	}
+	return "", false
+}

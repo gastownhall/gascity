@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
+	beadslib "github.com/steveyegge/beads"
 )
 
 // fakeBdSchemaProxiedProbe is a proxied-scope probe over a fabricated proxy
@@ -37,11 +43,86 @@ func liveProxyEndpointForTest(port int) proxyendpoint.Endpoint {
 	return proxyendpoint.Endpoint{Verdict: proxyendpoint.VerdictLive, Record: proxyendpoint.Record{PID: 4242, Port: port}}
 }
 
+// writeScopeMetadataForTest writes a scope's bd metadata.json.
+func writeScopeMetadataForTest(t *testing.T, scopeRoot, metadata string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scopeMetadataJSONPath(scopeRoot), []byte(metadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	directScopeMetadataForTest     = `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"mp"}`
+	proxiedScopeMetadataForTest    = `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"mp"}`
+	teamServerScopeMetadataForTest = `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_team_server":true,"dolt_database":"mp"}`
+)
+
+// useBdSchemaRefusalCityConfigForTest pins the city config a remediation
+// line reads, and resolves no pinned bd, so its commands name bd.
+func useBdSchemaRefusalCityConfigForTest(t *testing.T, cfg *config.City) {
+	t.Helper()
+	oldConfig, oldDeps := bdSchemaRefusalCityConfig, liveBdSchemaDeps
+	bdSchemaRefusalCityConfig = func(string) *config.City { return cfg }
+	liveBdSchemaDeps.binary = func(string, string) string { return "" }
+	t.Cleanup(func() { bdSchemaRefusalCityConfig, liveBdSchemaDeps = oldConfig, oldDeps })
+}
+
+// bdSchemaObservedCityForTest is a city directory with a runtime directory,
+// where provider-owned ops record what bd said, and a fixed clock.
+func bdSchemaObservedCityForTest(t *testing.T) string {
+	t.Helper()
+	cityPath := t.TempDir()
+	if err := os.MkdirAll(citylayout.RuntimeDataDir(cityPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := bdSchemaNow
+	bdSchemaNow = func() time.Time { return time.Date(2026, 12, 27, 1, 2, 3, 0, time.UTC) }
+	t.Cleanup(func() { bdSchemaNow = old })
+	return cityPath
+}
+
+// requireInOrder fails unless every step appears in got, each after the end
+// of the last.
+func requireInOrder(t *testing.T, got string, steps ...string) {
+	t.Helper()
+	at := 0
+	for _, step := range steps {
+		i := strings.Index(got[at:], step)
+		if i < 0 {
+			if strings.Contains(got, step) {
+				t.Fatalf("has %q out of order:\n%s", step, got)
+			}
+			t.Fatalf("lacks %q:\n%s", step, got)
+		}
+		at += i + len(step)
+	}
+}
+
+// The bd messages gc reads, rendered by the beads library linked into gc
+// wherever it exports the error type, in the text form bd prints them.
+func bdConsentRefusalForTest() string {
+	return "Error: " + (&beadslib.MigrateConsentError{CurrentVersion: 74, LatestVersion: 75, Pending: 1}).UserMessage()
+}
+
+func bdGateForTest(decision, fallback string) *beadslib.RemoteMigrateGateError {
+	return &beadslib.RemoteMigrateGateError{CurrentVersion: 74, LatestVersion: 75, Pending: 1, Decision: decision, FallbackReason: fallback, SkewVersions: []int{75}}
+}
+
+// bdReadThroughWarningForTest is what a read-only bd open (a provider-owned
+// scope's `bd ping`) prints to stderr when it reads through a refused
+// migration, and then exits 0 (beads uow readThroughRefusedMigration).
+func bdReadThroughWarningForTest(gate *beadslib.RemoteMigrateGateError) string {
+	return "Warning: " + gate.UserMessage() + "  Read-only command: continuing on schema v74 without migrating.\n  Writes stay blocked until the steps above are done.\n"
+}
+
 // TestBdSchemaProxiedProbeNamesAGapBehindTheLinkedLibrary pins the proxied
 // lane of the bd schema notice: a scope whose live proxy serves a database
-// behind the linked library gets the same notice a direct scope gets, located
-// at the proxy's loopback listener and naming gc bd's migrate command, while
-// one at the linked schema gets none.
+// behind the linked library gets a notice located at the proxy's loopback
+// listener and naming bd's proxied steps, while one at the linked schema gets
+// none.
 func TestBdSchemaProxiedProbeNamesAGapBehindTheLinkedLibrary(t *testing.T) {
 	linked := linkedCursorsForTest()
 	scope := bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp", proxied: true}
@@ -62,18 +143,14 @@ func TestBdSchemaProxiedProbeNamesAGapBehindTheLinkedLibrary(t *testing.T) {
 			t.Fatalf("probes = %d, report = %+v, want one notice", probes, report)
 		}
 		notice := report.notices[0]
-		for _, want := range []string{
+		requireInOrder(t, notice,
 			`bd schema: rig "mp" database "mp" on 127.0.0.1:41234 is at schema `,
 			"The migrator must move both lanes",
-			"1. stop every client of the database, with `gc stop /city`",
-			"cd /srv/mp && BEADS_DIR=/srv/mp/.beads bd migrate schema --force (from a shell with no BEADS_DOLT_* variables set)",
-			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
-			"5. restart the clients, with `gc start /city`",
-		} {
-			if !strings.Contains(notice, want) {
-				t.Fatalf("notice lacks %q:\n%s", want, notice)
-			}
-		}
+			"1. stop every client of the workspace, with `gc stop /city`",
+			"run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads bd migrate schema --force` "+bdShellNote(),
+			"4. restart the clients, with `gc start /city`",
+			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database: the proxied workspace refuses it",
+		)
 		if strings.Contains(notice, "gc bd") {
 			t.Fatalf("notice names gc bd, want bd's own command:\n%s", notice)
 		}
@@ -97,19 +174,16 @@ func TestBdSchemaProxiedProbeNamesAGapBehindTheLinkedLibrary(t *testing.T) {
 // TestBdSchemaProxiedProbeLeavesAScopeItCannotReadUnread pins what the
 // proxied lane does when it cannot read the cursors: a proxy that is not live
 // is reported unreadable without a single dial (gc never starts a proxy to
-// read a schema), one that serves only bd's BDPROXY1 handshake is declined by
-// the real probe without a dial, and one that does not serve the probe is
-// unreadable with its outcome.
+// read a schema), and one that does not serve the probe is unreadable with
+// its outcome.
 func TestBdSchemaProxiedProbeLeavesAScopeItCannotReadUnread(t *testing.T) {
 	scope := bdSchemaScope{label: "city", root: "/city", proxied: true}
 	for _, tc := range []struct {
 		name       string
 		ep         proxyendpoint.Endpoint
 		result     proxyendpoint.ProbeResult
-		realProbe  bool
 		wantProbes int
 		wantErr    string
-		wantIs     error
 	}{
 		{
 			name:    "no proxy running",
@@ -122,13 +196,6 @@ func TestBdSchemaProxiedProbeLeavesAScopeItCannotReadUnread(t *testing.T) {
 			wantErr: "gc does not start one to read its schema",
 		},
 		{
-			name:      "proxy requires bd's data auth",
-			ep:        proxyendpoint.Endpoint{Verdict: proxyendpoint.VerdictLive, Record: proxyendpoint.Record{PID: 4242, Port: 41234, ControlProto: 1}},
-			realProbe: true,
-			wantErr:   "the bd proxy on 127.0.0.1:41234 serves only bd's own handshake",
-			wantIs:    proxyendpoint.ErrDataAuthRequired,
-		},
-		{
 			name:       "proxy refuses the probe",
 			ep:         liveProxyEndpointForTest(41234),
 			result:     proxyendpoint.ProbeResult{Outcome: proxyendpoint.ProbeRefused, Err: errors.New("connection refused")},
@@ -139,9 +206,6 @@ func TestBdSchemaProxiedProbeLeavesAScopeItCannotReadUnread(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			probes := 0
 			p := fakeBdSchemaProxiedProbe(tc.ep, tc.result, &probes)
-			if tc.realProbe {
-				p.probe = proxyendpoint.ProbeEndpoint
-			}
 			_, found, err := p.read("/city", scope)
 			if err == nil || found {
 				t.Fatalf("found = %v, err = %v, want the scope unreadable", found, err)
@@ -149,13 +213,42 @@ func TestBdSchemaProxiedProbeLeavesAScopeItCannotReadUnread(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
 			}
-			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
-				t.Fatalf("err = %v, want it to wrap %v", err, tc.wantIs)
-			}
 			if probes != tc.wantProbes {
 				t.Fatalf("data port probed %d time(s), want %d", probes, tc.wantProbes)
 			}
 		})
+	}
+}
+
+// TestBdSchemaProxiedProbeNeverDialsADataAuthProxy pins that a live proxy
+// whose record carries bd's control_proto marker is declined without a
+// connection: a listener stands on the recorded port, and the real probe
+// leaves it with nothing to accept.
+func TestBdSchemaProxiedProbeNeverDialsADataAuthProxy(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close() //nolint:errcheck // test listener
+	port := listener.Addr().(*net.TCPAddr).Port
+	ep := proxyendpoint.Endpoint{Verdict: proxyendpoint.VerdictLive, Record: proxyendpoint.Record{PID: 4242, Port: port, ControlProto: 1}}
+	probes := 0
+	p := fakeBdSchemaProxiedProbe(ep, proxyendpoint.ProbeResult{}, &probes)
+	p.probe = proxyendpoint.ProbeEndpoint
+
+	_, found, err := p.read("/city", bdSchemaScope{label: "city", root: "/city", proxied: true})
+	if err == nil || found || !errors.Is(err, proxyendpoint.ErrDataAuthRequired) {
+		t.Fatalf("found = %v, err = %v, want the data-auth decline", found, err)
+	}
+	if !strings.Contains(err.Error(), "serves only bd's own handshake") {
+		t.Fatalf("err = %v, want it to say why", err)
+	}
+	if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := listener.Accept(); err == nil {
+		conn.Close() //nolint:errcheck // test connection
+		t.Fatal("the probe dialed a proxy that serves only bd's handshake")
 	}
 }
 
@@ -189,12 +282,7 @@ func TestBdSchemaProxiedScopeEligibleOnlyForGcServedProxiedScopes(t *testing.T) 
 			if tc.hosted {
 				cityPath = writeHostedBeadsCity(t, "https://beads.example", config.StorageAuthCredentialProvider, false)
 			}
-			if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(scopeMetadataJSONPath(cityPath), []byte(tc.metadata), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeScopeMetadataForTest(t, cityPath, tc.metadata)
 			if got := bdSchemaProxiedScopeEligible(cityPath, cityPath); got != tc.wantProxied {
 				t.Fatalf("bdSchemaProxiedScopeEligible = %v, want %v", got, tc.wantProxied)
 			}
@@ -211,140 +299,373 @@ func TestBdSchemaProxiedScopeEligibleOnlyForGcServedProxiedScopes(t *testing.T) 
 	}
 }
 
-// writeScopeMetadataForTest writes a scope's bd metadata.json.
-func writeScopeMetadataForTest(t *testing.T, scopeRoot, metadata string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o700); err != nil {
-		t.Fatal(err)
+// TestBdSchemaNoticeStepsFollowTheScopeTopology pins the remedy each topology
+// gets, step for step as the beads 1.4-to-1.5 upgrade guide gives it: a
+// direct scope with no remote the plain verb once; a direct scope with a Dolt
+// remote the bare verb first on one machine, the forced verb only if bd names
+// it, then the publish, never bracketed with gc stop and gc start (that would
+// stop gc's managed Dolt server too); a proxied scope the client-stopping
+// forced flow; and a team-server scope no client step at all.
+func TestBdSchemaNoticeStepsFollowTheScopeTopology(t *testing.T) {
+	linked := linkedCursorsForTest()
+	gap := func(scope bdSchemaScope) bdSchemaGap {
+		return bdSchemaGap{
+			scope: scope, database: "mp", endpoint: "127.0.0.1:41234",
+			observed:  proxyendpoint.Cursors{Main: linked.Main - 1, Ignored: linked.Ignored},
+			linked:    linked,
+			direction: beads.ProxiedSkewDirBehind,
+		}
 	}
-	if err := os.WriteFile(scopeMetadataJSONPath(scopeRoot), []byte(metadata), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-const (
-	directScopeMetadataForTest  = `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"mp"}`
-	proxiedScopeMetadataForTest = `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"mp"}`
-)
-
-// bdConsentRefusalForTest is bd 1.5's refusal to migrate without consent, as
-// it reaches gc through bd's stderr.
-const bdConsentRefusalForTest = "Error: bd no longer upgrades a database automatically. bd no longer migrates a database without explicit consent: run `bd migrate schema`"
-
-// useBdMigrateConsentCityConfigForTest pins the city config a consent
-// remediation reads, and resolves no pinned bd, so the command names bd.
-func useBdMigrateConsentCityConfigForTest(t *testing.T, cfg *config.City) {
-	t.Helper()
-	oldConfig, oldDeps := bdMigrateConsentCityConfig, liveBdSchemaDeps
-	bdMigrateConsentCityConfig = func(string) *config.City { return cfg }
-	liveBdSchemaDeps.binary = func(string, string) string { return "" }
-	t.Cleanup(func() { bdMigrateConsentCityConfig, liveBdSchemaDeps = oldConfig, oldDeps })
-}
-
-// TestBdMigrateConsentRefusalNamesTheScopeAndItsCommand pins the error-driven
-// remediation: bd's refusal to migrate without consent, either way bd words
-// it, keeps bd's text and gains the scope and the command that migrates it,
-// the same command a notice names (honoring beads.migrate_command); any other
-// failure is returned unchanged.
-func TestBdMigrateConsentRefusalNamesTheScopeAndItsCommand(t *testing.T) {
-	t.Setenv("GC_BEADS", "")
-	rigPath := t.TempDir()
-	writeScopeMetadataForTest(t, rigPath, directScopeMetadataForTest)
-	useBdMigrateConsentCityConfigForTest(t, &config.City{Rigs: []config.Rig{{Name: "mp", Path: rigPath}}})
-
-	for _, refusal := range []string{
-		"bd no longer migrates a database without explicit consent",
-		"Error: bd no longer upgrades a database automatically",
-		"Error: proxy.migrate.unsupported: migrate schema is not supported in proxied-server mode without --force: it promotes the schema",
-	} {
-		if !bdMigrateConsentRefused(errors.New("provider-owned beads start: " + refusal)) {
-			t.Fatalf("bdMigrateConsentRefused(%q) = false", refusal)
+	city := bdSchemaCity{path: "/srv/my city", seriesFloor: linked.Main - 10}
+	direct := bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp"}
+	proxied := bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp", proxied: true}
+	noClientStops := func(t *testing.T, got string) {
+		t.Helper()
+		for _, absent := range []string{"gc stop", "gc start", "BD_ALLOW", "gc bd"} {
+			if strings.Contains(got, absent) {
+				t.Fatalf("a direct scope's notice names %q:\n%s", absent, got)
+			}
 		}
 	}
 
-	refusal := errors.New("provider-owned beads start: " + bdConsentRefusalForTest)
-	err := withBdMigrateConsentRemediation("/city", rigPath, refusal)
-	if !errors.Is(err, refusal) || !strings.HasPrefix(err.Error(), refusal.Error()+"; ") {
-		t.Fatalf("err = %v, want bd's text kept ahead of the remediation", err)
-	}
-	rigCommand := "cd " + rigPath + " && BEADS_DIR=" + rigPath + "/.beads bd migrate schema (from a shell with no BEADS_DOLT_* variables set)"
-	for _, want := range []string{`bd schema: rig "mp" database`, rigCommand} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("err lacks %q: %v", want, err)
+	t.Run("server mode without a Dolt remote", func(t *testing.T) {
+		got := gap(direct).notice(city, "/opt/beads/bd", "")
+		requireInOrder(t, got,
+			"an operator migrates it with a bd at that schema: run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema` "+bdShellNote()+", once, from one workspace.",
+			"If the Dolt server needs a password, export it as BEADS_DOLT_PASSWORD first: gc takes it from GC_DOLT_PASSWORD, or from '/srv/my city/.beads/.env' for a managed rig",
+		)
+		noClientStops(t, got)
+		for _, absent := range []string{"--force", "dolt push", "BEADS_DOLT_* variables"} {
+			if strings.Contains(got, absent) {
+				t.Fatalf("a remote-less direct notice names %q:\n%s", absent, got)
+			}
 		}
-	}
-	if again := withBdMigrateConsentRemediation("/city", rigPath, err); again.Error() != err.Error() {
-		t.Fatalf("remediation appended twice: %v", again)
-	}
-	if strings.Contains(err.Error(), "--force") || strings.Contains(err.Error(), "gc stop") {
-		t.Fatalf("a direct scope's remediation needs neither --force nor a city stop: %v", err)
-	}
-	if city := withBdMigrateConsentRemediation("/city", "/city", refusal); !strings.Contains(city.Error(), "bd schema: city database") || !strings.HasSuffix(city.Error(), "cd /city && BEADS_DIR=/city/.beads bd migrate schema (from a shell with no BEADS_DOLT_* variables set)") {
-		t.Fatalf("city remediation = %v", city)
-	}
-
-	other := errors.New("provider-owned beads start: dolt: connection refused")
-	if got := withBdMigrateConsentRemediation("/city", rigPath, other); got.Error() != other.Error() {
-		t.Fatalf("non-refusal changed: %v", got)
-	}
-	if got := withBdMigrateConsentRemediation("/city", rigPath, nil); got != nil {
-		t.Fatalf("nil error became %v", got)
-	}
-
-	useBdMigrateConsentCityConfigForTest(t, &config.City{
-		Rigs:  []config.Rig{{Name: "mp", Path: rigPath}},
-		Beads: config.BeadsConfig{MigrateCommand: "cd {{.ScopeDir}} && {{.Bd}} migrate schema"},
 	})
-	configured := withBdMigrateConsentRemediation("/city", rigPath, refusal)
-	if !strings.Contains(configured.Error(), "cd "+rigPath+" && bd migrate schema") {
-		t.Fatalf("remediation does not honor beads.migrate_command: %v", configured)
+
+	t.Run("server mode with a Dolt remote", func(t *testing.T) {
+		remote := gap(direct)
+		remote.hasRemote = true
+		got := remote.notice(city, "/opt/beads/bd", "")
+		requireInOrder(t, got,
+			"it has a Dolt remote, so migrate it from exactly one machine, the designated migrator.",
+			"Every other clone of that remote does not migrate or force: once the migrator has pushed, it runs `bd dolt pull` with the bd release that created the database",
+			"On the designated migrator: 1. run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema` "+bdShellNote()+" there first (in server mode a read command such as `bd list` does not show the remote-migrate gate's stops)",
+			"if it prints an adopt, pull-first or forked-schema stop, follow that stop instead of forcing (an adopt stop means another clone already migrated and pushed that remote)",
+			"2. if it refuses and names --force for the designated migrator, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force`",
+			"3. publish with `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd dolt push`",
+		)
+		noClientStops(t, got)
+	})
+
+	t.Run("proxied", func(t *testing.T) {
+		got := gap(proxied).notice(city, "/opt/beads/bd", "")
+		requireInOrder(t, got,
+			"1. stop every client of the workspace, with `gc stop '/srv/my city'` (gc's controller, its native reads and its agents are clients of it)",
+			"2. if the database has a Dolt remote, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first, and if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
+			"3. in the workspace (with a Dolt remote, on one clone of that remote only), run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force` "+bdShellNote(),
+			"4. restart the clients, with `gc start '/srv/my city'`",
+			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database: the proxied workspace refuses it",
+			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, on the server host",
+		)
+		for _, absent := range []string{"BD_ALLOW", "gc bd", "/opt/beads/bd dolt push", "BEADS_DOLT_PASSWORD"} {
+			if strings.Contains(got, absent) {
+				t.Fatalf("proxied notice names %q:\n%s", absent, got)
+			}
+		}
+	})
+
+	t.Run("proxied, opted in to schema-behind migration", func(t *testing.T) {
+		optedIn := city
+		optedIn.allowBehind = true
+		got := gap(bdSchemaScope{label: "city", root: "/srv/my city", proxied: true}).notice(optedIn, "", "")
+		requireInOrder(t, got, "To migrate it first", "`gc stop '/srv/my city'`", "bd migrate schema --force", "`gc start '/srv/my city'`")
+	})
+
+	t.Run("configured migrate command with {{.Force}}", func(t *testing.T) {
+		configured := city
+		configured.migrateCommand = "cd {{shq .ScopeDir}} && /opt/migrator/bd migrate schema {{.Force}}"
+		got := gap(proxied).notice(configured, "/opt/beads/bd", "")
+		requireInOrder(t, got,
+			"`gc stop '/srv/my city'`",
+			"run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
+			"run `cd /srv/mp && /opt/migrator/bd migrate schema --force`",
+			"`gc start '/srv/my city'`",
+		)
+		remote := gap(direct)
+		remote.hasRemote = true
+		got = remote.notice(configured, "/opt/beads/bd", "")
+		requireInOrder(t, got,
+			"1. run `cd /srv/mp && /opt/migrator/bd migrate schema` "+bdShellNote(),
+			"2. if it refuses and names --force for the designated migrator, run `cd /srv/mp && /opt/migrator/bd migrate schema --force`",
+		)
+	})
+
+	t.Run("team server", func(t *testing.T) {
+		got := gap(bdSchemaScope{label: "city", root: "/srv/my city", proxied: true, teamServer: true}).notice(city, "/opt/beads/bd", "")
+		if !strings.Contains(got, "beads-team-server owns this database's schema and bd never migrates it, so there is no client-side step") {
+			t.Fatalf("team-server notice must send the operator to the server:\n%s", got)
+		}
+		for _, absent := range []string{"migrate schema", "gc stop"} {
+			if strings.Contains(got, absent) {
+				t.Fatalf("team-server notice names %q, a client step:\n%s", absent, got)
+			}
+		}
+	})
+}
+
+// TestClassifyBdSchemaOutputReadsBdsOwnMessages pins gc's one table of bd's
+// schema messages against the linked library's own renderings: a consent
+// refusal and the shared-store gate's no-remote arm ask for a migration, the
+// plain remote stop for the designated migrator's flow, the adopt,
+// fast-forward, fork-skew and data-behind stops for bd's stop and no
+// migration, a server-owned schema for no client step, and a database ahead
+// of bd, bd's JSON refusal code alone, or an unrelated failure for nothing.
+func TestClassifyBdSchemaOutputReadsBdsOwnMessages(t *testing.T) {
+	dataBehind := bdGateForTest("", "data-behind")
+	proxiedDataBehind := bdGateForTest("", "data-behind")
+	proxiedDataBehind.Proxied = true
+	for _, tc := range []struct {
+		name string
+		text string
+		want bdSchemaRefusalKind
+	}{
+		{"consent refusal, Error", (&beadslib.MigrateConsentError{CurrentVersion: 74, LatestVersion: 75, Pending: 1}).Error(), bdRefusalMigrate},
+		{"consent refusal, text mode", bdConsentRefusalForTest(), bdRefusalMigrate},
+		{"shared-store gate, read-through warning", bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", "")), bdRefusalShared},
+		{"shared-store gate, refusal", "Error: " + bdGateForTest("shared-no-remote", "").UserMessage(), bdRefusalShared},
+		{"plain remote stop", "Error: " + bdGateForTest("", "").UserMessage(), bdRefusalRemote},
+		{"adopt stop", bdReadThroughWarningForTest(bdGateForTest("adopt", "")), bdRefusalStop},
+		{"lossless adopt stop", bdReadThroughWarningForTest(bdGateForTest("adopt-ff", "")), bdRefusalStop},
+		{"fork-skew stop", "Error: " + bdGateForTest("fork-skew", "").UserMessage(), bdRefusalStop},
+		{"data-behind stop", "Error: " + dataBehind.UserMessage(), bdRefusalStop},
+		{"data-behind stop, proxied", bdReadThroughWarningForTest(proxiedDataBehind), bdRefusalStop},
+		// SchemaBehindError and the proxied front door's refusal are not
+		// exported by the linked library (internal/storage/schema, cmd/bd), so
+		// these are bd's text verbatim.
+		{"schema behind", "Error: schema version mismatch: database is at v74, binary expects v75; bd does not migrate a database without explicit consent — run `bd migrate schema` in that workspace to migrate", bdRefusalMigrate},
+		{"schema behind, gateway", "Error: schema version mismatch: database is at v74, binary expects v75; the gateway server owns this database's schema and bd never migrates it — ask the server administrator to upgrade the database", bdRefusalServerOwned},
+		{"proxied front door", "Error: migrate schema is not supported in proxied-server mode without --force: it promotes the schema underneath every library client connected to this proxy's backend", bdRefusalMigrate},
+		{"database ahead of bd", (&beadslib.SchemaSkewError{DBVersion: 75, BinaryVersion: 74}).Error(), bdRefusalNone},
+		{"bd's JSON refusal code alone", `{"code":"proxy.migrate.unsupported"}`, bdRefusalNone},
+		{"unrelated failure", "dial tcp 127.0.0.1:3307: connect: connection refused", bdRefusalNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _ := classifyBdSchemaOutput(tc.text); got != tc.want {
+				t.Fatalf("classifyBdSchemaOutput = %v, want %v for:\n%s", got, tc.want, tc.text)
+			}
+		})
 	}
 }
 
-// TestScopeReadinessErrorNamesAConsentRefusalAsUnserved pins that a readiness
-// failure carrying bd's consent refusal leaves the scope unserved with its
-// remediation even when gc could not read the database's cursors itself.
-func TestScopeReadinessErrorNamesAConsentRefusalAsUnserved(t *testing.T) {
+// TestGcBeadsBdRemoteGatePatternsAreGcMarkers pins gc-beads-bd.sh's own match
+// of bd's remote-migrate gate messages on its bootstrap path to gc's marker
+// table, so the script and gc read the same messages the same way.
+func TestGcBeadsBdRemoteGatePatternsAreGcMarkers(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join(repoRootForLint(t), "examples", "bd", "assets", "scripts", "gc-beads-bd.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var caseLine string
+	for _, line := range strings.Split(string(script), "\n") {
+		if strings.Contains(line, `"refusing to `) && strings.HasSuffix(strings.TrimSpace(line), ")") {
+			caseLine = strings.TrimSpace(line)
+			break
+		}
+	}
+	if caseLine == "" {
+		t.Fatal("gc-beads-bd.sh no longer matches bd's remote-migrate gate messages; update this test")
+	}
+	quoted := regexp.MustCompile(`"([^"]*)"`)
+	for _, alternative := range strings.Split(strings.TrimSuffix(caseLine, ")"), "|") {
+		var fragments []string
+		for _, m := range quoted.FindAllStringSubmatch(alternative, -1) {
+			fragments = append(fragments, m[1])
+		}
+		found := false
+		for _, marker := range bdSchemaRefusalMarkers {
+			if strings.Join(marker.all, "\x00") == strings.Join(fragments, "\x00") {
+				found = marker.kind == bdRefusalRemote || marker.kind == bdRefusalStop
+			}
+		}
+		if !found {
+			t.Fatalf("gc-beads-bd.sh pattern %q is not a remote-gate marker in bdSchemaRefusalMarkers", alternative)
+		}
+	}
+}
+
+// TestBdSchemaRefusalRemediationFollowsTheMessageAndTopology pins the
+// error-path remediation: bd's text stays first and verbatim, and gc's line
+// after it names the scope and its directory with the steps for bd's message
+// and the scope's topology. A stop gets no migrate command, a direct scope
+// whose remote gc cannot read covers the remote case, and a non-refusal is
+// returned unchanged.
+func TestBdSchemaRefusalRemediationFollowsTheMessageAndTopology(t *testing.T) {
 	t.Setenv("GC_BEADS", "")
+	cityPath := t.TempDir()
 	rigPath := t.TempDir()
-	writeScopeMetadataForTest(t, rigPath, directScopeMetadataForTest)
-	useBdMigrateConsentCityConfigForTest(t, &config.City{Rigs: []config.Rig{{Name: "mp", Path: rigPath}}})
-	old := liveBdSchemaDeps
-	liveBdSchemaDeps.read = func(string, bdSchemaScope) (bdSchemaGap, bool, error) {
-		return bdSchemaGap{}, false, errors.New("proxied scope: no live bd proxy (no_record)")
+	useBdSchemaRefusalCityConfigForTest(t, &config.City{Rigs: []config.Rig{{Name: "mp", Path: rigPath}}})
+	head := `bd schema: rig "mp" database (scope directory ` + rigPath + `)`
+	plain := "`cd " + rigPath + " && BEADS_DIR=" + rigPath + "/.beads bd migrate schema` " + bdShellNote()
+	forced := "`cd " + rigPath + " && BEADS_DIR=" + rigPath + "/.beads bd migrate schema --force`"
+	push := "`cd " + rigPath + " && BEADS_DIR=" + rigPath + "/.beads bd dolt push`"
+	remediate := func(t *testing.T, metadata, bdText string) string {
+		t.Helper()
+		writeScopeMetadataForTest(t, rigPath, metadata)
+		bdErr := errors.New("provider-owned beads start: " + bdText)
+		got := withBdSchemaRefusalRemediation(cityPath, rigPath, bdErr)
+		if !errors.Is(got, bdErr) || !strings.HasPrefix(got.Error(), bdErr.Error()+"; "+head) {
+			t.Fatalf("bd's text is not kept verbatim ahead of gc's scope line: %v", got)
+		}
+		if again := withBdSchemaRefusalRemediation(cityPath, rigPath, got); again.Error() != got.Error() {
+			t.Fatalf("remediation appended twice: %v", again)
+		}
+		return got.Error()
 	}
-	t.Cleanup(func() { liveBdSchemaDeps = old })
 
-	readinessErr := errors.New("bd list: " + bdConsentRefusalForTest)
-	err := scopeReadinessError("/city", rigPath, readinessErr)
-	var unserved *bdSchemaUnservedError
-	if !errors.As(err, &unserved) || !errors.Is(err, readinessErr) {
-		t.Fatalf("err = %v, want an unserved error wrapping the readiness failure", err)
+	t.Run("consent refusal, direct scope", func(t *testing.T) {
+		got := remediate(t, directScopeMetadataForTest, bdConsentRefusalForTest())
+		requireInOrder(t, got, "run "+plain+", once, from one workspace. If the database has a Dolt remote, migrate it from exactly one machine", "run "+forced+" there, then publish with "+push, "Every other clone of that remote does not migrate or force", "BEADS_DOLT_PASSWORD")
+		if strings.Contains(got, "gc stop") {
+			t.Fatalf("a direct scope is never bracketed with gc stop: %s", got)
+		}
+	})
+	t.Run("shared-store gate, direct scope", func(t *testing.T) {
+		got := remediate(t, directScopeMetadataForTest, "Error: "+bdGateForTest("shared-no-remote", "").UserMessage())
+		_, gc, _ := strings.Cut(got, "; "+head)
+		if !strings.Contains(gc, "run "+plain+", once, from one workspace.") || strings.Contains(gc, "--force") {
+			t.Fatalf("bd found no remote, so the line is the plain verb alone: %s", gc)
+		}
+	})
+	t.Run("plain remote stop, direct scope", func(t *testing.T) {
+		got := remediate(t, directScopeMetadataForTest, "Error: "+bdGateForTest("", "").UserMessage())
+		_, gc, _ := strings.Cut(got, "; "+head)
+		requireInOrder(t, gc, "it has a Dolt remote, so migrate it from exactly one machine", "Every other clone of that remote does not migrate or force", "1. run "+plain, "2. if it refuses and names --force for the designated migrator, run "+forced, "3. publish with "+push)
+	})
+	for _, decision := range []string{"adopt", "adopt-ff", "fork-skew"} {
+		t.Run(decision+" stop", func(t *testing.T) {
+			got := remediate(t, directScopeMetadataForTest, "Error: "+bdGateForTest(decision, "").UserMessage())
+			_, gc, _ := strings.Cut(got, "; "+head)
+			if !strings.Contains(gc, "Follow the stop bd printed; do not migrate or force a migration here.") || strings.Contains(gc, "migrate schema") {
+				t.Fatalf("a stop gets bd's text and no migrate command: %s", gc)
+			}
+		})
 	}
-	if !strings.Contains(err.Error(), bdConsentRefusalForTest) || !strings.Contains(err.Error(), "cd "+rigPath+" && BEADS_DIR="+rigPath+"/.beads bd migrate schema") {
-		t.Fatalf("err = %v, want bd's text and the migrate command", err)
+	t.Run("data-behind stop", func(t *testing.T) {
+		got := remediate(t, directScopeMetadataForTest, "Error: "+bdGateForTest("", "data-behind").UserMessage())
+		_, gc, _ := strings.Cut(got, "; "+head)
+		if strings.Contains(gc, "migrate schema") {
+			t.Fatalf("a data-behind stop gets no migrate command: %s", gc)
+		}
+	})
+	t.Run("consent refusal, proxied scope", func(t *testing.T) {
+		got := remediate(t, proxiedScopeMetadataForTest, bdConsentRefusalForTest())
+		requireInOrder(t, got,
+			"1. stop every client of the workspace, with `gc stop "+cityPath+"`",
+			"BEADS_DIR="+rigPath+"/.beads bd list",
+			"BEADS_DIR="+rigPath+"/.beads bd migrate schema --force",
+			"4. restart the clients, with `gc start "+cityPath+"`",
+			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database",
+		)
+	})
+	t.Run("team server", func(t *testing.T) {
+		got := remediate(t, teamServerScopeMetadataForTest, bdConsentRefusalForTest())
+		_, gc, _ := strings.Cut(got, "; "+head)
+		if !strings.Contains(gc, "there is no client-side step") || strings.Contains(gc, "migrate schema") || strings.Contains(gc, "gc stop") {
+			t.Fatalf("team-server remediation names a client step: %s", gc)
+		}
+	})
+	t.Run("not a bd schema message", func(t *testing.T) {
+		writeScopeMetadataForTest(t, rigPath, directScopeMetadataForTest)
+		other := errors.New("provider-owned beads start: dolt: connection refused")
+		if got := withBdSchemaRefusalRemediation(cityPath, rigPath, other); got.Error() != other.Error() {
+			t.Fatalf("non-refusal changed: %v", got)
+		}
+		ahead := errors.New("bd list: " + (&beadslib.SchemaSkewError{DBVersion: 75, BinaryVersion: 74}).Error())
+		if got := withBdSchemaRefusalRemediation(cityPath, rigPath, ahead); got.Error() != ahead.Error() {
+			t.Fatalf("a database ahead of bd got a migration remediation: %v", got)
+		}
+		if got := withBdSchemaRefusalRemediation(cityPath, rigPath, nil); got != nil {
+			t.Fatalf("nil error became %v", got)
+		}
+	})
+}
+
+// TestBdSchemaNoticeComesFromBdsWarningOnASuccessfulOp pins the default
+// proxied city's notice: gc cannot read a database behind a proxy that
+// serves only bd's handshake, but the provider op's `bd ping` read through
+// the pending migration and warned on stderr. That warning, kept in the
+// city's runtime directory so another gc process (gc start, gc doctor) reads
+// it too, becomes the scope's notice with bd's text verbatim; an op that
+// opens the database and says nothing clears it, and one that does not open
+// it (stop) leaves it.
+func TestBdSchemaNoticeComesFromBdsWarningOnASuccessfulOp(t *testing.T) {
+	cityPath := bdSchemaObservedCityForTest(t)
+	scope := bdSchemaScope{label: "city", root: cityPath, proxied: true}
+	city := bdSchemaCity{path: cityPath}
+	deps := bdSchemaDeps{
+		read: func(string, bdSchemaScope) (bdSchemaGap, bool, error) {
+			return bdSchemaGap{}, false, proxyendpoint.ErrDataAuthRequired
+		},
+		binary:   func(string, string) string { return "" },
+		version:  func(string) string { return "" },
+		observed: observedBdSchemaRefusal,
+	}
+	warning := bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", ""))
+
+	noteBdSchemaOutput(cityPath, scope.root, "start", "some other stderr line\n"+warning)
+	if _, err := os.Stat(bdSchemaObservedFile(cityPath)); err != nil {
+		t.Fatalf("bd's warning was not kept in the city's runtime directory: %v", err)
+	}
+	report := collectBdSchemaReport(city, []bdSchemaScope{scope}, deps)
+	if len(report.notices) != 1 || len(report.unreadable) != 0 {
+		t.Fatalf("report = %+v, want one notice from bd's warning", report)
+	}
+	notice := report.notices[0]
+	requireInOrder(t, notice,
+		"bd schema: city database (scope directory "+shellQuotePOSIXPath(cityPath)+") waits for an operator's migration",
+		"1. stop every client of the workspace, with `gc stop "+shellQuotePOSIXPath(cityPath)+"`",
+		"bd migrate schema --force",
+		"4. restart the clients, with `gc start "+shellQuotePOSIXPath(cityPath)+"`",
+		"The pinned bd reported at 2026-12-27T01:02:03Z: Warning: refusing to auto-apply 1 pending schema migration to a shared server database (v74 -> v75)",
+	)
+	if strings.Contains(notice, "some other stderr line") || strings.Contains(notice, "Read-only command") {
+		t.Fatalf("notice quotes more than bd's message line:\n%s", notice)
+	}
+	adopt := parseBdSchemaRefusal(bdReadThroughWarningForTest(bdGateForTest("adopt", "")))
+	if adopt == nil || !strings.Contains(adopt.text, "bd bootstrap") {
+		t.Fatalf("a stop must keep the remedy bd prints under it: %+v", adopt)
 	}
 
-	plain := scopeReadinessError("/city", rigPath, errors.New("bd list: timeout"))
-	if errors.As(plain, &unserved) || strings.Contains(plain.Error(), "bd schema:") {
-		t.Fatalf("non-refusal readiness failure changed: %v", plain)
+	noteBdSchemaOutput(cityPath, scope.root, "stop", "")
+	if r, _ := observedBdSchemaRefusal(cityPath, scope.root); r == nil {
+		t.Fatal("a stop, which opens no database, forgot bd's warning")
+	}
+	noteBdSchemaOutput(cityPath, scope.root, "health", "")
+	if r, clean := observedBdSchemaRefusal(cityPath, scope.root); r != nil || !clean {
+		t.Fatalf("observed = %+v clean = %v, want a clean health ping recorded as clean", r, clean)
+	}
+	report = collectBdSchemaReport(city, []bdSchemaScope{scope}, deps)
+	if len(report.notices) != 0 || len(report.unreadable) != 0 {
+		t.Fatalf("report = %+v, want the warning forgotten and the scope checked by bd's clean read", report)
+	}
+
+	noRuntime := t.TempDir()
+	noteBdSchemaOutput(noRuntime, noRuntime, "start", warning)
+	if r, clean := observedBdSchemaRefusal(noRuntime, noRuntime); r != nil || clean {
+		t.Fatal("a city with no runtime directory recorded an observation")
 	}
 }
 
-// TestProviderOwnedOpSurfacesBdConsentRefusalWithItsRemediation pins the
-// provider-owned start path: a scope whose provider script fails with bd's
-// consent refusal reports bd's text with the scope's migrate command after it,
-// and still unwraps to the provider's exit.
-func TestProviderOwnedOpSurfacesBdConsentRefusalWithItsRemediation(t *testing.T) {
-	city := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(city, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+// TestProviderOwnedOpKeepsBdsSchemaWarningAndRefusal pins the provider-owned
+// path both ways: an op whose bd warns about the schema and succeeds keeps
+// the warning for the notices, and one whose bd refuses reports bd's text
+// with the scope's remediation after it, still unwrapping to the exit.
+func TestProviderOwnedOpKeepsBdsSchemaWarningAndRefusal(t *testing.T) {
+	city := bdSchemaObservedCityForTest(t)
+	writeScopeMetadataForTest(t, city, `{"backend":"dolt","dolt_mode":"server"}`)
 	script := filepath.Join(city, "provider.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho '"+bdConsentRefusalForTest+"' >&2\nexit 1\n"), 0o755); err != nil {
+	stderrFile := filepath.Join(city, "stderr.txt")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat \"$GC_TEST_STDERR_FILE\" >&2\nexit \"$GC_TEST_EXIT\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"test\"\n[beads]\nprovider = \"exec:"+script+"\"\n"), 0o644); err != nil {
@@ -356,227 +677,164 @@ func TestProviderOwnedOpSurfacesBdConsentRefusalWithItsRemediation(t *testing.T)
 	if err := markProviderScopeOwnershipReady(city, city); err != nil {
 		t.Fatal(err)
 	}
-	useBdMigrateConsentCityConfigForTest(t, nil)
-	err := runProviderOwnedScopeLifecycleOpContext(context.Background(), city, city, "start")
-	if err == nil {
-		t.Fatal("provider start succeeded, want bd's refusal")
-	}
-	if !strings.Contains(err.Error(), "provider-owned beads start: "+bdConsentRefusalForTest+"; bd schema: city database") {
-		t.Fatalf("err = %v, want bd's text followed by the remediation", err)
-	}
-	if !strings.Contains(err.Error(), "cd "+shellQuotePOSIXPath(city)+" && BEADS_DIR="+shellQuotePOSIXPath(city)+"/.beads bd migrate schema") {
-		t.Fatalf("err = %v, want the city's migrate command", err)
-	}
-	var exit *providerOpExitError
-	if !errors.As(err, &exit) {
-		t.Fatalf("err = %v, want it to still unwrap to the provider's exit", err)
-	}
-}
+	useBdSchemaRefusalCityConfigForTest(t, nil)
+	t.Setenv("GC_TEST_STDERR_FILE", stderrFile)
 
-// TestStartBeadsLifecycleLeavesARigBdRefusedForConsentUnserved pins that a
-// rig whose provider-owned init failed with bd's consent refusal is left
-// unserved, as a rig with a read schema gap is, rather than taking the city
-// down, and that the lifecycle's line carries the rig's migrate command.
-func TestStartBeadsLifecycleLeavesARigBdRefusedForConsentUnserved(t *testing.T) {
-	cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "refused", "healthy")
-	writeScopeMetadataForTest(t, cfg.Rigs[0].Path, directScopeMetadataForTest)
-	useBdSchemaNoticesForTest(t)
-	useBdMigrateConsentCityConfigForTest(t, cfg)
-	var inited []string
-	old := startBeadsLifecycleInitRig
-	startBeadsLifecycleInitRig = func(city, dir, _ string) error {
-		inited = append(inited, dir)
-		if dir == cfg.Rigs[0].Path {
-			return withBdMigrateConsentRemediation(city, dir, errors.New("provider-owned beads init: "+bdConsentRefusalForTest))
+	t.Run("warning on success", func(t *testing.T) {
+		if err := os.WriteFile(stderrFile, []byte(bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", ""))), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	}
-	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
-
-	var stderr bytes.Buffer
-	if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
-		t.Fatalf("startBeadsLifecycle: %v", err)
-	}
-	if len(inited) != 2 || inited[1] != cfg.Rigs[1].Path {
-		t.Fatalf("rigs initialized = %v, want both, the healthy one after the refused one", inited)
-	}
-	for _, want := range []string{
-		`init rig "refused" beads: provider-owned beads init: ` + bdConsentRefusalForTest,
-		`bd schema: rig "refused" database`,
-		"BEADS_DIR=" + cfg.Rigs[0].Path + "/.beads bd migrate schema",
-		"leaving the rig unserved until its database is migrated",
-	} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Fatalf("stderr lacks %q:\n%s", want, stderr.String())
+		t.Setenv("GC_TEST_EXIT", "0")
+		if err := runProviderOwnedScopeLifecycleOpContext(context.Background(), city, city, "start"); err != nil {
+			t.Fatalf("start: %v", err)
 		}
-	}
-}
-
-// TestBdSchemaNoticeCommandFollowsTheScopeTopology pins the remedy each
-// topology gets, as bd itself prescribes it: a direct scope the plain
-// `bd migrate schema` in its directory; a proxied scope, where bd refuses the
-// bare verb because it changes the schema under every library client of the
-// proxy, gc's own included, the forced migration bracketed by gc stop and gc
-// start with a read first for a remote-backed database, and a configured
-// beads.migrate_command in place of only the migrate step; and a team-server
-// scope no client migration at all.
-func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
-	linked := linkedCursorsForTest()
-	gap := func(scope bdSchemaScope) bdSchemaGap {
-		return bdSchemaGap{
-			scope: scope, database: "mp", endpoint: "127.0.0.1:41234",
-			observed:  proxyendpoint.Cursors{Main: linked.Main - 1, Ignored: linked.Ignored},
-			linked:    linked,
-			direction: beads.ProxiedSkewDirBehind,
-		}
-	}
-	city := bdSchemaCity{path: "/srv/my city", seriesFloor: linked.Main - 10}
-	const shellNote = " (from a shell with no BEADS_DOLT_* variables set)"
-
-	t.Run("server mode without a Dolt remote", func(t *testing.T) {
-		got := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp"}).notice(city, "/opt/beads/bd", "")
-		if !strings.HasSuffix(got, ": cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema"+shellNote) {
-			t.Fatalf("direct notice does not end with bd's plain migrate command:\n%s", got)
-		}
-		for _, absent := range []string{"--force", "gc stop", "gc start", "dolt push", "gc bd"} {
-			if strings.Contains(got, absent) {
-				t.Fatalf("direct notice names %q:\n%s", absent, got)
-			}
+		if r, _ := observedBdSchemaRefusal(city, city); r == nil || r.kind != bdRefusalShared {
+			t.Fatalf("observed = %+v, want bd's shared-store warning kept", r)
 		}
 	})
-
-	t.Run("server mode with a Dolt remote", func(t *testing.T) {
-		remote := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp"})
-		remote.hasRemote = true
-		got := remote.notice(city, "/opt/beads/bd", "")
-		steps := []string{
-			"1. stop every client of the database, with `gc stop '/srv/my city'`",
-			"2. it has a Dolt remote, so run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
-			"if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
-			"3. in the scope, on one clone per remote, run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
-			"4. publish the migrated schema with `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd dolt push`, so the other clones see it",
-			"5. restart the clients, with `gc start '/srv/my city'`",
+	t.Run("refusal", func(t *testing.T) {
+		if err := os.WriteFile(stderrFile, []byte(bdConsentRefusalForTest()), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		at := -1
-		for _, step := range steps {
-			i := strings.Index(got, step)
-			if i < 0 {
-				t.Fatalf("remote-backed notice lacks %q:\n%s", step, got)
-			}
-			if i <= at {
-				t.Fatalf("remote-backed notice has %q out of order:\n%s", step, got)
-			}
-			at = i
+		t.Setenv("GC_TEST_EXIT", "1")
+		err := runProviderOwnedScopeLifecycleOpContext(context.Background(), city, city, "start")
+		if err == nil {
+			t.Fatal("provider start succeeded, want bd's refusal")
 		}
-	})
-
-	t.Run("proxied", func(t *testing.T) {
-		got := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp", proxied: true}).notice(city, "/opt/beads/bd", "")
-		steps := []string{
-			"1. stop every client of the database, with `gc stop '/srv/my city'`",
-			"(gc's controller, its native reads and its agents are among them)",
-			"2. if the database has a Dolt remote, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
-			"if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
-			"3. in the scope, on one clone per remote, run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
-			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
-			"5. restart the clients, with `gc start '/srv/my city'`",
-		}
-		at := -1
-		for _, step := range steps {
-			i := strings.Index(got, step)
-			if i < 0 {
-				t.Fatalf("proxied notice lacks %q:\n%s", step, got)
-			}
-			if i <= at {
-				t.Fatalf("proxied notice has %q out of order:\n%s", step, got)
-			}
-			at = i
-		}
-		if strings.Contains(got, "gc bd") || strings.Contains(got, "/opt/beads/bd dolt push") {
-			t.Fatalf("proxied notice names a command bd does not prescribe there:\n%s", got)
-		}
-	})
-
-	t.Run("proxied, opted in to schema-behind migration", func(t *testing.T) {
-		optedIn := city
-		optedIn.allowBehind = true
-		got := gap(bdSchemaScope{label: "city", root: "/srv/my city", proxied: true}).notice(optedIn, "", "")
-		if !strings.Contains(got, "To migrate it first") || !strings.Contains(got, "`gc stop '/srv/my city'`") || !strings.Contains(got, "bd migrate schema --force") {
-			t.Fatalf("an opted-in proxied notice must still give the stop/force/start route:\n%s", got)
-		}
-	})
-
-	t.Run("proxied, configured migrate command", func(t *testing.T) {
-		configured := city
-		configured.migrateCommand = "cd {{shq .ScopeDir}} && /opt/migrator/bd migrate schema --force"
-		got := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp", proxied: true}).notice(configured, "/opt/beads/bd", "")
-		for _, step := range []string{
-			"1. stop every client of the database, with `gc stop '/srv/my city'`",
-			"run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
-			"3. in the scope, on one clone per remote, run cd /srv/mp && /opt/migrator/bd migrate schema --force (from a shell with no other BEADS_DOLT_* variables set)",
-			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
-			"5. restart the clients, with `gc start '/srv/my city'`",
-		} {
-			if !strings.Contains(got, step) {
-				t.Fatalf("configured proxied notice lacks %q:\n%s", step, got)
-			}
-		}
-		if strings.Contains(got, "/opt/beads/bd migrate schema") {
-			t.Fatalf("the configured command must replace the default migrate step:\n%s", got)
-		}
-	})
-
-	t.Run("team server", func(t *testing.T) {
-		got := gap(bdSchemaScope{label: "city", root: "/srv/my city", proxied: true, teamServer: true}).notice(city, "/opt/beads/bd", "")
-		if !strings.Contains(got, "beads-team-server owns this database's schema and bd only verifies it") || !strings.Contains(got, "the store's server must be upgraded") {
-			t.Fatalf("team-server notice must send the operator to the server:\n%s", got)
-		}
-		for _, absent := range []string{"migrate schema", "--force", "gc stop"} {
-			if strings.Contains(got, absent) {
-				t.Fatalf("team-server notice names %q, a client migration:\n%s", absent, got)
-			}
+		requireInOrder(t, err.Error(),
+			"provider-owned beads start: Error: This database is at schema v74; this bd release uses schema v75.",
+			"Scripted/CI consent: BD_ALLOW_MIGRATE=1 bd <command>",
+			"; bd schema: city database (scope directory "+shellQuotePOSIXPath(city)+")",
+			"cd "+shellQuotePOSIXPath(city)+" && BEADS_DIR="+shellQuotePOSIXPath(city)+"/.beads bd migrate schema",
+		)
+		var exit *providerOpExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("err = %v, want it to still unwrap to the provider's exit", err)
 		}
 	})
 }
 
-// TestBdMigrateConsentRemediationFollowsTheScopeTopology pins the
-// error-driven remediation per topology: bd's refusal stays verbatim, and the
-// line after it gives a proxied scope the stop/force/start route and a
-// team-server scope the server upgrade instead of a client migration.
-func TestBdMigrateConsentRemediationFollowsTheScopeTopology(t *testing.T) {
+// TestScopeReadinessErrorNamesABdRefusalAsUnserved pins that a readiness
+// failure carrying bd's schema message leaves the scope unserved with its
+// remediation even when gc could not read the database's cursors itself.
+func TestScopeReadinessErrorNamesABdRefusalAsUnserved(t *testing.T) {
 	t.Setenv("GC_BEADS", "")
-	cityPath := t.TempDir()
 	rigPath := t.TempDir()
-	useBdMigrateConsentCityConfigForTest(t, &config.City{Rigs: []config.Rig{{Name: "mp", Path: rigPath}}})
-	refusal := errors.New("bd list: Error: proxy.migrate.unsupported: migrate schema is not supported in proxied-server mode without --force")
+	writeScopeMetadataForTest(t, rigPath, directScopeMetadataForTest)
+	useBdSchemaRefusalCityConfigForTest(t, &config.City{Rigs: []config.Rig{{Name: "mp", Path: rigPath}}})
+	liveBdSchemaDeps.read = func(string, bdSchemaScope) (bdSchemaGap, bool, error) {
+		return bdSchemaGap{}, false, errors.New("proxied scope: no live bd proxy (no_record)")
+	}
 
-	t.Run("proxied", func(t *testing.T) {
-		writeScopeMetadataForTest(t, rigPath, proxiedScopeMetadataForTest)
-		got := withBdMigrateConsentRemediation(cityPath, rigPath, refusal).Error()
-		if !strings.HasPrefix(got, refusal.Error()+"; bd schema: rig \"mp\" database (scope directory "+rigPath+")") {
-			t.Fatalf("bd's refusal is not kept verbatim ahead of gc's scope line: %s", got)
-		}
-		for _, want := range []string{
-			"1. stop every client of the database, with `gc stop " + cityPath + "`",
-			"BEADS_DIR=" + rigPath + "/.beads bd list",
-			"BEADS_DIR=" + rigPath + "/.beads bd migrate schema --force",
-			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
-			"5. restart the clients, with `gc start " + cityPath + "`",
-		} {
-			if !strings.Contains(got, want) {
-				t.Fatalf("proxied remediation lacks %q: %s", want, got)
+	readinessErr := errors.New("bd list: " + bdConsentRefusalForTest())
+	err := scopeReadinessError("/city", rigPath, readinessErr)
+	var unserved *bdSchemaUnservedError
+	if !errors.As(err, &unserved) || !errors.Is(err, readinessErr) {
+		t.Fatalf("err = %v, want an unserved error wrapping the readiness failure", err)
+	}
+	requireInOrder(t, err.Error(), "waiting for initialized bead scope readiness: bd list: Error: This database is at schema v74", `bd schema: rig "mp" database`, "bd migrate schema")
+
+	plain := scopeReadinessError("/city", rigPath, errors.New("bd list: timeout"))
+	if errors.As(plain, &unserved) || strings.Contains(plain.Error(), "bd schema:") {
+		t.Fatalf("non-refusal readiness failure changed: %v", plain)
+	}
+}
+
+// TestStartBeadsLifecycleLeavesARigBdRefusedUnserved pins that a rig whose
+// init failed with bd's schema message is left unserved rather than taking
+// the city down, says what it waits for (a migration, or its server's
+// upgrade), and carries the rig's remediation.
+func TestStartBeadsLifecycleLeavesARigBdRefusedUnserved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		metadata  string
+		wantUntil string
+		want      string
+	}{
+		{"consent refusal", directScopeMetadataForTest, "leaving the rig unserved until its database is migrated", "bd migrate schema"},
+		{"team server", teamServerScopeMetadataForTest, "leaving the rig unserved until its server is upgraded", "there is no client-side step"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "refused", "healthy")
+			writeScopeMetadataForTest(t, cfg.Rigs[0].Path, tc.metadata)
+			useBdSchemaNoticesForTest(t)
+			useBdSchemaRefusalCityConfigForTest(t, cfg)
+			var inited []string
+			old := startBeadsLifecycleInitRig
+			startBeadsLifecycleInitRig = func(city, dir, _ string) error {
+				inited = append(inited, dir)
+				if dir == cfg.Rigs[0].Path {
+					return withBdSchemaRefusalRemediation(city, dir, errors.New("provider-owned beads init: "+bdConsentRefusalForTest()))
+				}
+				return nil
 			}
-		}
-	})
+			t.Cleanup(func() { startBeadsLifecycleInitRig = old })
 
-	t.Run("team server", func(t *testing.T) {
-		writeScopeMetadataForTest(t, rigPath, `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_team_server":true,"dolt_database":"mp"}`)
-		got := withBdMigrateConsentRemediation(cityPath, rigPath, refusal).Error()
-		if !strings.HasPrefix(got, refusal.Error()+"; ") || !strings.Contains(got, "the store's server must be upgraded") {
-			t.Fatalf("team-server remediation = %s", got)
-		}
-		if strings.Contains(got, "migrate schema --force") || strings.Contains(got, "gc stop") {
-			t.Fatalf("team-server remediation names a client migration: %s", got)
-		}
+			var stderr bytes.Buffer
+			if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+				t.Fatalf("startBeadsLifecycle: %v", err)
+			}
+			if len(inited) != 2 || inited[1] != cfg.Rigs[1].Path {
+				t.Fatalf("rigs initialized = %v, want both, the healthy one after the refused one", inited)
+			}
+			requireInOrder(t, stderr.String(), `init rig "refused" beads: provider-owned beads init: Error: This database is at schema v74`, `bd schema: rig "refused" database`, tc.want, tc.wantUntil)
+		})
+	}
+}
+
+// TestBdSchemaDoctorCheckWarnsOnADataAuthProxy pins that gc doctor does not
+// call a database it could not read because its proxy serves only bd's own
+// handshake OK: the check warns and names the bd command that reads it,
+// unless bd's own last read of it (gc's readiness ping) said nothing about the
+// schema.
+func TestBdSchemaDoctorCheckWarnsOnADataAuthProxy(t *testing.T) {
+	city := bdSchemaScope{label: "city", root: "/city", proxied: true}
+	c := newBdSchemaDoctorCheckForTest([]bdSchemaScope{city}, map[string]bdSchemaReadForTest{
+		"city": {err: errors.Join(errors.New("proxied scope: the bd proxy on 127.0.0.1:41234 serves only bd's own handshake"), proxyendpoint.ErrDataAuthRequired)},
 	})
+	r := c.Run(&doctor.CheckContext{CityPath: "/city"})
+	if r.Status != doctor.StatusWarning || len(r.Details) != 1 {
+		t.Fatalf("got %+v, want a warning with the scope's detail", r)
+	}
+	if !strings.Contains(r.Details[0], "check it with `cd /city && BEADS_DIR=/city/.beads /opt/beads/bd list`") {
+		t.Fatalf("detail does not name the bd command that reads the database: %q", r.Details[0])
+	}
+
+	c.deps.observed = func(string, string) (*bdSchemaRefusal, bool) { return nil, true }
+	if r := c.Run(&doctor.CheckContext{CityPath: "/city"}); r.Status != doctor.StatusOK || len(r.Details) != 0 {
+		t.Fatalf("a database bd's own read found nothing to say about is checked: %+v", r)
+	}
+
+	dead := newBdSchemaDoctorCheckForTest([]bdSchemaScope{city}, map[string]bdSchemaReadForTest{
+		"city": {err: errors.New("proxied scope: no live bd proxy (no_record)")},
+	})
+	if r := dead.Run(&doctor.CheckContext{CityPath: "/city"}); r.Status != doctor.StatusOK {
+		t.Fatalf("a stopped proxy is not a warning: %+v", r)
+	}
+}
+
+// TestBdSchemaScopesForListsAProviderOwnedDirectScope pins the shape
+// `gc init --beads-transport direct` writes, a bd-owned server-mode scope
+// with a provider-ownership record: neither the direct nor the proxied lane
+// takes it, so it has a lane of its own, read as a direct (never proxied)
+// scope.
+func TestBdSchemaScopesForListsAProviderOwnedDirectScope(t *testing.T) {
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_BEADS_BACKEND", "")
+	cityPath := t.TempDir()
+	writeScopeMetadataForTest(t, cityPath, directScopeMetadataForTest)
+	if err := persistProviderScopeOwnership(cityPath, cityPath, providerScopeIntent{Transport: "direct", Target: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := markProviderScopeOwnershipReady(cityPath, cityPath); err != nil {
+		t.Fatal(err)
+	}
+	if bdSchemaScopeEligible(cityPath, cityPath) || bdSchemaProxiedScopeEligible(cityPath, cityPath) {
+		t.Fatal("a provider-owned direct scope is taken by the direct or proxied lane")
+	}
+	scopes := bdSchemaScopesFor(cityPath, nil)
+	if len(scopes) != 1 || scopes[0].proxied {
+		t.Fatalf("scopes = %+v, want the city as a direct scope", scopes)
+	}
 }
