@@ -54,5 +54,5 @@ func (p *Provider) warnDroppedHTTPToken(name string) {
 	if p.citySet {
 		city = fmt.Sprintf(" in city %q", p.cityName)
 	}
-	fmt.Fprintf(p.warnings(), "gc: warning: exec runtime %s%s: BEADS_HTTP_TOKEN was not sent to session %q or to any later session: the runtime's protocol handshake does not declare its boxes local (\"locality\": \"local\"), and a raw bearer never leaves the controller host. Give the box its own Beads credentials file and set BEADS_CREDENTIALS_FILE in the agent env to authenticate bd there\n", p.script, city, name) //nolint:errcheck // best-effort warning
+	fmt.Fprintf(p.warnings(), "gc: warning: exec runtime %s%s: BEADS_HTTP_TOKEN was not sent to session %q, and is not sent to any session while the runtime has not declared its boxes local in a successful protocol handshake (\"locality\": \"local\"): a raw bearer never leaves the controller host. Give the box its own Beads credentials file and set BEADS_CREDENTIALS_FILE in the agent env to authenticate bd there\n", p.script, city, name) //nolint:errcheck // best-effort warning
 }

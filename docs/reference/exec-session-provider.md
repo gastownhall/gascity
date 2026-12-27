@@ -330,6 +330,9 @@ the script speaks and which optional capabilities it implements:
 host. Absent, or any other value, reads as remote. A container on gc's host
 is local too; that its boxes also share gc's filesystem and user is what
 `fs.host` adds (see [Host filesystem (`fs.host`)](#host-filesystem-fshost)).
+A script that declares `"local"` receives the controller's Beads Cloud
+credential settings unchanged, a raw `BEADS_HTTP_TOKEN` included (see
+[Session environment](#session-environment)).
 
 Scripts that do not implement `protocol` (exit 2) are treated as version 0
 with no optional capabilities — every pre-handshake script remains valid.
@@ -756,7 +759,8 @@ An empty value means the variable must be unset. gc sends some keys empty on
 purpose, `GC_CONTROLLER_TOKEN` among them, so that a value inherited from its
 own environment does not reach the agent. The script itself runs with gc's
 environment, so a script that starts the agent as its own child must apply
-those empty values too.
+those empty values too. A script whose boxes run elsewhere must not forward
+its own environment to them: it is gc's, credentials included.
 
 Provider credentials in the supervisor's environment therefore reach every
 session. `GC_SUPERVISOR_OMIT_PROVIDER_CREDS=1` does not change that: it only
@@ -764,10 +768,9 @@ keeps them out of the launchd plist or systemd unit that `gc` generates, and
 out of a `gc supervisor run` that `gc` forks. The bundled
 `contrib/session-scripts/gc-session-k8s` copies `env` into the pod spec as
 literal `env` values (it drops or rewrites a few `GC_*` keys, and drops
-`BEADS_HTTP_TOKEN`), and Kubernetes
-gives a literal `env` entry precedence over the same key from `envFrom`, so a
-credential in the supervisor's environment overrides one you supply through
-`envFrom`.
+`BEADS_HTTP_TOKEN`), and Kubernetes gives a literal `env` entry precedence
+over the same key from `envFrom`, so a credential in the supervisor's
+environment overrides one you supply through `envFrom`.
 
 In a city with a Beads Cloud (`bd connect`) store, `env` also carries the
 controller's credential inputs for that store: `BEADS_CREDENTIALS_FILE`,
@@ -785,8 +788,10 @@ authenticate `bd` in such a box, put a Beads credentials file on the box and
 set `BEADS_CREDENTIALS_FILE` to its path in the agent env.
 
 A script that declares `"locality": "local"` gets these keys as a tmux session
-does, the raw token included, so it must keep `env` off command lines that
-other users can read and out of stored configuration such as a container's.
+does, the raw token included, so it must keep `env` off command lines and out
+of files that other users can read, a container's stored configuration
+included. A local script without a `protocol` op reads as remote: declare
+`"locality": "local"` to keep receiving these keys.
 
 ### Startup Hints
 

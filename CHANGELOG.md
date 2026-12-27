@@ -1204,23 +1204,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer receive the controller's http credential inputs (see Fixed): an
   agent in a pod, a container or on an ssh box gets neither the controller's
   credentials file, token helper, CA file, plain-http consent and proxy
-  settings, nor a raw `BEADS_HTTP_TOKEN`. Authenticate `bd` there from a
+  settings, nor a raw `BEADS_HTTP_TOKEN`, not even one set in config.
+  Authenticate `bd` there from a
   credentials file or token helper on that box, named in the agent, provider
   or `[workspace.env]` config. Pods, containers and boxes created before the
   upgrade keep the environment they started with until they are recreated.
 
-- **Proxy and Beads credential settings that reach sessions only through
-  `GC_SUPERVISOR_ENV` no longer reach k8s, ssh or remote exec sessions, in
-  every city.** Those providers now forward `HTTP_PROXY`, `HTTPS_PROXY` and
-  `NO_PROXY` (either case), `BEADS_CREDENTIALS_FILE`,
-  `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE` and
-  `BEADS_HTTP_ALLOW_INSECURE` only when the city's `[workspace.env]`, a
-  provider's or an agent's env sets them, because a value from the
-  controller's environment describes the controller's host. A remote exec
-  session is one whose runtime's handshake does not declare
-  `"locality": "local"`. If agents in pods, containers or on ssh boxes need a
-  proxy, move it to `[workspace.env]` or the agent env. Sessions on the
-  controller's host are unchanged.
+- **Proxy and Beads credential settings from the controller's environment no
+  longer reach k8s, ssh or remote exec sessions, in every city.** Those
+  providers now forward `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (either
+  case), `BEADS_CREDENTIALS_FILE`, `BEADS_HTTP_TOKEN_COMMAND`,
+  `BEADS_HTTP_CA_FILE` and `BEADS_HTTP_ALLOW_INSECURE` only when the city's
+  `[workspace.env]`, a provider's or an agent's env sets them, because a value
+  from the controller's environment describes the controller's host. That
+  covers values passed through `GC_SUPERVISOR_ENV` and the
+  `BEADS_CREDENTIALS_FILE` gc copies into a Dolt city's sessions; the
+  `GC_DOLT_PASSWORD` gc resolves from that file still reaches them. A remote
+  exec session is one whose runtime's `protocol` handshake does not declare
+  `"locality": "local"`: the bundled `gc-session-k8s` and `gc-session-docker`
+  (a container on the controller's host included), and any script without a
+  `protocol` op. A local script without one must declare
+  `"locality": "local"` to keep receiving these keys. If agents in pods,
+  containers or on ssh boxes need a proxy, move it to `[workspace.env]` or the
+  agent env. Sessions on the controller's host are unchanged.
 
 ### Added
 
@@ -2639,48 +2645,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks first is never promised an atomic transaction the store then
   applies one write at a time.
 
-- **A Beads Cloud (`bd connect`) city authenticates under the supervisor,
-  in agent sessions and in gates.** gc opens an http store in process from
-  the controller's own `BEADS_HTTP_TOKEN` / `BEADS_HTTP_TOKEN_COMMAND` /
+- **A Beads Cloud (`bd connect`) city authenticates under the supervisor, in
+  agent sessions and in gates.** gc opens an http store in process from the
+  controller's own `BEADS_HTTP_TOKEN` / `BEADS_HTTP_TOKEN_COMMAND` /
   credentials file, but the systemd/launchd unit `gc start` writes left all
   three out, agent sessions received them only when named in
   `GC_SUPERVISOR_ENV`, and gates never received the token command, so the
-  supervisor's controller, agents' own `bd` and gate checks reached the
-  server with no credential. The unit now carries `BEADS_CREDENTIALS_FILE`,
+  supervisor's controller, agents' own `bd` and gate checks reached the server
+  with no credential. The unit now carries `BEADS_CREDENTIALS_FILE`,
   `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE`,
-  `BEADS_HTTP_ALLOW_INSECURE` and the `HTTP(S)_PROXY` / `NO_PROXY` keys
-  (upper and lower case) when they are set in the shell that regenerates it
-  (`gc start` with a service manager, or `gc supervisor install`); an
-  existing unit keeps its old environment until then. The unit file stays
-  0600, since a proxy URL can hold credentials, and every `%` in it is now
-  written as `%%`, so systemd no longer drops a percent-encoded proxy
-  password or a path containing `%`. Sessions of a city with an http scope
-  (the city or any rig) get the same keys plus `BEADS_HTTP_TOKEN` when the
-  controller itself holds one, and every credential key the controller does
-  not hold is pinned empty, so a session started after this change does not
-  pick up a stale copy from tmux's global environment or from the process
-  that spawned it, which would otherwise outrank the controller's
-  credential. An explicit `[workspace.env]` or agent value still wins, except
-  for `BEADS_CREDENTIALS_FILE`: the in-process client reads only the
-  controller's, so sessions on the controller's host use it too and gc warns
-  once per city that sets its own (k8s, ssh and remote exec sessions use the
-  value you set; see below). Gates get the token command and CA value, plus the proxy keys and
-  `BEADS_HTTP_ALLOW_INSECURE` on an http store; a gate runs the token command
-  with `HOME=<city>` and a narrow `PATH`, and bd stops at a configured
+  `BEADS_HTTP_ALLOW_INSECURE` and the `HTTP(S)_PROXY` / `NO_PROXY` keys (upper
+  and lower case) when they are set in the shell that regenerates it (`gc
+  start` with a service manager, or `gc supervisor install`); an existing unit
+  keeps its old environment until then. The unit file stays 0600, since a
+  proxy URL can hold credentials, and every `%` in it is now written as `%%`,
+  so systemd no longer drops a percent-encoded proxy password or a path
+  containing `%`. Sessions of a city with an http scope (the city or any rig)
+  get the same keys plus `BEADS_HTTP_TOKEN` when the controller itself holds
+  one, and every credential key the controller does not hold is pinned empty
+  (in sessions on the controller's host; remote sessions get neither, see
+  below), so a session started after this change does not pick up a stale copy
+  from tmux's global environment or from the process that spawned it, which
+  would otherwise outrank the controller's credential. An explicit
+  `[workspace.env]` or agent value still wins, except for
+  `BEADS_CREDENTIALS_FILE`: the in-process client reads only the controller's,
+  so sessions on the controller's host use it too and gc warns once per city
+  that sets its own (k8s, ssh and remote exec sessions use the value you set;
+  see below). Gates get the token command and CA value, plus the proxy keys
+  and `BEADS_HTTP_ALLOW_INSECURE` on an http store; a gate runs the token
+  command with `HOME=<city>` and a narrow `PATH`, and bd stops at a configured
   credential that fails, so name the helper by an absolute path that does not
   read `$HOME` or `~`. `BEADS_CREDENTIALS_FILE` is always absolute, with bd's
   default file named only when it exists, for sessions, gates, orders, hooks
   and the bd gc runs for an http scope, so they all name the same file and
   bd's token cache beside it works. A rig with no store config of its own in
-  an http city whose managed Dolt runtime does not resolve gets no file
-  named; bd then falls back to its default under the same HOME, as before.
-  The absolute path also now applies to the credentials file gc passes for a
-  Dolt scope, which forwarded a relative value as written. `BEADS_HTTP_CA_FILE` is passed through as
-  set (bd refuses a relative CA path) and reaches gc-spawned bd and the token
-  request only: the in-process data plane trusts the CA that `bd connect
-  --ca-file` recorded, so a private CA on that lane goes through `bd connect
-  --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the unit file;
-  persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
+  an http city whose managed Dolt runtime does not resolve gets no file named;
+  bd then falls back to its default under the same HOME, as before. The
+  absolute path also now applies to the credentials file gc passes for a Dolt
+  scope, which forwarded a relative value as written. `BEADS_HTTP_CA_FILE` is
+  passed through as set (bd refuses a relative CA path) and reaches gc-spawned
+  bd and the token request only: the in-process data plane trusts the CA that
+  `bd connect --ca-file` recorded, so a private CA on that lane goes through
+  `bd connect --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the
+  unit file; persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
 
 - **k8s, ssh and remote exec sessions no longer receive the controller's
   Beads Cloud credential inputs.** The http credential projection above also
