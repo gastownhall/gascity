@@ -99,7 +99,7 @@ func (c *bdSchemaDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult 
 			// the credentials bd itself would (the scope's .beads/.env, or
 			// the credentials file's section for the server).
 			handshake++
-			detail += "; gc offered the credentials bd uses for this scope (its .beads/.env BEADS_DOLT_PASSWORD, or the credentials file's section for the server); make bd's own binding work for the scope, then run this check again"
+			detail += "; gc offered the credentials bd reads from files for this scope (its .beads/.env, or the credentials file's section for the server). gc does not read BEADS_DOLT_PASSWORD or BEADS_DOLT_SERVER_USER from your shell, so a bd that works only because of them does not help here: put the password in the scope's .beads/.env, or in the credentials file's [host:port] section, then run this check again"
 		}
 		unreadable = append(unreadable, detail)
 	}

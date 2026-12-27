@@ -97,6 +97,7 @@ func bdOwnedExternalScopeForTest(t *testing.T) (cityPath, rigPath string) {
 	t.Setenv("GC_DOLT_PASSWORD", "gc-own-password")
 	t.Setenv("GC_DOLT_USER", "gc-own-user")
 	t.Setenv("BEADS_DOLT_PASSWORD", "ambient-password")
+	t.Setenv("BEADS_DOLT_SERVER_USER", "ambient-user")
 	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "no-credentials"))
 	cityPath = t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o700); err != nil {
@@ -223,8 +224,8 @@ const bdDataBehindProxiedBody150 = `refusing to auto-apply 1 pending schema migr
   pulled. On schema alone it looks like a first-mover, which is why the line
   above reads the way it does — but applying the pending migration here would
   put new schema commits on a history that is missing those commits. Once a
-  migration moves a tracked table onto Dolt's ignore plane (0062's ` + "`events`" + `),
-  every later ` + "`bd dolt pull`" + ` refuses to merge and this clone can no longer
+  migration moves a tracked table onto Dolt's ignore plane (0062's ` + "`" + `events` + "`" + `),
+  every later ` + "`" + `bd dolt pull` + "`" + ` refuses to merge and this clone can no longer
   fetch the commits it was already behind on (#6575, #6368).
 
   Pull first — that is the whole remedy:
@@ -233,8 +234,8 @@ const bdDataBehindProxiedBody150 = `refusing to auto-apply 1 pending schema migr
   nothing local is merged or discarded.
 
   That pull cannot be run from here: this workspace is in proxied-server mode,
-  which refuses ` + "`bd dolt pull`" + ` at the front door (proxy.dolt_pull.unsupported),
-  along with ` + "`bd dolt push`" + `, the bare ` + "`bd migrate`" + ` and ` + "`bd conflicts`" + `. Run
+  which refuses ` + "`" + `bd dolt pull` + "`" + ` at the front door (proxy.dolt_pull.unsupported),
+  along with ` + "`" + `bd dolt push` + "`" + `, the bare ` + "`" + `bd migrate` + "`" + ` and ` + "`" + `bd conflicts` + "`" + `. Run
   it — and any conflict resolution it needs — where the database lives: on
   the server host, from a workspace with direct access to that database.
 
@@ -246,24 +247,26 @@ const bdDataBehindProxiedBody150 = `refusing to auto-apply 1 pending schema migr
         bd migrate schema --force
         (bd migrate schema --global --force for the shared global database)
   Unlike the pull, that consent step CAN be run from here: the proxied front
-  door refuses the bare ` + "`bd migrate`" + ` verb, not ` + "`bd migrate schema --force`" + `,
+  door refuses the bare ` + "`" + `bd migrate` + "`" + ` verb, not ` + "`" + `bd migrate schema --force` + "`" + `,
   and the provider open applies the migration under it. That is exactly why
   it has to wait — run it only after the pull on the server host completes.
   Stop every library client connected to this proxy's backend before it,
   and restart them once it completes: the proxy does not track them, and
   the migration changes the schema underneath them.
 
-  Do NOT use ` + "`bd migrate --force`" + ` to get past this. It applies the migration
+  Do NOT use ` + "`" + `bd migrate --force` + "`" + ` to get past this. It applies the migration
   while this clone is still behind — the exact state this stop exists to
-  prevent — and the ` + "`bd dolt push`" + ` that would follow is rejected as a
+  prevent — and the ` + "`" + `bd dolt push` + "`" + ` that would follow is rejected as a
   non-fast-forward, because the clone is still missing the remote's commits.
-  The same holds for ` + "`bd migrate schema --force`" + ` until the pull has
+  The same holds for ` + "`" + `bd migrate schema --force` + "`" + ` until the pull has
   finished: what makes it safe is that there is nothing left to pull by then.
   Being in proxied-server mode does not put that out of reach: the front door
-  refuses the bare ` + "`bd migrate`" + ` verb, not ` + "`bd migrate schema --force`" + `, and
+  refuses the bare ` + "`" + `bd migrate` + "`" + ` verb, not ` + "`" + `bd migrate schema --force` + "`" + `, and
   BD_ALLOW_REMOTE_MIGRATE=1 grants the same consent to ANY command, including
   the one you just ran. Both are honored before this stop is even reached, so
   do not reach for either to get past it.
+
+  Smart gate (#4516): this clone is behind the remote in data commits it has not pulled, so it is not the first-mover it looks like on schema alone — migrating in place would diverge from those commits, and can leave every later ` + "`" + `bd dolt pull` + "`" + ` refusing to merge (#6575, #6368). Run ` + "`" + `bd dolt pull` + "`" + ` on the server host first (this workspace is in proxied-server mode, which refuses it — proxy.dolt_pull.unsupported), then retry here: this clone is then the true first-mover it looked like — but on this shared store the migrate still needs explicit consent (` + "`" + `bd migrate schema --force` + "`" + `), because it promotes the schema for every co-resident bd client at once and clients still on an older binary will refuse this database until they are upgraded (#5920).
 
   Note: BD_ALLOW_REMOTE_MIGRATE=yes is set but was not recognized —
   use BD_ALLOW_REMOTE_MIGRATE=1 to unlock.
@@ -297,7 +300,8 @@ func TestBdQuoteDropsOnlyConsentRecommendations(t *testing.T) {
 			"  BD_ALLOW_REMOTE_MIGRATE=1 grants the same consent to ANY command, including\n" +
 			"  the one you just ran. Both are honored before this stop is even reached, so\n" +
 			"  do not reach for either to get past it.",
-		"Note: BD_ALLOW_REMOTE_MIGRATE=yes is set but was not recognized —",
+		"Note: BD_ALLOW_REMOTE_MIGRATE=yes is set but was not recognized",
+		"Smart gate (#4516): this clone is behind the remote in data commits it has not pulled",
 	} {
 		if !strings.Contains(r.text, kept) {
 			t.Fatalf("the strip dropped bd's warning or diagnostic %q:\n%s", kept, r.text)
@@ -305,6 +309,9 @@ func TestBdQuoteDropsOnlyConsentRecommendations(t *testing.T) {
 	}
 	if strings.Contains(r.text, "to unlock") {
 		t.Fatalf("the strip kept bd's recommendation to set the variable:\n%s", r.text)
+	}
+	if strings.Contains(r.text, "was not recognized —") {
+		t.Fatalf("the strip left the dash that led into the dropped recommendation:\n%s", r.text)
 	}
 
 	consent := strings.Join(withoutBdConsentRecommendations(strings.Split(bdConsentBody150, "\n")), "\n")
@@ -447,7 +454,7 @@ func TestBdSchemaDoctorCheckNamesWhyABdOwnedScopeWasNotChecked(t *testing.T) {
 		want string
 	}{
 		{errBdSchemaBdOwnedDown, "start the city with `gc start /city` and run `gc doctor --check bd-schema` again"},
-		{errors.Join(errBdSchemaBdOwnedUnread, errors.New("Error 1045 (28000): Access denied")), "gc offered the credentials bd uses for this scope"},
+		{errors.Join(errBdSchemaBdOwnedUnread, errors.New("Error 1045 (28000): Access denied")), "gc does not read BEADS_DOLT_PASSWORD or BEADS_DOLT_SERVER_USER from your shell"},
 	} {
 		c := newBdSchemaDoctorCheckForTest([]bdSchemaScope{scope}, map[string]bdSchemaReadForTest{`rig "mp"`: {err: tc.err}})
 		r := c.Run(&doctor.CheckContext{CityPath: "/city"})
@@ -501,5 +508,48 @@ func TestBdForkSkewStopGetsNoPullRoute(t *testing.T) {
 	line := parseBdSchemaRefusal(text).notice(bdSchemaCity{path: "/city"}, bdSchemaScope{label: "city", root: "/city"}, "")
 	if strings.Contains(line, "take its migration with `bd dolt pull`") {
 		t.Fatalf("gc tells a forked clone to pull, which bd's quoted body says can no longer merge:\n%s", line)
+	}
+}
+
+// TestBdOwnedProductionOpenerHandsThePoolOnlyBdsCredentials pins the
+// production opener's hand-off to the shared pool, past the seam the other
+// tests swap: for a bd-owned scope bound to another host it hands over root
+// with no password, though the process holds GC_DOLT_PASSWORD, GC_DOLT_USER,
+// an ambient BEADS_DOLT_PASSWORD and BEADS_DOLT_SERVER_USER and the city root
+// has a .beads/.env; and the scope's own .beads/.env password once it has one.
+func TestBdOwnedProductionOpenerHandsThePoolOnlyBdsCredentials(t *testing.T) {
+	cityPath, rigPath := bdOwnedExternalScopeForTest(t)
+	type handoff struct{ host, port, user, password, database string }
+	var got []handoff
+	oldOpen, oldSocket := bdOwnedPoolOpen, bdOwnedPoolOpenSocket
+	bdOwnedPoolOpen = func(host, port, user, password, database string) (*sql.DB, error) {
+		got = append(got, handoff{host, port, user, password, database})
+		return sql.OpenDB(&fakeBdOwnedServer{main: int64(linkedCursorsForTest().Main)}), nil
+	}
+	bdOwnedPoolOpenSocket = func(string, string, string, string) (*sql.DB, error) {
+		t.Fatal("a TCP binding was handed to the socket pool")
+		return nil, nil
+	}
+	t.Cleanup(func() { bdOwnedPoolOpen, bdOwnedPoolOpenSocket = oldOpen, oldSocket })
+	if bdOwnedSchemaOpen == nil {
+		t.Fatal("no production opener")
+	}
+	scope := bdSchemaScope{label: `rig "mp"`, root: rigPath, rig: "mp", bdOwned: true}
+
+	if _, _, err := readBdOwnedSchemaGap(cityPath, scope); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(got) != 1 || got[0] != (handoff{"dolt.other.example", "3307", "root", "", "mp"}) {
+		t.Fatalf("pool hand-off = %+v, want root with no password at dolt.other.example:3307/mp", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(rigPath, ".beads", ".env"), []byte("BEADS_DOLT_PASSWORD=from-scope-env\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readBdOwnedSchemaGap(cityPath, scope); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(got) != 2 || got[1].user != "root" || got[1].password != "from-scope-env" {
+		t.Fatalf("pool hand-off = %+v, want the scope's own .beads/.env password", got)
 	}
 }

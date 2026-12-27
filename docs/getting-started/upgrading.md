@@ -206,7 +206,10 @@ resolve the same one.
 
 A database `bd` serves in server mode for its own scope
 (`gc init --beads-transport direct`) is read at that server, with the
-credentials `bd` itself would use for it. `gc doctor` may start the server
+credentials `bd` itself would use for it. Gas City does not read
+`BEADS_DOLT_PASSWORD` or `BEADS_DOLT_SERVER_USER` from your shell: put the
+password in the scope's `.beads/.env`, or in the credentials file's
+`[host:port]` section. `gc doctor` may start the server
 while it checks the city; if the server still cannot be reached, or refuses
 the read, `gc doctor` warns that the database was not checked and says why. A
 server-mode `bd list` does not report a pending migration.

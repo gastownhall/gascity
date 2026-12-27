@@ -549,12 +549,23 @@ type bdOwnedDial struct {
 
 // bdOwnedSchemaOpen opens the read connection pool for a bd-owned scope;
 // swapped by tests, which answer the cursor reads without a server.
-var bdOwnedSchemaOpen = func(d bdOwnedDial) (*sql.DB, error) {
+var bdOwnedSchemaOpen = openBdOwnedSchemaDB
+
+// openBdOwnedSchemaDB is the production opener: it hands the dial's endpoint
+// and bd's credentials to the shared pool, and nothing else.
+func openBdOwnedSchemaDB(d bdOwnedDial) (*sql.DB, error) {
 	if d.socket != "" {
-		return doltpool.OpenSocket(d.socket, d.user, d.password, d.database)
+		return bdOwnedPoolOpenSocket(d.socket, d.user, d.password, d.database)
 	}
-	return doltpool.Open(d.host, d.port, d.user, d.password, d.database)
+	return bdOwnedPoolOpen(d.host, d.port, d.user, d.password, d.database)
 }
+
+// bdOwnedPoolOpen and bdOwnedPoolOpenSocket are the pool the production
+// opener hands a dial to; swapped by the test that pins what it hands over.
+var (
+	bdOwnedPoolOpen       = doltpool.Open
+	bdOwnedPoolOpenSocket = doltpool.OpenSocket
+)
 
 // bdOwnedCredentials resolves the user and password bd itself would present
 // to host:port for the scope at scopeRoot (beads release/1.5.0

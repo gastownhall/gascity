@@ -181,7 +181,13 @@ var bdConsentRecommendations = []*regexp.Regexp{
 // gc does not rewrite bd's errors.
 func withoutBdConsentRecommendations(lines []string) []string {
 	kept := lines[:0:0]
-	for _, line := range lines {
+	for i, line := range lines {
+		// bd's unrecognized-value note ends its first line with a dash that
+		// leads into the recommendation on the next; with that line gone,
+		// the note ends at the diagnostic instead.
+		if i+1 < len(lines) && bdConsentRecommendations[2].MatchString(lines[i+1]) {
+			line = strings.TrimSuffix(strings.TrimRight(line, " "), " —")
+		}
 		recommends := false
 		for _, re := range bdConsentRecommendations {
 			if re.MatchString(line) {
