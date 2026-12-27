@@ -2964,6 +2964,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/subprocess/stop_not_confirmed_dead_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/subprocess/subprocess_private_unix_test.go"
 resource = "fixed_sleep"
 calls = 2
