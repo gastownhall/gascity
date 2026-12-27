@@ -543,6 +543,59 @@ func TestReleaseCrossStoreGatesReadsAColonBlockerAMemberSharesAPrefixWith(t *tes
 	}
 }
 
+// TestReleaseCrossStoreGatesReadsABlockerAnyGateNeedsRead: two drains gate on
+// the same ':'-holding blocker gc-a:b. bd files it as external to every row
+// of the first drain, whose gate sorts first, but it shares a member's prefix
+// in the second, so the pass reads it, once, and judges both gates by what it
+// read: closed, it releases both. Leaving it out for the first gate must not
+// leave it out for the second.
+func TestReleaseCrossStoreGatesReadsABlockerAnyGateNeedsRead(t *testing.T) {
+	graph := beads.NewMemStoreFrom(1000, nil, nil)
+	graph.IDPrefix = "gcg"
+	external := newGateControl(t, graph)
+	setDrainManifestMembers(t, graph, external, "ops-5")
+	external = mustGetBead(t, graph, external.ID)
+	needing := newGateControl(t, graph)
+	setDrainManifestMembers(t, graph, needing, "gc-5")
+	needing = mustGetBead(t, graph, needing.ID)
+	first, err := ensureCrossStoreGate(beadstest.Graph(graph), external, "gc-a:b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ensureCrossStoreGate(beadstest.Graph(graph), needing, "gc-a:b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first >= second {
+		t.Fatalf("fixture: gate %s must sort before gate %s", first, second)
+	}
+	work := beads.NewMemStore()
+	work.HonorExplicitIDs = true
+	if _, err := work.Create(beads.Bead{ID: "gc-a:b", Title: "blocker", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.Close("gc-a:b"); err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	read := storesResolver(work)
+	report, err := ReleaseCrossStoreGates(beadstest.Graph(graph), func(ids []string) (CrossStoreBlockerResolution, error) {
+		calls = append(calls, slices.Clone(ids))
+		return read(ids)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || !slices.Equal(calls[0], []string{"gc-a:b"}) {
+		t.Fatalf("resolver calls = %v, want one naming gc-a:b", calls)
+	}
+	released := slices.Clone(report.Released)
+	slices.Sort(released)
+	if want := []string{first, second}; !slices.Equal(released, want) || len(report.Unresolved) != 0 {
+		t.Fatalf("report = %+v; want gates %v released by the closed blocker", report, want)
+	}
+}
+
 // TestReleaseCrossStoreGatesReleasesAGateWhoseControlIsGone: a deleted drain
 // control releases its gates.
 func TestReleaseCrossStoreGatesReleasesAGateWhoseControlIsGone(t *testing.T) {

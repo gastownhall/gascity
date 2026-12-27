@@ -137,6 +137,69 @@ func TestCrossStoreGatesCheckReportsUnresolvedGates(t *testing.T) {
 	}
 }
 
+// TestCrossStoreGatesCheckSaysALiteralGateWasHeldWithoutARead: the release pass
+// holds a gate on a typed literal ("discovered-from:<id>"), which bd files as
+// external to every row the gate stands for, as unresolved without reading
+// it. The check says so, in the dangling-blocking-edges check's words, rather
+// than claim no store holds it. A ':'-holding blocker with the prefix of a row
+// the gate may stand for, its owner's or a member's of the drain's manifest,
+// was read, and keeps the plain wording.
+func TestCrossStoreGatesCheckSaysALiteralGateWasHeldWithoutARead(t *testing.T) {
+	cityPath := t.TempDir()
+	binding := sessionSplitRoutes(t, cityPath)
+	manifest, err := json.Marshal(map[string]any{"version": 1, "rows": []map[string]any{{"index": 0, "member_id": "gc-5", "item_root_id": "gcg-root-5"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := binding.Create(beads.Bead{Title: "drain", Type: "task", Metadata: map[string]string{beadmeta.DrainManifestMetadataKey: string(manifest)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beads.BdIDPrefix(control.ID) == "gc-" {
+		t.Fatalf("fixture: drain control %s shares the member's prefix", control.ID)
+	}
+	gate := func(owner, blocker string) beads.Bead {
+		t.Helper()
+		g, err := binding.Create(beads.Bead{
+			Title:  "waits for " + blocker,
+			Type:   "gate",
+			Labels: []string{dispatch.CrossStoreGateLabel},
+			Metadata: map[string]string{
+				beadmeta.RootBeadIDMetadataKey:          "gcg-root",
+				beadmeta.CrossStoreGateOwnerMetadataKey: owner,
+				beadmeta.CrossStoreBlockerMetadataKey:   blocker,
+				beadmeta.CrossStoreGateStateMetadataKey: dispatch.CrossStoreGateStateUnresolved,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	literal := gate(control.ID, "discovered-from:gc-77")
+	ownPrefix := gate("gcg-drain", "gcg-a:b")
+	memberPrefix := gate(control.ID, "gc-a:b")
+	res := newCrossStoreGatesCheck(nil, cityPath, nil).Run(nil)
+	if res.Status != doctor.StatusWarning || len(res.Details) != 3 {
+		t.Fatalf("Run = %+v, want a warning naming the 3 unresolved gates", res)
+	}
+	for _, detail := range res.Details {
+		external := strings.Contains(detail, "bd files as external") && !strings.Contains(detail, "which no store holds")
+		switch {
+		case strings.Contains(detail, literal.ID):
+			if !external {
+				t.Errorf("detail %q: gate %s waits on a typed literal the pass never read; say bd files it as external, not that no store holds it", detail, literal.ID)
+			}
+		case strings.Contains(detail, ownPrefix.ID), strings.Contains(detail, memberPrefix.ID):
+			if external || !strings.Contains(detail, "which no store holds") {
+				t.Errorf("detail %q: its blocker shares the prefix of a row the gate stands for, so it was read and no store holds it", detail)
+			}
+		default:
+			t.Errorf("detail %q names none of the gates", detail)
+		}
+	}
+}
+
 // TestCrossStoreGatesCheckReportsGatesHeldOnlyByAnUnreadableStore: a store the
 // release pass cannot read may hold an open copy of any blocker, so the pass
 // leaves every gate it cannot judge exactly as it is — and gc doctor says so.
@@ -1201,6 +1264,10 @@ func (s *refusesColonIDs) List(q beads.ListQuery) ([]beads.Bead, error) {
 	}
 	return s.Store.List(q)
 }
+
+// CloseStore closes the store it wraps, as a caller closing an opened store
+// closes the handle it was given.
+func (s *refusesColonIDs) CloseStore() error { return closeBeadStoreHandle(s.Store) }
 
 // TestDanglingBlockingEdgesRepairsALiteralAStoreRefusesToRead: bd files the
 // typed literal as external to the row (its prefix is "discovered-", not the

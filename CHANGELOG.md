@@ -1995,9 +1995,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports the blocker unresolved, a drain holds its item behind a
   cross-store gate the release pass keeps open as unresolved, and the
   `dangling-blocking-edges` doctor scan reports the edge; on a city with no
-  class binding the in-progress tier omits it, as bd does; and bd Ready's
-  work-outcome veto ignores it. A store that refuses such an id (a ':' in a
-  URL path) no longer fails the whole read, or the drain, on every pass.
+  class binding the in-progress tier omits it, as bd does; the work-outcome
+  veto of bd Ready and of the native store's Ready (the path a `bd connect`
+  scope takes by default) ignores it; and `gc storage migrate`, the city
+  copy and `--from-rigs` alike, does not look for it in the city's other
+  stores, dropping and recording the edge as one whose blocker no store
+  holds. A store that refuses such an id (a ':' in a URL path) no longer
+  fails the whole read, the drain or the migration, on every pass.
   `gc doctor --fix` re-reads the id with a live read of its own in every
   store before it removes the edge: it keeps the edge when a store returns
   the bead, and keeps it and reports the row while a store cannot be asked

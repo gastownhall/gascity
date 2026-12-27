@@ -875,6 +875,25 @@ func CrossStoreGatesHeldUndecided(store beads.GraphStore, open []beads.Bead, res
 	return held, resolved.Unreadable, nil
 }
 
+// CrossStoreGatesOnExternalLiterals returns, by id, the gates of gates whose
+// blocker the release pass judges without reading it: a ':'-holding blocker
+// bd files as external to every row the gate may stand in for (a typed
+// literal such as "discovered-from:<id>"; gateBlockerIsExternalLiteral). Such
+// a gate is held unresolved because bd files its blocker as external, not
+// because every store was asked for it, and gc doctor says so. owners are the
+// gates' owners their store holds, by id; an owner it does not hold is judged
+// by its id alone, as the pass judges one that is gone.
+func CrossStoreGatesOnExternalLiterals(gates []beads.Bead, owners map[string]beads.Bead) map[string]bool {
+	dependents := gateEdgeDependents(owners)
+	out := make(map[string]bool)
+	for _, gate := range gates {
+		if id := gateBlocker(gate); id != "" && gateBlockerIsExternalLiteral(gate, id, dependents) {
+			out[gate.ID] = true
+		}
+	}
+	return out
+}
+
 // gateBlocker is the bead a gate waits on, external: marker stripped; "" for a
 // gate that names no bead.
 func gateBlocker(gate beads.Bead) string {

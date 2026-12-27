@@ -131,13 +131,24 @@ func (c *crossStoreGatesCheck) Run(*doctor.CheckContext) *doctor.CheckResult {
 		return warnCheck(c.Name(), "could not list cross-store gates", "fix the class binding, then rerun gc doctor", []string{err.Error()})
 	}
 	var details, findings, hints []string
-	var judged []beads.Bead
+	var judged, unresolved []beads.Bead
 	for _, gate := range gates {
 		if gate.Metadata[beadmeta.CrossStoreGateStateMetadataKey] != dispatch.CrossStoreGateStateUnresolved {
 			judged = append(judged, gate)
 			continue
 		}
-		details = append(details, fmt.Sprintf("gate %s (drain %s) waits on %s, which no store holds", gate.ID, gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey], gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey]))
+		unresolved = append(unresolved, gate)
+	}
+	literal, err := gatesOnExternalLiterals(graph, unresolved)
+	if err != nil {
+		return warnCheck(c.Name(), "could not judge the open cross-store gates", "fix the class binding, then rerun gc doctor", []string{err.Error()})
+	}
+	for _, gate := range unresolved {
+		why := "which no store holds"
+		if literal[gate.ID] {
+			why = "which bd files as external to the rows the gate stands for and gc reads no store for, holding the gate as on a blocker no store holds"
+		}
+		details = append(details, fmt.Sprintf("gate %s (drain %s) waits on %s, %s", gate.ID, gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey], gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey], why))
 	}
 	if len(details) > 0 {
 		findings = append(findings, fmt.Sprintf("%d cross-store gate(s) hold drain items on a blocker no store holds", len(details)))
@@ -160,6 +171,30 @@ func (c *crossStoreGatesCheck) Run(*doctor.CheckContext) *doctor.CheckResult {
 	}
 	sort.Strings(details)
 	return warnCheck(c.Name(), strings.Join(findings, "; "), strings.Join(hints, "; "), details)
+}
+
+// gatesOnExternalLiterals returns, by id, the unresolved gates whose blocker
+// the release pass judges without reading it, a ':'-holding blocker bd files
+// as external to every row the gate stands for
+// (dispatch.CrossStoreGatesOnExternalLiterals), so the check says so, as the
+// dangling-blocking-edges check does for such an edge. It reads the gates'
+// owners from graph, the gates' own store, once, and only when a blocker
+// holds a ':'.
+func gatesOnExternalLiterals(graph beads.StoreReader, unresolved []beads.Bead) (map[string]bool, error) {
+	var owners []string
+	for _, gate := range unresolved {
+		if strings.Contains(gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey], ":") {
+			owners = append(owners, strings.TrimSpace(gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey]))
+		}
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	found, err := beads.GetMany(graph, owners)
+	if err != nil {
+		return nil, fmt.Errorf("reading the drain controls of cross-store gates: %w", err)
+	}
+	return dispatch.CrossStoreGatesOnExternalLiterals(unresolved, found), nil
 }
 
 // heldByUnreadableStores returns the open gates a release pass leaves holding

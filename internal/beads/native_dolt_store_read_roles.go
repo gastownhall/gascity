@@ -568,7 +568,8 @@ const nativeReadyEdgeFanoutLimit = 8
 // the read-retry budget every controller tick (#6491), so only the backend that
 // actually requires the fan-out pays for it. A target the read does not return
 // — an external reference, another ledger's row — is no evidence of blocking,
-// on either leg.
+// on either leg, and a ':'-holding target bd files as external to its
+// dependent (BlockingTargetIsExternalLiteral) is not read at all.
 //
 // The result does not depend on edge or fetch order: every fetched target's
 // metadata is parsed exactly once up front, and a malformed one is reported
@@ -604,11 +605,24 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 			edges[anchor.ID] = anchor.Edges
 		}
 	}
+	// A ':'-holding target whose bd prefix is not its dependent's
+	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
+	// such as "discovered-from:<id>" stored as a blocks target) is one bd
+	// files as external and never blocks on, so the role's verdict never
+	// judged it closed and the veto has nothing to extend. It is not looked
+	// up, and vetoes nothing, as BdStore.filterReadyByWorkOutcome treats it:
+	// on the http leg its Get is a request of its own, and a store that
+	// refuses the id rather than answering not-found would fail the whole
+	// filter, and with it every Ready, on each read. A same-prefix target is
+	// looked up whatever it holds.
+	vetoable := func(dependentID string, dep *beadslib.Dependency) bool {
+		return dep != nil && IsReadyBlockingDependencyType(string(dep.Type)) && !BlockingTargetIsExternalLiteral(dependentID, dep.DependsOnID)
+	}
 	var blockerIDs []string
 	seen := make(map[string]bool)
 	for _, id := range ids {
 		for _, dep := range edges[id] {
-			if dep == nil || !IsReadyBlockingDependencyType(string(dep.Type)) || seen[dep.DependsOnID] {
+			if !vetoable(id, dep) || seen[dep.DependsOnID] {
 				continue
 			}
 			seen[dep.DependsOnID] = true
@@ -644,7 +658,7 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 		blocked := false
 		badBlocker := ""
 		for _, dep := range edges[c.ID] {
-			if dep == nil || !IsReadyBlockingDependencyType(string(dep.Type)) {
+			if !vetoable(c.ID, dep) {
 				continue
 			}
 			if _, bad := malformed[dep.DependsOnID]; bad && (badBlocker == "" || dep.DependsOnID < badBlocker) {
