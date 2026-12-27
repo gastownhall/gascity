@@ -1553,7 +1553,7 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 	if err != nil {
 		return withBdSchemaRefusalRemediation(cityPath, scopeRoot, err)
 	}
-	noteBdSchemaOutput(cityPath, scopeRoot, op, stderr)
+	noteBdSchemaOutput(cityPath, scopeRoot, liveBdSchemaDeps.binary(cityPath, scopeRoot), op, stderr)
 	return nil
 }
 
@@ -1751,7 +1751,7 @@ func runProviderOwnedScopeInit(cityPath, dir, prefix, script string) (bool, erro
 	if err != nil {
 		return false, withBdSchemaRefusalRemediation(cityPath, dir, err)
 	}
-	noteBdSchemaOutput(cityPath, dir, "init", stderr)
+	noteBdSchemaOutput(cityPath, dir, liveBdSchemaDeps.binary(cityPath, dir), "init", stderr)
 	return true, nil
 }
 

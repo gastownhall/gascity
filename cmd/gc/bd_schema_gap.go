@@ -11,11 +11,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/doltpool"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -55,6 +58,11 @@ type bdSchemaScope struct {
 	// owns (metadata dolt_team_server): the team server owns its schema and
 	// bd only verifies it, so no client migration is named for it.
 	teamServer bool
+	// bdOwned reports a scope bd owns in direct (server) mode, the shape
+	// `gc init --beads-transport direct` writes. gc reads its cursors
+	// read-only at the endpoint bd's own binding names (readBdOwnedSchemaGap),
+	// never at an endpoint of gc's.
+	bdOwned bool
 }
 
 // bdSchemaGap is a bd scope whose database is not at the schema of the beads
@@ -129,20 +137,14 @@ func newBdSchemaCity(cityPath string, cfg *config.City) bdSchemaCity {
 	return city
 }
 
-// bdServerSelectionEnv are the variables through which bd takes a Dolt
-// server, or shared-server mode, from the shell over the scope's own
-// binding. A migrate command run with any of them set may reach another
-// server, so every notice says to run it without them. A password variable
-// selects nothing and is left alone.
-var bdServerSelectionEnv = []string{
-	"BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "BEADS_DOLT_SERVER_SOCKET",
-	"BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER",
-}
-
-// bdShellNote is what follows every migrate command: the shell must not hold
-// a server-selection variable.
+// bdShellNote is what follows every migrate command. bd reads a server,
+// port, database, user, mode, TLS setting, data directory and more from
+// BEADS_DOLT_* variables ahead of the scope's own binding (and gc projects
+// some of them, BEADS_DOLT_PORT among them, into agent sessions), so a
+// migrate command run with any of them set may reach another database. The
+// password selects nothing and is the one to keep.
 func bdShellNote() string {
-	return "(from a shell with none of " + strings.Join(bdServerSelectionEnv, ", ") + " set)"
+	return "(from a shell with no BEADS_DOLT_* variable set other than BEADS_DOLT_PASSWORD, and no BD_DOLT_SHARED_SERVER)"
 }
 
 // bdCredentialNote is what a notice for a direct scope adds after its steps:
@@ -194,7 +196,7 @@ func (g bdSchemaGap) migrateInstruction(city bdSchemaCity, bdPath string) string
 			"3. in the workspace (with a Dolt remote, on one clone of that remote only), run `%s` %s; "+
 			"4. restart the clients, with `gc start %s`; "+
 			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database: the proxied workspace refuses it. "+
-			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, on the server host, from a workspace with direct access to the database",
+			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, run with the bd release that created the database (a bd at the new schema refuses the pull while the migration is pending), on the server host, from a workspace with direct access to the database",
 			cityArg, g.scopeBdCommand(bdPath, "list"), g.migrateCommand(city, bdPath, true), bdShellNote(), cityArg)
 	}
 	plain := fmt.Sprintf("`%s` %s", g.migrateCommand(city, bdPath, false), bdShellNote())
@@ -348,6 +350,7 @@ func bdSchemaScopesFor(cityPath string, rigs []config.Rig) []bdSchemaScope {
 			scope.teamServer = scopeMetadataRecordsTeamServer(scope.root)
 			scopes = append(scopes, scope)
 		case bdSchemaProviderOwnedDirectScopeEligible(cityPath, scope.root):
+			scope.bdOwned = true
 			scopes = append(scopes, scope)
 		}
 	}
@@ -420,8 +423,8 @@ func bdSchemaProxiedScopeEligible(cityPath, root string) bool {
 // shape `gc init --beads-transport direct` writes: provider-owned, so
 // bdSchemaScopeEligible leaves it out, and not proxied, so the proxied lane
 // does too. Its database is still a Dolt database bd migrates only with an
-// operator's consent. gc reads its cursors where a direct endpoint resolves,
-// and otherwise reports what the pinned bd said about it.
+// operator's consent. gc reads it at the endpoint bd's binding names
+// (bdSchemaScope.bdOwned).
 func bdSchemaProviderOwnedDirectScopeEligible(cityPath, root string) bool {
 	if strings.TrimSpace(root) == "" || !scopeUsesManagedBdStoreContract(cityPath, root) || cityUsesDoltliteBeadsBackend(cityPath) {
 		return false
@@ -524,6 +527,64 @@ func (p bdSchemaProxiedProbe) read(cityPath string, scope bdSchemaScope) (bdSche
 	return gap, found, nil
 }
 
+// errBdSchemaBdOwnedDown is the read error for a scope bd owns in direct
+// mode whose server is not up: bd's binding resolves to no live endpoint.
+// gc never starts that server to read a schema, and a server-mode bd read
+// command does not report a pending migration, so the remedy is to start the
+// city and check again.
+var errBdSchemaBdOwnedDown = errors.New("bd owns this scope's database in direct mode, and its server is not running, so gc could not read its schema")
+
+// readBdOwnedSchemaGap reads a bd-owned direct scope's cursors the way
+// readBdScopeSchemaGap reads a gc-managed one, read-only, at the endpoint the
+// connection contract resolves from bd's own binding: the live server bd
+// recorded in the scope's .beads (dolt-server.pid and dolt-server.port), or
+// the external server its metadata names. Credentials come from gc's usual
+// resolution (doltauth); nothing is written and nothing is started.
+func readBdOwnedSchemaGap(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scope.root)
+	if err != nil {
+		return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedDown, err)
+	}
+	if target.DoltMode == "proxied-server" {
+		return bdSchemaGap{}, false, errBdSchemaNoEndpoint
+	}
+	host, port, socket := strings.TrimSpace(target.Host), strings.TrimSpace(target.Port), strings.TrimSpace(target.Socket)
+	if socket == "" && (host == "" || port == "") {
+		return bdSchemaGap{}, false, errBdSchemaBdOwnedDown
+	}
+	portNum, _ := strconv.Atoi(port)
+	auth := doltauth.Resolve(doltauth.AuthScopeRoot(cityPath, scope.root, target), target.User, host, portNum)
+	user := strings.TrimSpace(auth.User)
+	if user == "" {
+		user = "root"
+	}
+	var db *sql.DB
+	if socket != "" {
+		db, err = doltpool.OpenSocket(socket, user, auth.Password, target.Database)
+	} else {
+		db, err = doltpool.Open(host, port, user, auth.Password, target.Database)
+	}
+	if err != nil {
+		return bdSchemaGap{}, false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scopeDoltConnTimeout)
+	defer cancel()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedDown, err)
+	}
+	defer conn.Close() //nolint:errcheck // best-effort release of a pooled handle
+	report, err := proxyendpoint.ReadCursorReportOverConn(ctx, conn)
+	if err != nil {
+		return bdSchemaGap{}, false, err
+	}
+	gap, found := bdSchemaGapFromReport(scope, target, report)
+	if found {
+		gap.hasRemote = doltDatabaseHasRemote(ctx, conn)
+	}
+	return gap, found, nil
+}
+
 // errBdSchemaNoEndpoint is the read error for a scope whose database has no
 // direct SQL endpoint to read: its scope config is not authoritative, or it
 // turned out to be proxied.
@@ -535,6 +596,9 @@ var errBdSchemaNoEndpoint = errors.New("no direct Dolt endpoint resolves for thi
 // will). It returns found=false for a database at the library's schema, and
 // an error when the database could not be read.
 func readBdScopeSchemaGap(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
+	if scope.bdOwned {
+		return readBdOwnedSchemaGap(cityPath, scope)
+	}
 	if scope.proxied {
 		return liveBdSchemaProxiedProbe.read(cityPath, scope)
 	}
@@ -640,6 +704,18 @@ type bdSchemaReport struct {
 	gaps       []bdSchemaGap
 	notices    []string
 	unreadable []bdSchemaUnreadable
+	// bdClean are the scopes gc could not read whose last open by the
+	// pinned bd said nothing about the schema. That says the pinned bd has
+	// nothing pending there, not what schema the database is at, so they are
+	// never counted as read at the linked library's schema.
+	bdClean []bdSchemaCleanScope
+}
+
+// bdSchemaCleanScope is a proxied scope gc could not read whose last open by
+// the pinned bd reported nothing pending, and when that was.
+type bdSchemaCleanScope struct {
+	scope    bdSchemaScope
+	observed time.Time
 }
 
 // bdSchemaUnreadable is a scope whose database could not be read.
@@ -658,7 +734,7 @@ type bdSchemaDeps struct {
 	// schema (observedBdSchemaRefusal): its message, or clean when its last
 	// open of the database said nothing. Nil observed reads as nothing
 	// observed.
-	observed func(cityPath, scopeRoot string) (*bdSchemaRefusal, bool)
+	observed func(cityPath, scopeRoot, bdPath string) (*bdSchemaRefusal, time.Time)
 }
 
 // liveBdSchemaDeps reads real databases and runs the pinned bd.
@@ -681,13 +757,18 @@ func collectBdSchemaReport(city bdSchemaCity, scopes []bdSchemaScope, deps bdSch
 			// and can read a database gc cannot (a proxy that serves only
 			// bd's own handshake). What it said about the scope's schema is
 			// then the notice, and a database gc could not read that bd read
-			// with nothing to say counts as checked.
-			refusal, clean := deps.observed(city.path, scope.root)
+			// with nothing to say is reported as such (bdClean).
+			bdPath := deps.binary(city.path, scope.root)
+			refusal, cleanAt := deps.observed(city.path, scope.root, bdPath)
 			if refusal != nil {
-				report.notices = append(report.notices, refusal.notice(city, scope, deps.binary(city.path, scope.root)))
+				report.notices = append(report.notices, refusal.notice(city, scope, bdPath))
 				continue
 			}
-			if err != nil && clean {
+			// Only a proxied open runs bd's schema gate on a read: a
+			// server-mode `bd ping` opens read-only without consulting it,
+			// so its silence says nothing about a direct scope.
+			if err != nil && !cleanAt.IsZero() && scope.proxied {
+				report.bdClean = append(report.bdClean, bdSchemaCleanScope{scope: scope, observed: cleanAt})
 				continue
 			}
 		}

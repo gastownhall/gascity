@@ -1742,21 +1742,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
-  gc reload and gc doctor's bd-schema check now read a proxied-server scope
-  (the default for a new city) through its live proxy, never starting one.
-  Where gc cannot read it, the warning bd prints when gc's own `bd ping`
-  reads through a pending migration becomes the scope's notice, and gc doctor
-  warns about a proxy that serves only bd's own handshake. When bd refuses a
-  database for its schema, gc's error keeps bd's text and adds the scope, its
-  directory and the steps; an adopt, pull-first or forked-schema stop gets
-  bd's text alone. The command every notice names is now the pinned bd's own
-  `bd migrate schema`, run in the scope's directory with `BEADS_DIR` set,
-  instead of `gc bd ... migrate schema`, with the steps the Beads upgrade
-  guide gives for the topology: once for a server-mode database, from one
-  machine with `--force` only if bd names it and a `bd dolt push` for one with
-  a Dolt remote, and `gc stop`, `bd migrate schema --force`, `gc start` behind
-  bd's proxy. `beads.migrate_command` replaces only the migrate step, and its
-  template gains `{{.Force}}`.
+  gc reload and gc doctor's bd-schema check now cover proxied-server scopes
+  (the default for a new city) and scopes bd owns in direct mode. A proxy
+  from bd 1.4 or later serves only bd's own handshake, so for those scopes
+  the notice comes from the warning bd prints when gc's own `bd ping` reads
+  through a pending migration; gc never starts a proxy to check, and gc
+  doctor warns about a scope it could not check rather than calling it
+  current. When bd refuses a database for its schema, gc's error keeps bd's
+  text and adds the scope, its directory and the steps; an adopt, pull-first
+  or forked-schema stop gets bd's own remedy. The command every notice names
+  is now the pinned bd's own `bd migrate schema`, run in the scope's
+  directory with `BEADS_DIR` set, instead of `gc bd ... migrate schema`, with
+  the steps the Beads upgrade guide gives for the topology: once for a
+  server-mode database; from one machine, with `--force` only if bd names it
+  and a `bd dolt push`, for one with a Dolt remote; and `gc stop`,
+  `bd migrate schema --force`, `gc start` behind bd's proxy. gc's own text
+  names no `BD_ALLOW_*` variable. `beads.migrate_command` replaces only the
+  migrate step, and its template gains `{{.Force}}`.
 
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops

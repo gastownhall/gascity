@@ -44,8 +44,6 @@ func TestRenderBeadsMigrateCommandFillsEveryFieldAndQuotes(t *testing.T) {
 	}
 }
 
-// TestRenderBeadsMigrateCommandTrimsTheResult pins that leading or trailing
-// space a template's actions leave behind is not part of the command.
 // TestRenderBeadsMigrateCommandCarriesForce pins {{.Force}}: "--force"
 // where bd takes only the forced verb, and empty otherwise, so one template
 // names both steps, and load validation renders the forced form too.
@@ -62,6 +60,8 @@ func TestRenderBeadsMigrateCommandCarriesForce(t *testing.T) {
 	}
 }
 
+// TestRenderBeadsMigrateCommandTrimsTheResult pins that leading or trailing
+// space a template's actions leave behind is not part of the command.
 func TestRenderBeadsMigrateCommandTrimsTheResult(t *testing.T) {
 	got, err := RenderBeadsMigrateCommand("  {{if .Rig}}--rig {{.Rig}}{{end}} bd migrate schema ", BeadsMigrateCommandData{})
 	if err != nil {

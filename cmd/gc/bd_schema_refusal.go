@@ -76,6 +76,9 @@ var bdSchemaRefusalMarkers = []bdSchemaRefusalMarker{
 	// SchemaBehindError's gateway arm, and the team-server front door.
 	{all: []string{"server owns this database's schema and bd never migrates it"}, kind: bdRefusalServerOwned},
 	{all: []string{"the team server owns the schema"}, kind: bdRefusalServerOwned},
+	// The team-server lane's own refusal of a behind schema (beads
+	// uow/team_server_schema.go), which is not a SchemaBehindError.
+	{all: []string{"the schema is managed by beads-team-server", "'bts migrate'"}, kind: bdRefusalServerOwned},
 	// RemoteMigrateGateError's blunt remote-backed stop.
 	{all: []string{"refusing to auto-apply ", " to a remote-backed database"}, kind: bdRefusalRemote},
 	// RemoteMigrateGateError's shared-no-remote decision.
@@ -135,9 +138,26 @@ func parseBdSchemaRefusal(output string) *bdSchemaRefusal {
 	lines := strings.Split(output, "\n")
 	text := lines[line]
 	if kind == bdRefusalStop {
-		text = strings.Join(lines[line:], "\n")
+		text = strings.Join(withoutBdConsentEnvLines(lines[line:]), "\n")
 	}
 	return &bdSchemaRefusal{kind: kind, text: strings.TrimSpace(text)}
+}
+
+// withoutBdConsentEnvLines drops the lines of bd's text that name an env var
+// that consents to a migration (bd's "Scripted/CI consent:" hint, or a
+// BD_ALLOW_* alternative). A notice, supervisor line or doctor detail quotes
+// bd but never offers that route: like --force it skips the gate's stops,
+// and gc names the explicit command instead. An error chain keeps bd's text
+// whole; gc does not rewrite bd's errors.
+func withoutBdConsentEnvLines(lines []string) []string {
+	kept := lines[:0:0]
+	for _, line := range lines {
+		if strings.Contains(line, "BD_ALLOW_") || strings.Contains(line, "Scripted/CI consent:") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return kept
 }
 
 // What the pinned bd last said about each scope's schema is kept per city in
@@ -152,16 +172,22 @@ func bdSchemaObservedFile(cityPath string) string {
 	return filepath.Join(citylayout.RuntimeDataDir(cityPath), "bd-schema-observed.json")
 }
 
-// bdSchemaObservedEntry is one scope's record in bdSchemaObservedFile.
+// bdSchemaObservedEntry is one scope's record in bdSchemaObservedFile. It
+// holds bd's message (never a DSN or a secret) and the identity of the bd
+// that printed it, so a record a different bd left behind is not read as
+// this one's.
 type bdSchemaObservedEntry struct {
 	Kind     bdSchemaRefusalKind `json:"kind"`
 	Text     string              `json:"text"`
 	Observed time.Time           `json:"observed"`
+	Bd       string              `json:"bd"`
 }
 
 // bdSchemaObservedMu serializes this process's read-modify-write of a city's
-// file; the write itself is atomic, so a reader in another process sees the
-// file whole.
+// file. The write is atomic (WriteFileAtomic), so a reader in another process
+// always sees a whole file. Two processes writing at once can lose one
+// update; that heals on the next provider op that opens the database, which
+// records what bd says again, so no lock is held across processes.
 var bdSchemaObservedMu sync.Mutex
 
 func readBdSchemaObserved(cityPath string) map[string]bdSchemaObservedEntry {
@@ -186,31 +212,52 @@ var bdSchemaOpensDatabase = map[string]bool{
 // bdSchemaNow is the clock an observation is stamped with; swapped by tests.
 var bdSchemaNow = time.Now
 
-// noteBdSchemaOutput records what a provider-owned op's bd said on stderr
-// about scopeRoot's schema, and, when an op that opens the database says
-// nothing, that bd read it with nothing to say (an entry of kind
-// bdRefusalNone, stamped when that started). It writes the city's file only
-// when that changes what the file says. A city with no runtime directory yet
-// records nothing.
-func noteBdSchemaOutput(cityPath, scopeRoot, op, stderr string) {
+// bdIdentity names the bd binary at bdPath as it is on disk now: its
+// resolved path, size and modification time. A bd replaced in place, the
+// usual upgrade, gets a new identity even at the same path. Empty when
+// bdPath does not resolve.
+func bdIdentity(bdPath string) string {
+	if strings.TrimSpace(bdPath) == "" {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(bdPath)
+	if err != nil {
+		return ""
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s@%d:%d", resolved, info.Size(), info.ModTime().UnixNano())
+}
+
+// noteBdSchemaOutput records what a provider-owned op's bd (bdPath) said on
+// stderr about scopeRoot's schema, and, when an op that opens the database
+// says nothing, that bd read it with nothing to say (an entry of kind
+// bdRefusalNone). It writes the city's file only when that changes what the
+// file says. A record is not cleared by a migration itself: it is replaced at
+// the next provider op that opens the database (the restart a migration's
+// steps end with). A city with no runtime directory yet records nothing.
+func noteBdSchemaOutput(cityPath, scopeRoot, bdPath, op, stderr string) {
 	refusal := parseBdSchemaRefusal(stderr)
 	if refusal == nil && !bdSchemaOpensDatabase[op] {
 		return
 	}
+	bd := bdIdentity(bdPath)
 	key := normalizePathForCompare(scopeRoot)
 	bdSchemaObservedMu.Lock()
 	defer bdSchemaObservedMu.Unlock()
 	entries := readBdSchemaObserved(cityPath)
 	old, had := entries[key]
 	switch {
-	case refusal != nil && had && old.Kind == refusal.kind && old.Text == refusal.text:
+	case refusal != nil && had && old.Bd == bd && old.Kind == refusal.kind && old.Text == refusal.text:
 		return
 	case refusal != nil:
-		entries[key] = bdSchemaObservedEntry{Kind: refusal.kind, Text: refusal.text, Observed: bdSchemaNow().UTC()}
-	case had && old.Kind == bdRefusalNone:
+		entries[key] = bdSchemaObservedEntry{Kind: refusal.kind, Text: refusal.text, Observed: bdSchemaNow().UTC(), Bd: bd}
+	case had && old.Bd == bd && old.Kind == bdRefusalNone:
 		return
 	default:
-		entries[key] = bdSchemaObservedEntry{Kind: bdRefusalNone, Observed: bdSchemaNow().UTC()}
+		entries[key] = bdSchemaObservedEntry{Kind: bdRefusalNone, Observed: bdSchemaNow().UTC(), Bd: bd}
 	}
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
@@ -223,20 +270,21 @@ func noteBdSchemaOutput(cityPath, scopeRoot, op, stderr string) {
 	_ = fsys.WriteFileAtomic(fsys.OSFS{}, bdSchemaObservedFile(cityPath), data, 0o600) //nolint:errcheck // best-effort observation
 }
 
-// observedBdSchemaRefusal returns what the pinned bd last said about
-// scopeRoot's schema in cityPath: its message, nil when it said none, and
-// clean when its last open of the database said nothing about the schema.
-func observedBdSchemaRefusal(cityPath, scopeRoot string) (refusal *bdSchemaRefusal, clean bool) {
+// observedBdSchemaRefusal returns what the pinned bd at bdPath last said
+// about scopeRoot's schema in cityPath: its message, nil when it said none,
+// and, when its last open of the database said nothing about the schema, the
+// time of that open (zero otherwise). A record another bd left is ignored.
+func observedBdSchemaRefusal(cityPath, scopeRoot, bdPath string) (*bdSchemaRefusal, time.Time) {
 	bdSchemaObservedMu.Lock()
 	defer bdSchemaObservedMu.Unlock()
 	entry, ok := readBdSchemaObserved(cityPath)[normalizePathForCompare(scopeRoot)]
 	switch {
-	case !ok:
-		return nil, false
+	case !ok || entry.Bd != bdIdentity(bdPath):
+		return nil, time.Time{}
 	case entry.Kind == bdRefusalNone:
-		return nil, true
+		return nil, entry.Observed
 	default:
-		return &bdSchemaRefusal{kind: entry.Kind, text: entry.Text, observed: entry.Observed}, false
+		return &bdSchemaRefusal{kind: entry.Kind, text: entry.Text, observed: entry.Observed}, time.Time{}
 	}
 }
 
@@ -266,7 +314,15 @@ func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind
 	case kind == bdRefusalServerOwned || scope.teamServer:
 		return head + " is behind the pinned bd's schema, and its server owns that schema: bd never migrates it, so there is no client-side step. The server's operator upgrades the database (`bts migrate` for a team server)."
 	case kind == bdRefusalStop:
-		return head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
+		line := head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
+		// gc's scopes are on a shared or proxied store, where the Beads
+		// upgrade guide takes another clone's migration by pulling it rather
+		// than re-cloning.
+		where := ""
+		if scope.proxied {
+			where = ", on the server host, from a workspace with direct access to the database"
+		}
+		return line + " If another clone already migrated and pushed this database's remote, take its migration with `bd dolt pull`, run with the bd release that created the database" + where + ", then use the new bd."
 	}
 	if !scope.proxied {
 		switch {

@@ -111,6 +111,10 @@ func bdGateForTest(decision, fallback string) *beadslib.RemoteMigrateGateError {
 	return &beadslib.RemoteMigrateGateError{CurrentVersion: 74, LatestVersion: 75, Pending: 1, Decision: decision, FallbackReason: fallback, SkewVersions: []int{75}}
 }
 
+// bdTeamServerRefusalForTest is the team-server lane's refusal of a behind
+// schema, verbatim (beads uow/team_server_schema.go; not exported).
+const bdTeamServerRefusalForTest = "Error: uow: database \"mp\" is at schema v74, this bd expects v75; the schema is managed by beads-team-server — ask your operator to run 'bts migrate', or use a bd built against schema v74"
+
 // bdReadThroughWarningForTest is what a read-only bd open (a provider-owned
 // scope's `bd ping`) prints to stderr when it reads through a refused
 // migration, and then exits 0 (beads uow readThroughRefusedMigration).
@@ -365,9 +369,9 @@ func TestBdSchemaNoticeStepsFollowTheScopeTopology(t *testing.T) {
 			"3. in the workspace (with a Dolt remote, on one clone of that remote only), run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force` "+bdShellNote(),
 			"4. restart the clients, with `gc start '/srv/my city'`",
 			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database: the proxied workspace refuses it",
-			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, on the server host",
+			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, run with the bd release that created the database (a bd at the new schema refuses the pull while the migration is pending), on the server host",
 		)
-		for _, absent := range []string{"BD_ALLOW", "gc bd", "/opt/beads/bd dolt push", "BEADS_DOLT_PASSWORD"} {
+		for _, absent := range []string{"BD_ALLOW", "gc bd", "/opt/beads/bd dolt push", "If the Dolt server needs a password"} {
 			if strings.Contains(got, absent) {
 				t.Fatalf("proxied notice names %q:\n%s", absent, got)
 			}
@@ -444,6 +448,9 @@ func TestClassifyBdSchemaOutputReadsBdsOwnMessages(t *testing.T) {
 		// these are bd's text verbatim.
 		{"schema behind", "Error: schema version mismatch: database is at v74, binary expects v75; bd does not migrate a database without explicit consent — run `bd migrate schema` in that workspace to migrate", bdRefusalMigrate},
 		{"schema behind, gateway", "Error: schema version mismatch: database is at v74, binary expects v75; the gateway server owns this database's schema and bd never migrates it — ask the server administrator to upgrade the database", bdRefusalServerOwned},
+		{"team-server lane", bdTeamServerRefusalForTest, bdRefusalServerOwned},
+		{"team-server front door", "Error: migrate schema is not supported in proxied-server mode without --force: on a team-server workspace the team server owns the schema, so this command only verifies it and migrates nothing. Run `bd migrate schema --force` to verify it; no client needs to stop", bdRefusalServerOwned},
+		{"team server, no schema yet", "Error: uow: database \"mp\" has no beads schema — the schema is managed by beads-team-server; ask your operator to run 'bts init' first", bdRefusalNone},
 		{"proxied front door", "Error: migrate schema is not supported in proxied-server mode without --force: it promotes the schema underneath every library client connected to this proxy's backend", bdRefusalMigrate},
 		{"database ahead of bd", (&beadslib.SchemaSkewError{DBVersion: 75, BinaryVersion: 74}).Error(), bdRefusalNone},
 		{"bd's JSON refusal code alone", `{"code":"proxy.migrate.unsupported"}`, bdRefusalNone},
@@ -568,7 +575,7 @@ func TestBdSchemaRefusalRemediationFollowsTheMessageAndTopology(t *testing.T) {
 		)
 	})
 	t.Run("team server", func(t *testing.T) {
-		got := remediate(t, teamServerScopeMetadataForTest, bdConsentRefusalForTest())
+		got := remediate(t, teamServerScopeMetadataForTest, bdTeamServerRefusalForTest)
 		_, gc, _ := strings.Cut(got, "; "+head)
 		if !strings.Contains(gc, "there is no client-side step") || strings.Contains(gc, "migrate schema") || strings.Contains(gc, "gc stop") {
 			t.Fatalf("team-server remediation names a client step: %s", gc)
@@ -612,7 +619,7 @@ func TestBdSchemaNoticeComesFromBdsWarningOnASuccessfulOp(t *testing.T) {
 	}
 	warning := bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", ""))
 
-	noteBdSchemaOutput(cityPath, scope.root, "start", "some other stderr line\n"+warning)
+	noteBdSchemaOutput(cityPath, scope.root, "", "start", "some other stderr line\n"+warning)
 	if _, err := os.Stat(bdSchemaObservedFile(cityPath)); err != nil {
 		t.Fatalf("bd's warning was not kept in the city's runtime directory: %v", err)
 	}
@@ -636,23 +643,93 @@ func TestBdSchemaNoticeComesFromBdsWarningOnASuccessfulOp(t *testing.T) {
 		t.Fatalf("a stop must keep the remedy bd prints under it: %+v", adopt)
 	}
 
-	noteBdSchemaOutput(cityPath, scope.root, "stop", "")
-	if r, _ := observedBdSchemaRefusal(cityPath, scope.root); r == nil {
+	// A quoted stop body never carries a consent env var into gc's notice,
+	// and gc's line adds the upgrade guide's pull route for another clone's
+	// migration.
+	stop := parseBdSchemaRefusal("Warning: refusing to migrate a remote-backed database (v74 -> v75): the remote is already migrated — adopt it instead of migrating here (#4259)\n  adopt it:\n        bd bootstrap\n  Scripted/CI consent: BD_ALLOW_MIGRATE=1 bd <command>\n        (or BD_ALLOW_REMOTE_MIGRATE=1 bd migrate in scripted/CI use)\n")
+	stopNotice := stop.notice(city, scope, "")
+	if strings.Contains(stopNotice, "BD_ALLOW_") || strings.Contains(stopNotice, "Scripted/CI consent") || !strings.Contains(stopNotice, "bd bootstrap") {
+		t.Fatalf("stop notice must keep bd's body without its consent env lines:\n%s", stopNotice)
+	}
+	if !strings.Contains(stopNotice, "If another clone already migrated and pushed this database's remote, take its migration with `bd dolt pull`, run with the bd release that created the database, on the server host, from a workspace with direct access to the database, then use the new bd.") {
+		t.Fatalf("stop notice lacks the upgrade guide's pull route:\n%s", stopNotice)
+	}
+
+	noteBdSchemaOutput(cityPath, scope.root, "", "stop", "")
+	if r, _ := observedBdSchemaRefusal(cityPath, scope.root, ""); r == nil {
 		t.Fatal("a stop, which opens no database, forgot bd's warning")
 	}
-	noteBdSchemaOutput(cityPath, scope.root, "health", "")
-	if r, clean := observedBdSchemaRefusal(cityPath, scope.root); r != nil || !clean {
-		t.Fatalf("observed = %+v clean = %v, want a clean health ping recorded as clean", r, clean)
+	noteBdSchemaOutput(cityPath, scope.root, "", "health", "")
+	if r, cleanAt := observedBdSchemaRefusal(cityPath, scope.root, ""); r != nil || cleanAt.IsZero() {
+		t.Fatalf("observed = %+v clean at %v, want a clean health ping recorded as clean", r, cleanAt)
 	}
 	report = collectBdSchemaReport(city, []bdSchemaScope{scope}, deps)
-	if len(report.notices) != 0 || len(report.unreadable) != 0 {
-		t.Fatalf("report = %+v, want the warning forgotten and the scope checked by bd's clean read", report)
+	if len(report.notices) != 0 || len(report.unreadable) != 0 || len(report.bdClean) != 1 {
+		t.Fatalf("report = %+v, want the warning forgotten and the scope reported clean by bd, not read by gc", report)
+	}
+
+	// A server-mode ping opens read-only without bd's gate, so a clean one
+	// says nothing: a direct scope gc could not read stays not checked.
+	direct := bdSchemaScope{label: "city", root: cityPath, bdOwned: true}
+	directDeps := deps
+	directDeps.read = func(string, bdSchemaScope) (bdSchemaGap, bool, error) {
+		return bdSchemaGap{}, false, errBdSchemaBdOwnedDown
+	}
+	report = collectBdSchemaReport(city, []bdSchemaScope{direct}, directDeps)
+	if len(report.bdClean) != 0 || len(report.unreadable) != 1 {
+		t.Fatalf("report = %+v, want a direct scope's clean ping ignored", report)
 	}
 
 	noRuntime := t.TempDir()
-	noteBdSchemaOutput(noRuntime, noRuntime, "start", warning)
-	if r, clean := observedBdSchemaRefusal(noRuntime, noRuntime); r != nil || clean {
+	noteBdSchemaOutput(noRuntime, noRuntime, "", "start", warning)
+	if r, cleanAt := observedBdSchemaRefusal(noRuntime, noRuntime, ""); r != nil || !cleanAt.IsZero() {
 		t.Fatal("a city with no runtime directory recorded an observation")
+	}
+}
+
+// TestBdSchemaObservationIsPrivateAtomicAndTiedToItsBd pins the record's
+// hygiene: the file is written whole, mode 0600, with no temporary left
+// beside it, and a record one bd left is not read as another's (an upgrade in
+// place gives the binary a new identity at the same path).
+func TestBdSchemaObservationIsPrivateAtomicAndTiedToItsBd(t *testing.T) {
+	cityPath := bdSchemaObservedCityForTest(t)
+	bdPath := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(bdPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	warning := bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", ""))
+	noteBdSchemaOutput(cityPath, cityPath, bdPath, "start", warning)
+
+	info, err := os.Stat(bdSchemaObservedFile(cityPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("observation file mode = %o, want 600", mode)
+	}
+	siblings, err := os.ReadDir(filepath.Dir(bdSchemaObservedFile(cityPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range siblings {
+		if e.Name() != filepath.Base(bdSchemaObservedFile(cityPath)) && strings.Contains(e.Name(), "bd-schema-observed") {
+			t.Fatalf("a temporary file was left beside the record: %s", e.Name())
+		}
+	}
+	if r, _ := observedBdSchemaRefusal(cityPath, cityPath, bdPath); r == nil {
+		t.Fatal("the bd that printed the warning does not read it back")
+	}
+
+	// The same path, upgraded in place.
+	later := time.Now().Add(time.Hour)
+	if err := os.WriteFile(bdPath, []byte("#!/bin/sh\n# a newer bd\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(bdPath, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if r, cleanAt := observedBdSchemaRefusal(cityPath, cityPath, bdPath); r != nil || !cleanAt.IsZero() {
+		t.Fatalf("a record another bd left was read as this one's: %+v", r)
 	}
 }
 
@@ -688,7 +765,7 @@ func TestProviderOwnedOpKeepsBdsSchemaWarningAndRefusal(t *testing.T) {
 		if err := runProviderOwnedScopeLifecycleOpContext(context.Background(), city, city, "start"); err != nil {
 			t.Fatalf("start: %v", err)
 		}
-		if r, _ := observedBdSchemaRefusal(city, city); r == nil || r.kind != bdRefusalShared {
+		if r, _ := observedBdSchemaRefusal(city, city, liveBdSchemaDeps.binary(city, city)); r == nil || r.kind != bdRefusalShared {
 			t.Fatalf("observed = %+v, want bd's shared-store warning kept", r)
 		}
 	})
@@ -748,11 +825,12 @@ func TestStartBeadsLifecycleLeavesARigBdRefusedUnserved(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		metadata  string
+		bdText    string
 		wantUntil string
 		want      string
 	}{
-		{"consent refusal", directScopeMetadataForTest, "leaving the rig unserved until its database is migrated", "bd migrate schema"},
-		{"team server", teamServerScopeMetadataForTest, "leaving the rig unserved until its server is upgraded", "there is no client-side step"},
+		{"consent refusal", directScopeMetadataForTest, bdConsentRefusalForTest(), "leaving the rig unserved until its database is migrated", "bd migrate schema"},
+		{"team server", teamServerScopeMetadataForTest, bdTeamServerRefusalForTest, "leaving the rig unserved until its server is upgraded", "there is no client-side step"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, cfg := startBeadsLifecycleFixtureForTest(t, "refused", "healthy")
@@ -764,7 +842,7 @@ func TestStartBeadsLifecycleLeavesARigBdRefusedUnserved(t *testing.T) {
 			startBeadsLifecycleInitRig = func(city, dir, _ string) error {
 				inited = append(inited, dir)
 				if dir == cfg.Rigs[0].Path {
-					return withBdSchemaRefusalRemediation(city, dir, errors.New("provider-owned beads init: "+bdConsentRefusalForTest()))
+					return withBdSchemaRefusalRemediation(city, dir, errors.New("provider-owned beads init: "+tc.bdText))
 				}
 				return nil
 			}
@@ -777,7 +855,7 @@ func TestStartBeadsLifecycleLeavesARigBdRefusedUnserved(t *testing.T) {
 			if len(inited) != 2 || inited[1] != cfg.Rigs[1].Path {
 				t.Fatalf("rigs initialized = %v, want both, the healthy one after the refused one", inited)
 			}
-			requireInOrder(t, stderr.String(), `init rig "refused" beads: provider-owned beads init: Error: This database is at schema v74`, `bd schema: rig "refused" database`, tc.want, tc.wantUntil)
+			requireInOrder(t, stderr.String(), `init rig "refused" beads: provider-owned beads init: `+tc.bdText[:30], `bd schema: rig "refused" database`, tc.want, tc.wantUntil)
 		})
 	}
 }
@@ -793,16 +871,38 @@ func TestBdSchemaDoctorCheckWarnsOnADataAuthProxy(t *testing.T) {
 		"city": {err: errors.Join(errors.New("proxied scope: the bd proxy on 127.0.0.1:41234 serves only bd's own handshake"), proxyendpoint.ErrDataAuthRequired)},
 	})
 	r := c.Run(&doctor.CheckContext{CityPath: "/city"})
-	if r.Status != doctor.StatusWarning || len(r.Details) != 1 {
+	if r.Status != doctor.StatusWarning || len(r.Details) != 1 || !strings.Contains(r.Message, "not checked: gc could not read their schema, and the pinned bd has reported nothing about it") {
 		t.Fatalf("got %+v, want a warning with the scope's detail", r)
 	}
 	if !strings.Contains(r.Details[0], "check it with `cd /city && BEADS_DIR=/city/.beads /opt/beads/bd list`") {
 		t.Fatalf("detail does not name the bd command that reads the database: %q", r.Details[0])
 	}
 
-	c.deps.observed = func(string, string) (*bdSchemaRefusal, bool) { return nil, true }
-	if r := c.Run(&doctor.CheckContext{CityPath: "/city"}); r.Status != doctor.StatusOK || len(r.Details) != 0 {
-		t.Fatalf("a database bd's own read found nothing to say about is checked: %+v", r)
+	cleanAt := time.Date(2026, 12, 27, 1, 2, 3, 0, time.UTC)
+	c.deps.observed = func(string, string, string) (*bdSchemaRefusal, time.Time) { return nil, cleanAt }
+	r = c.Run(&doctor.CheckContext{CityPath: "/city"})
+	if r.Status != doctor.StatusOK || strings.Contains(r.Message, "each at") || !strings.Contains(r.Message, "reported no pending migration by the pinned bd; gc did not read their schema") {
+		t.Fatalf("a database only bd read clean must not be called at the linked schema: %+v", r)
+	}
+	if len(r.Details) != 1 || !strings.Contains(r.Details[0], "city: schema not read by gc; the pinned bd's last open of it, gc's readiness check at 2026-12-27T01:02:03Z") {
+		t.Fatalf("details = %q, want the scope named as read only by bd", r.Details)
+	}
+
+	// Next to a database gc read at the linked schema, the clean one is
+	// counted apart, never in "each at".
+	rig := bdSchemaScope{label: `rig "a"`, root: "/a", rig: "a"}
+	mixed := newBdSchemaDoctorCheckForTest([]bdSchemaScope{city, rig}, map[string]bdSchemaReadForTest{
+		"city": {err: proxyendpoint.ErrDataAuthRequired},
+	})
+	mixed.deps.observed = func(_, root, _ string) (*bdSchemaRefusal, time.Time) {
+		if root == "/city" {
+			return nil, cleanAt
+		}
+		return nil, time.Time{}
+	}
+	r = mixed.Run(&doctor.CheckContext{CityPath: "/city"})
+	if r.Status != doctor.StatusOK || !strings.Contains(r.Message, "1 of 2 bd database(s) checked, each at ") || !strings.Contains(r.Message, "; 1 more reported no pending migration by the pinned bd, schema not read by gc") {
+		t.Fatalf("mixed message = %q", r.Message)
 	}
 
 	dead := newBdSchemaDoctorCheckForTest([]bdSchemaScope{city}, map[string]bdSchemaReadForTest{
@@ -834,7 +934,51 @@ func TestBdSchemaScopesForListsAProviderOwnedDirectScope(t *testing.T) {
 		t.Fatal("a provider-owned direct scope is taken by the direct or proxied lane")
 	}
 	scopes := bdSchemaScopesFor(cityPath, nil)
-	if len(scopes) != 1 || scopes[0].proxied {
-		t.Fatalf("scopes = %+v, want the city as a direct scope", scopes)
+	if len(scopes) != 1 || scopes[0].proxied || !scopes[0].bdOwned {
+		t.Fatalf("scopes = %+v, want the city as a bd-owned direct scope", scopes)
+	}
+	// With bd's server for the scope down, gc does not start it: the read
+	// reports the scope not checked, and gc doctor warns, never OK, with the
+	// way to check it (a server-mode bd read reports no pending migration).
+	if _, found, err := readBdScopeSchemaGap(cityPath, scopes[0]); found || !errors.Is(err, errBdSchemaBdOwnedDown) {
+		t.Fatalf("read found = %v err = %v, want errBdSchemaBdOwnedDown", found, err)
+	}
+	c := newBdSchemaDoctorCheckForTest(scopes, nil)
+	c.deps.read = readBdScopeSchemaGap
+	c.deps.observed = func(string, string, string) (*bdSchemaRefusal, time.Time) { return nil, time.Now() }
+	r := c.Run(&doctor.CheckContext{CityPath: cityPath})
+	if r.Status != doctor.StatusWarning || strings.Contains(r.Message, "each at") || len(r.Details) != 1 ||
+		!strings.Contains(r.Details[0], "start the city with `gc start "+shellQuotePOSIXPath(cityPath)+"` and run `gc doctor --check bd-schema` again") {
+		t.Fatalf("got %+v, want a not-checked warning naming how to check it, a clean ping notwithstanding", r)
+	}
+}
+
+// TestProviderOwnedInitKeepsBdsSchemaWarning pins the init path: a scope's
+// provider-owned init whose bd succeeds with a schema warning keeps it for
+// the notices, as the lifecycle ops do.
+func TestProviderOwnedInitKeepsBdsSchemaWarning(t *testing.T) {
+	city := bdSchemaObservedCityForTest(t)
+	script := filepath.Join(city, "provider.sh")
+	stderrFile := filepath.Join(city, "stderr.txt")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat \"$GC_TEST_STDERR_FILE\" >&2\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"test\"\n[beads]\nprovider = \"exec:"+script+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistProviderScopeOwnership(city, city, providerScopeIntent{Transport: "direct", Target: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stderrFile, []byte(bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", ""))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_TEST_STDERR_FILE", stderrFile)
+	useBdSchemaRefusalCityConfigForTest(t, nil)
+
+	if _, err := runProviderOwnedScopeInit(city, city, "hq", script); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if r, _ := observedBdSchemaRefusal(city, city, liveBdSchemaDeps.binary(city, city)); r == nil || r.kind != bdRefusalShared {
+		t.Fatalf("observed = %+v, want the init's bd warning kept", r)
 	}
 }
