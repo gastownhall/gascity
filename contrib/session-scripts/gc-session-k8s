@@ -322,8 +322,13 @@ case "$op" in
     # stores and anyone with pod read access can see. gc already keeps it out
     # of the start config of a runtime whose handshake does not declare its
     # boxes local, as this one's does not; the del below holds whoever calls
-    # the script. bd in the pod authenticates from a credentials file mounted
-    # into it and named by BEADS_CREDENTIALS_FILE in the agent env.
+    # the script. bd in the pod authenticates from a credentials file in the
+    # pod, named by BEADS_CREDENTIALS_FILE in the agent env. bd refuses a key
+    # file that is not the agent user's own with mode 600, and keeps its
+    # token cache beside the credentials file, in a directory it must be able
+    # to write. This script mounts only the claude-credentials secret
+    # (read-only, mode 0644), so bake both files into the image that way, or
+    # copy them out of that secret with `install -m 600` in pre_start.
     env_array=$(echo "$env_json" | jq       --arg stage_ctrl "$ctrl_city"       --arg stage_city "$stage_city_name"       --argjson dolt_env "$dolt_env_json"       --arg mcp_mail_url "http://${MCP_MAIL_HOST}:${MCP_MAIL_PORT}"       --arg mcp_mail_project "$mail_project"       --arg tmux_session "$TMUX_SESSION"       --arg pod_dir "$pod_work_dir" '
       del(.BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT,
           .BEADS_HTTP_TOKEN,

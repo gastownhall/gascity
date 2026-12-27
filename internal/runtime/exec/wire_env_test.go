@@ -45,7 +45,8 @@ const separableRemoteHandshake = `{"version":0,"capabilities":["proc.provision",
 
 // wireEnvFixture is a pack that records the start config each `start`,
 // `provision` or `launch` op receives ($S/<op>.<name>.json). Its `protocol`
-// op prints the handshake, or fails for wireEnvHandshakeFails.
+// op prints the handshake, or fails for wireEnvHandshakeFails. It answers
+// the observe.v1 ops too, so a v2-ready handshake can drive a fresh start.
 type wireEnvFixture struct {
 	script string
 	state  string
@@ -67,11 +68,17 @@ op="$1"
 name="$2"
 case "$op" in
   protocol) ` + protocol + ` ;;
+  observe)
+    cat > /dev/null
+    if [ -f "$S/$name.running" ]; then printf '{"state":"running","object":{"id":"o1","created":"c1"}}\n'; else printf '{"state":"absent"}\n'; fi ;;
   start|provision|launch) cat > "$S/$op.$name.json"; : > "$S/$name.running" ;;
   stop) rm -f "$S/$name.running" ;;
   is-running) if [ -f "$S/$name.running" ]; then echo true; else echo false; fi ;;
+  is-attached) echo false ;;
+  inventory) echo '{}' ;;
   exec) cmd=$(cat); case "$cmd" in *has-session*) exit 1 ;; *) exit 0 ;; esac ;;
   set-meta) cat > /dev/null ;;
+  get-meta|remove-meta|peek) exit 0 ;;
   *) exit 2 ;;
 esac
 `
@@ -206,6 +213,56 @@ func TestSeparableLaunchToANonLocalPackKeepsHostCredentialsOut(t *testing.T) {
 		t.Fatalf("Relaunch: %v", err)
 	}
 	assertRemoteWire(t, f, "launch")
+}
+
+// The v2 reconciler starts every session of a v2-ready pack fresh
+// (FreshOnly), through startFresh and createFresh rather than Start's own
+// path. A welded fresh start's `start` and a separable one's `provision` and
+// `launch` filter the same way; the identity a fresh start mints is the only
+// env they add.
+func TestFreshOnlyStartToANonLocalPackKeepsHostCredentialsOut(t *testing.T) {
+	for label, tc := range map[string]struct {
+		handshake string
+		ops       []string
+	}{
+		"welded":    {`{"version":0,"capabilities":["observe.v1","report-attachment"]}`, []string{"start"}},
+		"separable": {`{"version":0,"capabilities":["observe.v1","report-attachment","proc.provision","proc.launch","proc.exec"]}`, []string{"provision", "launch"}},
+	} {
+		t.Run(label, func(t *testing.T) {
+			f := newWireEnvFixture(t, tc.handshake)
+			raw := NewProviderForCity(f.script, "city", t.TempDir())
+			raw.setupWarnings = &bytes.Buffer{}
+			if !raw.v2Ready() {
+				t.Fatal("the fixture's handshake must be v2-ready")
+			}
+			cfg := httpCityConfig()
+			cfg.FreshOnly = true
+			if err := seamBacked(raw).Start(context.Background(), "s1", cfg); err != nil {
+				t.Fatalf("fresh Start: %v", err)
+			}
+			for _, op := range tc.ops {
+				got := f.sentEnv(t, op, "s1")
+				for _, minted := range []string{"GC_INSTANCE_TOKEN", "BEADS_HOLDER_TOKEN"} {
+					if got[minted] == "" {
+						t.Errorf("%s config lacks the %s a fresh start mints", op, minted)
+					}
+					delete(got, minted)
+				}
+				if !maps.Equal(got, remoteWireEnv) {
+					t.Errorf("%s config env = %v, want %v plus the minted identity", op, got, remoteWireEnv)
+				}
+				sent := string(f.sent(t, op, "s1"))
+				for _, leak := range []string{wireEnvSentinel, "/controller/", "127.0.0.1:3128"} {
+					if strings.Contains(sent, leak) {
+						t.Errorf("%s config carries the controller's %q: %s", op, leak, sent)
+					}
+				}
+				if !strings.Contains(sent, `"fresh_only":true`) {
+					t.Errorf("%s config is not a fresh-only start's: %s", op, sent)
+				}
+			}
+		})
+	}
 }
 
 // A pack whose boxes are declared local runs them on the controller's host,

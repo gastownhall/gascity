@@ -52,8 +52,8 @@ type startConfig struct {
 
 // wiredConfig is a [runtime.Config] whose env is fit to leave the
 // controller for the pack's boxes (Provider.wireConfig). The marshalers take
-// nothing else, so every op that sends a start config to the script goes
-// through wireConfig.
+// nothing else, and outside tests only wire_env.go builds one, so every op
+// that sends a start config to the script goes through wireConfig.
 type wiredConfig struct {
 	runtime.Config
 }
