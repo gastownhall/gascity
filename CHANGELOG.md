@@ -2712,6 +2712,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller's host (tmux, subprocess, and exec runtimes that declare
   `"locality": "local"`, such as `gc-session-screen`) are unchanged.
 
+- **A `bd connect`ed city or rig gets gc's custom bead types at init.** A
+  fresh Beads Cloud project (or any `bd serve` project) has none of gc's
+  custom types, and the server validates types, so the first `gc sling` with
+  a formula failed creating its convoy (`answered 400 invalid_argument`) and
+  every list warned `invalid issue type "session"` until `gc doctor --fix`
+  ran. With the http backend registered, `gc init`, `gc start` and
+  `gc rig add` now register the types through bd in each such scope, under
+  that scope's own binding (an http rig under a Dolt city does not inherit
+  the city's Dolt env), and still never run `bd init` in a connected folder.
+  It is best-effort; a failure names `gc doctor --fix`, as before.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
