@@ -92,7 +92,7 @@ func (p *Provider) warnDroppedHTTPToken(agentName string) {
 	if _, warned := p.httpTokenWarned.LoadOrStore(agentName, struct{}{}); warned || p.stderr == nil {
 		return
 	}
-	fmt.Fprintf(p.stderr, "gc: warning: k8s session for agent %q in city %q: BEADS_HTTP_TOKEN was not written into the pod spec (a raw bearer would persist in etcd); mount a Beads credentials file through [session.k8s] secret_mounts and set BEADS_CREDENTIALS_FILE in the agent env to authenticate bd in the pod\n", agentName, p.cityName) //nolint:errcheck // best-effort warning
+	fmt.Fprintf(p.stderr, "gc: warning: k8s session for agent %q in city %q: BEADS_HTTP_TOKEN was not written into the pod spec (a raw bearer would persist in etcd). To authenticate bd in the pod, give it a Beads credentials file and key file in a directory the agent's user can write, with the key file owned by that user at mode 600, and set BEADS_CREDENTIALS_FILE in the agent env. A Secret mounted through [session.k8s] secret_mounts is read-only at mode 0644, which bd refuses for a key file, so copy it out with `install -m 600` in pre_start\n", agentName, p.cityName) //nolint:errcheck // best-effort warning
 }
 
 // claudeConfigDir is the Claude configuration directory inside the pod. The

@@ -1205,10 +1205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent in a pod, a container or on an ssh box gets neither the controller's
   credentials file, token helper, CA file, plain-http consent and proxy
   settings, nor a raw `BEADS_HTTP_TOKEN`, not even one set in config.
-  Authenticate `bd` there from a
-  credentials file or token helper on that box, named in the agent, provider
-  or `[workspace.env]` config. Pods, containers and boxes created before the
-  upgrade keep the environment they started with until they are recreated.
+  Authenticate `bd` there from a credentials file or token helper on that
+  box, named in the agent, provider or `[workspace.env]` config. Pods,
+  containers and boxes created before the upgrade keep the environment they
+  started with until they are recreated.
 
 - **Proxy and Beads credential settings from the controller's environment no
   longer reach k8s, ssh or remote exec sessions, in every city.** Those
@@ -1223,10 +1223,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exec session is one whose runtime's `protocol` handshake does not declare
   `"locality": "local"`: the bundled `gc-session-k8s` and `gc-session-docker`
   (a container on the controller's host included), and any script without a
-  `protocol` op. A local script without one must declare
-  `"locality": "local"` to keep receiving these keys. If agents in pods,
-  containers or on ssh boxes need a proxy, move it to `[workspace.env]` or the
-  agent env. Sessions on the controller's host are unchanged.
+  `protocol` op. A local script without one must implement `protocol` and
+  declare `"locality": "local"` (for example
+  `{"version":0,"locality":"local"}`) to keep receiving these keys. If agents
+  in pods, containers or on ssh boxes need a proxy, move it to
+  `[workspace.env]` or the agent env. Sessions on the controller's host (tmux,
+  subprocess, and exec runtimes that declare `"locality": "local"`) are
+  unchanged.
 
 ### Added
 
