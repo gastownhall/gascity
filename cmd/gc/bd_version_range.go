@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"golang.org/x/mod/semver"
 )
@@ -484,6 +485,31 @@ func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
 		if err != nil {
 			return doctor.BDVersionRangeReport{}, err
 		}
-		return bdVersionRangeDoctorReport(v, binary), nil
+		rep := bdVersionRangeDoctorReport(v, binary)
+		if rep.Parsed && rep.Supported {
+			cfg, _ := initSessionSelectionConfig(cityPath)
+			bdCredentialMethodDoctorReport(&rep, cityPath, cfg, v, binary)
+		}
+		return rep, nil
 	})
+}
+
+// bdCredentialMethodDoctorReport marks rep unsupported, with the refusal gc
+// init and gc start give, when bd is inside the range but too old to read the
+// credential method a library-extension scope selects
+// (judgeBDCredentialMethods).
+func bdCredentialMethodDoctorReport(rep *doctor.BDVersionRangeReport, cityPath string, cfg *config.City, v bdVersionVerdict, binary string) {
+	if bdReadsCredentialMethods(v) {
+		return
+	}
+	uses := cityCredentialMethodUses(cityPath, cfg)
+	if len(uses) == 0 {
+		return
+	}
+	rep.Supported = false
+	rep.Message = bdCredentialMethodMessage(uses, v, binary)
+	rep.FixHint = bdCredentialMethodFixHint(binary)
+	if bdVersionGuardWarnOnly(bdVersionGuardWarn) {
+		rep.GuardOverride = bdVersionGuardOverrideText()
+	}
 }

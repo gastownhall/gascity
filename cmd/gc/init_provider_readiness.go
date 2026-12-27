@@ -764,12 +764,19 @@ func checkHardDependencies(cityPath string) []missingDep {
 		{
 			// Judged against the supported range (bd_version_range.go): one
 			// read per bd binary, a GC_BD_VERSION_GUARD=warn override and an
-			// unreadable or unparsed version allowed with a warning.
-			name:         "bd",
-			executable:   bdBinary,
-			installHint:  "https://github.com/gastownhall/beads/releases",
-			versionCheck: func() *missingDep { return bdRangeDependency(bdBinary) },
-			condition:    func() bool { return needsBd },
+			// unreadable or unparsed version allowed with a warning. A bd in
+			// the range must also read any credentials-file method a Beads
+			// Cloud scope selects (bd_credential_method_range.go).
+			name:        "bd",
+			executable:  bdBinary,
+			installHint: "https://github.com/gastownhall/beads/releases",
+			versionCheck: func() *missingDep {
+				if refusal := bdRangeDependency(bdBinary); refusal != nil {
+					return refusal
+				}
+				return bdCredentialMethodDependency(cityPath, selectionCfg, bdBinary)
+			},
+			condition: func() bool { return needsBd },
 		},
 		{
 			// Having the binary is not the same as being able to run a server
