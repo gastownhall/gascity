@@ -55,7 +55,13 @@ PROMPT_NBSP=$'\302\240'
 # Strip controller-only connection coordinates; auth credentials
 # (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_SERVER_USER, BEADS_DOLT_PASSWORD)
 # pass through — agents need them to authenticate against Dolt.
-ENV_JQ='.env // {} | del(.GC_BEADS, .GC_SESSION, .GC_EVENTS, .GC_DOLT_HOST, .GC_DOLT_PORT, .BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT)'
+# A raw BEADS_HTTP_TOKEN is stripped too: every env entry below becomes a
+# `docker run -e` or `docker exec -e` argument, which any user on the host can
+# read in the process table, and `docker run` also stores it in the
+# container's config. gc already keeps it out of the start config of a
+# runtime whose handshake does not declare its boxes local, as this one's
+# does not; the del holds whoever calls the script.
+ENV_JQ='.env // {} | del(.GC_BEADS, .GC_SESSION, .GC_EVENTS, .GC_DOLT_HOST, .GC_DOLT_PORT, .BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT, .BEADS_HTTP_TOKEN)'
 
 # --- Helpers ---
 

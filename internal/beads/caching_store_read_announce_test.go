@@ -62,7 +62,7 @@ type readAnnounceFixture struct {
 
 func newReadAnnounceFixture(t *testing.T) *readAnnounceFixture {
 	t.Helper()
-	return newReadAnnounceFixtureOver(t, func(backing *MemStore) Store { return backing })
+	return newReadAnnounceFixtureOver(t, func(backing *MemStore) Store { return unprojectedMemStore{backing} })
 }
 
 // newReadAnnounceFixtureOver is newReadAnnounceFixture with the cache reading
@@ -433,6 +433,10 @@ func TestCachingStoreOverlappingReadsNeverAnnounceAnOlderStateOfAnUnheldRow(t *t
 // one parent at a time, so the cache's ChildrenOfAny takes its batch path.
 type childrenBatchMemStore struct {
 	*MemStore
+}
+
+func (childrenBatchMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
 }
 
 func (s childrenBatchMemStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, error) {

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beadstall"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/session"
@@ -2752,7 +2753,7 @@ func TestValidateRejectsSessionSteps(t *testing.T) {
 // session label and the coordination labels and wait shape in any case and
 // spacing, and for none of the work types or wisps.
 func TestValidateRefusesWhatControllerOwnedNames(t *testing.T) {
-	for _, typ := range []string{"session", " Session ", "startup-health-episode", "STARTUP-HEALTH-EPISODE", "convergence", " Convergence ", "op", " OP ", "message", " Message ", "task", "bug", "convoy", "molecule", "gate", "Wait", ""} {
+	for _, typ := range []string{"session", " Session ", "startup-health-episode", "STARTUP-HEALTH-EPISODE", "convergence", " Convergence ", "op", " OP ", "message", " Message ", "stalled-bead-episode", " Stalled-Bead-Episode ", "task", "bug", "convoy", "molecule", "gate", "Wait", ""} {
 		for _, labels := range [][]string{nil, {"gc:session"}, {"note", " GC:Session "}, {"gc:wait"}, {"GC:Nudge"}, {"gc:nudge-queue"}, {"order-tracking"}, {"note", "Order-Run:digest"}, {"gc:extmsg-binding"}, {"session:s-1"}, {"session:s-2"}, {"gc:wisp"}, {"gc:session-x"}, {"extmsg:binding:conv:v1:x"}} {
 			for _, meta := range []map[string]string{nil, {"session_id": "s-1"}} {
 				f := &Formula{Formula: "f", Steps: []*Step{{ID: "s", Title: "S", Type: typ, Labels: labels, Metadata: meta}}}
@@ -3445,5 +3446,57 @@ path = ".gascity/checks/widget.sh"
 	}
 	if len(got) != 1 || got[0] != "4" {
 		t.Fatalf("check controls' gc.max_attempts = %v, want [4]", got)
+	}
+}
+
+func TestStalledBeadEpisodeStepMarkMatchesTheAlarm(t *testing.T) {
+	if stalledBeadEpisodeStepType != beadstall.EpisodeBeadType {
+		t.Fatalf("stalled episode mark = %q, want alarm's %q", stalledBeadEpisodeStepType, beadstall.EpisodeBeadType)
+	}
+}
+
+func TestValidateRejectsStalledBeadEpisodesOnEveryStepSurface(t *testing.T) {
+	for _, typ := range []string{"stalled-bead-episode", " Stalled-Bead-Episode "} {
+		step := func() *Step { return &Step{ID: "episode", Title: "E", Type: typ} }
+		aspect := func(rule *AdviceRule) *Formula {
+			return &Formula{Formula: "forged", Type: TypeAspect, Advice: []*AdviceRule{rule}}
+		}
+		for _, tc := range []struct {
+			name  string
+			f     *Formula
+			where string
+		}{
+			{"top level", &Formula{Formula: "forged", Steps: []*Step{step()}}, "steps[0] (episode)"},
+			{"child", &Formula{Formula: "forged", Steps: []*Step{{ID: "parent", Title: "P", Children: []*Step{step()}}}}, "children[0] (episode)"},
+			{"loop body", &Formula{Formula: "forged", Steps: []*Step{{ID: "loop", Title: "L", Loop: &LoopSpec{Count: 2, Body: []*Step{step()}}}}}, "loop.body[0] (episode)"},
+			{"expansion template", &Formula{Formula: "forged", Type: TypeExpansion, Template: []*Step{step()}}, "template[0] (episode)"},
+			{"advice before", aspect(&AdviceRule{Target: "*", Before: &AdviceStep{ID: "episode", Type: typ}}), ".before (episode)"},
+			{"advice after", aspect(&AdviceRule{Target: "*", After: &AdviceStep{ID: "episode", Type: typ}}), ".after (episode)"},
+			{"advice around before", aspect(&AdviceRule{Target: "*", Around: &AroundAdvice{Before: []*AdviceStep{{ID: "episode", Type: typ}}}}), ".around.before[0] (episode)"},
+			{"advice around after", aspect(&AdviceRule{Target: "*", Around: &AroundAdvice{After: []*AdviceStep{{ID: "episode", Type: typ}}}}), ".around.after[0] (episode)"},
+		} {
+			t.Run(typ+"/"+tc.name, func(t *testing.T) {
+				err := tc.f.Validate()
+				if err == nil || !strings.Contains(err.Error(), tc.where) || !strings.Contains(err.Error(), "stalled-bead episode") || !strings.Contains(err.Error(), "stalled-bead alarm") {
+					t.Errorf("Validate = %v, want contextual episode/alarm refusal at %s", err, tc.where)
+				}
+			})
+		}
+	}
+}
+
+func TestCompileRefusesStalledBeadEpisodeSteps(t *testing.T) {
+	for _, typ := range []string{"stalled-bead-episode", " Stalled-Bead-Episode "} {
+		t.Run(typ, func(t *testing.T) {
+			dir := t.TempDir()
+			text := fmt.Sprintf("formula = \"forged\"\nversion = 1\n[[steps]]\nid = \"episode\"\ntitle = \"E\"\ntype = %q\n", typ)
+			if err := os.WriteFile(filepath.Join(dir, "forged.formula.toml"), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			recipe, err := Compile(t.Context(), "forged", []string{dir}, nil)
+			if err == nil || recipe != nil || !strings.Contains(err.Error(), "stalled-bead episode") || !strings.Contains(err.Error(), "stalled-bead alarm") {
+				t.Errorf("Compile = (%+v,%v), want no recipe and episode/alarm refusal", recipe, err)
+			}
+		})
 	}
 }

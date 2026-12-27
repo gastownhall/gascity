@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -70,6 +71,7 @@ type Provider struct {
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	informer           *podInformer       // shared pod cache; nil reads the API server directly
+	httpTokenWarned    sync.Map           // agent names already warned about a dropped BEADS_HTTP_TOKEN
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -222,6 +224,22 @@ func resolvePodID(envName, configName string, configured *int64, envValue string
 	}
 	resolved := *value
 	return &resolved, nil
+}
+
+// ValidateStaticConfig checks provider settings that do not need Kubernetes
+// credentials or a live API client. A managed worker dispatcher uses it before
+// deferring client construction to the controller.
+func ValidateStaticConfig(config PodSecurityConfig) error {
+	if _, err := resolvePodSecurityConfig(config); err != nil {
+		return err
+	}
+	if _, _, err := managedServiceAlias(); err != nil {
+		return err
+	}
+	if _, err := parseSchedulingEnv(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func parseSchedulingEnv() (schedulingFields, error) {
@@ -448,6 +466,18 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	// Enable pane logging + run session setup (shared with the relaunch tail).
 	p.runPodPostLaunchSetup(ctx, podName, cfg)
 
+	// Answer startup dialogs (workspace trust, permissions) before the
+	// liveness probe and the initial nudge, matching the tmux adapter.
+	nudgeAllowed := true
+	if k8sAcceptsStartupDialogs(cfg) {
+		allowed, err := p.runStartupDialogPass(ctx, name, cfg)
+		if err != nil {
+			cleanup("startup dialogs canceled")
+			return fmt.Errorf("accepting startup dialogs for session %q: %w", name, err)
+		}
+		nudgeAllowed = allowed
+	}
+
 	requiresPostStartLiveness := k8sRequiresPostStartLiveness(cfg)
 
 	// Post-start liveness check: verify interactive sessions survived startup.
@@ -481,7 +511,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	// Send initial nudge if configured (matches tmux adapter step 6).
-	if cfg.Nudge != "" {
+	if cfg.Nudge != "" && nudgeAllowed {
 		_ = p.Nudge(name, runtime.TextContent(cfg.Nudge))
 	}
 
@@ -587,8 +617,26 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 		return fmt.Errorf("k8s relaunch %q: respawn-pane: %w", name, err)
 	}
 
+	// The warm pane keeps the previous agent's scrollback, whose old prompt
+	// would end the startup-dialog pass before the new agent draws its dialog.
+	acceptDialogs := k8sAcceptsStartupDialogs(cfg)
+	if acceptDialogs {
+		if err := p.clearRelaunchHistory(ctx, name); err != nil {
+			return fmt.Errorf("k8s relaunch %q: clearing history: %w", name, err)
+		}
+	}
+
 	// Re-run the post-launch setup tail (pipe-pane logging + session_setup[/script]).
 	p.runPodPostLaunchSetup(ctx, podName, cfg)
+
+	nudgeAllowed := true
+	if acceptDialogs {
+		allowed, err := p.runStartupDialogPass(ctx, name, cfg)
+		if err != nil {
+			return fmt.Errorf("k8s relaunch %q: accepting startup dialogs: %w", name, err)
+		}
+		nudgeAllowed = allowed
+	}
 
 	// Post-relaunch liveness: detect an agent that dies immediately.
 	if k8sRequiresPostStartLiveness(cfg) {
@@ -608,7 +656,7 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 		}
 	}
 
-	if cfg.Nudge != "" {
+	if cfg.Nudge != "" && nudgeAllowed {
 		_ = p.Nudge(name, runtime.TextContent(cfg.Nudge))
 	}
 	return nil

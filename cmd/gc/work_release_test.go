@@ -35,6 +35,7 @@ func TestReleasePoliciesTable(t *testing.T) {
 		releaseRetired:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseLadder:         {statuses: []string{"in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseStalled:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
+		releaseRefusedStart:   {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 	}
 	if !reflect.DeepEqual(releasePolicies, want) {
 		t.Fatalf("releasePolicies = %+v\nwant %+v", releasePolicies, want)
@@ -63,6 +64,7 @@ func TestReleaseListedNeverReopensAClaimWithItsDetachedProbe(t *testing.T) {
 		{"retired", releaseRetired},
 		{"ladder", releaseLadder},
 		{"stalled", releaseStalled},
+		{"refused start", releaseRefusedStart},
 	}
 	if len(paths) != len(releasePolicies) {
 		t.Fatalf("%d paths for %d release policies: give the new policy a row", len(paths), len(releasePolicies))
@@ -530,7 +532,7 @@ func TestRetireRemovedNamedSessionAlertsOnKeptClaims(t *testing.T) {
 	rec := events.NewFake()
 	sw := testSeatWork(t.TempDir(), servingCity("worker"), store, nil)
 	sw.alerts = &strandedClaimAlerts{rec: rec}
-	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, io.Discard) {
+	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, nil, io.Discard) {
 		t.Fatal("retire failed")
 	}
 	evts, _ := rec.List(events.Filter{Type: events.SessionStrandedClaims})
@@ -559,7 +561,7 @@ func TestRetireRemovedConfiguredNamedSessionReleasesIdentityAssignedWork(t *test
 	rec := events.NewFake()
 	sw := testSeatWork(t.TempDir(), servingCity("worker"), store, nil)
 	sw.alerts = &strandedClaimAlerts{rec: rec}
-	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, io.Discard) {
+	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, nil, io.Discard) {
 		t.Fatal("retire failed")
 	}
 	for _, w := range []beads.Bead{served, runtimeServed} {
@@ -709,7 +711,7 @@ func TestDetectorFollowsTheStamp(t *testing.T) {
 		cfg := servingCity("worker")
 		sw := testSeatWork(t.TempDir(), cfg, store, nil)
 		sw.alerts = &strandedClaimAlerts{rec: rec}
-		if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, io.Discard) {
+		if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, nil, io.Discard) {
 			t.Fatal("retire failed")
 		}
 		row, _ := store.Get(b.ID)
@@ -1113,7 +1115,7 @@ func TestDetectorReAlertsWithoutAConditionalWriter(t *testing.T) {
 			cfg := servingCity("worker")
 			sw := testSeatWork(t.TempDir(), cfg, store, nil)
 			sw.alerts = &strandedClaimAlerts{rec: rec}
-			if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, io.Discard) {
+			if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, nil, io.Discard) {
 				t.Fatal("retire failed")
 			}
 			if got, _ := store.Get(claim.ID); got.Metadata[beadmeta.StrandedMetadataKey] != "true" {

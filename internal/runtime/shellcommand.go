@@ -86,3 +86,17 @@ func ShellSessionCommand(command string) (*exec.Cmd, error) {
 func ShellQuote(arg string) string {
 	return shellQuote(arg)
 }
+
+// ShellGCCommand renders, in the command language [ShellCommandContext] runs,
+// the start of a command that runs the gc binary GC_BIN names, or gc from PATH
+// when GC_BIN is unset or empty. Words written after it reach gc as its
+// arguments, and gc's argv[0] is GC_BIN as given.
+//
+// On Unix it is a `sh -c` wrapper that execs the binary, so a session whose
+// command runs under the user's login shell (tmux runs a session command
+// through it) neither depends on that shell's syntax nor, when GC_BIN is set,
+// lets its startup files choose the binary through PATH. On Windows it is a
+// PowerShell call of $env:GC_BIN, which keeps a path with spaces whole.
+func ShellGCCommand() string {
+	return shellGCCommand
+}

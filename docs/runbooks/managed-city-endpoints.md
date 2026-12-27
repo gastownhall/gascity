@@ -68,7 +68,7 @@ key and ignores the whole file, and Gas City honors only the first
 occurrence, so the scope stays opted out and the file is still removed. Do
 not use `explicit` at city scope; it is a rig-only endpoint origin and fails
 canonical validation.
-Every supported `bd` (1.3.0 or newer) imports a present `issues.jsonl` only
+Every supported `bd` (1.4.0 or newer) imports a present `issues.jsonl` only
 into an empty database, so the retained file is never re-applied over
 existing Dolt data.
 
@@ -160,6 +160,11 @@ Pins `explicit` origin to `<H>:<P>`. Use this for cross-city rigs
 or rigs pointing at a shared/external Dolt cluster. Add
 `--adopt-unverified` if you need to record the endpoint before the
 target is reachable.
+
+A database another live city already uses as the same rig, or as its
+city store, is one store for two cities, and they take each other's
+work: `gc start` refuses the city while that lasts. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
 
 ### Inspect current state
 

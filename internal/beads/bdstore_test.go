@@ -1234,6 +1234,33 @@ func TestBdStoreUpdatePassesPriority(t *testing.T) {
 	}
 }
 
+// TestBdStoreTxRunsBeforeTxHookFirst: the WithBdStoreBeforeTx hook runs once
+// per transaction, before the callback reads anything.
+func TestBdStoreTxRunsBeforeTxHookFirst(t *testing.T) {
+	var events []string
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		events = append(events, strings.Join(args, " "))
+		return []byte(`[{"id":"bd-42","title":"before","status":"open","issue_type":"task","priority":2,"created_at":"2025-01-15T10:30:00Z"}]`), nil
+	}
+	store := beads.NewBdStore(t.TempDir(), runner, beads.WithBdStoreBeforeTx(func() {
+		events = append(events, "before-tx")
+	}))
+	errAbort := errors.New("abort")
+	title := "after"
+	err := store.Tx("test", func(tx beads.Tx) error {
+		if err := tx.Update("bd-42", beads.UpdateOpts{Title: &title}); err != nil {
+			return err
+		}
+		return errAbort
+	})
+	if !errors.Is(err, errAbort) {
+		t.Fatalf("Tx = %v, want the callback's error", err)
+	}
+	if got, want := strings.Join(events, " | "), "before-tx | show --json bd-42"; got != want {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+}
+
 func TestBdStoreTxCombinesWritesForSameBead(t *testing.T) {
 	var commands []string
 	closed := false
@@ -5180,6 +5207,110 @@ func TestBdStoreApplyGraphPlanWithStorageNoHistory(t *testing.T) {
 	}
 }
 
+// graphSerializationConflict is bd's exit text when its own commit-retry
+// budget runs out on a Dolt serialization failure. The transaction rolled back,
+// so replaying the identical graph create cannot make a second graph.
+const graphSerializationConflict = "exit status 1: Error: graph create: Error 1213 (40001): serialization failure: this transaction conflicts with a committed transaction from another client, try restarting transaction."
+
+// graphApplyRunner returns a runner that answers call n with errs[n-1] (nil,
+// or a call past the end of errs, succeeds with a one-node result), plus a
+// func that returns the args of every call so far.
+func graphApplyRunner(errs ...error) (beads.CommandRunner, func() [][]string) {
+	var calls [][]string
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		n := len(calls)
+		if n <= len(errs) && errs[n-1] != nil {
+			return nil, errs[n-1]
+		}
+		return fmt.Appendf(nil, `{"ids":{"root":"bd-%d"}}`, n), nil
+	}
+	return runner, func() [][]string { return calls }
+}
+
+func graphApplyOnePlan() *beads.GraphApplyPlan {
+	return &beads.GraphApplyPlan{Nodes: []beads.GraphApplyNode{{Key: "root", Title: "Root"}}}
+}
+
+func TestBdStoreApplyGraphPlanRetriesSerializationConflict(t *testing.T) {
+	runner, calls := graphApplyRunner(errors.New(graphSerializationConflict))
+	s := beads.NewBdStore(t.TempDir(), runner)
+
+	result, err := s.ApplyGraphPlan(t.Context(), graphApplyOnePlan())
+	if err != nil {
+		t.Fatalf("ApplyGraphPlan after one rolled-back serialization conflict: %v (runner calls = %d)", err, len(calls()))
+	}
+	if got := result.IDs["root"]; got != "bd-2" {
+		t.Fatalf("result ID = %q, want bd-2 from the second call", got)
+	}
+	got := calls()
+	if len(got) != 2 {
+		t.Fatalf("runner calls = %d, want 2", len(got))
+	}
+	if !slices.Equal(got[0], got[1]) {
+		t.Fatalf("retry args = %q, want identical to first attempt %q (same plan file)", got[1], got[0])
+	}
+}
+
+func TestBdStoreApplyGraphPlanStopsAfterSerializationAttempts(t *testing.T) {
+	conflict := errors.New(graphSerializationConflict)
+	runner, calls := graphApplyRunner(conflict, conflict, conflict, conflict, conflict)
+	s := beads.NewBdStore(t.TempDir(), runner)
+
+	_, err := s.ApplyGraphPlan(t.Context(), graphApplyOnePlan())
+	if err == nil {
+		t.Fatal("ApplyGraphPlan error = nil, want the last serialization conflict")
+	}
+	if !strings.HasPrefix(err.Error(), "bd create --graph: ") {
+		t.Fatalf("error = %q, want prefix %q", err.Error(), "bd create --graph: ")
+	}
+	if !strings.Contains(err.Error(), "Error 1213 (40001)") {
+		t.Fatalf("error = %q, want the 1213 text kept for callers", err.Error())
+	}
+	if n := len(calls()); n != 3 {
+		t.Fatalf("runner calls = %d, want exactly 3", n)
+	}
+}
+
+// TestBdStoreApplyGraphPlanDoesNotReplayAmbiguousErrors pins gastownhall/gascity#5511:
+// a timeout or dropped connection can follow a commit that landed, so replaying
+// the graph create would build a duplicate workflow.
+func TestBdStoreApplyGraphPlanDoesNotReplayAmbiguousErrors(t *testing.T) {
+	for _, msg := range []string{
+		"exit status 1: timed out after 45s",
+		"exit status 1: i/o timeout",
+		"exit status 1: invalid connection",
+		"exit status 1: broken pipe",
+		"exit status 1: context deadline exceeded",
+	} {
+		t.Run(msg, func(t *testing.T) {
+			runner, calls := graphApplyRunner(errors.New(msg), nil)
+			s := beads.NewBdStore(t.TempDir(), runner)
+
+			_, err := s.ApplyGraphPlan(t.Context(), graphApplyOnePlan())
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("error = %v, want it to carry %q", err, msg)
+			}
+			if n := len(calls()); n != 1 {
+				t.Fatalf("runner calls = %d, want exactly 1 (ambiguous errors stay fail-fast)", n)
+			}
+		})
+	}
+}
+
+func TestBdStoreApplyGraphPlanDoesNotRetryInvalidPlan(t *testing.T) {
+	runner, calls := graphApplyRunner(errors.New("exit status 1: Error: invalid graph plan: missing node key"), nil)
+	s := beads.NewBdStore(t.TempDir(), runner)
+
+	_, err := s.ApplyGraphPlan(t.Context(), graphApplyOnePlan())
+	if err == nil || !strings.Contains(err.Error(), "invalid graph plan") {
+		t.Fatalf("error = %v, want the invalid-plan error", err)
+	}
+	if n := len(calls()); n != 1 {
+		t.Fatalf("runner calls = %d, want exactly 1", n)
+	}
+}
+
 func TestBdStoreSupportsEphemeralGraphApply(t *testing.T) {
 	store := beads.NewBdStore(t.TempDir(), nil)
 	if !store.SupportsEphemeralGraphApply() {
@@ -6632,6 +6763,36 @@ func TestBdStoreClaimNotClaimableRefusalReturnsFalse(t *testing.T) {
 				t.Fatalf("Claim ok = true, want false; claimed=%+v", claimed)
 			}
 		})
+	}
+}
+
+// bdClaimBlockedRefusal is what bd 1.5 prints for `bd update <id> --claim
+// --json` when the issue still has a live local blocker (beads #8360): the
+// lifecycle's ErrClaimBlocked refusal with the --force hint on stderr, and
+// the same text in the --json failure envelope. Nothing was written.
+func bdClaimBlockedRefusal(id, blocker string) error {
+	text := fmt.Sprintf("cannot claim blocked issue: %s is blocked by [%s] (use --force to override)", id, blocker)
+	return fmt.Errorf("exit status 1: %s\n"+
+		`{"error":"1 of 1 issues failed to update","failed":[{"id":%q,"error":%q}],"schema_version":1}`,
+		text, id, text)
+}
+
+// TestBdStoreClaimBlockedRefusalReturnsFalse pins bd 1.5's refusal to claim an
+// issue with a live local blocker as a claim this caller did not win: like a
+// status refusal, it wrote nothing and leaves nothing to resolve. Before, it
+// came back as an error, so gc hook --claim logged a failed claim for a fresh
+// candidate and stopped (exit 1) on a ready assignment.
+func TestBdStoreClaimBlockedRefusalReturnsFalse(t *testing.T) {
+	runner := func(_, _ string, _ ...string) ([]byte, error) { return nil, bdClaimBlockedRefusal("bd-42", "bd-41") }
+	claimed, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+	if err != nil {
+		t.Fatalf("Claim error = %v, want nil: a blocked refusal is a claim not won, not a failed write", err)
+	}
+	if ok {
+		t.Fatalf("Claim ok = true, want false; claimed=%+v", claimed)
+	}
+	if !beads.IsBdClaimConflictText("cannot claim blocked issue: bd-42 is blocked by [bd-41] (use --force to override)") {
+		t.Fatal("IsBdClaimConflictText does not recognize bd 1.5's blocked-claim refusal")
 	}
 }
 

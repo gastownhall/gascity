@@ -164,17 +164,21 @@ esac
 	}
 }
 
-// A reader payload the filter cannot parse is served unchanged, like every
-// other jq gate in the query: the hook's decode decides what to do with it.
-func TestEffectiveWorkQueryExclusionFailsOpenOnUnparseableRows(t *testing.T) {
+// A routed read whose payload jq cannot parse fails the query before the
+// exclusion filter sees it: the client-side metadata re-check
+// (pushedReadFilter.clientFilterScript) refuses to serve output it cannot
+// verify, rather than passing it through. The exclusion filter itself stays
+// fail-open; it only ever sees a re-checked array on this tier.
+func TestEffectiveWorkQueryRoutedTierFailsLoudOnUnparseableRows(t *testing.T) {
 	requireJQ(t)
 	const garbage = `not-json`
-	out := runEffectiveWorkQuery(t, excludeQueryAgent(), map[string]string{
+	agent := excludeQueryAgent()
+	stdout, stderr, exit := runShellWithFakeBdCapture(t, agent.EffectiveWorkQuery(), map[string]string{
 		"GC_SESSION_ORIGIN": "ephemeral",
 		"GC_ALIAS":          excludeQueryReviewer,
 	}, excludeQueryFakeBD(garbage, garbage))
-	if strings.TrimSpace(out) != garbage {
-		t.Fatalf("EffectiveWorkQuery() = %q, want the unparseable payload passed through", out)
+	if exit == 0 || !strings.Contains(stderr, "bd ready output is not valid JSON") {
+		t.Fatalf("EffectiveWorkQuery() exit %d stdout %q stderr %q, want a loud parse failure", exit, stdout, stderr)
 	}
 }
 

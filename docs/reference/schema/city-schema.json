@@ -121,7 +121,7 @@
         },
         "nudge": {
           "type": "string",
-          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. For a known\npool session whose trigger remains unclaimed after the 90-second recovery\ngrace period, an empty or whitespace-only Nudge does not opt out: it sends\n\"Run gc hook --claim --drain-ack --json now; if it returns work, execute\nit immediately.\" This fallback applies only to the initial stalled-claim\nrecovery; continuation-claim recovery remains configured-only. Unknown\ntemplates receive no fallback."
+          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. Claim\nrecovery never re-sends it: when a pool session's work stays unclaimed\nor unstarted past the 90-second recovery grace period, the controller\nsends its own built-in \"gc hook --claim\" instruction instead, whatever\nNudge says. The legacy continuation-claim backstop still nudges only\nagents whose Nudge is non-empty, and so does the legacy unstarted-claim\nbackstop for a one_shot agent; an empty or whitespace-only Nudge leaves\nthose silent."
         },
         "session": {
           "type": "string",
@@ -303,7 +303,7 @@
             "type": "string"
           },
           "type": "array",
-          "description": "SessionSetup is a list of shell commands run after session creation.\nEach command is a template string supporting placeholders:\n{{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},\n{{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}}.\n{{.DefaultBranch}} is the rig's configured default_branch (empty for\ncity-scoped agents and rigs that record none); it is never probed from\ngit, so scripts should keep their own origin/HEAD fallback.\nCommands run in gc's process (not inside the agent session) via sh -c.\nOn failure, the last 4 KiB of the command's stdout/stderr is included\nin the error and may appear in controller and reconciler logs; avoid\nset -x or echoing secrets in setup commands."
+          "description": "SessionSetup is a list of shell commands run after session creation.\nEach command is a template string supporting placeholders:\n{{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},\n{{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}},\n{{.GCBin}}.\n{{.DefaultBranch}} is the rig's configured default_branch (empty for\ncity-scoped agents and rigs that record none); it is never probed from\ngit, so scripts should keep their own origin/HEAD fallback.\n{{.GCBin}} starts a command that runs the gc binary GC_BIN names, in the\nplatform's shell language; the words after it are gc's arguments.\nCommands run in gc's process (not inside the agent session) via sh -c.\nOn failure, the last 4 KiB of the command's stdout/stderr is included\nin the error and may appear in controller and reconciler logs; avoid\nset -x or echoing secrets in setup commands."
         },
         "session_setup_script": {
           "type": "string",
@@ -1132,7 +1132,7 @@
             "auto",
             "off"
           ],
-          "description": "NativeTransport selects whether this city's bead stores may open the\nnative Dolt store at all: \"off\" (this city's stores never open\nnatively; always BdStore, the bd CLI subprocess — logged once at boot)\nor \"auto\" (default: native when preflight-eligible, today's behavior).\nEmpty defaults to \"auto\". Any other value (including \"require\", which\nbelongs to conditional_writes/guarded_release, not this switch) fails\nconfig load. A running city keeps the stores it holds open on the value\nit read at boot until it restarts; every other open, by a gc command or\nfor a single tick, reads the current value.\nGC_BEADS_FORCE_FALLBACK remains a deprecated process-wide alias for\n\"off\" that overrides every city's value for one release.",
+          "description": "NativeTransport selects whether this city's bead stores may open the\nnative Dolt store at all: \"off\" (this city's stores never open\nnatively; always BdStore, the bd CLI subprocess — logged once at boot)\nor \"auto\" (default: native when preflight-eligible, today's behavior).\nEmpty defaults to \"auto\". Any other value (including \"require\", which\nbelongs to conditional_writes/guarded_release, not this switch) fails\nconfig load. A running city keeps the stores it holds open on the value\nit read at boot until it restarts; every other open, by a gc command or\nfor a single tick, reads the current value. Under \"auto\", a native store\nwhose served backend does not advertise an optional operation (batch\napply, metadata compare-and-set, delete) degrades that operation alone,\nwith one warning, and keeps every other operation in-process.\nGC_BEADS_FORCE_FALLBACK remains a deprecated process-wide alias for\n\"off\" that overrides every city's value for one release.",
           "default": "auto"
         },
         "ledger_feed": {
@@ -2463,6 +2463,10 @@
         "max_dispatches_per_tick": {
           "type": "integer",
           "description": "MaxDispatchesPerTick caps how many clock-driven orders (cooldown, cron\nand event triggers) the supervisor dispatches per orders-lane pass, in\na rotation that resumes where the previous pass stopped. The key keeps\nits historical name from when order dispatch ran once per controller\ntick. Unset keeps the built-in default of 4; set to 1 to drain overdue\ncooldown orders one per pass at cold start instead of firing several\nconcurrent goroutines at once. Condition-triggered orders are outside\nthis budget: a passing check means work is pending right now, so they\ndispatch on the pass that observes it. The open-tracking and open-work\ngates still run for them (unless the order sets no_work_gate), but\nthose gates are keyed per order and only hold back a redispatch of an\norder whose previous run is still moving, so they do not bound the pass\nas a whole: a pass launches at most this budget plus one dispatch per\ncondition order whose check passed on that pass. That second term grows\nwith how many condition orders a city defines, not with this setting,\nand at cold start, before any tracking bead exists, neither gate holds\na simultaneously-due set back."
+        },
+        "strict_pool_route_visibility": {
+          "type": "boolean",
+          "description": "StrictPoolRouteVisibility makes the controller fail a pool order whose\nformula root is a molecule container (not Ready-visible work) when the\ntarget pool scales from zero (min_active_sessions = 0). Such a pool\nnever wakes for the wisp, so instead of logging a warning and leaving\nthe work stranded, the dispatch records order.failed and marks the\ntracking bead wisp-failed. Pools with a session floor keep the warning\nonly. Default false: the warning is logged and dispatch continues."
         },
         "overrides": {
           "items": {

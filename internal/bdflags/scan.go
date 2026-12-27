@@ -36,6 +36,11 @@ var gcScopeValueFlags = map[string]bool{
 // flag belonging to a downstream command ("bd show <id> --json | jq -r .x")
 // or to a neighboring markdown table cell is never attributed to bd.
 //
+// An invocation ends once it has more bare words than its subcommand takes
+// positional arguments (PositionalCount), so prose that merely mentions
+// "bd update" or "bd create" does not carry on to flags that belong to
+// another command or are only being discussed.
+//
 // Scanning is line-oriented and does not join backslash-continued shell
 // lines; every bd invocation seen in prompt templates today is a single
 // physical line, so this is an accepted scope boundary rather than a gap.
@@ -90,17 +95,115 @@ func splitShellSegments(line string) []string {
 	return append(segments, current.String())
 }
 
+// maxJoinFields bounds how many fields a joined quoted or $(...) run may
+// span. A run whose closer is not within this many fields is left unjoined, so
+// a line of many unmatched openers costs linear time rather than a rescan to
+// the end of the line for each one.
+const maxJoinFields = 64
+
 // tokenize splits a line on whitespace and trims flagTokenCutset from each
-// resulting token, dropping any token that becomes empty.
+// resulting token, dropping any token that becomes empty. A quoted run
+// ("Fix the auth bug", "a | b") is kept as one token, so a multi-word title or
+// flag value counts as the single argument it is; a quote with no closing
+// field within maxJoinFields is left as it is. A balanced $(...) run is
+// likewise one token. Outside a flag value, a quoted run that contains the
+// word "bd" is not joined: it is an example command to scan, not a value.
 func tokenize(line string) []string {
 	fields := strings.Fields(line)
 	tokens := make([]string, 0, len(fields))
-	for _, f := range fields {
+	prev := ""
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		afterFlag := strings.HasPrefix(prev, "-") && !strings.Contains(prev, "=")
+		if strings.HasPrefix(f, "$(") {
+			f, i = joinSubstitutionRun(fields, i)
+		} else {
+			f, i = joinQuotedRun(fields, i, afterFlag)
+		}
+		prev = f
 		if t := strings.Trim(f, flagTokenCutset); t != "" {
 			tokens = append(tokens, t)
 		}
 	}
 	return tokens
+}
+
+// joinQuotedRun returns fields[i] and i unchanged unless it opens a quote
+// that a later field within maxJoinFields closes, in which case it returns the
+// fields from i through the closing one joined with single spaces and the
+// index of the closing field. An inline flag value (--title="one two") is
+// joined the same way. A run that opens with a bd command ("bd ..." or
+// "gc bd ...") is never joined, so the command inside it is still scanned;
+// unless afterFlag, a run containing the word "bd" anywhere is likewise left
+// unjoined.
+func joinQuotedRun(fields []string, i int, afterFlag bool) (string, int) {
+	f := fields[i]
+	if eq := strings.Index(f, "="); strings.HasPrefix(f, "-") && eq >= 0 && (strings.HasPrefix(f[eq+1:], `"`) || strings.HasPrefix(f[eq+1:], "'")) {
+		return joinInlineQuotedValue(fields, i, eq)
+	}
+	if f == "" || (f[0] != '"' && f[0] != '\'') {
+		return f, i
+	}
+	quote := f[:1]
+	if len(f) > 1 && strings.HasSuffix(f, quote) {
+		return f, i // opens and closes within one field
+	}
+	if opensBdCommand(fields, i, quote) {
+		return f, i
+	}
+	end := min(len(fields), i+maxJoinFields)
+	for k := i + 1; k < end; k++ {
+		if !afterFlag && strings.Trim(fields[k], quote) == "bd" {
+			return f, i
+		}
+		if strings.HasSuffix(fields[k], quote) {
+			return strings.Join(fields[i:k+1], " "), k
+		}
+	}
+	return f, i
+}
+
+// opensBdCommand reports whether the quoted run opening at fields[i] starts
+// with a bd command ("bd ..." or "gc bd ..."). Such a run is an example command
+// to scan, not a value, even right after a flag: tokenize cannot tell a
+// boolean flag ("echo -n") from one that takes a value.
+func opensBdCommand(fields []string, i int, quote string) bool {
+	word := strings.Trim(fields[i], quote)
+	return word == "bd" || (word == "gc" && i+1 < len(fields) && fields[i+1] == "bd")
+}
+
+// joinInlineQuotedValue joins an inline quoted flag value (--title="one two")
+// that spans several fields. eq is the index of the first "=" in fields[i],
+// and the quote is the character right after it. The value is always a flag
+// value, so no "bd" word stops the join.
+func joinInlineQuotedValue(fields []string, i, eq int) (string, int) {
+	f := fields[i]
+	quote := f[eq+1 : eq+2]
+	if len(f) > eq+2 && strings.HasSuffix(f, quote) {
+		return f, i // opens and closes within one field
+	}
+	end := min(len(fields), i+maxJoinFields)
+	for k := i + 1; k < end; k++ {
+		if strings.HasSuffix(fields[k], quote) {
+			return strings.Join(fields[i:k+1], " "), k
+		}
+	}
+	return f, i
+}
+
+// joinSubstitutionRun is joinQuotedRun for a "$(" opener: it joins the fields
+// through the one that balances the parentheses, if that is within
+// maxJoinFields.
+func joinSubstitutionRun(fields []string, i int) (string, int) {
+	depth := 0
+	end := min(len(fields), i+maxJoinFields)
+	for k := i; k < end; k++ {
+		depth += strings.Count(fields[k], "(") - strings.Count(fields[k], ")")
+		if depth <= 0 {
+			return strings.Join(fields[i:k+1], " "), k
+		}
+	}
+	return fields[i], i
 }
 
 // scanLineForUnknownFlags walks tokens looking for bd/"gc bd" invocations of
@@ -174,6 +277,8 @@ func scanInvocationFlags(tokens []string, flagStart int, key string, viaGC bool,
 			valueFlags[flag] = true
 		}
 	}
+	positionalBudget := PositionalCount(key)
+	positionalsSeen := 0
 	j := flagStart
 	for j < len(tokens) {
 		tok := tokens[j]
@@ -183,7 +288,15 @@ func scanInvocationFlags(tokens []string, flagStart int, key string, viaGC bool,
 		if next, _ := bdSubcommandStart(tokens, j); next >= 0 {
 			return findings, j // a new bd invocation begins; the outer loop takes it
 		}
+		if strings.HasPrefix(tok, "$(") {
+			j++ // a command substitution expands to arguments we cannot see; it spends no budget
+			continue
+		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			positionalsSeen++
+			if positionalsSeen > positionalBudget {
+				return findings, j // prose or an unrelated command follows; this invocation is over
+			}
 			j++
 			continue
 		}

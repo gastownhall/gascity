@@ -200,6 +200,12 @@ func TestGateSandboxReadCheckReportsBlindGate(t *testing.T) {
 	if !strings.Contains(res.FixHint, "BEADS_CREDENTIALS_FILE") {
 		t.Errorf("fix hint = %q, want it to name the credentials env var threaded into the gate env", res.FixHint)
 	}
+	// Gates run the http token command with HOME=<city> and a narrow PATH,
+	// and bd stops at a configured rung that fails, so the hint must say how
+	// to write a helper that works there.
+	if !strings.Contains(res.FixHint, "BEADS_HTTP_TOKEN_COMMAND") || !strings.Contains(res.FixHint, "absolute") || !strings.Contains(res.FixHint, "$HOME") {
+		t.Errorf("fix hint = %q, want it to say BEADS_HTTP_TOKEN_COMMAND needs an absolute helper path that does not read $HOME", res.FixHint)
+	}
 	// The blind branch must use the attributing details, not the plain four:
 	// those four are only part of the controller/gate env delta.
 	if !strings.Contains(strings.Join(res.Details, "\n"), "not threaded into the gate env: ") {

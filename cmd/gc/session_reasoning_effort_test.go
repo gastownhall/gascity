@@ -41,6 +41,9 @@ func antigravityEffortResolvedProvider() *config.ResolvedProvider {
 		Command:           agy.Command,
 		OptionsSchema:     agy.OptionsSchema,
 		EffectiveDefaults: config.ComputeEffectiveDefaults(agy.OptionsSchema, agy.OptionDefaults, nil),
+		Provenance: config.ProviderProvenance{MapKeyLayer: map[string]map[string]string{
+			"option_defaults": {"permission_mode": "builtin:antigravity"},
+		}},
 	}
 }
 

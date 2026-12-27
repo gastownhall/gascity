@@ -25,7 +25,7 @@ import (
 func stubInitBDVersion(t *testing.T, line string) {
 	t.Helper()
 	prev := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if filepath.Base(binary) != "bd" {
 			return prev(binary)
 		}
@@ -78,13 +78,13 @@ func stubInitSplitBDJudge(t *testing.T, inventory string, err error) *[]string {
 }
 
 // admitInitSplitBD makes the bd a new city's gc bd would run a pinned bd
-// 1.3.4, which a split city admits, so a test of a plain gc init on a bd work
-// store sees the born-split default rather than the test harness's fake bd
-// held single-store.
+// 1.4.0, which a split city admits and the supported bd range accepts, so a
+// test of a plain gc init on a bd work store sees the born-split default
+// rather than the test harness's fake bd held single-store.
 func admitInitSplitBD(t *testing.T) {
 	t.Helper()
-	stubInitBDVersion(t, "bd version 1.3.4 (7ef2fd05e: HEAD@7ef2fd05eb0c)")
-	stubInitSplitBDJudge(t, "bd-1.3.4", nil)
+	stubInitBDVersion(t, "bd version 1.4.0 (98652e20e: HEAD@98652e20e06d)")
+	stubInitSplitBDJudge(t, "bd-1.4.0", nil)
 }
 
 // initStorageTestCity runs doInit on a fake filesystem and returns the written
@@ -581,7 +581,7 @@ func TestInitStorageSplitOnAFileStoreNeverProbesBD(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "")
 	prev := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if filepath.Base(binary) == "bd" {
 			t.Errorf("gc init probed bd for a file-store city")
 		}
@@ -1426,6 +1426,11 @@ func TestInitFromRefusesFragmentStorageWhereTheCopyWouldStartSingleStore(t *test
 // declares no [storage] starts single-store instead of being refused for the
 // source's split.
 func TestInitFromASingleStoreCopyIsNotRefusedForAReservedDerivedPrefix(t *testing.T) {
+	// bd 1.3.1 is below the supported bd range too; only an operator's
+	// GC_BD_VERSION_GUARD=warn lets gc init reach the single-store copy.
+	t.Setenv(bdVersionGuardEnv, "warn")
+	resetBDVersionCache()
+	t.Cleanup(resetBDVersionCache)
 	t.Setenv("GC_BEADS", "bd")
 	t.Setenv("GC_DOLT", "skip")
 	t.Setenv("GC_SESSION", "")

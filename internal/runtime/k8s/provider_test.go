@@ -996,6 +996,8 @@ func TestStartCreatesPodsAndWaits(t *testing.T) {
 	fake.setExecResult("gc-test-agent",
 		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
 
+	paneShowsReadyPrompt(fake)
+
 	cfg := runtime.Config{
 		Command:      "claude --settings .gc/settings.json",
 		ProcessNames: []string{"claude"},
@@ -1044,6 +1046,8 @@ func TestStartDetectsStalePod(t *testing.T) {
 	// After deletion and recreation, tmux works.
 	fake.setExecResult("gc-test-agent",
 		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
+
+	paneShowsReadyPrompt(fake)
 
 	cfg := runtime.Config{
 		Command:      "claude",
@@ -1319,6 +1323,7 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 		"GC_PACK_STATE_DIR":                   "/host/city/.gc/runtime/packs/rlm",
 		"GC_PACK_DIR":                         "/host/city/packs/maintenance",
 		"GC_SESSION":                          "exec:gc-session-k8s",
+		"GC_K8S_WORKER_POD":                   "spoofed",
 		"GC_BEADS":                            "exec:something",
 		"GC_EVENTS":                           "exec:other",
 		"GC_DOLT_HOST":                        "",
@@ -1339,8 +1344,15 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 	env := mustBuildPodEnv(t, cfgEnv, "/workspace/rig", podManagedDoltHost, podManagedDoltPort)
 
 	envMap := map[string]string{}
+	workerMarkerCount := 0
 	for _, e := range env {
 		envMap[e.Name] = e.Value
+		if e.Name == "GC_K8S_WORKER_POD" {
+			workerMarkerCount++
+		}
+	}
+	if workerMarkerCount != 1 || envMap["GC_K8S_WORKER_POD"] != "true" {
+		t.Fatalf("generated Kubernetes worker marker = (%d, %q), want (1, true)", workerMarkerCount, envMap["GC_K8S_WORKER_POD"])
 	}
 
 	// GC_CITY should be remapped to /workspace.
@@ -2853,7 +2865,10 @@ func TestStartDetectsImmediateSessionDeath(t *testing.T) {
 	p.postStartSettle = 0 // no delay in tests
 
 	// tmux has-session succeeds during waitForTmux, then fails on post-start check.
+	// The agent has exited by then and taken its session with it, so reading
+	// its pane exits 1 in the pod.
 	hasSessionCalls := 0
+	captures := 0
 	fake.execFunc = func(_ string, cmd []string) (string, error) {
 		if len(cmd) >= 3 && cmd[0] == "tmux" && cmd[1] == "has-session" {
 			hasSessionCalls++
@@ -2861,6 +2876,10 @@ func TestStartDetectsImmediateSessionDeath(t *testing.T) {
 				return "", nil // first call: tmux alive (waitForTmux)
 			}
 			return "", fmt.Errorf("no server running on /tmp/tmux-1000/default")
+		}
+		if len(cmd) >= 2 && cmd[0] == "tmux" && cmd[1] == "capture-pane" {
+			captures++
+			return "", execerr.CodeExitError{Err: errors.New("no server running on /tmp/tmux-1000/default"), Code: 1}
 		}
 		return "", nil
 	}
@@ -2876,6 +2895,9 @@ func TestStartDetectsImmediateSessionDeath(t *testing.T) {
 	}
 	if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
 		t.Fatalf("Start error = %v, want ErrSessionDiedDuringStartup", err)
+	}
+	if captures != 1 {
+		t.Errorf("startup-dialog pass read the dead pane %d times, want 1: it must stop at the first failed read", captures)
 	}
 
 	// Pod should have been cleaned up.
@@ -3017,6 +3039,8 @@ func TestStartSucceedsWhenSessionStaysAlive(t *testing.T) {
 	fake.setExecResult("gc-test-agent",
 		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
 
+	paneShowsReadyPrompt(fake)
+
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",
 		Env:          map[string]string{"GC_AGENT": "deacon", "GC_CITY": "/workspace"},
@@ -3046,6 +3070,8 @@ func TestStartHonorsCancellationDuringPostStartSettle(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		cancel()
 	}()
+
+	paneShowsReadyPrompt(fake)
 
 	cfg := runtime.Config{
 		Command:      "claude --session-id fresh-key",

@@ -905,7 +905,7 @@ func TestEffectSpecsCoverEveryKind(t *testing.T) {
 // effectCapGrants are the capabilities each kind holds: the create its
 // runner, the adopt the read-only stores its prepare reads.
 var effectCapGrants = map[string]caps{
-	intentCreate: capCreate, intentAdopt: capReadStores, intentStart: capReadStores | capProviderStart | capEpisode | capRetire,
+	intentCreate: capCreate, intentAdopt: capReadStores, intentStart: capReadStores | capProviderStart | capEpisode | capRetire | capParkRefused,
 	intentRollback:    capProviderStart | capRetire,
 	intentClose:       capReadStores | capRelease,
 	intentRowMetadata: capReadStores, intentRuntimeAlias: capProviderStart, // the alias probe's store; the runtime alias sync

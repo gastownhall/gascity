@@ -2295,6 +2295,10 @@ export type ListBodySessionBindingRecord = {
 
 export type ListBodySessionResponse = {
     /**
+     * Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget, or the store left unread because its last live read failed and its backoff (2s, doubling per consecutive failure to 30s) has not ended. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread; a partial result still answers the sessions its decoded rows hold.
+     */
+    active_work_errors?: Array<string> | null;
+    /**
      * The list of items.
      */
     items: Array<SessionResponse> | null;
@@ -15442,6 +15446,10 @@ export type GetV0CityByCityNameEventsData = {
          * Filter events since duration ago (Go duration string, e.g. 5m).
          */
         since?: string;
+        /**
+         * Only return events with sequence number greater than this value. Omit to include events from the beginning (0 = no filter).
+         */
+        after_seq?: string;
     };
     url: '/v0/city/{cityName}/events';
 };

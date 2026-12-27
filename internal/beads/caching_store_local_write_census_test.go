@@ -18,6 +18,7 @@ var localWriteCensusExempt = map[string]string{
 	"liveStoreReader.RefreshIDs": "cache maintenance",
 	// Reads.
 	"CachingStore.CachedList":                            "read",
+	"CachingStore.CachedListRefreshing":                  "read",
 	"CachingStore.CachedReady":                           "read",
 	"CachingStore.Children":                              "read",
 	"CachingStore.ChildrenOfAny":                         "read",
@@ -59,6 +60,7 @@ var localWriteCensusExempt = map[string]string{
 	"cachedStoreReader.List":                             "read",
 	"cachedStoreReader.Ready":                            "read",
 	"liveStoreReader.DepList":                            "read",
+	"liveStoreReader.DepListBatch":                       "read",
 	"liveStoreReader.Get":                                "read",
 	"liveStoreReader.GetExactBatch":                      "read",
 	"liveStoreReader.List":                               "read",

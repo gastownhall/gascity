@@ -99,6 +99,20 @@ func funnelSkipCity(t *testing.T, stranded bool) (cityPath string, relic beads.B
 	return cityPath, relic
 }
 
+// forgetSharedContainmentVerdict removes the city's shared containment
+// verdict (storage_containment_shared_verdict.go), so the next gate runs the
+// full check instead of accepting the verdict an earlier one left.
+func forgetSharedContainmentVerdict(t *testing.T, cityPath string) {
+	t.Helper()
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	if err != nil {
+		t.Fatalf("loading the split city config: %v", err)
+	}
+	if err := os.Remove(containmentVerdictPath(mustResolveInfraTarget(t, cityPath, cfg))); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("removing the shared containment verdict: %v", err)
+	}
+}
+
 // freshByIDProcess drops every per-process memo the by-id door reads, as a new
 // `gc bd` process starts with none.
 func freshByIDProcess(t *testing.T) {
@@ -146,6 +160,11 @@ func TestGcBdShowOfAWorkIDMakesNoWorkStoreListing(t *testing.T) {
 	}
 
 	freshByIDProcess(t)
+	// Serving the fixture left the one-shot fallback's shared verdict at the
+	// binding root, which a gate inside its freshness accepts without listing
+	// the work store; dropped here, so the control's gate takes the census
+	// this test needs to see.
+	forgetSharedContainmentVerdict(t, cityPath)
 	stdout.Reset()
 	stderr.Reset()
 	if code := doBd([]string{"show", relic.ID, "--json"}, &stdout, &stderr); code != 0 {
