@@ -26,7 +26,7 @@ exchanges (see [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 | Need | Why |
 |---|---|
 | `gc` 1.6.0 or newer | Its in-process bead store reads the credentials-file `method` sections. |
-| `bd` 1.5.0 or newer for every `bd` the city runs, including copies elsewhere on your `PATH` (`which -a bd`) | An older `bd` reads only `password` from a section and sends no credential. Upgrade `beads` and `gascity` together. |
+| `bd` 1.5.0 or newer (1.5.0-rc.2 until 1.5.0 ships) for every `bd` the city runs, including copies elsewhere on your `PATH` (`which -a bd`) | An older `bd` reads only `password` from a section and sends no credential. Upgrade `beads` and `gascity` together. |
 | A Beads Cloud API key, and its key id | The key id is shown next to the key in the Beads Cloud console. |
 
 The city's workspace must already be connected to Beads Cloud with
@@ -245,8 +245,8 @@ credentials file and keeps the old command in use. Once the section works:
   refusal into a warning.
 - **A private certificate authority** needs two settings that name the same
   file. The orchestrator's in-process store reads the CA from the workspace
-  connection (`bd connect --ca-file /abs/ca.pem`). The key exchange reads it
-  only from the environment
+  connection (`bd connect <url> --ca-file /abs/ca.pem`). The key exchange
+  reads it only from the environment
   (`BEADS_HTTP_CA_FILE=api.gascity.com=/abs/ca.pem`, set where `gc start`
   runs). `bd` refuses the two if they name different files.
 - **To send every bead-store operation through `bd`**, set
