@@ -572,7 +572,13 @@ func TestGcBdClaimReplaysAFailureTheRowDoesNotContradict(t *testing.T) {
 		// rig__worker folds to rig_worker, the encoding of rig.worker: another
 		// name, even to bd.
 		{name: "a spelling bd folds differently is not the caller's", showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig__worker"}]`, actor: "rig/worker", wantReads: 1},
+		// bd's fold keeps letter case: Rig/worker is another actor.
+		{name: "a holder spelled in another case is not the caller", showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"Rig/worker"}]`, actor: "rig/worker", wantReads: 1},
+		// Assigned but not claimed, as mol-do-work's convoy child can be:
+		// the claim did not land, whoever the row names.
+		{name: "assigned to the caller but not in progress", showJSON: `[{"id":"demo-abc","title":"t","status":"open","issue_type":"task","assignee":"rig/worker"}]`, actor: "rig/worker", wantReads: 1},
 		{name: "bd refused the claim by the bead's state", showJSON: heldClaimRow, claimErr: "updateIssue: bd serve at http://127.0.0.1:60909 answered 409 already_claimed: issue is claimed by another actor", actor: "rig/worker"},
+		{name: "bd 1.5 refused the claim of a blocked issue", showJSON: heldClaimRow, claimErr: "cannot claim blocked issue: demo-abc is blocked by [demo-xyz] (use --force to override)", actor: "rig/worker"},
 		{name: "no actor to check the claim for", showJSON: heldClaimRow},
 		{name: "the read fails", showErr: "Error: getIssue: bd serve at http://127.0.0.1:60909 answered 503 unavailable", actor: "rig/worker", wantReads: 1, wantNote: true},
 		// The store's exact read asks the wisp plane too before it reports a miss.
@@ -701,8 +707,10 @@ func TestBdByIDClaimAnswersAClaimThatLandedButErrored(t *testing.T) {
 	}
 
 	// A failed claim whose row shows it did not land is a failure, whatever
-	// the row says otherwise: an open bead, or one another worker holds.
-	for _, tc := range []struct{ id, holder string }{{id: "gcg-c03"}, {id: "gcg-c04", holder: "rig/other"}} {
+	// the row says otherwise: an open bead, one another worker holds, or one
+	// held under a spelling bd folds alike. The by-id door matches exactly,
+	// as SQLiteStore's same-owner re-claim does, so bd's fold does not apply.
+	for _, tc := range []struct{ id, holder string }{{id: "gcg-c03"}, {id: "gcg-c04", holder: "rig/other"}, {id: "gcg-c06", holder: "rig--worker"}} {
 		mintClaimRouteBead(t, store, tc.id, nil)
 		if tc.holder != "" {
 			if _, ok, err := graph.Claim(tc.id, tc.holder); err != nil || !ok {

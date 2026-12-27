@@ -2017,6 +2017,17 @@ export type InboundResult = {
     TranscriptEntry?: ConversationTranscriptRecord;
 };
 
+export type LegNotice = {
+    /**
+     * The store, by the label a failure of it is reported with: city, rig <name> or graph.
+     */
+    leg: string;
+    /**
+     * Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.
+     */
+    reason: 'metadata_filter_unsupported';
+};
+
 export type ListBodyAgentPatch = {
     /**
      * The list of items.
@@ -12807,6 +12818,10 @@ export type WorkReadyBody = {
      * The ready work, in the query's order, cut to its limit: exactly the rows gc ready prints.
      */
     items: Array<ReadyBead> | null;
+    /**
+     * Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each.
+     */
+    notices?: Array<LegNotice> | null;
 };
 
 export type WorkerOperationEventPayload = {

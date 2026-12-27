@@ -172,6 +172,10 @@ type crossStore struct {
 	stranded map[legRow]bool
 	// verdicts memoizes each verified blocker id across the legs.
 	verdicts map[string]blockerVerdict
+	// refused marks the legs whose store refused the ready read's metadata
+	// filter: they answer empty for the whole read (notice.go). Set once,
+	// before the stranded rows are listed.
+	refused []bool
 }
 
 // legRow names one leg's copy of a row. A migrated bead can be held by two legs
@@ -232,9 +236,11 @@ func (cs *crossStore) addStranded(ctx context.Context, q beads.ReadyQuery, items
 	if cs == nil {
 		return items, nil
 	}
-	results := readLegs(ctx, cs.legs, func(ctx context.Context, leg Leg) legResult {
+	// A leg that refused the read's metadata filter answers empty for the
+	// whole read, so it is not listed either (notice.go).
+	results := readLegsSkipping(ctx, cs.legs, func(ctx context.Context, leg Leg) legResult {
 		return listStranded(ctx, leg, q)
-	})
+	}, cs.refused)
 	if err := firstLegError(cs.legs, results); err != nil {
 		return nil, err
 	}

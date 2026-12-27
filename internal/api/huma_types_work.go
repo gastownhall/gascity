@@ -38,4 +38,6 @@ type WorkReadyOutput struct {
 // WorkReadyBody carries the answer: the rows `gc ready` prints, in its order.
 type WorkReadyBody struct {
 	Items []readywork.ReadyBead `json:"items" doc:"The ready work, in the query's order, cut to its limit: exactly the rows gc ready prints."`
+	// Notices are the stores the answer read as empty instead of failing on.
+	Notices []readywork.LegNotice `json:"notices,omitempty" required:"false" doc:"Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each."`
 }

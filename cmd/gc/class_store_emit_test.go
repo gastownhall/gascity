@@ -1768,6 +1768,10 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 			// beads.ErrExactBatchGetUnsupported, and the caller reads per id:
 			// the path it takes when the wrapper lacks the method.
 			"GetExactBatch",
+			// ListFullScan over a SQLite binding is beads.ListFullScan's
+			// fallback, List itself: the same read, under the same budget, as
+			// a caller without the method takes.
+			"ListFullScan",
 			// ReadyOrdered over a SQLite binding delegates to beads.ReadyOrdered,
 			// which reads a store without the capability whole and reports
 			// ordered=false: the path a caller takes when the wrapper lacks it.
