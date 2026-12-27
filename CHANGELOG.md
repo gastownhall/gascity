@@ -2462,6 +2462,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator, idle or `gc stop` suspend no longer counts as a rapid crash or
   churn that cleared `session_key`, so the next wake resumes. (thanks @csells)
 
+- **gc-spawned bd keeps `BEADS_HTTP_TOKEN_COMMAND`.** gc strips every
+  inherited variable whose name contains `TOKEN` before it runs bd, and
+  passed back only the Dolt credential keys, so `gc bd`, hooks, pool scale
+  checks, sling, order exec and cross-store claims reached an HTTP beads
+  store with no credential. The HTTP credential command (a helper reference,
+  not a secret) now passes through like `BEADS_DOLT_CREDENTIAL_COMMAND`, and
+  exec orders and their condition checks get the controller's value unless
+  `[order.env]` sets their own. The raw `BEADS_HTTP_TOKEN` stays filtered.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
