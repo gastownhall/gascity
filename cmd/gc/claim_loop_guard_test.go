@@ -654,9 +654,9 @@ func TestHookClaimReportsAClaimFailureOnlyForARoutedCandidate(t *testing.T) {
 	}
 	var got []failure
 	ops := hookClaimOps{
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			return beads.Bead{}, false, writeErr
-		},
+		}),
 		EmitClaimFailed: func(beadID string, _ hookClaimOptions, err error) {
 			got = append(got, failure{beadID, err})
 		},
@@ -680,9 +680,9 @@ func TestHookClaimReportsAClaimFailureOnlyForARoutedCandidate(t *testing.T) {
 	}
 	got = nil
 	assigned := []beads.Bead{{ID: "gcg-2", Status: "open", Assignee: "bd.dog-1"}}
-	ops.Claim = func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+	ops.Claim = hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 		return beads.Bead{}, false, beads.ErrNotFound
-	}
+	})
 	if res := claimFirstReadyHookAssignment(assigned, opts, ops, "/city", &stdout, &stderr); res.terminal || !res.claimsErrored {
 		t.Fatalf("ready tier = %+v, want a non-terminal claims_errored skip", res)
 	}

@@ -277,9 +277,9 @@ func TestHookClaimWorktreeReceiptIncludesWorktreeFields(t *testing.T) {
 		Runner: func(string, string) (string, error) {
 			return `[{"id":"ga-work","status":"open","assignee":"","metadata":{"gc.routed_to":"worker"}}]`, nil
 		},
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			return beads.Bead{ID: "ga-work", Status: "in_progress", Assignee: "worker", Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		StampWorkMeta: noopStampWorkMeta,
 		ProvisionWorktree: func(bead beads.Bead, _ hookClaimOptions, _ hookClaimOps, _ string, _ io.Writer) (hookProvisionedWorktree, beads.Bead, error) {
 			bead.Metadata[beadmeta.WorkDirMetadataKey] = `C:\city\.gc\worktrees\rig\ga-work`
@@ -330,14 +330,14 @@ func TestHookClaimWorktreeFailureReleasesClaim(t *testing.T) {
 			held := beads.Bead{ID: "work-1", Status: "open"}
 			rec := &turnBoundClaimRecorder{}
 			ops := rec.ops(t, turnBoundRoutedWork)
-			ops.Claim = func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+			ops.Claim = hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 				if held.Status != "open" || id != held.ID {
 					t.Fatalf("unexpected claim of %+v", held)
 				}
 				held.Status, held.Assignee = "in_progress", assignee
 				rec.claims = append(rec.claims, id)
 				return held, true, nil
-			}
+			})
 			ops.ProvisionWorktree = func(b beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (hookProvisionedWorktree, beads.Bead, error) {
 				if held.Status != "in_progress" {
 					t.Fatal("provisioning ran before the claim")

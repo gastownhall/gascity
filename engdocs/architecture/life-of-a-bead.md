@@ -289,13 +289,35 @@ that applies:
 3. Otherwise one routed, unassigned candidate is claimed
    (`claimFirstEligibleHookCandidate()`).
 
-Both claims go through the store's `Claim()`. On a bd store that runs
-`bd update <id> --claim` with the session as the actor, which sets the
-session as assignee and moves the bead from `open` to `in_progress`. The
-bd CLI handles the atomic compare-and-swap, so when two sessions race for
-one bead only one claim wins. An agent that claims a bead by hand runs
-`bd update <id> --claim` itself. That claim fails when another agent
-already holds the bead, and the agent must then not work it.
+Both claims are fenced to the bead as the work query read it
+(`hookClaimExact()`): its status, assignee, step, route, workflow root,
+continuation group and `gc.claim_generation` must still match. On a match
+one conditional write moves the bead from `open` to `in_progress`, sets
+the session as assignee, records the session identity (`gc.session_id`,
+`gc.session_name`) and advances `gc.claim_generation`. When two sessions
+race for one bead only one claim wins, and a bead whose step or owner
+moved after the read is refused before anything is written. The claim
+time and the checkout (`gc.claimed_at`, `gc.work_dir`, `gc.work_branch`)
+are stamped once the claim is delivered.
+
+The write is fenced on the bead's revision (`molecule.ClaimExactOn`): on
+bd that is `bd update --if-revision`, and on a SQLite class binding a
+check inside the write transaction. No published bd release has
+`--if-revision`, so on those the work-store claim takes
+`molecule.ClaimExactOrGuardedOn`'s weaker tier instead:
+`bd update --if-status --if-assignee` checks the status and assignee
+inside the write, while the step, route, root, group and generation are
+checked only on the claim's own read just before it. A store that can do
+neither refuses the claim rather than writing unfenced, and a class
+binding that cannot fence (a SQLite binding without the revision column)
+is refused once when `gc hook --claim` opens it. A write whose answer is
+lost in transit is settled by re-reading the bead. When that re-read fails
+too, nothing tells whether the claim landed, so `gc hook --claim` exits
+non-zero instead of claiming other work while it may hold that bead.
+
+An agent that claims a bead by hand runs `bd update <id> --claim` itself.
+That claim fails when another agent already holds the bead, and the agent
+must then not work it.
 
 Sling assigns no one, for fixed and pooled agents alike. A bead gets an
 assignee before the claim only when something sets one explicitly: for
@@ -305,9 +327,10 @@ open siblings in a claimed step's continuation group to the same session
 (`preassignHookContinuationGroup()`). The assigned tiers then find it and
 step 2 above claims it.
 
-`BdStore.Claim()` (`internal/beads/bdstore.go`) runs
-`bd update <id> --claim --json` and reports a lost race as "not claimed"
-rather than an error. Other bead edits go through `BdStore.Update()`:
+A hand claim goes through the store's `Claim()`: `BdStore.Claim()`
+(`internal/beads/bdstore.go`) runs `bd update <id> --claim --json` and
+reports a lost race as "not claimed" rather than an error. Other bead
+edits go through `BdStore.Update()`:
 
 ```
 bd update --json <id> --description "..." --add-label "..."

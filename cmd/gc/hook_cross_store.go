@@ -1028,8 +1028,9 @@ func hookRankCandidate(row map[string]any) hookCandidateRank {
 // claim — even though a later federated store still has ready routed work. The
 // returned output is the work-query result the claim should act on, paired with
 // the store it came from so the mutation runs against that store's bd context.
-// (The narrow window between this re-validation and the bd update --claim is
-// still handled by the claim itself skipping rows it cannot take.)
+// (The narrow window between this re-validation and the claim write is still
+// handled by the claim itself: it is fenced to the row as read and refuses one
+// that moved, unwritten.)
 //
 // A re-validation error on the selected store is returned as itself only when
 // that store is the primary (own) store. A secondary store erroring at claim
@@ -1044,8 +1045,9 @@ func hookRankCandidate(row map[string]any) hookCandidateRank {
 // prevent. A single-leg fan-out — every federated city after S3, where the
 // primary's reader answers for the whole plan — has no later store, so the
 // second read can only pay another full city-wide query for a row the claim
-// itself re-checks anyway (`bd update --claim` skips rows it cannot take). On
-// mc's topology that read is the more expensive half of the claim.
+// itself re-checks anyway (the fenced claim refuses a row that moved since it
+// was read). On mc's topology that read is the more expensive half of the
+// claim.
 //
 // discovered is the output selection already read from this store, moments ago.
 //
