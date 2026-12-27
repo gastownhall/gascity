@@ -95,7 +95,7 @@ never a credential.
 | Agents' `bd` | The same file, passed to each session by its absolute path. |
 | Gates and conditions | The same file by its absolute path, because gates run with `HOME` set to the city directory. |
 | Orders | The same file by its absolute path. |
-| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an **absolute** path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, sessions, gates and orders. |
+| A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, sessions, gates and orders. |
 
 Use an absolute path: `bd` resolves a relative `BEADS_CREDENTIALS_FILE` against
 each process's own working directory, and turns its token cache off for it. On
@@ -105,9 +105,10 @@ your home directory.
 The supervisor serves every city you run and reads one credentials file, and
 a section names a host and port, not a city. So each Beads Cloud host gets
 one API key per user account on the machine. Gas City ignores a
-`BEADS_CREDENTIALS_FILE` set for one city in `[workspace.env]` or in an
-agent's environment: the orchestrator and that city's agents both use the file
-named in the environment `gc start` runs in, and `gc` warns once.
+`BEADS_CREDENTIALS_FILE` set for one city in `[workspace.env]`, or in a
+provider's or an agent's environment: the orchestrator and that city's agents
+both use the file named in the environment `gc start` runs in, and `gc` warns
+once.
 
 Behind an egress proxy, set `HTTPS_PROXY` (and `NO_PROXY`) in the environment
 `gc start` runs in. Gas City carries them to the supervisor, sessions and gates
@@ -144,9 +145,9 @@ The helper's documentation lists the `helper.<key>` settings it reads.
 `bd auth login https://api.gascity.com` runs the helper's own login step in
 your terminal.
 
-Keep the city on its workspace connection and the credentials file. Tokens
-that `bd remote login` stores in the system keychain cannot be reached from
-the supervisor service, from gates, or over SSH.
+Keep the city on its workspace connection and the credentials file: Gas City
+and the processes it starts never use a named remote, so tokens that
+`bd remote login` stores in the system keychain do not authenticate the city.
 
 ## Move off the token command
 
@@ -160,11 +161,14 @@ credentials file and keeps the old command in use. Once the section works:
 1. Remove both variables everywhere they are set:
    - your shell profile;
    - `$GC_HOME/secrets.env` (by default `~/.gc/secrets.env`);
-   - on macOS, the launchd environment (`launchctl unsetenv BEADS_HTTP_TOKEN_COMMAND`);
+   - on macOS, the launchd environment (`launchctl unsetenv BEADS_HTTP_TOKEN_COMMAND`
+     and `launchctl unsetenv BEADS_HTTP_TOKEN`);
    - `GC_SUPERVISOR_ENV`, if it names either one;
    - a city's `[workspace.env]`, or a provider's or agent's environment, which
      would still win in that city's sessions.
-2. Rewrite the supervisor service and restart it, then restart the city:
+2. Open a new shell, or run `unset BEADS_HTTP_TOKEN_COMMAND BEADS_HTTP_TOKEN`,
+   so the service file is not rewritten with the old values. Then rewrite the
+   supervisor service and restart it, and restart the city:
 
    ```bash
    gc supervisor install                      # rewrites the service file
