@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -119,6 +120,107 @@ func TestStoreHoldsBdTablesDistinguishesEmptyFromUndetermined(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestStoreHoldsBdTablesNamesTheReadThatLeftItUndetermined pins what the
+// emptiness refusal tells an operator. Three reads can leave
+// bd_runtime_store_holds_bd_tables undetermined, and they fail for different
+// reasons: the catalog can answer the bd-table count while a lost chunk keeps
+// schema_migrations unreadable. So BD_TABLES_PROBE_ERROR names the read that
+// failed, and a determined answer clears a reason an earlier call left.
+func TestStoreHoldsBdTablesNamesTheReadThatLeftItUndetermined(t *testing.T) {
+	t.Parallel()
+
+	src := readGCBeadsBdScript(t)
+	var functions strings.Builder
+	for _, fn := range []string{
+		"valid_sql_name",
+		"dolt_client",
+		"bd_runtime_bd_table_count",
+		"bd_runtime_schema_cursor",
+		"bd_runtime_schema_migration_count",
+		"bd_runtime_store_holds_bd_tables",
+	} {
+		functions.WriteString(extractShellFunction(t, src, fn) + "\n")
+	}
+
+	for _, tc := range []struct {
+		failing    string
+		want       int
+		wantReason string
+	}{
+		{"count", bdTablesUnknown, "the bd-table count query gave no count"},
+		{"cursor", bdTablesUnknown, "the schema_migrations cursor read gave no version"},
+		{"rows", bdTablesUnknown, "the schema_migrations row count read gave no count"},
+		{"none", bdTablesAbsent, ""},
+	} {
+		t.Run(tc.failing, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeFakeEmptinessReadsDolt(t, binDir, tc.failing)
+			reasonFile := filepath.Join(t.TempDir(), "reason")
+			// The stale reason stands in for an earlier undetermined call;
+			// connect_host is overridden so only the reads are exercised.
+			script := "connect_host() { printf '127.0.0.1'; }\n" +
+				functions.String() +
+				"BD_TABLES_PROBE_ERROR='stale reason from an earlier call'\n" +
+				"rc=0\n" +
+				"bd_runtime_store_holds_bd_tables hq || rc=$?\n" +
+				"printf '%s' \"$BD_TABLES_PROBE_ERROR\" > \"$1\"\n" +
+				"exit \"$rc\"\n"
+
+			got := exitCodeOf(t, runGCBeadsBdSnippet(t, script, binDir, reasonFile))
+			if got != tc.want {
+				t.Fatalf("bd_runtime_store_holds_bd_tables = %d, want %d with the %q read failing", got, tc.want, tc.failing)
+			}
+			reason, err := os.ReadFile(reasonFile)
+			if err != nil {
+				t.Fatalf("read BD_TABLES_PROBE_ERROR: %v", err)
+			}
+			if string(reason) != tc.wantReason {
+				t.Fatalf("BD_TABLES_PROBE_ERROR = %q, want %q with the %q read failing", reason, tc.wantReason, tc.failing)
+			}
+		})
+	}
+}
+
+// writeFakeEmptinessReadsDolt installs a dolt stub for the three reads
+// bd_runtime_store_holds_bd_tables makes, over a database whose
+// schema_migrations table exists: the bd-table count ("count"), the
+// schema_migrations cursor ("cursor") and its row count ("rows"). The read
+// named by failing exits 1 like a server that did not answer, and every other
+// read answers zero.
+func writeFakeEmptinessReadsDolt(t *testing.T, dir, failing string) {
+	t.Helper()
+	writeExecutable(t, filepath.Join(dir, "dolt"), fmt.Sprintf(`#!/bin/sh
+failing=%q
+query=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-q" ]; then
+    query="$arg"
+    break
+  fi
+  prev="$arg"
+done
+case "$query" in
+  *"IN ('issues',"*) read=count ;;
+  *"table_name = 'schema_migrations'"*)
+    printf 'cnt\n1\n'
+    exit 0
+    ;;
+  *"MAX(version)"*) read=cursor ;;
+  *"FROM "*"schema_migrations"*) read=rows ;;
+  *)
+    echo "unexpected query: $query" >&2
+    exit 64
+    ;;
+esac
+if [ "$read" = "$failing" ]; then
+  echo "query timed out" >&2
+  exit 1
+fi
+printf 'cnt\n0\n'
+`, failing))
 }
 
 // TestBdRuntimeBdTableCountRejectsUnsafeDatabaseNames keeps the count query's
@@ -324,7 +426,7 @@ esac
 	got := out
 	for _, want := range []string{
 		"holds bd tables but its bd schema stayed unreadable across retries",
-		"refusing to force-reinitialize",
+		"refusing to initialize",
 		"'hq'",
 	} {
 		if !strings.Contains(got, want) {
@@ -1127,7 +1229,7 @@ esac
 	}
 
 	for _, want := range []string{
-		"refusing to force-reinitialize",
+		"refusing to initialize",
 		"'hq'",
 	} {
 		if !strings.Contains(out, want) {
@@ -1296,7 +1398,7 @@ esac
 	}
 
 	for _, want := range []string{
-		"refusing to force-reinitialize",
+		"refusing to initialize",
 		"'hq'",
 	} {
 		if !strings.Contains(out, want) {
@@ -1846,5 +1948,303 @@ esac
 			"process B (err=%v):\nstdout:\n%s\nstderr:\n%s",
 			waitErrA, outA.String(), errA.String(),
 			waitErrB, outB.String(), errB.String())
+	}
+}
+
+// gcBeadsBdFailsClosedCity writes the canonical pre-seeded server-mode scope
+// (metadata.json naming "hq") the two undetermined-emptiness tests below run
+// against, and returns its path and the materialized provider script.
+func gcBeadsBdFailsClosedCity(t *testing.T) (cityPath, script string) {
+	t.Helper()
+	cityPath = t.TempDir()
+	for _, d := range []string{".gc", ".beads"} {
+		if err := os.MkdirAll(filepath.Join(cityPath, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"),
+		[]byte(`{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	materializeBuiltinPacksForTest(t, cityPath)
+	return cityPath, gcBeadsBdScriptPath(cityPath)
+}
+
+// gcBeadsBdCountQueryDolt writes a dolt stub whose bd-table count (the
+// 'issues' IN-list query) fails like a timed-out server for the first
+// failBudget queries and answers zero afterwards; every 'issues' count query
+// is appended to countLog. The schema_migrations existence probes always
+// answer zero, so a store whose table count reads zero is verified empty, and
+// every other query is answered with the body of the config probe: until
+// ready exists, "table not found: config" (a schema-less database), and
+// nothing after.
+func gcBeadsBdCountQueryDolt(t *testing.T, binDir, countLog string, failBudget int, ready string) {
+	t.Helper()
+	seenFile := filepath.Join(filepath.Dir(countLog), "count-seen")
+	writeExecutable(t, filepath.Join(binDir, "dolt"), fmt.Sprintf(`#!/bin/sh
+set -eu
+query=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-q" ]; then
+    query="$arg"
+    break
+  fi
+  prev="$arg"
+done
+case "$query" in
+  *"IN ('issues',"*)
+    printf '%%s\n' "$query" >> %q
+    seen=0
+    if [ -f %q ]; then
+      seen=$(cat %q)
+    fi
+    seen=$((seen + 1))
+    printf '%%s\n' "$seen" > %q
+    if [ "$seen" -le %d ]; then
+      echo "query timed out" >&2
+      exit 1
+    fi
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
+  *"information_schema.tables"*"schema_migrations"*)
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
+  *"FROM config"*)
+    if [ -f %q ]; then
+      printf 'cnt\n1\n'
+      exit 0
+    fi
+    echo "table not found: config" >&2
+    exit 1
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, countLog, seenFile, seenFile, seenFile, failBudget, ready))
+}
+
+// TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined pins the
+// fail-closed half of gastownhall/gascity#6631: a registered database whose
+// bd schema probe fails and whose bd-table count cannot be read is not proven
+// empty, so op_init must refuse rather than run bd's destructive
+// `bd init --force` (--reinit-local) over it. The classification stage may
+// defer (its answer is re-read under the init lock before anything runs),
+// but the revalidation under the exclusive lock is the single authority: it
+// retries the probe a bounded number of times and then dies, leaving
+// metadata.json in place, never invoking bd init, and releasing the lock it
+// died holding.
+func TestGcBeadsBdInitFailsClosedWhenBdTableCountIsUndetermined(t *testing.T) {
+	requireFlockForTest(t)
+	cityPath, script := gcBeadsBdFailsClosedCity(t)
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "sleep"), "#!/bin/sh\nexit 0\n")
+
+	stateFile := filepath.Join(t.TempDir(), "bd-init-state")
+	fakeBd := filepath.Join(binDir, "bd")
+	writeExecutable(t, fakeBd, fmt.Sprintf(`#!/bin/sh
+set -eu
+case "${1:-}" in
+  init)
+    printf 'args=%%s\n' "$*" >> %q
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, stateFile))
+
+	// The server answers, the database is registered, bd's config table is
+	// absent, and the bd-table count query never answers: there is no
+	// evidence the database is empty, on any attempt.
+	countLog := filepath.Join(t.TempDir(), "count-queries.log")
+	ready := filepath.Join(t.TempDir(), "config-ready")
+	gcBeadsBdCountQueryDolt(t, binDir, countLog, 1000, ready)
+
+	lockDir := t.TempDir()
+	stdout, stderr, err := runGCBeadsBdCommand(t, sanitizedBaseEnv(append(gcBeadsBdTestHomeEnv(t),
+		"GC_CITY_PATH="+cityPath,
+		"GC_DOLT_INIT_LOCK_DIR="+lockDir,
+		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
+	)...), script, "init", cityPath, "gc", "hq")
+	out := stdout + stderr
+
+	if err == nil {
+		t.Fatalf("init over a database with an undetermined bd-table count should fail closed, got success:\n%s", out)
+	}
+	// A plain init that runs before a later die would also leave err != nil;
+	// the guard has to prevent the bd init call itself, not just fail after
+	// it. The state file's absence is that proof.
+	if stateData, readErr := os.ReadFile(stateFile); readErr == nil {
+		t.Fatalf("bd init ran over a database whose emptiness could not be established; it must fail closed:\nbd init calls:\n%s\nscript output:\n%s", stateData, out)
+	} else if !os.IsNotExist(readErr) {
+		t.Fatalf("read bd init state: %v", readErr)
+	}
+	// The refusal names the read that kept failing, so an operator can tell
+	// a catalog that does not answer from an unreadable schema_migrations.
+	for _, want := range []string{
+		"'hq'",
+		"could not be proven empty (the bd-table count query gave no count)",
+		"refusing to initialize",
+		"data-safety",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("refusal is not self-describing, missing %q:\n%s", want, out)
+		}
+	}
+	for _, banned := range []string{
+		"proceeding on the earlier classification",
+		"reinitializing on an unverified schema probe",
+	} {
+		if strings.Contains(out, banned) {
+			t.Fatalf("the undetermined probe must defer to the locked revalidation, not warn-and-proceed (%q):\n%s", banned, out)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(cityPath, ".beads", "metadata.json")); statErr != nil {
+		t.Fatalf("the pre-seeded metadata.json must be left in place by the refusal: %v", statErr)
+	}
+	// One first-stage read plus three revalidation attempts: the retry loop
+	// under the lock must run out of attempts, not fold "unknown" into
+	// "empty" after the first try.
+	countData, readErr := os.ReadFile(countLog)
+	if readErr != nil {
+		t.Fatalf("read count queries: %v", readErr)
+	}
+	if got := strings.Count(string(countData), "\n"); got != 4 {
+		t.Fatalf("bd-table count queries = %d, want 4 (one first-stage read plus three revalidation attempts):\n%s", got, countData)
+	}
+	// gc's error matchers must not mistake the refusal for a retryable or
+	// benign outcome: it is a hard stop whose remedy is an operator or a
+	// later retry once the server answers, never another init right now.
+	refusal := errors.New(out)
+	if shouldRetryExecBdInit(refusal) {
+		t.Fatalf("shouldRetryExecBdInit must not retry the fail-closed refusal:\n%s", out)
+	}
+	if isBdAlreadyInitializedError(refusal) {
+		t.Fatalf("isBdAlreadyInitializedError must not treat the fail-closed refusal as success:\n%s", out)
+	}
+	if isBdInitDirtyTablesError(refusal) {
+		t.Fatalf("isBdInitDirtyTablesError must not start the commit-and-retry recovery on the fail-closed refusal:\n%s", out)
+	}
+	// The refusal dies while holding the exclusive init lock; the process
+	// exit must have released it, or every later initializer would time out
+	// on a lock nobody holds. The lock file is opened without O_CREATE, so
+	// the claim below cannot pass on a file this test made: the run must
+	// have taken the lock in the first place.
+	lockFile, openErr := os.OpenFile(filepath.Join(lockDir, "hq.lock"), os.O_RDWR, 0)
+	if openErr != nil {
+		t.Fatalf("open the init lock file (the revalidation under the lock must have created it): %v", openErr)
+	}
+	t.Cleanup(func() { _ = lockFile.Close() })
+	if lockErr := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); lockErr != nil {
+		t.Fatalf("init lock still held after the failed run (a die under the lock must release it via process exit): %v", lockErr)
+	}
+}
+
+// TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly pins the
+// other half of the same contract: a transiently unreadable count is retried
+// under the init lock, and once it answers zero bd tables with no
+// schema_migrations history, the store is verified empty and the fall-through
+// init is the plain pinned bd init with gc's metadata stub set aside — never
+// bd's destructive --force/--reinit-local.
+func TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly(t *testing.T) {
+	requireFlockForTest(t)
+	cityPath, script := gcBeadsBdFailsClosedCity(t)
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "sleep"), "#!/bin/sh\nexit 0\n")
+
+	// The fake bd records, for every `init` invocation, whether
+	// .beads/metadata.json existed at that moment and the full argv, then
+	// flips readyMarker so the config-table probe starts succeeding —
+	// standing in for a real bd init that created the schema.
+	stateFile := filepath.Join(t.TempDir(), "bd-init-state")
+	readyMarker := filepath.Join(t.TempDir(), "config-ready")
+	fakeBd := filepath.Join(binDir, "bd")
+	writeExecutable(t, fakeBd, fmt.Sprintf(`#!/bin/sh
+set -eu
+case "${1:-}" in
+  init)
+    if [ -f "$BEADS_DIR/metadata.json" ]; then
+      printf 'metadata=yes args=%%s\n' "$*" >> %q
+    else
+      printf 'metadata=no args=%%s\n' "$*" >> %q
+    fi
+    touch %q
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, stateFile, stateFile, readyMarker))
+
+	// The count fails for the first-stage read and the first revalidation
+	// attempt, then answers zero: a store that was always empty behind a
+	// blip.
+	countLog := filepath.Join(t.TempDir(), "count-queries.log")
+	gcBeadsBdCountQueryDolt(t, binDir, countLog, 2, readyMarker)
+
+	stdout, stderr, err := runGCBeadsBdCommand(t, sanitizedBaseEnv(append(gcBeadsBdTestHomeEnv(t),
+		"GC_CITY_PATH="+cityPath,
+		"GC_DOLT_INIT_LOCK_DIR="+t.TempDir(),
+		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
+	)...), script, "init", cityPath, "gc", "hq")
+	out := stdout + stderr
+	if err != nil {
+		t.Fatalf("init over a store that answers empty on retry should succeed, got error %v:\n%s", err, out)
+	}
+
+	stateData, readErr := os.ReadFile(stateFile)
+	if readErr != nil {
+		t.Fatalf("read init state: %v", readErr)
+	}
+	gotState := string(stateData)
+	if got := strings.Count(gotState, "args="); got != 1 {
+		t.Fatalf("bd init invocations = %d, want exactly 1:\n%s", got, gotState)
+	}
+	if !strings.Contains(gotState, "metadata=no args=init --quiet --server -p gc --database hq") {
+		t.Fatalf("bd init must be the plain pinned init with gc's metadata stub set aside:\n%s", gotState)
+	}
+	if strings.Contains(gotState, "--force") || strings.Contains(gotState, "--reinit-local") {
+		t.Fatalf("bd init ran with --force/--reinit-local over a store the locked revalidation just verified empty:\n%s", gotState)
+	}
+	if _, statErr := os.Stat(filepath.Join(cityPath, ".beads", "metadata.json.gc-init-stub")); statErr == nil {
+		t.Fatalf("metadata.json.gc-init-stub left behind after a successful plain init; it must be removed once bd init succeeds")
+	}
+	countData, readErr := os.ReadFile(countLog)
+	if readErr != nil {
+		t.Fatalf("read count queries: %v", readErr)
+	}
+	if got := strings.Count(string(countData), "\n"); got != 3 {
+		t.Fatalf("bd-table count queries = %d, want 3 (one first-stage read, one failed revalidation attempt, one that answers zero):\n%s", got, countData)
+	}
+}
+
+// TestGcBeadsBdServerInitArgvNeverCarriesForce is the static guard for the
+// issue's first requested outcome: no server-mode bd init the provider script
+// issues may carry bd's destructive reinit flags. With the fail-closed
+// revalidation in place, nothing can reach a forced init, so the arm is gone
+// entirely — which is what makes this assertion possible: a dead --force
+// branch kept "just in case" would put the destructive argv back one edited
+// condition away.
+func TestGcBeadsBdServerInitArgvNeverCarriesForce(t *testing.T) {
+	src := readGCBeadsBdScript(t)
+	for _, fn := range []string{"run_bd_init_pinned", "run_bd_init_pinned_over_verified_empty"} {
+		body := extractShellFunction(t, src, fn)
+		if strings.Contains(body, "--force") || strings.Contains(body, "--reinit-local") {
+			t.Fatalf("%s must not carry --force/--reinit-local: every server-mode init is either plain or runs over a store reconfirmed empty under the init lock, and a verified-empty store has nothing for bd's destructive reinit preflight to protect (gastownhall/gascity#6631):\n%s", fn, body)
+		}
 	}
 }
