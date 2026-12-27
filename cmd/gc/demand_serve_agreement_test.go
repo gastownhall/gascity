@@ -28,6 +28,97 @@ import (
 
 const agreementTemplate = "rig/worker"
 
+func budgetStampNow() time.Time {
+	return time.Date(2031, 6, 12, 12, 0, 0, 0, time.UTC)
+}
+
+func budgetStampCases() []struct {
+	name, stamp  string
+	held, absent bool
+} {
+	return []struct {
+		name, stamp  string
+		held, absent bool
+	}{
+		{name: "future UTC", stamp: "2031-06-12T13:00:00Z", held: true},
+		{name: "padded future", stamp: " \t2031-06-12T13:00:00Z\n", held: true},
+		{name: "future offset with earlier local time", stamp: "2031-06-12T11:00:00-02:00", held: true},
+		{name: "future fractional second", stamp: "2031-06-12T12:00:00.000000001Z", held: true},
+		{name: "exactly now", stamp: "2031-06-12T12:00:00Z"},
+		{name: "same instant with offset", stamp: "2031-06-12T14:00:00+02:00"},
+		{name: "past", stamp: "2031-06-12T11:59:59Z"},
+		{name: "absent", absent: true},
+		{name: "empty"},
+		{name: "whitespace", stamp: " \t\n"},
+		{name: "date only", stamp: "2031-06-13"},
+		{name: "lowercase t", stamp: "2031-06-12t13:00:00Z"},
+		{name: "space separated", stamp: "2031-06-12 13:00:00Z"},
+		{name: "zoneless", stamp: "2031-06-12T13:00:00"},
+		{name: "epoch seconds", stamp: "1939035600"},
+		{name: "impossible date", stamp: "2031-02-30T13:00:00Z"},
+		{name: "hour 24", stamp: "2031-06-12T24:00:00Z"},
+		{name: "free text", stamp: "tomorrow"},
+	}
+}
+
+// budgetStampDemand runs the real demand gate through the collector's existing
+// v2 clock seam. It keeps these tests compilable before the gate gains now.
+func budgetStampDemand(t *testing.T, b beads.Bead, now time.Time) bool {
+	t.Helper()
+	store, _ := newDemandCache(t, true, b)
+	counts, _, partial, errs := defaultScaleCheckCountsAndDemand(agreementConfig(),
+		[]defaultScaleCheckTarget{{template: agreementTemplate, storeKey: "city", store: store}},
+		newReadyDemandCacheWithReads(newV2DemandReads(now, nil)))
+	if len(errs) != 0 || partial[agreementTemplate] {
+		t.Fatalf("healthy demand read: errors=%v partial=%v", errs, partial)
+	}
+	return counts[agreementTemplate] != 0
+}
+
+func TestDemandServableForTemplatesBudgetStampContract(t *testing.T) {
+	for _, tc := range budgetStampCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			b := beads.Bead{ID: "budget-work", Type: "task", Status: "open", Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: agreementTemplate,
+			}}
+			if !tc.absent {
+				b.Metadata[beadmeta.BudgetDeferredUntilMetadataKey] = tc.stamp
+			}
+			if got := budgetStampDemand(t, b, budgetStampNow()); got != !tc.held {
+				t.Fatalf("counted=%v, want %v for stamp %q", got, !tc.held, tc.stamp)
+			}
+		})
+	}
+	// An expired budget stamp does not undo the existing dispatch hold.
+	t.Run("hold still excludes an expired stamp", func(t *testing.T) {
+		b := beads.Bead{ID: "held-work", Type: "task", Status: "open", Labels: []string{beadmeta.HoldExternalLabel}, Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey:            agreementTemplate,
+			beadmeta.BudgetDeferredUntilMetadataKey: "2031-06-12T11:00:00Z",
+		}}
+		if budgetStampDemand(t, b, budgetStampNow()) {
+			t.Fatal("dispatch-held row counted after budget expiry")
+		}
+	})
+}
+
+func TestDemandAndClaimGateAgreeOnBudgetStamp(t *testing.T) {
+	for _, tc := range budgetStampCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			b := beads.Bead{ID: "budget-work", Type: "task", Status: "open", Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: agreementTemplate,
+			}}
+			if !tc.absent {
+				b.Metadata[beadmeta.BudgetDeferredUntilMetadataKey] = tc.stamp
+			}
+			counted := budgetStampDemand(t, b, budgetStampNow())
+			claimable := hookCandidateClaimable(b, hookClaimRouteTargets(agreementTemplate), budgetStampNow())
+			if counted != claimable {
+				t.Fatalf("demand=%v claimable=%v for stamp %q", counted, claimable, tc.stamp)
+			}
+		})
+	}
+}
+
 func agreementConfig() *config.City {
 	// "solo" is capped at one session, so it is a singleton rather than a pool:
 	// NormalizePoolRouteTarget must not collapse a suffix against it.
@@ -260,7 +351,7 @@ func TestDemandCountsExactlyTheClaimableRows(t *testing.T) {
 			// is asserted over the POST-rewrite row.
 			bead := postCanonicalizeBead(cfg, row.bead)
 
-			_, counted := demandServableForTemplates(cfg, bead, templates)
+			_, counted := demandServableForTemplates(cfg, bead, templates, demandAgreementNow)
 			if counted != row.wantServable {
 				t.Errorf("counted by demand = %v, want %v", counted, row.wantServable)
 			}
@@ -327,7 +418,7 @@ func TestDemandCountsControlRowsOnlyForTheirScopeDispatcher(t *testing.T) {
 			if tt.nilCfg {
 				cfg = nil
 			}
-			got, ok := demandServableForTemplates(cfg, tt.bead, templates)
+			got, ok := demandServableForTemplates(cfg, tt.bead, templates, demandAgreementNow)
 			if want := tt.wantTemplate != ""; ok != want || got != tt.wantTemplate {
 				t.Fatalf("demandServableForTemplates = (%q, %v), want (%q, %v)", got, ok, tt.wantTemplate, want)
 			}
@@ -565,7 +656,7 @@ func TestGoPredicateAndGeneratedQueryAgreeRowByRow(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			bead := postCanonicalizeBead(cfg, row.bead)
 
-			_, counted := demandServableForTemplates(cfg, bead, templates)
+			_, counted := demandServableForTemplates(cfg, bead, templates, demandAgreementNow)
 			served := workerIsServed(bead, matches) || legacyWorkflowTierServes(bead, legacyMatches)
 
 			if counted != served {
@@ -805,4 +896,46 @@ func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 	if cause := classifyDemandRowClaimability(got, time.Now()); cause != demandRowStatusBlocked {
 		t.Fatalf("classifyDemandRowClaimability(bd blocked row) = %q, want %q", cause, demandRowStatusBlocked)
 	}
+}
+
+// demandAgreementNow is the fixed pass clock the agreement tests judge rows at:
+// none of their rows carries a budget stamp, so any instant gives the same
+// verdict, and a fixed one keeps the test off the wall clock.
+var demandAgreementNow = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// TestDemandGateTrustsReadyForOrdinaryDeferral pins the stamp-term-only rule of
+// the demand gate: demandServableForTemplates holds a row for a strictly-future
+// gc.budget_deferred_until and never re-tests defer_until, because bd's ready set
+// already excludes a bd-deferred row, and a second test at the pass clock could
+// only drop a row bd calls ready when the two clocks are skewed. Here the pass
+// clock is years behind the store's: defer_until lies after the pass clock and
+// before the store's own clock, so the store returns the row as ready. The raw
+// classifier path reads both deferral axes (demandRowDeferredAt), so the same row
+// is deferred there, and a strictly-future budget stamp still holds a ready row.
+func TestDemandGateTrustsReadyForOrdinaryDeferral(t *testing.T) {
+	passClock := time.Date(2019, 6, 12, 12, 0, 0, 0, time.UTC)
+	deferUntil := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	row := func() beads.Bead {
+		return beads.Bead{ID: "deferred-work", Type: "task", Status: "open", DeferUntil: &deferUntil, Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: agreementTemplate,
+		}}
+	}
+
+	t.Run("a defer_until the store has passed still counts", func(t *testing.T) {
+		if !budgetStampDemand(t, row(), passClock) {
+			t.Fatal("a row the store returns as ready was dropped from demand by re-testing defer_until at the pass clock")
+		}
+	})
+	t.Run("the classifier reads both deferral axes", func(t *testing.T) {
+		if got := classifyDemandRowClaimability(row(), passClock); got != demandRowDeferred {
+			t.Fatalf("classifyDemandRowClaimability at the pass clock = %q, want %q", got, demandRowDeferred)
+		}
+	})
+	t.Run("a future budget stamp still holds the row", func(t *testing.T) {
+		b := row()
+		b.Metadata[beadmeta.BudgetDeferredUntilMetadataKey] = passClock.Add(time.Hour).Format(time.RFC3339)
+		if budgetStampDemand(t, b, passClock) {
+			t.Fatal("a row held by a strictly-future gc.budget_deferred_until counted as demand")
+		}
+	})
 }

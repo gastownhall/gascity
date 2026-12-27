@@ -246,8 +246,10 @@ func filterAssignedWorkBeadsForPoolDemandAt(
 		// immediately orphan-drains — a spawn/drain loop that only ends when
 		// the store wakes the bead or the route is stripped by hand. Excluding
 		// deferred beads here mirrors bd ready's server-side filter so gc's
-		// internal demand agrees with the shim.
-		if beads.IsDeferred(wb, now) {
+		// internal demand agrees with the shim. A row held by a strictly-future
+		// gc.budget_deferred_until stamp is parked the same way (the claim path
+		// skips it), so it is dropped here too.
+		if demandRowDeferredAt(wb, now) {
 			continue
 		}
 		// A row bd records as blocked folds to status open the same way, and bd

@@ -51,14 +51,24 @@ import (
 // among the templates a store group is counting, or ok=false when no worker for
 // any of them would be served it.
 //
+// now is the pass clock: a row held by a strictly-future gc.budget_deferred_until
+// is not servable, the same verdict claim time reaches through
+// hookCandidateBudgetDeferred. Only the stamp term is tested here; bd's ready
+// set already excludes bd-deferred and blocked rows, and re-testing
+// beads.IsDeferred would only matter under clock skew between bd and the
+// controller, where it would drop a row bd calls ready.
+//
 // The route candidate is normalized (agentutil.NormalizePoolRouteTarget) only to
 // bridge the intra-tick window: the same-tick canonicalize pass persists the
 // collapse before this runs, so what is counted here is servable in the store
 // THIS tick. Without the collapse, counting only exact forms would leave a "-N"
 // row counted by neither side — invisible dead work, the dead-drop
 // NormalizePoolRouteTarget exists to close.
-func demandServableForTemplates(cfg *config.City, b beads.Bead, templates map[string]struct{}) (string, bool) {
+func demandServableForTemplates(cfg *config.City, b beads.Bead, templates map[string]struct{}, now time.Time) (string, bool) {
 	if !demandRowServable(b) {
+		return "", false
+	}
+	if hookCandidateBudgetDeferred(b, now) {
 		return "", false
 	}
 	for _, candidate := range controllerDemandRouteCandidates(b) {
@@ -168,9 +178,10 @@ const (
 	// through the ready-projection enrichment's `bd sql`/`bd blocked` door.
 	demandRowClaimable demandRowClaimability = "claimable"
 	// demandRowDeferred: a future defer_until, or bd's deferred status (dated or
-	// not, until the store wakes the row), gates the row
-	// (beads.IsDeferred). Both are FRESH bead-local fields — never stale — so this
-	// is proof that no worker could have claimed the row.
+	// not, until the store wakes the row), or a strictly-future
+	// gc.budget_deferred_until stamp gates the row (demandRowDeferredAt). All are
+	// FRESH bead-local fields — never stale — so this is proof that no worker
+	// could have claimed the row.
 	demandRowDeferred demandRowClaimability = "deferred"
 	// demandRowHeld: the row carries a canonical dispatch hold
 	// (beadmeta.HasDispatchHold). The hook never serves a held row to anyone
@@ -204,8 +215,18 @@ const (
 	demandRowBlockednessUnproven demandRowClaimability = "blockedness_unproven"
 )
 
+// demandRowDeferredAt is the one deferred test the demand-side consumers share:
+// bd's own deferral (a future defer_until, or the deferred status) or a
+// strictly-future gc.budget_deferred_until stamp, judged at now. The stamp term
+// is hookCandidateBudgetDeferred, the predicate the claim path uses, so demand,
+// claim and diagnostics cannot disagree about a stamped row. An expired,
+// exactly-now, blank or malformed stamp is not a deferral (fail-open).
+func demandRowDeferredAt(b beads.Bead, now time.Time) bool {
+	return beads.IsDeferred(b, now) || hookCandidateBudgetDeferred(b, now)
+}
+
 // classifyDemandRowClaimability answers the claimability question for one row.
-// Deferral and a dispatch hold are checked first: they are the causes that are
+// Deferral (bd's or a future budget stamp) and a dispatch hold are checked first: they are the causes that are
 // proof, so a row that is also flagged blocked classifies by the proof.
 //
 // An ABSENT is_blocked projection is not evidence of unblockedness, and this
@@ -234,7 +255,7 @@ const (
 // SourceStatus means the store reported no raw status (memstore, sqlite, exec,
 // or a row patched after a status change) and is not read as blocked.
 func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimability {
-	if beads.IsDeferred(b, now) {
+	if demandRowDeferredAt(b, now) {
 		return demandRowDeferred
 	}
 	if beadmeta.HasDispatchHold(b.Labels) {
