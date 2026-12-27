@@ -138,6 +138,9 @@ type CityRuntime struct {
 	configDebounce time.Duration
 	watchMu        sync.Mutex
 	watchCleanup   func()
+	watchErr       error
+	watchRetryAt   time.Time
+	watchConfig    func([]config.WatchTarget, time.Duration, *atomic.Bool, *controllerWake) (func(), error)
 
 	// reconcilerDrift holds the boot-latched session reconciler and warns once
 	// per transition when a reload names another one.
@@ -712,8 +715,10 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	}
 
 	if cr.tomlPath != "" {
-		_ = cr.restartConfigWatcher() // failure is logged; config reload remains tick-driven
+		cr.startConfigWatcher(time.Now())
+		registerConfigWatcherRuntime(cr)
 		defer cr.stopConfigWatcher()
+		defer unregisterConfigWatcherRuntime(cr)
 	}
 
 	// Track effective provider name for hot-reload detection.
@@ -1492,6 +1497,7 @@ func (cr *CityRuntime) tick(
 	if ctx.Err() != nil {
 		return
 	}
+	cr.retryConfigWatcher(time.Now())
 	traceTrigger := trigger
 	traceDetail := "controller_tick"
 	if cr.runsV2() {
@@ -3196,7 +3202,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 	}
 	cr.adoptConfigRevision(result.Revision)
 	cr.watchTargets = config.WatchTargets(result.Prov, nextCfg, cityRoot)
-	_ = cr.restartConfigWatcher() // failure is logged; config reload remains tick-driven
+	cr.startConfigWatcher(time.Now())
 	if trace != nil {
 		trace.configRevision = result.Revision
 		trace.syncArms(time.Now().UTC(), nextCfg)
@@ -3308,10 +3314,13 @@ func (cr *CityRuntime) restartConfigWatcher() error {
 		dirty = &atomic.Bool{}
 		cr.configDirty = dirty
 	}
-	cleanup, err := watchConfigTargetsWithError(cr.configWatcherTargets(), cr.configDebounce, dirty, cr.wakeOf(), cr.stderr)
-	if err != nil {
-		fmt.Fprintf(cr.stderr, "%s: config watcher: %v (reload on tick only)\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
+	watch := cr.watchConfig
+	if watch == nil {
+		watch = func(targets []config.WatchTarget, debounce time.Duration, dirty *atomic.Bool, wake *controllerWake) (func(), error) {
+			return watchConfigTargetsWithError(targets, debounce, dirty, wake, cr.stderr)
+		}
 	}
+	cleanup, err := watch(cr.configWatcherTargets(), cr.configDebounce, dirty, cr.wakeOf())
 
 	cr.watchMu.Lock()
 	cr.watchCleanup = cleanup

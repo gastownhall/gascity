@@ -324,6 +324,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		reconcilerCheck = newSessionReconcilerDoctorCheck(cfg, reconcilerModeLookupEnv)
 		register(reconcilerCheck)
 		register(newLedgerFeedDoctorCheck(cfg, queryLedgerFeedStatus))
+		register(&configWatcherDoctorCheck{query: queryConfigWatcherStatus})
 		register(doctor.NewCitySuspensionCheck(cfg))
 		// Rollout gates section: one advisory line per registered gate (value +
 		// origin + notices). Never blocks the exit code.

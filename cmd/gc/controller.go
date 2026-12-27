@@ -279,6 +279,10 @@ func handleControllerConn(
 			}
 		case strings.HasPrefix(line, laneSocketPrefix):
 			conn.Write([]byte(laneSocketReply(cityPath, line[len(laneSocketPrefix):]) + "\n")) //nolint:errcheck // best-effort reply
+		case line == configWatcherStatusCommand:
+			if v, ok := configWatcherRuntimes.Load(normalizePathForCompare(cityPath)); ok {
+				writeJSONLine(conn, v.(*CityRuntime).configWatcherStatus())
+			}
 		case line == laneStatusCommand:
 			writeJSONLine(conn, conversationLaneStatusFor(cityPath, time.Now()))
 		}
@@ -810,10 +814,14 @@ func isConventionDiscoveryDirName(base string) bool {
 // Returns a cleanup function. If the watcher cannot be created, it returns the
 // error and a no-op cleanup, and the caller may continue on ticks alone.
 func watchConfigTargetsWithError(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) (func(), error) {
+	return watchConfigTargetsWithConstructor(targets, debounceDelay, dirty, wake, stderr, fsnotify.NewWatcher)
+}
+
+func watchConfigTargetsWithConstructor(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer, newWatcher func() (*fsnotify.Watcher, error)) (func(), error) {
 	if debounceDelay <= 0 {
 		debounceDelay = defaultConfigDebounce
 	}
-	watcher, err := fsnotify.NewWatcher()
+	watcher, err := newWatcher()
 	if err != nil {
 		watcherErr := fmt.Errorf("creating config watcher: %w", err)
 		if errors.Is(err, syscall.EMFILE) {
