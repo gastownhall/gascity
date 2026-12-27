@@ -24,20 +24,14 @@
 # instance; see ga-kzl21p), still routed to this session's config identity,
 # and not held by the mayor or an external actor.
 #
-# TWO CALL SITES (defense in depth — see ga-fip9ps.1 bead notes):
-#   Layer A — .githooks/pre-push calls this unconditionally for every
-#             non-deletion push, independent of what changed. Escape hatch:
-#             `git push --no-verify` (git-native, skips this hook entirely).
-#   Layer B — scripts/rebase-resolve-lib.sh's attempt_bounded_self_rebase
-#             calls this as the last check before its own
-#             --force-with-lease push, in case that push executes in a
-#             context where Layer A's hook isn't wired up (e.g. a clone
-#             without core.hooksPath configured).
+# CALL SITE: .githooks/pre-push calls this unconditionally for every
+# non-deletion push, independent of what changed (see ga-fip9ps.1 bead
+# notes). Escape hatch: `git push --no-verify` (git-native, skips this hook
+# entirely).
 #
 # FAIL CLOSED: any ambiguity (bd unreachable, the read times out, the
 # response doesn't parse) blocks the push. The only sanctioned bypass is
-# `git push --no-verify` for Layer A; Layer B has no bypass by design — an
-# automated force-push is exactly the case this guard exists to stop.
+# `git push --no-verify`.
 # EXCEPTION (deploy/*-gate branches): these deliberately ignore the
 # branch-embedded id and resolve solely via the assignee fallback (see
 # _pog_resolve_bead_id). A *failed* assignee read is still ambiguity and
@@ -50,10 +44,9 @@
 # sourcing it must not produce output or otherwise mutate state.
 #
 # Set POG_DISABLE=1 to short-circuit assert_bead_still_claimed to a bare
-# `return 0`. This exists for test harnesses that call
-# attempt_bounded_self_rebase directly against synthetic repos with no real
-# bead behind them (e.g. scripts/test-rebase-resolve.sh) and must stay
-# hermetic — it is not meant to be set on a real push path.
+# `return 0`. It is for hermetic test harnesses that run against synthetic
+# repos with no real bead behind them — it is not meant to be set on a real
+# push path.
 #
 # bd/Dolt reads below are wrapped by _pog_read_with_retry: a transient
 # failure (lock contention, a slow response) is retried up to
@@ -296,8 +289,8 @@ _pog_ownership_violation() {
 # same assignee — is handled: see the single-match requirement on path 2
 # above, ga-1qepfl.)
 # Prints nothing (not an error) when neither resolves — the caller treats
-# that as "nothing to check," which is what lets Layer A wire this in
-# unconditionally without blocking every push in the repo.
+# that as "nothing to check," which is what lets the pre-push hook wire
+# this in unconditionally without blocking every push in the repo.
 _pog_resolve_bead_id() {
     local branch="${1:-}"
 
@@ -486,7 +479,7 @@ _pog_assert_branch_claimed() {
 # Each <branch> is a branch being pushed (the hook's refs/heads/* stdin refs);
 # every one must pass, so one stale bead blocks the push. With none, the bead
 # is resolved from the checked-out branch, which is right only when that is
-# the branch being pushed (rebase-resolve-lib.sh's own push).
+# the branch being pushed.
 assert_bead_still_claimed() {
     if [[ "${POG_DISABLE:-0}" == "1" ]]; then
         return 0

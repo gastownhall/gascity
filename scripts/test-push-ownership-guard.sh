@@ -11,8 +11,8 @@
 #   2. Bead-id resolution: branch name wins over the assignee fallback and
 #      only warns (doesn't hard-fail) on disagreement; falls back to the
 #      assignee lookup when the branch name doesn't match; allows when
-#      neither resolves (nothing to check — required for Layer A to be
-#      wired in unconditionally without blocking unrelated pushes). Also
+#      neither resolves (nothing to check — required for the pre-push hook
+#      to be wired in unconditionally without blocking unrelated pushes). Also
 #      pins a known limitation of that fallback — see the KNOWN LIMITATION
 #      comment on _pog_resolve_bead_id in push-ownership-guard.sh.
 #   3. Hook wiring: a real .githooks/pre-push, installed into a real temp
@@ -39,7 +39,7 @@ export GIT_CONFIG_NOSYSTEM=1
 unset GIT_DIR GIT_WORK_TREE 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
-# Repo/remote helpers (mirrors scripts/test-rebase-resolve.sh's harness).
+# Repo/remote helpers.
 # ---------------------------------------------------------------------------
 
 # new_repo: create an isolated git repo in a fresh tmpdir, print its path.
@@ -292,10 +292,9 @@ run_guard_refs() {
 }
 
 # run_guard_zsh: identical to run_guard, but sources and calls the guard
-# under a real zsh subprocess instead of bash. push-ownership-guard.sh is
-# SOURCED into the deployer's ambient interactive shell (zsh, in this fork —
-# see rebase-resolve-lib.sh's attempt_bounded_self_rebase, Layer B), not
-# executed via its own bash shebang, so zsh's parsing/builtin rules apply to
+# under a real zsh subprocess instead of bash. push-ownership-guard.sh is a
+# SOURCED file, not executed via its own bash shebang, so a caller that
+# sources it into an ambient zsh shell gets zsh's parsing/builtin rules for
 # assert_bead_still_claimed's body at call time (ga-xi7wi6).
 run_guard_zsh() {
     local repo="$1" fbd="$2" agent="$3" template="$4" pog_timeout="${5:-5}"
@@ -1268,7 +1267,7 @@ test_bead_id_general_branch_ignores_ambiguous_inprogress_beads() {
 # ga-erz8ou: the bead store issues 5-character ids (ga-718ak). A branch naming
 # one must resolve to that bead even when the assignee fallback is ambiguous
 # (2+ in-progress beads), so a hold on it still blocks the push -- under bash
-# and under zsh, which sources this guard on Layer B.
+# and under zsh, which can source this guard too.
 test_bead_id_branch_resolves_five_char_id_with_ambiguous_assignee() {
     local runner repo fbd out rc ids
     for runner in run_guard run_guard_zsh; do
@@ -1667,8 +1666,8 @@ test_hook_blocks_push_of_stale_branch_from_checkout_on_live_branch() {
 }
 
 # ---------------------------------------------------------------------------
-# Static wiring checks — mirrors test-rebase-resolve.sh's style of grepping
-# the real source files rather than re-deriving their behavior.
+# Static wiring checks — grep the real source files rather than re-deriving
+# their behavior.
 # ---------------------------------------------------------------------------
 
 test_pre_push_hook_sources_and_calls_guard() {
@@ -1677,23 +1676,6 @@ test_pre_push_hook_sources_and_calls_guard() {
         record_pass "wiring/pre-push-hook-sources-and-calls-guard"
     else
         record_fail "wiring/pre-push-hook-sources-and-calls-guard" "$hook does not source+call assert_bead_still_claimed"
-    fi
-}
-
-test_rebase_lib_calls_guard_before_force_with_lease() {
-    local rebase_lib="$REPO_ROOT/scripts/rebase-resolve-lib.sh"
-    local guard_line lease_line push_line
-    guard_line="$(grep -nF "assert_bead_still_claimed" "$rebase_lib" 2>/dev/null | tail -1 | cut -d: -f1)"
-    # SC2016 intentional: literal-text search of rebase-resolve-lib.sh source.
-    # shellcheck disable=SC2016
-    lease_line="$(grep -nF 'lease_arg="--force-with-lease=$branch:$expected_remote_sha"' "$rebase_lib" 2>/dev/null | tail -1 | cut -d: -f1)"
-    # shellcheck disable=SC2016
-    push_line="$(grep -nF 'git push "$lease_arg" origin "$branch"' "$rebase_lib" 2>/dev/null | tail -1 | cut -d: -f1)"
-    if [[ -n "$guard_line" && -n "$lease_line" && -n "$push_line" \
-        && "$guard_line" -lt "$lease_line" && "$lease_line" -lt "$push_line" ]]; then
-        record_pass "wiring/rebase-lib-calls-guard-before-force-with-lease"
-    else
-        record_fail "wiring/rebase-lib-calls-guard-before-force-with-lease" "guard_line=$guard_line lease_line=$lease_line push_line=$push_line (guard must precede lease construction and guarded push)"
     fi
 }
 
@@ -1762,7 +1744,6 @@ run_all() {
     test_hook_allows_push_of_live_branch_from_checkout_on_stale_branch
     test_hook_blocks_push_of_stale_branch_from_checkout_on_live_branch
     test_pre_push_hook_sources_and_calls_guard
-    test_rebase_lib_calls_guard_before_force_with_lease
 
     echo
     echo "pass=$pass fail=$fail"

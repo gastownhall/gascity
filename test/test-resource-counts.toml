@@ -3491,11 +3491,6 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
-path = "scripts/rebase_resolve_lib_test.go"
-resource = "subprocess"
-calls = 1
-
-[[count]]
 path = "scripts/shard_cgo_test.go"
 resource = "subprocess"
 calls = 2
