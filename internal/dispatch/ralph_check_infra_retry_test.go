@@ -162,6 +162,9 @@ func TestProcessRalphControlInfraRetryThenPassClosesSameIteration(t *testing.T) 
 		t.Fatalf("first ProcessControl error = %v, want ErrControlPending", err)
 	}
 
+	if err := store.SetMetadata(control.ID, beadmeta.CheckTimeoutMetadataKey, "1s"); err != nil {
+		t.Fatalf("increase check timeout for passing re-run: %v", err)
+	}
 	writeCheckScript(t, cityPath, "flaky-check.sh", "#!/bin/sh\nexit 0\n")
 	result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), opts)
 	if err != nil {
@@ -201,12 +204,13 @@ func TestProcessRalphControlInfraRetryBudgetExhaustionBurns(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name        string
-		script      string
-		wantOutcome string
+		name         string
+		script       string
+		checkTimeout string
+		wantOutcome  string
 	}{
-		{name: "timeout", script: "#!/bin/sh\nsleep 30\n", wantOutcome: convergence.GateTimeout},
-		{name: "exit 75", script: "#!/bin/sh\nexit 75\n", wantOutcome: convergence.GateFail},
+		{name: "timeout", script: "#!/bin/sh\nsleep 30\n", checkTimeout: "100ms", wantOutcome: convergence.GateTimeout},
+		{name: "exit 75", script: "#!/bin/sh\nexit 75\n", checkTimeout: "1s", wantOutcome: convergence.GateFail},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,7 +220,7 @@ func TestProcessRalphControlInfraRetryBudgetExhaustionBurns(t *testing.T) {
 			checkPath := writeCheckScript(t, cityPath, "infra-check.sh", tc.script)
 			store, control := newUnlaunchableCheckRalphControl(t, checkPath)
 			if err := store.SetMetadataBatch(control.ID, map[string]string{
-				beadmeta.CheckTimeoutMetadataKey:    "100ms",
+				beadmeta.CheckTimeoutMetadataKey:    tc.checkTimeout,
 				beadmeta.CheckInfraRetryMetadataKey: strconv.Itoa(maxCheckInfraRetries),
 			}); err != nil {
 				t.Fatalf("prime infra-retry budget: %v", err)

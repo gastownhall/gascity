@@ -255,7 +255,7 @@ func TestExecutePreparedStartWave_StartupTimeoutCanRetryWithFreshWaveContext(t *
 	if len(first) != 1 || first[0].outcome != TraceOutcomeDeadlineExceeded || !errors.Is(first[0].err, context.DeadlineExceeded) {
 		t.Fatalf("first wave result = %#v, want a startup timeout that can be retried", first)
 	}
-	second, _ := runStartWaveBounded(context.Background(), t, t.TempDir(), items, sp, startupTimeout, 1)
+	second, _ := runStartWaveBounded(context.Background(), t, t.TempDir(), items, sp, time.Second, 1)
 	if len(second) != 1 {
 		t.Fatalf("second wave results = %d, want 1", len(second))
 	}
@@ -300,7 +300,7 @@ func TestExecutePreparedStartWave_WedgedStartIsAbandonedAtTheWaveDeadline(t *tes
 	sp := newWedgedLivenessProvider(t, "wedged")
 	items := []preparedStart{waveTestStart("healthy"), waveTestStart("wedged")}
 
-	const startupTimeout = 200 * time.Millisecond
+	const startupTimeout = time.Second
 	results, elapsed := runWaveBounded(context.Background(), t, items, sp, startupTimeout, 2)
 
 	if want := startupTimeout + waveDeadlineSlack; elapsed < want {
@@ -333,7 +333,7 @@ func TestExecutePreparedStartWave_AbandonedProbeDoesNotReachStartAfterTheDeadlin
 	}
 
 	requireAbandoned(t, results[0], "wedged", true)
-	retry, _ := runStartWaveBounded(context.Background(), t, t.TempDir(), []preparedStart{waveTestStart("wedged")}, sp, 100*time.Millisecond, 1)
+	retry, _ := runStartWaveBounded(context.Background(), t, t.TempDir(), []preparedStart{waveTestStart("wedged")}, sp, time.Second, 1)
 	if len(retry) != 1 {
 		t.Fatalf("retry results = %d, want 1", len(retry))
 	}

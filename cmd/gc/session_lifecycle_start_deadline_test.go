@@ -135,7 +135,9 @@ func TestExecutePreparedStartWave_ResumeSessionKeyStaleCheckAfterInTimeStartStay
 		cfg: runtime.Config{Command: "claude --resume resume-key"},
 	}
 
-	const startupTimeout = 50 * time.Millisecond
+	// The stale-key check takes two seconds; keep the successful Start well
+	// inside its deadline while that post-start check outlasts it.
+	const startupTimeout = time.Second
 	before := time.Now()
 	results := executePreparedStartWaveForCity(
 		context.Background(),

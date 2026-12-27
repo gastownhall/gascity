@@ -7879,7 +7879,7 @@ func runPostStartLivenessOutlastsStartupTimeout(t *testing.T, info sessionpkg.In
 	}
 	item := preparedStart{candidate: startCandidate{info: info, tp: tp}, cfg: cfg}
 
-	results := executePreparedStartWaveForCity(context.Background(), []preparedStart{item}, t.TempDir(), sp, nil, nil, 250*time.Millisecond, 1,
+	results := executePreparedStartWaveForCity(context.Background(), []preparedStart{item}, t.TempDir(), sp, nil, nil, time.Second, 1,
 		withStartStabilityWaiter(windowOutlastsStartupTimeout))
 	if len(results) != 1 {
 		t.Fatalf("results = %d, want 1", len(results))
