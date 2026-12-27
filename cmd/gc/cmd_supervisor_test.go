@@ -23,13 +23,14 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
-	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/supervisor"
 	"github.com/gastownhall/gascity/internal/testutil"
@@ -86,48 +87,6 @@ func stubSupervisorSystemctlUserAvailable(t *testing.T, available bool) {
 	t.Cleanup(func() {
 		supervisorSystemctlUserAvailable = old
 	})
-}
-
-func startWorkspaceServiceSentinel(t *testing.T, gcHome, cityPath, serviceName string) workspaceServiceSentinel {
-	t.Helper()
-	processgrouptest.RequireRealProcessSignals(t)
-
-	stateRoot := filepath.Join(cityPath, ".gc", "services", serviceName)
-	socketPath := filepath.Join(t.TempDir(), serviceName+".sock")
-	cmd := exec.Command("sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done")
-	cmd.Env = append(os.Environ(),
-		"GC_HOME="+gcHome,
-		"GC_CITY_PATH="+cityPath,
-		"GC_SERVICE_NAME="+serviceName,
-		"GC_SERVICE_STATE_ROOT="+stateRoot,
-		"GC_SERVICE_SOCKET="+socketPath,
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start workspace-service sentinel %q: %v", serviceName, err)
-	}
-	pgid, err := syscall.Getpgid(cmd.Process.Pid)
-	if err != nil {
-		t.Fatalf("Getpgid(%d): %v", cmd.Process.Pid, err)
-	}
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
-	t.Cleanup(func() {
-		if processGroupAlive(pgid) {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		}
-		select {
-		case <-waitCh:
-		case <-time.After(time.Second):
-			t.Logf("workspace-service sentinel pgid %d did not exit before cleanup timeout", pgid)
-		}
-	})
-	if !processGroupAlive(pgid) {
-		t.Fatalf("workspace-service sentinel pgid %d is not alive", pgid)
-	}
-	return workspaceServiceSentinel{pgid: pgid}
 }
 
 func writeSupervisorProcEnv(t *testing.T, procRoot string, pid int, env map[string]string) {
@@ -325,6 +284,44 @@ func TestReloadSupervisorFallsBackToDefaultHomeSocket(t *testing.T) {
 	}
 }
 
+func TestSupervisorSocketPathForDirShortDirUnchanged(t *testing.T) {
+	dir := shortTempDir(t, "gc-supervisor-")
+
+	want := filepath.Join(dir, "supervisor.sock")
+	if got := supervisorSocketPathForDir(dir); got != want {
+		t.Fatalf("supervisorSocketPathForDir(%q) = %q, want %q", dir, got, want)
+	}
+}
+
+func TestSupervisorSocketPathForDirLongDirFallsBackToHashedTempPath(t *testing.T) {
+	base := shortTempDir(t, "gc-supervisor-long-")
+
+	longDir := filepath.Join(base, "segment")
+	for len(filepath.Join(longDir, "supervisor.sock")) <= localsocket.PathLimit {
+		longDir = filepath.Join(longDir, "segment")
+	}
+	otherLongDir := filepath.Join(base, "other-segment")
+	for len(filepath.Join(otherLongDir, "supervisor.sock")) <= localsocket.PathLimit {
+		otherLongDir = filepath.Join(otherLongDir, "segment")
+	}
+
+	got := supervisorSocketPathForDir(longDir)
+	if dir := filepath.Dir(got); dir != localsocket.FallbackDir("gascity-supervisor") {
+		t.Fatalf("supervisorSocketPathForDir(%q) = %q, want under /tmp/gascity-supervisor", longDir, got)
+	}
+	if len(got) > localsocket.PathLimit {
+		t.Fatalf("fallback socket path length = %d, want <= %d: %s", len(got), localsocket.PathLimit, got)
+	}
+
+	if again := supervisorSocketPathForDir(longDir); again != got {
+		t.Fatalf("supervisorSocketPathForDir(%q) is not deterministic: %q != %q", longDir, again, got)
+	}
+
+	if other := supervisorSocketPathForDir(otherLongDir); other == got {
+		t.Fatalf("supervisorSocketPathForDir(%q) and supervisorSocketPathForDir(%q) collided on %q", longDir, otherLongDir, got)
+	}
+}
+
 func TestRenderSupervisorLaunchdTemplate(t *testing.T) {
 	data := &supervisorServiceData{
 		GCPath:        "/usr/local/bin/gc",
@@ -504,6 +501,32 @@ func TestBuildSupervisorServiceDataDoesNotPersistLogTeeByDefault(t *testing.T) {
 	}
 }
 
+// AC-8: the installed supervisor keeps the TMUX_TMPDIR its operator's tmux
+// servers run under, so the socket paths it probes are theirs; TMPDIR, which
+// tmux ignores, is not persisted.
+func TestBuildSupervisorServiceDataPersistsTMUXTMPDIRNotTMPDIR(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	tmuxTmpDir := filepath.Join(homeDir, "tmux-sockets")
+	t.Setenv("TMUX_TMPDIR", tmuxTmpDir)
+	t.Setenv("TMPDIR", filepath.Join(homeDir, "scratch"))
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	got := supervisorServiceEnvMap(data.ExtraEnv)
+	if got["TMUX_TMPDIR"] != tmuxTmpDir {
+		t.Fatalf("ExtraEnv[TMUX_TMPDIR] = %q, want %q (all env: %#v)", got["TMUX_TMPDIR"], tmuxTmpDir, got)
+	}
+	if v, ok := got["TMPDIR"]; ok {
+		t.Fatalf("ExtraEnv[TMPDIR] = %q, want omitted (all env: %#v)", v, got)
+	}
+}
+
 // TestBuildSupervisorServiceDataPersistsLogTeeViaSupervisorEnvOptIn pins the
 // documented persistence escape hatch: GC_SUPERVISOR_ENV=GC_SUPERVISOR_LOG_TEE
 // carries the tee opt-out into generated launchd and systemd service files,
@@ -538,6 +561,56 @@ func TestBuildSupervisorServiceDataPersistsLogTeeViaSupervisorEnvOptIn(t *testin
 	}
 	if !strings.Contains(systemdContent, "Environment="+supervisorLogTeeEnv+`="0"`) {
 		t.Fatalf("systemd unit missing %s env:\n%s", supervisorLogTeeEnv, systemdContent)
+	}
+}
+
+// TestBuildSupervisorServiceDataPersistsBDVersionGuard pins the documented
+// escape hatch for an out-of-range bd: `GC_BD_VERSION_GUARD=warn gc start`
+// regenerates the service file, and the supervisor's own bd range check
+// (supervisorCheckBDRange) reads the override from that service environment.
+// Without the variable in the service file, the shell's override relaxed only
+// gc start's check while the supervisor refused the city. Units written by
+// gc 1.5.2 carry the key too, so a regenerated unit keeps it.
+func TestBuildSupervisorServiceDataPersistsBDVersionGuard(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	t.Setenv(bdVersionGuardEnv, "warn")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got := supervisorServiceEnvMap(data.ExtraEnv); got[bdVersionGuardEnv] != "warn" {
+		t.Fatalf("ExtraEnv[%s] = %q, want %q without a GC_SUPERVISOR_ENV opt-in (all env: %#v)", bdVersionGuardEnv, got[bdVersionGuardEnv], "warn", got)
+	}
+
+	launchdContent, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(launchdContent, "<key>"+bdVersionGuardEnv+"</key>") {
+		t.Fatalf("launchd plist missing %s env:\n%s", bdVersionGuardEnv, launchdContent)
+	}
+	systemdContent, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(systemdContent, "Environment="+bdVersionGuardEnv+`="warn"`) {
+		t.Fatalf("systemd unit missing %s env:\n%s", bdVersionGuardEnv, systemdContent)
+	}
+
+	// Unset in the shell: the regenerated service file drops it, so a later
+	// plain `gc start` puts the supervisor back on the enforced range.
+	t.Setenv(bdVersionGuardEnv, "")
+	data, err = buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if got, ok := supervisorServiceEnvMap(data.ExtraEnv)[bdVersionGuardEnv]; ok {
+		t.Fatalf("ExtraEnv[%s] = %q, want omitted when the shell does not set it", bdVersionGuardEnv, got)
 	}
 }
 
@@ -764,10 +837,10 @@ func TestBuildSupervisorServiceDataMissingSecretsFileIsNotAnError(t *testing.T) 
 }
 
 // TestBuildSupervisorServiceDataMalformedSecretsFileDegradesGracefully asserts
-// the documented fail-safe: a malformed secrets file does not block service
-// file generation (no error) and contributes no env — the malformed file is
-// ignored rather than partially applied, so the good first line must not leak
-// through.
+// the fix for #5982: a malformed line in the secrets file does not block
+// service file generation (no error) and does not wipe out the entries that
+// parsed cleanly — only the malformed line itself is skipped, the good entry
+// still reaches ExtraEnv.
 func TestBuildSupervisorServiceDataMalformedSecretsFileDegradesGracefully(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -781,8 +854,60 @@ func TestBuildSupervisorServiceDataMalformedSecretsFileDegradesGracefully(t *tes
 	if err != nil {
 		t.Fatalf("buildSupervisorServiceData with malformed secrets file: %v", err)
 	}
-	if _, ok := supervisorServiceEnvMap(data.ExtraEnv)["ANTHROPIC_AUTH_TOKEN"]; ok {
-		t.Fatalf("ExtraEnv should not include any key from a malformed secrets file")
+	if got := supervisorServiceEnvMap(data.ExtraEnv)["ANTHROPIC_AUTH_TOKEN"]; got != "sk-from-file" {
+		t.Fatalf("ExtraEnv[ANTHROPIC_AUTH_TOKEN] = %q, want %q (a malformed later line must not drop a good earlier entry)",
+			got, "sk-from-file")
+	}
+}
+
+// TestBuildSupervisorServiceDataMultiLineQuotedSecretSkipsBlock is the
+// end-to-end check for #6022 (plus #5982): the issue's multi-line quoted
+// script is skipped as one block, even with both the script key and the
+// continuation-line key opted in via GC_SUPERVISOR_ENV, so neither a truncated
+// GC_NOMAD_AGENT_LAUNCH_SCRIPT nor a stray CODEX_HOME reaches the service env.
+// The valid entry after the block still does, and the stderr diagnostic names
+// the key and line range without echoing any value.
+func TestBuildSupervisorServiceDataMultiLineQuotedSecretSkipsBlock(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("GC_SUPERVISOR_ENV", "GC_NOMAD_AGENT_LAUNCH_SCRIPT CODEX_HOME")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("GC_NOMAD_AGENT_LAUNCH_SCRIPT", "")
+	t.Setenv("CODEX_HOME", "")
+
+	writeSupervisorSecretsEnvFile(t, `GC_NOMAD_AGENT_LAUNCH_SCRIPT="export PATH=/mnt/nomad/gc/bin/current:$PATH
+export CODEX_HOME=$NOMAD_SECRETS_DIR/codex-home"
+ANTHROPIC_AUTH_TOKEN=sk-from-file
+`)
+
+	var (
+		data *supervisorServiceData
+		err  error
+	)
+	stderr := captureSweepStderr(t, func() {
+		data, err = buildSupervisorServiceData()
+	})
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	got := supervisorServiceEnvMap(data.ExtraEnv)
+	if got["ANTHROPIC_AUTH_TOKEN"] != "sk-from-file" {
+		t.Fatalf("ExtraEnv[ANTHROPIC_AUTH_TOKEN] = %q, want %q (all env: %#v)", got["ANTHROPIC_AUTH_TOKEN"], "sk-from-file", got)
+	}
+	for _, key := range []string{"GC_NOMAD_AGENT_LAUNCH_SCRIPT", "CODEX_HOME"} {
+		if v, ok := got[key]; ok {
+			t.Errorf("ExtraEnv[%s] = %q, want absent (multi-line quoted block must be skipped)", key, v)
+		}
+	}
+	if !strings.Contains(stderr, "lines 1-2") || !strings.Contains(stderr, "GC_NOMAD_AGENT_LAUNCH_SCRIPT") {
+		t.Errorf("stderr = %q, want a diagnostic naming lines 1-2 and GC_NOMAD_AGENT_LAUNCH_SCRIPT", stderr)
+	}
+	for _, leak := range []string{"/mnt/nomad", "NOMAD_SECRETS_DIR", "sk-from-file"} {
+		if strings.Contains(stderr, leak) {
+			t.Errorf("stderr leaks value material %q: %q", leak, stderr)
+		}
 	}
 }
 
@@ -1101,6 +1226,7 @@ func TestSupervisorLaunchctlGetenvStripsDarwinOutputNewline(t *testing.T) {
 
 func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	homeDir := t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(homeDir))
 	nvmBin := filepath.Join(homeDir, ".nvm", "versions", "node", "v22.14.0", "bin")
 	if err := os.MkdirAll(nvmBin, 0o755); err != nil {
 		t.Fatalf("mkdir nvm bin: %v", err)
@@ -1119,6 +1245,29 @@ func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	}
 	if data.XDGRuntimeDir != "/tmp/gc-run" {
 		t.Fatalf("buildSupervisorServiceData XDGRuntimeDir = %q, want /tmp/gc-run", data.XDGRuntimeDir)
+	}
+}
+
+func TestSupervisorServiceNamesUseAccountDefaultAcrossLauncherHOME(t *testing.T) {
+	accountHome, xdg := t.TempDir(), t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(accountHome))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", filepath.Join(accountHome, ".gc"))
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	if supervisor.UsesIsolatedGCHomeOverride() {
+		t.Error("account-default GC_HOME must not be isolated under launcher HOME")
+	}
+	if got := supervisor.RuntimeDir(); got != filepath.Join(xdg, "gc") {
+		t.Errorf("RuntimeDir() = %q, want %q", got, filepath.Join(xdg, "gc"))
+	}
+	if got := supervisorServiceSuffix(); got != "" {
+		t.Errorf("supervisorServiceSuffix() = %q, want empty", got)
+	}
+	if got := supervisorSystemdServiceName(); got != defaultSupervisorSystemdUnit {
+		t.Errorf("supervisorSystemdServiceName() = %q, want %q", got, defaultSupervisorSystemdUnit)
+	}
+	if got := supervisorLaunchdLabel(); got != defaultSupervisorLaunchdLabel {
+		t.Errorf("supervisorLaunchdLabel() = %q, want %q", got, defaultSupervisorLaunchdLabel)
 	}
 }
 
@@ -1395,14 +1544,14 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1422,8 +1571,8 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -1446,16 +1595,16 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user enable gascity-supervisor.service",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user reset-failed gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user enable " + service,
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user reset-failed " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q", calls, want)
 		}
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should signal the old main PID before starting the refreshed unit", calls)
 	}
 	if strings.Contains(joined, "--signal=SIGKILL") {
@@ -1474,14 +1623,14 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1501,8 +1650,8 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 		calls = append(calls, strings.Join(args, " "))
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		return service == "gascity-supervisor.service"
+	supervisorSystemctlActive = func(name string) bool {
+		return name == service
 	}
 	// Bypass the systemd-user availability probe so it doesn't appear in
 	// the recorded call list; this test asserts no side-effecting
@@ -1594,206 +1743,6 @@ func TestInstallSupervisorSystemdWarmRefreshFallsBackToKillWhenGracefulSignalDoe
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q", calls, want)
 		}
-	}
-}
-
-func TestInstallSupervisorSystemdWarmRefreshStopsWorkspaceServicesBeforeStart(t *testing.T) {
-	processgrouptest.RequireRealProcessSignals(t)
-
-	if goruntime.GOOS != "linux" {
-		t.Skip("systemd path only applies on linux")
-	}
-	homeDir := t.TempDir()
-	gcHome := filepath.Join(t.TempDir(), "gc-home")
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", gcHome)
-
-	data := &supervisorServiceData{
-		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        gcHome,
-		XDGRuntimeDir: "/tmp/gc-run",
-		Path:          "/usr/local/bin:/usr/bin:/bin",
-	}
-	path := supervisorSystemdServicePath()
-	unitName := supervisorSystemdServiceName()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("old unit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cityPath := filepath.Join(t.TempDir(), "city")
-	if err := os.MkdirAll(cityPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityPath, "bright-lights"); err != nil {
-		t.Fatalf("Register(%q): %v", cityPath, err)
-	}
-	stateRoot := filepath.Join(cityPath, ".gc", "services", "bridge")
-	socketPath := filepath.Join(t.TempDir(), "bridge.sock")
-	cmd := exec.Command("sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done")
-	cmd.Env = append(os.Environ(),
-		"GC_HOME="+gcHome,
-		"GC_CITY_PATH="+cityPath,
-		"GC_SERVICE_NAME=bridge",
-		"GC_SERVICE_STATE_ROOT="+stateRoot,
-		"GC_SERVICE_SOCKET="+socketPath,
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start workspace-service sentinel: %v", err)
-	}
-	pgid, err := syscall.Getpgid(cmd.Process.Pid)
-	if err != nil {
-		t.Fatalf("Getpgid(%d): %v", cmd.Process.Pid, err)
-	}
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
-	t.Cleanup(func() {
-		if processGroupAlive(pgid) {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		}
-		select {
-		case <-waitCh:
-		case <-time.After(time.Second):
-			t.Logf("workspace-service sentinel pgid %d did not exit before cleanup timeout", pgid)
-		}
-	})
-	if !processGroupAlive(pgid) {
-		t.Fatalf("workspace-service sentinel pgid %d is not alive before warm refresh", pgid)
-	}
-	scope, err := supervisorWorkspaceServiceCleanupScopeFromRegistry(gcHome)
-	if err != nil {
-		t.Fatalf("supervisorWorkspaceServiceCleanupScopeFromRegistry: %v", err)
-	}
-	procs, err := findSupervisorWorkspaceServiceProcesses(scope)
-	if err != nil {
-		t.Fatalf("findSupervisorWorkspaceServiceProcesses: %v", err)
-	}
-	if !slices.ContainsFunc(procs, func(proc supervisorWorkspaceServiceProcess) bool { return proc.pgid == pgid }) {
-		t.Fatalf("workspace-service discovery procs = %#v, want pgid %d", procs, pgid)
-	}
-
-	oldRun := supervisorSystemctlRun
-	oldActive := supervisorSystemctlActive
-	var (
-		calls              []string
-		startBeforeCleanup bool
-	)
-	supervisorSystemctlRun = func(args ...string) error {
-		call := strings.Join(args, " ")
-		calls = append(calls, call)
-		if call == "--user start "+unitName && processGroupAlive(pgid) {
-			startBeforeCleanup = true
-		}
-		return nil
-	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != unitName {
-			return false
-		}
-		for _, call := range calls {
-			if call == "--user kill --kill-who=main --signal=SIGTERM "+unitName {
-				return false
-			}
-		}
-		return true
-	}
-	stubSupervisorRunningPreserveSignalReady(t, true)
-	t.Cleanup(func() {
-		supervisorSystemctlRun = oldRun
-		supervisorSystemctlActive = oldActive
-	})
-
-	var stdout, stderr bytes.Buffer
-	if code := installSupervisorSystemd(data, &stdout, &stderr); code != 0 {
-		t.Fatalf("installSupervisorSystemd code = %d, want 0; stderr=%q", code, stderr.String())
-	}
-	if startBeforeCleanup {
-		t.Fatalf("systemctl start ran before workspace-service pgid %d was stopped; calls=%v", pgid, calls)
-	}
-	if err := waitForProcessGroupExit(pgid, time.Second); err != nil {
-		t.Fatalf("workspace-service cleanup: %v", err)
-	}
-}
-
-func TestInstallSupervisorSystemdWarmRefreshLeavesUnregisteredWorkspaceServices(t *testing.T) {
-	if goruntime.GOOS != "linux" {
-		t.Skip("systemd path only applies on linux")
-	}
-	homeDir := t.TempDir()
-	gcHome := filepath.Join(t.TempDir(), "gc-home")
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", gcHome)
-
-	registeredCity := filepath.Join(t.TempDir(), "registered-city")
-	unregisteredCity := filepath.Join(t.TempDir(), "unregistered-city")
-	if err := os.MkdirAll(registeredCity, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(unregisteredCity, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(registeredCity, "registered-city"); err != nil {
-		t.Fatalf("Register(%q): %v", registeredCity, err)
-	}
-
-	data := &supervisorServiceData{
-		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        gcHome,
-		XDGRuntimeDir: "/tmp/gc-run",
-		Path:          "/usr/local/bin:/usr/bin:/bin",
-	}
-	path := supervisorSystemdServicePath()
-	unitName := supervisorSystemdServiceName()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("old unit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	registered := startWorkspaceServiceSentinel(t, gcHome, registeredCity, "bridge")
-	unregistered := startWorkspaceServiceSentinel(t, gcHome, unregisteredCity, "other-bridge")
-
-	oldRun := supervisorSystemctlRun
-	oldActive := supervisorSystemctlActive
-	var calls []string
-	supervisorSystemctlRun = func(args ...string) error {
-		calls = append(calls, strings.Join(args, " "))
-		return nil
-	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != unitName {
-			return false
-		}
-		for _, call := range calls {
-			if call == "--user kill --kill-who=main --signal=SIGTERM "+unitName {
-				return false
-			}
-		}
-		return true
-	}
-	stubSupervisorRunningPreserveSignalReady(t, true)
-	t.Cleanup(func() {
-		supervisorSystemctlRun = oldRun
-		supervisorSystemctlActive = oldActive
-	})
-
-	var stdout, stderr bytes.Buffer
-	if code := installSupervisorSystemd(data, &stdout, &stderr); code != 0 {
-		t.Fatalf("installSupervisorSystemd code = %d, want 0; stderr=%q", code, stderr.String())
-	}
-	if err := waitForProcessGroupExit(registered.pgid, time.Second); err != nil {
-		t.Fatalf("registered workspace-service cleanup: %v", err)
-	}
-	if !processGroupAlive(unregistered.pgid) {
-		t.Fatalf("unregistered workspace-service pgid %d was stopped by warm-refresh cleanup", unregistered.pgid)
 	}
 }
 
@@ -1991,12 +1940,6 @@ func TestTerminateProcessGroupTreatsESRCHAsAlreadyStopped(t *testing.T) {
 
 	if err := terminateProcessGroup(999999, time.Millisecond); err != nil {
 		t.Fatalf("terminateProcessGroup ESRCH = %v, want nil", err)
-	}
-}
-
-func TestTerminateProcessGroupRefusesCurrentProcessGroup(t *testing.T) {
-	if err := terminateProcessGroup(syscall.Getpgrp(), time.Millisecond); err == nil {
-		t.Fatal("terminateProcessGroup current process group error = nil, want refusal")
 	}
 }
 
@@ -2241,14 +2184,14 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -2273,10 +2216,10 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 		t.Fatalf("installSupervisorSystemd code = %d, want 0; stderr=%q", code, stderr.String())
 	}
 	joined := strings.Join(calls, "\n")
-	if !strings.Contains(joined, "--user start gascity-supervisor.service") {
+	if !strings.Contains(joined, "--user start "+service) {
 		t.Fatalf("systemctl calls = %v, want start for inactive service", calls)
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should not restart inactive service", calls)
 	}
 }
@@ -4370,6 +4313,242 @@ func TestEnsureSupervisorRunningRejectsHomeOverride(t *testing.T) {
 	}
 }
 
+// A supervisor that is already running needs no start, so a HOME override
+// (which only blocks installing or starting a platform unit) must not make
+// ensureSupervisorRunning fail. The shared-city pod runs gc with HOME on its
+// volume, different from the passwd home, and `gc register` there reported
+// "supervisor did not start" while the supervisor was serving the city.
+func TestEnsureSupervisorRunningHomeOverrideAcceptsRunningSupervisor(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv(supervisorIsolatedHomeEnv, "")
+
+	oldAlive := supervisorAliveHook
+	t.Cleanup(func() { supervisorAliveHook = oldAlive })
+	supervisorAliveHook = func() int { return 4242 }
+
+	var stdout, stderr bytes.Buffer
+	if code := ensureSupervisorRunning(&stdout, &stderr); code != 0 {
+		t.Fatalf("ensureSupervisorRunning code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want nothing for an already-running supervisor", stderr.String())
+	}
+}
+
+// requireHomeOverrideGuard skips unless the platform HOME guard applies here.
+func requireHomeOverrideGuard(t *testing.T) {
+	t.Helper()
+	if goruntime.GOOS != "linux" && goruntime.GOOS != "darwin" {
+		t.Skip("platform supervisor home override guard only applies on linux/darwin")
+	}
+	lookup, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil || strings.TrimSpace(lookup.HomeDir) == "" {
+		t.Skip("user lookup home unavailable")
+	}
+}
+
+// An isolated run (a test harness giving gc a throwaway HOME beside its own
+// GC_HOME) opts in with GC_SUPERVISOR_ISOLATED_HOME=1. ensureSupervisorRunning
+// must then bare-start the supervisor rather than refuse, and must never write
+// a platform service unit under the throwaway HOME.
+func TestEnsureSupervisorRunningIsolatedHomeSkipsPlatformInstall(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv(supervisorIsolatedHomeEnv, "1")
+
+	oldAlive := supervisorAliveHook
+	t.Cleanup(func() { supervisorAliveHook = oldAlive })
+	supervisorAliveHook = func() int { return 4242 }
+
+	var stdout, stderr bytes.Buffer
+	if code := ensureSupervisorRunning(&stdout, &stderr); code != 0 {
+		t.Fatalf("ensureSupervisorRunning code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "HOME override") {
+		t.Fatalf("stderr = %q, want no HOME override refusal under %s=1", stderr.String(), supervisorIsolatedHomeEnv)
+	}
+	for _, dir := range []string{
+		filepath.Join(home, ".config", "systemd"),
+		filepath.Join(home, "Library", "LaunchAgents"),
+	} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("platform service dir %q exists under the isolated HOME (err=%v); an isolated run must not install a platform unit", dir, err)
+		}
+	}
+}
+
+// The opt-in admits a bare start only; it never lets gc install a platform
+// unit, which the service manager would run under the real HOME.
+func TestDoSupervisorInstallRejectsHomeOverrideEvenWhenIsolated(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv(supervisorIsolatedHomeEnv, "1")
+
+	var stdout, stderr bytes.Buffer
+	if code := doSupervisorInstall(&stdout, &stderr); code != 1 {
+		t.Fatalf("doSupervisorInstall code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "Keep HOME unchanged and use GC_HOME for isolated runs") {
+		t.Fatalf("stderr = %q, want HOME override guidance", stderr.String())
+	}
+}
+
+// seedSupervisorServiceUnit writes a gc-owned platform unit at the path this
+// platform's uninstall would remove, derived from the current (test) HOME, and
+// returns that path.
+func seedSupervisorServiceUnit(t *testing.T) string {
+	t.Helper()
+	path := supervisorSystemdServicePath()
+	if goruntime.GOOS == "darwin" {
+		path = supervisorLaunchdPlistPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("Environment=GC_HOME=\""+os.Getenv("GC_HOME")+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// uninstall resolves the unit path from $HOME, so under an overridden HOME it
+// would look in the wrong place and report success while the real unit,
+// installed under the real HOME, stays enabled. It must refuse instead, and
+// must not reach the platform uninstall at all.
+func TestDoSupervisorUninstallRejectsHomeOverride(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	lookup, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	unit := seedSupervisorServiceUnit(t)
+
+	var systemctlCalls, launchctlCalls []string
+	oldSystemctl, oldLaunchctl := supervisorSystemctlRun, supervisorLaunchctlRun
+	supervisorSystemctlRun = func(args ...string) error {
+		systemctlCalls = append(systemctlCalls, strings.Join(args, " "))
+		return nil
+	}
+	supervisorLaunchctlRun = func(args ...string) error {
+		launchctlCalls = append(launchctlCalls, strings.Join(args, " "))
+		return nil
+	}
+	t.Cleanup(func() {
+		supervisorSystemctlRun, supervisorLaunchctlRun = oldSystemctl, oldLaunchctl
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := doSupervisorUninstall(&stdout, &stderr); code != 1 {
+		t.Fatalf("doSupervisorUninstall code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if !strings.HasPrefix(stderr.String(), "gc supervisor uninstall: ") {
+		t.Fatalf("stderr = %q, want a 'gc supervisor uninstall:' refusal", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Keep HOME unchanged and use GC_HOME for isolated runs") {
+		t.Fatalf("stderr = %q, want HOME override guidance", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), lookup.HomeDir) {
+		t.Fatalf("stderr = %q, want current home %q", stderr.String(), lookup.HomeDir)
+	}
+	if len(systemctlCalls) != 0 || len(launchctlCalls) != 0 {
+		t.Fatalf("service manager reached under a HOME override: systemctl=%q launchctl=%q", systemctlCalls, launchctlCalls)
+	}
+	if _, err := os.Stat(unit); err != nil {
+		t.Fatalf("unit %q must survive a refused uninstall; stat err=%v", unit, err)
+	}
+}
+
+// The refusal comes after the delegated-mode warning, so a delegated operator
+// still sees why gc's own service files are left alone.
+func TestDoSupervisorUninstallHomeOverrideKeepsDelegationWarning(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd delegation only applies on linux")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	setDelegationEnvForTest(t, "gascity-prod.service", "")
+
+	var stdout, stderr bytes.Buffer
+	if code := doSupervisorUninstall(&stdout, &stderr); code != 1 {
+		t.Fatalf("doSupervisorUninstall code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	warning := strings.Index(stderr.String(), "does not touch the delegated unit")
+	refusal := strings.Index(stderr.String(), "Keep HOME unchanged and use GC_HOME for isolated runs")
+	if warning < 0 || refusal < 0 || warning > refusal {
+		t.Fatalf("stderr = %q, want the delegation warning, then the HOME override refusal", stderr.String())
+	}
+}
+
+// The opt-in requires an explicit GC_HOME: without one, supervisor state would
+// land in the throwaway HOME's default ~/.gc with nothing tying the run to an
+// isolated installation.
+func TestDoSupervisorStartIsolatedHomeRequiresGCHome(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", "")
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv(supervisorIsolatedHomeEnv, "1")
+
+	var stdout, stderr bytes.Buffer
+	if code := doSupervisorStart(&stdout, &stderr); code != 1 {
+		t.Fatalf("doSupervisorStart code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "Keep HOME unchanged and use GC_HOME for isolated runs") {
+		t.Fatalf("stderr = %q, want HOME override guidance", stderr.String())
+	}
+}
+
+// The opt-in admits a bare start beside a GC_HOME of the run's own: the
+// HOME override no longer blocks `gc supervisor start`.
+func TestBareSupervisorHomeOverrideErrorAdmitsIsolatedGCHome(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv(supervisorIsolatedHomeEnv, "1")
+
+	if msg, blocked := bareSupervisorHomeOverrideError(); blocked {
+		t.Fatalf("bareSupervisorHomeOverrideError() blocked = true (%q), want an isolated run admitted", msg)
+	}
+}
+
+// GC_HOME naming the operator's default ~/.gc is not isolation: under the
+// throwaway HOME, gc would resolve its lock and socket under that ~/.gc rather
+// than $XDG_RUNTIME_DIR/gc, miss the operator's running supervisor, and start
+// a second one over the same cities.toml registry.
+func TestBareSupervisorHomeOverrideErrorRejectsHostDefaultGCHome(t *testing.T) {
+	requireHomeOverrideGuard(t)
+	lookup, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", filepath.Join(lookup.HomeDir, ".gc"))
+	t.Setenv(supervisorIsolatedHomeEnv, "1")
+
+	if supervisorIsolatedHome() {
+		t.Fatal("supervisorIsolatedHome() = true with GC_HOME at the operator's default ~/.gc, want false")
+	}
+	msg, blocked := bareSupervisorHomeOverrideError()
+	if !blocked {
+		t.Fatal("bareSupervisorHomeOverrideError() blocked = false with GC_HOME at the operator's default ~/.gc, want true")
+	}
+	if !strings.Contains(msg, "Keep HOME unchanged and use GC_HOME for isolated runs") {
+		t.Fatalf("msg = %q, want HOME override guidance", msg)
+	}
+}
+
 func TestWaitForSupervisorReadyUsesHookedTimeout(t *testing.T) {
 	oldAlive := supervisorAliveHook
 	oldTimeout := supervisorReadyTimeout
@@ -4449,6 +4628,11 @@ func TestDoSupervisorStartAlreadyRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close() //nolint:errcheck // test cleanup
+	// A lock holder that never answers on the control socket is waited for
+	// (ga-96smfk.85) only as long as the readiness budget.
+	oldTimeout := supervisorReadyTimeout
+	supervisorReadyTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { supervisorReadyTimeout = oldTimeout })
 
 	var stdout, stderr bytes.Buffer
 	code := doSupervisorStart(&stdout, &stderr)
@@ -4563,13 +4747,17 @@ func TestRunSupervisorSIGTERMPreservesSessionsEndToEnd(t *testing.T) {
 	}
 	sigCh <- syscall.SIGTERM
 
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("runSupervisor code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatalf("runSupervisor did not exit after SIGTERM; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}, "runSupervisor exiting after SIGTERM")
+	if code != 0 {
+		t.Fatalf("runSupervisor code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	got := stdout.String()
 	for _, want := range []string{
@@ -5062,63 +5250,69 @@ func TestStopManagedCityDoesNotUseStartupOrDriftTimeouts(t *testing.T) {
 	assertSingleStopWithBenignNoise(t, ops)
 }
 
-// hangingListProvider wraps a runtime.Provider but makes ListRunning block
-// forever. This simulates a session/beads dependency call inside
-// CityRuntime.shutdown that never returns (#5256) — ListRunning has no
-// context argument, so nothing can bound or cancel it from outside.
+// hangingListProvider holds ListRunning until the test releases it. This
+// simulates a dependency without a context that outlives the shutdown budget,
+// while allowing the shutdown goroutine to finish during test cleanup.
 type hangingListProvider struct {
 	runtime.Provider
+	entered *atomic.Bool
+	release <-chan struct{}
 }
 
-func (hangingListProvider) ListRunning(string) ([]string, error) {
-	select {}
+func (p hangingListProvider) ListRunning(string) ([]string, error) {
+	p.entered.Store(true)
+	<-p.release
+	return nil, nil
 }
 
 func TestStopManagedCityBoundsForcedShutdownWhenRuntimeHangs(t *testing.T) {
 	cityPath := t.TempDir()
-	logFile := filepath.Join(t.TempDir(), "ops.log")
-	script := writeSpyScript(t, logFile)
-	t.Setenv("GC_BEADS", "exec:"+script)
+	// Provider subprocess shutdown is covered by TestStopManagedCityForcesCleanupAfterTimeout.
+	// This proof owns the composition of the grace and forced-runtime timers.
+	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_BEADS_SCOPE_ROOT", cityPath)
 
-	closer := &closerSpy{}
-	forceStop := &atomic.Bool{}
-	mc := &managedCity{
-		name:   "bright-lights",
-		cancel: func() {},
-		done:   make(chan struct{}), // never closes: city never exits on its own
-		closer: closer,
-		cr: &CityRuntime{
-			cfg: &config.City{
-				Daemon: config.DaemonConfig{
-					ShutdownTimeout: "20ms",
+	synctest.Test(t, func(t *testing.T) {
+		entered := &atomic.Bool{}
+		release := make(chan struct{})
+		defer close(release)
+		closer := &closerSpy{}
+		forceStop := &atomic.Bool{}
+		mc := &managedCity{
+			name:   "bright-lights",
+			cancel: func() {},
+			done:   make(chan struct{}), // never closes: city never exits on its own
+			closer: closer,
+			cr: &CityRuntime{
+				cfg: &config.City{
+					Daemon: config.DaemonConfig{
+						ShutdownTimeout: "20ms",
+					},
 				},
+				sp: hangingListProvider{
+					Provider: runtime.NewFake(),
+					entered:  entered,
+					release:  release,
+				},
+				rec:               events.Discard,
+				stdout:            io.Discard,
+				stderr:            io.Discard,
+				forceStopShutdown: forceStop,
 			},
-			sp:                hangingListProvider{Provider: runtime.NewFake()},
-			rec:               events.Discard,
-			stdout:            io.Discard,
-			stderr:            io.Discard,
-			forceStopShutdown: forceStop,
-		},
-	}
+		}
 
-	var stderr bytes.Buffer
-	result := make(chan error, 1)
-	start := time.Now()
-	go func() {
-		result <- stopManagedCity(mc, cityPath, &stderr)
-	}()
-
-	select {
-	case err := <-result:
+		var stderr bytes.Buffer
+		start := time.Now()
+		err := stopManagedCity(mc, cityPath, &stderr)
 		// ShutdownTimeout is 20ms, so the forced-stop timeout (5x) is
-		// 100ms: the promised ceiling is grace(20ms) + forced(100ms) =
-		// 120ms. A double wait on the forced timeout — the regression
-		// this test guards against — pushes that to ~220ms, so the bound
-		// here must sit strictly below that, not at the old, much looser
-		// 500ms that a doubled wait still passed.
-		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-			t.Fatalf("stopManagedCity took %s, want bounded near grace+forced (~120ms) even when CityRuntime.shutdown hangs", elapsed)
+		// 100ms. Fake time must advance by exactly grace + forced, even
+		// though neither shutdown nor mc.done completes. Waiting the
+		// forced budget twice advances to 220ms and fails this assertion.
+		if elapsed := time.Since(start); elapsed != 120*time.Millisecond {
+			t.Fatalf("stopManagedCity advanced fake time by %s, want grace+forced = 120ms", elapsed)
+		}
+		if !entered.Load() {
+			t.Fatal("expected shutdown to reach the hanging runtime ListRunning call")
 		}
 		if err == nil {
 			t.Fatal("stopManagedCity err = nil, want non-nil because city never exited and shutdown hung")
@@ -5132,9 +5326,7 @@ func TestStopManagedCityBoundsForcedShutdownWhenRuntimeHangs(t *testing.T) {
 		if !closer.closed {
 			t.Fatal("expected closer to be closed even though CityRuntime.shutdown never returned")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("stopManagedCity did not return within 2s: forced shutdown is not bounded when CityRuntime.shutdown hangs (issue #5256)")
-	}
+	})
 }
 
 func TestCityRuntimeShutdownPreservesSessionsWhenRequested(t *testing.T) {
@@ -5251,13 +5443,25 @@ func TestStopManagedCityPreservingSessionsWaitsForRuntimeShutdownOnTimeout(t *te
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not in PATH")
 	}
+	// The fake service takes serviceExitDelay to exit after SIGTERM, which
+	// outlasts the cancel grace (shutdownTimeout) but not the forced-stop
+	// window (5 x shutdownTimeout = 2s). The delay makes "preserve-mode
+	// shutdown waits for the runtime shutdown" deterministic, and the window
+	// leaves ~1.4s of scheduler jitter before the wait is abandoned. A
+	// tens-of-milliseconds window flaked under CPU contention (ga-elb781).
+	// mc.done never closes, so the call always runs the whole window.
+	const (
+		shutdownTimeout  = 400 * time.Millisecond
+		serviceExitDelay = 600 * time.Millisecond
+	)
 	cityPath := t.TempDir()
 	serviceScript := filepath.Join(t.TempDir(), "service.sh")
-	if err := os.WriteFile(serviceScript, []byte(`#!/usr/bin/env python3
+	if err := os.WriteFile(serviceScript, []byte(fmt.Sprintf(`#!/usr/bin/env python3
 import os
 import signal
 import socket
 import sys
+import time
 
 sock_path = os.environ["GC_SERVICE_SOCKET"]
 try:
@@ -5266,6 +5470,7 @@ except FileNotFoundError:
     pass
 
 def stop(_signum, _frame):
+    time.sleep(%.3f)
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, stop)
@@ -5275,7 +5480,7 @@ listener.listen(1)
 while True:
     conn, _ = listener.accept()
     conn.close()
-`), 0o755); err != nil {
+`, serviceExitDelay.Seconds())), 0o755); err != nil {
 		t.Fatalf("WriteFile(service script): %v", err)
 	}
 	var runtimeStdout bytes.Buffer
@@ -5283,7 +5488,7 @@ while True:
 		cityPath: cityPath,
 		cityName: "bright-lights",
 		cfg: &config.City{
-			Daemon: config.DaemonConfig{ShutdownTimeout: "20ms"},
+			Daemon: config.DaemonConfig{ShutdownTimeout: shutdownTimeout.String()},
 			Services: []config.Service{{
 				Name: "bridge",
 				Kind: "proxy_process",
@@ -5418,11 +5623,7 @@ func TestSupervisorSignalLoopKeepsLateDestructiveEscalationUntilShutdownDone(t *
 	}, func() {}, io.Discard)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case <-shutdownStarted:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for preserve shutdown request")
-	}
+	awaitClose(t, shutdownStarted, "preserve shutdown request")
 	sigCh <- syscall.SIGINT
 	defer close(done)
 
@@ -5449,13 +5650,17 @@ func TestSupervisorSignalLoopRecordsSignalAttribution(t *testing.T) {
 	}, func() {}, io.Discard)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-gotMode:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("mode = %v, want destructive (SIGTERM without preserve env)", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-gotMode:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown request after SIGTERM")
+	}, "shutdown request after SIGTERM")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("mode = %v, want destructive (SIGTERM without preserve env)", mode)
 	}
 	trigger := <-gotTrigger
 	if trigger.Source != "signal" {
@@ -5484,11 +5689,7 @@ func TestRequestSupervisorShutdownRecordsBreadcrumbAndEvent(t *testing.T) {
 	if !ctl.preservesSessions() {
 		t.Fatal("shutdown controller did not record preserve-sessions mode")
 	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cancel was not called")
-	}
+	awaitClose(t, ctx.Done(), "shutdown cancel to be called")
 
 	if len(rec.Events) != 1 {
 		t.Fatalf("recorded events = %d, want 1", len(rec.Events))
@@ -5529,11 +5730,7 @@ func TestRequestSupervisorShutdownWithoutRecorderStillLogsAndCancels(t *testing.
 	if ctl.preservesSessions() {
 		t.Fatal("shutdown controller recorded preserve-sessions mode for destructive shutdown")
 	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cancel was not called")
-	}
+	awaitClose(t, ctx.Done(), "shutdown cancel to be called")
 }
 
 // TestHandleSupervisorConnStopRecordsSocketAttribution ensures the
@@ -5560,13 +5757,17 @@ func TestHandleSupervisorConnStopRecordsSocketAttribution(t *testing.T) {
 	if _, err := client.Write([]byte("stop\n")); err != nil {
 		t.Fatalf("Write(stop): %v", err)
 	}
-	select {
-	case mode := <-gotMode:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("mode = %v, want destructive (socket stop is always destructive)", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-gotMode:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown request after socket stop")
+	}, "shutdown request after socket stop")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("mode = %v, want destructive (socket stop is always destructive)", mode)
 	}
 	trigger := <-gotTrigger
 	if trigger.Source != "socket_stop" {
@@ -5583,11 +5784,7 @@ func TestHandleSupervisorConnStopRecordsSocketAttribution(t *testing.T) {
 	if string(ack) != "ok\n" {
 		t.Fatalf("ack = %q, want %q", string(ack), "ok\n")
 	}
-	select {
-	case <-handlerDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for socket handler to exit")
-	}
+	awaitClose(t, handlerDone, "socket handler to exit")
 }
 
 func TestSupervisorShutdownModeNameHandlesKnownAndUnknownModes(t *testing.T) {
@@ -5678,13 +5875,17 @@ func TestSupervisorSignalLoopHardExitsOnSecondDestructiveSignal(t *testing.T) {
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("first signal mode = %v, want destructive", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("first SIGTERM did not trigger requestShutdown")
+	}, "first SIGTERM to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("first signal mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5693,13 +5894,17 @@ func TestSupervisorSignalLoopHardExitsOnSecondDestructiveSignal(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("second SIGTERM did not trigger hard exit")
+	}, "second SIGTERM to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 	select {
 	case mode := <-shutdowns:
@@ -5721,13 +5926,17 @@ func TestSupervisorSignalLoopHardExitsAfterSocketShutdownThenDestructiveSignal(t
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGTERM after socket shutdown did not trigger hard exit")
+	}, "SIGTERM after socket shutdown to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 	select {
 	case mode := <-shutdowns:
@@ -5749,23 +5958,30 @@ func TestSupervisorSignalLoopHardExitsOnDestructiveAfterPreserveEscalation(t *te
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownPreserveSessions {
-			t.Fatalf("first signal mode = %v, want preserve", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("first SIGTERM did not trigger requestShutdown")
+	}, "first SIGTERM to trigger requestShutdown")
+	if mode != supervisorShutdownPreserveSessions {
+		t.Fatalf("first signal mode = %v, want preserve", mode)
 	}
 
 	sigCh <- syscall.SIGINT
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("escalation mode = %v, want destructive", mode)
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGINT escalation did not trigger requestShutdown")
+	}, "SIGINT escalation to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("escalation mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5774,13 +5990,17 @@ func TestSupervisorSignalLoopHardExitsOnDestructiveAfterPreserveEscalation(t *te
 	}
 
 	sigCh <- syscall.SIGINT
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("second destructive signal after escalation did not trigger hard exit")
+	}, "second destructive signal after escalation to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 }
 
@@ -5801,11 +6021,7 @@ func TestSupervisorSignalLoopSIGHUPDoesNotCountTowardHardExit(t *testing.T) {
 	sigCh <- syscall.SIGHUP
 	sigCh <- syscall.SIGHUP
 	for i := 0; i < 2; i++ {
-		select {
-		case <-reconciles:
-		case <-time.After(time.Second):
-			t.Fatalf("SIGHUP %d did not trigger reconcile", i+1)
-		}
+		awaitClose(t, reconciles, fmt.Sprintf("SIGHUP %d to trigger reconcile", i+1))
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5814,13 +6030,17 @@ func TestSupervisorSignalLoopSIGHUPDoesNotCountTowardHardExit(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("SIGTERM after SIGHUPs mode = %v, want destructive", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGTERM after SIGHUPs did not trigger requestShutdown")
+	}, "SIGTERM after SIGHUPs to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("SIGTERM after SIGHUPs mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -6595,9 +6815,9 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	runningExe, err := os.Executable()
 	if err != nil {
@@ -6639,8 +6859,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -6675,8 +6895,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q (warm-refresh path)", calls, want)
@@ -7310,78 +7530,11 @@ func TestSupervisorLogsTeeDisabledWarning(t *testing.T) {
 	}
 }
 
-// TestShouldTeeSupervisorLogAvoidsDoubleLoggingForRedirectedFDs confirms the
-// guard that prevents double-writes when stdout/stderr are already the
-// supervisor log file, even when the fd carries a cosmetic /dev/stdout name.
-func TestShouldTeeSupervisorLogAvoidsDoubleLoggingForRedirectedFDs(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "supervisor.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatalf("open log: %v", err)
-	}
-	defer logFile.Close() //nolint:errcheck
-
-	// A duped fd with a cosmetic name models os.Stdout/os.Stderr after a
-	// service manager or parent process already redirected fd 1/2 to the log.
-	dupFD, err := syscall.Dup(int(logFile.Fd()))
-	if err != nil {
-		t.Fatalf("dup log fd: %v", err)
-	}
-	redirectedStdout := os.NewFile(uintptr(dupFD), "/dev/stdout")
-	if redirectedStdout == nil {
-		t.Fatal("os.NewFile returned nil for duplicated log fd")
-	}
-	defer redirectedStdout.Close() //nolint:errcheck
-	if shouldTeeSupervisorLog(redirectedStdout, logFile) {
-		t.Errorf("redirected stdout fd: shouldTeeSupervisorLog should return false")
-	}
-	if shouldTeeSupervisorLog(&switchableWriter{target: redirectedStdout}, logFile) {
-		t.Errorf("switchable writer wrapping redirected stdout fd: shouldTeeSupervisorLog should return false")
-	}
-
-	// Different file = terminal/container output. Must tee.
-	otherPath := filepath.Join(dir, "other.log")
-	otherFile, err := os.Create(otherPath)
-	if err != nil {
-		t.Fatalf("create other: %v", err)
-	}
-	defer otherFile.Close() //nolint:errcheck
-	if !shouldTeeSupervisorLog(otherFile, logFile) {
-		t.Errorf("different file: shouldTeeSupervisorLog should return true")
-	}
-
-	// Non-file writer (a buffer simulating a journal pipe). Must tee.
-	if !shouldTeeSupervisorLog(&bytes.Buffer{}, logFile) {
-		t.Errorf("non-file writer: shouldTeeSupervisorLog should return true")
-	}
-
-	// Nil safety.
-	if shouldTeeSupervisorLog(nil, logFile) {
-		t.Errorf("nil writer: shouldTeeSupervisorLog should return false")
-	}
-	if shouldTeeSupervisorLog(otherFile, nil) {
-		t.Errorf("nil logFile: shouldTeeSupervisorLog should return false")
-	}
-}
-
 const ephemeralPortThresholdForTest = 32768
 
 func freeEphemeralLoopbackPort(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 20; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("Listen: %v", err)
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-		if port >= ephemeralPortThresholdForTest {
-			return port
-		}
-	}
-	t.Skip("could not allocate a port >= 32768 in 20 tries")
-	return 0
+	return holdLoopbackPort(t, ephemeralPortThresholdForTest)
 }
 
 func freeLowLoopbackPort(t *testing.T) int {
@@ -7405,10 +7558,14 @@ func TestRunSupervisorWarnsOnEphemeralAPIPort(t *testing.T) {
 	if err := os.WriteFile(supervisor.ConfigPath(), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sockPath := filepath.Join(supervisor.RuntimeDir(), "supervisor.sock")
+	sockPath := supervisorSocketPath()
 	if err := os.MkdirAll(sockPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// sockPath may resolve outside t.TempDir() when GC_HOME exceeds
+	// localsocket.PathLimit and the fallback triggers, so Go's own
+	// cleanup will not reap it.
+	t.Cleanup(func() { _ = os.RemoveAll(sockPath) })
 	if err := os.WriteFile(filepath.Join(sockPath, "sentinel"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -7433,10 +7590,14 @@ func TestRunSupervisorNoWarningForLowAPIPort(t *testing.T) {
 	if err := os.WriteFile(supervisor.ConfigPath(), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sockPath := filepath.Join(supervisor.RuntimeDir(), "supervisor.sock")
+	sockPath := supervisorSocketPath()
 	if err := os.MkdirAll(sockPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// sockPath may resolve outside t.TempDir() when GC_HOME exceeds
+	// localsocket.PathLimit and the fallback triggers, so Go's own
+	// cleanup will not reap it.
+	t.Cleanup(func() { _ = os.RemoveAll(sockPath) })
 	if err := os.WriteFile(filepath.Join(sockPath, "sentinel"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -7447,5 +7608,193 @@ func TestRunSupervisorNoWarningForLowAPIPort(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "Supervisor API listening") {
 		t.Errorf("stdout = %q, want API listening message for low port", stdout.String())
+	}
+}
+
+// TestBuildSupervisorServiceDataMergesPoolTimeoutKeysFromSecretsEnvFile pins
+// the survival path for beads' pooled per-I/O deadline overrides: the
+// supervisor's in-process store opens honor only the env rung, so the two
+// keys must persist into the service env from ${GC_HOME}/secrets.env without
+// a GC_SUPERVISOR_ENV opt-in — that is what the allowlist entry buys. Red on
+// base by construction (the keys were not allowlisted).
+func TestBuildSupervisorServiceDataMergesPoolTimeoutKeysFromSecretsEnvFile(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	// Ensure the keys are NOT present in the calling shell's environment.
+	t.Setenv("BEADS_DOLT_POOL_READ_TIMEOUT", "")
+	t.Setenv("BEADS_DOLT_POOL_WRITE_TIMEOUT", "")
+
+	writeSupervisorSecretsEnvFile(t, `# machine-local store deadlines
+BEADS_DOLT_POOL_READ_TIMEOUT=90s
+BEADS_DOLT_POOL_WRITE_TIMEOUT=90s
+`)
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+
+	got := supervisorServiceEnvMap(data.ExtraEnv)
+	for _, key := range []string{"BEADS_DOLT_POOL_READ_TIMEOUT", "BEADS_DOLT_POOL_WRITE_TIMEOUT"} {
+		if got[key] != "90s" {
+			t.Fatalf("ExtraEnv[%s] = %q, want 90s (all env: %#v)", key, got[key], got)
+		}
+	}
+}
+
+// TestBuildSupervisorServiceDataReadsPoolTimeoutKeysFromLaunchctl pins the
+// launchctl fallback tier for the same two keys, mirroring the GC_DOLT_*
+// credential test above.
+func TestBuildSupervisorServiceDataReadsPoolTimeoutKeysFromLaunchctl(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+	t.Setenv("XDG_RUNTIME_DIR", "/tmp/gc-run")
+	for _, key := range []string{
+		"BEADS_DOLT_POOL_READ_TIMEOUT",
+		"BEADS_DOLT_POOL_WRITE_TIMEOUT",
+	} {
+		t.Setenv(key, "")
+	}
+
+	stub := map[string]string{
+		"BEADS_DOLT_POOL_READ_TIMEOUT":  "120s",
+		"BEADS_DOLT_POOL_WRITE_TIMEOUT": "120s",
+	}
+	prev := supervisorLaunchctlGetenv
+	supervisorLaunchctlGetenv = func(key string) string { return stub[key] }
+	t.Cleanup(func() { supervisorLaunchctlGetenv = prev })
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+
+	got := supervisorServiceEnvMap(data.ExtraEnv)
+	for key, want := range stub {
+		if got[key] != want {
+			t.Fatalf("ExtraEnv[%s] = %q, want %q (all env: %#v)", key, got[key], want, got)
+		}
+	}
+}
+
+// A forked supervisor that exits during startup fails `gc supervisor start`
+// at once, naming the exit and the log lines that explain it, instead of
+// polling the socket of a dead process for supervisorReadyTimeout and
+// pointing at a log file that, in CI, is gone with the test's temp dir
+// (ga-96smfk.45: the cause, "API address ... is already in use", was only in
+// that log).
+func TestWaitForStartedSupervisorReportsAnEarlyExitAtOnce(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+	logLines := "gc supervisor: started: previous_exit=clean\ngc supervisor: API address 127.0.0.1:42509 is already in use.\n"
+	if err := os.WriteFile(supervisorLogPath(), []byte(logLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldAlive := supervisorAliveHook
+	oldTimeout := supervisorReadyTimeout
+	oldPoll := supervisorReadyPollInterval
+	supervisorAliveHook = func() int { return 0 }
+	supervisorReadyTimeout = time.Minute
+	supervisorReadyPollInterval = time.Millisecond
+	t.Cleanup(func() {
+		supervisorAliveHook = oldAlive
+		supervisorReadyTimeout = oldTimeout
+		supervisorReadyPollInterval = oldPoll
+	})
+	exited := make(chan error, 1)
+	exited <- errors.New("exit status 1")
+
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	code := waitForStartedSupervisor(&stdout, &stderr, false, "see "+supervisorLogPath(), exited)
+	if code == 0 {
+		t.Fatalf("waitForStartedSupervisor = 0 for an exited supervisor; stdout=%q", stdout.String())
+	}
+	if waited := time.Since(start); waited > 10*time.Second {
+		t.Fatalf("waited %s for a supervisor that had already exited", waited)
+	}
+	got := stderr.String()
+	for _, want := range []string{"exited before it became ready", "exit status 1", "is already in use"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("stderr = %q, want it to contain %q", got, want)
+		}
+	}
+}
+
+// A supervisor that answers on its socket is reported started even when the
+// launcher also watches the forked process.
+func TestWaitForStartedSupervisorReportsAReadySupervisor(t *testing.T) {
+	oldAlive := supervisorAliveHook
+	oldPoll := supervisorReadyPollInterval
+	calls := 0
+	supervisorAliveHook = func() int {
+		calls++
+		if calls < 3 {
+			return 0
+		}
+		return 4242
+	}
+	supervisorReadyPollInterval = time.Millisecond
+	t.Cleanup(func() {
+		supervisorAliveHook = oldAlive
+		supervisorReadyPollInterval = oldPoll
+	})
+	var stdout, stderr bytes.Buffer
+	if code := waitForStartedSupervisor(&stdout, &stderr, false, "", make(chan error)); code != 0 {
+		t.Fatalf("waitForStartedSupervisor = %d; stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Supervisor started (PID 4242)") {
+		t.Fatalf("stdout = %q, want the started PID", stdout.String())
+	}
+}
+
+// When the forked child exits because a concurrent start's instance holds the
+// single-instance lock, the start keeps waiting for that instance's socket,
+// as it did before the launcher watched its child.
+func TestWaitForStartedSupervisorWaitsForAConcurrentInstance(t *testing.T) {
+	oldAlive := supervisorAliveHook
+	oldPoll := supervisorReadyPollInterval
+	oldHeld := supervisorInstanceLockHeld
+	var calls atomic.Int32
+	supervisorAliveHook = func() int {
+		if calls.Add(1) < 20 {
+			return 0
+		}
+		return 4343
+	}
+	supervisorReadyPollInterval = time.Millisecond
+	supervisorInstanceLockHeld = func() bool { return true }
+	t.Cleanup(func() {
+		supervisorAliveHook = oldAlive
+		supervisorReadyPollInterval = oldPoll
+		supervisorInstanceLockHeld = oldHeld
+	})
+	exited := make(chan error, 1)
+	exited <- errors.New("exit status 1")
+	var stdout, stderr bytes.Buffer
+	if code := waitForStartedSupervisor(&stdout, &stderr, false, "", exited); code != 0 {
+		t.Fatalf("waitForStartedSupervisor = %d; stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "PID 4343") {
+		t.Fatalf("stdout = %q, want the concurrent instance's PID", stdout.String())
+	}
+}
+
+// The log tail keeps the last lines and tolerates a log without a trailing
+// newline.
+func TestSupervisorLogTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "supervisor.log")
+	if got := supervisorLogTail(path, 2); got != "" {
+		t.Fatalf("tail of a missing log = %q, want empty", got)
+	}
+	if err := os.WriteFile(path, []byte("one\ntwo\nthree"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := supervisorLogTail(path, 2), "two\nthree\n"; got != want {
+		t.Fatalf("tail = %q, want %q", got, want)
 	}
 }

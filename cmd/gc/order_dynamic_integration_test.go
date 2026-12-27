@@ -66,18 +66,21 @@ func TestControllerDiscoversAddedCronOrderWithoutRestart(t *testing.T) {
 	var stdout bytes.Buffer
 	done := make(chan struct{})
 	go func() {
-		runController(dir, tomlPath, cfg, configRev, buildFn, nil, sp, nil, nil, nil, nil, events.Discard, nil, &stdout, &stderr)
+		runController(dir, nil, tomlPath, cfg, configRev, buildFn, nil, sp, nil, nil, nil, nil, 0, events.Discard, nil, &stdout, &stderr)
 		close(done)
 	}()
 	t.Cleanup(func() {
 		tryStopController(dir, &bytes.Buffer{})
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(hangBudget):
+			// Best-effort: give up silently rather than fail the test; no
+			// awaitClose/awaitCond substitute preserves that silent-timeout
+			// semantic, so only the literal is upgraded to the shared budget.
 		}
 	})
 	waitForController(t, dir)
-	waitForCondition(t, 5*time.Second, func() bool {
+	waitForCondition(t, hangBudget, func() bool {
 		return reconcileCount.Load() > 0
 	}, "initial reconcile")
 

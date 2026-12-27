@@ -13,8 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // counterMemStore is a MemStore that also implements Counter, so the
@@ -23,6 +21,21 @@ import (
 // behavior for a Counter-capable backing such as the production BdStore).
 type counterMemStore struct {
 	*MemStore
+}
+
+// unprojectedMemStore is a MemStore that offers its cache no ready projection,
+// the backing shape these cache-mechanics tests were written against: the rows
+// keep whatever IsBlocked the test stored, and readiness derives from deps.
+type unprojectedMemStore struct {
+	*MemStore
+}
+
+func (unprojectedMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
+func (counterMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
 }
 
 func (s counterMemStore) Count(_ context.Context, query ListQuery, excludeTypes ...string) (int, error) {
@@ -54,7 +67,7 @@ func (s counterMemStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	workOutcomeByID := make(map[string]string, len(all))
 	for _, b := range all {
 		statusByID[b.ID] = b.Status
-		workOutcomeByID[b.ID] = b.Metadata[beadmeta.WorkOutcomeMetadataKey]
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 	}
 	now := time.Now().UTC()
 	var result []Bead
@@ -766,6 +779,12 @@ type depStrippingStore struct {
 	*MemStore
 }
 
+// enrichReadyProjectionForCache declines to project: the shim models a backing
+// whose rows carry neither edges nor a ready verdict.
+func (depStrippingStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
 func stripDepFields(b Bead) Bead {
 	b.Needs = nil
 	b.Dependencies = nil
@@ -823,7 +842,7 @@ func (s depStrippingStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	workOutcomeByID := make(map[string]string, len(all))
 	for _, b := range all {
 		statusByID[b.ID] = b.Status
-		workOutcomeByID[b.ID] = b.Metadata[beadmeta.WorkOutcomeMetadataKey]
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 	}
 	now := time.Now().UTC()
 	var result []Bead

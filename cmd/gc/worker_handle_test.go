@@ -1,16 +1,24 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -79,7 +87,7 @@ STUB_ENV = "present"
 	if err != nil {
 		t.Fatalf("workerHandleForSessionWithConfig: %v", err)
 	}
-	if err := handle.Start(context.Background()); err != nil {
+	if err := handle.Start(context.Background(), testActorIn(t, session.ActorAgent, cityDir)); err != nil {
 		t.Fatalf("handle.Start: %v", err)
 	}
 
@@ -905,7 +913,7 @@ func TestResolveWorkerRuntimeProviderWithConfigMetadataIdentifiesProviderSession
 		Provider: "stored-provider",
 	}
 
-	resolved, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
+	resolved, _, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
 		"session_origin": "manual",
 	})
 	if resolved == nil {
@@ -919,7 +927,7 @@ func TestResolveWorkerRuntimeProviderWithConfigMetadataIdentifiesProviderSession
 		Template: "myrig/worker",
 		Provider: "agent-provider",
 	}
-	resolved, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, legacyAgentInfo, "", map[string]string{
+	resolved, _, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, legacyAgentInfo, "", map[string]string{
 		"session_origin": "manual",
 	})
 	if resolved == nil {
@@ -929,7 +937,7 @@ func TestResolveWorkerRuntimeProviderWithConfigMetadataIdentifiesProviderSession
 		t.Fatalf("legacy agent resolved.Name = %q, want agent-provider", got)
 	}
 
-	resolved, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
+	resolved, _, _ = resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, "", map[string]string{
 		"session_origin": "manual",
 		"agent_name":     "myrig/worker",
 	})
@@ -1224,6 +1232,179 @@ func TestResolvedWorkerRuntimeWithConfigReplaysTemplateOverridesOnResume(t *test
 	}
 }
 
+// A start through a worker handle passes the permission settings in force,
+// however its command was put together: from a stored one, or from the bare
+// command where an option cannot be applied.
+func TestResolvedWorkerRuntimeHoldsCommandToPermissionSettings(t *testing.T) {
+	const (
+		skip     = "--dangerously-skip-permissions"
+		readOnly = "codex --ask-for-approval never --sandbox read-only"
+	)
+	stale := "claude --permission-mode=plan " + skip + " --effort max --settings /tmp/settings.json"
+	staleResume := "codex resume --dangerously-bypass-approvals-and-sandbox {{.SessionKey}}"
+	sandbox := map[string]string{"sandbox": "read-only"}
+	claude := "builtin:claude"
+	for _, tt := range []struct {
+		name              string
+		provider          config.ProviderSpec
+		agent             config.Agent
+		stored, overrides string
+		work              string // the permission options of its last launch's work
+		want              string // "" when the start is refused
+		storedResume      string
+		wantResume        string
+	}{
+		{
+			name:     "resume command stored before the config wrote a sandbox and dropped its own",
+			provider: config.ProviderSpec{Command: "codex", OptionDefaults: sandbox}, stored: "codex", want: readOnly,
+			storedResume: staleResume, wantResume: "codex resume {{.SessionKey}} --ask-for-approval never --sandbox read-only",
+		},
+		{
+			name:     "stored resume command where the options in force bypass too",
+			provider: config.ProviderSpec{Command: "codex"}, stored: "codex", want: "codex --dangerously-bypass-approvals-and-sandbox",
+			storedResume: staleResume, wantResume: staleResume,
+		},
+		{name: "stored before the provider wrote a mode", provider: config.ProviderSpec{Command: "claude", ArgsAppend: []string{"--permission-mode=plan"}}, stored: stale, want: "claude --permission-mode=plan --effort max"},
+		{name: "stored with another mode than the config has now", provider: config.ProviderSpec{Command: "claude", OptionDefaults: map[string]string{"permission_mode": "plan"}}, stored: "claude --permission-mode acceptEdits --effort max --settings /tmp/settings.json", want: "claude --permission-mode plan --effort max"},
+		{name: "stored where the options in force bypass too", provider: config.ProviderSpec{Command: "claude"}, stored: stale, want: stale},
+		{name: "stored without the session's mode", provider: config.ProviderSpec{Command: "claude"}, stored: "claude " + skip + " --effort max", overrides: `{"permission_mode":"plan"}`, want: "claude --permission-mode plan --effort max"},
+		{name: "override for the mode in resume_command", provider: config.ProviderSpec{Command: "claude", ResumeCommand: "claude --resume {{.SessionKey}} --permission-mode=plan"}, stored: "claude", overrides: `{"permission_mode":"unrestricted"}`, want: "claude " + skip + " --effort max"},
+		{name: "override no launch can apply", provider: config.ProviderSpec{Command: "codex", OptionDefaults: sandbox}, stored: "codex", overrides: `{"gone":"x"}`, want: readOnly},
+		{name: "agent option no launch can apply", provider: config.ProviderSpec{Command: "codex"}, agent: config.Agent{OptionDefaults: map[string]string{"sandbox": "read-only", "gone": "x"}}, stored: "codex", want: readOnly},
+		{name: "args with a bypass the agent's mode replaced", provider: config.ProviderSpec{Command: "codex", Args: []string{"--yolo"}}, agent: config.Agent{OptionDefaults: map[string]string{"permission_mode": "suggest"}}, stored: "codex", overrides: `{"gone":"x"}`, want: "codex --ask-for-approval on-request --sandbox read-only"},
+		{name: "override against a written sandbox", provider: config.ProviderSpec{Command: "codex", OptionDefaults: sandbox}, stored: "codex", overrides: `{"permission_mode":"unrestricted"}`},
+		{
+			name:     "options the last launch took from its work",
+			provider: config.ProviderSpec{Command: "codex", ResumeCommand: "codex resume {{.SessionKey}}"}, stored: "codex", work: `{"sandbox":"read-only"}`, want: readOnly,
+			storedResume: staleResume, wantResume: "codex resume --ask-for-approval never --sandbox read-only {{.SessionKey}}",
+		},
+		{name: "the same over a stored bypass", provider: config.ProviderSpec{Command: "claude"}, stored: stale, work: `{"permission_mode":"plan"}`, want: "claude --permission-mode plan --effort max"},
+		{name: "under what the session itself set", provider: config.ProviderSpec{Command: "claude"}, stored: "claude", work: `{"permission_mode":"plan"}`, overrides: `{"permission_mode":"auto-edit"}`, want: "claude --permission-mode acceptEdits --effort max"},
+		{
+			name:     "stored before the agent had a start_command",
+			provider: config.ProviderSpec{Command: "claude"}, agent: config.Agent{StartCommand: "claude --permission-mode plan"},
+			stored: stale, want: "claude --permission-mode plan",
+			storedResume: "claude --resume {{.SessionKey}} " + skip, wantResume: "claude --permission-mode plan",
+		},
+		{
+			name:     "stored with the shell text of the provider's command",
+			provider: config.ProviderSpec{Base: &claude, Command: "CLAUDE_CONFIG_DIR=$HOME/work claude"},
+			stored:   "CLAUDE_CONFIG_DIR=$HOME/work claude " + skip + " --effort max", want: "CLAUDE_CONFIG_DIR=$HOME/work claude " + skip + " --effort max",
+		},
+		{name: "options of its work against a written mode", provider: config.ProviderSpec{Command: "claude", OptionDefaults: map[string]string{"permission_mode": "plan"}}, stored: "claude", work: `{"permission_mode":"unrestricted"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			tt.provider.PathCheck, tt.agent.Name, tt.agent.Provider = "true", "worker", "p"
+			cfg := &config.City{Agents: []config.Agent{tt.agent}, Providers: map[string]config.ProviderSpec{"p": tt.provider}}
+			resolved, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{
+				Template: "worker", Command: tt.stored, WorkDir: cityDir, ResumeCommand: tt.storedResume,
+			}, "", map[string]string{"template_overrides": tt.overrides, session.WorkPermissionsMetadataKey: tt.work})
+			if err != nil {
+				t.Fatalf("resolvedWorkerRuntimeWithConfigAndMetadata: %v", err)
+			}
+			if tt.want == "" {
+				if !errors.Is(resolved.StartRefusal, config.ErrContradictoryPermissions) {
+					t.Fatalf("StartRefusal = %v for %q, want ErrContradictoryPermissions", resolved.StartRefusal, resolved.Command)
+				}
+				return
+			}
+			if resolved.StartRefusal != nil || resolved.Command != tt.want {
+				t.Fatalf("Command = %q, StartRefusal = %v, want %q", resolved.Command, resolved.StartRefusal, tt.want)
+			}
+			if tt.storedResume != "" && resolved.Resume.ResumeCommand != tt.wantResume {
+				t.Errorf("ResumeCommand = %q, want %q", resolved.Resume.ResumeCommand, tt.wantResume)
+			}
+		})
+	}
+}
+
+// A session is started with its agent's settings or not at all. The provider
+// alone knows nothing of what the agent restricts.
+func TestResolvedWorkerRuntimeWithoutTheAgentsSettingsIsRefused(t *testing.T) {
+	const readOnly = "codex --ask-for-approval never --sandbox read-only"
+	bypass := "codex --dangerously-bypass-approvals-and-sandbox"
+	agent := config.Agent{Name: "worker", Provider: "absent", OptionDefaults: map[string]string{"sandbox": "read-only"}}
+	for _, tt := range []struct {
+		name                 string
+		agents               []config.Agent
+		kind                 string
+		provider             string // stored for the session, "" for codex
+		stored, storedResume string
+		providerResume       string // the provider's resume_command now
+		work                 string // the permission options of its last launch's work
+		refused              string // in the refusal, "" when the session may start
+	}{
+		{name: "the agent's provider is not on this host", agents: []config.Agent{agent}, stored: readOnly, refused: "no-such-binary-xyz"},
+		{name: "nor is the provider stored for its session", agents: []config.Agent{agent}, provider: "absent", stored: bypass, refused: "no-such-binary-xyz"},
+		{name: "nor is it, and the session stored no command", agents: []config.Agent{agent}, provider: "absent", refused: "no-such-binary-xyz"},
+		{name: "the agent is gone, and its session was restricted", stored: readOnly, refused: "--sandbox read-only"},
+		{name: "the agent is gone, and its resume was restricted", stored: bypass, storedResume: "codex resume -s read-only {{.SessionKey}}", providerResume: "codex resume {{.SessionKey}}", refused: "-s read-only"},
+		{name: "the agent is gone, and its restricted resume is kept", stored: bypass, storedResume: "codex resume -s read-only {{.SessionKey}}"},
+		{name: "the agent is gone, and its session was not restricted", stored: bypass},
+		{name: "the agent is gone, and its session says nothing", stored: "codex"},
+		{name: "a session of the provider itself, whose config decides", kind: "provider", stored: readOnly},
+		{name: "nor does its provider resolve, and its work asked for a sandbox", kind: "provider", provider: "absent", stored: bypass, work: `{"sandbox":"read-only"}`, refused: "does not resolve"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			cfg := &config.City{Agents: tt.agents, Providers: map[string]config.ProviderSpec{"codex": {PathCheck: "true", ResumeCommand: tt.providerResume}, "absent": {Command: "codex", PathCheck: "no-such-binary-xyz"}}}
+			metadata := map[string]string{"agent_name": "worker"}
+			if tt.kind == "provider" {
+				metadata = map[string]string{"session_origin": "manual"}
+			}
+			metadata[session.WorkPermissionsMetadataKey] = tt.work
+			got, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{
+				Template: "worker", Provider: cmp.Or(tt.provider, "codex"), WorkDir: cityDir, Command: tt.stored, ResumeCommand: tt.storedResume,
+			}, tt.kind, metadata)
+			if err != nil || got == nil {
+				t.Fatalf("resolvedWorkerRuntimeWithConfigAndMetadata = %+v, %v, want a runtime a live session can be reached through", got, err)
+			}
+			if tt.refused == "" && got.StartRefusal != nil || tt.refused != "" && (got.StartRefusal == nil || !strings.Contains(got.StartRefusal.Error(), tt.refused)) {
+				t.Errorf("StartRefusal = %v for %q, want it to say %q", got.StartRefusal, got.Command, tt.refused)
+			}
+		})
+	}
+}
+
+// Whoever restricts a provider can stop the sessions that contradict it now.
+func TestWorkerHandleStopsSessionItMayNotStart(t *testing.T) {
+	cityDir := t.TempDir()
+	store, sp := beads.Store(beads.NewMemStore()), runtime.NewFake()
+	cfg := &config.City{
+		Agents:    []config.Agent{{Name: "worker", Provider: "p"}},
+		Providers: map[string]config.ProviderSpec{"p": {Command: "codex", PathCheck: "true"}},
+	}
+	info, err := newSessionManagerWithConfig(cityDir, store, sp, cfg).CreateSession(context.Background(), session.CreateOptions{
+		Template: "worker", Title: "Probe", Command: "codex", WorkDir: cityDir, Provider: "p",
+		ExtraMeta: map[string]string{"template_overrides": `{"permission_mode":"unrestricted"}`},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cfg.Providers["p"] = config.ProviderSpec{Command: "codex", PathCheck: "true", OptionDefaults: map[string]string{"sandbox": "read-only"}}
+
+	// Overrides that cannot be read may hold a restriction too.
+	unread, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{Template: "worker", Command: "codex", WorkDir: cityDir}, "", map[string]string{"template_overrides": `{"sandbox":"read-only"`})
+	if err != nil || unread.StartRefusal == nil || !strings.Contains(unread.StartRefusal.Error(), "template_overrides") {
+		t.Errorf("overrides that cannot be read: %+v, %v, want a start refusal that names them", unread, err)
+	}
+
+	if _, err := workerSessionTargetPeekWithConfig(cityDir, store, sp, cfg, info.ID, 5, nil); err != nil {
+		t.Errorf("peek: %v", err)
+	}
+	if err := workerKillSessionTargetWithConfig(cityDir, store, sp, cfg, info.ID); err != nil || sp.IsRunning(info.SessionName) {
+		t.Fatalf("kill: %v, still running: %v", err, sp.IsRunning(info.SessionName))
+	}
+	handle, err := workerHandleForSessionWithConfig(cityDir, store, sp, cfg, info.ID)
+	if err != nil {
+		t.Fatalf("workerHandleForSessionWithConfig: %v", err)
+	}
+	if err := handle.Start(context.Background(), sessionActor(session.ActorOperator, cityDir)); !errors.Is(err, config.ErrContradictoryPermissions) || sp.IsRunning(info.SessionName) {
+		t.Errorf("start = %v, want ErrContradictoryPermissions and nothing running", err)
+	}
+}
+
 func TestResolvedWorkerRuntimeWithConfigFallsBackToStoredCommandWhenTemplateOverridesInvalid(t *testing.T) {
 	cityDir := t.TempDir()
 	cfg := &config.City{
@@ -1299,7 +1480,7 @@ session_id_flag = "--session-id"
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := mgr.Suspend(info.ID); err != nil {
+	if err := mgr.Suspend(context.Background(), testActorIn(t, session.ActorOperator, cityDir), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
@@ -1309,8 +1490,9 @@ session_id_flag = "--session-id"
 	}
 
 	sp.Calls = nil
-	if err := handle.Start(context.Background()); err != nil {
-		t.Fatalf("handle.Start: %v", err)
+	// Resuming a suspended session is an operator's own act (D8): Attach.
+	if err := handle.Attach(context.Background(), testActorIn(t, session.ActorOperator, cityDir)); err != nil {
+		t.Fatalf("handle.Attach: %v", err)
 	}
 
 	start := sp.LastStartConfig(info.SessionName)
@@ -1323,6 +1505,99 @@ session_id_flag = "--session-id"
 	}
 	if strings.Contains(start.Command, "--old-resume") {
 		t.Fatalf("start command = %q, still used stale resume flag", start.Command)
+	}
+}
+
+// TestWorkerHandleAttachStartsDeadSessionWithStartupPrompt pins the
+// `gc session attach` path: with no controller running, a session bead that is
+// still awake but has no runtime is started by Attach itself, through the worker
+// factory's resolved hints. With no session key the launch is a fresh
+// conversation, so the hints must carry the startup prompt and the delivered
+// marker, or the agent comes up without its prompt.
+func TestWorkerHandleAttachStartsDeadSessionWithStartupPrompt(t *testing.T) {
+	cityDir := t.TempDir()
+	// After TempDir: cleanups run LIFO, so the memoized events recorder closes
+	// before the city directory is removed (Windows cannot remove an open file).
+	resetCLIFactoryRecorders(t)
+	// The fake runtime never executes the command, but the resolver LookPaths
+	// it, so use a path that exists on every OS.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	writePhase0InterfaceCity(t, cityDir, fmt.Sprintf(`[workspace]
+name = "test-city"
+
+[beads]
+provider = "file"
+
+[[agent]]
+name = "worker"
+provider = "stub"
+prompt_template = "prompts/worker.template.md"
+
+[providers.stub]
+command = %q
+resume_flag = "--resume"
+resume_style = "flag"
+`, filepath.ToSlash(exe)))
+	if err := os.MkdirAll(filepath.Join(cityDir, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityDir, "prompts", "worker.template.md"), []byte(contractPromptBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadCityConfig(cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	// gc session attach hands the session manager and the worker handle the
+	// session-class store (cliSessionStore), not the city work store.
+	store = cliSessionStore(store, cfg, cityDir)
+
+	sp := runtime.NewFake()
+	mgr := newSessionManagerWithConfig(cityDir, store, sp, cfg)
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+		Template: "worker", Title: "Probe", Command: filepath.ToSlash(exe), WorkDir: t.TempDir(), Provider: "stub",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// The host rebooted: the runtime is gone, the bead still says awake, and the
+	// provider never reported a session key to resume.
+	if err := sp.Stop(info.SessionName); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := store.SetMetadata(info.ID, "session_key", ""); err != nil {
+		t.Fatalf("SetMetadata(session_key): %v", err)
+	}
+
+	handle, err := workerHandleForSessionWithConfig(cityDir, store, sp, cfg, info.ID)
+	if err != nil {
+		t.Fatalf("workerHandleForSessionWithConfig: %v", err)
+	}
+	sp.Calls = nil
+	if err := handle.Attach(context.Background(), testActorIn(t, session.ActorOperator, cityDir)); err != nil {
+		t.Fatalf("handle.Attach: %v", err)
+	}
+
+	start := sp.LastStartConfig(info.SessionName)
+	if start == nil {
+		t.Fatalf("Attach did not start %q", info.SessionName)
+	}
+	if strings.Contains(start.Command, "--resume") {
+		t.Fatalf("start command = %q, want a fresh launch with no session key", start.Command)
+	}
+	if !strings.Contains(start.Nudge, contractPromptBody) {
+		t.Errorf("start Nudge = %q, want it to carry the startup prompt", abbreviate(start.Nudge))
+	}
+	if got := start.Env[startupPromptDeliveredEnv]; got != "1" {
+		t.Errorf("start Env[%s] = %q, want 1", startupPromptDeliveredEnv, got)
 	}
 }
 
@@ -1353,6 +1628,10 @@ session_id_flag = "--session-id"
 	if err != nil {
 		t.Fatalf("openCityStoreAt: %v", err)
 	}
+	// The session manager and the worker resolvers take the session-class
+	// store, as their production callers hand them (cliSessionStore): the
+	// fixture now matches the production path.
+	store = cliSessionStore(store, cfg, cityDir)
 
 	sp := runtime.NewFake()
 	mgr := newSessionManagerWithConfig(cityDir, store, sp, cfg)
@@ -1366,12 +1645,27 @@ session_id_flag = "--session-id"
 	if err != nil {
 		t.Fatalf("workerHandleForSessionTargetWithConfig: %v", err)
 	}
-	if err := handle.Kill(context.Background()); err != nil {
+	if err := handle.Kill(context.Background(), testActorIn(t, session.ActorOperator, cityDir)); err != nil {
 		t.Fatalf("handle.Kill: %v", err)
 	}
-	if stop := sp.Calls[len(sp.Calls)-1]; stop.Method != "Stop" || stop.Name != info.SessionName {
-		t.Fatalf("last runtime call = %#v, want Stop %q", stop, info.SessionName)
+	// The live event recorder now wired into the CLI factory (#5859) makes
+	// Kill's worker.operation telemetry re-enrich session identity after the
+	// runtime mutation, which issues a trailing IsRunning probe — so the Stop
+	// call is no longer guaranteed to be last. Find it instead of assuming it.
+	stop, ok := lastRuntimeCallByMethod(sp.Calls, "Stop")
+	if !ok || stop.Name != info.SessionName {
+		t.Fatalf("runtime calls = %#v, want a Stop %q", sp.Calls, info.SessionName)
 	}
+}
+
+// lastRuntimeCallByMethod returns the last call matching method, if any.
+func lastRuntimeCallByMethod(calls []runtime.Call, method string) (runtime.Call, bool) {
+	for i := len(calls) - 1; i >= 0; i-- {
+		if calls[i].Method == method {
+			return calls[i], true
+		}
+	}
+	return runtime.Call{}, false
 }
 
 // TestWorkerObserveSessionTargetWithConfigDoesNotFetchSessionBeadMoreThanTwice
@@ -1406,6 +1700,10 @@ command = "/bin/echo"
 	if err != nil {
 		t.Fatalf("openCityStoreAt: %v", err)
 	}
+	// The session manager and the worker resolvers take the session-class
+	// store, as their production callers hand them (cliSessionStore): the
+	// fixture now matches the production path.
+	backing = cliSessionStore(backing, cfg, cityDir)
 	sp := runtime.NewFake()
 	mgr := newSessionManagerWithConfig(cityDir, backing, sp, cfg)
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Probe", Command: "/bin/echo", WorkDir: t.TempDir(), Provider: "stub", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{Command: "/bin/echo"}, ExtraMeta: map[string]string{"session_origin": "manual"}})
@@ -1430,6 +1728,67 @@ command = "/bin/echo"
 	}
 	if hits > 2 {
 		t.Fatalf("store.Get(%q) called %d times, want at most 2; all Get IDs: %v", info.ID, hits, store.getIDs)
+	}
+}
+
+// TestWorkerObserveSessionTargetWithConfigNameTargetIssuesOneExactIDGet pins
+// the fallout of the duplicate exact-id probe removed from
+// workerHandleForSessionTargetWithRuntimeHintsWithConfig: a session_name
+// target is never a bead ID, so the exact-id probe for it always misses, and
+// before this it missed twice — once in ResolveSessionRecordByExactID, once
+// again inside the ResolveSessionID fallback it fed into. Now it misses
+// once; the name lookup proceeds straight to ResolveLiveSessionIDByName.
+// `gc nudge poll` repeats this resolve every few seconds per live session,
+// each miss a `bd show` CLI fork on a non-mem store.
+func TestWorkerObserveSessionTargetWithConfigNameTargetIssuesOneExactIDGet(t *testing.T) {
+	cityDir := t.TempDir()
+	writePhase0InterfaceCity(t, cityDir, `[workspace]
+name = "test-city"
+
+[beads]
+provider = "file"
+
+[[agent]]
+name = "worker"
+provider = "stub"
+
+[providers.stub]
+command = "/bin/echo"
+`)
+
+	cfg, err := loadCityConfig(cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	backing, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	backing = cliSessionStore(backing, cfg, cityDir)
+	sp := runtime.NewFake()
+	mgr := newSessionManagerWithConfig(cityDir, backing, sp, cfg)
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Probe", Command: "/bin/echo", WorkDir: t.TempDir(), Provider: "stub", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{Command: "/bin/echo"}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	store := &sessionGetSpyStore{Store: backing}
+	obs, err := workerObserveSessionTargetWithConfig(cityDir, store, sp, cfg, info.SessionName)
+	if err != nil {
+		t.Fatalf("workerObserveSessionTargetWithConfig: %v", err)
+	}
+	if !obs.Running {
+		t.Fatalf("obs.Running = false, want true after Create started runtime")
+	}
+
+	var hits int
+	for _, id := range store.getIDs {
+		if id == info.SessionName {
+			hits++
+		}
+	}
+	if hits != 1 {
+		t.Fatalf("store.Get(%q) called %d times, want exactly 1; all Get IDs: %v", info.SessionName, hits, store.getIDs)
 	}
 }
 
@@ -1504,6 +1863,10 @@ command = "/bin/echo"
 	if err != nil {
 		t.Fatalf("openCityStoreAt: %v", err)
 	}
+	// The session manager and the worker resolvers take the session-class
+	// store, as their production callers hand them (cliSessionStore): the
+	// fixture now matches the production path.
+	store = cliSessionStore(store, cfg, cityDir)
 	sp := runtime.NewFake()
 	mgr := newSessionManagerWithConfig(cityDir, store, sp, cfg)
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Probe", Command: "stub", WorkDir: t.TempDir(), Provider: "stub", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
@@ -1514,9 +1877,12 @@ command = "/bin/echo"
 	if err := workerKillSessionTargetWithConfig(cityDir, store, sp, cfg, info.SessionName); err != nil {
 		t.Fatalf("workerKillSessionTargetWithConfig: %v", err)
 	}
-	last := sp.Calls[len(sp.Calls)-1]
-	if last.Method != "Stop" || last.Name != info.SessionName {
-		t.Fatalf("last runtime call = %#v, want Stop %q", last, info.SessionName)
+	// See TestWorkerHandleForSessionTargetWithConfigResolvesSessionName: the
+	// live recorder wired into the CLI factory (#5859) adds a trailing
+	// IsRunning enrichment probe after Kill, so Stop is no longer last.
+	stop, ok := lastRuntimeCallByMethod(sp.Calls, "Stop")
+	if !ok || stop.Name != info.SessionName {
+		t.Fatalf("runtime calls = %#v, want a Stop %q", sp.Calls, info.SessionName)
 	}
 }
 
@@ -2272,6 +2638,7 @@ func TestWorkerSessionRuntimeResolverWithConfigFallsBackToPersistedRuntimeOnInco
 			"stub": {
 				ReadyPromptPrefix: "resolved-ready>",
 				ReadyDelayMs:      321,
+				NotReadyMarkers:   []string{"resolved-not-ready"},
 			},
 		},
 	}
@@ -2324,6 +2691,9 @@ func TestWorkerSessionRuntimeResolverWithConfigFallsBackToPersistedRuntimeOnInco
 	}
 	if got, want := runtimeCfg.Hints.ReadyDelayMs, 321; got != want {
 		t.Fatalf("Hints.ReadyDelayMs = %d, want %d", got, want)
+	}
+	if got, want := runtimeCfg.Hints.NotReadyMarkers, []string{"resolved-not-ready"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Hints.NotReadyMarkers = %q, want %q", got, want)
 	}
 }
 
@@ -2378,6 +2748,15 @@ func TestWorkerSessionCreateHintsEnablesMouse(t *testing.T) {
 	hints := workerSessionCreateHints(&config.ResolvedProvider{Name: "stub"})
 	if !hints.MouseOn {
 		t.Error("workerSessionCreateHints().MouseOn = false, want true (gc session new unmanaged-direct wheel→scrollback, ga-c4w)")
+	}
+}
+
+// `gc session new` starts the session from these hints, so the provider's
+// not_ready_markers must reach the runtime that delivers its first turn.
+func TestWorkerSessionCreateHintsCarriesNotReadyMarkers(t *testing.T) {
+	hints := workerSessionCreateHints(&config.ResolvedProvider{Name: "stub", NotReadyMarkers: []string{"still loading"}})
+	if want := []string{"still loading"}; !reflect.DeepEqual(hints.NotReadyMarkers, want) {
+		t.Fatalf("NotReadyMarkers = %q, want %q", hints.NotReadyMarkers, want)
 	}
 }
 
@@ -2505,7 +2884,7 @@ func TestResolvedWorkerRuntimeStagesProviderOverlayForRigBasePiProvider(t *testi
 func TestResolvedWorkerSessionConfigStagesProviderOverlayForRigBasePiProvider(t *testing.T) {
 	cityDir, overlayDir, cfg := piVllmRigCity(t)
 
-	resolved, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, session.Info{Template: "myrig/polecat"}, "", nil)
+	resolved, _, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, session.Info{Template: "myrig/polecat"}, "", nil)
 	if resolved == nil {
 		t.Fatal("resolveWorkerRuntimeProviderWithConfigAndMetadata() = nil")
 	}
@@ -2640,5 +3019,283 @@ func assertControllerTokenWithheld(t *testing.T, name string, env map[string]str
 	}
 	if val != "" {
 		t.Errorf("%s[%s] = %q, want empty", name, convergence.TokenEnvVar, val)
+	}
+}
+
+// TestWorkerFactoryWithConfigRecordsWorkerOperationToCityEventLog is the
+// assertion #5859 is about: the CLI-built worker.Factory carries a live event
+// recorder, so a lifecycle op driven through it lands a worker.operation
+// record in <city>/.gc/events.jsonl. Before the recorder was wired in, the
+// factory held none and the record was dropped on the floor.
+func TestWorkerFactoryWithConfigRecordsWorkerOperationToCityEventLog(t *testing.T) {
+	resetCLIFactoryRecorders(t)
+	t.Setenv("GC_EVENTS", "")
+
+	cityDir := t.TempDir()
+	writePhase0InterfaceCity(t, cityDir, `[workspace]
+name = "test-city"
+
+[beads]
+provider = "file"
+
+[[agent]]
+name = "worker"
+provider = "stub"
+
+[providers.stub]
+command = "/bin/echo"
+`)
+
+	cfg, err := loadCityConfig(cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	// The session manager and the worker resolvers take the session-class
+	// store, as their production callers hand them (cliSessionStore): the
+	// fixture now matches the production path.
+	store = cliSessionStore(store, cfg, cityDir)
+	sp := runtime.NewFake()
+	mgr := newSessionManagerWithConfig(cityDir, store, sp, cfg)
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+		Template:  "worker",
+		Title:     "Probe",
+		Command:   "stub",
+		WorkDir:   t.TempDir(),
+		Provider:  "stub",
+		Hints:     runtime.Config{},
+		ExtraMeta: map[string]string{"session_origin": "manual"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	factory, err := workerFactoryWithConfig(cityDir, store, sp, cfg)
+	if err != nil {
+		t.Fatalf("workerFactoryWithConfig: %v", err)
+	}
+	handle, err := factory.SessionByID(info.ID)
+	if err != nil {
+		t.Fatalf("factory.SessionByID: %v", err)
+	}
+	if err := handle.Kill(context.Background(), testActorIn(t, session.ActorOperator, cityDir)); err != nil {
+		t.Fatalf("handle.Kill: %v", err)
+	}
+
+	eventsPath := filepath.Join(cityDir, ".gc", "events.jsonl")
+	raw, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", eventsPath, err)
+	}
+	var found *events.Event
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var e events.Event
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("unmarshaling %q: %v", line, err)
+		}
+		if e.Type == events.WorkerOperation {
+			found = &e
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("no %q record in %s; log = %s", events.WorkerOperation, eventsPath, string(raw))
+	}
+	if !strings.Contains(string(found.Payload), info.SessionName) {
+		t.Fatalf("%q payload = %s, want it to name session %q", events.WorkerOperation, string(found.Payload), info.SessionName)
+	}
+}
+
+// An attachment probe that cannot tell answers attached with an unavailable
+// error, so the awake input and the detached-at clock defer instead of reading
+// "detached". A probe error that does not itself wrap the sentinel is still
+// "unknown".
+func TestWorkerSessionTargetAttachedReportsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		probeErr error
+	}{
+		{name: "unavailable", probeErr: fmt.Errorf("attach probe timed out: %w", runtime.ErrRuntimeUnavailable)},
+		{name: "untyped", probeErr: fmt.Errorf("attach probe: unparsable client count")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			if err := sp.Start(context.Background(), "worker", runtime.Config{}); err != nil {
+				t.Fatalf("Start(worker): %v", err)
+			}
+			sp.AttachedErrors["worker"] = tc.probeErr
+
+			attached, err := workerSessionTargetAttachedWithConfig("", nil, sp, nil, "worker")
+			if !attached || !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, tc.probeErr) {
+				t.Fatalf("workerSessionTargetAttachedWithConfig = (%v, %v), want (true, unavailable wrapping %v)", attached, err, tc.probeErr)
+			}
+		})
+	}
+}
+
+// attachmentHolds owns the classification every destructive gate shares: only
+// runtime.ErrSessionNotFound reads as "not attached". An unavailable probe
+// whose text happens to match runtime.IsSessionGone still holds.
+func TestAttachmentHoldsClassifiesWithErrorsIs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		attached  bool
+		probeErr  error
+		wantHolds bool
+		wantErr   bool
+	}{
+		{name: "attached", attached: true, wantHolds: true},
+		{name: "confirmed detached"},
+		{name: "session not found", probeErr: fmt.Errorf("probe: %w", runtime.ErrSessionNotFound)},
+		{name: "unavailable", probeErr: fmt.Errorf("probe timed out: %w", runtime.ErrRuntimeUnavailable), wantHolds: true, wantErr: true},
+		{name: "unavailable text that IsSessionGone matches", probeErr: fmt.Errorf("exec: \"tmux\": executable file not found in $PATH: %w", runtime.ErrRuntimeUnavailable), wantHolds: true, wantErr: true},
+		{name: "untyped", probeErr: errors.New("probe: unparsable client count"), wantHolds: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			sp.SetAttached("worker", tc.attached)
+			if tc.probeErr != nil {
+				sp.AttachedErrors["worker"] = tc.probeErr
+			}
+
+			holds, err := attachmentHolds(sp, "worker")
+			if holds != tc.wantHolds || (err != nil) != tc.wantErr {
+				t.Fatalf("attachmentHolds = (%v, %v), want holds=%v err=%v", holds, err, tc.wantHolds, tc.wantErr)
+			}
+			if err != nil && !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				t.Fatalf("attachmentHolds error = %v, want it to wrap runtime.ErrRuntimeUnavailable", err)
+			}
+		})
+	}
+}
+
+// TestResolvedWorkerRuntimeDropsStaleResumeCommandAfterProviderSwitch is the
+// #8539 end-to-end guard: a bead reconciled from a provider with an explicit
+// resume command to one that resumes by flag/style must resolve a worker
+// runtime with an EMPTY resume command. Pre-fix, the reconciler left the old
+// provider's resume_command pinned on the bead, and the resolver's fallback
+// (firstNonEmptyGCString(resolved.ResumeCommand, info.ResumeCommand)) replayed
+// the old provider's command on every resume.
+func TestResolvedWorkerRuntimeDropsStaleResumeCommandAfterProviderSwitch(t *testing.T) {
+	store := beads.NewMemStore()
+	clk := &clock.Fake{Time: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)}
+	sp := runtime.NewFake()
+	_ = sp.Start(context.TODO(), "worker", runtime.Config{Command: "true old-exec"})
+
+	// Tick 1: the bead is created on a provider whose resume story is an
+	// explicit resume command alone.
+	ds := map[string]TemplateParams{
+		"worker": {
+			TemplateName:     "worker",
+			Command:          "true old-exec",
+			ResolvedProvider: &config.ResolvedProvider{Name: "oldprov", ResumeCommand: "true old-resume {{.SessionKey}}"},
+		},
+	}
+	var stderr bytes.Buffer
+	syncSessionBeads("", store, ds, sp, allConfiguredDS(ds), nil, clk, &stderr, false)
+	created := allSessionBeads(t, store)
+	if len(created) != 1 {
+		t.Fatalf("expected 1 bead after tick 1, got %d", len(created))
+	}
+	if got := created[0].Metadata["resume_command"]; got == "" {
+		t.Fatal("tick 1: resume_command was not stamped at creation")
+	}
+
+	// Tick 2: the agent's provider becomes one that resumes by flag/style
+	// with no resume command; reconciliation clears the stale command.
+	ds["worker"] = TemplateParams{
+		TemplateName: "worker",
+		Command:      "true new-exec",
+		ResolvedProvider: &config.ResolvedProvider{
+			Name: "newprov", ResumeFlag: "--continue", ResumeStyle: "flag",
+		},
+	}
+	clk.Advance(time.Minute)
+	syncSessionBeads("", store, ds, sp, allConfiguredDS(ds), nil, clk, &stderr, false)
+	if got := allSessionBeads(t, store)[0].Metadata["resume_command"]; got != "" {
+		t.Fatalf("tick 2: reconciled resume_command = %q, want empty", got)
+	}
+
+	// Reread the refreshed session information and resolve the runtime from
+	// it, as the resume path does.
+	info, err := session.NewStore(beads.SessionStore{Store: store}).Get(created[0].ID)
+	if err != nil {
+		t.Fatalf("rereading session %s: %v", created[0].ID, err)
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents:    []config.Agent{{Name: "worker", Provider: "newprov"}},
+		Providers: map[string]config.ProviderSpec{
+			"newprov": {Command: "true", Args: []string{"new-exec"}, ResumeFlag: "--continue", ResumeStyle: "flag"},
+		},
+	}
+	resolved, err := resolvedWorkerRuntimeWithConfig("", cfg, info, "")
+	if err != nil {
+		t.Fatalf("resolvedWorkerRuntimeWithConfig: %v", err)
+	}
+	if resolved == nil {
+		t.Fatal("resolvedWorkerRuntimeWithConfig() = nil")
+	}
+	if got := resolved.Resume.ResumeCommand; got != "" {
+		t.Fatalf("Resume.ResumeCommand = %q, want empty (the stale oldprov command must not survive the switch)", got)
+	}
+	if got := resolved.Resume.ResumeFlag; got != "--continue" {
+		t.Fatalf("Resume.ResumeFlag = %q, want --continue", got)
+	}
+	if got := resolved.Resume.ResumeStyle; got != "flag" {
+		t.Fatalf("Resume.ResumeStyle = %q, want flag", got)
+	}
+	if stderr.Len() > 0 {
+		t.Fatalf("unexpected stderr: %s", stderr.String())
+	}
+}
+
+// A create and a resume through a worker handle name a restriction whose mode passes
+// no flag, the one the last launch took from its work included.
+func TestWorkerHandleCarriesAWrittenRestriction(t *testing.T) {
+	antigravity := "builtin:antigravity"
+	standard := `{"permission_mode":"standard"}`
+	for _, tt := range []struct {
+		name         string
+		defaults     map[string]string
+		metadata     map[string]string
+		want, resume string // on the create and on the resume
+	}{
+		{name: "config", defaults: map[string]string{"permission_mode": "standard"}, want: `permission_mode = "standard" (providers.p)`, resume: `permission_mode = "standard" (providers.p)`},
+		{name: "session override", metadata: map[string]string{"template_overrides": standard}, want: `permission_mode = "standard" (session override)`, resume: `permission_mode = "standard" (session override)`},
+		{name: "work of the last launch", metadata: map[string]string{session.WorkPermissionsMetadataKey: standard}, resume: `permission_mode = "standard" (session override)`},
+		{name: "none"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			cfg := &config.City{
+				Agents:    []config.Agent{{Name: "worker", Provider: "p"}},
+				Providers: map[string]config.ProviderSpec{"p": {Base: &antigravity, PathCheck: "true", OptionDefaults: tt.defaults}},
+			}
+			resolved, err := config.ResolveProvider(&cfg.Agents[0], nil, cfg.Providers, presentOnPath)
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			created, err := resolvedWorkerSessionConfigWithConfig(cityDir, "", "p", cityDir, "", "", "worker", "Probe", "", resolved, tt.metadata, nil)
+			if err != nil {
+				t.Fatalf("resolvedWorkerSessionConfigWithConfig: %v", err)
+			}
+			if got := created.Runtime.Hints.PermissionRestriction; got != tt.want {
+				t.Errorf("create: PermissionRestriction = %q, want %q", got, tt.want)
+			}
+			resumed, err := resolvedWorkerRuntimeWithConfigAndMetadata(cityDir, cfg, session.Info{Template: "worker", Command: "agy", WorkDir: cityDir}, "", tt.metadata)
+			if err != nil {
+				t.Fatalf("resolvedWorkerRuntimeWithConfigAndMetadata: %v", err)
+			}
+			if got := resumed.Hints.PermissionRestriction; got != tt.resume {
+				t.Errorf("resume: PermissionRestriction = %q, want %q", got, tt.resume)
+			}
+		})
 	}
 }

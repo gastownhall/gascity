@@ -1,3 +1,5 @@
+//go:build unix
+
 package dolt_test
 
 import (
@@ -14,21 +16,33 @@ import (
 // invocation (observed in production: 40 mails for one unchanged my_db
 // marker). The event still fires every cycle so automation keeps observing
 // each check; only the mail is gated.
+//
+// The strand gate spends one automatic retry before a stale marker is
+// considered stranded (see TestCompactScriptStalePendingPushMarkerGetsOneAutomaticRetry),
+// so the cycle that consumes that retry runs first here and the mail-cadence
+// window covers the two stranded cycles that follow it.
 func TestCompactScriptStalePendingPushMarkerDoesNotRemailEveryCycle(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
-	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("first compact should succeed locally despite remote push failure: %v\n%s", err, firstOut)
 	}
 	pendingPush := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-push", "beads")
 	replaceCompactMarkerCreatedAt(t, pendingPush, "1970-01-01T00:00:00Z")
+
+	// Spend the one automatic retry the strand gate owes a stale marker; it
+	// fails again, so the marker survives and every later cycle is stranded.
+	retryOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("the one automatic retry should defer like any failed push: %v\n%s", err, retryOut)
+	}
 	resetCompactGCLog(t, fixture)
 
-	secondOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	secondOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("stale pending-push retry succeeded without manual review:\n%s", secondOut)
 	}
-	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("stale pending-push retry succeeded without manual review:\n%s", thirdOut)
 	}
@@ -53,7 +67,7 @@ func TestCompactScriptStalePendingPushMarkerDoesNotRemailEveryCycle(t *testing.T
 // Previously quarantine_should_notify deduped on exact reason match with no
 // time backstop, so a real, still-unresolved integrity failure was reported
 // exactly once and then silently ignored forever (observed in production:
-// gascity marker seen_count=26, notify_count=1). This must not regress
+// gascity notify sidecar seen_count=26, notify_count=1). This must not regress
 // TestCompactScriptQuarantineReasonChangeReMails (a changed reason still
 // re-mails immediately, independent of the backstop) or
 // TestCompactScriptExistingQuarantineMarkerAlertsOnceAcrossRepeatedCycles
@@ -74,11 +88,11 @@ func TestCompactScriptQuarantineRenotifiesAfterBackstopElapses(t *testing.T) {
 		t.Fatalf("dedup should be established after two cycles, want 1 mail, got %d\nlog:\n%s", len(mailLines), log)
 	}
 
-	// Force the backstop to have elapsed by backdating the marker's own
-	// notify bookkeeping, matching the file's existing convention of aging
-	// marker fields directly rather than faking the clock.
-	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
-	replaceCompactMarkerField(t, marker, "last_notified_ts", "2000-01-01T00:00:00Z")
+	// Force the backstop to have elapsed by backdating the notify sidecar,
+	// matching the file's existing convention of aging persisted cadence state
+	// directly rather than faking the clock.
+	notifyState := compactBeadsQuarantineNotifyStatePath(fixture.cityPath)
+	replaceCompactMarkerField(t, notifyState, "last_notified_ts", "2000-01-01T00:00:00Z")
 
 	thirdOut, err := fixture.run(t, "below_threshold")
 	if err == nil {

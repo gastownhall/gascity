@@ -406,7 +406,7 @@ func TestCmdSlingRemote_DryRunStillRefusesLocalOnlyForms(t *testing.T) {
 		{"one-arg", []string{"al-7"}, false, "", false, "explicit target"},
 		{"inline-text", []string{"mayor", "write a readme"}, false, "", false, "inline text"},
 		{"nudge", []string{"mayor", "al-7"}, false, "", false, "lands separately"},
-		{"on", []string{"mayor", "al-7"}, false, "mol-do-work", false, "lands separately"},
+		{"on", []string{"mayor", "al-7"}, false, "mol-do-work", false, "--dry-run with --on"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

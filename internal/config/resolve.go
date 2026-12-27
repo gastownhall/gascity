@@ -3,7 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // Sentinel errors for provider resolution.
@@ -14,6 +17,9 @@ var (
 	ErrProviderNotInPATH = errors.New("provider not found in PATH")
 	// ErrUnknownOption indicates an option key not in the schema.
 	ErrUnknownOption = errors.New("unknown option")
+	// ErrContradictoryPermissions indicates written permission settings that
+	// cannot both hold, such as the unrestricted mode beside a sandbox.
+	ErrContradictoryPermissions = errors.New("contradictory permission settings")
 )
 
 // LookPathFunc is the signature for exec.LookPath (or a test fake).
@@ -28,11 +34,20 @@ type LookPathFunc func(string) (string, error)
 //  3. Look up ProviderSpec from the explicit city provider catalog
 //     (verify binary exists in PATH via lookPath)
 //  4. Merge agent-level overrides: non-zero agent fields replace base spec fields
-//     (env merges additively — agent env adds to/overrides base env)
+//     (env merges additively — agent env adds to/overrides base env), then
+//     decide which permission settings a launch passes: a written one replaces
+//     the built-in default, and one that has no effect or contradicts another
+//     is an error
 //     4b. workspace.StartCommand overrides command (preserves provider settings,
 //     clears Args/OptionsSchema/EffectiveDefaults)
 //  5. Default prompt_mode to "arg" if still empty
 func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]ProviderSpec, lookPath LookPathFunc) (*ResolvedProvider, error) {
+	return resolveProvider(agent, ws, cityProviders, lookPath, nil)
+}
+
+// resolveProvider is ResolveProvider for an agent whose own command lines, if it has
+// any, run in place of what the provider composes: see checkAgentOptions.
+func resolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]ProviderSpec, lookPath LookPathFunc, lines []string) (*ResolvedProvider, error) {
 	// Step 1: agent.StartCommand is the escape hatch.
 	if agent.StartCommand != "" {
 		mode := strings.TrimSpace(agent.PromptMode)
@@ -60,6 +75,7 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 		if agent.ResumeCommand != "" {
 			resolved.ResumeCommand = agent.ResumeCommand
 		}
+		resolved.startRestriction = startRestriction(agent, ws, cityProviders, agent.StartCommand)
 		return resolved, nil
 	}
 
@@ -71,7 +87,7 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 	if name == "" {
 		// No provider name — check workspace start_command escape hatch.
 		if ws != nil && ws.StartCommand != "" {
-			return &ResolvedProvider{Command: ws.StartCommand, PromptMode: "none"}, nil
+			return &ResolvedProvider{Command: ws.StartCommand, PromptMode: "none", startRestriction: startRestriction(agent, ws, cityProviders, ws.StartCommand)}, nil
 		}
 		return nil, fmt.Errorf("%w: provider is required; set agent.provider or workspace.provider to a key in [providers]", ErrProviderNotFound)
 	}
@@ -80,7 +96,7 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 	}
 
 	// Step 3: look up the ProviderSpec.
-	spec, err := lookupProvider(name, cityProviders, lookPath)
+	spec, layers, err := lookupProviderLayers(name, cityProviders, lookPath)
 	if err != nil {
 		return nil, err
 	}
@@ -93,10 +109,37 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 	// that branch on provider family should consume this field instead
 	// of the raw Name. See engdocs/design/provider-inheritance.md
 	// §Kind / provider-family propagation.
-	resolved.BuiltinAncestor = BuiltinFamily(name, cityProviders)
+	resolved.BuiltinAncestor = layers.family
+	resolved.Provenance = layers.provenance
+	resolved.ACPOmittedArgs = layers.acpOmittedArgs
 	mergeAgentOverrides(resolved, agent)
+	if len(lines) > 0 {
+		resolved.Command, resolved.Args, resolved.ResumeCommand = "", nil, ""
+		resolved.ACPCommand, resolved.ACPArgs = "", nil
+	}
+	err = resolved.checkAgentOptions(agent.OptionDefaults, lines)
+	if err == nil && ws != nil {
+		err = resolved.checkOwnCommand("start_command", workspaceLayer, ws.StartCommand, false)
+		resolved.followStartCommand(ws.StartCommand, startCommandLayer)
+	}
+	if err == nil {
+		err = resolved.settleOptions()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: %w", name, err)
+	}
 	if agent.ResumeCommand == "" {
-		completeResolvedProviderResumeCommand(resolved)
+		err = completeResolvedProviderResumeCommand(resolved)
+	} else {
+		// The agent's own resume command stays as written, so it has to say itself
+		// what restricts the agent.
+		resolved.writtenResumeCommand = resolved.ResumeCommand
+		if err = resolved.CheckPermissions(nil); err == nil {
+			err = resolved.checkOwnCommand(resumeCommandField, agentLayer(agent), agent.ResumeCommand, false)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: %w", name, err)
 	}
 
 	// Step 4b: workspace.start_command overrides the resolved command when
@@ -108,10 +151,19 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 	// command line — appending schema-derived flags would conflict with
 	// the user's explicit command.
 	if agent.StartCommand == "" && ws != nil && ws.StartCommand != "" {
+		// Dropping the schema and the defaults must not lift what somebody wrote.
+		byDefault := agent.Provider == "" || agent.Provider == agent.InheritedProvider
+		resolved.startRestriction = resolved.restrictionBeside(agent, byDefault && programFamily(ws.StartCommand) != resolved.BuiltinAncestor)
 		resolved.Command = ws.StartCommand
 		resolved.Args = nil
+		resolved.ACPOmittedArgs = nil
 		resolved.OptionsSchema = nil
 		resolved.EffectiveDefaults = nil
+		resolved.OptionFlags = nil
+		resolved.DefaultsNotApplied = nil
+		// The provider's program-status declaration describes the provider's
+		// program, not the operator's replacement command line.
+		resolved.ProgramStatus = ProgramStatusBinding{}
 	}
 
 	// Step 5: default prompt_mode.
@@ -162,12 +214,27 @@ func ResolveInstallHooks(agent *Agent, ws *Workspace) []string {
 // lets custom provider tiers (e.g. [providers.fast] command = "copilot")
 // inherit PromptMode, PromptFlag, ReadyPromptPrefix, etc.
 func lookupProvider(name string, cityProviders map[string]ProviderSpec, lookPath LookPathFunc) (*ProviderSpec, error) {
+	spec, _, err := lookupProviderLayers(name, cityProviders, lookPath)
+	return spec, err
+}
+
+// providerLayers is what the layers a provider is merged from say beside the
+// merged spec.
+type providerLayers struct {
+	family         string // the built-in they descend from, or ""
+	provenance     ProviderProvenance
+	acpOmittedArgs []string // ResolvedProvider.ACPOmittedArgs
+}
+
+// lookupProviderLayers is lookupProvider that also reports on the
+// schema-normalized layers the merge composes.
+func lookupProviderLayers(name string, cityProviders map[string]ProviderSpec, lookPath LookPathFunc) (*ProviderSpec, providerLayers, error) {
 	// City-level providers take precedence.
 	if cityProviders != nil {
 		if spec, ok := cityProviders[name]; ok {
 			if spec.Command != "" {
 				if _, err := lookPath(spec.pathCheckBinary()); err != nil {
-					return nil, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, spec.pathCheckBinary())
+					return nil, providerLayers{}, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, spec.pathCheckBinary())
 				}
 			}
 			// Phase 2+: if the spec has explicit Base declared,
@@ -178,38 +245,32 @@ func lookupProvider(name string, cityProviders map[string]ProviderSpec, lookPath
 			// opt-out and must not fall through to legacy auto-inheritance.
 			if spec.Base != nil {
 				if strings.TrimSpace(*spec.Base) == "" {
-					standalone := normalizeProviderLayerArgsForSchema(spec, spec.OptionsSchema)
-					return &standalone, nil
+					standalone, layers := standaloneProviderLayers(name, spec)
+					return &standalone, layers, nil
 				}
 				resolved, err := resolveProviderChain(name, spec, cityProviders, false)
 				if err != nil {
-					return nil, err
+					return nil, providerLayers{}, err
 				}
 				merged := resolvedChainToSpec(resolved, spec)
 				if merged.Command != "" {
 					if _, err := lookPath(merged.pathCheckBinary()); err != nil {
-						return nil, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, merged.pathCheckBinary())
+						return nil, providerLayers{}, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, merged.pathCheckBinary())
 					}
 				}
-				return &merged, nil
+				return &merged, providerLayers{
+					family:         resolved.BuiltinAncestor,
+					provenance:     resolved.Provenance,
+					acpOmittedArgs: resolved.ACPOmittedArgs,
+				}, nil
 			}
 			// Phase A legacy: layer city overrides on top of the built-in
 			// if the provider name or command matches a known builtin.
-			builtins := BuiltinProviders()
-			if base, ok := builtins[name]; ok {
-				base = normalizeProviderLayerArgsForSchema(base, base.OptionsSchema)
-				child := normalizeProviderLayerArgsForSchema(spec, providerSchemaForLayerArgs(base, spec))
-				merged := MergeProviderOverBuiltin(base, child)
-				return &merged, nil
+			if merged, layers, ok := legacyProviderLayers(name, spec); ok {
+				return &merged, layers, nil
 			}
-			if base, ok := builtins[spec.Command]; ok {
-				base = normalizeProviderLayerArgsForSchema(base, base.OptionsSchema)
-				child := normalizeProviderLayerArgsForSchema(spec, providerSchemaForLayerArgs(base, spec))
-				merged := MergeProviderOverBuiltin(base, child)
-				return &merged, nil
-			}
-			standalone := normalizeProviderLayerArgsForSchema(spec, spec.OptionsSchema)
-			return &standalone, nil
+			standalone, layers := standaloneProviderLayers(name, spec)
+			return &standalone, layers, nil
 		}
 	}
 
@@ -217,12 +278,44 @@ func lookupProvider(name string, cityProviders map[string]ProviderSpec, lookPath
 	builtins := BuiltinProviders()
 	if spec, ok := builtins[name]; ok {
 		if _, err := lookPath(spec.pathCheckBinary()); err != nil {
-			return nil, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, spec.pathCheckBinary())
+			return nil, providerLayers{}, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, spec.pathCheckBinary())
 		}
-		return &spec, nil
+		return &spec, providerLayers{}, nil
 	}
 
-	return nil, fmt.Errorf("%w: %q", ErrProviderNotFound, name)
+	return nil, providerLayers{}, fmt.Errorf("%w: %q", ErrProviderNotFound, name)
+}
+
+// standaloneProviderLayers is a provider that inherits from nothing: its own
+// spec is the one layer.
+func standaloneProviderLayers(name string, spec ProviderSpec) (ProviderSpec, providerLayers) {
+	spec = normalizeProviderLayerArgsForSchema(spec, spec.OptionsSchema)
+	return spec, providerLayers{
+		provenance: buildProviderProvenance([]HopIdentity{{Kind: "custom", Name: name}}, []ProviderSpec{spec}),
+	}
+}
+
+// legacyProviderLayers merges a provider that declares no base over the
+// built-in its name or command matches. ok is false when it matches none.
+func legacyProviderLayers(name string, spec ProviderSpec) (merged ProviderSpec, layers providerLayers, ok bool) {
+	builtins := BuiltinProviders()
+	family := name
+	base, ok := builtins[family]
+	if !ok {
+		family = spec.Command
+		if base, ok = builtins[family]; !ok {
+			return ProviderSpec{}, providerLayers{}, false
+		}
+	}
+	base = normalizeProviderLayerArgsForSchema(base, base.OptionsSchema)
+	child := normalizeProviderLayer(spec, base, family)
+	chain := []HopIdentity{{Kind: "custom", Name: name}, {Kind: "builtin", Name: family}}
+	specs := []ProviderSpec{child, base}
+	return MergeProviderOverBuiltin(base, child), providerLayers{
+		family:         family,
+		provenance:     buildProviderProvenance(chain, specs),
+		acpOmittedArgs: acpOmittedArgs(specs),
+	}, true
 }
 
 // MergeProviderOverBuiltin layers city-level provider fields over a built-in
@@ -315,6 +408,8 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	if city.UpstreamEnv.AuthToken != "" {
 		result.UpstreamEnv.AuthToken = city.UpstreamEnv.AuthToken
 	}
+	// Program-status binding merges per sub-field (mergeProgramStatusBinding).
+	result.ProgramStatus = mergeProgramStatusBinding(base.ProgramStatus, city.ProgramStatus)
 
 	if city.TitleModel != "" {
 		result.TitleModel = city.TitleModel
@@ -326,13 +421,19 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	// Slice fields: replace entirely when non-nil.
 	if city.Args != nil {
 		result.Args = city.Args
+		// A more specific args masks every inherited args_append (see
+		// acpOmittedArgs); the retained list must agree with Args.
+		result.ArgsAppend = nil
 	}
 	if city.ArgsAppend != nil {
-		result.ArgsAppend = append(append([]string(nil), base.ArgsAppend...), city.ArgsAppend...)
+		result.ArgsAppend = append(append([]string(nil), result.ArgsAppend...), city.ArgsAppend...)
 		result.Args = append(append([]string(nil), result.Args...), city.ArgsAppend...)
 	}
 	if city.ProcessNames != nil {
 		result.ProcessNames = city.ProcessNames
+	}
+	if city.NotReadyMarkers != nil {
+		result.NotReadyMarkers = cloneStrings(city.NotReadyMarkers)
 	}
 	pruneOptionDefaults := map[string]bool{}
 	if city.OptionsSchema != nil {
@@ -383,6 +484,16 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 		}
 		result.OptionDefaults = merged
 	}
+	// So do the permission flags kept from args. Which of a value and kept
+	// flags for the same option holds is up to decideOptions.
+	if city.optionFlags != nil {
+		result.optionFlags = maps.Clone(base.optionFlags)
+		if result.optionFlags == nil {
+			result.optionFlags = make(map[string][]string, len(city.optionFlags))
+		}
+		maps.Copy(result.optionFlags, city.optionFlags)
+	}
+	result.readFlags = mergeReadFlags(base.readFlags, city.readFlags, city.OptionDefaults)
 	if len(pruneOptionDefaults) > 0 && result.OptionDefaults != nil {
 		merged := make(map[string]string, len(result.OptionDefaults))
 		for k, v := range result.OptionDefaults {
@@ -503,6 +614,16 @@ func providerSchemaForLayerArgs(parent, child ProviderSpec) []ProviderOption {
 	return child.OptionsSchema
 }
 
+// normalizeProviderLayer reads the option flags in a layer's launch fields into
+// what a merge over parent keeps: those of declared choices into
+// option_defaults, other permission flags into optionFlags. family is the
+// built-in the layer descends from.
+func normalizeProviderLayer(spec, parent ProviderSpec, family string) ProviderSpec {
+	schema := providerSchemaForLayerArgs(parent, spec)
+	spec = permissionProfileFor(family).recordFlags(spec, parent, schema)
+	return normalizeProviderLayerArgsForSchema(spec, schema)
+}
+
 func normalizeProviderLayerArgsForSchema(spec ProviderSpec, schema []ProviderOption) ProviderSpec {
 	if len(schema) == 0 {
 		return spec
@@ -575,7 +696,7 @@ func BuiltinFamily(name string, cityProviders map[string]ProviderSpec) string {
 				if strings.TrimSpace(*spec.Base) == "" {
 					return ""
 				}
-				resolved, err := ResolveProviderChain(name, spec, cityProviders)
+				resolved, err := resolveProviderChain(name, spec, cityProviders, false)
 				if err != nil {
 					return ""
 				}
@@ -637,6 +758,7 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		TitleModel:             spec.TitleModel,
 		ACPCommand:             spec.ACPCommand,
 		UpstreamEnv:            spec.UpstreamEnv,
+		ProgramStatus:          spec.ProgramStatus.clone(),
 	}
 	// Deep-copy OptionsSchema to avoid aliasing the spec's slice.
 	if len(spec.OptionsSchema) > 0 {
@@ -668,11 +790,19 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		copy(rp.Args, spec.Args)
 	}
 
-	// Strip schema-managed flags from Args. This handles backward compatibility:
-	// if a city.toml still has schema-managed flags in args (e.g.,
-	// --dangerously-skip-permissions), they get removed because the option is
-	// covered by OptionsSchema. Inferred defaults preserve user intent.
-	if len(rp.OptionsSchema) > 0 && rp.Args != nil {
+	if spec.ArgsAppend != nil {
+		rp.ArgsAppend = make([]string, len(spec.ArgsAppend))
+		copy(rp.ArgsAppend, spec.ArgsAppend)
+	}
+
+	// Strip schema-managed flags from Args and ArgsAppend. This handles
+	// backward compatibility: if a city.toml still has schema-managed flags in
+	// args (e.g., --dangerously-skip-permissions), they get removed because
+	// the option is covered by OptionsSchema. Inferred defaults preserve user
+	// intent. Both slices share one inferred-defaults map, so a flag stripped
+	// from ArgsAppend lands in EffectiveDefaults once and never reappears in
+	// Args when mergeAgentOverrides re-folds ArgsAppend.
+	if len(rp.OptionsSchema) > 0 && (rp.Args != nil || rp.ArgsAppend != nil) {
 		allFlags := CollectAllSchemaFlags(rp.OptionsSchema)
 		inferredDefaults := make(map[string]string)
 		// Seed with existing OptionDefaults; same-layer Args override them
@@ -680,7 +810,12 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		for k, v := range spec.OptionDefaults {
 			inferredDefaults[k] = v
 		}
-		rp.Args = stripArgsSlice(rp.Args, allFlags, rp.OptionsSchema, inferredDefaults)
+		if rp.Args != nil {
+			rp.Args = stripArgsSlice(rp.Args, allFlags, rp.OptionsSchema, inferredDefaults)
+		}
+		if rp.ArgsAppend != nil {
+			rp.ArgsAppend = stripArgsSlice(rp.ArgsAppend, allFlags, rp.OptionsSchema, inferredDefaults)
+		}
 		// Compute EffectiveDefaults using inferred defaults (which include
 		// both the spec's OptionDefaults and any values inferred from stripped Args).
 		rp.EffectiveDefaults = ComputeEffectiveDefaults(rp.OptionsSchema, inferredDefaults, nil)
@@ -691,12 +826,15 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		rp.ProcessNames = make([]string, len(spec.ProcessNames))
 		copy(rp.ProcessNames, spec.ProcessNames)
 	}
+	rp.NotReadyMarkers = cloneStrings(spec.NotReadyMarkers)
 	if len(spec.Env) > 0 {
 		rp.Env = make(map[string]string, len(spec.Env))
 		for k, v := range spec.Env {
 			rp.Env[k] = v
 		}
 	}
+	rp.OptionFlags = maps.Clone(spec.optionFlags)
+	rp.readFlags = maps.Clone(spec.readFlags)
 	if len(spec.PermissionModes) > 0 {
 		rp.PermissionModes = make(map[string]string, len(spec.PermissionModes))
 		for k, v := range spec.PermissionModes {
@@ -714,8 +852,19 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 	return rp
 }
 
-func completeResolvedProviderResumeCommand(rp *ResolvedProvider) {
-	rp.ResumeCommand = completeResumeCommandDefaults(rp.ResumeCommand, rp.ResumeFlag, rp.ResumeStyle, rp.OptionsSchema, rp.EffectiveDefaults)
+// completeResolvedProviderResumeCommand adds the args of the options in force
+// that the written resume command lacks.
+func completeResolvedProviderResumeCommand(rp *ResolvedProvider) error {
+	d, err := rp.decideOptions(nil)
+	if err != nil {
+		return err
+	}
+	command, err := rp.composeResume(&d, false)
+	if err != nil {
+		return err
+	}
+	rp.writtenResumeCommand, rp.ResumeCommand = rp.ResumeCommand, command
+	return nil
 }
 
 // AgentHasHooks reports whether an agent has provider hooks installed
@@ -755,11 +904,22 @@ func AgentHasHooks(agent *Agent, ws *Workspace, providerName string, cityProvide
 
 // mergeAgentOverrides applies non-zero agent-level fields on top of the
 // resolved provider. Env merges additively (agent keys add to / override
-// base keys). All other fields replace when set.
+// base keys). All other fields replace when set. Agent args are the leaf
+// layer: normalizeAgentArgs keeps the options their schema-managed flags
+// select, which override the agent's own option_defaults for those keys.
 func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
+	agentDefaults := cloneStringMap(agent.OptionDefaults)
+	var readFlags map[string][]string
 	if len(agent.Args) > 0 {
-		rp.Args = make([]string, len(agent.Args))
-		copy(rp.Args, agent.Args)
+		args, permissionFlags, read := recordAgentFlags(rp, agent)
+		readFlags = read
+		rp.Args, agentDefaults = normalizeAgentArgs(rp.OptionsSchema, args, agentDefaults)
+		rp.Args = append(rp.Args, permissionFlags...)
+		// Agent args replace the provider's Args, which already carry the
+		// provider's args_append; re-fold it so the replace does not drop it.
+		// rp.ArgsAppend holds only non-schema entries, so no flag duplicates
+		// what EffectiveDefaults already emits.
+		rp.Args = append(rp.Args, rp.ArgsAppend...)
 	}
 	if agent.PromptMode != "" {
 		rp.PromptMode = agent.PromptMode
@@ -785,6 +945,7 @@ func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
 	}
 	if agent.ResumeCommand != "" {
 		rp.ResumeCommand = agent.ResumeCommand
+		rp.Provenance.setFieldLayer(resumeCommandField, agentLayer(agent))
 	}
 	// Env merges additively.
 	if len(agent.Env) > 0 {
@@ -797,14 +958,96 @@ func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
 	}
 
 	// OptionDefaults: agent overrides merge on top of effective defaults.
-	if len(agent.OptionDefaults) > 0 {
+	rp.readFlags = mergeReadFlags(rp.readFlags, readFlags, agentDefaults)
+	if len(agentDefaults) > 0 {
 		if rp.EffectiveDefaults == nil {
 			rp.EffectiveDefaults = make(map[string]string)
 		}
-		for k, v := range agent.OptionDefaults {
+		for k, v := range agentDefaults {
 			rp.EffectiveDefaults[k] = v
+			rp.Provenance.setMapKeyLayer(optionDefaultsField, k, agentLayer(agent))
 		}
 	}
+}
+
+// recordAgentFlags is permissionProfile.recordFlags for an agent's args, which go
+// over the resolved provider. It returns the args to normalize and, apart from
+// them, the permission flags normalization must not read. read are those it
+// reads as option values (permissionProfile.schemaReads).
+func recordAgentFlags(rp *ResolvedProvider, agent *Agent) (args, permissionFlags []string, read map[string][]string) {
+	profile := permissionProfileFor(rp.BuiltinAncestor)
+	args = agent.Args
+	if profile == nil || len(rp.OptionsSchema) == 0 {
+		return args, nil, nil
+	}
+	_, command, _ := lastCommand(rp.Command)
+	var kept []permissionArg
+	if line := profile.readLine(rp.Command, args...); line.kind == fixedLine {
+		kept = line.flags
+	}
+	flags, _ := profile.split(command, args)
+	read, ok := profile.schemaReads(rp.OptionsSchema, agent.OptionDefaults, flags, args)
+	if !ok {
+		var declared []permissionArg
+		declared, args = profile.take(command, args, declaredFlag(rp.OptionsSchema))
+		kept, permissionFlags = append(kept, flags...), shellquote.Split(flagText(declared))
+	}
+	for option, written := range profile.byOption(rp.OptionsSchema, kept) {
+		if rp.OptionFlags == nil {
+			rp.OptionFlags = make(map[string][]string)
+		}
+		rp.OptionFlags[option] = written
+		rp.Provenance.setMapKeyLayer(optionFlagsField, option, agentLayer(agent))
+	}
+	return args, permissionFlags, read
+}
+
+// normalizeAgentArgs returns a copy of an agent's args with the
+// schema-managed flags stripped, plus defaults (the agent's own
+// option_defaults) with the options those flags select merged over them.
+// Unlike a provider layer, the args are kept as written, and defaults
+// returned unchanged, when any schema flag in them belongs to no option they
+// select, such as one group of a grouped choice: stripping it would silently
+// drop the flag and leave its option at the default, which can grant more
+// than the args asked for.
+func normalizeAgentArgs(schema []ProviderOption, args []string, defaults map[string]string) ([]string, map[string]string) {
+	kept := cloneStrings(args)
+	if len(schema) == 0 {
+		return kept, defaults
+	}
+	selected := make(map[string]string)
+	stripped := stripArgsSlice(kept, CollectAllSchemaFlags(schema), schema, selected)
+	if !schemaFlagsBelongToSelected(schema, kept, selected) {
+		return kept, defaults
+	}
+	if defaults == nil {
+		defaults = make(map[string]string, len(selected))
+	}
+	for key, value := range selected {
+		defaults[key] = value
+	}
+	return stripped, defaults
+}
+
+// schemaFlagsBelongToSelected reports whether every schema flag group that
+// appears in args belongs to a choice of an option whose key is in selected.
+func schemaFlagsBelongToSelected(schema []ProviderOption, args []string, selected map[string]string) bool {
+	var selectedSchema []ProviderOption
+	for _, opt := range schema {
+		if _, ok := selected[opt.Key]; ok {
+			selectedSchema = append(selectedSchema, opt)
+		}
+	}
+	owned := make(map[string]bool)
+	for _, group := range CollectAllSchemaFlags(selectedSchema) {
+		owned[strings.Join(group, "\x00")] = true
+	}
+	for _, group := range CollectAllSchemaFlags(schema) {
+		if _, found := findTokenSequenceInArgs(args, group, nil); found && !owned[strings.Join(group, "\x00")] {
+			return false
+		}
+	}
+	return true
 }
 
 // resolvedChainToSpec folds a chain-resolved ResolvedProvider back into
@@ -818,6 +1061,11 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	if r.Args != nil {
 		out.Args = append([]string(nil), r.Args...)
 	}
+	// The leaf's raw ArgsAppend would drop what ancestors contributed and
+	// still carry schema-managed flags; the resolved chain has both right.
+	out.ArgsAppend = append([]string(nil), r.ArgsAppend...)
+	out.optionFlags = maps.Clone(r.OptionFlags)
+	out.readFlags = maps.Clone(r.readFlags)
 	if r.PromptMode != "" {
 		out.PromptMode = r.PromptMode
 	}
@@ -832,6 +1080,9 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	}
 	if r.ProcessNames != nil {
 		out.ProcessNames = append([]string(nil), r.ProcessNames...)
+	}
+	if r.NotReadyMarkers != nil {
+		out.NotReadyMarkers = append([]string(nil), r.NotReadyMarkers...)
 	}
 	// Tri-state *bool: preserve from leaf if set; else fold from the
 	// resolved value only when some chain layer explicitly contributed it.
@@ -887,6 +1138,21 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 			out.Env[k] = v
 		}
 	}
+	// upstream_env is the harness's serving-env contract, and it is merged
+	// through the chain by MergeProviderOverBuiltin. Folding the resolved
+	// chain back onto the leaf has to carry it, or a provider written as
+	// `base = "builtin:claude"` loses the binding its base declares: the
+	// upstream axis then hard-errors with "declares no upstream_env.api_key
+	// binding" for a harness that does declare one. Per field, leaf wins.
+	if out.UpstreamEnv.BaseURL == "" {
+		out.UpstreamEnv.BaseURL = r.UpstreamEnv.BaseURL
+	}
+	if out.UpstreamEnv.APIKey == "" {
+		out.UpstreamEnv.APIKey = r.UpstreamEnv.APIKey
+	}
+	if out.UpstreamEnv.AuthToken == "" {
+		out.UpstreamEnv.AuthToken = r.UpstreamEnv.AuthToken
+	}
 	if r.PermissionModes != nil {
 		out.PermissionModes = make(map[string]string, len(r.PermissionModes))
 		for k, v := range r.PermissionModes {
@@ -896,6 +1162,8 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	if r.OptionsSchema != nil {
 		out.OptionsSchema = deepCopyProviderOptions(r.OptionsSchema)
 	}
+	// The chain walk already merged every layer's binding, the leaf's included.
+	out.ProgramStatus = r.ProgramStatus.clone()
 	// EffectiveDefaults on ResolvedProvider is the normalized merged defaults;
 	// replace OptionDefaults on the folded spec so same-layer schema-managed
 	// args cannot be shadowed again by the original stale leaf map.
