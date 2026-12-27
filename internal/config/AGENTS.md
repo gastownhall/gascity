@@ -95,3 +95,16 @@ agent's own qualified name is not a pool route.
 The controller builds this command only for expanded pool instances, which
 always have a `PoolName`. That includes `max_active_sessions = 1` pools, where
 it equals the agent's own qualified name. The empty case is a guard.
+
+## Generated reads re-check what they push
+
+A generated single-store `bd ready` or `bd list` read that pushes
+`--metadata-field`, `--unassigned` or `--no-assignee` re-applies the same
+predicates to its answer before anything uses the rows. A bead store may
+ignore them and return unfiltered rows, as Beads Cloud cells did. Build such a
+read from a `pushedReadFilter`: the flags and the jq re-check
+(`clientFilterScript`, or `jqSelect` inside an existing jq filter) both render
+from it, so they cannot diverge. Leave `--exclude-type` and `--exclude-label`
+on the server. Do not add the re-check to the federated `gc ready` programs:
+that reader re-applies its predicates in Go, and its programs stay
+byte-identical.

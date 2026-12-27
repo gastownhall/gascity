@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/execenv"
@@ -367,7 +369,13 @@ func checkCondition(a Order, opts TriggerOptions) TriggerResult {
 	cleanupCommand := prepareConditionCommand(cmd, conditionCheckSignalGrace)
 	cmd.WaitDelay = conditionCheckPostCancelWaitDelay
 	cmd.Stdout = io.Discard
-	cmd.Env = mergeConditionEnv(os.Environ(), opts.ConditionEnv)
+	// The check is killed at its deadline, so a store open inside it makes no
+	// extra attempt after a transient refusal that it could not finish by then.
+	conditionEnv := opts.ConditionEnv
+	if deadline, ok := ctx.Deadline(); ok {
+		conditionEnv = append(slices.Clip(conditionEnv), beads.StoreOpenDeadlineEnvEntry(deadline))
+	}
+	cmd.Env = mergeConditionEnv(os.Environ(), conditionEnv)
 	secrets := conditionCheckSensitiveValues(cmd.Env)
 	captureBytes := conditionCheckStderrTailBytes
 	if len(secrets) > 0 {
@@ -478,8 +486,13 @@ func conditionCheckSensitiveValues(env []string) []string {
 	return values
 }
 
+// mergeConditionEnv merges a condition check's env over environ. A check
+// may run bd against the order's store, so an inherited migrate consent or bd
+// remote selector never reaches it and bd's personal-remote opt-out is pinned
+// on (beads.WithoutBDMigrateConsentEnv, beads.WithoutBDAmbientRemotes), as for
+// gc's other bd child envs.
 func mergeConditionEnv(environ, extra []string) []string {
-	return execenv.MergeEntries(environ, extra)
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(execenv.MergeEntries(environ, extra)))
 }
 
 // checkEvent checks if matching events exist after the last cursor position.

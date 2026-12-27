@@ -418,6 +418,8 @@ go_darwin_check_test(
         "//internal/testpolicy/waiverclock:waiverclock_test",
         "//internal/testpolicy/waiverexpiry:waiverexpiry",
         "//internal/testpolicy/waiverexpiry:waiverexpiry_test",
+        "//internal/testutil/bdserve:bdserve",
+        "//internal/testutil/bdserve:bdserve_test",
         "//internal/testutil/providerledger:providerledger",
         "//internal/testutil/providerledger:providerledger_test",
         "//internal/testutil:testutil",

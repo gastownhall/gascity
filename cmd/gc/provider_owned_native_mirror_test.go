@@ -40,7 +40,7 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 
 	// R1 init and dispatch.
 	{"gc-beads-bd.sh", "main dispatch"}:                  "ddd8e37dc463a1d287e23eda51091361e8849ac077c9264b708928a4c851cb8c",
-	{"gc-beads-bd.sh", "op_provider_owned_init"}:         "37f53711fda703df9f2b75c19f463e2ab80aebf7286e002bbbe29ccebe85ca3d",
+	{"gc-beads-bd.sh", "op_provider_owned_init"}:         "2ef970d709c25981fd1c8fd00f9e8db3dc41104dd6c30242e747e2b21d4f6d7f",
 	{"gc-beads-bd.sh", "require_proxied_idle_timeout"}:   "1967c10a9c4a3e84160421f359db39554fda82b9e2e34e2f32afc7cd942c3502",
 	{"gc-beads-bd.sh", "anchor_fresh_beads_dir"}:         "b59c29f8cdcfaee928a96290581fac932a652bc9f3b6770e5245ed8ee509a153",
 	{"gc-beads-bd.sh", "release_fresh_beads_dir_anchor"}: "f4bc352834bccb297405d2727a934062a801b87153153dff1fdae3f56aef4995",

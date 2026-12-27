@@ -15,6 +15,7 @@ go_library(
 go_test(
     name = "processenv_test",
     srcs = [
+        "beads_remote_selector_test.go",
         "envfile_test.go",
         "gcbin_path_test.go",
         "provider_test.go",

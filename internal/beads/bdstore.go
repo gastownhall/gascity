@@ -928,10 +928,10 @@ const (
 // (WithoutBDMigrateConsentEnv): a script this runner starts runs bd too.
 func execEnvFor(name string, baseEnv []string, overrides map[string]string, readsStandardOTEL func() bool) []string {
 	if name != "bd" {
-		return WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides))
+		return WithoutBDAmbientRemotes(WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides)))
 	}
 	baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
-	return WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL))
+	return WithoutBDAmbientRemotes(WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)))
 }
 
 // translateBdLegacyOTELEnv rewrites the legacy BD_OTEL_METRICS_URL /
@@ -1542,6 +1542,18 @@ func isBdRequestRefusal(err error) bool {
 	return bdServerErrorStatus.MatchString(msg) || bdRequestNeverAnswered(msg)
 }
 
+// IsBdRequestFailure reports whether err, from a read of a bd-served store,
+// is a failure of the request itself rather than an answer about the ids in
+// it (isBdRequestRefusal): bd serve refusing the request (a 401, 403, 407 or
+// 429) or failing it (any 5xx), the request never reaching the store or
+// never getting its answer (an unreachable server, a failed credential
+// command), or a canceled or expired command. Such a failure proves nothing
+// about whether the store holds a bead, so a caller that acts on absence must
+// not take it for one.
+func IsBdRequestFailure(err error) bool {
+	return isBdRequestRefusal(err)
+}
+
 // isBdOperationUnsupported reports whether err is bd telling us a backend
 // does not implement the attempted operation at all (e.g. the Postgres
 // backend's "IssueRelations" gap behind `bd dep list`, ga-7i7ts) as opposed
@@ -1596,17 +1608,36 @@ func isExactIDQueryable(id string) bool {
 }
 
 // isBdClaimConflictMessage reports whether bd refused a claim because of the
-// bead's own state: another actor holds it, or its status is not claimable
-// (closed, deferred or blocked since the caller read it). bd prints the
-// latter as beads' ErrNotClaimable sentinel followed by the status, on both its
-// direct and proxied-server update paths. Either refusal wrote nothing.
+// bead's own state: another actor holds it, or it is not claimable (closed,
+// deferred or blocked since the caller read it). bd prints a status refusal
+// as beads' ErrNotClaimable sentinel followed by the status, on both its
+// direct and proxied-server update paths. From bd 1.5 a claim of an issue
+// with a live local blocker is refused too, as ErrClaimBlocked's text
+// ("cannot claim blocked issue: <id> is blocked by [<blockers>]");
+// bdClaimBlockedRefusalText spells it because the beads library gc links
+// (1.4.x) does not have the sentinel. Every one of these refusals wrote
+// nothing.
 func isBdClaimConflictMessage(msg string) bool {
 	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "already assigned") ||
 		strings.Contains(msg, "already claimed") ||
 		strings.Contains(msg, "claimed by") ||
 		strings.Contains(msg, "claim conflict") ||
-		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error()))
+		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error())) ||
+		strings.Contains(msg, bdClaimBlockedRefusalText)
+}
+
+// bdClaimBlockedRefusalText is bd 1.5's ErrClaimBlocked text, lowercased: the
+// lifecycle's refusal to claim an issue that still has a live local blocker
+// (beads issueops/errors.go). bd 1.4 never prints it.
+const bdClaimBlockedRefusalText = "cannot claim blocked issue"
+
+// IsBdClaimConflictText reports whether text is bd's refusal of a claim
+// because of the bead's own state (isBdClaimConflictMessage). It is exported
+// for the `gc bd update --claim` passthrough, which reads bd's output rather
+// than going through BdStore.Claim.
+func IsBdClaimConflictText(text string) bool {
+	return isBdClaimConflictMessage(text)
 }
 
 // mapBdStatus maps bd's statuses to Gas City's 3. bd uses: open,
@@ -2090,9 +2121,11 @@ func isBdSQLUnsupportedInEmbeddedMode(err error) bool {
 // Claim atomically claims an open bead through bd update --claim.
 //
 // It returns ok=false with a nil error when bd refuses the claim because of
-// the bead's own state: another actor holds it, or its status is not claimable.
-// That is the conflict verdict SQLiteStore.Claim and NativeDoltStore.Claim
-// return for the same refusals. The caller controls the claim actor through the
+// the bead's own state: another actor holds it, its status is not claimable,
+// or (from bd 1.5) it still has a live local blocker. That is the conflict
+// verdict SQLiteStore.Claim and NativeDoltStore.Claim return for the first two;
+// neither refuses a blocked claim (they claim it), a difference that comes
+// from bd's own policy. The caller controls the claim actor through the
 // store's CommandRunner environment, typically BEADS_ACTOR.
 func (s *BdStore) Claim(id string) (Bead, bool, error) {
 	out, err := s.runBDTransientWriteOutput("update", id, "--claim", "--json")
@@ -3363,6 +3396,10 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		result[i] = issues[i].toBead()
 	}
 	s.noteInlineDependencyProjection(issues, result)
+	// The caller's applyListQuery cuts the metadata filter exactly; a row
+	// outside the --metadata-field pairs this read sent is the server
+	// ignoring them, and is reported once.
+	s.noteServerFilterDrops(countOutsideMetadata(result, serverQuery.Metadata), serverQuery.Metadata, false)
 	if parseErr != nil {
 		return result, &PartialResultError{Op: "bd list", Err: parseErr}, nil
 	}
@@ -3872,6 +3909,12 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		if q.Assignee != "" && bead.Assignee != q.Assignee {
 			continue
 		}
+		// The advisory predicates are not sent to bd (bdReadyArgs), so they
+		// are applied here, before the limit, and a drop is not a server
+		// defect to report.
+		if !readyPushedPredicatesMatch(bead, q.Unassigned, q.MetadataEquals) {
+			continue
+		}
 		candidates = append(candidates, bead)
 	}
 	filtered, filterErr := s.filterReadyByWorkOutcome(candidates)
@@ -3947,10 +3990,22 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		depsByID[c.ID] = c.Dependencies
 	}
+	// A ':'-holding target whose bd prefix is not its dependent's
+	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
+	// such as "discovered-from:<id>" stored as a blocks target) is one bd
+	// files as external and never blocks on, so bd's verdict never judged it
+	// closed and the veto has nothing to extend. It is not looked up, and
+	// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
+	// would read as absent at best, and at worst fail the whole lookup, and
+	// with it every Ready, on each read. A same-prefix target is looked up
+	// whatever it holds: bd accepts an explicit id with a ':'.
+	vetoes := func(dependentID string, d Dep) bool {
+		return IsReadyBlockingDependencyType(d.Type) && !BlockingTargetIsExternalLiteral(dependentID, d.DependsOnID)
+	}
 	blockerIDSet := make(map[string]bool)
-	for _, deps := range depsByID {
+	for id, deps := range depsByID {
 		for _, d := range deps {
-			if IsReadyBlockingDependencyType(d.Type) {
+			if vetoes(id, d) {
 				blockerIDSet[d.DependsOnID] = true
 			}
 		}
@@ -3970,7 +4025,7 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		blocked := false
 		for _, d := range depsByID[c.ID] {
-			if !IsReadyBlockingDependencyType(d.Type) {
+			if !vetoes(c.ID, d) {
 				continue
 			}
 			if statusByID[d.DependsOnID] == "closed" && workOutcomeByID[d.DependsOnID] == beadmeta.WorkOutcomeBlocked {

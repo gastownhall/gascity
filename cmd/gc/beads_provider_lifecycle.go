@@ -2234,7 +2234,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				return err
 			}
 			if strings.TrimSpace(cityPath) == "" {
-				baseEnv = beads.WithoutBDMigrateConsentEnv(os.Environ())
+				baseEnv = providerInitBaseEnvWithoutCity()
 			}
 			env := overlayEnvEntries(baseEnv, map[string]string{
 				"BEADS_DIR": filepath.Join(dir, ".beads"),
@@ -2322,6 +2322,13 @@ func initDefaultRigBdStore(cityPath, dir, prefix, doltDatabase string) error {
 	}
 	env := map[string]string{
 		"BEADS_DIR": filepath.Join(dir, ".beads"),
+		// A gc store never adopts a Dolt remote derived from git origin, and a
+		// rig is often a clone of a project whose origin has Dolt history:
+		// bd 1.5 refuses that non-interactive init without consent. The
+		// variable, not --no-adopt, because bd 1.4.x init has no such flag
+		// and ignores the variable. Only this init gets it; bd dolt push and
+		// bd sync read it too.
+		"BD_NO_REMOTE_ADOPT": "1",
 	}
 	if err := pinBdGCEnvironment(env); err != nil {
 		return err
@@ -4377,4 +4384,12 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 		return fmt.Errorf("exec beads %s: %s", args[0], msg)
 	}
 	return nil
+}
+
+// providerInitBaseEnvWithoutCity is the env a provider's bd init runs with when
+// no city path is known: gc's process env without bd's migrate consent or a bd
+// remote selector, and with bd's personal-remote opt-out pinned on, as every
+// bd child env gc builds.
+func providerInitBaseEnvWithoutCity() []string {
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(os.Environ()))
 }

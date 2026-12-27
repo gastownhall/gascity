@@ -825,6 +825,13 @@ func (s *emittingClassStore) DeleteBatch(ids []string) error {
 // by-id verdict read (beads.GetMany) of a CLI-held binding one Get at a time.
 // An engine without one (SQLite) reports beads.ErrExactBatchGetUnsupported, and
 // the caller reads per id, as over a wrapper without the method.
+// ListFullScan forwards a full scan its caller names as one
+// (beads.ListFullScan) to the engine, so a census through the emitter keeps
+// the engine's full-scan read deadline.
+func (s *emittingClassStore) ListFullScan(query beads.ListQuery) ([]beads.Bead, error) {
+	return beads.ListFullScan(s.Store, query)
+}
+
 func (s *emittingClassStore) GetExactBatch(ids []string) (map[string]beads.Bead, []string, error) {
 	getter, ok := s.Store.(beads.ExactBatchGetter)
 	if !ok {

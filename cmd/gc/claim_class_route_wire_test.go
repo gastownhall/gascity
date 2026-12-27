@@ -110,9 +110,11 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverAWireWorkStore(t *testing.T)
 // (hookClaimWithBdStore, hookReadClaimedBeadWithBdStore) over bd's real
 // replies. No sentinel crosses the subprocess boundary, so the claim's miss is
 // text the not-found predicate does not recognize, and it is the settling read
-// (`bd show`, legProvedAbsent) that proves the work leg holds no such row and
-// lands the claim in the binding. Without that read every seat spawned for the
-// wisp skips it and drains.
+// (`bd show`) that proves the work leg holds no such row and lands the claim in
+// the binding. hookClaimThroughStore makes that read for every failed claim
+// (settleFailedHookClaim) and returns its not-found with the claim's error, so
+// legProvedAbsent does not read the leg again. Without the read every seat
+// spawned for the wisp skips it and drains.
 func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *testing.T) {
 	const (
 		wisp     = "gcg--9223372036838841776"
@@ -150,7 +152,7 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 		}
 	}
 	cityDir := t.TempDir()
-	if _, _, err := hookClaimWithBdStore(context.Background(), cityDir, nil, wisp, "bd.dog-1"); err == nil || hookClaimBeadIsElsewhere(err) {
+	if _, _, err := hookClaimBdStoreContext(context.Background(), cityDir, nil, "bd.dog-1").Claim(wisp); err == nil || hookClaimBeadIsElsewhere(err) {
 		t.Fatalf("fixture: the subprocess claim answered %v, want an error that names no miss", err)
 	}
 	ran = nil

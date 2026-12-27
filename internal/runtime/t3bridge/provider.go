@@ -2030,6 +2030,13 @@ func buildThreadEnv(env map[string]string) map[string]string {
 	if tok := threadEnv["GC_INSTANCE_TOKEN"]; tok != "" {
 		threadEnv["BEADS_HOLDER_TOKEN"] = tok
 	}
+	// Forward bd's personal-remote opt-out as the session carries it (pinned
+	// on for every session; a config layer may opt back in), so the thread's
+	// bd never sends the user's saved login instead of the city's credential
+	// ladder. Placed before the doltlite branch so both return paths carry it.
+	if value := env[beads.BDPersonalRemotesOptOutEnv]; value != "" {
+		threadEnv[beads.BDPersonalRemotesOptOutEnv] = value
+	}
 	if strings.EqualFold(threadEnv["GC_BEADS_BACKEND"], "doltlite") || strings.EqualFold(env["BEADS_BACKEND"], "doltlite") {
 		for _, key := range []string{
 			"GC_DOLT_HOST",

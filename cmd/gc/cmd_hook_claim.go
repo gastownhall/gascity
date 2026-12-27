@@ -1180,9 +1180,10 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 // agent's work-directory bd context, so a graph step in a relocated class store
 // is visible-but-unclaimable until the claim is class-routed (ga-601v2).
 // beads.ErrNotFound is the ONLY error that carries that proof: BdStore.Claim
-// wraps it when bd reports no such issue, and every other failure — a write
-// timeout, store contention, a controller-socket flap — leaves ownership
-// unresolved and must keep failing closed.
+// wraps it when bd reports no such issue, and settleFailedHookClaim wraps it
+// when the read-back of a failed claim finds no such bead. Every other failure
+// — a write timeout, store contention, a controller-socket flap — leaves
+// ownership unresolved, and is settled from the bead's row or fails closed.
 func hookClaimBeadIsElsewhere(err error) bool {
 	return errors.Is(err, beads.ErrNotFound)
 }
@@ -1191,7 +1192,9 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // candidate and returns a terminal result carrying the exit code of the
 // work-result write. A claim lost to a different live claimant is surfaced as a
 // bead.claim_rejected event before moving on. A candidate whose claim mutation
-// errors is logged and skipped so one unclaimable id cannot wedge the hook. When
+// errors is logged and skipped so one unclaimable id cannot wedge the hook,
+// unless its row shows the claim landed after all (it is claimed) or cannot be
+// read back (the hook stops: errHookClaimUnresolved). When
 // no candidate can be claimed — none match this session, every claimable one was
 // lost to another claimant, or every claimable one errored — it returns a
 // non-terminal result (no output written) so a federated caller can try a later
@@ -1287,6 +1290,15 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 				// Stop immediately: trying another candidate or draining would strand
 				// the assignment while falsely reporting idle work.
 				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
+				return hookClaimResult{terminal: true, code: 1}
+			}
+			if errors.Is(err, errHookClaimUnresolved) {
+				// The write failed and the bead could not be read back, so the
+				// claim may have landed. Stop for the same reason as above:
+				// claiming another candidate, or draining, would strand this
+				// one if it did. The next tick adopts it if it is ours.
+				fmt.Fprintf(stderr, "gc hook --claim: %v; stopping without claiming other work\n", err) //nolint:errcheck
+				ops.emitClaimFailed(candidate.ID, opts, err)
 				return hookClaimResult{terminal: true, code: 1}
 			}
 			// A single unclaimable candidate (a routed id whose bead was deleted,
@@ -2854,10 +2866,12 @@ func hookClaimReclaimWithBdStore(ctx context.Context, dir string, env []string, 
 //
 // It is factored out rather than duplicated because the classification IS the
 // contract the caller reads — a lost race must be reported as a rejection and
-// not as an error, a stale projection must not be treated as ours, and a failed
+// not as an error, a stale projection must not be treated as ours, a failed
 // canonical readback must be surfaced with ok=true so the caller stops instead
-// of draining. Two copies of that would be two chances to disagree, and the
-// paths that disagree about ownership are this program's recurring bug class.
+// of draining, and a failed write is settled from the bead's own row, because
+// a write whose answer was lost may still have landed (settleFailedHookClaim).
+// Two copies of that would be two chances to disagree, and the paths that
+// disagree about ownership are this program's recurring bug class.
 //
 // claim and get are the store's own operations: the bd context's Claim takes the
 // assignee implicitly (BEADS_ACTOR in the subprocess env) while the class
@@ -2866,7 +2880,9 @@ func hookClaimReclaimWithBdStore(ctx context.Context, dir string, env []string, 
 func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bool, error), get func(string) (beads.Bead, error)) (beads.Bead, bool, error) {
 	claimed, ok, err := claim()
 	if err != nil {
-		return beads.Bead{}, false, err
+		// A failed write is not proof the claim failed: settle it from the
+		// bead's own row (claim_unknown_outcome.go).
+		return settleFailedHookClaim(beadID, assignee, err, get)
 	}
 	if !ok {
 		// Claim conflict: re-read the bead so the caller can surface who won

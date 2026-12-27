@@ -97,37 +97,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the permission options of its last launch too, where it used to come
   back without them.
 
-- **gc links beads v1.4.2, and CI, the k8s agent image and the pinned
-  installer move to bd v1.4.2.** The linked library's schema is v74/31 (main
-  and ignored migration lanes), up from v66/26. A store a bd 1.3.x created or
-  last migrated stays at v66 until an operator runs `bd migrate schema` with
-  bd 1.4 (one-way; back up first with the bd you have now, since bd 1.4
-  refuses `bd export` and `bd backup` on an unmigrated store). gc does not
-  migrate it: the library refuses to open a behind store unless
-  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is set in gc's own
-  environment, so do not export either where gc runs. The library also
-  refuses a server-mode open of any `dolt sql-server` older than 2.6.0,
-  including external servers gc does not manage: upgrade such a server to
-  Dolt 2.6.0 or newer and restart it. A gc-managed server started by an older
-  Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also runs bd 1.4.0, 1.4.1 and 1.4.2, and refuses bd 1.4's new
-  `versions` command and 1.4.1's new `dolt secure-root` there until they are
-  vetted. bd 1.4.1 and later set a Dolt root password on each proxied-server
-  workspace they create, and a bd older than 1.4.1 cannot open such a
-  workspace; an existing one keeps its passwordless root.
+- **gc links the beads 1.5 library (release/1.5.0, v1.5.0-rc.2), and CI,
+  the k8s agent image and the pinned installer move to bd v1.5.0-rc.2.** The
+  linked library's schema is v75/32 (main and ignored migration lanes), up
+  from v74/31 for beads 1.4 and v66/26 for the beads 1.3 library gc 1.5.x
+  linked. Beads 1.5's new migrations (main 0075 and ignored 0032) add no
+  table or column: they record, then run, a one-time recompute of
+  `is_blocked` (gastownhall/beads#7037). bd 1.5 never migrates an existing
+  store without explicit consent: on a store a bd 1.4.x or 1.3.x left behind,
+  a bd 1.5 write refuses until an operator consents with bd 1.5. Reads keep
+  working on server-mode and proxied stores while the store has every column
+  bd reads; an embedded store refuses reads too. What bd prints depends on the
+  store: an embedded store says bd "no longer migrates a database without
+  explicit consent", while gc's server-mode and proxied stores print bd's
+  shared-server or remote-migrate gate. Upgrade every bd that shares a store
+  together, then consent once per store with `bd migrate schema`, or with
+  the form bd asks for: a proxied-server store, gc's default, needs
+  `bd migrate schema --force` with its clients stopped (`gc stop`, the
+  command, then `gc start`). That is one-way: back up first with the bd you
+  have now, and afterwards a bd 1.4.x refuses the store. See bd's
+  [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0-rc.2/docs/getting-started/upgrading.md#database-migrations)
+  and the [v1.5.0-rc.2 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0-rc.2/CHANGELOG.md#upgrade-notes)
+  for every consent form and for stores shared by several clients. gc does
+  not migrate such a store itself: a store a bd 1.4.x created stays at
+  v74/31, and gc's native store declines it and serves it through the city's
+  bd. The one consent gc's own store open can carry, under
+  `beads.allow_schema_behind_migrate`, never crosses a beads series. Do not
+  export `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` where gc runs. The
+  library also refuses a server-mode open of any `dolt sql-server` older than
+  2.6.0, including external servers gc does not manage: upgrade such a server
+  to Dolt 2.6.0 or newer and restart it. A gc-managed server started by an
+  older Dolt keeps running it until `gc stop` and `gc start`. A split city's
+  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.2 (a later 1.5
+  whose command tree differs is refused until gc pins it). Until they are
+  vetted it refuses there bd 1.4's `versions`, 1.4.1's `dolt secure-root`,
+  bd 1.5's new `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt`, `stdlib`,
+  `remote` and `disconnect` commands, and both ways bd 1.5 sends one command
+  to a named service: the global `-R`/`--remote` wherever it appears, and a
+  qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete`.
+  `auth login` and `remote login` are also refused because they can wait on
+  terminal input (a credential helper's prompt, a token on stdin) that no
+  agent session answers. bd 1.4.1 and later set a Dolt root password on each
+  proxied-server workspace they create, and a bd older than 1.4.1 cannot open
+  such a workspace; an existing one keeps its passwordless root.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's
   `BD_ALLOW_MIGRATE`.** The opt-in now lets gc's own store migrate only a
   database already in the linked beads series (main schema cursor at or
-  above the series' first release, v74 for beads 1.4) and only while the
+  above the series' first release, v75 for beads 1.5) and only while the
   pinned bd is not of an older series; anything else fails the native-store
   preflight and stays on bd, with the `bd migrate schema` an operator runs.
   An opted-in scope on an external Dolt endpoint whose schema the preflight
   cannot read (a TLS or credential-command gateway) stays on bd as well,
   since the opt-in cannot be checked there; with the opt-in off, such a
   scope opens natively as before and the library's own migrate gate decides.
-  With beads 1.4 linked, the library migrates a store whenever
+  As with beads 1.4, the linked beads 1.5 library migrates a store whenever
   `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is in gc's environment, so
   gc's direct store opens now always run with `BD_ALLOW_MIGRATE` unset, as
   they already did `BD_ALLOW_REMOTE_MIGRATE` outside the opt-in. As beads
@@ -163,18 +188,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database gc reports as current, and its own message names the schema it
   needs.
 
-- **gc init and gc start refuse a bd outside >= 1.4.0, < 1.5.0.** gc now
-  links the beads 1.4 library, so the supported bd is the 1.4 series: a bd
-  1.3.x cannot serve a store the 1.4 library migrated, and gc has not been
-  qualified against bd 1.5. The check judges the bd the city's stores run (its
+- **gc init and gc start refuse a bd outside >= 1.4.0, < 1.6.0; gc 1.6.0
+  needs bd 1.4.0 or newer and is tested with bd 1.5 (v1.5.0-rc.2).** gc now
+  links the beads 1.5 library, so the supported bd is the 1.5 series and the
+  1.4 series before it: a bd 1.3.x cannot serve a store a bd 1.4 migrated,
+  and gc has not been qualified against bd 1.6. Linking 1.5 does not raise
+  the floor: a store a bd 1.4.x created stays at v74/31, where bd 1.4.x keeps
+  serving it, until an operator migrates it with bd 1.5. Until then gc serves
+  that store through bd rather than its native store, so work that needs the
+  native store waits for the migration: on such a city every
+  `gc storage split` and `gc storage migrate --from-work` refuses, with
+  nothing written, until the city runs bd 1.5 and its work store is
+  migrated. The check judges the bd the city's stores run (its
   `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`), reads it once
   per run, and refuses with `bd (found v1.3.4; this gc supports bd >= 1.4.0
-  and < 1.5.0)` and the remedy: below the range, install a bd 1.4.x release,
-  backing up each store with the bd you have now first (after the upgrade
-  `gc start` and `gc doctor` list each store that needs `bd migrate schema`,
-  which is one-way); at or above it, install a bd 1.4.x release or a Gas City
-  release that supports bd 1.5. A prerelease counts as its release, and a bd
-  whose version is not a release version (`dev`) is allowed with a warning.
+  and < 1.6.0)` and the remedy: below the range, install
+  a bd 1.4.x or 1.5.x release, backing up each store with the bd you have now
+  first (after the upgrade `gc start` and `gc doctor` list each store that
+  needs `bd migrate schema`, which is one-way); at or above it, install a bd
+  1.4.x or 1.5.x release or a Gas City release that supports bd 1.6. A
+  prerelease counts as its release (`1.5.0-rc.1` is accepted, `1.6.0-rc.1`
+  is refused), and a bd whose version is not a release version (`dev`) is
+  allowed with a warning.
   The floor applies to every bd, bd-enterprise builds included (they report
   1.3.4 and are refused like any other bd below the range). The same range
   now also governs the supervisor's city start and `gc doctor`'s
@@ -182,6 +217,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal into a warning. A city with no bd provider never runs bd. The bd
   pack's `check-bd` doctor check and the minimum-supported bd
   (`BD_PREV_VERSION`) move to 1.4.0 with it.
+
+- **With bd 1.5, gc's own `bd init` never adopts a remote derived from
+  `git origin`.**
+  Given no remote, bd 1.5's `bd init` derives one from `git origin`, and when
+  that origin carries Dolt history (`refs/dolt/data`) it adopts it only with
+  consent: a run that cannot ask exits 1 (gastownhall/beads#8353). A rig is
+  often a clone of a project whose origin has Dolt history, so gc runs every
+  `bd init` it starts itself (the bd pack's scope init behind `gc init` and
+  `gc rig add`, the default rig store, and the k8s beads and controller
+  scripts) with `BD_NO_REMOTE_ADOPT=1`, and such a scope still gets a fresh
+  store. With bd 1.5 that store no longer gets `origin` wired as its Dolt
+  remote or written as `sync.remote`; add a remote yourself if you want one.
+  bd 1.4.x has no such check and ignores the variable, so it behaves as
+  before. A `bd init` you run yourself, or `gc bd init` on a single-store
+  city, follows bd 1.5's rule: at a terminal it asks, and elsewhere it needs
+  `--yes` to adopt, or `--no-adopt` or `BD_NO_REMOTE_ADOPT=1` to start fresh.
+  A split city's `gc bd init` refuses both flags, so set
+  `BD_NO_REMOTE_ADOPT=1` there to start fresh.
 
 - **New cities are born split.** `gc init` now writes a `[storage]` section
   that keeps work in the work ledger and puts the five infrastructure classes
@@ -1204,23 +1257,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer receive the controller's http credential inputs (see Fixed): an
   agent in a pod, a container or on an ssh box gets neither the controller's
   credentials file, token helper, CA file, plain-http consent and proxy
-  settings, nor a raw `BEADS_HTTP_TOKEN`. Authenticate `bd` there from a
-  credentials file or token helper on that box, named in the agent, provider
-  or `[workspace.env]` config. Pods, containers and boxes created before the
-  upgrade keep the environment they started with until they are recreated.
+  settings, nor a raw `BEADS_HTTP_TOKEN`, not even one set in config.
+  Authenticate `bd` there from a credentials file or token helper on that
+  box, named in the agent, provider or `[workspace.env]` config. Pods,
+  containers and boxes created before the upgrade keep the environment they
+  started with until they are recreated.
 
-- **Proxy and Beads credential settings that reach sessions only through
-  `GC_SUPERVISOR_ENV` no longer reach k8s, ssh or remote exec sessions, in
-  every city.** Those providers now forward `HTTP_PROXY`, `HTTPS_PROXY` and
-  `NO_PROXY` (either case), `BEADS_CREDENTIALS_FILE`,
-  `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE` and
-  `BEADS_HTTP_ALLOW_INSECURE` only when the city's `[workspace.env]`, a
-  provider's or an agent's env sets them, because a value from the
-  controller's environment describes the controller's host. A remote exec
-  session is one whose runtime's handshake does not declare
-  `"locality": "local"`. If agents in pods, containers or on ssh boxes need a
-  proxy, move it to `[workspace.env]` or the agent env. Sessions on the
-  controller's host are unchanged.
+- **Proxy and Beads credential settings from the controller's environment no
+  longer reach k8s, ssh or remote exec sessions, in every city.** Those
+  providers now forward `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (either
+  case), `BEADS_CREDENTIALS_FILE`, `BEADS_HTTP_TOKEN_COMMAND`,
+  `BEADS_HTTP_CA_FILE` and `BEADS_HTTP_ALLOW_INSECURE` only when the city's
+  `[workspace.env]`, a provider's or an agent's env sets them, because a value
+  from the controller's environment describes the controller's host. That
+  covers values passed through `GC_SUPERVISOR_ENV` and the
+  `BEADS_CREDENTIALS_FILE` gc copies into a Dolt city's sessions; the
+  `GC_DOLT_PASSWORD` gc resolves from that file still reaches them. A remote
+  exec session is one whose runtime's `protocol` handshake does not declare
+  `"locality": "local"`: the bundled `gc-session-k8s` and `gc-session-docker`
+  (a container on the controller's host included), and any script without a
+  `protocol` op. A local script without one must implement `protocol` and
+  declare `"locality": "local"` (for example
+  `{"version":0,"locality":"local"}`) to keep receiving these keys. If agents
+  in pods, containers or on ssh boxes need a proxy, move it to
+  `[workspace.env]` or the agent env. Sessions on the controller's host (tmux,
+  subprocess, and exec runtimes that declare `"locality": "local"`) are
+  unchanged.
 
 ### Added
 
@@ -1490,6 +1552,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **API: list responses read each work store once for active beads, and
+  back off a store whose read fails.** `GET /sessions`, `GET /v0/sessions`
+  and `GET /agents` read each work store's in_progress work once per
+  response and resolve every row's `active_bead` from it, instead of one
+  read per row, identity and store. A store whose live read fails is then
+  skipped for 2s, doubling per consecutive failure up to 30s and cleared by
+  a successful read; meanwhile rows its cache cannot answer carry no
+  `active_bead`, and the response names the backoff in
+  `active_work_errors` (session lists) or `partial_errors` (agent list).
+  A read that returns a partial result is reported but no longer hides the
+  active beads its decoded rows hold.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
@@ -1668,6 +1741,128 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc ready` reads a store as empty, with a warning, when it refuses a
+  metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
+  metadata filters answers a filtered ready read 501 (`unsupported`, naming the
+  `metadata_field` or `has_metadata_key` parameter) unless the lane's matches
+  fill the first page. `gc ready` failed the whole federated read on it, so
+  every routed claim tier whose lane in that store was sparse or empty failed
+  on every tick, and the rows the city's other stores held, a split city's
+  local graph steps among them, were hidden. Now that store answers empty for
+  that read and the other stores answer as usual. The store is not retried and
+  is never read again without the filter. Only a read that pushed a metadata
+  filter is answered this way: a 503, a 429, any other 5xx, a 501 that names no
+  metadata parameter, a transport error, and the same refusal of a plain read,
+  a claim or a write still fail. `gc ready` writes one
+  `gc ready: warning: <store> store refused a metadata-filtered read
+  (unsupported); ...` line to stderr, never stdout, and `gc hook` forwards it
+  once per run. The controller relays the notice to `gc ready` through GET
+  `/work/ready`'s new `notices` member and counts it in
+  `gc.ready.leg_notices.total`.
+  Known issue: on Beads Cloud with the gateway's metadata stopgap, a routed lane
+  the server refuses reads as empty until the cell honors metadata filters, so
+  a sparse but non-empty lane's work is not picked up from that store
+  meanwhile. Local rig stores are unaffected. The single-store path
+  (`bd ready --metadata-field` in the generated work query) still fails loud.
+
+- **gc no longer acts on rows that a bead store returns outside a requested
+  metadata filter.** A Beads Cloud cell (a `bd connect` / http scope) ignored
+  `--metadata-field` on ready, list and count and returned unfiltered rows. The
+  generated work query's routed tier then served other agents' routed rows.
+  `gc hook --claim` already refused them, but a full window of them drained
+  the seat while its own routed bead waited behind the window. An agent running
+  the query from its prompt could claim one. The reconciler's pool-demand count
+  counted them as this pool's demand. The default `on_boot` hook could reopen
+  in-progress work routed to another template. Every generated single-store
+  read that pushes `--metadata-field` or `--unassigned` / `--no-assignee` now
+  re-applies those predicates with jq before anything uses the rows. That
+  covers the routed, workflow-root migration and graph-anchor tiers, the
+  pool-demand count, and `on_boot`'s two reads. The re-check matches what the
+  server matches: a value bd stored as typed JSON (a route `42`, `true` or
+  `null`) still matches `42`, `true` or `null`. Output jq cannot parse fails
+  the query instead of being served. When rows are dropped the query writes a
+  `gc work query: warning:` line naming the ignored flag, which `gc hook`
+  forwards. The bd and native bead stores re-apply a read's metadata and
+  unassigned predicates too, and log the first drop once per scope. Federated
+  cities, which read through `gc ready`, already filtered client-side; their
+  work queries are unchanged, and only their `on_boot` hook, which always reads
+  through `bd list`, gains the re-check.
+  A server that ignores the metadata filter but honors `--limit` can thin a
+  routed tier to a false "no work" (a liveness cost, never a wrong claim) until
+  the server is fixed.
+
+- **Opening a hosted (http) bead store now rides out a brief overload.** When
+  the store or a gateway in front of it answered the open with a 503 ("busy",
+  "unavailable", the request was not sent), and that outlasted the beads
+  library's own short retry, a one-shot command (`gc ready`, `gc bd`, an order
+  or hook script) exited 1 and the order dispatcher skipped the order for the
+  tick. gc now makes one more attempt after 1-2s, or after the server's
+  Retry-After when that is longer, but only when that attempt, taking as long
+  as the first, would end within 15s of the open's start, inside the caller's
+  deadline, and inside the deadline `gc hook run` or an order's condition
+  check hands its command (`GC_STORE_OPEN_DEADLINE`). A process makes one
+  such attempt at a time, and after one is refused again it makes none for
+  that store for 30s. A 4xx, any other error, and a local Dolt open are not
+  retried.
+
+- **gc commands on a split city no longer each re-read the whole work store
+  when the controller's containment lease is unavailable.** A one-shot command
+  (a hook, `gc ready`, `gc prime`, an order) that could not use the lease, for
+  example after the first boot following an upgrade, after the lease lapsed,
+  or after a recheck failed, re-ran the stranded-bead check itself. That check
+  reads every bead in the work store. With dozens of sessions on a hosted
+  (http) bead store, these concurrent scans overloaded the store, and the
+  commands whose scans failed refused to run. Now only one command per binding
+  runs the check at a time. The others wait up to 45 seconds and use the
+  verdict it leaves beside the convergence marker. A command still waiting
+  after that fails with a retryable "check in progress" error instead of
+  starting a second check. A verdict is used only under the lease's own rules:
+  the same binding files, work-store identity and build; serving or
+  degraded-serving; and no older than the lease would allow for a check that
+  slow, 10 minutes at most. A newer lease about the same state, or
+  `GC_STORAGE_CONTAINMENT_LEASE=off`, still sends a command to its own check,
+  and a build without a commit stamp shares no verdicts. The first boot after
+  an upgrade now publishes a lease when it records the work-store identity in
+  an older convergence marker. On a hosted (http) work store, the containment
+  check and the priming and periodic refresh of the controller's bead cache
+  may now run for up to 10 minutes instead of failing after 90 seconds. A
+  store that keeps failing is still given up on after 90 seconds. The
+  controller also rechecks a hosted store early enough that its lease does not
+  lapse between rechecks, as long as a recheck takes under about three
+  minutes. The bead cache no longer refreshes a store while a prime of that
+  store is still running, or the other way round.
+
+- **The controller no longer repeats a live demand read that just failed.**
+  Every demand pass reads each work store live, its open work and its ready
+  set. A store that cannot answer those reads within the read budget, such as
+  a hosted HTTP bead store (Beads Cloud) under load, failed them after spending
+  the budget, and the next pass, often already queued behind the failed one,
+  started them again, which kept the store's server busy for every other
+  client. Now a live demand read that fails, other than with a partial result,
+  is skipped for that store for one patrol interval (at least 2 seconds), or
+  for twice as long as the failed read ran, up to 5 minutes, when that is
+  longer. Each further consecutive failure doubles the wait, up to 5 minutes,
+  or one patrol interval when that is longer, and a successful read clears it.
+  While both of a store's reads are failing, each waits for the longer of the
+  two; a read that has not failed is never held, so a store whose other read
+  still answers keeps serving it. A store that keeps failing still gets one
+  read per wait, so the controller loads it less but does not leave it idle.
+  Meanwhile each reconciler serves what it serves when the read fails: the v2
+  reconciler keeps serving the store's last good read, as complete, while it
+  is fresh (three patrol intervals from that read), the legacy reconciler
+  counts the store's cached rows where it has them, and past that the store's
+  demand is reported partial, which keeps sessions rather than draining them.
+  The skip is logged once per wait, not once per assignee.
+
+- **The v2 reconciler's once-a-minute demand repairs no longer re-read a store
+  whose live demand read just failed.** This closes a gap in the backoff above
+  for v2 cities: the repairs re-read every work store's open work and ready set
+  live without it, so a store that kept failing was still read at least once a
+  minute. Their reads now share the store's wait with the v2 reconciler's other
+  live demand reads: a failed repairs read holds those too, which keep serving
+  the store's last good read while it is fresh, and a successful read clears
+  the wait. A process that runs no controller reads as before.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the
@@ -1678,6 +1873,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bd's `--help` probe: under `[beads] conditional_writes = "auto"`, the default,
   writes take the same unfenced path as a store without conditional writes, and
   under `"require"` they are refused with that reason.
+
+- **Agent sessions and gc's bd calls ignore an exported `BD_REMOTE`.** From
+  Beads 1.5, `BD_REMOTE` selects a saved remote for a `bd` call that does not
+  name its workspace in the environment (`BEADS_DIR`, `BEADS_DB` or `BD_DB`).
+  A city-scoped agent's session starts with `BEADS_DIR` unset, so its `bd`
+  finds the workspace from its directory, and a `BD_REMOTE` exported in the
+  shell that ran `gc start` would have sent that agent's reads and writes to
+  another service. Agent sessions now start with it unset and keep it unset
+  across a warm relaunch. Rig agents and gc's own `bd` calls name their store
+  in `BEADS_DIR`, which bd puts ahead of `BD_REMOTE`; they run without it too:
+  gc's store, lifecycle, probe, order and order-condition `bd` calls, the
+  API's sling queries and the bd provider script. An order's `[order.env]` may
+  not set it. An explicit `bd -R <remote>` is unchanged. A `[workspace.env]`,
+  provider or agent `BD_REMOTE` still reaches that city's sessions, but gc's
+  own `bd` ignores it. On Windows, this scrub and the existing migrate-consent
+  scrub now match variable names regardless of case.
+
+- **gc's bd calls, agent sessions, orders and gates never use a personal bd
+  remote or a saved bd login.** From Beads 1.5 (named remotes), bd sends the
+  login a user saved with `bd remote login <url>` for a workspace connected to
+  that URL, instead of the `BEADS_HTTP_TOKEN`, token command or credentials
+  file gc projects, while gc's own in-process store never reads saved logins.
+  One `bd remote login` for a city's Beads Cloud URL, by an operator or by an
+  agent, therefore made the city's bd processes authenticate as that login
+  while gc's store kept the city's credentials. gc now sets bd's opt-out,
+  `BD_NO_PERSONAL_REMOTES=1`, for every bd it starts, the bd provider script,
+  order conditions and gates, and pins it for agent sessions; with it set, bd
+  also ignores `BD_REMOTE`, `bd connect NAME` directory bindings and the
+  user's default remote. An order's `[order.env]` may not set it; a
+  `[workspace.env]`, provider or agent value still applies to that city's
+  sessions. A bd older than 1.5 ignores the variable. The supervisor
+  dashboard's bd probes and T3 threads carry it too. Sessions created before
+  the upgrade keep the environment they started with until they are recreated
+  (`gc stop`, then `gc start`). Outside gc, a personal `bd remote login` keeps
+  working in your own shell.
 
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method
@@ -1753,6 +1983,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session's own: the retry could run another model, or without the sandbox the
   bead asked for.
 
+- **A claim whose answer was lost is no longer abandoned.** A Beads Cloud
+  gateway that loses a cell's answer replies `502 outcome_unknown` ("it may
+  have been applied"), and bd reports the claim as failed. `gc hook --claim`
+  then skipped the bead (or drained) and `gc bd update <id> --claim` exited 1,
+  so a bead that was now `in_progress` and assigned to the caller was left
+  with nobody working it; a cell serves no reclaim or sweep to hand it back.
+  A failed claim is now settled by reading the bead back; the settle never
+  replays the claim:
+  in progress and assigned to the claim's actor, it is handed out as claimed
+  (`gc bd update --claim` answers as a successful claim and says why on
+  stderr); in progress for someone else, or closed, it is a lost race; still
+  unclaimed, it is a failed claim, as before. When the bead cannot be read
+  back either, `gc hook --claim` stops with exit 1 instead of claiming other
+  work or draining, and `gc bd update --claim` says the claim may still have
+  landed.
+
+- **A claim bd 1.5 refuses as blocked is a claim not won, not a failure.**
+  From bd 1.5, `bd update <id> --claim` refuses an issue that still has an
+  open local blocker ("cannot claim blocked issue: ..."), and writes nothing.
+  gc's bd-backed store did not know that refusal, so `gc hook --claim`
+  recorded a failed claim for a routed bead and stopped with exit 1 on a
+  ready assignment. It is now treated like bd's other refusals by the bead's
+  own state: the hook moves on to other work, and `gc bd update --claim`
+  replays bd's refusal without reading the bead back. bd 1.4 never prints it.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an
@@ -1776,6 +2031,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of timing out on every retry. The reaper now recognises a Dolt child launched from
   `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
   for `config.yaml` and `proxy-child.runtime-config.yaml`.
+- **gc no longer sends a typed dependency literal stored as a blocks target
+  to a store.** bd before v1.4 stored `bd dep add <row> discovered-from:<id>`
+  (or `related:<id>`) as a blocks edge to that whole string. bd files such a
+  target as an external reference, since its bd id prefix (`discovered-`) is
+  not its dependent's, and never blocks on it. gc now gives an edge of
+  exactly that shape, a target that holds a ':' and that bd files as
+  external, the answer it gives a target no store holds, without reading it:
+  on a split city the ready gate holds the row and the in-progress tier
+  reports the blocker unresolved, a drain holds its item behind a
+  cross-store gate the release pass keeps open as unresolved, and the
+  `dangling-blocking-edges` doctor scan reports the edge; on a city with no
+  class binding the in-progress tier omits it, as bd does; the work-outcome
+  veto of bd Ready and of the native store's Ready (the path a `bd connect`
+  scope takes by default) ignores it; and `gc storage migrate`, the city
+  copy and `--from-rigs` alike, does not look for it in the city's other
+  stores, dropping and recording the edge as one whose blocker no store
+  holds. A store that refuses such an id (a ':' in a URL path) no longer
+  fails the whole read, the drain or the migration, on every pass.
+  `gc doctor --fix` re-reads the id with a live read of its own in every
+  store before it removes the edge: it keeps the edge when a store returns
+  the bead, and keeps it and reports the row while a store cannot be asked
+  (unreachable, a failed credential command, a 401, 403, 407 or 429, a 5xx,
+  a deadline). Every other id is read as before, including an id holding a
+  ':' with its dependent's prefix (bd accepts `bd create --id gc-a:b`) and
+  every drain-control, manifest and row id.
 - **The opt-in proxied native lane declines a bd 1.4 proxy cleanly.** With
   `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate` window
   that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
@@ -2680,48 +2960,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks first is never promised an atomic transaction the store then
   applies one write at a time.
 
-- **A Beads Cloud (`bd connect`) city authenticates under the supervisor,
-  in agent sessions and in gates.** gc opens an http store in process from
-  the controller's own `BEADS_HTTP_TOKEN` / `BEADS_HTTP_TOKEN_COMMAND` /
+- **A Beads Cloud (`bd connect`) city authenticates under the supervisor, in
+  agent sessions and in gates.** gc opens an http store in process from the
+  controller's own `BEADS_HTTP_TOKEN` / `BEADS_HTTP_TOKEN_COMMAND` /
   credentials file, but the systemd/launchd unit `gc start` writes left all
   three out, agent sessions received them only when named in
   `GC_SUPERVISOR_ENV`, and gates never received the token command, so the
-  supervisor's controller, agents' own `bd` and gate checks reached the
-  server with no credential. The unit now carries `BEADS_CREDENTIALS_FILE`,
+  supervisor's controller, agents' own `bd` and gate checks reached the server
+  with no credential. The unit now carries `BEADS_CREDENTIALS_FILE`,
   `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE`,
-  `BEADS_HTTP_ALLOW_INSECURE` and the `HTTP(S)_PROXY` / `NO_PROXY` keys
-  (upper and lower case) when they are set in the shell that regenerates it
-  (`gc start` with a service manager, or `gc supervisor install`); an
-  existing unit keeps its old environment until then. The unit file stays
-  0600, since a proxy URL can hold credentials, and every `%` in it is now
-  written as `%%`, so systemd no longer drops a percent-encoded proxy
-  password or a path containing `%`. Sessions of a city with an http scope
-  (the city or any rig) get the same keys plus `BEADS_HTTP_TOKEN` when the
-  controller itself holds one, and every credential key the controller does
-  not hold is pinned empty, so a session started after this change does not
-  pick up a stale copy from tmux's global environment or from the process
-  that spawned it, which would otherwise outrank the controller's
-  credential. An explicit `[workspace.env]` or agent value still wins, except
-  for `BEADS_CREDENTIALS_FILE`: the in-process client reads only the
-  controller's, so sessions on the controller's host use it too and gc warns
-  once per city that sets its own (k8s, ssh and remote exec sessions use the
-  value you set; see below). Gates get the token command and CA value, plus the proxy keys and
-  `BEADS_HTTP_ALLOW_INSECURE` on an http store; a gate runs the token command
-  with `HOME=<city>` and a narrow `PATH`, and bd stops at a configured
+  `BEADS_HTTP_ALLOW_INSECURE` and the `HTTP(S)_PROXY` / `NO_PROXY` keys (upper
+  and lower case) when they are set in the shell that regenerates it (`gc
+  start` with a service manager, or `gc supervisor install`); an existing unit
+  keeps its old environment until then. The unit file stays 0600, since a
+  proxy URL can hold credentials, and every `%` in it is now written as `%%`,
+  so systemd no longer drops a percent-encoded proxy password or a path
+  containing `%`. Sessions of a city with an http scope (the city or any rig)
+  get the same keys plus `BEADS_HTTP_TOKEN` when the controller itself holds
+  one, and every credential key the controller does not hold is pinned empty
+  (in sessions on the controller's host; remote sessions get neither, see
+  below), so a session started after this change does not pick up a stale copy
+  from tmux's global environment or from the process that spawned it, which
+  would otherwise outrank the controller's credential. An explicit
+  `[workspace.env]` or agent value still wins, except for
+  `BEADS_CREDENTIALS_FILE`: the in-process client reads only the controller's,
+  so sessions on the controller's host use it too and gc warns once per city
+  that sets its own (k8s, ssh and remote exec sessions use the value you set;
+  see below). Gates get the token command and CA value, plus the proxy keys
+  and `BEADS_HTTP_ALLOW_INSECURE` on an http store; a gate runs the token
+  command with `HOME=<city>` and a narrow `PATH`, and bd stops at a configured
   credential that fails, so name the helper by an absolute path that does not
   read `$HOME` or `~`. `BEADS_CREDENTIALS_FILE` is always absolute, with bd's
   default file named only when it exists, for sessions, gates, orders, hooks
   and the bd gc runs for an http scope, so they all name the same file and
   bd's token cache beside it works. A rig with no store config of its own in
-  an http city whose managed Dolt runtime does not resolve gets no file
-  named; bd then falls back to its default under the same HOME, as before.
-  The absolute path also now applies to the credentials file gc passes for a
-  Dolt scope, which forwarded a relative value as written. `BEADS_HTTP_CA_FILE` is passed through as
-  set (bd refuses a relative CA path) and reaches gc-spawned bd and the token
-  request only: the in-process data plane trusts the CA that `bd connect
-  --ca-file` recorded, so a private CA on that lane goes through `bd connect
-  --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the unit file;
-  persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
+  an http city whose managed Dolt runtime does not resolve gets no file named;
+  bd then falls back to its default under the same HOME, as before. The
+  absolute path also now applies to the credentials file gc passes for a Dolt
+  scope, which forwarded a relative value as written. `BEADS_HTTP_CA_FILE` is
+  passed through as set (bd refuses a relative CA path) and reaches gc-spawned
+  bd and the token request only: the in-process data plane trusts the CA that
+  `bd connect --ca-file` recorded, so a private CA on that lane goes through
+  `bd connect --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the
+  unit file; persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
 
 - **k8s, ssh and remote exec sessions no longer receive the controller's
   Beads Cloud credential inputs.** The http credential projection above also
@@ -2770,6 +3051,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   city. They now treat a scope whose own metadata names the registered http
   backend as having no Dolt target, and check it by opening and pinging the
   store, so an unreachable server or a refused credential is still an error.
+
+### Known Issues
+
+- **A pool seat waiting at the prompt can be drained on a single-store Beads
+  Cloud city.** On a city whose sessions live in its Beads Cloud project
+  (typically one created before 1.6; a new city keeps its sessions in a local
+  SQLite store), `gc hook --claim` cannot record a non-graph pool claim as
+  started, so the execution backstop treats it as unstarted. A seat that idles
+  at the prompt while it waits on detached background work is therefore
+  drained after three claim nudges, about 12 minutes after it goes quiet.
+  Graph steps (graph.v2 formula steps) are not affected. Before a long wait,
+  run `gc runtime heartbeat --duration <d>`; a foreground wait also holds a
+  claude or codex seat on tmux while its busy indicator shows (#6748).
 
 ## [1.5.3] - 2026-12-16
 

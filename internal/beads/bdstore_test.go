@@ -2844,6 +2844,100 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 	}
 }
 
+// TestBdStoreReadyNeverLooksUpAnExternalLiteralBlocker: a ready row whose
+// blocks edges include a typed dependency literal ("discovered-from:<id>",
+// written by bd before v1.4) next to a real blocker. bd files the literal as
+// external to the row (its prefix is "discovered-", not "bd-") and never
+// blocks on it, so the work-outcome lookup reads the real blocker only. A
+// store that refuses an id holding a ':' (as a remote transport does) would
+// otherwise fail the lookup, and with it every Ready, on every read, since the
+// edge never goes away by itself.
+func TestBdStoreReadyNeverLooksUpAnExternalLiteralBlocker(t *testing.T) {
+	var looked []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		call := name + " " + strings.Join(args, " ")
+		looked = append(looked, call)
+		if len(args) > 0 && args[0] != "ready" && strings.Contains(call, ":") {
+			return nil, errors.New("404 ROUTE_NOT_FOUND")
+		}
+		switch {
+		case len(args) > 0 && args[0] == "ready":
+			return []byte(`[
+				{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
+				 "dependency_count":2,
+				 "dependencies":[
+					{"issue_id":"bd-dependent","depends_on_id":"bd-blocker","type":"blocks"},
+					{"issue_id":"bd-dependent","depends_on_id":"discovered-from:bd-origin","type":"blocks"}]}
+			]`), nil
+		case len(args) > 0 && args[0] == "show":
+			return []byte(`[{"id":"bd-blocker","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`), nil
+		case len(args) > 0 && args[0] == "query":
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s", call)
+	}
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatalf("Ready() = %v; a blocker bd files as external must not fail the lookup", err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]", got)
+	}
+	sawBlocker := false
+	for _, call := range looked {
+		if strings.HasPrefix(call, "bd ready") {
+			continue
+		}
+		if strings.Contains(call, "discovered-from") {
+			t.Errorf("Ready() looked up %q: a typed literal bd files as external is never read", call)
+		}
+		sawBlocker = sawBlocker || strings.Contains(call, "bd-blocker")
+	}
+	if !sawBlocker {
+		t.Errorf("Ready() ran %q, never reading the real blocker bd-blocker", looked)
+	}
+}
+
+// TestBdStoreReadyVetoesOnASamePrefixBlockerHoldingAColon: bd accepts a bead
+// id holding a ':' (`bd create --id bd-a:b`), and a blocks edge to one with
+// its dependent's prefix is an issues-table edge bd judged closed. Closed with
+// gc.work_outcome=blocked, it releases nothing, so the dependent is vetoed as
+// for any other blocker: only a ':'-holding target bd files as external to
+// its dependent goes unread.
+func TestBdStoreReadyVetoesOnASamePrefixBlockerHoldingAColon(t *testing.T) {
+	var shown []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("unexpected command: %s", name)
+		}
+		switch args[0] {
+		case "ready":
+			return []byte(`[
+				{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
+				 "dependency_count":1,
+				 "dependencies":[{"issue_id":"bd-dependent","depends_on_id":"bd-a:b","type":"blocks"}]}
+			]`), nil
+		case "show":
+			shown = append(shown, strings.Join(args, " "))
+			return []byte(`[{"id":"bd-a:b","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+		case "query":
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+	}
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: blocker bd-a:b closed with gc.work_outcome=blocked holds its same-prefix dependent", got)
+	}
+	if len(shown) != 1 || !strings.Contains(shown[0], "bd-a:b") {
+		t.Fatalf("blocker lookups = %q, want one bd show of bd-a:b", shown)
+	}
+}
+
 // TestBdStoreReadyKeepsDependentWhenBlockerClosedWithNoWorkOutcome is the
 // paired negative: the same shape, but the blocker closed carrying no
 // gc.work_outcome at all (the legacy/pre-ADR-0009 case). That must still
@@ -6766,14 +6860,52 @@ func TestBdStoreClaimNotClaimableRefusalReturnsFalse(t *testing.T) {
 	}
 }
 
+// bdClaimBlockedRefusal is what bd 1.5 prints for `bd update <id> --claim
+// --json` when the issue still has a live local blocker (beads #8360): the
+// lifecycle's ErrClaimBlocked refusal with the --force hint on stderr, and
+// the same text in the --json failure envelope. Nothing was written.
+func bdClaimBlockedRefusal(id, blocker string) error {
+	text := fmt.Sprintf("cannot claim blocked issue: %s is blocked by [%s] (use --force to override)", id, blocker)
+	return fmt.Errorf("exit status 1: %s\n"+
+		`{"error":"1 of 1 issues failed to update","failed":[{"id":%q,"error":%q}],"schema_version":1}`,
+		text, id, text)
+}
+
+// TestBdStoreClaimBlockedRefusalReturnsFalse pins bd 1.5's refusal to claim an
+// issue with a live local blocker as a claim this caller did not win: like a
+// status refusal, it wrote nothing and leaves nothing to resolve. Before, it
+// came back as an error, so gc hook --claim logged a failed claim for a fresh
+// candidate and stopped (exit 1) on a ready assignment.
+func TestBdStoreClaimBlockedRefusalReturnsFalse(t *testing.T) {
+	runner := func(_, _ string, _ ...string) ([]byte, error) { return nil, bdClaimBlockedRefusal("bd-42", "bd-41") }
+	claimed, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+	if err != nil {
+		t.Fatalf("Claim error = %v, want nil: a blocked refusal is a claim not won, not a failed write", err)
+	}
+	if ok {
+		t.Fatalf("Claim ok = true, want false; claimed=%+v", claimed)
+	}
+	if !beads.IsBdClaimConflictText("cannot claim blocked issue: bd-42 is blocked by [bd-41] (use --force to override)") {
+		t.Fatal("IsBdClaimConflictText does not recognize bd 1.5's blocked-claim refusal")
+	}
+}
+
 // TestBdStoreClaimNonRefusalFailureStaysAnError keeps the false verdict to bd's
 // refusals: a claim that failed for any other reason is still an error.
 func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
-	runner := func(_, _ string, _ ...string) ([]byte, error) {
-		return nil, errors.New("exit status 1: Error updating bd-42: updating: table is read only")
-	}
-	_, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
-	if err == nil || ok {
-		t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
+	for _, tc := range []struct{ name, err string }{
+		{name: "a read-only table", err: "exit status 1: Error updating bd-42: updating: table is read only"},
+		// bd's external-dependency guard refuses a claim with ErrCloseBlocked,
+		// which --force cannot waive: not the bead's own state, so it stays an
+		// error, and it pins the edge of the blocked-claim match.
+		{name: "an external dependency", err: "exit status 1: Error updating bd-42: cannot close blocked issue: bd-42 is blocked by [external:proj:cap]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := func(_, _ string, _ ...string) ([]byte, error) { return nil, errors.New(tc.err) }
+			_, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+			if err == nil || ok {
+				t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
+			}
+		})
 	}
 }

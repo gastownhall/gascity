@@ -104,7 +104,15 @@ The list responses (`GET /sessions`, legacy `/v0/sessions`, `GET /agents`)
 resolve their rows' active beads through one `activeWorkLookup` per request:
 a single `statusStoreReadTimeout` budget shared by every row and charged
 only for the time its reads take, so the runtime probes between rows spend
-none of it. The lookup reads a store's cache first, through
+none of it. The rows also share their reads: each store is read at most
+once per response, for all of its in_progress work (`activeWorkSetQuery`:
+status `in_progress`, newest first, no assignee), and every row resolves
+its identities against that one set in memory (`firstActive`), keeping the
+per-identity precedence: identity order, then store order, then newest
+first. Do not go back to a read per row and identity: a list of N rows with
+k identities would cost N*k reads of each store whose cache cannot answer,
+on bd that many bd subprocesses (two each with wisps), every response.
+The lookup reads a store's cache first, through
 `beads.RefreshingCachedLister`, which the controller's bead-policy layer
 forwards; that layer hides `CachedList`. A clean cache answers at once, hit
 or authoritative miss, so it needs no budget and is used even once the
@@ -126,12 +134,28 @@ than one per request. Any other read runs under what is left
 of the budget, in a goroutine abandoned when it runs out first
 (`statusListStoreWithTimeout`), through the context-bound clone
 `ScopedStoreLike` hands out for a bd-backed store; any other store is read
-as it is. The first failed read (timeout, cancellation, error, or a partial
-result), a refresh the budget ran out waiting for, or a read the spent
-budget refuses, fails the lookup, and no store is read after it: a row whose
-search reaches a store its cache cannot answer reports no work-store bead
-(that unread store may hold the winner), while a row the caches answer still
-resolves. The response is 200. The session lists report the failure in
+as it is. The first failed read (timeout, cancellation or error), a refresh
+the budget ran out waiting for, a read the spent budget refuses, or a read
+the backoff skips, fails the lookup, and no store is read after it: a row
+whose search reaches a store its cache cannot answer reports no work-store
+bead (that unread store may hold the winner), while a row the caches answer
+still resolves. A read that returns a partial result (rows that did not
+decode, or one failed tier of a policy-wrapped store) is reported the same
+way but does not fail the lookup: its decoded rows answer the rows they
+hold, and a row they miss reports no work-store bead from that store on,
+since the missing rows may hold its winner.
+
+A store whose live read fails is backed off across responses through the
+server's `activeWorkBackoff`, keyed by rig name: `activeWorkBackoffBase`
+(2s), doubling per consecutive failure to `activeWorkBackoffMax` (30s), and
+cleared by a successful read. While it lasts, list responses skip the
+store's live read and the dirty-cache wait (a clean cache still answers) and
+report the backoff like any failed read. Client disconnects, partial
+results, and timeouts of a read that started with less than half the budget
+left (the earlier reads spent it) do not count against the store. Without
+the backoff, a store slower than the budget, such as a remote one behind an
+HTTP transport, has every list response start a live read the budget then
+kills. The response is 200. The session lists report the failure in
 `active_work_errors` and keep `partial` for gaps in the list itself, which
 `gc session list` and the dashboard refuse to read as whole. The agent list
 reports it in `partial_errors`, since each row's state follows its active

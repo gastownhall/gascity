@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/readywork"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -57,7 +58,12 @@ routed work that names no managed worktree, unless it runs in the pool's own
 directory for that work: the controller starts a session there for it. When
 that leaves the session nothing to claim, each such bead is named on stderr
 with where its session runs. Without --claim, that session's output leaves
-the same work out.
+the same work out. A claim whose write fails is settled by reading the bead
+back, because a write whose answer was lost (a hosted gateway's 502
+outcome_unknown, a timeout) may still have landed: a claim that landed is
+handed out as claimed, and when the bead cannot be read back either, --claim
+exits 1 without claiming other work or writing a drain result; the next run
+adopts the bead if the claim did land.
 
 With --claim --root <root-bead-id>: continue only that workflow, using the
 canonical ready frontier with the root predicate applied before selection.
@@ -220,9 +226,13 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	//
 	// The child also gets the deadline its output must beat (hookDeadlineEnv),
 	// so it can skip a destructive step it would not finish in time
-	// (childHookDeadline).
-	cmd.Env = append(removeEnvKey(os.Environ(), hookDeadlineEnv),
-		"GC_HOOK_CALLBACK_LANE=1", hookDeadlineEnv+"="+hookDeadlineEnvValue(childHookDeadline(ctx)))
+	// (childHookDeadline), and the same deadline as its store-open deadline
+	// (beads.StoreOpenDeadlineEnv), so an http store open makes no extra
+	// attempt after a transient refusal that it could not finish in time.
+	childDeadline := childHookDeadline(ctx)
+	cmd.Env = append(removeEnvKey(removeEnvKey(os.Environ(), hookDeadlineEnv), beads.StoreOpenDeadlineEnv),
+		"GC_HOOK_CALLBACK_LANE=1", hookDeadlineEnv+"="+hookDeadlineEnvValue(childDeadline),
+		beads.StoreOpenDeadlineEnvEntry(childDeadline))
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
@@ -1465,7 +1475,68 @@ func workQueryResult(ctx context.Context, command string, out []byte, stderr *by
 		}
 		return "", fmt.Errorf("running work query %q: %w", command, err)
 	}
+	forwardWorkQueryWarnings(stderr.String(), workQueryWarningSink)
 	return string(out), nil
+}
+
+// workQueryWarningSink receives the warning lines a SUCCESSFUL work query wrote
+// to stderr (forwardWorkQueryWarnings). It is this process's stderr — the
+// hook's own — and a package var so tests can capture it.
+var workQueryWarningSink io.Writer = os.Stderr
+
+// forwardWorkQueryWarnings writes to w each line of a successful work query's
+// stderr that carries a warning prefix the hook forwards:
+//
+//   - config.WorkQueryFilterWarningPrefix, the generated query's note that the
+//     bead store returned rows outside a requested metadata filter and the
+//     query dropped them, forwarded every time;
+//   - readywork.WarningPrefix, `gc ready`'s note that it read a store as empty
+//     because the store refused a metadata-filtered read, forwarded once per
+//     process: the hook may run the query, and so `gc ready`, several times,
+//     and the condition is the same each time (forwardedReadyWarnings).
+//
+// The rest of a successful query's stderr is not part of the answer and stays
+// dropped. Nothing is forwarded to stdout.
+func forwardWorkQueryWarnings(stderr string, w io.Writer) {
+	if w == nil || (!strings.Contains(stderr, config.WorkQueryFilterWarningPrefix) && !strings.Contains(stderr, readywork.WarningPrefix)) {
+		return
+	}
+	for _, line := range strings.Split(stderr, "\n") {
+		switch {
+		case strings.HasPrefix(line, config.WorkQueryFilterWarningPrefix):
+		case strings.HasPrefix(line, readywork.WarningPrefix):
+			if !forwardedReadyWarnings.first(line) {
+				continue
+			}
+		default:
+			continue
+		}
+		fmt.Fprintln(w, line) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// forwardedReadyWarnings is the set of `gc ready` warning lines this process
+// has forwarded (forwardWorkQueryWarnings).
+var forwardedReadyWarnings = &lineSet{}
+
+// lineSet is a concurrency-safe set of lines.
+type lineSet struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+// first adds line and reports whether it was not in the set yet.
+func (s *lineSet) first(line string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen[line] {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = make(map[string]bool)
+	}
+	s.seen[line] = true
+	return true
 }
 
 // workQueryEnvForDir ensures the subprocess environment does not carry a

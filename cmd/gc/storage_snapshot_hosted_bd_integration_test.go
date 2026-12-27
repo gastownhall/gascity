@@ -20,6 +20,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/testutil/bdserve"
 )
 
 // hostedSnapshotForbiddenPorts are the ports a test must never bind or reach.
@@ -119,6 +120,9 @@ func TestStorageSnapshotHostedBdWorkStore(t *testing.T) {
 	// An explicit port, picked outside the reserved ones: bd's own ephemeral
 	// pick could land on one.
 	servePort := hostedSnapshotFreePort(t)
+	// bd serve (bd >= 1.5) starts a proxy child that outlives it; this stops
+	// it after bd serve is killed and fails the test if anything survives.
+	bdserve.StopProxyChildrenAtCleanup(t, filepath.Join(server, ".beads", "dolt"), server)
 	serve := exec.Command(bd, "serve", "--addr", "127.0.0.1:"+strconv.Itoa(servePort))
 	serve.Dir, serve.Env = server, bdEnv(server)
 	stdout, err := serve.StdoutPipe()
