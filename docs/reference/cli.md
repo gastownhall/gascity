@@ -2282,7 +2282,12 @@ routed work that names no managed worktree, unless it runs in the pool's own
 directory for that work: the controller starts a session there for it. When
 that leaves the session nothing to claim, each such bead is named on stderr
 with where its session runs. Without --claim, that session's output leaves
-the same work out.
+the same work out. A claim whose write fails is settled by reading the bead
+back, because a write whose answer was lost (a hosted gateway's 502
+outcome_unknown, a timeout) may still have landed: a claim that landed is
+handed out as claimed, and when the bead cannot be read back either, --claim
+exits 1 without claiming other work or writing a drain result; the next run
+adopts the bead if the claim did land.
 
 With --claim --root &lt;root-bead-id&gt;: continue only that workflow, using the
 canonical ready frontier with the root predicate applied before selection.

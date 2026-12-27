@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -858,6 +859,31 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}, interval, stdout, stderr)
 	}
 
+	// A heartbeat's output is held back until bd exits: when bd refused it
+	// only because the server keeps no claim leases (a Beads Cloud cell does
+	// not serve issues.heartbeat), gc answers with a read-only check of the
+	// claim instead of bd's refusal (bd_heartbeat_unleased.go). Any other
+	// outcome is replayed exactly as bd wrote it.
+	heartbeat := len(bdArgs) == 2 && bdArgs[0] == "heartbeat"
+	var heartbeatStdout, heartbeatStderr bytes.Buffer
+	if heartbeat {
+		cmd.Stdout = &heartbeatStdout
+		cmd.Stderr = io.MultiWriter(&heartbeatStderr, stderrScan)
+	}
+
+	// A plain claim's output is held back until bd exits: when the claim
+	// failed for any reason but the bead's own state, gc reads the bead back,
+	// and a claim that landed for the caller is answered as one rather than
+	// reported as a failure the caller would walk away from
+	// (claim_unknown_outcome.go). Any other outcome is replayed exactly as bd
+	// wrote it.
+	claimID, claimJSON, claim := bdClaimPassthrough(bdArgs)
+	var claimStdout, claimStderr bytes.Buffer
+	if claim {
+		cmd.Stdout = &claimStdout
+		cmd.Stderr = io.MultiWriter(&claimStderr, stderrScan)
+	}
+
 	traceStart := time.Now()
 	runErr := cmd.Run()
 	traceExit := 0
@@ -870,6 +896,38 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	beads.TraceBDCall("go:gc-bd-passthrough", target.ScopeRoot, bdArgs, traceStart, traceExit, runErr)
+
+	if heartbeat {
+		claimReader := func() beadReader {
+			if guardStore == nil {
+				guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+			}
+			return guardStore
+		}
+		if code, answered := answerBdHeartbeatRefusal(traceExit, &heartbeatStdout, &heartbeatStderr, bdArgs[1], cmd.Env, claimReader, stdout, stderr); answered {
+			return code
+		}
+		_, _ = stdout.Write(heartbeatStdout.Bytes())
+		_, _ = stderr.Write(heartbeatStderr.Bytes())
+	}
+
+	if claim {
+		readBack := func(id string) (beads.Bead, error) {
+			if guardStore == nil {
+				guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+			}
+			return guardStore.Get(id)
+		}
+		code, answered, note := answerBdClaimFailure(traceExit, &claimStdout, &claimStderr, claimID, claimJSON, cmd.Env, readBack, stdout, stderr)
+		if answered {
+			return code
+		}
+		_, _ = stdout.Write(claimStdout.Bytes())
+		_, _ = stderr.Write(claimStderr.Bytes())
+		if note != "" {
+			_, _ = io.WriteString(stderr, note)
+		}
+	}
 
 	if runErr != nil {
 		if traceExit > 0 {

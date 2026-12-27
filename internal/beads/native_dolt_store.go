@@ -409,6 +409,19 @@ type NativeDoltStore struct {
 	// read at call time.
 	logger *slog.Logger
 
+	// degraded latches the optional operations the backend refused as not
+	// served, one per operation; see native_dolt_store_degrade.go.
+	degraded nativeDegradations
+
+	// revisionFencesWithheld, when non-empty, is why this store offers no
+	// conditional (revision-fenced) writes, and libraryExtension marks a store
+	// whose backend may not serve batch apply, so AtomicTx waits for one to
+	// succeed. The factory sets both for a store it opened through the
+	// library-extension arm (an http `bd connect` scope), before the store is
+	// handed to anyone. See markLibraryExtensionStore.
+	revisionFencesWithheld string
+	libraryExtension       bool
+
 	// poolStale marks a handle whose pooled connections point at a proxy
 	// generation that has already been replaced, so the next read must reconnect
 	// BEFORE it is served rather than after it fails.
@@ -713,12 +726,19 @@ func nativeReadIssuePrefix(ctx context.Context, storage beadslib.Storage) (strin
 // openNativeStorage projects the scoped Dolt env, opens the best-available
 // native storage, and (when readPrefix) reads the configured issue prefix while
 // the env is still projected. It is shared by the initial open and the
-// read-path reconnect that recovers from a managed-Dolt hard-kill/rebind.
+// read-path reconnect that recovers from a managed-Dolt hard-kill/rebind. A
+// library-extension scope (http) opens outside the projection window instead;
+// see openLibraryExtensionStorage.
 func openNativeStorage(ctx context.Context, scopeRoot string, env map[string]string, readPrefix bool) (beadslib.Storage, string, error) {
 	return openNativeStorageWithCredentialCommand(ctx, scopeRoot, env, "", readPrefix)
 }
 
 func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
+	if credentialCommand == "" {
+		if _, ok := libraryExtensionBackend(scopeRoot); ok {
+			return openLibraryExtensionStorage(ctx, scopeRoot, readPrefix)
+		}
+	}
 	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(ctx, env, credentialCommand)
 	if err != nil {
 		return nil, "", err
@@ -728,13 +748,54 @@ func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot strin
 	if err != nil {
 		return nil, "", err
 	}
-	var prefix string
-	if readPrefix {
-		prefix, err = nativeReadIssuePrefix(ctx, storage)
-		if err != nil {
-			_ = storage.Close()
-			return nil, "", fmt.Errorf("reading native issue prefix: %w", err)
-		}
+	return finishNativeStorageOpen(ctx, storage, readPrefix)
+}
+
+// openLibraryExtensionStorage opens a scope whose backend the linked beads
+// library registered as a self-sufficient extension (libraryExtensionBackend:
+// http, a workspace `bd connect` converted) WITHOUT entering the process
+// environment projection window.
+//
+// Such an open is network I/O end to end: the library's handshake with the
+// server, a credential the ladder may have to mint first (a client_credentials
+// exchange can take a 30 s attempt plus a bounded Retry-After, and waits on
+// bd's cross-process mint lock), and then the issue-prefix read, which is a
+// wire GetSetting. The window is one process-wide slot (execenv), and the
+// supervisor runs every city's controller in one process, so an open that held
+// it would stall every other native open in the process, local Dolt scopes
+// included, for as long as one remote server took to answer.
+//
+// The window buys such an open nothing. What it projects is the Dolt
+// connection environment (nativeDoltOpenEnvKeys, which the http backend never
+// reads), bd's two migration consents (which only a local Dolt open
+// consults), and BEADS_CREDENTIALS_FILE. The library's credential ladder reads
+// that last key from the AMBIENT environment on every request the store makes
+// after it opens, whatever the window projected for the open itself, so
+// opening outside the window makes the open read exactly what the store's
+// requests read afterwards. A credential command (the hosted Dolt-wire lane)
+// is never set for an extension scope, so a caller that passes one keeps the
+// windowed open.
+//
+// The events journal setting is read from the ambient view
+// (ambientEventsJournalEnabledFor), as any reader outside a window must.
+func openLibraryExtensionStorage(ctx context.Context, scopeRoot string, readPrefix bool) (beadslib.Storage, string, error) {
+	storage, err := openNativeDoltStorageWithJournalLookup(ctx, filepath.Join(scopeRoot, ".beads"), ambientEventsJournalEnabledFor)
+	if err != nil {
+		return nil, "", err
+	}
+	return finishNativeStorageOpen(ctx, storage, readPrefix)
+}
+
+// finishNativeStorageOpen reads the configured issue prefix when readPrefix is
+// set, closing the storage if that read fails.
+func finishNativeStorageOpen(ctx context.Context, storage beadslib.Storage, readPrefix bool) (beadslib.Storage, string, error) {
+	if !readPrefix {
+		return storage, "", nil
+	}
+	prefix, err := nativeReadIssuePrefix(ctx, storage)
+	if err != nil {
+		_ = storage.Close()
+		return nil, "", fmt.Errorf("reading native issue prefix: %w", err)
 	}
 	return storage, prefix, nil
 }
@@ -1183,6 +1244,9 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 	// Advanced under the lock, with the install, so no reader can acquire the
 	// fresh storage and still see the marks this reopen covered as owed.
 	s.notePoolServiced(coversMarks)
+	// The fresh handle has its own client and handshake: what the old one
+	// refused, or proved it serves, is forgotten (native_dolt_store_degrade.go).
+	s.resetCapabilityLatches()
 	s.mu.Unlock()
 
 	closeStorageQuietly(old)
@@ -1240,6 +1304,18 @@ func (s *NativeDoltStore) CloseStore() error {
 		return nil
 	}
 	return storage.Close()
+}
+
+// nativeGraphApplyError wraps a batch-apply failure. A backend's refusal of
+// the batch apply itself (isGraphApplyRefusal: a `bd connect` server that does
+// not advertise issues.batchApply, as a hosted server with no atomic multi-record write does not) also wraps
+// ErrGraphApplyUnsupported; it wrote nothing, so a caller can create the same
+// beads one at a time.
+func nativeGraphApplyError(err error) error {
+	if isGraphApplyRefusal(err) {
+		return fmt.Errorf("native graph apply: %w: %w", ErrGraphApplyUnsupported, err)
+	}
+	return fmt.Errorf("native graph apply: %w", err)
 }
 
 // ApplyGraphPlan creates a bead graph atomically through the native beads
@@ -1315,12 +1391,13 @@ func (s *NativeDoltStore) ApplyGraphPlanWithStorage(parent context.Context, plan
 	if len(req.Items) <= issueops.MaxApplyBatchItems {
 		applier, err := storage.BatchApplier()
 		if err != nil {
-			return nil, fmt.Errorf("native graph apply: %w", err)
+			return nil, nativeGraphApplyError(err)
 		}
 		applyResult, err := applier.ApplyBatch(ctx, req)
 		if err != nil {
-			return nil, fmt.Errorf("native graph apply: %w", err)
+			return nil, nativeGraphApplyError(err)
 		}
+		s.noteBatchApplyServed()
 		result := &GraphApplyResult{IDs: applyResult.Keys}
 		if err := ValidateGraphApplyResult(plan, result); err != nil {
 			return nil, fmt.Errorf("native graph apply: %w", err)
@@ -1770,9 +1847,26 @@ func (s *NativeDoltStore) updateOnceThroughFacade(ctx context.Context, storage b
 	// publishes it. A reparent alone therefore stays on the plain door. A patch
 	// that reparents AND edits assignee or status can be served by neither over
 	// the wire; it takes the batch door and refuses there, naming the member.
+	//
+	// A backend that does not serve the batch door at all (issues.batchApply
+	// absent) gets the plain door WITHOUT the waivers, so the server's own
+	// assignee-transfer and close-policy guards apply. That is exactly what
+	// `bd update --assignee/--status` sends the same server, so the degraded
+	// write is the one a native_transport = "off" store would have made.
 	if opts.Assignee != nil || opts.Status != nil {
-		return s.updateThroughBatch(ctx, storage, id, patch, opts)
+		if !s.capabilityDegraded(nativeCapBatchApply) {
+			err := s.updateThroughBatch(ctx, storage, id, patch, opts)
+			if !s.noteCapabilityAbsent(nativeCapBatchApply, "update without force waivers", err) {
+				return err
+			}
+		}
 	}
+	return s.updateThroughPlainDoor(ctx, storage, id, patch)
+}
+
+// updateThroughPlainDoor applies patch through the lifecycle role's update,
+// which carries no force member.
+func (s *NativeDoltStore) updateThroughPlainDoor(ctx context.Context, storage beadslib.Storage, id string, patch issueops.IssuePatch) error {
 	ops, err := storage.IssueLifecycle()
 	if err != nil {
 		return nativeStoreError(id, err)
@@ -1812,6 +1906,7 @@ func (s *NativeDoltStore) updateThroughBatch(ctx context.Context, storage beadsl
 	}); err != nil {
 		return nativeStoreError(id, err)
 	}
+	s.noteBatchApplyServed()
 	return nil
 }
 
@@ -2406,6 +2501,9 @@ func (s *NativeDoltStore) CloseAll(ids []string, metadata map[string]string) (in
 	if len(ids) == 0 {
 		return 0, nil
 	}
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return s.closeAllOneAtATime(ids, metadata)
+	}
 	closed, err := s.closeAllAsBatch(ids, metadata)
 	if err == nil {
 		return closed, nil
@@ -2413,6 +2511,7 @@ func (s *NativeDoltStore) CloseAll(ids []string, metadata map[string]string) (in
 	if closed > 0 || !batchRouteUnavailable(err) {
 		return closed, err
 	}
+	s.noteCapabilityAbsent(nativeCapBatchApply, "CloseAll closes bead by bead", err)
 	return s.closeAllOneAtATime(ids, metadata)
 }
 
@@ -2844,8 +2943,20 @@ func runInNativeTransaction(ctx context.Context, storage beadslib.Storage, commi
 }
 
 // AtomicTx reports that Tx is backed by a native Dolt transaction that rolls
-// back every write when the callback returns an error.
-func (s *NativeDoltStore) AtomicTx() bool { return true }
+// back every write when the callback returns an error -- or, on a served
+// backend, by one batch-applied request. It is false once the backend has
+// refused issues.batchApply as not served, because Tx then applies its writes
+// one at a time (applyTxItemsOneAtATime). A library-extension store, whose
+// backend may not serve batch apply at all, also reports false until a batch
+// apply has succeeded on its current storage handle: a caller that checks
+// AtomicTx before its first Tx must never be promised an atomic write the
+// store then replays one at a time.
+func (s *NativeDoltStore) AtomicTx() bool {
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return false
+	}
+	return !s.libraryExtension || s.degraded.batchApplyServed.Load()
+}
 
 // nativeDoltTx adapts the Store.Tx write surface onto an open beadslib
 // transaction. Every method routes through the store's applyXInTx helpers so
@@ -3637,6 +3748,12 @@ func nativeStoreError(id string, err error) error {
 
 func nativeUpstreamNotFound(err error) bool {
 	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	// A request that never reached the store, or that the store refused,
+	// says nothing about the bead, even when a missing credential helper's
+	// or a refused key's "...: not found" ends its text.
+	if bdRequestNeverAnswered(msg) || isBdRequestRefusal(err) {
+		return false
+	}
 	return msg == "not found" ||
 		strings.Contains(msg, "not found: issue ") ||
 		strings.Contains(msg, "issue not found: ") ||

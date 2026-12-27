@@ -3160,6 +3160,17 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': beads health: %v\n", cityName, err) //nolint:errcheck
 		// Non-fatal.
 	}
+	// One live city per bead store: refuse the city while another live city
+	// uses one of its stores as the same rig, or either city uses it as its
+	// city store, before the start's own writes to them (the blocked-flag
+	// repair, the controller). The refusal is an ordinary init failure,
+	// retried on the short backoff, so the city starts once the other city
+	// stops or its record expires.
+	if err := runStep("checking_shared_bead_stores", func() error {
+		return checkSharedBeadStores(cityPath, cityName, cfg, stderr, fmt.Sprintf("gc supervisor: city '%s'", cityName))
+	}); err != nil {
+		return err
+	}
 	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
 	// it warns and retries on the next start instead of failing this one.
 	_ = runStep("repairing_blocked_flags", func() error {
