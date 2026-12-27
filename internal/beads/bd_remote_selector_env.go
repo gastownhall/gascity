@@ -2,18 +2,20 @@ package beads
 
 import "github.com/gastownhall/gascity/internal/processenv"
 
-// BDRemoteSelectorEnvKeys are bd's ambient remote selectors. From beads 1.5 a
-// shell can select a saved remote (`bd remote add`, `bd remote login`) for
-// every bd command with BD_REMOTE, and bd resolves it ahead of BEADS_DIR,
-// BEADS_DB and workspace discovery. gc owns the resolution from scope to store
-// itself (BEADS_DIR and the rig registry), the same reason it switches off bd's
-// contributor routing for the bd it runs (cmd/gc
-// bdContributorRoutingOptOutEnvKeys): a BD_REMOTE an operator exported for
-// their own shell would send a city's reads and writes to another service. So
-// no bd child gc starts for its store, lifecycle or probe work carries one, and
-// agent sessions start with it unset (internal/processenv pins the same names
-// empty, and owns the list). A bd argv's explicit -R/--remote is the caller's
-// choice and is left alone.
+// BDRemoteSelectorEnvKeys are bd's ambient remote selectors. From beads 1.5
+// (gastownhall/beads#8971) a shell can select a saved remote (`bd remote add`,
+// `bd remote login`) with BD_REMOTE, which bd follows for a call whose
+// environment names no workspace (BEADS_DIR, BEADS_DB or BD_DB), ahead of
+// workspace discovery. A city-scoped agent's session starts with BEADS_DIR
+// unset, so an exported BD_REMOTE would send that agent's bd to another
+// service. gc owns the resolution from scope to store itself (BEADS_DIR and the
+// rig registry), the same reason it switches off bd's contributor routing for
+// the bd it runs (cmd/gc bdContributorRoutingOptOutEnvKeys). So agent sessions
+// start with it unset (internal/processenv pins the same names empty, and owns
+// the list), and no bd child gc starts for its store, lifecycle or probe work
+// carries one: those name their store in BEADS_DIR, which bd ranks first, so
+// for them this is defense in depth. A bd argv's explicit -R/--remote is the
+// caller's choice and is left alone.
 var BDRemoteSelectorEnvKeys = processenv.BeadsRemoteSelectorEnvKeys
 
 // WithoutBDRemoteSelectorEnv returns environ without any entry for a

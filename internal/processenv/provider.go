@@ -271,13 +271,15 @@ func ProviderProcessPassthroughEnv() map[string]string {
 }
 
 // BeadsRemoteSelectorEnvKeys are bd's ambient remote selectors (BD_REMOTE,
-// beads 1.5): bd resolves a saved remote named there ahead of the session's
-// BEADS_DIR and workspace, so a copy the controller inherited from an
-// operator's shell would point every agent's bd at another service. They are
-// pinned empty for every session, as ProviderProcessPassthroughEnv pins
-// DemandSpawnEnvKeys; a config-authored layer merged later can still set one
-// deliberately. internal/beads.BDRemoteSelectorEnvKeys is this list, for gc's
-// own bd children.
+// beads 1.5): bd follows a saved remote named there for a call whose
+// environment names no workspace (BEADS_DIR, BEADS_DB or BD_DB), ahead of
+// workspace discovery. A city-scoped session starts with BEADS_DIR unset, so a
+// copy the controller inherited from an operator's shell would point that
+// agent's bd at another service. They are pinned empty for every session, as
+// ProviderProcessPassthroughEnv pins DemandSpawnEnvKeys; a config-authored
+// layer merged later can still set one deliberately.
+// internal/beads.BDRemoteSelectorEnvKeys is this list, for gc's own bd
+// children.
 var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
 
 // IsBeadsRemoteSelectorEnv reports whether key is one of
