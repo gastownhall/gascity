@@ -349,6 +349,28 @@ func TestEvaluate(t *testing.T) {
 			want:  []Kind{Copy},
 		},
 		{
+			name: "a one-shot check does not take its controller's refresh during the read for a copy",
+			seed: func(t *testing.T, s *beads.MemStore) {
+				// The controller rewrote the record after the check began.
+				publish(t, s, north("run-1"), CityScope(), northSince.Add(15*time.Second))
+			},
+			self:  north(""),
+			scope: CityScope(),
+			now:   t0.Add(time.Minute),
+		},
+		{
+			name: "a one-shot check still finds a copy writing from another host",
+			seed: func(t *testing.T, s *beads.MemStore) {
+				copied := north("copy-run")
+				copied.Host = "host-elsewhere"
+				publish(t, s, copied, CityScope(), northSince.Add(15*time.Second))
+			},
+			self:  north(""),
+			scope: CityScope(),
+			now:   t0.Add(time.Minute),
+			want:  []Kind{Copy},
+		},
+		{
 			name: "this city's identity live from another directory is a copy",
 			seed: func(t *testing.T, s *beads.MemStore) {
 				copied := north("copy-run")

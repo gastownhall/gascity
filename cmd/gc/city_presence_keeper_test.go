@@ -443,6 +443,58 @@ func TestCityPresenceKeeperRetireNeverWaitsOnAPassInFlight(t *testing.T) {
 	}
 }
 
+// presenceBlockingWriteStore is a MemStore whose SetMetadata waits for release
+// once it has said, on entered, that it was reached: a store that does not
+// answer at stop.
+type presenceBlockingWriteStore struct {
+	*beads.MemStore
+	block   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *presenceBlockingWriteStore) SetMetadata(id, key, value string) error {
+	if s.block.Load() {
+		close(s.entered)
+		<-s.release
+	}
+	return s.MemStore.SetMetadata(id, key, value)
+}
+
+// A store that does not answer at stop costs the stop no more than
+// cityPresenceRetireWait, and every other store's record is still retired:
+// the retires run at once.
+func TestCityPresenceKeeperRetireIsBoundedAndConcurrent(t *testing.T) {
+	orig := cityPresenceRetireWait
+	cityPresenceRetireWait = 50 * time.Millisecond
+	t.Cleanup(func() { cityPresenceRetireWait = orig })
+
+	slow := &presenceBlockingWriteStore{MemStore: beads.NewMemStore(), entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(slow.release) })
+	fast := beads.NewMemStore()
+	clk := &keeperClock{t: time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)}
+	var stderr bytes.Buffer
+	k := newTestPresenceKeeper([]presenceTarget{
+		{scope: citypresence.RigScope("slow"), store: slow},
+		{scope: citypresence.CityScope(), store: fast},
+	}, clk, &stderr)
+	k.pass(context.Background())
+	slow.block.Store(true)
+
+	start := time.Now()
+	k.retire(true)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("retire took %s with one store not answering, want about %s", took, cityPresenceRetireWait)
+	}
+	awaitClose(t, slow.entered, "the retire reaching the slow store")
+	if recs := readPresenceRecords(t, fast); len(recs) != 1 || recs[0].State != citypresence.StateStopped {
+		t.Fatalf("the answering store's record after retire = %+v, want stopped", recs)
+	}
+	if !strings.Contains(stderr.String(), "not retired within") {
+		t.Fatalf("the abandoned retire was not logged:\n%s", stderr.String())
+	}
+}
+
 // A pass whose context has ended does nothing.
 func TestCityPresenceKeeperPassStopsWhenItsContextEnds(t *testing.T) {
 	store := beads.NewMemStore()

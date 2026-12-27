@@ -34,6 +34,12 @@ var cityPresenceStopWait = time.Second
 // once, so one slow store does not hold the others' refresh past their expiry.
 const cityPresenceParallelism = 4
 
+// cityPresenceRetireWait bounds how long the stop waits for its retires. They
+// run at once, one per store, and a retire still running when the wait ends
+// is abandoned: that record stops counting when it expires, as after a forced
+// shutdown. Presence never eats the session stop's budget.
+var cityPresenceRetireWait = time.Second
+
 // presenceTarget is one store a running city publishes its presence into.
 type presenceTarget struct {
 	scope citypresence.Scope
@@ -259,11 +265,12 @@ func presenceScopeStore(s citypresence.Scope) string {
 }
 
 // retire marks the records the keeper published stopped, once, so another
-// city can start on those stores at once. It never waits and never wakes a
-// cold store: allowed false (a quiescent or suspended city) retires nothing,
-// a record in a store that is no longer a target (a suspended rig) or that is
-// already past its expiry is left alone, and a pass still in flight (a slow
-// store) leaves every record to expire on its own.
+// city can start on those stores at once. It never waits on a slow store and
+// never wakes a cold one: allowed false (a quiescent or suspended city)
+// retires nothing, a record in a store that is no longer a target (a
+// suspended rig) or that is already past its expiry is left alone, a pass
+// still in flight (a slow store) leaves every record to expire on its own,
+// and the retires run at once, abandoned after cityPresenceRetireWait.
 func (k *cityPresenceKeeper) retire(allowed bool) {
 	k.mu.Lock()
 	if k.retired {
@@ -293,12 +300,35 @@ func (k *cityPresenceKeeper) retire(allowed bool) {
 	}
 	k.mu.Unlock()
 	now := k.now()
+	type retired struct {
+		rec citypresence.Record
+		err error
+	}
+	// Buffered for every retire, so one abandoned at the deadline still
+	// finishes without blocking, and nothing it says reaches stderr after
+	// retire has returned.
+	done := make(chan retired, len(pubs))
+	pending := 0
 	for _, p := range pubs {
 		if !p.rec.Live(now) {
 			continue
 		}
-		if err := citypresence.Retire(p.store, p.rec, now); err != nil {
-			fmt.Fprintf(k.stderr, "%s: warning: %v; the record stops counting at %s\n", k.prefix, err, p.rec.ExpiresAt.UTC().Format(time.RFC3339)) //nolint:errcheck // best-effort stderr
+		pending++
+		go func(p publishedPresence) {
+			done <- retired{rec: p.rec, err: citypresence.Retire(p.store, p.rec, now)}
+		}(p)
+	}
+	timer := time.NewTimer(cityPresenceRetireWait)
+	defer timer.Stop()
+	for ; pending > 0; pending-- {
+		select {
+		case r := <-done:
+			if r.err != nil {
+				fmt.Fprintf(k.stderr, "%s: warning: %v; the record stops counting at %s\n", k.prefix, r.err, r.rec.ExpiresAt.UTC().Format(time.RFC3339)) //nolint:errcheck // best-effort stderr
+			}
+		case <-timer.C:
+			fmt.Fprintf(k.stderr, "%s: %d city presence record(s) were not retired within %s of the stop; they stop counting when they expire\n", k.prefix, pending, cityPresenceRetireWait) //nolint:errcheck // best-effort stderr
+			return
 		}
 	}
 }

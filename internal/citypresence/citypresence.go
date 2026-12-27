@@ -450,7 +450,11 @@ type Finding struct {
 // live writer of this city's record: a copy of the directory, .gc included,
 // running elsewhere) or it names another directory (such a copy, or this city
 // moved after a crash). Either is a Copy. The host plays no part: host names
-// change under a running city.
+// change under a running city. The one exception is a one-shot reader (gc
+// doctor, the gc start client), which runs no controller and has no RunID:
+// to it, a record of its identity from its own host and directory is its
+// city's controller, which may rewrite the record while the reader reads.
+// Only one controller runs per directory on a host.
 //
 // A record with another identity, written before self.Since from self's host
 // and directory, is this directory's own earlier run under an identity it has
@@ -467,7 +471,10 @@ func Evaluate(self Self, scope Scope, records []Record, now time.Time) []Finding
 		}
 		writtenSince := r.SeenAt.After(self.Since)
 		if self.CityID != "" && r.CityID == self.CityID {
-			if r.Scope == scope && r.RunID != self.RunID && (writtenSince || r.Path != self.Path) {
+			// A one-shot reader runs no controller of its own (no RunID), so
+			// a record its controller rewrote while it read is no copy.
+			ownController := self.RunID == "" && self.Host != "" && r.Host == self.Host && r.Path == self.Path
+			if r.Scope == scope && r.RunID != self.RunID && !ownController && (writtenSince || r.Path != self.Path) {
 				out = append(out, Finding{Kind: Copy, Scope: scope, Other: r})
 			}
 			continue
