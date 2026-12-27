@@ -61,6 +61,9 @@ never a credential.
    - `#` starts a comment anywhere on a line, so no value can contain `#`.
    - `bd` refuses a secret written inline; the secret always lives in its own file.
    - `bd` refuses a secret file that other users can read.
+   - Use `client_secret_file`. The `client_secret_env` form names an
+     environment variable that Gas City does not carry to the supervisor,
+     sessions or gates.
 
 3. Check that the key works. Neither command prints a token or the key.
 
@@ -70,7 +73,9 @@ never a credential.
    ```
 
    `gc bd auth status --check` does the same for the city's own workspace,
-   without naming the URL.
+   without naming the URL. It runs in your shell's environment, so it checks
+   what the city sees only when your shell and the supervisor name the same
+   credentials file.
 
 ## Where each part of the city finds it
 
@@ -82,7 +87,18 @@ never a credential.
 | A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, as an **absolute** path. Gas City passes it on to the supervisor, sessions and gates. |
 
 A relative `BEADS_CREDENTIALS_FILE` still works, but each process then caches
-its token alone instead of sharing it.
+its token alone instead of sharing it. On Windows the default path is under
+`%APPDATA%\beads\` rather than your home directory.
+
+Behind an egress proxy, the supervisor needs `HTTPS_PROXY` (and `NO_PROXY`) as
+well; Gas City carries them to the supervisor, sessions and gates of a city
+with a Beads Cloud store.
+
+One supervisor serves every city you run, and it reads one credentials file.
+So each Beads Cloud host gets **one API key per user account on the machine**:
+a section names a host and port, not a city. A `BEADS_CREDENTIALS_FILE` set
+for one city in `[workspace.env]` reaches that city's agents but not the
+orchestrator, so `gc` warns about it.
 
 ## How the token is shared
 
@@ -113,6 +129,10 @@ The helper's documentation lists the `helper.<key>` settings it reads.
 `bd auth login https://api.gascity.com` runs the helper's own login step in
 your terminal.
 
+Keep the city on its workspace connection and the credentials file. Tokens
+that `bd remote login` stores in the system keychain are not reachable from
+the supervisor service, from gates, or over SSH.
+
 ## Moving off the token command
 
 A city can also authenticate with `BEADS_HTTP_TOKEN_COMMAND`, a command that
@@ -122,7 +142,16 @@ busy city can exceed the 60 exchanges per key per minute that Beads Cloud
 allows. Replace it with the `client_credentials` section above.
 
 `BEADS_HTTP_TOKEN` and `BEADS_HTTP_TOKEN_COMMAND` take precedence over the
-credentials file, so unset them once the section works.
+credentials file, so a leftover copy keeps the old command in use. Once the
+section works:
+
+1. Remove `BEADS_HTTP_TOKEN_COMMAND` (and any `BEADS_HTTP_TOKEN`) from your
+   shell profile, from `$GC_HOME/secrets.env`, and on macOS from
+   `launchctl getenv`.
+2. Run `gc start` again so the supervisor service is rewritten without it,
+   then restart the supervisor and the city's sessions.
+3. Check from an agent session that `bd auth status --check` names the
+   `client_credentials` method.
 
 ## When something is refused
 
@@ -131,7 +160,11 @@ credentials file, so unset them once the section works.
   configured for the host. Run `bd auth status <url> --check` to see the
   server's answer.
 - **`gc doctor`** reports the `bd` the city runs against the range this `gc`
-  supports.
+  supports, and warns when a section uses `method` while the city runs a `bd`
+  older than 1.5.0.
+- **A private certificate authority** is set per workspace with
+  `bd connect --ca-file`. The orchestrator's in-process store reads the CA
+  from the workspace connection only, not from `BEADS_HTTP_CA_FILE`.
 - **To send every bead-store operation through `bd`**, set
   `native_transport = "off"` in `[beads]`. The orchestrator then stops
   opening the store in process. This is a way to isolate a problem, not a
