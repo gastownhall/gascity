@@ -196,16 +196,20 @@ guide:
 A proxy from `bd` 1.4 or later serves only `bd`'s own handshake, so Gas City
 cannot read a database behind it. `gc start`, `gc reload` and `gc doctor`
 name such a database from the warning `bd` printed when Gas City's own
-readiness check read through the pending migration. Gas City never starts a
-proxy to check. If the city is stopped, or no readiness check has run since
-`bd` was upgraded, `gc doctor` warns that the database was not checked and
-names the `bd list` command that shows the warning.
+readiness check last read through the pending migration, even while the city
+is stopped. Gas City never starts a proxy to check. Only when no readiness
+check by the current `bd` has been recorded does `gc doctor` warn that the
+database was not checked, naming the `bd list` command that shows the
+warning. The record belongs to the `bd` binary that wrote it, so pin one `bd`
+for the city (for example with `BD_BIN`) so the supervisor and your shell
+resolve the same one.
 
 A database `bd` serves in server mode for its own scope
-(`gc init --beads-transport direct`) is read only while that server is
-running. If it is not, `gc doctor` warns that the database was not checked;
-start the city and run the check again. A server-mode `bd list` does not
-report a pending migration.
+(`gc init --beads-transport direct`) is read at that server, with the
+credentials `bd` itself would use for it. `gc doctor` may start the server
+while it checks the city; if the server still cannot be reached, or refuses
+the read, `gc doctor` warns that the database was not checked and says why. A
+server-mode `bd list` does not report a pending migration.
 
 When `bd` refuses to open a database instead, the failure Gas City reports
 keeps `bd`'s message and adds the same `bd schema:` line with the steps. When

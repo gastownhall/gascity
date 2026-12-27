@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +51,18 @@ const (
 	// bdRefusalServerOwned is a database whose schema a team or gateway
 	// server owns: bd never migrates it, and no client step applies.
 	bdRefusalServerOwned
+	// bdRefusalAdopt is the stop for a remote another clone already
+	// migrated (adopt, lossless adopt): a stop, like bdRefusalStop, whose
+	// remote holds the migration this clone can take. Declared last because
+	// kinds are stored by number in the observation record.
+	bdRefusalAdopt
 )
+
+// isStop reports whether kind is a remote-migrate gate stop, which bd's own
+// text answers and no migration does.
+func (k bdSchemaRefusalKind) isStop() bool {
+	return k == bdRefusalStop || k == bdRefusalAdopt
+}
 
 // bdSchemaRefusalMarker is one bd message: every fragment in all appears in
 // it. The fragments are bd's own text, rendered by the linked library's
@@ -71,7 +83,9 @@ var bdSchemaRefusalMarkers = []bdSchemaRefusalMarker{
 	// RemoteMigrateGateError's data-behind body and note.
 	{all: []string{"This clone is BEHIND the remote"}, kind: bdRefusalStop},
 	{all: []string{"this clone is behind the remote in data commits"}, kind: bdRefusalStop},
-	// RemoteMigrateGateError's adopt, adopt-ff and fork-skew decisions.
+	// RemoteMigrateGateError's adopt and adopt-ff decisions, then the rest of
+	// its "refusing to migrate" family (fork-skew).
+	{all: []string{"refusing to migrate a remote-backed database", "the remote is already migrated"}, kind: bdRefusalAdopt},
 	{all: []string{"refusing to migrate a remote-backed database"}, kind: bdRefusalStop},
 	// SchemaBehindError's gateway arm, and the team-server front door.
 	{all: []string{"server owns this database's schema and bd never migrates it"}, kind: bdRefusalServerOwned},
@@ -137,25 +151,47 @@ func parseBdSchemaRefusal(output string) *bdSchemaRefusal {
 	}
 	lines := strings.Split(output, "\n")
 	text := lines[line]
-	if kind == bdRefusalStop {
-		text = strings.Join(withoutBdConsentEnvLines(lines[line:]), "\n")
+	if kind.isStop() {
+		text = strings.Join(withoutBdConsentRecommendations(lines[line:]), "\n")
 	}
 	return &bdSchemaRefusal{kind: kind, text: strings.TrimSpace(text)}
 }
 
-// withoutBdConsentEnvLines drops the lines of bd's text that name an env var
-// that consents to a migration (bd's "Scripted/CI consent:" hint, or a
-// BD_ALLOW_* alternative). A notice, supervisor line or doctor detail quotes
-// bd but never offers that route: like --force it skips the gate's stops,
-// and gc names the explicit command instead. An error chain keeps bd's text
-// whole; gc does not rewrite bd's errors.
-func withoutBdConsentEnvLines(lines []string) []string {
+// bdConsentRecommendations match the lines of bd's text that RECOMMEND a
+// consent env var as the way past a refusal: MigrateConsentError's
+// "Scripted/CI consent: BD_ALLOW_MIGRATE=1 bd <command>", the gate bodies'
+// "(or BD_ALLOW_REMOTE_MIGRATE=1 bd migrate in scripted/CI use)" and
+// "BD_ALLOW_REMOTE_MIGRATE=1 bd <cmd> in scripted/CI use)", and the
+// unrecognized-value note's "use BD_ALLOW_REMOTE_MIGRATE=1 to unlock."
+// (beads internal/storage/schema, migrate_consent.go and
+// remote_migrate_gate.go). bd's warnings that name the same variable to
+// warn against it, and its "was not recognized" diagnostics, are not
+// recommendations and stay.
+var bdConsentRecommendations = []*regexp.Regexp{
+	regexp.MustCompile(`Scripted/CI consent:`),
+	regexp.MustCompile(`BD_ALLOW_[A-Z_]+=1 bd .* in scripted/CI use\)`),
+	regexp.MustCompile(`^\s*use BD_ALLOW_[A-Z_]+=1 to unlock\.\s*$`),
+}
+
+// withoutBdConsentRecommendations drops the lines of bd's text that
+// recommend a consent env var (bdConsentRecommendations), keeping everything
+// else verbatim. A notice, supervisor line or doctor detail quotes bd but
+// never offers that route: like --force it skips the gate's stops, and gc
+// names the explicit command instead. An error chain keeps bd's text whole;
+// gc does not rewrite bd's errors.
+func withoutBdConsentRecommendations(lines []string) []string {
 	kept := lines[:0:0]
 	for _, line := range lines {
-		if strings.Contains(line, "BD_ALLOW_") || strings.Contains(line, "Scripted/CI consent:") {
-			continue
+		recommends := false
+		for _, re := range bdConsentRecommendations {
+			if re.MatchString(line) {
+				recommends = true
+				break
+			}
 		}
-		kept = append(kept, line)
+		if !recommends {
+			kept = append(kept, line)
+		}
 	}
 	return kept
 }
@@ -314,10 +350,12 @@ func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind
 	case kind == bdRefusalServerOwned || scope.teamServer:
 		return head + " is behind the pinned bd's schema, and its server owns that schema: bd never migrates it, so there is no client-side step. The server's operator upgrades the database (`bts migrate` for a team server)."
 	case kind == bdRefusalStop:
+		return head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
+	case kind == bdRefusalAdopt:
 		line := head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
-		// gc's scopes are on a shared or proxied store, where the Beads
-		// upgrade guide takes another clone's migration by pulling it rather
-		// than re-cloning.
+		// The remote already holds another clone's migration. gc's scopes
+		// are on a shared or proxied store, where the Beads upgrade guide
+		// takes it by pulling rather than re-cloning.
 		where := ""
 		if scope.proxied {
 			where = ", on the server host, from a workspace with direct access to the database"
@@ -406,7 +444,7 @@ func (e *bdSchemaRefusalError) unservedUntil() string {
 	switch {
 	case e.serverOwned:
 		return "until its server is upgraded"
-	case e.kind == bdRefusalStop:
+	case e.kind.isStop():
 		return "until the stop bd printed is followed"
 	default:
 		return "until its database is migrated"

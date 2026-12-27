@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -528,18 +529,99 @@ func (p bdSchemaProxiedProbe) read(cityPath string, scope bdSchemaScope) (bdSche
 }
 
 // errBdSchemaBdOwnedDown is the read error for a scope bd owns in direct
-// mode whose server is not up: bd's binding resolves to no live endpoint.
-// gc never starts that server to read a schema, and a server-mode bd read
-// command does not report a pending migration, so the remedy is to start the
-// city and check again.
+// mode whose server is not up: bd's binding resolves to no live endpoint, or
+// the endpoint refuses the connection. gc never starts that server to read a
+// schema.
 var errBdSchemaBdOwnedDown = errors.New("bd owns this scope's database in direct mode, and its server is not running, so gc could not read its schema")
+
+// errBdSchemaBdOwnedUnread is the read error for a scope bd owns in direct
+// mode whose server answered but did not let gc read the schema (it refused
+// the credentials bd's binding gives, or a read failed).
+var errBdSchemaBdOwnedUnread = errors.New("bd owns this scope's database in direct mode, and its server did not let gc read the schema")
+
+// bdOwnedDial is what gc dials to read a bd-owned direct scope: the endpoint
+// bd's binding names and the credentials bd itself would use for it.
+type bdOwnedDial struct {
+	host, port, socket string
+	user, password     string
+	database           string
+}
+
+// bdOwnedSchemaOpen opens the read connection pool for a bd-owned scope;
+// swapped by tests, which answer the cursor reads without a server.
+var bdOwnedSchemaOpen = func(d bdOwnedDial) (*sql.DB, error) {
+	if d.socket != "" {
+		return doltpool.OpenSocket(d.socket, d.user, d.password, d.database)
+	}
+	return doltpool.Open(d.host, d.port, d.user, d.password, d.database)
+}
+
+// bdOwnedCredentials resolves the user and password bd itself would present
+// to host:port for the scope at scopeRoot (beads release/1.5.0
+// internal/configfile: GetDoltServerUser, ServerPasswordFor and
+// LookupCredentialsPassword; cmd/bd loadBeadsEnvFile): the scope's own
+// .beads/.env, then metadata.json's dolt_server_user, then "root" for the
+// user; the scope's own .beads/.env, then the credentials-file section for
+// exactly [host:port] (BEADS_CREDENTIALS_FILE, else the default path), then
+// none for the password.
+//
+// It deliberately leaves out what gc holds for its own servers, GC_DOLT_USER,
+// GC_DOLT_PASSWORD and the city root's .beads/.env: bd's binding may name a
+// server that is not gc's, and gc's credentials must never be offered to it.
+// It also leaves out the process's BEADS_DOLT_* variables, which bd reads
+// from an operator's shell: gc's own process can carry another scope's
+// projected values there.
+func bdOwnedCredentials(scopeRoot, metadataUser, host string, port int) (string, string) {
+	user := doltauth.ReadStoreLocalValue(scopeRoot, "BEADS_DOLT_SERVER_USER")
+	if user == "" {
+		user = strings.TrimSpace(metadataUser)
+	}
+	if user == "" {
+		user = "root"
+	}
+	password := doltauth.ReadStoreLocalPassword(scopeRoot)
+	if password == "" && strings.TrimSpace(host) != "" && port > 0 {
+		path := strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE"))
+		if path == "" {
+			path = doltauth.DefaultCredentialsPath()
+		}
+		if path != "" {
+			password = doltauth.ReadCredentialsPassword(path, host, port)
+		}
+	}
+	return user, password
+}
+
+// scopeMetadataServerUser reads metadata.json's dolt_server_user, the user
+// bd's binding names for its server.
+func scopeMetadataServerUser(scopeRoot string) string {
+	data, err := os.ReadFile(scopeMetadataJSONPath(scopeRoot))
+	if err != nil {
+		return ""
+	}
+	var metadata struct {
+		User string `json:"dolt_server_user"`
+	}
+	if json.Unmarshal(data, &metadata) != nil {
+		return ""
+	}
+	return metadata.User
+}
+
+// bdOwnedConnectionRefused reports whether err is a failure to reach the
+// server at all (a dial that failed), as opposed to a server that answered
+// and refused (credentials) or failed a read.
+func bdOwnedConnectionRefused(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
 
 // readBdOwnedSchemaGap reads a bd-owned direct scope's cursors the way
 // readBdScopeSchemaGap reads a gc-managed one, read-only, at the endpoint the
 // connection contract resolves from bd's own binding: the live server bd
 // recorded in the scope's .beads (dolt-server.pid and dolt-server.port), or
-// the external server its metadata names. Credentials come from gc's usual
-// resolution (doltauth); nothing is written and nothing is started.
+// the external server its metadata names. The credentials are the ones bd
+// would use (bdOwnedCredentials). Nothing is written and nothing is started.
 func readBdOwnedSchemaGap(cityPath string, scope bdSchemaScope) (bdSchemaGap, bool, error) {
 	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scope.root)
 	if err != nil {
@@ -548,35 +630,37 @@ func readBdOwnedSchemaGap(cityPath string, scope bdSchemaScope) (bdSchemaGap, bo
 	if target.DoltMode == "proxied-server" {
 		return bdSchemaGap{}, false, errBdSchemaNoEndpoint
 	}
-	host, port, socket := strings.TrimSpace(target.Host), strings.TrimSpace(target.Port), strings.TrimSpace(target.Socket)
-	if socket == "" && (host == "" || port == "") {
+	d := bdOwnedDial{
+		host:     strings.TrimSpace(target.Host),
+		port:     strings.TrimSpace(target.Port),
+		socket:   strings.TrimSpace(target.Socket),
+		database: strings.TrimSpace(target.Database),
+	}
+	if d.socket == "" && (d.host == "" || d.port == "") {
 		return bdSchemaGap{}, false, errBdSchemaBdOwnedDown
 	}
-	portNum, _ := strconv.Atoi(port)
-	auth := doltauth.Resolve(doltauth.AuthScopeRoot(cityPath, scope.root, target), target.User, host, portNum)
-	user := strings.TrimSpace(auth.User)
-	if user == "" {
-		user = "root"
-	}
-	var db *sql.DB
-	if socket != "" {
-		db, err = doltpool.OpenSocket(socket, user, auth.Password, target.Database)
-	} else {
-		db, err = doltpool.Open(host, port, user, auth.Password, target.Database)
-	}
+	portNum, _ := strconv.Atoi(d.port)
+	d.user, d.password = bdOwnedCredentials(scope.root, scopeMetadataServerUser(scope.root), d.host, portNum)
+	db, err := bdOwnedSchemaOpen(d)
 	if err != nil {
-		return bdSchemaGap{}, false, err
+		return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedUnread, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), scopeDoltConnTimeout)
 	defer cancel()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedDown, err)
+		if bdOwnedConnectionRefused(err) {
+			return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedDown, err)
+		}
+		return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedUnread, err)
 	}
 	defer conn.Close() //nolint:errcheck // best-effort release of a pooled handle
 	report, err := proxyendpoint.ReadCursorReportOverConn(ctx, conn)
 	if err != nil {
-		return bdSchemaGap{}, false, err
+		if bdOwnedConnectionRefused(err) {
+			return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedDown, err)
+		}
+		return bdSchemaGap{}, false, fmt.Errorf("%w: %w", errBdSchemaBdOwnedUnread, err)
 	}
 	gap, found := bdSchemaGapFromReport(scope, target, report)
 	if found {

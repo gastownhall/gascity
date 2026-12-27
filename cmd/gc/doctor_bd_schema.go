@@ -94,6 +94,12 @@ func (c *bdSchemaDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult 
 			// for the scope, and run this check again.
 			handshake++
 			detail += fmt.Sprintf("; start the city with `gc start %s` and run `gc doctor --check bd-schema` again", shellQuotePOSIXPath(ctx.CityPath))
+		case errors.Is(u.err, errBdSchemaBdOwnedUnread):
+			// The server answered but refused gc's read. gc offers it only
+			// the credentials bd itself would (the scope's .beads/.env, or
+			// the credentials file's section for the server).
+			handshake++
+			detail += "; gc offered the credentials bd uses for this scope (its .beads/.env BEADS_DOLT_PASSWORD, or the credentials file's section for the server); make bd's own binding work for the scope, then run this check again"
 		}
 		unreadable = append(unreadable, detail)
 	}

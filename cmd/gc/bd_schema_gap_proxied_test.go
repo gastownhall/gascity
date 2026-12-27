@@ -438,8 +438,8 @@ func TestClassifyBdSchemaOutputReadsBdsOwnMessages(t *testing.T) {
 		{"shared-store gate, read-through warning", bdReadThroughWarningForTest(bdGateForTest("shared-no-remote", "")), bdRefusalShared},
 		{"shared-store gate, refusal", "Error: " + bdGateForTest("shared-no-remote", "").UserMessage(), bdRefusalShared},
 		{"plain remote stop", "Error: " + bdGateForTest("", "").UserMessage(), bdRefusalRemote},
-		{"adopt stop", bdReadThroughWarningForTest(bdGateForTest("adopt", "")), bdRefusalStop},
-		{"lossless adopt stop", bdReadThroughWarningForTest(bdGateForTest("adopt-ff", "")), bdRefusalStop},
+		{"adopt stop", bdReadThroughWarningForTest(bdGateForTest("adopt", "")), bdRefusalAdopt},
+		{"lossless adopt stop", bdReadThroughWarningForTest(bdGateForTest("adopt-ff", "")), bdRefusalAdopt},
 		{"fork-skew stop", "Error: " + bdGateForTest("fork-skew", "").UserMessage(), bdRefusalStop},
 		{"data-behind stop", "Error: " + dataBehind.UserMessage(), bdRefusalStop},
 		{"data-behind stop, proxied", bdReadThroughWarningForTest(proxiedDataBehind), bdRefusalStop},
@@ -491,7 +491,7 @@ func TestGcBeadsBdRemoteGatePatternsAreGcMarkers(t *testing.T) {
 		found := false
 		for _, marker := range bdSchemaRefusalMarkers {
 			if strings.Join(marker.all, "\x00") == strings.Join(fragments, "\x00") {
-				found = marker.kind == bdRefusalRemote || marker.kind == bdRefusalStop
+				found = marker.kind == bdRefusalRemote || marker.kind.isStop()
 			}
 		}
 		if !found {

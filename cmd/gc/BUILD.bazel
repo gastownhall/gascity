@@ -1269,6 +1269,7 @@ go_test(
         "bd_reads_file_test.go",
         "bd_ready_internal_test.go",
         "bd_relocated_classes_test.go",
+        "bd_schema_bd_owned_test.go",
         "bd_schema_gap_proxied_test.go",
         "bd_schema_gap_test.go",
         "bd_split_allowlist_realbd_integration_test.go",
