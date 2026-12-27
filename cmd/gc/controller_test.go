@@ -534,6 +534,7 @@ func TestControllerReloadsConfig(t *testing.T) {
 	for reconcileCount.Load() < 1 {
 		time.Sleep(5 * time.Millisecond)
 	}
+	assertConfigWatcherStarted(t, stderr.String())
 
 	// Overwrite city.toml with a new agent.
 	writeCityTOML(t, dir, "test", "mayor", "worker")
@@ -619,6 +620,7 @@ func TestControllerReloadsConfigImmediatelyOnWatchEvent(t *testing.T) {
 	for reconcileCount.Load() < 1 {
 		time.Sleep(5 * time.Millisecond)
 	}
+	assertConfigWatcherStarted(t, stderr.String())
 
 	writeCityTOML(t, dir, "test", "mayor", "worker")
 
@@ -738,6 +740,23 @@ func TestControllerReloadsConventionDiscoveredAgentOnWatchEvent(t *testing.T) {
 	}
 }
 
+func assertConfigWatcherStarted(t *testing.T, stderr string) {
+	t.Helper()
+	const marker = "gc start: config watcher:"
+	if at := strings.Index(stderr, marker); at >= 0 {
+		t.Fatalf("config watcher failed to start: %s", strings.TrimSpace(stderr[at:]))
+	}
+}
+
+func startConfigWatcherForTest(t *testing.T, targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr *bytes.Buffer) func() {
+	t.Helper()
+	cleanup, err := watchConfigTargets(targets, debounceDelay, dirty, wake, stderr)
+	if err != nil {
+		t.Fatalf("config watcher failed to start: %v", err)
+	}
+	return cleanup
+}
+
 // TestWatchConfigDirs_DetectsFileChangeAndSetsDirty covers the
 // fsnotify → debounce → dirty flag wiring. This is the integration
 // complement to the reload-logic unit test above: if this test breaks
@@ -755,7 +774,7 @@ func TestWatchConfigDirs_DetectsFileChangeAndSetsDirty(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	// Rewrite city.toml — fsnotify watches the dir, so the write fires
@@ -820,7 +839,7 @@ func TestWatchConfigDirs_FileSeedStillWatchesFile(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: tomlPath}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: tomlPath}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	if err := os.WriteFile(tomlPath, []byte("[workspace]\nname = \"test-v2\"\n"), 0o644); err != nil {
@@ -847,7 +866,7 @@ func TestWatchConfigDirs_CityRootDoesNotWatchUnrelatedNestedSubdir(t *testing.T)
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	select {
@@ -893,7 +912,7 @@ func TestWatchConfigDirs_CityRootIgnoresRuntimeTraceWrites(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: dir, DiscoverConventions: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	select {
@@ -948,7 +967,7 @@ func TestWatchConfigDirs_SymlinkSeedDirWatchesNestedPreExistingDir(t *testing.T)
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: linkDir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: linkDir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	if err := os.WriteFile(promptPath, []byte("edited\n"), 0o644); err != nil {
@@ -976,7 +995,7 @@ func TestWatchConfigDirs_RecreatedRecursiveSubdirStillWatched(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: agentsDir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: agentsDir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	if err := os.RemoveAll(agentDir); err != nil {
@@ -1038,7 +1057,7 @@ func TestWatchConfigDirs_Regression780_DetectsEditInPreExistingNestedSubdir(t *t
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{
 		{Path: dir, DiscoverConventions: true},
 		{Path: agentsDir, Recursive: true},
 	}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)

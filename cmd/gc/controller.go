@@ -658,8 +658,9 @@ const defaultConfigDebounce = 200 * time.Millisecond
 // sets dirty to true after a debounce window. Config source directories are
 // watched shallowly to handle vim/emacs rename-swap atomic saves; pack and
 // convention roots are watched recursively because fsnotify is non-recursive.
-// Returns a cleanup function. If the watcher cannot be created, returns a
-// no-op cleanup (degraded to tick-only, no file watching).
+// Returns a cleanup function and any watcher-creation error. If the watcher
+// cannot be created, the cleanup is a no-op and the caller can continue in
+// tick-only mode while tests fail immediately with the cause.
 type configWatchRegistrar struct {
 	watcher        *fsnotify.Watcher
 	stderr         io.Writer
@@ -809,14 +810,17 @@ func isConventionDiscoveryDirName(base string) bool {
 	return false
 }
 
-func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) func() {
+func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duration, dirty *atomic.Bool, wake *controllerWake, stderr io.Writer) (func(), error) {
 	if debounceDelay <= 0 {
 		debounceDelay = defaultConfigDebounce
 	}
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		fmt.Fprintf(stderr, "gc start: config watcher: %v (reload on tick only)\n", err) //nolint:errcheck // best-effort stderr
-		return func() {}
+		watcherErr := fmt.Errorf("creating config watcher: %w", err)
+		if errors.Is(err, syscall.EMFILE) {
+			watcherErr = fmt.Errorf("too many open files; check Linux per-user inotify instance limit (fs.inotify.max_user_instances): %w", err)
+		}
+		return func() {}, watcherErr
 	}
 	registrar := newConfigWatchRegistrar(watcher, stderr)
 
@@ -918,7 +922,7 @@ func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duratio
 			watcher.Close() //nolint:errcheck // best-effort cleanup
 			<-eventLoopDone
 		})
-	}
+	}, nil
 }
 
 // ignoredConfigWatchDirs are directory names that never carry configuration

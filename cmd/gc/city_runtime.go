@@ -712,7 +712,7 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	}
 
 	if cr.tomlPath != "" {
-		cr.restartConfigWatcher()
+		_ = cr.restartConfigWatcher() // failure is logged; config reload remains tick-driven
 		defer cr.stopConfigWatcher()
 	}
 
@@ -3196,7 +3196,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 	}
 	cr.adoptConfigRevision(result.Revision)
 	cr.watchTargets = config.WatchTargets(result.Prov, nextCfg, cityRoot)
-	cr.restartConfigWatcher()
+	_ = cr.restartConfigWatcher() // failure is logged; config reload remains tick-driven
 	if trace != nil {
 		trace.configRevision = result.Revision
 		trace.syncArms(time.Now().UTC(), nextCfg)
@@ -3297,9 +3297,9 @@ func (cr *CityRuntime) configWatcherTargets() []config.WatchTarget {
 	return watchTargets
 }
 
-func (cr *CityRuntime) restartConfigWatcher() {
+func (cr *CityRuntime) restartConfigWatcher() error {
 	if cr.tomlPath == "" {
-		return
+		return nil
 	}
 	cr.stopConfigWatcher()
 
@@ -3308,11 +3308,15 @@ func (cr *CityRuntime) restartConfigWatcher() {
 		dirty = &atomic.Bool{}
 		cr.configDirty = dirty
 	}
-	cleanup := watchConfigTargets(cr.configWatcherTargets(), cr.configDebounce, dirty, cr.wakeOf(), cr.stderr)
+	cleanup, err := watchConfigTargets(cr.configWatcherTargets(), cr.configDebounce, dirty, cr.wakeOf(), cr.stderr)
+	if err != nil {
+		fmt.Fprintf(cr.stderr, "%s: config watcher: %v (reload on tick only)\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
+	}
 
 	cr.watchMu.Lock()
 	cr.watchCleanup = cleanup
 	cr.watchMu.Unlock()
+	return err
 }
 
 func (cr *CityRuntime) stopConfigWatcher() {

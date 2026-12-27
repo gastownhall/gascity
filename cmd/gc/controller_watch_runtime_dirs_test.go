@@ -66,7 +66,7 @@ func TestWatchConfigDirs_RecursiveRootIgnoresRuntimeDirs(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: root, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
+	cleanup := startConfigWatcherForTest(t, []config.WatchTarget{{Path: root, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	// Behavioral: writes inside the runtime subtrees must not poke the
