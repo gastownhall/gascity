@@ -721,6 +721,17 @@ These values also reach the `bd` commands and agent sessions that inherit the
 supervisor's environment, where they take precedence over the per-workspace
 `.beads/` settings.
 
+For a Beads Cloud (`bd connect`) store, the service file also carries the
+inputs `gc`'s in-process client and `bd` read from the environment, each only
+when it is set in the shell that regenerates the file:
+`BEADS_CREDENTIALS_FILE` (made absolute), `BEADS_HTTP_TOKEN_COMMAND`,
+`BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE`, and `HTTP_PROXY`,
+`HTTPS_PROXY` and `NO_PROXY` in upper and lower case. The raw
+`BEADS_HTTP_TOKEN` is never written unless you name it in
+`GC_SUPERVISOR_ENV`. A proxy set this way applies to all of the supervisor's
+outbound HTTP, not only the bead store, and it stays in the service file until
+the file is regenerated from a shell without it.
+
 Apply the change by regenerating the service file:
 
 ```bash

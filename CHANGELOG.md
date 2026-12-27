@@ -2614,6 +2614,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks first is never promised an atomic transaction the store then
   applies one write at a time.
 
+- **A Beads Cloud (`bd connect`) city authenticates under the supervisor,
+  in agent sessions and in gates.** gc opens an http store in process from
+  the controller's own `BEADS_HTTP_TOKEN` / `BEADS_HTTP_TOKEN_COMMAND` /
+  credentials file, but the systemd/launchd unit `gc start` writes left all
+  three out, agent sessions received them only when named in
+  `GC_SUPERVISOR_ENV`, and gates never received the token command, so the
+  supervisor's controller, agents' own `bd` and gate checks reached the
+  server with no credential. The unit now carries `BEADS_CREDENTIALS_FILE`,
+  `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE`,
+  `BEADS_HTTP_ALLOW_INSECURE` and the `HTTP(S)_PROXY` / `NO_PROXY` keys
+  (upper and lower case) when they are set in the shell that regenerates it
+  (`gc start` with a service manager, or `gc supervisor install`); an
+  existing unit keeps its old environment until then. The unit file stays
+  0600, since a proxy URL can hold credentials, and every `%` in it is now
+  written as `%%`, so systemd no longer drops a percent-encoded proxy
+  password or a path containing `%`. Sessions of a city with an http scope
+  (the city or any rig) get the same keys plus `BEADS_HTTP_TOKEN` when the
+  controller itself holds one, and every credential key the controller does
+  not hold is pinned empty, so a session started after this change does not
+  pick up a stale copy from tmux's global environment or from the process
+  that spawned it, which would otherwise outrank the controller's
+  credential. An explicit `[workspace.env]` or agent value still wins, except
+  for `BEADS_CREDENTIALS_FILE`: the in-process client reads only the
+  controller's, so sessions use it too and gc warns once per city that sets
+  its own. Gates get the token command and CA value, plus the proxy keys and
+  `BEADS_HTTP_ALLOW_INSECURE` on an http store; a gate runs the token command
+  with `HOME=<city>` and a narrow `PATH`, and bd stops at a configured
+  credential that fails, so name the helper by an absolute path that does not
+  read `$HOME` or `~`. `BEADS_CREDENTIALS_FILE` is always absolute, with bd's
+  default file named only when it exists, for sessions, gates, orders, hooks
+  and the bd gc runs for an http scope, so they all name the same file and
+  bd's token cache beside it works. A rig with no store config of its own in
+  an http city whose managed Dolt runtime does not resolve gets no file
+  named; bd then falls back to its default under the same HOME, as before.
+  The absolute path also now applies to the credentials file gc passes for a
+  Dolt scope, which forwarded a relative value as written. `BEADS_HTTP_CA_FILE` is passed through as
+  set (bd refuses a relative CA path) and reaches gc-spawned bd and the token
+  request only: the in-process data plane trusts the CA that `bd connect
+  --ca-file` recorded, so a private CA on that lane goes through `bd connect
+  --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the unit file;
+  persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
