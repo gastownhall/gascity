@@ -367,6 +367,14 @@ func bdQueryEphemeralStatusShell(status string) string {
 	return `bd query --json ` + shellquote.Quote("ephemeral=true AND status="+status) + ` --limit=0`
 }
 
+// bdQueryEphemeralUnassignedStatusShell scopes a pool-demand scan to rows bd
+// can prove are unassigned, so bd does not hydrate every assigned wisp with the
+// requested status only for jq to discard it. The jq assignee selector stays as
+// defense in depth.
+func bdQueryEphemeralUnassignedStatusShell(status string) string {
+	return `bd query --json ` + shellquote.Quote("ephemeral=true AND status="+status+" AND assignee=none") + ` --limit=0`
+}
+
 // ephemeralStatusSnapshotShell emits a memoized read of one ephemeral status
 // tier into shellVar, for the probes that filter it per identity.
 //
@@ -482,7 +490,7 @@ func legacyEphemeralPoolDemandShell(limit int, topo QueryTopology) string {
 		return `legacy_ephemeral_json="[]"; `
 	}
 	filter := legacyEphemeralPoolDemandFilterJQ(limit)
-	return `legacy_ephemeral_raw=$(` + bdQueryEphemeralStatusShell("open") + `) || exit $?; ` +
+	return `legacy_ephemeral_raw=$(` + bdQueryEphemeralUnassignedStatusShell("open") + `) || exit $?; ` +
 		`legacy_ephemeral_json=$(printf "%s" "$legacy_ephemeral_raw" | jq --arg target "$target" ` + shellquote.Quote(filter) + `) || exit $?; `
 }
 
