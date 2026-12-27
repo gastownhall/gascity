@@ -111,3 +111,39 @@ func TestBdStoreConditionalVerbsSendNoFenceOnAnHTTPScope(t *testing.T) {
 		t.Fatalf("bd calls = %q, want none: no probe and no fenced write on an http scope", calls)
 	}
 }
+
+func TestBdStoreFollowsABeadsRedirectToAnHTTPScope(t *testing.T) {
+	target := httpScopeDir(t, "http")
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".beads", "redirect"), []byte(filepath.Join(target, ".beads")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !bdScopeNamesHTTPBackend(dir) {
+		t.Fatal("bdScopeNamesHTTPBackend(redirected scope) = false, want the redirect's http backend")
+	}
+	if bdScopeNamesHTTPBackend(httpScopeDir(t, "HTTP-ish")) {
+		t.Fatal("bdScopeNamesHTTPBackend matched a backend that is not exactly http")
+	}
+}
+
+// TestBdStoreInspectorReportsAnHTTPScopeBeforeAnyProbe pins that gc doctor's
+// view of conditional writes shows an http scope as incapable before any write
+// has run the probe: the metadata read is the whole check.
+func TestBdStoreInspectorReportsAnHTTPScopeBeforeAnyProbe(t *testing.T) {
+	s := NewBdStore(httpScopeDir(t, "http"), nil)
+	probe, latch, reason := s.inspectConditionalWriteState()
+	if probe != ConditionalWriteProbeIncapable || latch != ConditionalWriteLatchUnlatched || !strings.Contains(reason, "http") {
+		t.Fatalf("inspectConditionalWriteState = (%q, %q, %q), want incapable naming the http scope", probe, latch, reason)
+	}
+}
+
+func TestBdStoreConditionalRefusalOnAnHTTPScopeCarriesItsReason(t *testing.T) {
+	s := NewBdStore(httpScopeDir(t, "http"), nil)
+	err := s.CloseIfMatch("gc-1", 3)
+	if !errors.Is(err, ErrConditionalWriteUnsupported) || !strings.Contains(err.Error(), "http") {
+		t.Fatalf("CloseIfMatch err = %v, want ErrConditionalWriteUnsupported naming the http scope", err)
+	}
+}

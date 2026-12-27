@@ -11,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // This file holds BdStore's ConditionalWriter machinery that has no exit-code to
@@ -124,21 +127,36 @@ func (s *BdStore) conditionalWritesCapable() (bool, error) {
 const bdHTTPScopeConditionalWritesReason = "conditional writes are not offered on an http (bd connect) scope: a hosted server reports a refused revision check as an unknown outcome"
 
 // bdScopeNamesHTTPBackend reports whether the scope rooted at dir is an http
-// (`bd connect`) scope: its .beads/metadata.json names the http backend. It
-// reads only that one field, so it does not depend on which backends this
-// build's metadata contract admits; an unreadable file is not http.
+// (`bd connect`) scope: the metadata.json of its .beads directory, or of the
+// directory a .beads/redirect names, as bd follows it, names exactly the http
+// backend. contract.ReadMetadataBackend reads only that one field, so this does
+// not depend on which backends this build's metadata contract admits; an
+// unreadable file is not http.
 func bdScopeNamesHTTPBackend(dir string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, ".beads", "metadata.json"))
-	if err != nil {
-		return false
+	beadsDir := filepath.Join(dir, ".beads")
+	if data, err := os.ReadFile(filepath.Join(beadsDir, "redirect")); err == nil {
+		if target := strings.TrimSpace(string(data)); target != "" {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(dir, target)
+			}
+			beadsDir = target
+		}
 	}
-	var meta struct {
-		Backend string `json:"backend"`
+	backend, ok, err := contract.ReadMetadataBackend(fsys.OSFS{}, filepath.Join(beadsDir, "metadata.json"))
+	return err == nil && ok && backend == "http"
+}
+
+// conditionalWriteUnsupported is a conditional verb's refusal on an incapable
+// store: ErrConditionalWriteUnsupported, carrying the http scope's reason when
+// that is why.
+func (s *BdStore) conditionalWriteUnsupported() error {
+	s.condWriteMu.Lock()
+	httpScope := s.condWriteHTTPScope
+	s.condWriteMu.Unlock()
+	if httpScope {
+		return fmt.Errorf("%w: %s", ErrConditionalWriteUnsupported, bdHTTPScopeConditionalWritesReason)
 	}
-	if json.Unmarshal(data, &meta) != nil {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(meta.Backend), "http")
+	return ErrConditionalWriteUnsupported
 }
 
 // markConditionalWritesUnsupported latches this store instance incapable after a
@@ -447,7 +465,7 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 		return fmt.Errorf("conditional update %s: %w", id, err)
 	}
 	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return ErrConditionalWriteUnsupported
+		return s.conditionalWriteUnsupported()
 	}
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return err
@@ -469,7 +487,7 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 // not be masked by a status re-read.
 func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
 	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return ErrConditionalWriteUnsupported
+		return s.conditionalWriteUnsupported()
 	}
 	args := append(bdCloseArgs("", id), conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
@@ -478,7 +496,7 @@ func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
 // DeleteIfMatch deletes id only if its revision still equals expectedRevision.
 func (s *BdStore) DeleteIfMatch(id string, expectedRevision int64) error {
 	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return ErrConditionalWriteUnsupported
+		return s.conditionalWriteUnsupported()
 	}
 	args := []string{"delete", "--force", "--json", id, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}
 	return s.runConditionalWrite(id, expectedRevision, args...)
@@ -597,7 +615,7 @@ func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool
 	}
 	noteSessionKeysByID(s.Get, id, map[string]string{key: next})
 	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return false, ErrConditionalWriteUnsupported
+		return false, s.conditionalWriteUnsupported()
 	}
 	for attempt := 1; ; attempt++ {
 		b, err := s.Get(id)

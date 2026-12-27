@@ -59,6 +59,11 @@ func (s *BdStore) inspectConditionalWriteState() (probe, latch, reason string) {
 	s.condWriteMu.Lock()
 	defer s.condWriteMu.Unlock()
 	probe = ConditionalWriteProbeUnprobed
+	if !s.condWriteProbed && bdScopeNamesHTTPBackend(s.dir) {
+		// Reading the scope's metadata is the whole check, so an http scope
+		// reads as incapable before any write has probed it.
+		return ConditionalWriteProbeIncapable, ConditionalWriteLatchUnlatched, bdHTTPScopeConditionalWritesReason
+	}
 	if s.condWriteProbed {
 		if s.condWriteCapable {
 			probe = ConditionalWriteProbeCapable
