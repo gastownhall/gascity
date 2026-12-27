@@ -174,8 +174,10 @@ guide:
   means another clone already migrated the remote). If it refuses and names
   `--force` for the designated migrator, run `bd migrate schema --force`.
   Then publish with `bd dolt push`. Every other clone of that remote does not
-  migrate: after the push, it runs `bd dolt pull` with the `bd` release that
-  created the database, then uses the new `bd`.
+  migrate: after the push, it takes the migrated database with
+  `bd dolt pull`. A clone still on its older `bd` pulls with that `bd`, then
+  upgrades; on the new `bd` the pull adopts the migrated database where the
+  clone can fast-forward, and otherwise stops and says why.
 - **Behind `bd`'s own proxy** (the default for a new city), where `bd`
   refuses a plain `bd migrate schema` because migrating changes the schema
   under every program connected to the proxy, Gas City's own included:
@@ -188,8 +190,7 @@ guide:
   5. If the database has a Dolt remote, publish with `bd dolt push` from a
      workspace with direct access to the database: the proxied workspace
      refuses it. Every other clone of that remote does not migrate; it pulls
-     the migrated database with the `bd` release that created the database,
-     on the server host.
+     the migrated database on the server host, which adopts it.
 - **Owned by a team server:** the server's operator upgrades the database;
   the line names no client step.
 
@@ -216,10 +217,10 @@ server-mode `bd list` does not report a pending migration.
 
 When `bd` refuses to open a database instead, the failure Gas City reports
 keeps `bd`'s message and adds the same `bd schema:` line with the steps. When
-`bd`'s message is an adopt, pull-first or forked-schema stop, follow that
-stop. If another clone already migrated and pushed the remote, take its
-migration with `bd dolt pull`, run with the `bd` release that created the
-database, then use the new `bd`.
+`bd`'s message is a pull-first or forked-schema stop, follow that stop. When
+it is an adopt stop (another clone already migrated and pushed the remote),
+take that migration with `bd dolt pull`, which adopts it; `bd`'s suggested
+`bd bootstrap` re-clone fails on a shared server.
 
 ### Migrate both lanes
 

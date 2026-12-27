@@ -1751,13 +1751,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   would use, never gc's. gc doctor warns about a scope it could not check
   rather than calling it current. When bd refuses a database for its schema,
   gc's error keeps bd's text and adds the scope, its directory and the steps;
-  an adopt, pull-first or forked-schema stop gets bd's own remedy. The
+  a pull-first or forked-schema stop gets bd's own remedy, and an adopt stop
+  gets `bd dolt pull`, which adopts another clone's migration. The
   command every notice names is now the pinned bd's own
   `bd migrate schema`, run in the scope's directory with `BEADS_DIR` set,
   instead of `gc bd ... migrate schema`, with the steps the Beads upgrade
   guide gives for the topology: once for a server-mode database; from one
   machine, with `--force` only if bd names it and a `bd dolt push`, for one
-  with a Dolt remote; and `gc stop`, `bd migrate schema --force`, `gc start`
+  with a Dolt remote (every other clone takes it with `bd dolt pull`); and `gc stop`, `bd migrate schema --force`, `gc start`
   behind bd's proxy. gc's own text names no `BD_ALLOW_*` variable.
   `beads.migrate_command` replaces only the migrate step, and its template
   gains `{{.Force}}`.

@@ -213,12 +213,12 @@ func TestReadBdOwnedSchemaGapTellsDownFromRefused(t *testing.T) {
 	}
 }
 
-// bdDataBehindProxiedBody150 and bdConsentBody150 are bd's real bodies,
-// rendered verbatim by beads at the release/1.5.0 ref
-// (RemoteMigrateGateError{Pending: 1, FallbackReason: "data-behind", Shared,
+// bdDataBehindProxiedBodyRC2 and bdConsentBodyRC2 are bd's real bodies,
+// rendered verbatim by beads v1.5.0-rc.2 (441f485f2fb, release/1.5.0):
+// RemoteMigrateGateError{Pending: 1, FallbackReason: "data-behind", Shared,
 // Proxied, UnrecognizedEnv: "yes"}.UserMessage() and
-// MigrateConsentError{UnrecognizedEnv: "yes"}.UserMessage()).
-const bdDataBehindProxiedBody150 = `refusing to auto-apply 1 pending schema migration to a remote-backed database (v74 -> v75): migrating clones independently forks the schema (#4259)
+// MigrateConsentError{UnrecognizedEnv: "yes"}.UserMessage().
+const bdDataBehindProxiedBodyRC2 = `refusing to auto-apply 1 pending schema migration to a remote-backed database (v74 -> v75): migrating clones independently forks the schema (#4259)
 
   This clone is BEHIND the remote: the remote has commits this clone has not
   pulled. On schema alone it looks like a first-mover, which is why the line
@@ -254,12 +254,14 @@ const bdDataBehindProxiedBody150 = `refusing to auto-apply 1 pending schema migr
   and restart them once it completes: the proxy does not track them, and
   the migration changes the schema underneath them.
 
-  Do NOT use ` + "`" + `bd migrate --force` + "`" + ` to get past this. It applies the migration
-  while this clone is still behind — the exact state this stop exists to
-  prevent — and the ` + "`" + `bd dolt push` + "`" + ` that would follow is rejected as a
-  non-fast-forward, because the clone is still missing the remote's commits.
-  The same holds for ` + "`" + `bd migrate schema --force` + "`" + ` until the pull has
-  finished: what makes it safe is that there is nothing left to pull by then.
+  Do NOT use ` + "`" + `bd migrate schema --force` + "`" + ` (or ` + "`" + `bd migrate --force` + "`" + `) to get past
+  this. It applies the migration while this clone is still behind — the
+  exact state this stop exists to prevent — and the ` + "`" + `bd dolt push` + "`" + ` that would
+  follow is rejected as a non-fast-forward, because the clone is still
+  missing the remote's commits.
+  The consent step above is that same command, so the same applies to it
+  until the pull has finished: what makes it safe then is that there is
+  nothing left to pull.
   Being in proxied-server mode does not put that out of reach: the front door
   refuses the bare ` + "`" + `bd migrate` + "`" + ` verb, not ` + "`" + `bd migrate schema --force` + "`" + `, and
   BD_ALLOW_REMOTE_MIGRATE=1 grants the same consent to ANY command, including
@@ -272,7 +274,7 @@ const bdDataBehindProxiedBody150 = `refusing to auto-apply 1 pending schema migr
   use BD_ALLOW_REMOTE_MIGRATE=1 to unlock.
 `
 
-const bdConsentBody150 = `This database is at schema v74; this bd release uses schema v75.
+const bdConsentBodyRC2 = `This database is at schema v74; this bd release uses schema v75.
 bd no longer upgrades a database automatically (see the release notes).
 
   To upgrade this database (one-way; older bd releases cannot read it):
@@ -290,7 +292,7 @@ Note: BD_ALLOW_MIGRATE="yes" was set but not understood (use a boolean value, e.
 // that names one to warn against it, and its "was not recognized"
 // diagnostics, stay verbatim.
 func TestBdQuoteDropsOnlyConsentRecommendations(t *testing.T) {
-	r := parseBdSchemaRefusal("Warning: " + bdDataBehindProxiedBody150)
+	r := parseBdSchemaRefusal("Warning: " + bdDataBehindProxiedBodyRC2)
 	if r == nil || r.kind != bdRefusalStop {
 		t.Fatalf("not classified as a stop: %+v", r)
 	}
@@ -314,7 +316,7 @@ func TestBdQuoteDropsOnlyConsentRecommendations(t *testing.T) {
 		t.Fatalf("the strip left the dash that led into the dropped recommendation:\n%s", r.text)
 	}
 
-	consent := strings.Join(withoutBdConsentRecommendations(strings.Split(bdConsentBody150, "\n")), "\n")
+	consent := strings.Join(withoutBdConsentRecommendations(strings.Split(bdConsentBodyRC2, "\n")), "\n")
 	if strings.Contains(consent, "Scripted/CI consent") || !strings.Contains(consent, `Note: BD_ALLOW_MIGRATE="yes" was set but not understood`) {
 		t.Fatalf("consent body after the strip:\n%s", consent)
 	}
@@ -345,7 +347,7 @@ func TestBdStopPullRouteOnlyForAnAlreadyMigratedRemote(t *testing.T) {
 			if !found {
 				t.Fatalf("notice does not quote bd:\n%s", line)
 			}
-			if got := strings.Contains(gcLine, "take its migration with `bd dolt pull`"); got != tc.route {
+			if got := strings.Contains(gcLine, "take that migration with `bd dolt pull`"); got != tc.route {
 				t.Fatalf("pull route = %v, want %v:\n%s", got, tc.route, gcLine)
 			}
 			if strings.Contains(gcLine, "migrate schema") {
@@ -506,7 +508,7 @@ func TestBdForkSkewStopGetsNoPullRoute(t *testing.T) {
 		t.Fatalf("fixture is not bd's fork-skew body:\n%s", text)
 	}
 	line := parseBdSchemaRefusal(text).notice(bdSchemaCity{path: "/city"}, bdSchemaScope{label: "city", root: "/city"}, "")
-	if strings.Contains(line, "take its migration with `bd dolt pull`") {
+	if strings.Contains(line, "take that migration with `bd dolt pull`") {
 		t.Fatalf("gc tells a forked clone to pull, which bd's quoted body says can no longer merge:\n%s", line)
 	}
 }
@@ -551,5 +553,255 @@ func TestBdOwnedProductionOpenerHandsThePoolOnlyBdsCredentials(t *testing.T) {
 	}
 	if len(got) != 2 || got[1].user != "root" || got[1].password != "from-scope-env" {
 		t.Fatalf("pool hand-off = %+v, want the scope's own .beads/.env password", got)
+	}
+}
+
+// TestBdOwnedProductionOpenerHandsTheSocketPoolOnlyBdsCredentials is the
+// socket binding's twin (`bd init --server --external --server-socket`
+// writes dolt_server_socket): the real opener hands the socket pool root
+// with no password, gc's and the ambient credentials all set, and the scope's
+// own .beads/.env password once that file has one.
+func TestBdOwnedProductionOpenerHandsTheSocketPoolOnlyBdsCredentials(t *testing.T) {
+	cityPath, rigPath := bdOwnedExternalScopeForTest(t)
+	writeScopeMetadataForTest(t, rigPath, `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"mp","dolt_server_socket":"/run/other/dolt.sock"}`)
+	type handoff struct{ socket, user, password, database string }
+	var got []handoff
+	oldOpen, oldSocket := bdOwnedPoolOpen, bdOwnedPoolOpenSocket
+	bdOwnedPoolOpen = func(string, string, string, string, string) (*sql.DB, error) {
+		t.Fatal("a socket binding was handed to the TCP pool")
+		return nil, nil
+	}
+	bdOwnedPoolOpenSocket = func(socket, user, password, database string) (*sql.DB, error) {
+		got = append(got, handoff{socket, user, password, database})
+		return sql.OpenDB(&fakeBdOwnedServer{main: int64(linkedCursorsForTest().Main)}), nil
+	}
+	t.Cleanup(func() { bdOwnedPoolOpen, bdOwnedPoolOpenSocket = oldOpen, oldSocket })
+	scope := bdSchemaScope{label: `rig "mp"`, root: rigPath, rig: "mp", bdOwned: true}
+
+	if _, _, err := readBdOwnedSchemaGap(cityPath, scope); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(got) != 1 || got[0] != (handoff{"/run/other/dolt.sock", "root", "", "mp"}) {
+		t.Fatalf("socket pool hand-off = %+v, want root with no password on /run/other/dolt.sock/mp", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(rigPath, ".beads", ".env"), []byte("BEADS_DOLT_PASSWORD=from-scope-env\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readBdOwnedSchemaGap(cityPath, scope); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(got) != 2 || got[1].user != "root" || got[1].password != "from-scope-env" {
+		t.Fatalf("socket pool hand-off = %+v, want the scope's own .beads/.env password", got)
+	}
+}
+
+// bdRC2Renderings are bd's gate and consent messages rendered verbatim by
+// beads v1.5.0-rc.2 (441f485f2fb, release/1.5.0), the series gc ships with,
+// each with the kind gc must read it as.
+var bdRC2Renderings = []struct {
+	name string
+	text string
+	want bdSchemaRefusalKind
+}{
+	{"DATABEHIND", `refusing to auto-apply 1 pending schema migration to a remote-backed database (v74 -> v75): migrating clones independently forks the schema (#4259)
+
+  This clone is BEHIND the remote: the remote has commits this clone has not
+  pulled. On schema alone it looks like a first-mover, which is why the line
+  above reads the way it does — but applying the pending migration here would
+  put new schema commits on a history that is missing those commits. Once a
+  migration moves a tracked table onto Dolt's ignore plane (0062's ` + "`" + `events` + "`" + `),
+  every later ` + "`" + `bd dolt pull` + "`" + ` refuses to merge and this clone can no longer
+  fetch the commits it was already behind on (#6575, #6368).
+
+  Pull first — that is the whole remedy:
+        bd dolt pull
+  This clone has no commits of its own, so the pull is a pure fast-forward:
+  nothing local is merged or discarded.
+
+  That pull cannot be run from here: this workspace is in proxied-server mode,
+  which refuses ` + "`" + `bd dolt pull` + "`" + ` at the front door (proxy.dolt_pull.unsupported),
+  along with ` + "`" + `bd dolt push` + "`" + `, the bare ` + "`" + `bd migrate` + "`" + ` and ` + "`" + `bd conflicts` + "`" + `. Run
+  it — and any conflict resolution it needs — where the database lives: on
+  the server host, from a workspace with direct access to that database.
+
+  Then re-run what you just ran.
+  This database is served to co-resident bd clients, so the migration itself
+  still needs explicit consent afterwards — it promotes the schema for EVERY
+  client at once, and clients still on an older bd will refuse this database
+  until they are upgraded (#5920). Once the pull above has completed:
+        bd migrate schema --force
+        (bd migrate schema --global --force for the shared global database)
+  Unlike the pull, that consent step CAN be run from here: the proxied front
+  door refuses the bare ` + "`" + `bd migrate` + "`" + ` verb, not ` + "`" + `bd migrate schema --force` + "`" + `,
+  and the provider open applies the migration under it. That is exactly why
+  it has to wait — run it only after the pull on the server host completes.
+  Stop every library client connected to this proxy's backend before it,
+  and restart them once it completes: the proxy does not track them, and
+  the migration changes the schema underneath them.
+
+  Do NOT use ` + "`" + `bd migrate schema --force` + "`" + ` (or ` + "`" + `bd migrate --force` + "`" + `) to get past
+  this. It applies the migration while this clone is still behind — the
+  exact state this stop exists to prevent — and the ` + "`" + `bd dolt push` + "`" + ` that would
+  follow is rejected as a non-fast-forward, because the clone is still
+  missing the remote's commits.
+  The consent step above is that same command, so the same applies to it
+  until the pull has finished: what makes it safe then is that there is
+  nothing left to pull.
+  Being in proxied-server mode does not put that out of reach: the front door
+  refuses the bare ` + "`" + `bd migrate` + "`" + ` verb, not ` + "`" + `bd migrate schema --force` + "`" + `, and
+  BD_ALLOW_REMOTE_MIGRATE=1 grants the same consent to ANY command, including
+  the one you just ran. Both are honored before this stop is even reached, so
+  do not reach for either to get past it.
+
+  Smart gate (#4516): this clone is behind the remote in data commits it has not pulled, so it is not the first-mover it looks like on schema alone — migrating in place would diverge from those commits, and can leave every later ` + "`" + `bd dolt pull` + "`" + ` refusing to merge (#6575, #6368). Run ` + "`" + `bd dolt pull` + "`" + ` on the server host first (this workspace is in proxied-server mode, which refuses it — proxy.dolt_pull.unsupported), then retry here: this clone is then the true first-mover it looked like — but on this shared store the migrate still needs explicit consent (` + "`" + `bd migrate schema --force` + "`" + `), because it promotes the schema for every co-resident bd client at once and clients still on an older binary will refuse this database until they are upgraded (#5920).
+
+  Note: BD_ALLOW_REMOTE_MIGRATE=yes is set but was not recognized —
+  use BD_ALLOW_REMOTE_MIGRATE=1 to unlock.
+`, bdRefusalStop},
+	{"CONSENT", `This database is at schema v74; this bd release uses schema v75.
+bd no longer upgrades a database automatically (see the release notes).
+
+  To upgrade this database (one-way; older bd releases cannot read it):
+      bd migrate schema
+
+  To keep the current schema, keep using the bd release that created it.
+
+  Scripted/CI consent: BD_ALLOW_MIGRATE=1 bd <command>
+
+Note: BD_ALLOW_MIGRATE="yes" was set but not understood (use a boolean value, e.g. "1" or "true"), so it did not consent.
+`, bdRefusalMigrate},
+	{"adopt", `refusing to migrate a remote-backed database (v74 -> v75): the remote is already migrated — adopt it instead of migrating here (#4259)
+
+  The remote has already been migrated by another clone. Do NOT migrate here —
+  adopt the remote's migrated database instead:
+        bd bootstrap
+  Re-cloning replaces your local database: any local issues you have not pushed
+  are LOST. Push first (` + "`" + `bd dolt push` + "`" + `) or save a copy
+  (` + "`" + `bd export --all -o backup.jsonl` + "`" + `) before re-cloning.
+`, bdRefusalAdopt},
+	{"adopt-proxied", `refusing to migrate a remote-backed database (v74 -> v75): the remote is already migrated — adopt it instead of migrating here (#4259)
+
+  The remote has already been migrated by another clone. Do NOT migrate here —
+  adopt the remote's migrated database instead:
+        bd bootstrap
+  Re-cloning replaces your local database: any local issues you have not pushed
+  are LOST. Push first (` + "`" + `bd dolt push` + "`" + `) or save a copy
+  (` + "`" + `bd export --all -o backup.jsonl` + "`" + `) before re-cloning.
+`, bdRefusalAdopt},
+	{"adopt-ff", `refusing to migrate a remote-backed database (v74 -> v75): the remote is already migrated and this clone can fast-forward to it losslessly — adopt instead of migrating here (#4259)
+
+  The remote has already been migrated by another clone, and this clone's local
+  history is a strict ancestor of the remote's with a clean working set — nothing
+  local would be lost by adopting it (unlike a typical adopt):
+        bd bootstrap
+  Unlike the usual re-clone, this clone has no unpushed commits and no
+  uncommitted local changes to discard.
+`, bdRefusalAdopt},
+	{"adopt-ff-proxied", `refusing to migrate a remote-backed database (v74 -> v75): the remote is already migrated and this clone can fast-forward to it losslessly — adopt instead of migrating here (#4259)
+
+  The remote has already been migrated by another clone, and this clone's local
+  history is a strict ancestor of the remote's with a clean working set — nothing
+  local would be lost by adopting it (unlike a typical adopt):
+        bd bootstrap
+  Unlike the usual re-clone, this clone has no unpushed commits and no
+  uncommitted local changes to discard.
+`, bdRefusalAdopt},
+	{"FORK", `refusing to migrate a remote-backed database (v74 -> v75): this clone and the remote applied different content for migration(s) 0073 — the schema has already forked (#4259)
+
+  This clone and the remote already applied DIFFERENT content for migration(s) 0073.
+  The schema has forked (#4259); ` + "`" + `bd dolt pull` + "`" + ` can no longer merge. Migrating
+  cannot un-fork it. This is a data-loss decision, not an auto-fix:
+    • Pick ONE clone as canonical, then re-bootstrap every other clone from it —
+      unpushed work on the discarded clones is LOST. Export it first
+      (` + "`" + `bd export --all -o backup.jsonl` + "`" + `) if you need it.
+        bd bootstrap
+`, bdRefusalStop},
+	{"BLUNT", `refusing to auto-apply 1 pending schema migration to a remote-backed database (v74 -> v75): migrating clones independently forks the schema (#4259)
+
+  This database syncs with a remote. Applying schema migrations on more than
+  one clone independently forks the schema so ` + "`" + `bd dolt pull` + "`" + ` can no longer
+  merge — the break is silent and unrecoverable.
+
+  Choose one:
+    • You are the designated migrator (only ONE machine should be): migrate,
+      then publish the migrated database to the remote:
+        bd migrate schema --force
+        (or BD_ALLOW_REMOTE_MIGRATE=1 bd migrate schema in scripted/CI use)
+        bd dolt push
+    • Another machine has already migrated and pushed: adopt its database
+      instead of migrating here, by pulling it:
+        bd dolt pull
+      When this clone has no unpushed commits and no uncommitted changes, the
+      pull fast-forwards it to the migrated database and nothing local is lost;
+      otherwise it stops without merging and says why.
+
+  Several machines on one remote? Only ONE migrates. Get every other clone
+  fully in sync on its current binary, then after the migrator pushes run
+  ` + "`" + `bd dolt pull` + "`" + ` on each before upgrading it — its upgrade then has nothing
+  to migrate and needs no re-clone.
+`, bdRefusalRemote},
+	{"BLUNT-PROXIED", `refusing to auto-apply 1 pending schema migration to a remote-backed database (v74 -> v75): migrating clones independently forks the schema (#4259)
+
+  This database syncs with a remote. Applying schema migrations on more than
+  one clone independently forks the schema so ` + "`" + `bd dolt pull` + "`" + ` can no longer
+  merge — the break is silent and unrecoverable.
+
+  This workspace is in proxied-server mode. Its front door refuses
+  ` + "`" + `bd dolt pull` + "`" + `, ` + "`" + `bd dolt push` + "`" + ` and the bare ` + "`" + `bd migrate` + "`" + `, and ` + "`" + `bd bootstrap` + "`" + `
+  does not adopt the served database from here, so do not use them here.
+
+  Choose one:
+    • You are the designated migrator (migrate on ONE clone of that remote
+      only): stop every library client connected to this proxy's backend,
+      then run, once, from this workspace:
+        bd migrate schema --force
+      Restart those clients once it completes, then publish the migrated
+      database with ` + "`" + `bd dolt push` + "`" + ` where the database lives: on the server
+      host, from a workspace with direct access to it.
+    • Another clone has already migrated: do NOT migrate here. Adopt its
+      database where this one lives, on the server host, from a workspace
+      with direct access to it.
+
+  Several machines on one remote? Only ONE migrates; every other clone
+  adopts its result instead of migrating too.
+`, bdRefusalRemote},
+	{"SHARED", `refusing to auto-apply 1 pending schema migration to a shared server database (v74 -> v75): migrating would lock out every co-resident bd client still on the old schema (#5920)
+
+  This database is served to multiple clients (dolt sql-server /
+  proxied-server mode). Applying schema migrations promotes the schema
+  version for EVERY client at once: bd clients still running an older
+  version will refuse this database until they are upgraded.
+
+  To migrate (explicit consent):
+    1. Upgrade bd on every client of this server first (or accept that
+       older clients refuse until they are upgraded).
+    2. Then run, once, from a workspace already set up against this
+       server:
+        bd migrate schema
+        (bd migrate schema --global for the shared global database;
+        BD_ALLOW_REMOTE_MIGRATE=1 bd <cmd> in scripted/CI use)
+
+  Writes stay refused until the schema is migrated, and so are reads that
+  need a column the pending migrations add; they fail with
+  "schema version mismatch". Coming from bd 1.3.x that is every read,
+  export and backup included.
+
+  If the migration then reports dirty tables, that working set has to be
+  committed first — see the recovery the dirty-table error names; do not
+  re-run this command in a loop.
+`, bdRefusalShared},
+}
+
+// TestClassifyBdSchemaOutputReadsBdsRC2Messages pins gc's marker table to the
+// bd gc ships with, in both forms bd prints a message: a refusal
+// ("Error: ...") and a read-only open's warning ("Warning: ...").
+func TestClassifyBdSchemaOutputReadsBdsRC2Messages(t *testing.T) {
+	for _, r := range bdRC2Renderings {
+		for _, prefix := range []string{"Error: ", "Warning: "} {
+			if got, _ := classifyBdSchemaOutput(prefix + r.text); got != r.want {
+				t.Errorf("%s (%s): classifyBdSchemaOutput = %v, want %v", r.name, prefix, got, r.want)
+			}
+		}
 	}
 }

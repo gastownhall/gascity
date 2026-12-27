@@ -197,7 +197,7 @@ func (g bdSchemaGap) migrateInstruction(city bdSchemaCity, bdPath string) string
 			"3. in the workspace (with a Dolt remote, on one clone of that remote only), run `%s` %s; "+
 			"4. restart the clients, with `gc start %s`; "+
 			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database: the proxied workspace refuses it. "+
-			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, run with the bd release that created the database (a bd at the new schema refuses the pull while the migration is pending), on the server host, from a workspace with direct access to the database",
+			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull` on the server host, from a workspace with direct access to the database, which adopts it",
 			cityArg, g.scopeBdCommand(bdPath, "list"), g.migrateCommand(city, bdPath, true), bdShellNote(), cityArg)
 	}
 	plain := fmt.Sprintf("`%s` %s", g.migrateCommand(city, bdPath, false), bdShellNote())
@@ -220,11 +220,12 @@ func (g bdSchemaGap) migrateInstruction(city bdSchemaCity, bdPath string) string
 }
 
 // bdOtherClonesNote is what a notice tells every clone of a remote-backed
-// database other than its designated migrator, as the beads upgrade guide
-// does: it never migrates, and takes the migrated database by pulling it with
-// the bd release that created it, since a bd at the new schema refuses the
-// pull while the migration is pending.
-const bdOtherClonesNote = "Every other clone of that remote does not migrate or force: once the migrator has pushed, it runs `bd dolt pull` with the bd release that created the database (a bd at the new schema refuses the pull while the migration is pending), then uses the new bd."
+// database other than its designated migrator, as bd's own remote stop does:
+// it never migrates, and takes the migrated database by pulling it. From
+// beads 1.5.0 (#8987) the new bd's `bd dolt pull` adopts it where the clone
+// can fast-forward, and otherwise stops and says why; a clone still on its
+// older bd pulls with that bd and upgrades afterwards, which always works.
+const bdOtherClonesNote = "Every other clone of that remote does not migrate or force: once the migrator has pushed, it takes the migrated database with `bd dolt pull`. A clone still on its older bd pulls with that bd, then upgrades; on the new bd the pull adopts the migrated database where the clone can fast-forward, and otherwise stops and says why."
 
 // teamServerInstruction is the notice's remedy for a team-server scope that
 // is behind: the team server owns the schema and bd only verifies it, so no

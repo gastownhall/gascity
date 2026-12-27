@@ -170,8 +170,13 @@ func parseBdSchemaRefusal(output string) *bdSchemaRefusal {
 var bdConsentRecommendations = []*regexp.Regexp{
 	regexp.MustCompile(`Scripted/CI consent:`),
 	regexp.MustCompile(`BD_ALLOW_[A-Z_]+=1 bd .* in scripted/CI use\)`),
-	regexp.MustCompile(`^\s*use BD_ALLOW_[A-Z_]+=1 to unlock\.\s*$`),
+	bdConsentUnlockRecommendation,
 }
+
+// bdConsentUnlockRecommendation is the unrecognized-value note's second
+// line, "use BD_ALLOW_REMOTE_MIGRATE=1 to unlock.", whose first line ends in
+// a dash that leads into it.
+var bdConsentUnlockRecommendation = regexp.MustCompile(`^\s*use BD_ALLOW_[A-Z_]+=1 to unlock\.\s*$`)
 
 // withoutBdConsentRecommendations drops the lines of bd's text that
 // recommend a consent env var (bdConsentRecommendations), keeping everything
@@ -185,7 +190,7 @@ func withoutBdConsentRecommendations(lines []string) []string {
 		// bd's unrecognized-value note ends its first line with a dash that
 		// leads into the recommendation on the next; with that line gone,
 		// the note ends at the diagnostic instead.
-		if i+1 < len(lines) && bdConsentRecommendations[2].MatchString(lines[i+1]) {
+		if i+1 < len(lines) && bdConsentUnlockRecommendation.MatchString(lines[i+1]) {
 			line = strings.TrimSuffix(strings.TrimRight(line, " "), " —")
 		}
 		recommends := false
@@ -358,15 +363,15 @@ func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind
 	case kind == bdRefusalStop:
 		return head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
 	case kind == bdRefusalAdopt:
-		line := head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
-		// The remote already holds another clone's migration. gc's scopes
-		// are on a shared or proxied store, where the Beads upgrade guide
-		// takes it by pulling rather than re-cloning.
+		// The remote already holds another clone's migration. From beads
+		// 1.5.0 (#8987) `bd dolt pull` adopts it. bd's adopt body still names
+		// `bd bootstrap`, a re-clone that fails on the shared server every gc
+		// scope is on, so gc names the pull instead.
 		where := ""
 		if scope.proxied {
-			where = ", on the server host, from a workspace with direct access to the database"
+			where = " on the server host, from a workspace with direct access to the database (the proxied workspace refuses the pull)"
 		}
-		return line + " If another clone already migrated and pushed this database's remote, take its migration with `bd dolt pull`, run with the bd release that created the database" + where + ", then use the new bd."
+		return head + ": the pinned bd stopped before migrating it, because another clone already migrated and pushed this database's remote. Do not migrate or force a migration here: take that migration with `bd dolt pull`" + where + ", which adopts it (it fast-forwards a clone with nothing unpushed or uncommitted, and otherwise stops and says why). bd's suggested `bd bootstrap` re-clone fails on a shared server."
 	}
 	if !scope.proxied {
 		switch {

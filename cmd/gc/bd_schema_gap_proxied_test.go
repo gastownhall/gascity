@@ -352,7 +352,7 @@ func TestBdSchemaNoticeStepsFollowTheScopeTopology(t *testing.T) {
 		got := remote.notice(city, "/opt/beads/bd", "")
 		requireInOrder(t, got,
 			"it has a Dolt remote, so migrate it from exactly one machine, the designated migrator.",
-			"Every other clone of that remote does not migrate or force: once the migrator has pushed, it runs `bd dolt pull` with the bd release that created the database",
+			"Every other clone of that remote does not migrate or force: once the migrator has pushed, it takes the migrated database with `bd dolt pull`. A clone still on its older bd pulls with that bd, then upgrades",
 			"On the designated migrator: 1. run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema` "+bdShellNote()+" there first (in server mode a read command such as `bd list` does not show the remote-migrate gate's stops)",
 			"if it prints an adopt, pull-first or forked-schema stop, follow that stop instead of forcing (an adopt stop means another clone already migrated and pushed that remote)",
 			"2. if it refuses and names --force for the designated migrator, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force`",
@@ -369,7 +369,7 @@ func TestBdSchemaNoticeStepsFollowTheScopeTopology(t *testing.T) {
 			"3. in the workspace (with a Dolt remote, on one clone of that remote only), run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force` "+bdShellNote(),
 			"4. restart the clients, with `gc start '/srv/my city'`",
 			"5. if the database has a Dolt remote, publish with `bd dolt push` from a workspace with direct access to the database: the proxied workspace refuses it",
-			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull`, run with the bd release that created the database (a bd at the new schema refuses the pull while the migration is pending), on the server host",
+			"Every other clone of that remote does not migrate: once the migrator has pushed, it takes the migrated database with `bd dolt pull` on the server host, from a workspace with direct access to the database, which adopts it",
 		)
 		for _, absent := range []string{"BD_ALLOW", "gc bd", "/opt/beads/bd dolt push", "If the Dolt server needs a password"} {
 			if strings.Contains(got, absent) {
@@ -552,8 +552,12 @@ func TestBdSchemaRefusalRemediationFollowsTheMessageAndTopology(t *testing.T) {
 		t.Run(decision+" stop", func(t *testing.T) {
 			got := remediate(t, directScopeMetadataForTest, "Error: "+bdGateForTest(decision, "").UserMessage())
 			_, gc, _ := strings.Cut(got, "; "+head)
-			if !strings.Contains(gc, "Follow the stop bd printed; do not migrate or force a migration here.") || strings.Contains(gc, "migrate schema") {
-				t.Fatalf("a stop gets bd's text and no migrate command: %s", gc)
+			want := "Follow the stop bd printed; do not migrate or force a migration here."
+			if decision != "fork-skew" {
+				want = "Do not migrate or force a migration here: take that migration with `bd dolt pull`"
+			}
+			if !strings.Contains(gc, want) || strings.Contains(gc, "migrate schema") {
+				t.Fatalf("a stop gets bd's text and no migrate command (want %q): %s", want, gc)
 			}
 		})
 	}
@@ -651,8 +655,10 @@ func TestBdSchemaNoticeComesFromBdsWarningOnASuccessfulOp(t *testing.T) {
 	if strings.Contains(stopNotice, "BD_ALLOW_") || strings.Contains(stopNotice, "Scripted/CI consent") || !strings.Contains(stopNotice, "bd bootstrap") {
 		t.Fatalf("stop notice must keep bd's body without its consent env lines:\n%s", stopNotice)
 	}
-	if !strings.Contains(stopNotice, "If another clone already migrated and pushed this database's remote, take its migration with `bd dolt pull`, run with the bd release that created the database, on the server host, from a workspace with direct access to the database, then use the new bd.") {
-		t.Fatalf("stop notice lacks the upgrade guide's pull route:\n%s", stopNotice)
+	if !strings.Contains(stopNotice, "Do not migrate or force a migration here: take that migration with `bd dolt pull` on the server host, from a workspace with direct access to the database (the proxied workspace refuses the pull), which adopts it") ||
+		!strings.Contains(stopNotice, "bd's suggested `bd bootstrap` re-clone fails on a shared server.") ||
+		strings.Contains(stopNotice, "release that created") {
+		t.Fatalf("stop notice lacks the pull route that adopts another clone's migration:\n%s", stopNotice)
 	}
 
 	noteBdSchemaOutput(cityPath, scope.root, "", "stop", "")
