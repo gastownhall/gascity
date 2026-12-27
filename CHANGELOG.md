@@ -1903,8 +1903,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also ignores `BD_REMOTE`, `bd connect NAME` directory bindings and the
   user's default remote. An order's `[order.env]` may not set it; a
   `[workspace.env]`, provider or agent value still applies to that city's
-  sessions. A bd older than 1.5 ignores the variable. Outside gc, a personal
-  `bd remote login` keeps working in your own shell.
+  sessions. A bd older than 1.5 ignores the variable. The supervisor
+  dashboard's bd probes and T3 threads carry it too. Sessions created before
+  the upgrade keep the environment they started with until they are recreated
+  (`gc stop`, then `gc start`). Outside gc, a personal `bd remote login` keeps
+  working in your own shell.
 
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method

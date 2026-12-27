@@ -91,6 +91,17 @@ func TestGCBeadsBdScriptPinsBdPersonalRemotesOff(t *testing.T) {
 	if firstFunction != nil && firstFunction[0] < export[0] {
 		t.Fatal("gc-beads-bd.sh exports BD_NO_PERSONAL_REMOTES after its first function definition; export it before any code that can run bd")
 	}
+	// Nothing else in the script may touch the variable: a later unset or
+	// reassignment would undo the pin for the bd calls after it.
+	for i, line := range strings.Split(script, "\n") {
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "#") || !strings.Contains(code, "BD_NO_PERSONAL_REMOTES") {
+			continue
+		}
+		if code != "export BD_NO_PERSONAL_REMOTES=1" {
+			t.Errorf("gc-beads-bd.sh line %d touches BD_NO_PERSONAL_REMOTES outside the top-level export: %q", i+1, code)
+		}
+	}
 }
 
 // bdChildEnvBuilder builds one of gc's bd child environments.
@@ -131,6 +142,9 @@ func bdChildEnvBuilders(t *testing.T) []bdChildEnvBuilder {
 				t.Fatalf("CustomTypesStoreEnv: %v", err)
 			}
 			return env
+		}},
+		{name: "provider init env without a city", build: func(*testing.T) []string {
+			return providerInitBaseEnvWithoutCity()
 		}},
 		{name: "city bd command runner", build: func(t *testing.T) []string {
 			out, err := bdCommandRunnerForCity(cityDir)(cityDir, "sh", "-c", "env")

@@ -19,9 +19,10 @@ import "github.com/gastownhall/gascity/internal/processenv"
 var BDRemoteSelectorEnvKeys = processenv.BeadsRemoteSelectorEnvKeys
 
 // WithoutBDRemoteSelectorEnv returns environ without any entry for a
-// BDRemoteSelectorEnvKeys variable. Every bd child env builder applies it last,
-// beside WithoutBDMigrateConsentEnv, so neither an inherited value nor an
-// override reaches the child.
+// BDRemoteSelectorEnvKeys variable. WithoutBDAmbientRemotes applies it, and
+// every bd child env builder applies that last, beside
+// WithoutBDMigrateConsentEnv, so neither an inherited value nor an override
+// reaches the child.
 func WithoutBDRemoteSelectorEnv(environ []string) []string {
 	out := environ[:0:0]
 	for _, entry := range environ {

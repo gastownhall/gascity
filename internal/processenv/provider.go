@@ -293,7 +293,8 @@ var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
 // a different identity than gc's in-process store, which never reads saved
 // logins. It is pinned to "1" for every session, as BeadsRemoteSelectorEnvKeys
 // are pinned empty; a config-authored layer merged later can still set it
-// deliberately. bd treats only 1, true and yes as on, so the pin overrides an
+// deliberately, and so can naming it in GC_SUPERVISOR_ENV, which sweeps the
+// controller's own value over the pin. bd treats only 1, true and yes as on, so the pin overrides an
 // inherited "0". internal/beads pins it for gc's own bd children.
 const BeadsPersonalRemotesOptOutEnv = "BD_NO_PERSONAL_REMOTES"
 

@@ -2234,7 +2234,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				return err
 			}
 			if strings.TrimSpace(cityPath) == "" {
-				baseEnv = beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(os.Environ()))
+				baseEnv = providerInitBaseEnvWithoutCity()
 			}
 			env := overlayEnvEntries(baseEnv, map[string]string{
 				"BEADS_DIR": filepath.Join(dir, ".beads"),
@@ -4384,4 +4384,12 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 		return fmt.Errorf("exec beads %s: %s", args[0], msg)
 	}
 	return nil
+}
+
+// providerInitBaseEnvWithoutCity is the env a provider's bd init runs with when
+// no city path is known: gc's process env without bd's migrate consent or a bd
+// remote selector, and with bd's personal-remote opt-out pinned on, as every
+// bd child env gc builds.
+func providerInitBaseEnvWithoutCity() []string {
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(os.Environ()))
 }

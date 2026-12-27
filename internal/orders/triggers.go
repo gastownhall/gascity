@@ -488,8 +488,9 @@ func conditionCheckSensitiveValues(env []string) []string {
 
 // mergeConditionEnv merges a condition check's env over environ. A check
 // may run bd against the order's store, so an inherited migrate consent or bd
-// remote selector never reaches it (beads.WithoutBDMigrateConsentEnv,
-// beads.WithoutBDRemoteSelectorEnv), as gc's other bd child envs do not.
+// remote selector never reaches it and bd's personal-remote opt-out is pinned
+// on (beads.WithoutBDMigrateConsentEnv, beads.WithoutBDAmbientRemotes), as for
+// gc's other bd child envs.
 func mergeConditionEnv(environ, extra []string) []string {
 	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(execenv.MergeEntries(environ, extra)))
 }
