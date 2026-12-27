@@ -5022,6 +5022,10 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 		_, _ = io.WriteString(h, err.Error())
 		return fmt.Sprintf("%x", h.Sum64())
 	}
+	// A leg whose live Ready just failed is not read again until the city's
+	// live-read backoff lets it (demand_live_backoff.go): the skip hashes its
+	// error, which holds for the backoff's window, as a stable failure does.
+	backoff, patrol := demandLiveBackoffFor(cr.cityPath), demandPatrol(cfg)
 	_, _ = storeref.Walk(plan, func(leg storeref.Leg) (bool, error) {
 		ref := demandFingerprintRef(cr.cityName, leg.Ref)
 		_, _ = io.WriteString(h, ref)
@@ -5032,12 +5036,16 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			return false, nil
 		}
 		start := trace.demandNow()
-		ready, err := beads.ReadyLive(leg.Store, beads.ReadyQuery{TierMode: beads.TierBoth})
+		ready, err := backoff.read(beads.PhysicalStoreKey(demandLabelKey(leg.Store)), demandLiveReadReady, patrol, func() ([]beads.Bead, error) {
+			return beads.ReadyLive(leg.Store, beads.ReadyQuery{TierMode: beads.TierBoth})
+		})
 		// The record takes the leg's canonical label, not the spelling the hash
 		// and log line use: the hash input must not change.
 		recordDemandStoreRead(trace, demandStoreRead{point: demandReadPointFingerprint, leg: censusRef(cfg, leg.Ref, censusRefScoped), op: "ready", tier: demandReadTierLive}, start, len(ready), err)
 		if err != nil {
-			log.Printf("readyDemandSnapshotFingerprint: store %s: %v", ref, err)
+			if !errors.Is(err, errDemandLiveReadBackedOff) { // the backoff logs its skip once per window
+				log.Printf("readyDemandSnapshotFingerprint: store %s: %v", ref, err)
+			}
 			_, _ = io.WriteString(h, "error:")
 			_, _ = io.WriteString(h, err.Error())
 			_, _ = io.WriteString(h, "\x00")

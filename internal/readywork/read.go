@@ -237,7 +237,8 @@ func readCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore)
 		}
 		narrowed := plain
 		narrowed.Assignee = c.assignee
-		return readNarrowed(ctx, legs, c, listRead(narrowed), listRead(plain))
+		items, owners, _, err := readNarrowed(ctx, legs, c, listRead(narrowed), listRead(plain))
+		return items, owners, err
 	default:
 		return federate(ctx, legs, listRead(beads.ListQuery{
 			Status:   c.status,
@@ -293,6 +294,11 @@ type legRead func(ctx context.Context, leg Leg) legResult
 type legResult struct {
 	rows []beads.Bead
 	err  error
+	// refused is the store's unsupported refusal of a read that pushed
+	// metadata predicates (refusesMetadataFilter, notice.go). The leg then
+	// answers rows, empty unless a bounded read's earlier cut served some, and
+	// err is nil: a refused leg is an empty leg, not a failed one.
+	refused error
 }
 
 func listRead(q beads.ListQuery) legRead {
@@ -329,8 +335,17 @@ func federate(ctx context.Context, legs []Leg, read legRead) ([]beads.Bead, map[
 // firstLegError picks the error a sequential reader would have stopped at. A leg
 // whose turn comes after ctx has ended is not read; its slot holds ctx's error.
 func readLegs(ctx context.Context, legs []Leg, read legRead) []legResult {
+	return readLegsSkipping(ctx, legs, read, nil)
+}
+
+// readLegsSkipping is readLegs that reads no leg i with skip[i] set: that leg
+// answers empty. A nil skip reads every leg.
+func readLegsSkipping(ctx context.Context, legs []Leg, read legRead, skip []bool) []legResult {
 	results := make([]legResult, len(legs))
 	fanout.Bounded(len(legs), LegFanOut, func(i int) {
+		if i < len(skip) && skip[i] {
+			return
+		}
 		if err := ctx.Err(); err != nil {
 			results[i] = legResult{err: err}
 			return

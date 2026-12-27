@@ -141,10 +141,14 @@ func boundedOrder(c compiled) (beads.ReadyOrder, bool) {
 	}
 }
 
-// readyRead reads one leg's whole ready set for q, live.
+// readyRead reads one leg's whole ready set for q, live. A refusal of q's
+// metadata filter is the leg's empty answer (notice.go).
 func readyRead(q beads.ReadyQuery) legRead {
 	return func(_ context.Context, leg Leg) legResult {
 		rows, err := beads.LiveFor(leg.Store).Ready(q)
+		if err != nil && refusesMetadataFilter(q, err) {
+			return legResult{refused: err}
+		}
 		return legResult{rows: rows, err: err}
 	}
 }
@@ -155,14 +159,20 @@ func readReadyCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossS
 	plain := readyRead(beads.ReadyQuery{TierMode: beads.FederatedReadTier})
 	q := readyReadQuery(c)
 	order, bounded := boundedOrder(c)
+	var narrowed legRead
 	switch {
 	case bounded:
-		return readNarrowed(ctx, legs, c, boundedRead(c, q, order, cs), plain)
+		narrowed = boundedRead(c, q, order, cs)
 	case predicatesPushed(q):
-		return readNarrowed(ctx, legs, c, readyRead(q), plain)
+		narrowed = readyRead(q)
 	default:
 		return federate(ctx, legs, plain)
 	}
+	items, owners, refused, err := readNarrowed(ctx, legs, c, narrowed, plain)
+	if cs != nil {
+		cs.refused = refused
+	}
+	return items, owners, err
 }
 
 // predicatesPushed reports whether q asks a leg for less than its whole ready
@@ -187,16 +197,107 @@ func predicatesPushed(q beads.ReadyQuery) bool {
 // binding read ended by relics the merge then drops, cannot occur while no work
 // prefix shadows a reserved one: boundedRead counts only the rows mergeKeeps
 // trusts (Co-resident ids above).
-func readNarrowed(ctx context.Context, legs []Leg, c compiled, narrowed, plain legRead) ([]beads.Bead, map[string]int, error) {
+//
+// A leg whose store refused the narrowed read's metadata filter answers empty
+// (notice.go), and refused reports which legs did. Such a leg is reported to
+// ctx's observers once the read has not failed, and is never listed again for
+// the read, with its filter or without: the plain fallback skips it. It is
+// asked by id only for a migration relic a binding serves behind it
+// (withholdRefusedCopies).
+func readNarrowed(ctx context.Context, legs []Leg, c compiled, narrowed, plain legRead) ([]beads.Bead, map[string]int, []bool, error) {
 	results := readLegs(ctx, legs, narrowed)
 	if err := firstLegError(legs, results); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	var refused []bool
+	for i, res := range results {
+		if res.refused == nil {
+			continue
+		}
+		if refused == nil {
+			refused = make([]bool, len(legs))
+		}
+		refused[i] = true
 	}
 	items, owners := merge(results)
-	if narrowedAnswerIsExact(ctx, legs, c, items, owners) {
-		return items, owners, nil
+	if !narrowedAnswerIsExact(ctx, legs, c, items, owners, refused) {
+		results = readLegsSkipping(ctx, legs, plain, refused)
+		if err := firstLegError(legs, results); err != nil {
+			return nil, nil, nil, err
+		}
+		items, owners = merge(results)
 	}
-	return federate(ctx, legs, plain)
+	if refused != nil {
+		items = withholdRefusedCopies(ctx, legs, c, items, owners, refused)
+	}
+	for i, r := range refused {
+		if r {
+			ReportLegNotice(ctx, LegNotice{Leg: legs[i].Label, Reason: NoticeMetadataFilterUnsupported})
+		}
+	}
+	return items, owners, refused, nil
+}
+
+// withholdRefusedCopies drops from items every row a class binding serves
+// under a work-shaped id (a migration relic, mergeKeeps) that a refused leg
+// ahead of it holds, or cannot say it does not: a plain read would have kept
+// that leg's copy and judged it, and that copy is not in hand. The refused leg
+// is asked by id (Get), never listed, so its rows are still never read without
+// the filter it refused. It looks at every candidate the predicates keep, not
+// only the first Limit, and so does narrowedAnswerIsExact's probe of the other
+// earlier legs whenever a leg was refused: a row that moves up into the first
+// Limit after a withheld one has been checked by both.
+//
+// It judges the relics the read RETURNS. A relic a stranding binding withholds
+// from its own ready read is added later, by addStranded, and is not probed
+// here; that gap is not specific to a refused leg (gastownhall/gascity#10339).
+func withholdRefusedCopies(ctx context.Context, legs []Leg, c compiled, items []beads.Bead, owners map[string]int, refused []bool) []beads.Bead {
+	type probe struct {
+		leg int
+		id  string
+	}
+	var probes []probe
+	for _, row := range c.filter(slices.Clone(items)) {
+		src := owners[row.ID]
+		if mergeKeeps(legs[src], row.ID) {
+			continue
+		}
+		for i := range src {
+			if i < len(refused) && refused[i] {
+				probes = append(probes, probe{leg: i, id: row.ID})
+			}
+		}
+	}
+	if len(probes) == 0 {
+		return items
+	}
+	held := make([]bool, len(probes))
+	fanout.Bounded(len(probes), LegFanOut, func(i int) {
+		if ctx.Err() != nil {
+			held[i] = true
+			return
+		}
+		_, err := beads.LiveFor(legs[probes[i].leg].Store).Get(probes[i].id)
+		held[i] = !errors.Is(err, beads.ErrNotFound)
+	})
+	withheld := make(map[string]bool)
+	for i, p := range probes {
+		if held[i] {
+			withheld[p.id] = true
+		}
+	}
+	if len(withheld) == 0 {
+		return items
+	}
+	kept := items[:0]
+	for _, row := range items {
+		if withheld[row.ID] {
+			delete(owners, row.ID)
+			continue
+		}
+		kept = append(kept, row)
+	}
+	return kept
 }
 
 // boundedRead asks one leg for its first Limit+boundedSlack ready rows in order,
@@ -215,11 +316,20 @@ func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *cro
 	limit := c.query.Limit
 	return func(ctx context.Context, leg Leg) legResult {
 		want := limit + boundedSlack
+		var rows []beads.Bead
 		for {
 			bq := q
 			bq.Limit = want
-			rows, ordered, err := beads.ReadyOrdered(leg.Store, bq, order)
+			prev := rows
+			var ordered bool
+			var err error
+			rows, ordered, err = beads.ReadyOrdered(leg.Store, bq, order)
 			if err != nil {
+				if refusesMetadataFilter(bq, err) {
+					// The leg answers what an earlier cut served, which is
+					// nothing on the first one (notice.go).
+					return legResult{rows: prev, refused: err}
+				}
 				return legResult{err: err}
 			}
 			if !ordered || len(rows) < want {
@@ -258,11 +368,19 @@ func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *cro
 // read's: true unless a row the answer takes from a class binding, under an id
 // outside the binding's reserved namespaces, is also held by an earlier leg. A
 // leg that cannot say whether it holds the id counts as holding it, and so does
-// a leg whose probe comes after ctx has ended.
-func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []beads.Bead, owners map[string]int) bool {
+// a leg whose probe comes after ctx has ended. A leg the read refused
+// (refused[i]) is not probed here: a plain read does not read it either, and
+// withholdRefusedCopies judges the rows it may hold. When a leg was refused,
+// the answer is not cut to Limit before probing: withholdRefusedCopies can
+// drop rows of the top Limit, and every candidate that can move up into it is
+// probed here too.
+func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []beads.Bead, owners map[string]int, refused []bool) bool {
 	answer := c.filter(items)
 	c.order(answer)
-	if c.query.Limit > 0 && len(answer) > c.query.Limit {
+	// With a refused leg, withholdRefusedCopies may drop rows of the top Limit
+	// afterwards, and rows past it then move up, so every candidate the
+	// predicates keep is probed: a row that moves up has been checked.
+	if c.query.Limit > 0 && len(answer) > c.query.Limit && !slices.Contains(refused, true) {
 		answer = answer[:c.query.Limit]
 	}
 	type probe struct {
@@ -276,6 +394,9 @@ func narrowedAnswerIsExact(ctx context.Context, legs []Leg, c compiled, items []
 			continue
 		}
 		for i := range src {
+			if i < len(refused) && refused[i] {
+				continue
+			}
 			probes = append(probes, probe{leg: i, id: row.ID})
 		}
 	}

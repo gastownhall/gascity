@@ -1688,6 +1688,119 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc ready` reads a store as empty, with a warning, when it refuses a
+  metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
+  metadata filters answers a filtered ready read 501 (`unsupported`, naming the
+  `metadata_field` or `has_metadata_key` parameter) unless the lane's matches
+  fill the first page. `gc ready` failed the whole federated read on it, so
+  every routed claim tier whose lane in that store was sparse or empty failed
+  on every tick, and the rows the city's other stores held, a split city's
+  local graph steps among them, were hidden. Now that store answers empty for
+  that read and the other stores answer as usual. The store is not retried and
+  is never read again without the filter. Only a read that pushed a metadata
+  filter is answered this way: a 503, a 429, any other 5xx, a 501 that names no
+  metadata parameter, a transport error, and the same refusal of a plain read,
+  a claim or a write still fail. `gc ready` writes one
+  `gc ready: warning: <store> store refused a metadata-filtered read
+  (unsupported); ...` line to stderr, never stdout, and `gc hook` forwards it
+  once per run. The controller relays the notice to `gc ready` through GET
+  `/work/ready`'s new `notices` member and counts it in
+  `gc.ready.leg_notices.total`.
+  Known issue: on Beads Cloud with the gateway's metadata stopgap, a routed lane
+  the server refuses reads as empty until the cell honors metadata filters, so
+  a sparse but non-empty lane's work is not picked up from that store
+  meanwhile. Local rig stores are unaffected. The single-store path
+  (`bd ready --metadata-field` in the generated work query) still fails loud.
+
+- **gc no longer acts on rows that a bead store returns outside a requested
+  metadata filter.** A Beads Cloud cell (a `bd connect` / http scope) ignored
+  `--metadata-field` on ready, list and count and returned unfiltered rows. The
+  generated work query's routed tier then served other agents' routed rows.
+  `gc hook --claim` already refused them, but a full window of them drained
+  the seat while its own routed bead waited behind the window. An agent running
+  the query from its prompt could claim one. The reconciler's pool-demand count
+  counted them as this pool's demand. The default `on_boot` hook could reopen
+  in-progress work routed to another template. Every generated single-store
+  read that pushes `--metadata-field` or `--unassigned` / `--no-assignee` now
+  re-applies those predicates with jq before anything uses the rows. That
+  covers the routed, workflow-root migration and graph-anchor tiers, the
+  pool-demand count, and `on_boot`'s two reads. The re-check matches what the
+  server matches: a value bd stored as typed JSON (a route `42`, `true` or
+  `null`) still matches `42`, `true` or `null`. Output jq cannot parse fails
+  the query instead of being served. When rows are dropped the query writes a
+  `gc work query: warning:` line naming the ignored flag, which `gc hook`
+  forwards. The bd and native bead stores re-apply a read's metadata and
+  unassigned predicates too, and log the first drop once per scope. Federated
+  cities, which read through `gc ready`, already filtered client-side; their
+  work queries are unchanged, and only their `on_boot` hook, which always reads
+  through `bd list`, gains the re-check.
+  A server that ignores the metadata filter but honors `--limit` can thin a
+  routed tier to a false "no work" (a liveness cost, never a wrong claim) until
+  the server is fixed.
+
+- **Opening a hosted (http) bead store now rides out a brief overload.** When
+  the store or a gateway in front of it answered the open with a 503 ("busy",
+  "unavailable", the request was not sent), and that outlasted the beads
+  library's own short retry, a one-shot command (`gc ready`, `gc bd`, an order
+  or hook script) exited 1 and the order dispatcher skipped the order for the
+  tick. gc now makes one more attempt after 1-2s, or after the server's
+  Retry-After when that is longer, but only when that attempt, taking as long
+  as the first, would end within 15s of the open's start, inside the caller's
+  deadline, and inside the deadline `gc hook run` or an order's condition
+  check hands its command (`GC_STORE_OPEN_DEADLINE`). A process makes one
+  such attempt at a time, and after one is refused again it makes none for
+  that store for 30s. A 4xx, any other error, and a local Dolt open are not
+  retried.
+
+- **gc commands on a split city no longer each re-read the whole work store
+  when the controller's containment lease is unavailable.** A one-shot command
+  (a hook, `gc ready`, `gc prime`, an order) that could not use the lease, for
+  example after the first boot following an upgrade, after the lease lapsed,
+  or after a recheck failed, re-ran the stranded-bead check itself. That check
+  reads every bead in the work store. With dozens of sessions on a hosted
+  (http) bead store, these concurrent scans overloaded the store, and the
+  commands whose scans failed refused to run. Now only one command per binding
+  runs the check at a time. The others wait up to 45 seconds and use the
+  verdict it leaves beside the convergence marker. A command still waiting
+  after that fails with a retryable "check in progress" error instead of
+  starting a second check. A verdict is used only under the lease's own rules:
+  the same binding files, work-store identity and build; serving or
+  degraded-serving; and no older than the lease would allow for a check that
+  slow, 10 minutes at most. A newer lease about the same state, or
+  `GC_STORAGE_CONTAINMENT_LEASE=off`, still sends a command to its own check,
+  and a build without a commit stamp shares no verdicts. The first boot after
+  an upgrade now publishes a lease when it records the work-store identity in
+  an older convergence marker. On a hosted (http) work store, the containment
+  check and the priming and periodic refresh of the controller's bead cache
+  may now run for up to 10 minutes instead of failing after 90 seconds. A
+  store that keeps failing is still given up on after 90 seconds. The
+  controller also rechecks a hosted store early enough that its lease does not
+  lapse between rechecks, as long as a recheck takes under about three
+  minutes. The bead cache no longer refreshes a store while a prime of that
+  store is still running, or the other way round.
+
+- **The controller no longer repeats a live demand read that just failed.**
+  Every demand pass reads each work store live, its open work and its ready
+  set. A store that cannot answer those reads within the read budget, such as
+  a hosted HTTP bead store (Beads Cloud) under load, failed them after spending
+  the budget, and the next pass, often already queued behind the failed one,
+  started them again, which kept the store's server busy for every other
+  client. Now a live demand read that fails, other than with a partial result,
+  is skipped for that store for one patrol interval (at least 2 seconds), or
+  for twice as long as the failed read ran, up to 5 minutes, when that is
+  longer. Each further consecutive failure doubles the wait, up to 5 minutes,
+  or one patrol interval when that is longer, and a successful read clears it.
+  While both of a store's reads are failing, each waits for the longer of the
+  two; a read that has not failed is never held, so a store whose other read
+  still answers keeps serving it. A store that keeps failing still gets one
+  read per wait, so the controller loads it less but does not leave it idle.
+  Meanwhile each reconciler serves what it serves when the read fails: the v2
+  reconciler keeps serving the store's last good read, as complete, while it
+  is fresh (three patrol intervals from that read), the legacy reconciler
+  counts the store's cached rows where it has them, and past that the store's
+  demand is reported partial, which keeps sessions rather than draining them.
+  The skip is logged once per wait, not once per assignee.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the
@@ -1788,6 +1901,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back either, `gc hook --claim` stops with exit 1 instead of claiming other
   work or draining, and `gc bd update --claim` says the claim may still have
   landed.
+
+- **A claim bd 1.5 refuses as blocked is a claim not won, not a failure.**
+  From bd 1.5, `bd update <id> --claim` refuses an issue that still has an
+  open local blocker ("cannot claim blocked issue: ..."), and writes nothing.
+  gc's bd-backed store did not know that refusal, so `gc hook --claim`
+  recorded a failed claim for a routed bead and stopped with exit 1 on a
+  ready assignment. It is now treated like bd's other refusals by the bead's
+  own state: the hook moves on to other work, and `gc bd update --claim`
+  replays bd's refusal without reading the bead back. bd 1.4 never prints it.
 
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator

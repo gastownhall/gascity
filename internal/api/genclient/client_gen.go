@@ -540,6 +540,21 @@ func (e EventRotateArchiveCompressionStatus) Valid() bool {
 	}
 }
 
+// Defines values for LegNoticeReason.
+const (
+	MetadataFilterUnsupported LegNoticeReason = "metadata_filter_unsupported"
+)
+
+// Valid indicates whether the value is a known member of the LegNoticeReason enum.
+func (e LegNoticeReason) Valid() bool {
+	switch e {
+	case MetadataFilterUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for OpsRecordingDegradedPayloadGate.
 const (
 	OpsContent   OpsRecordingDegradedPayloadGate = "ops.content"
@@ -3867,6 +3882,18 @@ type InboundResult struct {
 	TargetSessionID string                        `json:"TargetSessionID"`
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 }
+
+// LegNotice defines model for LegNotice.
+type LegNotice struct {
+	// Leg The store, by the label a failure of it is reported with: city, rig <name> or graph.
+	Leg string `json:"leg"`
+
+	// Reason Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.
+	Reason LegNoticeReason `json:"reason"`
+}
+
+// LegNoticeReason Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.
+type LegNoticeReason string
 
 // ListBodyAgentPatch defines model for ListBodyAgentPatch.
 type ListBodyAgentPatch struct {
@@ -12684,6 +12711,9 @@ type WorkRateLimitedPayload struct {
 type WorkReadyBody struct {
 	// Items The ready work, in the query's order, cut to its limit: exactly the rows gc ready prints.
 	Items *[]ReadyBead `json:"items"`
+
+	// Notices Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each.
+	Notices *[]LegNotice `json:"notices,omitempty"`
 }
 
 // WorkerOperationEventPayload defines model for WorkerOperationEventPayload.

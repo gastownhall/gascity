@@ -409,6 +409,11 @@ type NativeDoltStore struct {
 	// read at call time.
 	logger *slog.Logger
 
+	// serverFilter latches the one warning this store logs when its backend
+	// answers a read with rows outside a metadata or unassigned predicate the
+	// read pushed; see server_filter_guard.go.
+	serverFilter serverFilterGuard
+
 	// degraded latches the optional operations the backend refused as not
 	// served, one per operation; see native_dolt_store_degrade.go.
 	degraded nativeDegradations
@@ -918,16 +923,36 @@ func (s *NativeDoltStore) withReadRetryContext(parent context.Context, fn func(c
 	if s == nil {
 		return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
-	budget := nativeReadRetryBudget
+	budget := s.readRetryBudget()
+	return s.withReadRetryWindow(parent, budget, budget, fn)
+}
+
+// readRetryBudget is this handle's bound on one read's whole reconnect-and-
+// retry chain: nativeReadRetryBudget, unless readRetryBudgetOverride replaces
+// it.
+func (s *NativeDoltStore) readRetryBudget() time.Duration {
 	if s.readRetryBudgetOverride > 0 {
-		budget = s.readRetryBudgetOverride
+		return s.readRetryBudgetOverride
 	}
+	return nativeReadRetryBudget
+}
+
+// withReadRetryWindow is withReadRetryContext with the read's deadline and its
+// retry window apart. deadline bounds the whole chain, as budget does there;
+// retryWindow, at most deadline, bounds when a failed pass may still start
+// another. withReadRetryContext passes its budget as both, which is the loop it
+// always was. A longer deadline lets one pass that keeps making progress run to
+// completion — a whole-ledger read of a remote store, whose duration is its
+// page count times the store's latency — while a store that keeps failing is
+// given up on after retryWindow, as fast as before.
+func (s *NativeDoltStore) withReadRetryWindow(parent context.Context, deadline, retryWindow time.Duration, fn func(context.Context, beadslib.Storage) error) error {
 	// One wall-clock context bounds the WHOLE chain — the read, the reconnect
 	// (env re-resolution + recovery + reopen), the retried read, and the backoff.
 	// Every step derives its deadline from this ctx and is canceled in-flight
 	// when it expires, so the total cannot stack per-call timeouts past budget.
-	ctx, cancel := context.WithTimeout(parent, budget)
+	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
+	started := time.Now()
 	for {
 		storage, gen, release, err := s.acquireStorageGen()
 		if err != nil {
@@ -968,6 +993,11 @@ func (s *NativeDoltStore) withReadRetryContext(parent context.Context, fn func(c
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return s.proxiedReadBudgetVerdict(nativeReadRetryBudgetError(ctxErr, opErr))
+		}
+		if retryWindow < deadline && time.Since(started) >= retryWindow {
+			// Only a split window reaches this: with retryWindow == deadline the
+			// context above has already expired by now.
+			return s.proxiedReadBudgetVerdict(nativeReadRetryBudgetError(context.DeadlineExceeded, opErr))
 		}
 		reopen, closed := s.reopenState()
 		if closed {

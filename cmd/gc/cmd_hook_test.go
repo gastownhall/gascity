@@ -1880,7 +1880,7 @@ name = "worker"
 	script := fmt.Sprintf(`#!/bin/sh
 printf 'origin=%%s alias=%%s session_id=%%s template=%%s args=%%s\n' "${GC_SESSION_ORIGIN:-}" "${GC_ALIAS:-}" "${GC_SESSION_ID:-}" "${GC_TEMPLATE:-}" "$*" >> %q
 case "$*" in
-  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"hw-1","title":"routed work"}]' ;;
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"hw-1","title":"routed work","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `, logPath)
@@ -1959,7 +1959,7 @@ name = "worker"
 	// Fake bd returns the routed root only for the gc.routed_to predicate.
 	script := `#!/bin/sh
 case "$*" in
-  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"graph-root","title":"routed work"}]' ;;
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"graph-root","title":"routed work","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `
@@ -2006,7 +2006,7 @@ mode = "on_demand"
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 case "$*" in
-  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work"}]' ;;
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `, logPath)
