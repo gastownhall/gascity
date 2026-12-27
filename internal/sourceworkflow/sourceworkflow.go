@@ -20,7 +20,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -29,15 +28,36 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 // ConflictError is returned when a graph workflow launch is blocked by one
 // or more already-live workflow roots for the same source bead. The CLI
-// maps this to exit code 3 and renders a `gc workflow delete-source`
-// cleanup hint; the API maps it to HTTP 409.
+// maps this to exit code 3 and renders a cleanup hint (`gc workflow
+// delete-source`, or `gc workflow delete <root> --force` for a convoy-tracked
+// root); the API maps it to HTTP 409.
 type ConflictError struct {
 	SourceBeadID string
 	WorkflowIDs  []string
+	// ConvoyTrackedWorkflowIDs is the subset of WorkflowIDs reachable only
+	// through the source bead's input-convoy tracking edge. Those roots carry
+	// no gc.source_bead_id, so `gc workflow delete-source` cannot clear them.
+	ConvoyTrackedWorkflowIDs []string
+}
+
+// HasSourceBeadRoots reports whether `gc workflow delete-source` can clear at
+// least part of the conflict: some root in WorkflowIDs is not convoy-tracked,
+// or WorkflowIDs names none (nothing to rule delete-source out).
+func (e *ConflictError) HasSourceBeadRoots() bool {
+	if len(e.WorkflowIDs) == 0 {
+		return true
+	}
+	for _, id := range e.WorkflowIDs {
+		if !slices.Contains(e.ConvoyTrackedWorkflowIDs, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // SourceStoreRefMetadataKey is the bead metadata key recording which store
@@ -388,10 +408,11 @@ func WithLock(ctx context.Context, cityPath, scopeRef, sourceBeadID string, fn f
 		return fmt.Errorf("open source workflow lock: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // best-effort cleanup
-	if err := lockFile(ctx, f, sourceBeadID); err != nil {
+	lock, err := lockFile(ctx, f, sourceBeadID)
+	if err != nil {
 		return err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck // best-effort unlock
+	defer lock.Release() //nolint:errcheck // best-effort unlock
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -444,20 +465,24 @@ func (l *localLock) Unlock() {
 	l.token <- struct{}{}
 }
 
-func lockFile(ctx context.Context, f *os.File, sourceBeadID string) error {
+func lockFile(ctx context.Context, f *os.File, sourceBeadID string) (*filelock.Lock, error) {
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		lock, err := filelock.Acquire(f, filelock.Options{
+			Mode:        filelock.Exclusive,
+			NonBlocking: true,
+			Label:       f.Name(),
+		})
 		if err == nil {
-			return nil
+			return lock, nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			return fmt.Errorf("lock source workflow %q: %w", sourceBeadID, err)
+		if !errors.Is(err, filelock.ErrBusy) {
+			return nil, fmt.Errorf("lock source workflow %q: %w", sourceBeadID, err)
 		}
 		timer := time.NewTimer(fileLockRetryInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-timer.C:
 		}
 	}

@@ -130,6 +130,159 @@ func TestDoRigAdd_Basic(t *testing.T) {
 	}
 }
 
+// TestDoRigAdd_WaitsForControllerReload pins that `gc rig add` returns only
+// after the running controller has applied the new rig. A reload that is merely
+// queued leaves the controller serving `gc ready` from the pre-rig config until
+// its reconcile tick starts the reload, so work created in the rig right after
+// the add is missing from a controller-served answer.
+func TestDoRigAdd_WaitsForControllerReload(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "my-frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv("GC_BEADS", "bd")
+
+	oldSend := sendReloadControlRequestHook
+	t.Cleanup(func() { sendReloadControlRequestHook = oldSend })
+	var requests []reloadControlRequest
+	sendReloadControlRequestHook = func(_ string, req reloadControlRequest) (reloadControlReply, error) {
+		requests = append(requests, req)
+		return reloadControlReply{Outcome: reloadOutcomeApplied}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("doRigAdd returned %d, stderr: %s", code, stderr.String())
+	}
+	if len(requests) != 1 {
+		t.Fatalf("controller reload requests = %d (%+v), want exactly 1", len(requests), requests)
+	}
+	if !requests[0].Wait || requests[0].Timeout == "" {
+		t.Errorf("reload request = %+v, want Wait with a Timeout so the rig is served before rig add returns", requests[0])
+	}
+}
+
+// TestDoRigAdd_AddsRigWhenControllerUnavailable pins that waiting for the
+// reload never turns a stopped controller into a failed add: the rig is in
+// city.toml and a later controller start reads it.
+func TestDoRigAdd_AddsRigWhenControllerUnavailable(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "my-frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv("GC_BEADS", "bd")
+
+	oldSend := sendReloadControlRequestHook
+	t.Cleanup(func() { sendReloadControlRequestHook = oldSend })
+	sendReloadControlRequestHook = func(string, reloadControlRequest) (reloadControlReply, error) {
+		return reloadControlReply{}, errControllerUnavailable
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("doRigAdd returned %d with no controller, stderr: %s", code, stderr.String())
+	}
+	data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "my-frontend") {
+		t.Errorf("city.toml should contain the rig:\n%s", data)
+	}
+	if strings.Contains(stderr.String(), "controller reload did not complete") {
+		t.Errorf("stderr should not warn about an incomplete reload when no controller answers:\n%s", stderr.String())
+	}
+}
+
+// TestDoRigAdd_WarnsWhenControllerReloadIncomplete pins that a controller
+// answering the reload without applying it still leaves the rig added, but
+// tells the user to run `gc reload` so the rig is served.
+func TestDoRigAdd_WarnsWhenControllerReloadIncomplete(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "my-frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv("GC_BEADS", "bd")
+
+	oldSend := sendReloadControlRequestHook
+	t.Cleanup(func() { sendReloadControlRequestHook = oldSend })
+	sendReloadControlRequestHook = func(string, reloadControlRequest) (reloadControlReply, error) {
+		return reloadControlReply{Outcome: "failed", Error: "boom"}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("doRigAdd returned %d, stderr: %s", code, stderr.String())
+	}
+	data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "my-frontend") {
+		t.Errorf("city.toml should contain the rig:\n%s", data)
+	}
+	for _, want := range []string{"controller reload did not complete", "gc reload"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestDoRigAdd_WarnsWhenControllerExchangeFails pins that a running
+// controller whose reload exchange fails (unparsable reply, unresponsive)
+// still leaves the rig added, but tells the user to run `gc reload` instead
+// of silently falling back to a supervisor poke.
+func TestDoRigAdd_WarnsWhenControllerExchangeFails(t *testing.T) {
+	cases := map[string]error{
+		"unparsable reply": fmt.Errorf("parsing response: %w", errors.New("bad json")),
+		"unresponsive":     errControllerUnresponsive,
+	}
+	for name, sendErr := range cases {
+		t.Run(name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+			rigPath := filepath.Join(t.TempDir(), "my-frontend")
+			if err := os.MkdirAll(rigPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GC_DOLT", "skip")
+			t.Setenv("GC_BEADS", "bd")
+
+			oldSend := sendReloadControlRequestHook
+			t.Cleanup(func() { sendReloadControlRequestHook = oldSend })
+			sendReloadControlRequestHook = func(string, reloadControlRequest) (reloadControlReply, error) {
+				return reloadControlReply{}, sendErr
+			}
+
+			var stdout, stderr bytes.Buffer
+			if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, false, &stdout, &stderr); code != 0 {
+				t.Fatalf("doRigAdd returned %d, stderr: %s", code, stderr.String())
+			}
+			data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), "my-frontend") {
+				t.Errorf("city.toml should contain the rig:\n%s", data)
+			}
+			for _, want := range []string{"controller reload did not complete", "gc reload"} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+				}
+			}
+		})
+	}
+}
+
 func TestDoRigAdd_PreservesComments(t *testing.T) {
 	cityPath := t.TempDir()
 	cityToml := `# This is a city-level rationale comment.
@@ -1095,6 +1248,57 @@ func TestDoRigListJSONShowsDefaultBranch(t *testing.T) {
 			}
 			return
 		}
+	}
+	t.Fatalf("rig my-frontend not found in JSON:\n%s", stdout.String())
+}
+
+func TestDoRigListJSONReportsSuspendedAt(t *testing.T) {
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(t.TempDir(), "my-frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := "[workspace]\nname = \"test-city\"\n\n[[agent]]\nname = \"mayor\"\n\n[[rigs]]\nname = \"my-frontend\"\npath = \"" + rigPath + "\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().Add(-2 * time.Second).UTC()
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, "my-frontend", boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+	orig := rigListSessionProvider
+	rigListSessionProvider = func() (runtime.Provider, error) { return &fakeAdoptionProvider{}, nil }
+	t.Cleanup(func() { rigListSessionProvider = orig })
+
+	var stdout, stderr bytes.Buffer
+	if code := doRigList(fsys.OSFS{}, cityPath, true, &stdout, &stderr); code != 0 {
+		t.Fatalf("doRigList returned %d, stderr: %s", code, stderr.String())
+	}
+	var got struct {
+		Rigs []struct {
+			Name        string `json:"name"`
+			Suspended   bool   `json:"suspended"`
+			SuspendedAt string `json:"suspended_at"`
+		} `json:"rigs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode rig list JSON: %v\n%s", err, stdout.String())
+	}
+	for _, rig := range got.Rigs {
+		if rig.Name != "my-frontend" {
+			continue
+		}
+		if !rig.Suspended {
+			t.Fatalf("suspended = false, want true:\n%s", stdout.String())
+		}
+		at, err := time.Parse(time.RFC3339, rig.SuspendedAt)
+		if err != nil {
+			t.Fatalf("suspended_at %q: %v", rig.SuspendedAt, err)
+		}
+		if at.Before(before) {
+			t.Fatalf("suspended_at %s is before the suspend call", rig.SuspendedAt)
+		}
+		return
 	}
 	t.Fatalf("rig my-frontend not found in JSON:\n%s", stdout.String())
 }
@@ -3560,6 +3764,71 @@ func TestRouteRigList_APIJSONIncludesCacheAge(t *testing.T) {
 	if _, ok := fb["_cache_age_s"]; ok {
 		t.Errorf("_cache_age_s must be absent on fallback:\n%s", stdout.String())
 	}
+}
+
+// TestRouteRigList_APIJSONReportsSuspendedAt guards the controller-up route:
+// the backup order reads suspended_at from `gc rig list --json`, which goes
+// through the API whenever the controller is running.
+func TestRouteRigList_APIJSONReportsSuspendedAt(t *testing.T) {
+	t.Setenv("GC_DEBUG", "0")
+	cityPath := writeRigListTestCity(t)
+	before := time.Now().Add(-2 * time.Second).UTC()
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, "frontend", boolPtr(true)); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/rigs") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-GC-Cache-Age-S", "2")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{"name": "frontend", "path": "/abs/frontend", "prefix": "fe", "suspended": true, "agent_count": 0, "running_count": 0},
+			},
+			"total": 1,
+		})
+	}))
+	defer srv.Close()
+	c := api.NewCityScopedClient(srv.URL, "test-city")
+
+	var stdout, stderr bytes.Buffer
+	if code := routeRigList(cityPath, c, "", true, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, stderr=%q", code, stderr.String())
+	}
+	var got struct {
+		CacheAgeS *float64 `json:"_cache_age_s"`
+		Rigs      []struct {
+			Name        string `json:"name"`
+			Suspended   bool   `json:"suspended"`
+			SuspendedAt string `json:"suspended_at"`
+		} `json:"rigs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal stdout: %v\n%s", err, stdout.String())
+	}
+	if got.CacheAgeS == nil {
+		t.Fatalf("expected the API route (_cache_age_s present):\n%s", stdout.String())
+	}
+	for _, rig := range got.Rigs {
+		if rig.Name != "frontend" {
+			continue
+		}
+		if !rig.Suspended {
+			t.Fatalf("suspended = false, want true:\n%s", stdout.String())
+		}
+		at, err := time.Parse(time.RFC3339Nano, rig.SuspendedAt)
+		if err != nil {
+			t.Fatalf("suspended_at %q: %v\n%s", rig.SuspendedAt, err, stdout.String())
+		}
+		if at.Before(before) {
+			t.Fatalf("suspended_at %s is before the suspend call", rig.SuspendedAt)
+		}
+		return
+	}
+	t.Fatalf("rig frontend not found in JSON:\n%s", stdout.String())
 }
 
 func TestRouteRigList_APIJSONPreservesFallbackContract(t *testing.T) {

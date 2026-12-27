@@ -227,7 +227,7 @@ func (c *CachingStore) CachedList(query ListQuery) ([]Bead, bool) {
 	if !c.cacheServableForListQueryLocked(query) || len(c.dirty) > 0 {
 		return nil, false
 	}
-	return c.collectCachedListLocked(query), true
+	return c.collectCachedListLocked(query, nil), true
 }
 
 // ObservedList returns a detached active-only cache census and an opaque stamp
@@ -249,7 +249,7 @@ func (c *CachingStore) ObservedList(query ListQuery) ([]Bead, CacheObservation, 
 	if !c.observationAdmissibleLocked() {
 		return nil, CacheObservation{}, false
 	}
-	return c.collectCachedListLocked(query), CacheObservation{
+	return c.collectCachedListLocked(query, nil), CacheObservation{
 		owner:    c,
 		revision: c.observationRevision,
 		cacheRev: CacheRevision{Epoch: c.epoch, Seq: c.mutationSeq},
@@ -302,11 +302,16 @@ func (c *CachingStore) observationAdmissibleLocked() bool {
 		c.observationRevision != 0
 }
 
-// collectCachedListLocked materializes CachedList and ObservedList results.
-// Caller must hold c.mu for reading or writing.
-func (c *CachingStore) collectCachedListLocked(query ListQuery) []Bead {
+// collectCachedListLocked materializes CachedList, CachedListRefreshing and
+// ObservedList results, omitting the rows in suppressed, which a refresh of
+// the dirty rows found gone from the backing. Caller must hold c.mu for
+// reading or writing.
+func (c *CachingStore) collectCachedListLocked(query ListQuery, suppressed map[string]struct{}) []Bead {
 	cached := make([]Bead, 0, len(c.beads))
 	for _, b := range c.beads {
+		if _, gone := suppressed[b.ID]; gone {
+			continue
+		}
 		if !query.Matches(b) {
 			continue
 		}
@@ -520,6 +525,7 @@ func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string
 		return nil
 	}
 
+	now := c.clockNow()
 	var stale []string
 	for id, bead := range c.beads {
 		if _, ok := freshIDs[id]; ok {
@@ -537,6 +543,14 @@ func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string
 		// cache holds it as "open" until that change's event or the next
 		// reconcile installs it; this sweep does not.
 		if query.Status != "" && bead.SourceStatus != "" && bead.SourceStatus != query.Status {
+			continue
+		}
+		// A row deferred into the future is absent from a Live "open" by
+		// design too: a SQLite store records a deferral as its defer_until
+		// alone and leaves the row out of its raw open
+		// (sqliteListLeavesOutDeferred). Another process's close or claim of
+		// such a row waits for its event or the next reconcile, as above.
+		if query.Status == "open" && LiveOpenLeavesOut(bead, now) {
 			continue
 		}
 		stale = append(stale, id)

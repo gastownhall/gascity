@@ -1,10 +1,12 @@
 package scripts_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -113,6 +115,17 @@ func TestBDVersionPins(t *testing.T) {
 		t.Fatalf("bdMinVersion = %q but deps.env BD_PREV_VERSION = %q (want %q); the init hard floor is the minimum-supported bd and must track BD_PREV_VERSION, not BD_VERSION",
 			bdMin, bdPrev, strings.TrimPrefix(bdPrev, "v"))
 	}
+	// The supported range's ceiling (bdSupportedMaxExclusive) is the first bd
+	// series this gc has not been qualified against: the series it links plus
+	// one minor. Read the linked series from go.mod's beads pin, so the next
+	// series bump cannot forget the guard (PHASE3 §3.1 CI tie).
+	ceiling := extractGoStringConst(t, root, "cmd/gc/bd_version_range.go", "bdSupportedMaxExclusive")
+	if ceiling == "" {
+		t.Fatal("cmd/gc/bd_version_range.go missing bdSupportedMaxExclusive const")
+	}
+	if err := checkBDRangeCeiling(ceiling, goModPin, bdCurrent); err != nil {
+		t.Fatal(err)
+	}
 	// The installable default may move ahead of the floor but never behind it.
 	if deps.CompareVersions(bdVersion, bdPrev) < 0 {
 		t.Fatalf("deps.env BD_VERSION = %q is older than BD_PREV_VERSION = %q; the installable default must be at least the minimum-supported version",
@@ -153,7 +166,7 @@ func TestBDVersionPins(t *testing.T) {
 
 	// The fresh provider-owned floor is the third anchor: a scope initialized
 	// through bd's persisted ownership/transport contract needs a bd that has
-	// it. It may equal the init floor (both are 1.3.0 today) but never sit
+	// it. It may equal the init floor (both are 1.4.0 today) but never sit
 	// below it, and it must be reachable -- no supported bd could satisfy a
 	// floor above the newest matrix cell, so a fresh `gc init` would refuse on
 	// every cell. deps.CompareVersions strips prerelease identifiers, so a
@@ -223,6 +236,66 @@ func TestBDVersionPins(t *testing.T) {
 	// 1.3.0" while the code refused outright below it.
 	assertDocStatesVersion(t, root, "engdocs/design/beads-proxied-local-default.md",
 		"bd ≥ "+freshProviderFloor, "the fresh provider-owned init floor")
+}
+
+// pseudoVersionRE matches a Go pseudo-version's timestamp-and-commit tail.
+var pseudoVersionRE = regexp.MustCompile(`\d{14}-[0-9a-f]{12}$`)
+
+// linkedBDSeries is the major.minor of the beads release gc links: go.mod's
+// beads pin, or deps.env BD_CURRENT_VERSION when the pin is a pseudo-version
+// (whose base version names the release before the commit, not its series).
+func linkedBDSeries(goModPin, bdCurrent string) (major, minor int, err error) {
+	version := goModPin
+	if pseudoVersionRE.MatchString(goModPin) {
+		version = bdCurrent
+	}
+	m := regexp.MustCompile(`^v?(\d+)\.(\d+)\.\d+`).FindStringSubmatch(version)
+	if m == nil {
+		return 0, 0, fmt.Errorf("cannot read a release series from %q (go.mod beads %q, BD_CURRENT_VERSION %q)", version, goModPin, bdCurrent)
+	}
+	major, _ = strconv.Atoi(m[1])
+	minor, _ = strconv.Atoi(m[2])
+	return major, minor, nil
+}
+
+// checkBDRangeCeiling reports whether ceiling, the supported bd range's
+// exclusive ceiling, is the linked series plus one minor.
+func checkBDRangeCeiling(ceiling, goModPin, bdCurrent string) error {
+	major, minor, err := linkedBDSeries(goModPin, bdCurrent)
+	if err != nil {
+		return err
+	}
+	if want := fmt.Sprintf("%d.%d.0", major, minor+1); ceiling != want {
+		return fmt.Errorf("bdSupportedMaxExclusive = %q but gc links beads %d.%d (go.mod %s), so the supported bd range must end at %q: the ceiling is the first series this gc has not been qualified against; move it with the link",
+			ceiling, major, minor, goModPin, want)
+	}
+	return nil
+}
+
+// TestCheckBDRangeCeiling pins the ceiling tie on a mismatched constant as
+// well as a matching one, for both shapes of go.mod's beads pin.
+func TestCheckBDRangeCeiling(t *testing.T) {
+	for _, tt := range []struct {
+		ceiling, goModPin, bdCurrent string
+		wantErr                      bool
+	}{
+		{ceiling: "1.5.0", goModPin: "v1.4.0", bdCurrent: "v1.4.0"},
+		{ceiling: "1.5.0", goModPin: "v1.4.3", bdCurrent: "v1.4.3"},
+		{ceiling: "1.5.0", goModPin: "v1.4.0-rc.4", bdCurrent: "v1.4.0-rc.4"},
+		// A pseudo-version's base is the previous release; the series is
+		// BD_CURRENT_VERSION's.
+		{ceiling: "1.5.0", goModPin: "v1.3.5-0.20261210120000-98652e20e06d", bdCurrent: "v1.4.0-rc.4"},
+		{ceiling: "1.5.0", goModPin: "v1.3.4", bdCurrent: "v1.3.4", wantErr: true},
+		{ceiling: "1.6.0", goModPin: "v1.4.0", bdCurrent: "v1.4.0", wantErr: true},
+		{ceiling: "1.4.0", goModPin: "v1.4.0", bdCurrent: "v1.4.0", wantErr: true},
+		{ceiling: "1.5.0", goModPin: "v1.5.0", bdCurrent: "v1.5.0", wantErr: true},
+		{ceiling: "1.5.0", goModPin: "v1.3.5-0.20261210120000-98652e20e06d", bdCurrent: "garbage", wantErr: true},
+	} {
+		err := checkBDRangeCeiling(tt.ceiling, tt.goModPin, tt.bdCurrent)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("checkBDRangeCeiling(%q, %q, %q) = %v, want error=%t", tt.ceiling, tt.goModPin, tt.bdCurrent, err, tt.wantErr)
+		}
+	}
 }
 
 // assertDocStatesVersion fails when a doc no longer restates a version floor in

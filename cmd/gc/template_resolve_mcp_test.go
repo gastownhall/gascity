@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -368,9 +369,9 @@ args = ["notes-mcp"]
 			}
 		})
 
-		// Today no exec runtime reports a host capability (the handshake has
-		// no token for it until #9006 item 3b), so without one the hard error
-		// stands — the honest answer, not a silent drop.
+		// A runtime that reports no host capability (here, a script whose
+		// handshake cannot be read) keeps the hard error — the honest
+		// answer, not a silent drop.
 		t.Run(selection+" without host capabilities hard errors", func(t *testing.T) {
 			agent := scopeRootAgent()
 			_, err := resolveTemplate(buildParams(selection), agent, agent.QualifiedName(), nil)
@@ -378,5 +379,146 @@ args = ["notes-mcp"]
 				t.Fatalf("err = %v, want the undeliverable-MCP error", err)
 			}
 		})
+	}
+
+	// The real path (#9006 item 3b): no stand-in. A script whose own
+	// handshake declares locality=local with fs.host resolves at the scope
+	// root and in a worktree, for a pack runtime and an exec: selection
+	// alike; one declaring fs.host without locality=local, or locality=local
+	// alone (a container on the host), still errors.
+	scripts := t.TempDir()
+	writeHandshakeScript := func(name, handshake string) string {
+		path := filepath.Join(scripts, name)
+		body := "#!/bin/sh\nif [ \"$1\" = protocol ]; then echo '" + handshake + "'; exit 0; fi\nexit 2\n"
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		name, handshake string
+		resolves        bool
+	}{
+		{"local with fs.host", `{"version":0,"capabilities":["fs.host"],"locality":"local"}`, true},
+		{"fs.host without locality", `{"version":0,"capabilities":["fs.host"]}`, false},
+		{"local without fs.host", `{"version":0,"capabilities":[],"locality":"local"}`, false},
+	} {
+		script := writeHandshakeScript(strings.ReplaceAll(tc.name, " ", "-"), tc.handshake)
+		cityCfg.Runtimes[packRuntime] = config.DiscoveredRuntime{Name: packRuntime, Command: script}
+		for _, selection := range []string{packRuntime, "exec:" + script} {
+			for _, agent := range []*config.Agent{scopeRootAgent(), worktreeAgent()} {
+				tp, err := resolveTemplate(buildParams(selection), agent, agent.QualifiedName(), nil)
+				where := "scope root"
+				if agent.WorkDir != "" {
+					where = "worktree"
+				}
+				switch {
+				case tc.resolves && err != nil:
+					t.Errorf("%s, %s at the %s: resolveTemplate = %v, want it to resolve", tc.name, selection, where, err)
+				case tc.resolves && tp.FPExtra["mcp:gemini"] == "":
+					t.Errorf("%s, %s at the %s: no MCP delivered (FPExtra=%+v)", tc.name, selection, where, tp.FPExtra)
+				case tc.resolves && where == "worktree" && !hasProjectMCPPreStart(tp):
+					t.Errorf("%s, %s in a worktree: no project-mcp PreStart (PreStart=%v)", tc.name, selection, tp.Hints.PreStart)
+				case !tc.resolves && (err == nil || !strings.Contains(err.Error(), "effective MCP cannot be delivered")):
+					t.Errorf("%s, %s at the %s: err = %v, want the undeliverable-MCP error", tc.name, selection, where, err)
+				}
+			}
+		}
+	}
+}
+
+// TestResolveTemplateMCPEmptiedCatalogCleansWorkdir is the regression
+// test for gastownhall/gascity#9579: once a stage-2 agent's effective catalog
+// is empty, its next session start still runs project-mcp while the workdir
+// holds gc's managed target, and that removes the target and its marker.
+func TestResolveTemplateMCPEmptiedCatalogCleansWorkdir(t *testing.T) {
+	clearGCEnv(t)
+	cityPath := t.TempDir()
+	t.Setenv("GC_CITY", cityPath)
+	t.Setenv("GC_HOME", t.TempDir())
+	for name, data := range map[string]string{
+		"city.toml":                    "[workspace]\nprovider = \"gemini\"\n\n[beads]\nprovider = \"file\"\n\n[providers.gemini]\ncommand = \"echo\"\nprompt_mode = \"none\"\n",
+		"pack.toml":                    "[pack]\nname = \"test\"\nversion = \"0.1.0\"\nschema = 2\n",
+		".gc/site.toml":                "workspace_name = \"test-city\"\n",
+		"agents/worker/agent.toml":     "provider = \"gemini\"\n",
+		".gc/worktrees/worker-1/.keep": "",
+	} {
+		path := filepath.Join(cityPath, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := filepath.Join(cityPath, "mcp", "notes.toml")
+	writeMCPSource(t, source, "name = \"notes\"\ncommand = \"uvx\"\nargs = [\"notes-mcp\"]\n")
+
+	workDir := filepath.Join(cityPath, ".gc", "worktrees", "worker-1")
+	target := filepath.Join(workDir, ".gemini", "settings.json")
+	marker := filepath.Join(workDir, ".gc", "mcp-managed", "gemini.json")
+	agent := &config.Agent{Name: "worker", Scope: "city", Provider: "gemini", WorkDir: ".gc/worktrees/worker-1"}
+	resolve := func() TemplateParams {
+		t.Helper()
+		cityCfg := &config.City{
+			Workspace:  config.Workspace{Provider: "gemini"},
+			Providers:  map[string]config.ProviderSpec{"gemini": {Command: "echo", PromptMode: "none"}},
+			PackMCPDir: filepath.Join(cityPath, "mcp"),
+		}
+		tp, err := resolveTemplate(&agentBuildParams{
+			city: cityCfg, cityName: "test-city", cityPath: cityPath, workspace: &cityCfg.Workspace,
+			providers: cityCfg.Providers, lookPath: stubLookPath, fs: fsys.OSFS{}, beaconTime: time.Unix(0, 0),
+			beadNames: make(map[string]string), stderr: io.Discard, sessionProvider: "tmux",
+		}, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		return tp
+	}
+	// startSession runs the session's project-mcp PreStart, as tmux does
+	// before launch, and reports whether there was one.
+	wantPreStart := appendProjectMCPPreStart(nil, "worker", "worker", workDir)[0]
+	startSession := func(tp TemplateParams) bool {
+		t.Helper()
+		for _, entry := range tp.Hints.PreStart {
+			if !strings.Contains(entry, "internal project-mcp") {
+				continue
+			}
+			if entry != wantPreStart {
+				t.Fatalf("project-mcp PreStart = %q, want %q", entry, wantPreStart)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{"internal", "project-mcp", "--agent", "worker", "--identity", "worker", "--workdir", workDir}, &stdout, &stderr); code != 0 {
+				t.Fatalf("project-mcp exit %d: stderr=%q", code, stderr.String())
+			}
+			return true
+		}
+		return false
+	}
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+
+	if !startSession(resolve()) || !exists(target) || !exists(marker) {
+		t.Fatalf("non-empty catalog: want a project-mcp PreStart that writes %s and its marker", target)
+	}
+
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	tp := resolve()
+	if _, ok := tp.FPExtra["mcp:gemini"]; ok {
+		t.Fatalf("empty catalog: unexpected MCP fingerprint entry: %+v", tp.FPExtra)
+	}
+	if !startSession(tp) {
+		t.Fatalf("empty catalog with gc's managed target in the workdir: no project-mcp PreStart, PreStart=%v", tp.Hints.PreStart)
+	}
+	if exists(target) || exists(marker) {
+		t.Fatalf("empty catalog: session start left target=%v marker=%v, want both removed", exists(target), exists(marker))
+	}
+
+	if tp := resolve(); startSession(tp) {
+		t.Fatalf("empty catalog, nothing managed left: unexpected project-mcp PreStart %v", tp.Hints.PreStart)
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -4239,6 +4238,21 @@ dolt.auto-start: false
 	}
 }
 
+// initializedManagedBdCity returns a city directory whose bd store has been
+// initialized (a managed Dolt server-mode metadata.json), the shape of a city
+// gc recovers. Recovery never starts a city's first server, so the managed
+// retry tests need it to reach recoverManagedBDCommand.
+func initializedManagedBdCity(t *testing.T) string {
+	t.Helper()
+	cityPath := t.TempDir()
+	writeScopeMetadata(t, cityPath, map[string]string{
+		"backend":       "dolt",
+		"dolt_mode":     "server",
+		"dolt_database": "hq",
+	})
+	return cityPath
+}
+
 // Regression for gastownhall/gascity#1930: when bd silently falls back to the
 // on-disk store and triggers a JSONL auto-import, the managed-retry path must
 // republish the Dolt port and rerun the command.
@@ -4276,7 +4290,7 @@ func TestBdCommandRunnerWithManagedRetryRecoversFromAutoImportFallback(t *testin
 		return nil
 	}
 
-	runner := bdCommandRunnerWithManagedRetry(t.TempDir(), func(_ string) map[string]string {
+	runner := bdCommandRunnerWithManagedRetry(initializedManagedBdCity(t), func(_ string) map[string]string {
 		return map[string]string{"GC_DOLT_PORT": port}
 	})
 
@@ -4343,7 +4357,7 @@ func TestBdStoreGetWithManagedRetryReopensAfterConnectionGenerationChanges(t *te
 		return nil
 	}
 
-	runner := bdCommandRunnerWithManagedRetry(t.TempDir(), func(_ string) map[string]string {
+	runner := bdCommandRunnerWithManagedRetry(initializedManagedBdCity(t), func(_ string) map[string]string {
 		return map[string]string{
 			"GC_DOLT_PORT": strconv.Itoa(3306 + generation),
 		}
@@ -4633,7 +4647,7 @@ func TestBDCommandRunnerManagedRetry_RetryDelayApplied(t *testing.T) {
 	}
 	recoverManagedBDCommand = func(_ string) error { return nil }
 
-	cityPath := t.TempDir()
+	cityPath := initializedManagedBdCity(t)
 	runner := bdCommandRunnerWithManagedRetry(cityPath, func(_ string) map[string]string {
 		return map[string]string{}
 	})
@@ -4879,48 +4893,6 @@ dolt.auto-start: false
 	if got, ok := env["BEADS_DOLT_SERVER_TLS"]; !ok || got != "1" {
 		t.Fatalf("BEADS_DOLT_SERVER_TLS = %q (present=%v), want %q: ambient hosted-gateway TLS must be carried to a legacy external rig native-open env", got, ok, "1")
 	}
-}
-
-func TestNativeDoltOpenEnvForScopeContextCancelsManagedRecovery(t *testing.T) {
-	t.Setenv("GC_BEADS", "bd")
-	t.Setenv("GC_DOLT", "")
-	cityPath := t.TempDir()
-	writeManagedBdCityFixture(t, cityPath)
-
-	childPIDFile := filepath.Join(cityPath, "provider.pid")
-	script := gcBeadsBdScriptPath(cityPath)
-	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	content := `#!/bin/sh
-echo $$ > "$GC_TEST_CHILD_PID"
-while :; do sleep 1; done
-`
-	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GC_TEST_CHILD_PID", childPIDFile)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	resultCh := make(chan error, 1)
-	go func() {
-		_, err := nativeDoltOpenEnvForScopeContext(ctx, cityPath, nil, cityPath)
-		resultCh <- err
-	}()
-
-	pid := waitForProviderTestChildPID(t, childPIDFile)
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
-	cancel()
-
-	select {
-	case err := <-resultCh:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("native env recovery error = %v, want context canceled", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("native env recovery did not return after parent cancellation")
-	}
-	waitForProviderTestPIDExit(t, pid, "native env recovery")
 }
 
 // TestBdRuntimeEnvForRig_ExplicitLocalExternalRigClearsAmbientTLS is the
@@ -5738,9 +5710,10 @@ func TestMirrorBeadsDoltScopeEnvClearsTLSForExternalLocalEndpoint(t *testing.T) 
 
 // TestMirrorBeadsDoltScopeEnvReadsAmbientTLSViaNativeOpenGuard proves the external
 // carry resolves the ambient BEADS_DOLT_SERVER_TLS through the native-open env guard
-// (ambientNativeDoltOpenEnv, mutex-guarded) rather than a bare os.Getenv.
-// withNativeDoltOpenEnv mutates BEADS_DOLT_SERVER_TLS under nativeDoltOpenEnvMu while a
-// concurrent scope opens, so an unguarded read could carry another scope's transient TLS
+// (ambientNativeDoltOpenEnv, which answers from the environment a native open's
+// projection window found) rather than a bare os.Getenv. A native open mutates
+// BEADS_DOLT_SERVER_TLS inside its projection window while a concurrent scope
+// opens, so an unguarded read could carry another scope's transient TLS
 // into this projection. The stub returns a sentinel distinct from the ambient value so a
 // regression to os.Getenv (which would read the ambient value and never call the stub)
 // fails this test.
@@ -5783,9 +5756,9 @@ func stubAmbientNativeDoltOpenEnv(t *testing.T, ambient map[string]string) {
 // ambient BEADS_* fallback on the scope env-build path, and the ambient BD_BIN
 // pin, reads through the native-open env guard. gc ready opens its rig stores
 // concurrently, and a native open projects its scope's socket, credential
-// command and credentials file into the process env under nativeDoltOpenEnvMu
-// for the whole library open; a proxied native open withholds every BD_* key
-// for that window instead. A bare os.Getenv in a second scope's concurrent env
+// command and credentials file into the process env inside the execenv
+// projection window for the whole library open; a proxied native open withholds
+// every BD_* key for that window instead. A bare os.Getenv in a second scope's concurrent env
 // build would adopt the first scope's endpoint or credentials, or lose the
 // operator's bd pin. Each BEADS_* case holds another scope's projection in the
 // process env and asserts the build carries this scope's own ambient value, or

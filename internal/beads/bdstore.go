@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	"github.com/steveyegge/beads/issueops"
 )
@@ -136,6 +138,10 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		}
 
 		cmd := exec.CommandContext(ctx, execName, args...)
+		if err := execenv.CheckBatchFileArgs(cmd); err != nil {
+			trace("refused", err)
+			return nil, fmt.Errorf("running %s: %w", name, err)
+		}
 		cmd.WaitDelay = 2 * time.Second
 		prepareCommandForTimeout(cmd)
 		cmd.Dir = dir
@@ -279,10 +285,22 @@ func classifyBDExecResult(parent, ctx context.Context, name string, timeout time
 // telemetry warning for a night while the controller starved.
 //
 // So the detail leads with bd's own Error:/Hint: lines (cmd/bd/errors.go) and
-// keeps everything else verbatim, in order, after them. NOTHING is dropped, and
-// every other shape — a single line, stderr that already leads with the error,
-// stderr with no bd error line, empty stderr, a non-bd command — composes
-// byte-for-byte what it composed before.
+// keeps everything else verbatim, in order, after them. NOTHING is dropped.
+//
+// One shape leads with the stdout --json error envelope instead: stderr that
+// holds nothing but "warning:" lines (bdStderrOnlyWarnings) while stdout
+// carries an envelope stderr does not already repeat. That is a command that
+// warned and then failed with its envelope — a multi-id `bd dep list` that
+// skipped unknown ids and then stopped at a refusal from bd serve, possibly
+// after the BD_OTEL_* nag. The envelope says what ended the command, so it
+// goes first and the warnings follow it. When stderr holds any other line, the
+// detail is hoisted stderr alone, as before: `bd show --json` on a lookup that
+// failed writes the real cause ("Error fetching <id>: ...") to stderr and a
+// constant "no issues found matching the provided IDs" envelope to stdout, and
+// leading with that envelope would read a failed lookup as a confirmed miss.
+// Every other shape — a single line, stderr that already leads with the
+// error, stderr with no bd error line, empty stderr, a non-bd command —
+// composes byte-for-byte what it composed before this envelope rule.
 //
 // bd's .beads/.env notices (isBdEnvFileNotice) go last, after whatever says
 // what failed, and do not count as stderr when choosing between the streams.
@@ -299,11 +317,21 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 		return detail
 	}
 	detail, notices := splitBdEnvFileNotices(detail)
-	if detail == "" {
+	envelope := bdStdoutErrorDetail(out)
+	switch {
+	case detail == "":
 		// bd writes structured errors to stdout under --json while stderr is
 		// often empty.
-		detail = bdStdoutErrorDetail(out)
-	} else {
+		detail = envelope
+	case envelope != "" && !strings.Contains(detail, envelope) && bdStderrOnlyWarnings(detail):
+		// stderr holds only warnings, so the stdout envelope is what ended
+		// the command. A multi-id `bd dep list` that stops at a refusal (a
+		// 401 or a 429 from bd serve) has already warned about each id it
+		// skipped, so stderr reads "no issue found matching ... (skipped)"
+		// while the envelope says why the command failed. A stderr with any
+		// other line says what failed itself and takes the default case.
+		detail = envelope + "\n" + hoistBdErrorLines(detail)
+	default:
 		detail = hoistBdErrorLines(detail)
 	}
 	switch {
@@ -314,6 +342,20 @@ func bdFailureDetail(name string, out []byte, stderr string) string {
 	default:
 		return detail + "\n" + notices
 	}
+}
+
+// bdStderrOnlyWarnings reports whether every non-blank line of stderr is a
+// bd "warning:" line (any case), the shape of bd's per-id skip warnings and
+// its startup nags. An empty stderr counts too, though bdFailureDetail
+// handles that case before asking.
+func bdStderrOnlyWarnings(stderr string) bool {
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(strings.ToLower(line), "warning:") {
+			return false
+		}
+	}
+	return true
 }
 
 // isBdEnvFileNotice reports whether line is the notice bd (v1.3.3 and later,
@@ -477,6 +519,9 @@ type BdStore struct {
 
 	listSkipLabelsEnabled bool // whether bd list may receive --skip-labels
 
+	// beforeTx runs as each Tx begins; see WithBdStoreBeforeTx.
+	beforeTx func()
+
 	// relocatedClasses names the coordination classes this ledger does not
 	// serve. Empty on every city that keeps all classes on one store, which is
 	// what makes the SQL guard inert there. See bdsql_relocation.go.
@@ -568,6 +613,16 @@ type BdStoreOption func(*BdStore)
 func WithBdStoreListSkipLabels(enabled bool) BdStoreOption {
 	return func(s *BdStore) {
 		s.listSkipLabelsEnabled = enabled
+	}
+}
+
+// WithBdStoreBeforeTx registers fn to run each time Tx begins, before the
+// callback reads anything. A caller whose runner answers repeated bd reads from
+// a memo drops that memo here, so a transaction stages its writes against the
+// beads as the ledger holds them now rather than as an earlier read saw them.
+func WithBdStoreBeforeTx(fn func()) BdStoreOption {
+	return func(s *BdStore) {
+		s.beforeTx = fn
 	}
 }
 
@@ -700,10 +755,15 @@ func (s *BdStore) SetPurgeRunner(fn PurgeRunnerFunc) {
 // Purge runs "bd purge" to remove closed ephemeral beads from the given
 // beads directory. Uses a 60-second timeout as a safety circuit breaker.
 // The beadsDir is the .beads/ directory path; bd runs from its parent.
+// A real purge passes --force: without it bd purge only previews and exits
+// non-zero when anything matches. A dry run passes --dry-run and never
+// --force.
 func (s *BdStore) Purge(beadsDir string, dryRun bool) (PurgeResult, error) {
 	args := []string{"purge", "--json"}
 	if dryRun {
 		args = append(args, "--dry-run")
+	} else {
+		args = append(args, "--force")
 	}
 
 	dir := filepath.Dir(beadsDir)
@@ -823,23 +883,23 @@ func truncateRawOutput(data []byte, maxBytes int) string {
 // store bridge, t3bridge, libstore, provider lifecycle — current and future.
 const bdAutoBackupOptOutEnvKey = "BD_BACKUP_ENABLED"
 
-// Legacy and current bd OTEL env var names. gc's own telemetry
-// (SetProcessOTELAttrs, internal/telemetry/subprocess.go) sets the legacy
-// BD_OTEL_METRICS_URL / BD_OTEL_LOGS_URL names process-wide so every bd
-// subprocess inherits them. bd v1.2.0, v1.2.1 and v1.3.0+ deprecate those
-// names in favor of the standard OTEL_EXPORTER_OTLP_*_ENDPOINT names gated by
+// Legacy and current bd OTEL env var names. bd v1.2.0, v1.2.1 and v1.3.0+
+// deprecate the legacy BD_OTEL_METRICS_URL / BD_OTEL_LOGS_URL names in favor
+// of the standard OTEL_EXPORTER_OTLP_*_ENDPOINT names gated by
 // BD_OTEL_ENABLED=true, and log a stderr deprecation warning on every
 // invocation that still carries a legacy name; older bd reads only the legacy
 // names.
 //
-// The standard names are NOT set process-wide (e.g. in SetProcessOTELAttrs):
-// unlike the bd-specific legacy names, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT /
-// OTEL_EXPORTER_OTLP_LOGS_ENDPOINT are consulted by any standard
-// OTel-instrumented child process, not just bd. Setting them in the
-// gc process's own environment would make every other child that honors the
-// OTel spec (not only bd) start exporting to gc's collectors, whether or not
-// it ever opted in. Translating here, scoped to the "bd" exec only, keeps the
-// new names off every other child gc spawns.
+// gc's own telemetry (SetProcessOTELAttrs and OTELEnvMap,
+// internal/telemetry/subprocess.go) emits BD_OTEL_ENABLED=true plus the
+// standard OTEL_EXPORTER_OTLP_METRICS_ENDPOINT /
+// OTEL_EXPORTER_OTLP_LOGS_ENDPOINT names, and no legacy names. The standard
+// names are deliberately visible to every OTel-aware child gc spawns, not
+// only bd, and they overwrite any per-signal endpoint already present in gc's
+// process environment.
+//
+// translateBdLegacyOTELEnv therefore only translates legacy names that come
+// from the user or the inherited environment, scoped to the "bd" exec.
 const (
 	bdLegacyOTELMetricsURLKey = "BD_OTEL_METRICS_URL"
 	bdLegacyOTELLogsURLKey    = "BD_OTEL_LOGS_URL"
@@ -857,17 +917,22 @@ const (
 // its legacy BD_OTEL_* telemetry names translated (translateBdLegacyOTELEnv),
 // so inherited and override-supplied names are treated alike;
 // readsStandardOTEL is consulted only when there is something to translate.
-// Non-bd commands (e.g. direct dolt queries) pass through untouched.
+// Non-bd commands (e.g. direct dolt queries) are otherwise passed through
+// untouched.
+//
+// Whatever the child, its env never carries bd's migrate consent
+// (WithoutBDMigrateConsentEnv): a script this runner starts runs bd too.
 func execEnvFor(name string, baseEnv []string, overrides map[string]string, readsStandardOTEL func() bool) []string {
 	if name != "bd" {
-		return mergeEnv(baseEnv, overrides)
+		return WithoutBDMigrateConsentEnv(mergeEnv(baseEnv, overrides))
 	}
 	baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
-	return translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL)
+	return WithoutBDMigrateConsentEnv(translateBdLegacyOTELEnv(mergeEnv(baseEnv, overrides), readsStandardOTEL))
 }
 
 // translateBdLegacyOTELEnv rewrites the legacy BD_OTEL_METRICS_URL /
-// BD_OTEL_LOGS_URL names gc's own telemetry sets process-wide into the names a
+// BD_OTEL_LOGS_URL names, which gc's own telemetry no longer emits but which a
+// user or the inherited environment may still set, into the names a
 // current bd reads, scoped to this bd child's environment only. It applies the
 // same mapping bd itself applies at startup, so the bd exports exactly as it
 // would have, minus the deprecation warning:
@@ -1105,6 +1170,16 @@ func IsPartialResult(err error) bool {
 	return errors.As(err, &partial)
 }
 
+// IsIssueTypeRefused reports whether err is a store refusing a bead type its
+// type registry does not define. bd validates a list's --type, like a
+// create's, against the store's built-in and custom types and answers
+// `invalid issue type "<type>"`; a store gc does not serve (an adopted rig
+// store, until gc's types are registered) keeps bd's own registry. The
+// refusal proves the store holds no row of that type, since bd creates none.
+func IsIssueTypeRefused(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "invalid issue type")
+}
+
 // IsTimeoutError reports whether err was caused by a store/bd query exceeding
 // its time budget — a per-command bd exec timeout (bdExecTimeoutError, "timed
 // out after ...") or a context deadline. It deliberately excludes cancellation
@@ -1321,14 +1396,53 @@ func (b *bdIssue) normalizedDependencies() []Dep {
 // classifyBDExecResult falls back to the stdout envelope when stderr is empty,
 // which bd's --json error path increasingly is (see classifyBDExecResult); the
 // contract corpus pins this exact phrasing.
+//
+// A request that never got an answer about the bead is not a miss, whatever
+// its text says: a credential helper that is not installed fails with the
+// shell's "...: not found", an expired helper session with "session not
+// found", and a refused key with "api key not found". Those failures, and
+// every request-level refusal (isBdRequestRefusal), are excluded before the
+// substring match.
 func isBdNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	if isBdRequestRefusal(err) {
+		return false
+	}
 	return strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "no issue found") ||
 		strings.Contains(msg, "no issues found")
+}
+
+// bdRequestNeverAnsweredMarkers are the phrasings, lowercased, of a bd HTTP
+// request that never reached the store or never got its answer: the
+// credential command failing (bd's own HTTP token command or the Dolt
+// credential command), bd failing to authorize the request or to refresh its
+// credential after a 401, and bd failing to reach the server at all. bd's wire
+// client names the server "bd serve" or, for a BDP service, "BDP service".
+var bdRequestNeverAnsweredMarkers = []string{
+	"credential command failed",
+	"refreshing the credential for bd serve at",
+	"refreshing the credential for the bdp service at",
+	"authorizing the request to bd serve at",
+	"cannot reach bd serve at",
+	"cannot reach bdp service at",
+}
+
+// bdRequestNeverAnswered reports whether msg, already lowercased, is a bd
+// request that never got an answer from the store (see
+// bdRequestNeverAnsweredMarkers). Such a failure says nothing about the bead,
+// so it is never a miss, and it is a request-level failure the same request
+// split per id would earn again.
+func bdRequestNeverAnswered(msg string) bool {
+	for _, m := range bdRequestNeverAnsweredMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // isBdNoIssueMatch reports whether err is bd's own "no issue(s) found"
@@ -1379,6 +1493,49 @@ func isBdBeadNotFound(err error) bool {
 		}
 	}
 	return true
+}
+
+// bdRequestRefusalMarkers are the phrasings of a store refusing the request
+// itself rather than answering about the ids in it: bd serve's credential and
+// rate-limit answers (wire.ProblemError renders "<op>: bd serve at <url>
+// answered <status> <code>: <detail>"), the rate-limit codes in their
+// envelopes, and a command canceled or out of time before it got its answer.
+var bdRequestRefusalMarkers = []string{
+	"answered 401",
+	"answered 403",
+	"answered 407",
+	"answered 429",
+	"rate_limited",
+	"too many requests",
+	"context canceled",
+	"context deadline exceeded",
+}
+
+// bdServerErrorStatus matches a 5xx answer in wire.ProblemError's rendering
+// ("... answered 503 DB_UNAVAILABLE ...").
+var bdServerErrorStatus = regexp.MustCompile(`\banswered 5[0-9][0-9]\b`)
+
+// isBdRequestRefusal reports whether err is a failure of the request itself
+// rather than an answer about the ids in it. It is the set at which bd's
+// multi-id `bd dep list` stops instead of skipping to the next id: bd serve
+// refusing the request (a 401, 403, 407 or 429) or failing it (any 5xx), the
+// request never reaching the store or never getting its answer
+// (bdRequestNeverAnswered: an unreachable server, a failed credential
+// command), and a canceled or expired command. The same request split into
+// one bd process per id goes to the same store with the same credential and
+// fails the same way each time, so a caller with a per-id fallback must not
+// take it on this error.
+func isBdRequestRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range bdRequestRefusalMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return bdServerErrorStatus.MatchString(msg) || bdRequestNeverAnswered(msg)
 }
 
 // isBdOperationUnsupported reports whether err is bd telling us a backend
@@ -1712,8 +1869,9 @@ func (s *BdStore) Get(id string) (Bead, error) {
 // requested bead, so it is ErrNotFound as is. bd's not-found envelope alone
 // cannot tell a missing bead from a failed lookup (isBdNotFoundEnvelope), so
 // absence must be confirmed by an exact-ID bd query that succeeds with no
-// rows. That query matches wisps too, which is why it runs only after the
-// wisp fallback has had its chance at the bead. Any other outcome (an ID the
+// rows. That query is unqualified and may match wisps too, which is why it
+// runs only after the wisp fallback has had its chance at the bead. Any other
+// outcome (an ID the
 // query cannot carry, a query error, a row, unparseable output) leaves
 // absence unproven and returns the bd show error.
 func (s *BdStore) bdShowMissError(id string, showErr error) error {
@@ -2190,6 +2348,9 @@ func (s *BdStore) Tx(_ string, fn func(Tx) error) error {
 	if fn == nil {
 		return errors.New("beads tx: nil callback")
 	}
+	if s.beforeTx != nil {
+		s.beforeTx()
+	}
 	tx := newBdStoreTx(s)
 	if err := fn(tx); err != nil {
 		return err
@@ -2545,15 +2706,52 @@ func (s *BdStore) runBDTransientReleaseOutput(args ...string) ([]byte, error) {
 func (s *BdStore) runBDTransientWriteOutputWhen(shouldRetry func(error) bool, args ...string) ([]byte, error) {
 	var err error
 	var out []byte
+	operation, id := bdWriteTarget(args)
 	args = s.bdTransientWriteArgs(args)
 	for attempt := 1; attempt <= bdTransientWriteAttempts; attempt++ {
 		out, err = s.runner(s.dir, "bd", args...)
 		if err == nil || !shouldRetry(err) || attempt == bdTransientWriteAttempts {
+			recordWriteBudget(operation, id, attempt, bdTransientWriteAttempts, err, err != nil && shouldRetry(err))
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
 	}
 	return out, err
+}
+
+// bdWriteTarget names the store verb and the bead a bd write command targets,
+// for write-conflict telemetry. The verb is args[0]; the bead is the first
+// positional argument after it, skipping flags and the values of the flags
+// that take one. It is empty for a verb whose first positional argument is not
+// a bead (an import file, a sub-command) and for a command with no
+// positional argument. A multi-bead close names its first bead.
+func bdWriteTarget(args []string) (operation, id string) {
+	if len(args) == 0 {
+		return "", ""
+	}
+	operation = args[0]
+	switch operation {
+	case "update", "close", "reopen", "delete", "reclaim", "dep":
+	default:
+		return operation, ""
+	}
+	rest := args[1:]
+	if operation == "dep" && len(rest) > 0 {
+		rest = rest[1:] // dep add|remove <issue> ...
+	}
+	for i := 0; i < len(rest); i++ {
+		switch a := rest[i]; {
+		case a == "--id" && i+1 < len(rest):
+			return operation, rest[i+1]
+		case a == "--reason" || a == "-r" || strings.HasPrefix(a, "--set-") ||
+			a == "--status" || a == "--assignee" || a == "--add-label" || a == "--remove-label":
+			i++ // flag value
+		case strings.HasPrefix(a, "-"):
+		default:
+			return operation, a
+		}
+	}
+	return operation, ""
 }
 
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
@@ -2991,6 +3189,13 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	return filtered, nil
 }
 
+// bdListAssigneeFanOutLimit bounds how many of listViaBDListFannedOutByAssignee's
+// per-assignee bd list reads run at once. A session's own inbox reads three
+// routes (id, alias, session name), which fit in one round; a mailbox with a
+// long alias history reads more, and the bound keeps that read from forking
+// one bd subprocess per route at once.
+const bdListAssigneeFanOutLimit = 4
+
 // listViaBDListFannedOutByAssignee serves a List query with two or more
 // Assignees as one independently-predicated `bd list --assignee=X` read per
 // entry of assignees, the distinct set listViaBDList picked, instead of the
@@ -3019,32 +3224,58 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 // read answered from one table, as every --type=message read is.
 //
 // A hard error from any one read fails the whole List and discards the rows
-// the earlier reads returned, as a hard error fails the single scan and
+// the other reads returned, as a hard error fails the single scan and
 // NativeDoltStore's fan-out.
+//
+// The reads run concurrently, at most bdListAssigneeFanOutLimit at once: each
+// is its own bd subprocess round trip, and a session's own inbox reads three
+// routes on every mail hook and prime, so read in series they cost those
+// hooks two extra round trips each (ga-59slarrd). Like listTierPair's two
+// halves, they share the store's CommandRunner. Their results are combined in
+// assignees' order whatever order they finish in, so the copy a union keeps,
+// the error a failed List reports and the partial-result error stay those of
+// the first read in that order.
 func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []string) ([]Bead, error) {
+	type assigneeRead struct {
+		rows    []Bead
+		partial *PartialResultError
+		err     error
+	}
+	reads := make([]assigneeRead, len(assignees))
+	slots := make(chan struct{}, bdListAssigneeFanOutLimit)
+	var wg sync.WaitGroup
+	for i, assignee := range assignees {
+		single := query
+		single.Assignees = nil
+		single.Assignee = assignee
+		single.Limit = 0
+		wg.Add(1)
+		slots <- struct{}{}
+		go func(read *assigneeRead) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			read.rows, read.partial, read.err = s.fetchViaBDList(single)
+		}(&reads[i])
+	}
+	wg.Wait()
 	var (
 		merged  []Bead
 		partial *PartialResultError
 	)
 	seen := make(map[string]bool)
-	for _, assignee := range assignees {
-		single := query
-		single.Assignees = nil
-		single.Assignee = assignee
-		single.Limit = 0
-		rows, perCallPartial, err := s.fetchViaBDList(single)
-		if err != nil {
-			return nil, err
+	for _, read := range reads {
+		if read.err != nil {
+			return nil, read.err
 		}
-		for _, row := range rows {
+		for _, row := range read.rows {
 			if seen[row.ID] {
 				continue
 			}
 			seen[row.ID] = true
 			merged = append(merged, row)
 		}
-		if perCallPartial != nil && partial == nil {
-			partial = perCallPartial
+		if read.partial != nil && partial == nil {
+			partial = read.partial
 		}
 	}
 	if query.Sort == SortDefault {
@@ -3095,6 +3326,7 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
 	}
+	args = append(args, bdListSortArgs(serverQuery, limit)...)
 	args = append(args, "--limit", fmt.Sprintf("%d", limit))
 	if serverQuery.ParentID != "" {
 		args = append(args, "--parent", serverQuery.ParentID)
@@ -3133,6 +3365,18 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	return result, nil, nil
 }
 
+// bdListSortArgs returns the bd list ordering flags for a bounded read. bd
+// orders priority-first by default, so a bare --limit on a created-desc query
+// keeps the N best-priority rows, not the N newest; ask bd for created_at DESC
+// so its page is the newest population. Only a caller that opted into a
+// backing limit reaches here with one (see bdListRequiresClientLimit).
+func bdListSortArgs(serverQuery ListQuery, limit int) []string {
+	if limit > 0 && serverQuery.Sort == SortCreatedDesc {
+		return []string{"--sort", "created"}
+	}
+	return nil
+}
+
 func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssignees bool) bool {
 	// TierWisps always merges two independently-fetched legs (this bd-list
 	// leg plus the ephemeral leg in listWispsTier) and needs full candidates
@@ -3159,6 +3403,15 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	// has no --id flag, so a bd-side limit could truncate before the
 	// matching IDs are even fetched.
 	if len(serverQuery.IDs) > 0 {
+		return true
+	}
+	// A bounded created-desc read is exact only when Go cuts it: bd list breaks
+	// created_at ties by id ASC where the canonical order (and cursor
+	// continuation) breaks them by id DESC, so a bd-side limit can drop the
+	// larger-id ties at the boundary. Only a caller that opted into a bounded
+	// newest-by-created_at sample (AllowBackingCreatedLimit) takes the bd-side
+	// limit, as the native stores do (nativeCreatedLimitPushdown).
+	if serverQuery.Sort == SortCreatedDesc && !serverQuery.AllowBackingCreatedLimit {
 		return true
 	}
 	return false
@@ -3233,6 +3486,10 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "type", serverQuery.Type)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "assignee", serverQuery.Assignee)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
+	// Metadata narrows the read only; applyListQuery below still applies
+	// every metadata filter, and canApplyWispsServerLimit keeps the limit
+	// client-side whenever one is set.
+	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
@@ -3370,6 +3627,52 @@ func appendBdQueryClause(clauses []string, serverFilteredOnly bool, field, value
 		value = quoteBdQueryValue(value)
 	}
 	return append(clauses, field+"="+value), serverFilteredOnly
+}
+
+// appendBdQueryMetadataClauses adds a metadata.<key>="<value>" clause for each
+// filter bd query evaluates exactly like matchesMetadata on every supported
+// bd. bd compares JSON_UNQUOTE(JSON_EXTRACT(metadata, key)) = value, so a
+// pushed clause never drops a row the client filter keeps. The others stay
+// client-side only:
+//   - an empty value, which the client filter matches against a missing key;
+//   - a key outside [a-z_][a-z0-9_.]*: bd v1.0.4 lowercases the key and
+//     rejects '/' in a query identifier;
+//   - a value outside printable ASCII: bd's lexer reads quoted strings a
+//     byte at a time;
+//   - a value starting with '{' or '[': the client sees an object or array
+//     as bd's indented output text, which Dolt's comparison text differs
+//     from in whitespace.
+func appendBdQueryMetadataClauses(clauses []string, metadata map[string]string) []string {
+	keys := make([]string, 0, len(metadata))
+	for k, v := range metadata {
+		if isPortableBdQueryMetadataKey(k) && isPortableBdQueryMetadataValue(v) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		clauses = append(clauses, "metadata."+k+"="+quoteBdQueryValue(metadata[k]))
+	}
+	return clauses
+}
+
+func isPortableBdQueryMetadataKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i, r := range key {
+		switch {
+		case r >= 'a' && r <= 'z', r == '_':
+		case i > 0 && (r >= '0' && r <= '9' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isPortableBdQueryMetadataValue(value string) bool {
+	return value != "" && value[0] != '{' && value[0] != '[' && isPrintableASCII(value)
 }
 
 // isBdQueryEmptinessValue reports whether bd's query DSL reads value as the
@@ -3624,6 +3927,11 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 // blocking" reasoning already used for DepListBatch callers elsewhere
 // (e.g. the Postgres backend's IssueRelations gap, ga-7i7ts), just applied
 // before spending the subprocess call instead of after.
+//
+// The blocker-status lookup itself (blockerStatuses) still costs a real
+// subprocess call, unlike the dependency edges above — but a targeted one:
+// see blockerStatuses for why this must never go through List/bd list
+// (ga-ntr7gn).
 func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	if len(candidates) == 0 {
 		return candidates, nil
@@ -3650,20 +3958,9 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for id := range blockerIDSet {
 		blockerIDs = append(blockerIDs, id)
 	}
-	// Status "closed" is what makes this lookup closed-inclusive: it adds
-	// --all server-side and keeps closed rows through ListQuery.Matches. A
-	// default query drops every closed row on both sides, and a closed
-	// blocker is the ONLY kind this veto can ever fire on, so without it the
-	// statusByID lookup below is empty and the whole check is dead code.
-	blockers, err := s.List(ListQuery{IDs: blockerIDs, TierMode: TierBoth, Status: "closed"})
+	statusByID, workOutcomeByID, err := s.blockerStatuses(blockerIDs)
 	if err != nil {
 		return nil, fmt.Errorf("checking blocking dependency outcomes: fetching blockers: %w", err)
-	}
-	statusByID := make(map[string]string, len(blockers))
-	workOutcomeByID := make(map[string]string, len(blockers))
-	for _, b := range blockers {
-		statusByID[b.ID] = b.Status
-		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 	}
 	result := make([]Bead, 0, len(candidates))
 	for _, c := range candidates {
@@ -3682,6 +3979,125 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 		}
 	}
 	return result, nil
+}
+
+// blockerStatuses looks up status and gc.work_outcome for ids via a single
+// batched "bd show" call, the same command Get uses for one ID at a time.
+// This must not go through List: List filters IDs Go-side only (see
+// bdListRequiresClientLimit), so an IDs-filtered List fetches unbounded — here
+// "every closed bead in both tiers of the whole ledger", once per federated
+// leg with a blocking dependency — and that dominated gc ready's wall clock
+// (ga-ntr7gn). bd show resolves exactly the requested IDs instead, in one call.
+//
+// bd show only queries the issues table, so a blocking dependency on a
+// wisp/ephemeral-tier bead is never in its reply. Nor is an omitted ID
+// evidence that the issues table lacks it: bd show skips an ID whose own fetch
+// failed (printing the error to stderr) and still exits 0 when any other ID
+// resolves, and a failure carrying only bd's not-found envelope (a remote bd
+// serve, or a lookup that failed against Dolt; see isBdNotFoundEnvelope) proves
+// nothing either. Every ID bd show did not return is therefore confirmed with
+// the unqualified exact-ID bd query bdShowMissError uses, which covers
+// issues-table omissions. That form is not relied on to reach the wisp tier:
+// an ID it does not return is confirmed again with the explicit
+// "ephemeral=true AND id=…" clause getEphemeralByID uses. Both quote the ID,
+// so they also reach the dotted child IDs molecule steps carry ("ga-abc.1").
+// Only a bead-level miss from both queries (isBdNoIssueMatch,
+// isBdBeadNotFound, or on the wisp leg isBdQueryUnsupported) or an empty
+// result counts as absent, and a blocker absent from both tiers is the
+// no-evidence-of-blocking degrade filterReadyByWorkOutcome documents. A lookup
+// that failed (bd or its database unreachable, a query bd does not support, an
+// undecodable reply, an ID no exact query can carry) proves nothing about the
+// blocker, and serving the dependent on it would fail the
+// gc.work_outcome=blocked veto open, so it fails the whole lookup instead.
+//
+// ids come from dependency rows that agents can write, so they follow "--":
+// one that begins with "-" must reach bd as an argument, not as a flag.
+func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map[string]string, err error) {
+	statusByID = make(map[string]string, len(ids))
+	workOutcomeByID = make(map[string]string, len(ids))
+	found := make(map[string]bool, len(ids))
+
+	args := append([]string{"show", "--json", "--"}, ids...)
+	out, showErr := s.runBDTransientRead(args...)
+	switch {
+	case showErr == nil:
+		issues, parseErr := parseIssuesTolerant(extractJSON(out))
+		if parseErr != nil {
+			return nil, nil, fmt.Errorf("bd show (blockers): %w", parseErr)
+		}
+		for _, issue := range issues {
+			b := issue.toBead()
+			statusByID[b.ID] = b.Status
+			workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
+			found[b.ID] = true
+		}
+	case isBdBeadNotFound(showErr):
+		// bd show resolved none of the requested IDs; each is confirmed below.
+		// An infrastructure failure whose text merely says "not found" is not
+		// this case: it takes the default arm.
+	case isBdNotFoundEnvelope(out):
+		// bd show resolved nothing, but the envelope alone does not prove the
+		// issues table lacks these IDs; each is confirmed below.
+	default:
+		return nil, nil, fmt.Errorf("bd show (blockers): %w", showErr)
+	}
+
+	record := func(b Bead) {
+		statusByID[b.ID] = b.Status
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
+		found[b.ID] = true
+	}
+	for _, id := range ids {
+		if found[id] {
+			continue
+		}
+		if !isExactIDQueryable(id) {
+			return nil, nil, fmt.Errorf("blocker %q cannot be looked up: no exact bd query can carry its ID", id)
+		}
+		// isExactIDQueryable admits only printable ASCII without '"' or '\',
+		// which strconv.Quote leaves unescaped, so this is exactly id="<id>".
+		quoted := strconv.Quote(id)
+		b, ok, err := s.confirmBlocker(id, "id="+quoted, "bd query", false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			b, ok, err = s.confirmBlocker(id, "ephemeral=true AND id="+quoted, "bd query (wisp tier)", true)
+			if err != nil {
+				return nil, nil, err
+			}
+			b.Ephemeral = true
+		}
+		if ok {
+			record(b)
+		}
+	}
+	return statusByID, workOutcomeByID, nil
+}
+
+// confirmBlocker runs one exact-ID bd query leg of blockerStatuses for id
+// with the given query clause and reports the row whose ID is id, if any. A
+// bead-level miss (isBdNoIssueMatch, isBdBeadNotFound, and isBdQueryUnsupported
+// when missUnsupported is set) or an empty result is a miss; any other failure,
+// including an undecodable reply, is an error naming the blocker and leg.
+func (s *BdStore) confirmBlocker(id, clause, leg string, missUnsupported bool) (Bead, bool, error) {
+	out, err := s.runBDTransientRead("query", "--json", clause, "--all", "--limit", "1")
+	if err != nil {
+		if isBdNoIssueMatch(err) || isBdBeadNotFound(err) || (missUnsupported && isBdQueryUnsupported(err)) {
+			return Bead{}, false, nil
+		}
+		return Bead{}, false, fmt.Errorf("confirming blocker %q: %s: %w", id, leg, err)
+	}
+	issues, parseErr := parseIssuesTolerant(extractJSON(out))
+	if parseErr != nil {
+		return Bead{}, false, fmt.Errorf("confirming blocker %q: %s: %w", id, leg, parseErr)
+	}
+	for _, issue := range issues {
+		if b := issue.toBead(); b.ID == id {
+			return b, true, nil
+		}
+	}
+	return Bead{}, false, nil
 }
 
 func bdReadyArgs(q ReadyQuery, includeEphemeral bool) []string {
@@ -3837,11 +4253,19 @@ func (s *BdStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 	args = append(args, "--json")
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
-		if isBdNotFound(err) {
-			return make(map[string][]Dep), nil
-		}
+		// No not-found mapping: anchors always name at least two ids, and bd's
+		// multi-id dep list skips an id it cannot resolve (with a stderr
+		// warning) rather than failing. A failure is the request failing, and
+		// its text may still carry those warnings, so a not-found match on it
+		// would read a refused request as "no anchor has edges".
+		// Unsupported is checked first: a backend that does not implement
+		// the read may say so inside a 5xx, and that answer must still take
+		// the per-anchor fallback rather than read as a refusal.
 		if isBdOperationUnsupported(err) {
 			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchUnsupported, err)
+		}
+		if isBdRequestRefusal(err) {
+			return nil, fmt.Errorf("batch dep list: %w: %w", ErrDepListBatchRefused, err)
 		}
 		return nil, fmt.Errorf("batch dep list: %w", err)
 	}

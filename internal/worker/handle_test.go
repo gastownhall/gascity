@@ -569,6 +569,76 @@ func TestSessionHandleCloseUsesWorkerBoundary(t *testing.T) {
 	}
 }
 
+// A start refusal stops starts and nothing else: whoever tightened the config
+// has to be able to talk to the session, look at it and stop it.
+func TestSessionHandleStartRefusalStopsOnlyStarts(t *testing.T) {
+	ctx := context.Background()
+	handle, _, sp, mgr := newTestSessionHandle(t, SessionSpec{
+		Template: "probe", Title: "Probe", Command: "claude", WorkDir: t.TempDir(), Provider: "claude",
+	})
+	operator := handleActor(t, handle, sessionpkg.ActorOperator)
+	if err := handle.Start(ctx, operator); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	info, err := mgr.Get(handle.sessionID)
+	if err != nil {
+		t.Fatalf("manager.Get: %v", err)
+	}
+	refusal := errors.New("not with these settings")
+	handle.session.StartRefusal = refusal
+	starts := map[string]func() error{
+		"Start":  func() error { return handle.Start(ctx, operator) },
+		"Attach": func() error { return handle.Attach(ctx, operator) },
+		"Message": func() error {
+			_, err := handle.Message(ctx, operator, MessageRequest{Text: "hi"})
+			return err
+		},
+		"Nudge": func() error {
+			_, err := handle.Nudge(ctx, operator, NudgeRequest{Text: "hi", Delivery: NudgeDeliveryImmediate})
+			return err
+		},
+	}
+
+	for name, call := range starts {
+		if err := call(); err != nil {
+			t.Errorf("%s on the live session: %v", name, err)
+		}
+	}
+	if _, err := handle.Peek(ctx, 5); err != nil {
+		t.Errorf("Peek: %v", err)
+	}
+	// What may stop the live session to start it again is refused beforehand.
+	sp.WaitForIdleErrors = map[string]error{info.SessionName: errors.New("still busy")}
+	for name, call := range map[string]func() error{
+		"interrupt-now message": func() error {
+			_, err := handle.Message(ctx, operator, MessageRequest{Text: "do this instead", Delivery: DeliveryIntentInterruptNow})
+			return err
+		},
+		"interrupt with a restart on failure": func() error {
+			_, err := handle.InterruptAs(ctx, operator, InterruptRequest{OnFailure: InterruptOnFailureRestart})
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, refusal) || !sp.IsRunning(info.SessionName) {
+			t.Errorf("%s = %v, session running: %v, want the refusal and the session left alone", name, err, sp.IsRunning(info.SessionName))
+		}
+	}
+	if err := handle.Stop(ctx, operator); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	for name, call := range starts {
+		if err := call(); !errors.Is(err, refusal) || !strings.Contains(err.Error(), info.ID) {
+			t.Errorf("%s on the stopped session = %v, want the refusal for %s", name, err, info.ID)
+		}
+	}
+	if sp.IsRunning(info.SessionName) {
+		t.Error("the refused session runs")
+	}
+	if err := handle.Close(ctx, operator); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
 func TestSessionHandleRenameUsesWorkerBoundary(t *testing.T) {
 	handle, _, _, mgr := newTestSessionHandle(t, SessionSpec{
 		Template: "probe",

@@ -13,17 +13,22 @@ go_library(
     deps = [
         "//internal/execenv",
         "//internal/runtime",
+        "//internal/runtime/runtimecontract/privatecity",
     ],
 )
 
 go_test(
     name = "runtimecapability_test",
     srcs = [
+        "runner_onfirstop_unix_test.go",
         "runner_test.go",
         "testenv_import_test.go",
     ],
     embed = [":runtimecapability"],
-    deps = ["//internal/testenv"],
+    deps = [
+        "//internal/runtime/runtimecontract/reference",
+        "//internal/testenv",
+    ],
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
