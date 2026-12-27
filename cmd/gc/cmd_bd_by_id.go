@@ -1892,7 +1892,18 @@ func doBdByIDClaim(graph storebinding.GraphStore, id, assignee string, jsonOut b
 	}
 	claimed, ok, err := graph.Claim(id, assignee)
 	if err != nil {
+		// A failed write is not proof the claim failed: when the row shows
+		// the claim landed for assignee, answer as the claim succeeding
+		// (claim_unknown_outcome.go).
+		current, getErr := graph.Get(id)
+		if getErr == nil && claimLandedFor(current, assignee) {
+			fmt.Fprintf(stderr, "gc bd: claiming %s reported %v, but %s is in progress and assigned to %s: the claim landed\n", id, err, id, assignee) //nolint:errcheck // best-effort stderr
+			return printBdByIDBead(current, jsonOut, binding, stdout, stderr)
+		}
 		fmt.Fprintf(stderr, "gc bd: claiming %s: %v\n", id, err) //nolint:errcheck // best-effort stderr
+		if getErr != nil && !errors.Is(getErr, beads.ErrNotFound) {
+			fmt.Fprintf(stderr, "gc bd: the claim of %s may still have landed: reading it back failed: %v. Check `gc bd show %s` before you treat it as unclaimed.\n", id, getErr, id) //nolint:errcheck // best-effort stderr
+		}
 		return 1
 	}
 	if !ok {

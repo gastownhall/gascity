@@ -1687,6 +1687,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session's own: the retry could run another model, or without the sandbox the
   bead asked for.
 
+- **A claim whose answer was lost is no longer abandoned.** A Beads Cloud
+  gateway that loses a cell's answer replies `502 outcome_unknown` ("it may
+  have been applied"), and bd reports the claim as failed. `gc hook --claim`
+  then skipped the bead (or drained) and `gc bd update <id> --claim` exited 1,
+  so a bead that was now `in_progress` and assigned to the caller was left
+  with nobody working it; a cell serves no reclaim or sweep to hand it back.
+  A failed claim is now settled by reading the bead back, never by retrying:
+  in progress and assigned to the claim's actor, it is handed out as claimed
+  (`gc bd update --claim` answers as a successful claim and says why on
+  stderr); in progress for someone else, or closed, it is a lost race; still
+  unclaimed, it is a failed claim, as before. When the bead cannot be read
+  back either, `gc hook --claim` stops with exit 1 instead of claiming other
+  work or draining, and `gc bd update --claim` says the claim may still have
+  landed.
+
 - **The supervisor retries a parked city as soon as its bd binary changes.**
   A city whose init failed waited out its backoff even after the operator
   replaced bd, and a structural failure (a bd schema gate) parked it for an

@@ -871,6 +871,19 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		cmd.Stderr = io.MultiWriter(&heartbeatStderr, stderrScan)
 	}
 
+	// A plain claim's output is held back until bd exits: when the claim
+	// failed for any reason but the bead's own state, gc reads the bead back,
+	// and a claim that landed for the caller is answered as one rather than
+	// reported as a failure the caller would walk away from
+	// (claim_unknown_outcome.go). Any other outcome is replayed exactly as bd
+	// wrote it.
+	claimID, claimJSON, claim := bdClaimPassthrough(bdArgs)
+	var claimStdout, claimStderr bytes.Buffer
+	if claim {
+		cmd.Stdout = &claimStdout
+		cmd.Stderr = io.MultiWriter(&claimStderr, stderrScan)
+	}
+
 	traceStart := time.Now()
 	runErr := cmd.Run()
 	traceExit := 0
@@ -896,6 +909,24 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}
 		_, _ = stdout.Write(heartbeatStdout.Bytes())
 		_, _ = stderr.Write(heartbeatStderr.Bytes())
+	}
+
+	if claim {
+		readBack := func(id string) (beads.Bead, error) {
+			if guardStore == nil {
+				guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+			}
+			return guardStore.Get(id)
+		}
+		code, answered, note := answerBdClaimFailure(traceExit, &claimStdout, &claimStderr, claimID, claimJSON, cmd.Env, readBack, stdout, stderr)
+		if answered {
+			return code
+		}
+		_, _ = stdout.Write(claimStdout.Bytes())
+		_, _ = stderr.Write(claimStderr.Bytes())
+		if note != "" {
+			_, _ = io.WriteString(stderr, note)
+		}
 	}
 
 	if runErr != nil {
