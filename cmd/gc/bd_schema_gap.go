@@ -175,8 +175,9 @@ func (g bdSchemaGap) forcedMigrate() bool {
 // clients of the database), run a read first when the database has or may
 // have a Dolt remote (bd's proxied front door cannot tell, so it says so
 // unconditionally, and so does gc), migrate with --force on one clone per
-// remote (and publish with `bd dolt push` from a direct scope, which bd
-// allows there), and restart the clients. A configured beads.migrate_command
+// remote, publish it with `bd dolt push` where there is (or may be) a
+// remote, from a workspace with direct access to the database, and restart
+// the clients. A configured beads.migrate_command
 // replaces only the migrate step.
 func (g bdSchemaGap) migrateInstruction(city bdSchemaCity, bdPath string) string {
 	command := g.migrateCommand(city, bdPath)
@@ -192,11 +193,18 @@ func (g bdSchemaGap) migrateInstruction(city bdSchemaCity, bdPath string) string
 	} else {
 		fmt.Fprintf(&b, "2. if the database has a Dolt remote, run `%s` first, and if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing; ", read)
 	}
-	fmt.Fprintf(&b, "3. in the scope, on one clone per remote, run %s", command)
-	if g.hasRemote && !g.scope.proxied {
-		fmt.Fprintf(&b, ", then publish it with `%s`", g.scopeBdCommand(bdPath, "dolt push"))
+	fmt.Fprintf(&b, "3. in the scope, on one clone per remote, run %s; ", command)
+	push := g.scopeBdCommand(bdPath, "dolt push")
+	switch {
+	case g.scope.proxied:
+		// bd's proxied front door refuses `bd dolt push`, so the publish runs
+		// from a workspace with direct access to the database, as bd's own
+		// remote-backed warning says.
+		b.WriteString("4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it; ")
+	default:
+		fmt.Fprintf(&b, "4. publish the migrated schema with `%s`, so the other clones see it; ", push)
 	}
-	fmt.Fprintf(&b, "; 4. restart the clients, with `gc start %s`", cityArg)
+	fmt.Fprintf(&b, "5. restart the clients, with `gc start %s`", cityArg)
 	return b.String()
 }
 

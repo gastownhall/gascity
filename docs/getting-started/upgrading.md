@@ -166,9 +166,12 @@ migration, from one clone. For both, the line gives `bd`'s steps in order:
 1. Stop every client of the database (`gc stop`).
 2. If the database has a Dolt remote, run `bd list` first. If it prints a
    stop (adopt, pull first, or forked schema), follow it instead of forcing.
-3. In the scope, on one clone per remote, run `bd migrate schema --force`
-   (then `bd dolt push`, for a database that is not behind a proxy).
-4. Restart the clients (`gc start`).
+3. In the scope, on one clone per remote, run `bd migrate schema --force`.
+4. If the database has a Dolt remote, publish the migrated schema with
+   `bd dolt push`, so the other clones see it. Behind a proxy, run it from a
+   workspace with direct access to the database: the proxied workspace
+   refuses it.
+5. Restart the clients (`gc start`).
 
 A database a team server owns is migrated by upgrading that server, so the
 line names no command for it.

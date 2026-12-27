@@ -1752,7 +1752,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scope or a database with a Dolt remote, where bd takes only a forced
   migration, the notice gives bd's steps: `gc stop`, a `bd list` first for a
   remote-backed database, `bd migrate schema --force` on one clone per remote,
-  then `gc start`; a team-server scope is told to upgrade its server. `beads.migrate_command` still replaces the migrate step.
+  `bd dolt push` for a remote-backed database, then `gc start`; a team-server
+  scope is told to upgrade its server. `beads.migrate_command` still replaces
+  the migrate step.
 
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops

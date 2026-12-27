@@ -67,7 +67,8 @@ func TestBdSchemaProxiedProbeNamesAGapBehindTheLinkedLibrary(t *testing.T) {
 			"The migrator must move both lanes",
 			"1. stop every client of the database, with `gc stop /city`",
 			"cd /srv/mp && BEADS_DIR=/srv/mp/.beads bd migrate schema --force (from a shell with no BEADS_DOLT_* variables set)",
-			"4. restart the clients, with `gc start /city`",
+			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
+			"5. restart the clients, with `gc start /city`",
 		} {
 			if !strings.Contains(notice, want) {
 				t.Fatalf("notice lacks %q:\n%s", want, notice)
@@ -437,7 +438,7 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 		if !strings.HasSuffix(got, ": cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema"+shellNote) {
 			t.Fatalf("direct notice does not end with bd's plain migrate command:\n%s", got)
 		}
-		for _, absent := range []string{"--force", "gc stop", "gc start", "BD_ALLOW_MIGRATE", "gc bd"} {
+		for _, absent := range []string{"--force", "gc stop", "gc start", "dolt push", "gc bd"} {
 			if strings.Contains(got, absent) {
 				t.Fatalf("direct notice names %q:\n%s", absent, got)
 			}
@@ -453,8 +454,8 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 			"2. it has a Dolt remote, so run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
 			"if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
 			"3. in the scope, on one clone per remote, run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
-			", then publish it with `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd dolt push`",
-			"4. restart the clients, with `gc start '/srv/my city'`",
+			"4. publish the migrated schema with `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd dolt push`, so the other clones see it",
+			"5. restart the clients, with `gc start '/srv/my city'`",
 		}
 		at := -1
 		for _, step := range steps {
@@ -467,9 +468,6 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 			}
 			at = i
 		}
-		if strings.Contains(got, "BD_ALLOW_MIGRATE") || strings.Contains(got, "BD_ALLOW_REMOTE_MIGRATE") {
-			t.Fatalf("remote-backed notice names an env var instead of the command:\n%s", got)
-		}
 	})
 
 	t.Run("proxied", func(t *testing.T) {
@@ -480,7 +478,8 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 			"2. if the database has a Dolt remote, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
 			"if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
 			"3. in the scope, on one clone per remote, run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
-			"4. restart the clients, with `gc start '/srv/my city'`",
+			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
+			"5. restart the clients, with `gc start '/srv/my city'`",
 		}
 		at := -1
 		for _, step := range steps {
@@ -493,7 +492,7 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 			}
 			at = i
 		}
-		if strings.Contains(got, "BD_ALLOW_MIGRATE") || strings.Contains(got, "gc bd") || strings.Contains(got, "dolt push") {
+		if strings.Contains(got, "gc bd") || strings.Contains(got, "/opt/beads/bd dolt push") {
 			t.Fatalf("proxied notice names a command bd does not prescribe there:\n%s", got)
 		}
 	})
@@ -515,7 +514,8 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 			"1. stop every client of the database, with `gc stop '/srv/my city'`",
 			"run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
 			"3. in the scope, on one clone per remote, run cd /srv/mp && /opt/migrator/bd migrate schema --force (from a shell with no other BEADS_DOLT_* variables set)",
-			"4. restart the clients, with `gc start '/srv/my city'`",
+			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
+			"5. restart the clients, with `gc start '/srv/my city'`",
 		} {
 			if !strings.Contains(got, step) {
 				t.Fatalf("configured proxied notice lacks %q:\n%s", step, got)
@@ -560,7 +560,8 @@ func TestBdMigrateConsentRemediationFollowsTheScopeTopology(t *testing.T) {
 			"1. stop every client of the database, with `gc stop " + cityPath + "`",
 			"BEADS_DIR=" + rigPath + "/.beads bd list",
 			"BEADS_DIR=" + rigPath + "/.beads bd migrate schema --force",
-			"4. restart the clients, with `gc start " + cityPath + "`",
+			"4. if this database has a Dolt remote, publish the migrated schema with `bd dolt push` from a workspace with direct access to the database (this proxied-server workspace refuses it), so the other clones see it",
+			"5. restart the clients, with `gc start " + cityPath + "`",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("proxied remediation lacks %q: %s", want, got)
