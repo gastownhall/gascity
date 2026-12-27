@@ -358,12 +358,15 @@ func waitProcessExit(pid int, bound time.Duration) bool {
 // The failed init leaves .beads behind with that port recorded, and bd init
 // then refuses the scope, so a retry has to start from a clean .beads.
 //
-// bd v1.4.0 words the miss in three ways, and the signature is their common
-// prefix: "timeout waiting for proxy to become ready on ...", "timeout waiting
+// The signature is the substring shared by three of bd's wordings (v1.4.0 and
+// v1.4.2): "timeout waiting for proxy to become ready on ...", "timeout waiting
 // for proxy on ...; safe child kill failed: ..." and "hard timeout waiting for
-// proxy on ...; safe child kill failed: ...". In the last two bd's own kill of
-// the stalled child failed as well; the reset below SIGKILLs the scope's
-// processes, so the retry still starts from a clean scope.
+// proxy on ...; safe child kill failed: ...". A fourth, "hard timeout
+// (<duration>) waiting for proxy on ...", does not match and is not retried
+// (ga-c9udoq6p). In the two "safe child kill failed" wordings bd tried to kill
+// the proxy child but could not confirm that it exited. The reset below kills
+// the processes the scope's pid records name; that may not include a proxy that
+// never became ready, because bd writes proxy.pid only after its backend starts.
 const bdProxyStartTimeout = "timeout waiting for proxy "
 
 // retryOnBdProxyStartTimeout runs init once more, after reset, when the first
@@ -380,7 +383,8 @@ func retryOnBdProxyStartTimeout(init func() (string, error), reset func() error)
 }
 
 func TestRetryOnBdProxyStartTimeoutRetriesOnlyKnownSignature(t *testing.T) {
-	timeoutOut := "Error: failed to open uow provider: uow: get proxy endpoint: " + bdProxyStartTimeout
+	timeoutOut := "Error: failed to open uow provider: uow: get proxy endpoint: " +
+		"timeout waiting for proxy to become ready on its OS-assigned port"
 	errExit := fmt.Errorf("exit status 1")
 
 	t.Run("retries once from a reset scope", func(t *testing.T) {
@@ -402,8 +406,8 @@ func TestRetryOnBdProxyStartTimeoutRetriesOnlyKnownSignature(t *testing.T) {
 			t.Fatalf("calls = %s, want init,reset,init", got)
 		}
 	})
-	// bd v1.4.0 has three wordings for the same missed proxy start. The last two
-	// carry bd's own failed kill of the stalled child, which the reset SIGKILLs.
+	// The other two matched wordings: bd's kill of the stalled proxy child was not
+	// confirmed either.
 	for name, wording := range map[string]string{
 		"safe child kill failed": "Error: failed to open uow provider: uow: get proxy endpoint: " +
 			"timeout waiting for proxy on its OS-assigned port; safe child kill failed: timeout (5s) waiting for pid 324",
