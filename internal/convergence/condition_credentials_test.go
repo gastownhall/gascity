@@ -167,8 +167,8 @@ func samePathForTest(t *testing.T, a, b string) bool {
 	t.Helper()
 	resolve := func(p string) string {
 		dir, base := filepath.Split(p)
-		if real, err := filepath.EvalSymlinks(filepath.Clean(dir)); err == nil {
-			return filepath.Join(real, base)
+		if resolved, err := filepath.EvalSymlinks(filepath.Clean(dir)); err == nil {
+			return filepath.Join(resolved, base)
 		}
 		return filepath.Clean(p)
 	}

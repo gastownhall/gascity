@@ -541,3 +541,48 @@ func TestGateSandboxEnvCarriesProxyAndAllowInsecureOnlyForLibraryBackendCity(t *
 	cityPath := writeLibraryBackendScope(t)
 	requireLibraryBackendCredentialEnv(t, envEntriesMap(mustGateSandboxEnv(t, cityPath)), want)
 }
+
+// Every bd gc runs for an http city through the city runner (the complete
+// binding branch: native_transport=off, the bd-hooks BdStore, preflight bd
+// context, convoy dispatch, snapshot, reaper, doctor) names the controller's
+// absolute credentials file, for a relative ambient value and for bd's
+// default file alike.
+func TestBdCommandRunnerForLibraryBackendCityPassesAbsoluteCredentialsFile(t *testing.T) {
+	home, cwd := isolateLibraryBackendCredentialEnv(t)
+	cityPath := writeLibraryBackendScope(t)
+	childCredentialsFile := func(t *testing.T) string {
+		t.Helper()
+		out, err := bdCommandRunnerForCity(cityPath)(cityPath, "sh", "-c", "env")
+		if err != nil {
+			t.Fatalf("city bd command runner: %v\n%s", err, out)
+		}
+		return envEntriesMap(strings.Split(string(out), "\n"))["BEADS_CREDENTIALS_FILE"]
+	}
+
+	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join("conf", "credentials"))
+	if got, want := childCredentialsFile(t), filepath.Join(cwd, "conf", "credentials"); got != want {
+		t.Fatalf("bd child BEADS_CREDENTIALS_FILE = %q, want the relative ambient value made absolute %q", got, want)
+	}
+
+	t.Setenv("BEADS_CREDENTIALS_FILE", "")
+	path := writeDefaultBeadsCredentials(t, home)
+	if got := childCredentialsFile(t); got != path {
+		t.Fatalf("bd child BEADS_CREDENTIALS_FILE = %q, want bd's default %q", got, path)
+	}
+}
+
+// A Dolt-projected scope (for example a rig with no gc scope config of its
+// own, which falls back to the city's Dolt projection) forwards the operator's
+// BEADS_CREDENTIALS_FILE override absolute, so the bd child, which runs in
+// another directory, reads the same file gc resolved the password from.
+func TestApplyResolvedDoltAuthEnvForwardsAbsoluteCredentialsFile(t *testing.T) {
+	_, cwd := isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join("conf", "credentials"))
+	env := map[string]string{"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "3307"}
+
+	applyResolvedDoltAuthEnv(env, t.TempDir(), "root")
+
+	if got, want := env["BEADS_CREDENTIALS_FILE"], filepath.Join(cwd, "conf", "credentials"); got != want {
+		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q", got, want)
+	}
+}

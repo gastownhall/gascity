@@ -1904,13 +1904,17 @@ var supervisorServiceEnvKeys = map[string]bool{
 	// the controller's in-process `bd connect` (Beads Cloud) opens, and the
 	// bd, sessions and gates it spawns, authenticate under systemd/launchd
 	// (see bd_env_library_backend_credentials.go). Each is written only when
-	// set. BEADS_CREDENTIALS_FILE is made absolute
-	// (normalizeSupervisorServiceCredentialPaths); BEADS_HTTP_CA_FILE is kept
-	// as set, since bd refuses a relative CA path itself. The unit file is
-	// written 0600 (supervisorServiceFileMode), which matters because a proxy
-	// URL can carry credentials. The raw BEADS_HTTP_TOKEN is deliberately
-	// absent: a secret at rest in the unit is the explicit GC_SUPERVISOR_ENV
-	// opt-in.
+	// set, and only when the unit is regenerated (`gc start` with a service
+	// manager, or `gc supervisor install`). BEADS_CREDENTIALS_FILE is made
+	// absolute (normalizeSupervisorServiceCredentialPaths).
+	// BEADS_HTTP_CA_FILE is written as set: bd refuses a relative CA path, and
+	// the in-process data plane trusts only the CA `bd connect --ca-file`
+	// recorded, so the variable serves gc-spawned bd and the token request.
+	// The proxy keys apply to all of the supervisor's outbound HTTP. The unit
+	// file is written 0600 (supervisorServiceFileMode), which matters because
+	// a proxy URL can carry credentials. The raw BEADS_HTTP_TOKEN is
+	// deliberately absent: a secret at rest in the unit is the explicit
+	// GC_SUPERVISOR_ENV opt-in.
 	beadsCredentialsFileEnv:   true,
 	beadsHTTPAllowInsecureEnv: true,
 	beadsHTTPCAFileEnv:        true,
@@ -2195,11 +2199,11 @@ RestartSec=5s
 # A duplicate supervisor that loses the shared API port exits with this code.
 # Restarting it would just crash-loop forever (see ga-ceq), so don't.
 RestartPreventExitStatus={{.PortInUseExitCode}}
-StandardOutput=append:{{.LogPath}}
-StandardError=append:{{.LogPath}}
-Environment=GC_HOME="{{.GCHome}}"
-{{if .XDGRuntimeDir}}Environment=XDG_RUNTIME_DIR="{{.XDGRuntimeDir}}"
-{{end}}Environment=PATH="{{.Path}}"
+StandardOutput=append:{{systemdspec .LogPath}}
+StandardError=append:{{systemdspec .LogPath}}
+Environment=GC_HOME="{{systemdspec .GCHome}}"
+{{if .XDGRuntimeDir}}Environment=XDG_RUNTIME_DIR="{{systemdspec .XDGRuntimeDir}}"
+{{end}}Environment=PATH="{{systemdspec .Path}}"
 Environment=GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL="1"
 {{range .ExtraEnv}}Environment={{systemdenv .Name .Value}}
 {{end}}
@@ -2214,7 +2218,17 @@ func xmlEscape(s string) string {
 }
 
 func systemdEnv(name, value string) string {
-	return name + "=" + strconv.Quote(value)
+	return name + "=" + strconv.Quote(systemdEscapeSpecifiers(value))
+}
+
+// systemdEscapeSpecifiers doubles every % so systemd reads it literally.
+// systemd resolves % specifiers in Environment=, ExecStart= and
+// StandardOutput=, and drops a line whose specifier does not resolve, so an
+// unescaped percent-encoded proxy password (p%40ss) or a path with a % in it
+// would vanish from the unit. Every value gc writes into the unit goes
+// through this; the launchd plist needs only XML escaping.
+func systemdEscapeSpecifiers(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
 }
 
 // supervisorSystemdQuotePath quotes a path for use in a systemd ExecStart line.
@@ -2222,6 +2236,7 @@ func systemdEnv(name, value string) string {
 // all others are wrapped in strconv.Quote to produce Go-style double-quoted strings,
 // which systemd unit parsers understand as the quoted-exec-path format.
 func supervisorSystemdQuotePath(s string) string {
+	s = systemdEscapeSpecifiers(s)
 	if strings.ContainsAny(s, " \"\\") {
 		return strconv.Quote(s)
 	}
@@ -2229,7 +2244,7 @@ func supervisorSystemdQuotePath(s string) string {
 }
 
 func renderSupervisorTemplate(tmplStr string, data *supervisorServiceData) (string, error) {
-	funcMap := template.FuncMap{"xmlesc": xmlEscape, "systemdenv": systemdEnv, "systemdpath": supervisorSystemdQuotePath}
+	funcMap := template.FuncMap{"xmlesc": xmlEscape, "systemdenv": systemdEnv, "systemdpath": supervisorSystemdQuotePath, "systemdspec": systemdEscapeSpecifiers}
 	tmpl, err := template.New("service").Funcs(funcMap).Parse(tmplStr)
 	if err != nil {
 		return "", err

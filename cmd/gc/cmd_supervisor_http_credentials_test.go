@@ -29,7 +29,7 @@ func TestSupervisorServiceUnitCarriesHTTPCredentialInputsButNeverTheToken(t *tes
 		"HTTPS_PROXY":               testLibraryHTTPProxy,
 		"NO_PROXY":                  "localhost,127.0.0.1",
 		"http_proxy":                testLibraryHTTPProxy,
-		"https_proxy":               testLibraryHTTPProxy,
+		"https_proxy":               testLibraryHTTPProxyPercentEncoded,
 		"no_proxy":                  "localhost",
 	}
 	for key, value := range want {
@@ -57,10 +57,16 @@ func TestSupervisorServiceUnitCarriesHTTPCredentialInputsButNeverTheToken(t *tes
 		t.Fatal(err)
 	}
 	for key, value := range want {
-		line := "Environment=" + key + "=" + strconv.Quote(value)
+		// systemd expands % specifiers in Environment=, so a literal % is
+		// written as %% (a percent-encoded proxy password like p%40ss would
+		// otherwise be dropped as an unresolvable specifier).
+		line := "Environment=" + key + "=" + strconv.Quote(strings.ReplaceAll(value, "%", "%%"))
 		if !strings.Contains(systemd, line+"\n") {
-			t.Fatalf("systemd unit missing %s", key)
+			t.Fatalf("systemd unit missing %s (want %s)", key, line)
 		}
+	}
+	if !strings.Contains(systemd, "p%%40ss") || strings.Contains(strings.ReplaceAll(systemd, "%%", ""), "%40") {
+		t.Fatal("systemd unit carries an unescaped % in a percent-encoded proxy URL")
 	}
 	launchd, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
 	if err != nil {
@@ -127,5 +133,56 @@ func TestSupervisorServiceUnitUnchangedWithoutHTTPCredentialInputs(t *testing.T)
 		if value, ok := got[key]; ok {
 			t.Fatalf("ExtraEnv[%s] = %q, want omitted when the shell does not set it", key, value)
 		}
+	}
+}
+
+// testLibraryHTTPProxyPercentEncoded is a proxy URL whose password is
+// percent-encoded (p@ss), the shape systemd would mangle unescaped.
+const testLibraryHTTPProxyPercentEncoded = "http://proxyuser:p%40ss@proxy.example.test:3128"
+
+// Every value gc writes into the systemd unit escapes % as %%, since systemd
+// resolves specifiers in Environment=, ExecStart= and StandardOutput=; the
+// launchd plist needs only XML escaping and keeps % as is.
+func TestSupervisorSystemdUnitEscapesPercentInEveryValue(t *testing.T) {
+	home, _ := isolateLibraryBackendCredentialEnv(t)
+	gcHome := filepath.Join(home, "gc%home")
+	t.Setenv("GC_HOME", gcHome)
+	t.Setenv("PATH", "/opt/100%/bin:/usr/bin:/bin")
+	t.Setenv("HTTPS_PROXY", testLibraryHTTPProxyPercentEncoded)
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	data.GCPath = "/opt/gc%bin/gc"
+	systemd, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(systemd, "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if stripped := strings.ReplaceAll(line, "%%", ""); strings.Contains(stripped, "%") {
+			t.Fatalf("systemd unit line carries an unescaped %%: %q", line)
+		}
+	}
+	for _, want := range []string{
+		`Environment=HTTPS_PROXY="http://proxyuser:p%%40ss@proxy.example.test:3128"`,
+		"/opt/100%%/bin:",
+		"gc%%home",
+		"/opt/gc%%bin/gc supervisor run",
+	} {
+		if !strings.Contains(systemd, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, systemd)
+		}
+	}
+
+	launchd, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(launchd, "<string>"+testLibraryHTTPProxyPercentEncoded+"</string>") || strings.Contains(launchd, "%%") {
+		t.Fatal("launchd plist must keep % unescaped (XML escaping only)")
 	}
 }
