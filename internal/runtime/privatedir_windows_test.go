@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
 // The private-state trust boundary on Windows is a DACL, not a mode. These
@@ -781,6 +783,191 @@ func TestOwnerOnlySDDLShapes(t *testing.T) {
 	}
 	if got, want := ownerOnlySDDL(sid, true), "O:"+sid+"D:P(A;OICI;FA;;;"+sid+")"; got != want {
 		t.Fatalf("directory SDDL = %q, want %q", got, want)
+	}
+}
+
+// holdDACLHandle opens path and keeps the handle until the test ends. A list
+// that shuts this account out can then still be read and replaced, so the cases
+// below run the same under any account. The owner's own list is put back last,
+// or the temporary directory could not be removed.
+func holdDACLHandle(t *testing.T, path string, directory bool) syscall.Handle {
+	t.Helper()
+	handle, err := openPrivatePath(path, directory, readControl|writeDAC|fileReadAttributes)
+	if err != nil {
+		t.Fatalf("opening %q to replace its DACL: %v", path, err)
+	}
+	owner := currentSID(t)
+	t.Cleanup(func() {
+		defer syscall.CloseHandle(handle) //nolint:errcheck
+		if err := applyOwnerOnlyDACL(handle, owner, directory); err != nil {
+			t.Errorf("putting the owner's DACL back on %q: %v", path, err)
+		}
+	})
+	return handle
+}
+
+func setOwnerOnlyDACL(t *testing.T, handle syscall.Handle, sid string, directory bool) {
+	t.Helper()
+	if err := applyOwnerOnlyDACL(handle, sid, directory); err != nil {
+		t.Fatalf("setting the owner-only DACL for %s: %v", sid, err)
+	}
+}
+
+// builtinAdministratorSID returns the full SID of the built-in Administrator.
+// Windows resolves the alias LA itself, so neither the account running the test
+// nor the display language matters. It replaces the DACL behind handle.
+func builtinAdministratorSID(t *testing.T, handle syscall.Handle, directory bool) string {
+	t.Helper()
+	setOwnerOnlyDACL(t, handle, "LA", directory)
+	security, err := readHandleSecurity(handle)
+	if err != nil {
+		t.Fatalf("reading the entry for LA: %v", err)
+	}
+	if len(security.allows) != 1 || !strings.HasPrefix(security.allows[0].sid, "S-1-5-21-") || !strings.HasSuffix(security.allows[0].sid, "-500") {
+		t.Fatalf("precondition: LA resolved to %+v, want one account SID ending in -500", security.allows)
+	}
+	return security.allows[0].sid
+}
+
+// TestOwnerOnlyDACLMatchesAnAccountWindowsWritesAsAnAlias covers the built-in
+// Administrator. Windows writes that account as LA and not as its SID, so
+// comparing with the text the DACL was built from refused the very DACL that
+// had just been set.
+func TestOwnerOnlyDACLMatchesAnAccountWindowsWritesAsAnAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		directory bool
+	}{
+		{"directory", true},
+		{"file", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state")
+			var err error
+			if tc.directory {
+				err = os.Mkdir(path, 0o700)
+			} else {
+				err = os.WriteFile(path, []byte("secret"), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle := holdDACLHandle(t, path, tc.directory)
+			sid := builtinAdministratorSID(t, handle, tc.directory)
+			setOwnerOnlyDACL(t, handle, sid, tc.directory)
+
+			written, err := handleDACLString(handle)
+			if err != nil {
+				t.Fatalf("reading the DACL: %v", err)
+			}
+			if !strings.Contains(written, ";;;LA)") {
+				t.Fatalf("precondition: Windows wrote %q for SID %s, want the alias LA", written, sid)
+			}
+			if err := verifyHandleDACL(handle, sid, tc.directory); err != nil {
+				t.Errorf("verifyHandleDACL refused the DACL set for SID %s: %v", sid, err)
+			}
+			if tc.directory && !hasAppliedOwnerOnlyDACL(handle, sid) {
+				t.Errorf("hasAppliedOwnerOnlyDACL does not recognize %q as the DACL set for SID %s", written, sid)
+			}
+		})
+	}
+}
+
+// setProtectedDACL puts the DACL in sddl on the directory behind handle and cuts
+// off inheritance. It needs no second look at the path, which a list that shuts
+// this account out could refuse.
+func setProtectedDACL(t *testing.T, handle syscall.Handle, sddl string) {
+	t.Helper()
+	sddlPtr, err := syscall.UTF16PtrFromString(sddl)
+	if err != nil {
+		t.Fatalf("encoding %q: %v", sddl, err)
+	}
+	var descriptor uintptr
+	if r1, _, e1 := procConvertStringSecurityDescriptorToSecurityDescriptorW.Call(uintptr(unsafe.Pointer(sddlPtr)), uintptr(sddlRevision1), uintptr(unsafe.Pointer(&descriptor)), 0); r1 == 0 {
+		t.Fatalf("parsing %q: %v", sddl, e1)
+	}
+	defer syscall.LocalFree(syscall.Handle(descriptor)) //nolint:errcheck
+	var present, defaulted int32
+	var dacl uintptr
+	if r1, _, e1 := procGetSecurityDescriptorDACL.Call(descriptor, uintptr(unsafe.Pointer(&present)), uintptr(unsafe.Pointer(&dacl)), uintptr(unsafe.Pointer(&defaulted))); r1 == 0 || present == 0 || dacl == 0 {
+		t.Fatalf("reading the DACL of %q: %v", sddl, e1)
+	}
+	if r1, _, _ := procSetSecurityInfo.Call(uintptr(handle), uintptr(seFileObject), uintptr(daclSecurityInformation|protectedDACLVisibilityInformation), 0, 0, dacl, 0); r1 != 0 {
+		t.Fatalf("setting DACL %q: %v", sddl, syscall.Errno(r1))
+	}
+}
+
+// TestOwnerOnlyDACLRefusesEveryOtherList holds the comparison to one list. It
+// runs for the current user and for the built-in Administrator, whose alias must
+// not let the same account of another machine through.
+func TestOwnerOnlyDACLRefusesEveryOtherList(t *testing.T) {
+	const foreignAdministrator = "S-1-5-21-1111111111-2222222222-3333333333-500"
+	for _, account := range []struct {
+		name         string
+		builtinAdmin bool
+	}{
+		{"current user", false},
+		{"built-in Administrator", true},
+	} {
+		for _, tc := range []struct {
+			name    string
+			dacl    string // OWNER stands for the SID the list is checked for
+			trustee string // the account that must not have access
+		}{
+			{"Everyone has full access", "D:P(A;OICI;FA;;;OWNER)(A;OICI;FA;;;WD)", "S-1-1-0"},
+			{"Everyone can read", "D:P(A;OICI;FA;;;OWNER)(A;OICI;FR;;;WD)", "S-1-1-0"},
+			{"Administrators group only", "D:P(A;OICI;FA;;;BA)", "S-1-5-32-544"},
+			{"built-in Administrator of another machine only", "D:P(A;OICI;FA;;;" + foreignAdministrator + ")", foreignAdministrator},
+			{"inherited and not protected", "", ""},
+			{"no DACL", "", ""},
+		} {
+			t.Run(account.name+"/"+tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				probe, dir := filepath.Join(root, "probe"), filepath.Join(root, "state")
+				for _, path := range []string{probe, dir} {
+					if err := os.Mkdir(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				sid := currentSID(t)
+				if account.builtinAdmin {
+					// Looked up on a directory of its own, so the one under
+					// test keeps the DACL it inherited.
+					sid = builtinAdministratorSID(t, holdDACLHandle(t, probe, true), true)
+				}
+				handle := holdDACLHandle(t, dir, true)
+				switch {
+				case tc.dacl != "":
+					setProtectedDACL(t, handle, strings.ReplaceAll(tc.dacl, "OWNER", sid))
+				case tc.name == "no DACL":
+					setNullDACL(t, dir, true)
+				}
+				got, err := handleDACLString(handle)
+				if err != nil {
+					t.Fatalf("reading the DACL: %v", err)
+				}
+				// setNullDACL checks its own result, and Windows marks that list
+				// as protected.
+				if tc.name == "inherited and not protected" && strings.HasPrefix(got, "D:P") {
+					t.Fatalf("precondition: DACL %q is protected, want one that is not", got)
+				}
+				if tc.trustee != "" {
+					security, err := readHandleSecurity(handle)
+					if err != nil {
+						t.Fatalf("reading the entries: %v", err)
+					}
+					if !slices.ContainsFunc(security.allows, func(entry allowEntry) bool { return entry.sid == tc.trustee }) {
+						t.Fatalf("precondition: DACL %q does not grant %s access", got, tc.trustee)
+					}
+				}
+				if verifyHandleDACL(handle, sid, true) == nil {
+					t.Errorf("verifyHandleDACL accepted %q for SID %s", got, sid)
+				}
+				if hasAppliedOwnerOnlyDACL(handle, sid) {
+					t.Errorf("hasAppliedOwnerOnlyDACL accepted %q for SID %s", got, sid)
+				}
+			})
+		}
 	}
 }
 

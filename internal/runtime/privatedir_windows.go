@@ -628,7 +628,11 @@ func hasAppliedOwnerOnlyDACL(handle syscall.Handle, sid string) bool {
 	if err != nil {
 		return false
 	}
-	return got == "D:PAI"+ownerOnlyDACL(sid, true)[len("D:P"):]
+	want, err := writtenOwnerOnlyDACL(sid, true)
+	if err != nil {
+		return false
+	}
+	return got == "D:PAI"+want[len("D:P"):] && verifyHandleTrustee(handle, sid) == nil
 }
 
 func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) error {
@@ -636,12 +640,42 @@ func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) error {
 	if err != nil {
 		return err
 	}
-	want := ownerOnlyDACL(sid, directory)
+	want, err := writtenOwnerOnlyDACL(sid, directory)
+	if err != nil {
+		return err
+	}
 	autoInherited := "D:PAI" + want[len("D:P"):]
 	if got != want && got != autoInherited {
 		return fmt.Errorf("DACL is %q, want %q or %q", got, want, autoInherited)
 	}
+	return verifyHandleTrustee(handle, sid)
+}
+
+// verifyHandleTrustee checks that the one entry of an owner-only DACL names
+// sid. The DACL's text alone does not say so when Windows writes an alias in
+// place of the SID, so the SID is read from the entry itself.
+func verifyHandleTrustee(handle syscall.Handle, sid string) error {
+	security, err := readHandleSecurity(handle)
+	if err != nil {
+		return err
+	}
+	if len(security.allows) != 1 || security.allows[0].sid != sid {
+		return fmt.Errorf("DACL grants access to %+v, want only SID %s", security.allows, sid)
+	}
 	return nil
+}
+
+// writtenOwnerOnlyDACL returns the owner-only DACL for sid in the form Windows
+// writes it. Windows shortens some accounts to an alias (the built-in
+// Administrator becomes LA), so text read from a handle has to be compared with
+// this form and not with the text the descriptor was built from.
+func writtenOwnerOnlyDACL(sid string, directory bool) (string, error) {
+	securityDescriptor, err := ownerOnlySecurityDescriptor(sid, directory)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.LocalFree(syscall.Handle(securityDescriptor)) //nolint:errcheck
+	return daclString(securityDescriptor)
 }
 
 func handleDACLString(handle syscall.Handle) (string, error) {
@@ -650,7 +684,11 @@ func handleDACLString(handle syscall.Handle) (string, error) {
 		return "", err
 	}
 	defer syscall.LocalFree(syscall.Handle(securityDescriptor)) //nolint:errcheck
+	return daclString(securityDescriptor)
+}
 
+// daclString writes the DACL of a security descriptor as SDDL.
+func daclString(securityDescriptor uintptr) (string, error) {
 	var raw *uint16
 	r1, _, e1 := procConvertSecurityDescriptorToStringSecurityDescriptorW.Call(
 		securityDescriptor,
