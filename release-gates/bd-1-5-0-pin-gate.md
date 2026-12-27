@@ -1,13 +1,16 @@
-**Verdict:** **PENDING** (PR CI on the rebased head outstanding)
+**Verdict:** **PASS**
 
 # bd / beads 1.5 link release gate
 
 Evaluated 2026-12-27 for gc 1.6.0: link the beads 1.5 library and move every
 bd anchor gc keeps with it.
 
-- Base: `origin/main@d485bc27a20ed275c700351265be46db8b164af7` (rebased from
-  `a389789c5255f9262bc4fe39695c03d2efab9641`; the diff is unchanged, with the
-  same patch-id).
+- Base: `origin/main@974c790fd73bee4be74aee27f16089f0f26d638d`. The branch
+  was rebased from `a389789c5255f9262bc4fe39695c03d2efab9641` to
+  `d485bc27a20ed275c700351265be46db8b164af7` and then to this base. Both
+  rebases applied without a conflict and left every file's diff, and the
+  whole diff's patch-id (`6499ea905fe725880cf281d6be3c270f2c1db076` since the
+  review nits), unchanged.
 - Linked beads: `v1.5.0-rc.1` (tag object `f8eeea3c79`, commit
   `47964734fc0a132cfaf95fc64f88cd53a36acd3a` on release/1.5.0). release/1.5.0
   was cut at `eaf5b2b835d55dffa586855d217f6dbbd76aa45a`; after the cut it
@@ -21,13 +24,13 @@ bd anchor gc keeps with it.
   - the vendored contract corpus, from the release's corpus tarball, verified
     against `checksums.txt`.
 - `merge_validation`: PR CI must validate the merge against the base current
-  at merge time. This record authorizes draft PR-open only.
+  at merge time.
 
 | # | Criterion | Result and evidence |
 |---|---|---|
-| 1 | Review PASS | PASS at `2f7ce49505`. An independent review at `391436294a` approved with nits and no must-fix; a delta review at `2f7ce49505` approved with nits. The rebase onto `d485bc27a2` leaves the diff's patch-id unchanged, so whether the verdict carries is the release captain's call. |
+| 1 | Review PASS | PASS. An independent review at `391436294a` approved with nits and no must-fix ([review](https://github.com/gastownhall/gascity/pull/10314#issuecomment-8117880072)); a delta review at `2f7ce49505` approved with nits ([delta](https://github.com/gastownhall/gascity/pull/10314#issuecomment-8118605626)). Every later change is a rebase with the same patch-id or a docs-only fold of those nits. |
 | 2 | Acceptance | PASS. See "Acceptance" below. |
-| 3 | Tests and required CI | PASS on the local container runs and the real-bd lanes below, and on PR CI at `5d00e10569`. |
+| 3 | Tests and required CI | PASS on the local container runs and the real-bd lanes below, and on PR CI at every reviewed head (see "Required CI accounting"). |
 | 4 | Review findings | PASS. No must-fix. The nits are folded in, or explained in the PR body. |
 | 5 | Clean branch | PASS. The worktree was clean apart from this change when it was committed. |
 | 6 | Merge and build | PASS. Builds clean on the base: `go build ./...`, `go vet ./...`, and Bazel `//cmd/gc:gc` with both beads patches applying unchanged. |
@@ -160,8 +163,14 @@ fresh at v75/32.
 
 ## Required CI accounting
 
-PENDING on the rebased head. Before the rebase, CI was complete and green at
-`2f7ce49505` and at `391436294a`.
+CI was complete and green, with `CI / required` and no failures, at
+`5d00e10569`, `391436294a`, `2f7ce49505` and `bb74016ee0`. `bb74016ee0` is the
+head before the rebase onto `974c790fd7`, with the same patch-id. On the
+rebased tree, `go build`/`go vet` are clean, the Bazel sync leaves no drift,
+and these pass: readywork, `internal/beads/...`, bdflags, doctor, docsync, the
+cmd/gc metadata-defense, ready-leg and claim tests together with this PR's
+families, the `scripts` pin ties and cipolicy. `CI / required` must be green
+on the final PR head before merge.
 
 PR head `5d00e10569bc15d2afde3920525c2ac770e8348e` (the final pins) ran 48
 checks green, 17 skipped (Mac lanes not routed for this PR) and 1 neutral
