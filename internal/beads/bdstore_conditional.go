@@ -460,6 +460,9 @@ func conditionalWriteBackoff(attempt int) time.Duration {
 // so a fenced assignee edit to another done status still carries --force, and
 // with it the close-policy waiver.
 func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error {
+	if err := refuseNonBdIDs("conditional update", id); err != nil {
+		return err
+	}
 	noteSessionKeysByID(s.Get, id, opts.Metadata)
 	if err := validateConditionalUpdateOpts(opts, false); err != nil {
 		return fmt.Errorf("conditional update %s: %w", id, err)
@@ -486,6 +489,9 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 // honesty guard: for a fenced write a precondition or gate result must surface,
 // not be masked by a status re-read.
 func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
+	if err := refuseNonBdIDs("conditional close", id); err != nil {
+		return err
+	}
 	if capable, _ := s.conditionalWritesCapable(); !capable {
 		return s.conditionalWriteUnsupported()
 	}
@@ -495,6 +501,9 @@ func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
 
 // DeleteIfMatch deletes id only if its revision still equals expectedRevision.
 func (s *BdStore) DeleteIfMatch(id string, expectedRevision int64) error {
+	if err := refuseNonBdIDs("conditional delete", id); err != nil {
+		return err
+	}
 	if capable, _ := s.conditionalWritesCapable(); !capable {
 		return s.conditionalWriteUnsupported()
 	}
@@ -610,6 +619,9 @@ func (s *BdStore) finalizeConditionalWrite(id, verb string, expectedRevision int
 // genuine value loss ((false,nil)) or a precondition — so consumers re-enter
 // level-triggered instead of stranding a reservation (DESIGN §8.4).
 func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
+	if err := refuseNonBdIDs("compare-and-set metadata", id); err != nil {
+		return false, err
+	}
 	if err := bdSplitSafeKeys(map[string]string{key: next}); err != nil {
 		return false, err
 	}

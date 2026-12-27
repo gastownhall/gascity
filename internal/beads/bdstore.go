@@ -1581,11 +1581,76 @@ func isBdNotFoundEnvelope(out []byte) bool {
 	return detail != "" && isBdBeadNotFound(errors.New(detail))
 }
 
+// ErrNotBeadID marks a BdStore answer for a string that cannot be a bead id
+// (isBdIDSelector), such as a rig-qualified session name, given without
+// running bd. It always comes wrapped with ErrNotFound, the answer bd 1.4 gave
+// for such a string: no bead has that id. A write refused with it wrote
+// nothing.
+var ErrNotBeadID = errors.New("not a bead id")
+
+// isBdIDSelector reports whether id can be handed to bd as a positional bead
+// id. A string holding '/' or '@' cannot be a bead id:
+//
+//   - bd mints <prefix>-<hash> ids, with ".N" for a child ("bd-a3f8e9",
+//     "bd-a3f8e9.1"). Its prefix grammar is [a-z][a-z0-9-]*, the hash is
+//     base36, and gc mints no ids of its own outside that shape. Neither
+//     character occurs in any of them.
+//   - The strings gc does ask Get about that hold them are names: rig-qualified
+//     session names and aliases ("rig/agent.name").
+//   - From bd 1.5, bd show reads a positional selector containing '/' as a BDP
+//     path id, never as a bd ID, and refuses it on a workspace not connected
+//     over BDP instead of answering "not found". It parses "ID@REV" as a
+//     revision pin and refuses a pinned read of a bd ID. bd 1.4 answered
+//     "not found" for both.
+//
+// So such a string never reaches bd as a positional id: a read answers it
+// ErrNotFound, which is what bd 1.4 answered, and a write refuses it with
+// ErrNotBeadID, which also wraps ErrNotFound, so a caller that handled bd
+// 1.4's not-found answer to the write handles the refusal the same way. The check is deliberately not a positive ID grammar, which
+// would have to track every id shape bd accepts (child ids, hyphenated
+// prefixes, explicit --id ids).
+func isBdIDSelector(id string) bool {
+	if strings.Contains(id, "/") {
+		return false
+	}
+	if strings.Contains(id, "@") {
+		return false
+	}
+	return true
+}
+
+// refuseNonBdIDs returns an ErrNotBeadID error naming the first of ids that
+// is not a bead id (isBdIDSelector), or nil. Every BdStore write that hands bd
+// an id positionally calls it before running bd.
+func refuseNonBdIDs(op string, ids ...string) error {
+	for _, id := range ids {
+		if !isBdIDSelector(id) {
+			return fmt.Errorf("%s: %q is %w: %w", op, id, ErrNotBeadID, ErrNotFound)
+		}
+	}
+	return nil
+}
+
+// bdIDSelectors returns the ids that are bead ids (isBdIDSelector), in order.
+// A batch read runs bd for these only and answers the rest as absent, without
+// asking bd about them.
+func bdIDSelectors(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if isBdIDSelector(id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // isExactIDQueryable reports whether id can travel verbatim as the quoted
 // value of an exact `id="<id>"` bd query clause. bd's query lexer copies a
-// quoted string through as is, so the clause carries the three forms Get is
-// asked about besides plain bead IDs: child bead IDs ("ga-abc.1"), slash
-// aliases ("rig/agent.name") and runtime session names ("rig--pack__agent").
+// quoted string through as is, so the clause carries the forms that reach bd
+// besides plain bead IDs: child bead IDs ("ga-abc.1") and runtime session
+// names ("rig--pack__agent"). Slash-qualified names ("rig/agent.name") never
+// get this far: Get answers them ErrNotFound without running bd
+// (isBdIDSelector).
 // The literal cannot carry a '"', which ends it, or a '\', which starts an
 // escape. The lexer also reads one byte at a time, so a non-ASCII byte would
 // come back re-encoded as a different ID. Such IDs are refused, along with
@@ -1835,7 +1900,16 @@ func effectiveStorageFlags(b Bead, storage StorageClass) (ephemeral bool, noHist
 func (s *BdStore) readsBySubprocess() bool { return true }
 
 // Get retrieves a bead by ID via bd show.
+//
+// A string that cannot be a bead id (isBdIDSelector), such as a rig-qualified
+// session name, is answered ErrNotFound without running bd. Session resolution
+// asks Get about such names before it falls back to name and alias lookup, and
+// it falls back only on ErrNotFound; bd 1.5's show would refuse the name as a
+// path id or revision pin instead.
 func (s *BdStore) Get(id string) (Bead, error) {
+	if !isBdIDSelector(id) {
+		return Bead{}, fmt.Errorf("getting bead %q: %w: %w", id, ErrNotBeadID, ErrNotFound)
+	}
 	// Read via the transient-retry wrapper so a Get that races a managed-Dolt
 	// restart (SIGKILL + port rebind) recovers instead of surfacing a one-shot
 	// "invalid connection"/"i/o timeout" transport error. The runner performs a
@@ -1858,8 +1932,9 @@ func (s *BdStore) Get(id string) (Bead, error) {
 		// ephemeral=true and id=<id> so Get succeeds for wisp-tier beads
 		// (e.g. auto-handoff mail created by gc handoff --auto). Only IDs
 		// that look like bead IDs are eligible: callers also pass through
-		// non-bead names (e.g. slash-qualified session recipients), which
-		// must not leak into a supplemental wisp query.
+		// non-bead names (e.g. runtime session names), which must not leak
+		// into a supplemental wisp query. Slash-qualified names were already
+		// answered above, without running bd.
 		if isWispQueryableID(id) {
 			wisps, queryErr := s.getEphemeralByID(id)
 			for _, b := range wisps {
@@ -2042,6 +2117,9 @@ func bdUpdateArgs(id string, opts UpdateOpts) []string {
 
 // Update modifies fields of an existing bead via bd update.
 func (s *BdStore) Update(id string, opts UpdateOpts) error {
+	if err := refuseNonBdIDs("updating bead", id); err != nil {
+		return err
+	}
 	noteSessionKeysByID(s.Get, id, opts.Metadata)
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return err
@@ -2087,6 +2165,9 @@ func (s *BdStore) Update(id string, opts UpdateOpts) error {
 // class is refused outright before bd runs (bdsql_relocation.go); a city that
 // relocated nothing cannot reach that branch.
 func (s *BdStore) ReleaseIfCurrent(id, expectedAssignee string) (bool, error) {
+	if err := refuseNonBdIDs("bd release-if-current", id); err != nil {
+		return false, err
+	}
 	// A bead this ledger does not hold would reach a false "not held" verdict:
 	// the verb resolves nothing and reports exactly that, and every caller reads
 	// it as "someone else holds it" and backs off. Worse, bd's resolver
@@ -2129,6 +2210,9 @@ func isBdSQLUnsupportedInEmbeddedMode(err error) bool {
 // from bd's own policy. The caller controls the claim actor through the
 // store's CommandRunner environment, typically BEADS_ACTOR.
 func (s *BdStore) Claim(id string) (Bead, bool, error) {
+	if err := refuseNonBdIDs("claiming bead", id); err != nil {
+		return Bead{}, false, err
+	}
 	out, err := s.runBDTransientWriteOutput("update", id, "--claim", "--json")
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -2207,6 +2291,9 @@ func parseBDMutationBead(op string, out []byte) (Bead, error) {
 func (s *BdStore) UpdateAll(ids []string, opts UpdateOpts) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
+	}
+	if err := refuseNonBdIDs("batch updating beads", ids...); err != nil {
+		return 0, err
 	}
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return 0, err
@@ -2310,6 +2397,9 @@ func beadSliceContains(items []Bead, id string) bool {
 
 // SetMetadata sets a key-value metadata pair on a bead via bd update.
 func (s *BdStore) SetMetadata(id, key, value string) error {
+	if err := refuseNonBdIDs("setting metadata", id); err != nil {
+		return err
+	}
 	if err := bdSplitSafeKeys(map[string]string{key: value}); err != nil {
 		return err
 	}
@@ -2329,6 +2419,9 @@ func (s *BdStore) SetMetadata(id, key, value string) error {
 // sequential bd update calls. Note: not truly atomic for external stores,
 // but each individual call is idempotent.
 func (s *BdStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if err := refuseNonBdIDs("setting metadata", id); err != nil {
+		return err
+	}
 	noteSessionKeysByID(s.Get, id, kvs)
 	if len(kvs) == 0 {
 		return nil
@@ -2430,6 +2523,10 @@ func newBdStoreTx(store *BdStore) *bdStoreTx {
 func (tx *bdStoreTx) item(id string) (*bdStoreTxItem, error) {
 	if item, ok := tx.items[id]; ok {
 		return item, nil
+	}
+	// Every staged write is replayed as a bd update or close of id.
+	if err := refuseNonBdIDs("bd store transaction", id); err != nil {
+		return nil, err
 	}
 	bead, err := tx.store.Get(id)
 	if err != nil {
@@ -2914,6 +3011,13 @@ func (s *BdStore) Ping() error {
 // back to per-id closes, the same shared reason is forwarded to every
 // fallback close.
 func (s *BdStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	// A batch holding an id that is not a bead id is refused whole, before
+	// any bd runs: CloseAll writes metadata on every id and then closes them,
+	// so closing the rest would leave a half-applied batch for what is a
+	// caller bug. The per-id fallback below refuses such an id too (close).
+	if err := refuseNonBdIDs("closing beads", ids...); err != nil {
+		return 0, err
+	}
 	for _, id := range ids {
 		noteSessionKeysByID(s.Get, id, metadata)
 	}
@@ -2956,6 +3060,8 @@ func (s *BdStore) setMetadataBatchAll(ids []string, kvs map[string]string) error
 	if len(ids) == 0 || len(kvs) == 0 {
 		return nil
 	}
+	// Its one caller, CloseAll, has already refused any id that is not a
+	// bead id (isBdIDSelector).
 	if err := bdSplitSafeKeys(kvs); err != nil {
 		return err
 	}
@@ -2990,6 +3096,9 @@ func (s *BdStore) setMetadataBatchAll(ids []string, kvs map[string]string) error
 func (s *BdStore) CloseAllWithReason(ids []string, reason string) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
+	}
+	if err := refuseNonBdIDs("closing beads", ids...); err != nil {
+		return 0, err
 	}
 	reason = strings.TrimSpace(reason)
 	err := s.runBDTransientWrite(bdCloseArgs(reason, ids...)...)
@@ -3051,6 +3160,11 @@ func bdCloseArgs(reason string, ids ...string) []string {
 }
 
 func (s *BdStore) close(id, reason string) error {
+	// Close, CloseWithReason, the staged Tx and CloseAll's per-id fallback all
+	// close through here, so the refusal guards each of them.
+	if err := refuseNonBdIDs("closing bead", id); err != nil {
+		return err
+	}
 	// Internal callers supply canonical full IDs; exact-ID guard lives at the
 	// CLI/API entry points (gcy-g4o).
 	err := s.runBDTransientWrite(bdCloseArgs(reason, id)...)
@@ -3079,6 +3193,9 @@ func (s *BdStore) close(id, reason string) error {
 
 // Reopen sets a closed bead's status to open via bd reopen.
 func (s *BdStore) Reopen(id string) error {
+	if err := refuseNonBdIDs("reopening bead", id); err != nil {
+		return err
+	}
 	// bd reopen clears its close_reason column but not metadata.close_reason,
 	// which Close forwards as --reason; clear it first (staleCloseReasonToClear)
 	// so a later close without a reason does not report the old one.
@@ -3099,6 +3216,9 @@ func (s *BdStore) Reopen(id string) error {
 
 // Delete permanently removes a bead from the store via bd delete.
 func (s *BdStore) Delete(id string) error {
+	if err := refuseNonBdIDs("deleting bead", id); err != nil {
+		return err
+	}
 	// Internal callers supply canonical full IDs; exact-ID guard lives at the
 	// CLI/API entry points (gcy-g4o).
 	err := s.runBDTransientWrite("delete", "--force", "--json", id)
@@ -3136,6 +3256,9 @@ const bdDeleteBatchChunk = 256
 // chunks, letting a caching layer reconcile exactly those instead of treating
 // the whole batch as untouched.
 func (s *BdStore) DeleteBatch(ids []string) error {
+	if err := refuseNonBdIDs("batch delete", ids...); err != nil {
+		return err
+	}
 	for start := 0; start < len(ids); start += bdDeleteBatchChunk {
 		end := start + bdDeleteBatchChunk
 		if end > len(ids) {
@@ -3999,7 +4122,9 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
 	// would read as absent at best, and at worst fail the whole lookup, and
 	// with it every Ready, on each read. A same-prefix target is looked up
-	// whatever it holds: bd accepts an explicit id with a ':'.
+	// whatever it holds: bd accepts an explicit id with a ':'. A target that
+	// cannot be a bead id at all (isBdIDSelector) gets the same treatment from
+	// blockerStatuses, which never hands it to bd show.
 	vetoes := func(dependentID string, d Dep) bool {
 		return IsReadyBlockingDependencyType(d.Type) && !BlockingTargetIsExternalLiteral(dependentID, d.DependsOnID)
 	}
@@ -4071,12 +4196,22 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 // gc.work_outcome=blocked veto open, so it fails the whole lookup instead.
 //
 // ids come from dependency rows that agents can write, so they follow "--":
-// one that begins with "-" must reach bd as an argument, not as a flag.
+// one that begins with "-" must reach bd as an argument, not as a flag. An id
+// that cannot be a bead id (isBdIDSelector) is not looked up at all: it names
+// no bead, so it is absent and vetoes nothing, the treatment
+// filterReadyByWorkOutcome gives a target bd files as external. bd 1.5's show
+// refuses a "/" selector mixed with bd IDs, so one such edge would otherwise
+// fail the whole lookup, and with it every Ready, on each read.
 func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map[string]string, err error) {
 	statusByID = make(map[string]string, len(ids))
 	workOutcomeByID = make(map[string]string, len(ids))
 	found := make(map[string]bool, len(ids))
 
+	// A blocker id that is not a bead id is absent and never asked about.
+	ids = bdIDSelectors(ids)
+	if len(ids) == 0 {
+		return statusByID, workOutcomeByID, nil
+	}
 	args := append([]string{"show", "--json", "--"}, ids...)
 	out, showErr := s.runBDTransientRead(args...)
 	switch {
@@ -4203,6 +4338,9 @@ func (s *BdStore) crossStoreDependencyError(issueID, dependsOnID string) error {
 
 // DepAdd records a dependency via bd dep add.
 func (s *BdStore) DepAdd(issueID, dependsOnID, depType string) error {
+	if err := refuseNonBdIDs("adding dep", depEndpointIDs(issueID, dependsOnID)...); err != nil {
+		return err
+	}
 	if depType == "parent-child" {
 		bead, err := s.Get(issueID)
 		if err == nil && bead.ParentID == dependsOnID {
@@ -4221,11 +4359,24 @@ func (s *BdStore) DepAdd(issueID, dependsOnID, depType string) error {
 
 // DepRemove removes a dependency via bd dep remove.
 func (s *BdStore) DepRemove(issueID, dependsOnID string) error {
+	if err := refuseNonBdIDs("removing dep", depEndpointIDs(issueID, dependsOnID)...); err != nil {
+		return err
+	}
 	err := s.runBDTransientWrite("dep", "remove", issueID, dependsOnID)
 	if err != nil {
 		return fmt.Errorf("removing dep %s→%s: %w", issueID, dependsOnID, err)
 	}
 	return nil
+}
+
+// depEndpointIDs returns the dependency endpoints bd dep add/remove resolves
+// as bead ids: issueID always, and dependsOnID unless it is an "external:"
+// reference, which bd stores as given.
+func depEndpointIDs(issueID, dependsOnID string) []string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(dependsOnID)), "external:") {
+		return []string{issueID}
+	}
+	return []string{issueID, dependsOnID}
 }
 
 // bdDepIssue is the JSON shape returned by bd dep list --json.
@@ -4237,6 +4388,11 @@ type bdDepIssue struct {
 
 // DepList returns dependencies via bd dep list --json.
 func (s *BdStore) DepList(id, direction string) ([]Dep, error) {
+	if !isBdIDSelector(id) {
+		// Not a bead id, so no bead and no edges: the answer below gives a
+		// bead bd does not find.
+		return nil, nil
+	}
 	args := []string{"dep", "list", id, "--json"}
 	if direction == "up" {
 		args = append(args, "--direction=up")
@@ -4304,6 +4460,10 @@ func (s *BdStore) DepList(id, direction string) ([]Dep, error) {
 func (s *BdStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	// An anchor that is not a bead id has no edges; bd is asked about the rest.
+	if ids = bdIDSelectors(ids); len(ids) == 0 {
+		return make(map[string][]Dep), nil
 	}
 	anchors := ids
 	if len(ids) == 1 {

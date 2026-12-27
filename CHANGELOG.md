@@ -1773,6 +1773,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step, `bd migrate schema` (with `--force` on a proxied workspace or where bd
   names it), and `gc doctor --check bd-schema` for the exact command.
 
+- **Session lookup by a rig-qualified name works again on a bead store that
+  runs bd as a subprocess, with bd 1.5.** bd 1.5's `bd show` reads a selector
+  holding `/` as a BDP path id, refused on a workspace not connected over BDP,
+  and `ID@REV` as a revision pin, refused for a bd ID, instead of answering
+  not found, so looking up a session by a name such as `rig/agent.name` failed
+  instead of falling back to its session name and alias (#10354). A string
+  holding `/` or `@` is never a bead id, and the subprocess-backed store no
+  longer hands one to bd as one: a read answers it not found, as bd 1.4 did,
+  without running bd, and a write (update, close, delete, dependency, metadata
+  and the conditional writes) refuses it as not a bead id, an error that also
+  reads as not found, as bd 1.4's answer did. A blocks edge to such a target
+  no longer fails the work-outcome check of the store's ready read. Cities on
+  gc's in-process store were unaffected.
+
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
   metadata filters answers a filtered ready read 501 (`unsupported`, naming the

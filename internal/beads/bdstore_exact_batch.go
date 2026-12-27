@@ -20,11 +20,17 @@ func (s *BdStore) GetExactBatch(ids []string) (found map[string]Bead, unresolved
 	if len(ids) == 0 {
 		return found, nil, nil
 	}
-	args := append([]string{"show", "--json"}, ids...)
+	// An id that cannot be a bead id is never handed to bd show
+	// (isBdIDSelector); it is unresolved, as a miss is.
+	selectors := bdIDSelectors(ids)
+	if len(selectors) == 0 {
+		return found, append([]string(nil), ids...), nil
+	}
+	args := append([]string{"show", "--json"}, selectors...)
 	out, runErr := s.runBDTransientRead(args...)
 	if runErr != nil {
 		if !isBdBeadNotFound(runErr) {
-			return nil, nil, fmt.Errorf("getting beads %v: %w", ids, runErr)
+			return nil, nil, fmt.Errorf("getting beads %v: %w", selectors, runErr)
 		}
 		return found, append([]string(nil), ids...), nil
 	}

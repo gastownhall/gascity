@@ -250,6 +250,9 @@ func (s *BdStore) TransferIfCurrent(id, fromAssignee, toAssignee string) (bool, 
 	if fromAssignee == "" || toAssignee == "" {
 		return false, fmt.Errorf("bd transfer-if-current %s: from and to assignees are required", id)
 	}
+	if err := refuseNonBdIDs("bd transfer-if-current", id); err != nil {
+		return false, err
+	}
 	if fromAssignee == toAssignee {
 		return true, nil
 	}
@@ -306,6 +309,9 @@ var _ AssignmentGuardedUpdater = (*BdStore)(nil)
 // first attempt may have committed, and a replay could release a same-assignee
 // reclaim that landed in between.
 func (s *BdStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts UpdateOpts) (bool, error) {
+	if err := refuseNonBdIDs("bd update-if-assignment", id); err != nil {
+		return false, err
+	}
 	if err := validateConditionalUpdateOpts(opts, false); err != nil {
 		return false, fmt.Errorf("bd update-if-assignment %s: %w", id, err)
 	}

@@ -76,6 +76,9 @@ var _ ChildrenBatchLister = (*BdStore)(nil)
 // answer them. The `bd show` rows carry the ParentID and CreatedAt a caller
 // orders by.
 func (s *BdStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, error) {
+	// A parent that is not a bead id has no children; bd is asked about the
+	// rest (isBdIDSelector).
+	parentIDs = bdIDSelectors(parentIDs)
 	if len(parentIDs) == 0 {
 		return nil, nil
 	}
