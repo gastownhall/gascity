@@ -315,15 +315,19 @@ const (
 	RootStoreRefMetadataKey          = "gc.root_store_ref"
 	RouteQuarantineMetadataKey       = "gc.route_recovery_quarantined"
 	RouteQuarantineReasonMetadataKey = "gc.route_recovery_quarantine_reason"
-	RoutedToMetadataKey              = "gc.routed_to"
-	RunTargetMetadataKey             = "gc.run_target"
-	RuntimeVarsMetadataKey           = "gc.graphv2_vars.v1"
-	ScopeKindMetadataKey             = "gc.scope_kind"
-	ScopeNameMetadataKey             = "gc.scope_name"
-	ScopeRefMetadataKey              = "gc.scope_ref"
-	ScopeRoleMetadataKey             = "gc.scope_role"
-	SessionAffinityMetadataKey       = "gc.session_affinity"
-	SessionIDMetadataKey             = "gc.session_id"
+	// RoutedAtMetadataKey records WHEN gc.routed_to was last stamped by a handoff,
+	// so a route-away release can require the route to have settled before it
+	// treats a live owning session as the stale source (sr-wz8.3).
+	RoutedAtMetadataKey        = "gc.routed_at"
+	RoutedToMetadataKey        = "gc.routed_to"
+	RunTargetMetadataKey       = "gc.run_target"
+	RuntimeVarsMetadataKey     = "gc.graphv2_vars.v1"
+	ScopeKindMetadataKey       = "gc.scope_kind"
+	ScopeNameMetadataKey       = "gc.scope_name"
+	ScopeRefMetadataKey        = "gc.scope_ref"
+	ScopeRoleMetadataKey       = "gc.scope_role"
+	SessionAffinityMetadataKey = "gc.session_affinity"
+	SessionIDMetadataKey       = "gc.session_id"
 	// StrandedMetadataKey ("true"), StrandedSessionMetadataKey (the closed
 	// session's bead ID) and StrandedAssigneeMetadataKey (the claim's assignee
 	// when it was kept) mark a claim a close kept because no lane serves it
@@ -472,6 +476,13 @@ const (
 // caller's environment, and nothing on the bead tells it apart from a
 // grant-verified one.
 const InitiatorMetadataKey = "gc.initiator"
+
+// LaunchRefusedMetadataKey says, on a work bead, why the last launch for it was
+// refused: an opt_* permission option no launch can honor, or one that changes
+// what the config wrote. The controller writes it together with HumanLabel, which
+// keeps the bead out of dispatch until somebody corrects the option and takes the
+// label off. It is a note for that person: nothing reads it to decide.
+const LaunchRefusedMetadataKey = "gc.launch_refused"
 
 // OwnerNamespaceMetadataKey is the creation stamp a rig with federation =
 // "rig" writes on every row created through its guarded store: the rig's
@@ -747,6 +758,7 @@ var KnownMetadataKeys = []string{
 	KindMetadataKey,
 	LabelRevisionMetadataKey,
 	LastFailureClassMetadataKey,
+	LaunchRefusedMetadataKey,
 	LastFinalizeErrorMetadataKey,
 	LeaseOwnerMetadataKey,
 	LogicalBeadIDMetadataKey,
@@ -788,6 +800,7 @@ var KnownMetadataKeys = []string{
 	RootStoreRefMetadataKey,
 	RouteQuarantineMetadataKey,
 	RouteQuarantineReasonMetadataKey,
+	RoutedAtMetadataKey,
 	RoutedToMetadataKey,
 	RunTargetMetadataKey,
 	RuntimeVarsMetadataKey,

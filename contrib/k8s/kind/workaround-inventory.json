@@ -143,10 +143,10 @@
       "id": "example-city",
       "source": "harness-marker",
       "stage": "city (init)",
-      "defect": "contrib/k8s/example-city.toml has no [providers.claude], an unknown isolation key and zero agents; gc init --file cannot be combined with --dolt-*",
-      "defect_on_main": "contrib/k8s/example-city.toml:28 (isolation), no agents wired; init flag exclusivity",
+      "defect": "gc init --file copies only city.toml, not the pack.toml and agents/ the example's root pack supplies, and cannot be combined with --dolt-*",
+      "defect_on_main": "gc init --file copies city.toml alone; init flag exclusivity (cmd/gc/cmd_init.go)",
       "owner_beads": [
-        "ga-4ccf48v7 (example keys + runnable agent; review ga-27y1srq7, not on main)",
+        "ga-4ccf48v7 (example keys + runnable agent; fixed by gastownhall/gascity#10055)",
         "ga-9wlr4xcu (deploy guide: documented init path)",
         "note: gc init --file excludes --dolt-* deliberately (cmd/gc/cmd_init.go:471-476); not a defect"
       ],

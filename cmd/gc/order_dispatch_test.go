@@ -438,6 +438,132 @@ description = "Do the cleanup."
 	}
 }
 
+const legacyPoolOrderFormula = `
+formula = "mol-legacy-cleanup"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Do legacy cleanup"
+description = "Do the cleanup."
+`
+
+const rootOnlyPoolOrderFormula = `
+formula = "root-only-cleanup"
+version = 1
+phase = "vapor"
+
+[[steps]]
+id = "work"
+title = "Do root-only cleanup"
+description = "Do the cleanup."
+`
+
+// dispatchPoolOrderForRouteVisibility dispatches one cooldown order for
+// formulaName (defined by formulaTOML) to a "dog" pool with the given session
+// floor, with [orders] strict_pool_route_visibility set to strict.
+func dispatchPoolOrderForRouteVisibility(t *testing.T, orderName, formulaName, formulaTOML string, minActive int, strict bool) (*beads.MemStore, *memRecorder, *bytes.Buffer) {
+	t.Helper()
+	formulaDir := t.TempDir()
+	writeFile(t, filepath.Join(formulaDir, formulaName+".toml"), formulaTOML)
+	store := beads.NewMemStore()
+	rec := &memRecorder{}
+	stderr := &bytes.Buffer{}
+	maxOne := 1
+
+	m := &memoryOrderDispatcher{
+		aa: []orders.Order{{
+			Name:         orderName,
+			Trigger:      "cooldown",
+			Interval:     "5m",
+			Formula:      formulaName,
+			Pool:         "dog",
+			FormulaLayer: formulaDir,
+		}},
+		storeFn: func(_ execStoreTarget) (beads.Store, error) {
+			return store, nil
+		},
+		execRun: shellExecRunner,
+		rec:     rec,
+		stderr:  stderr,
+		cfg: &config.City{
+			Orders: config.OrdersConfig{StrictPoolRouteVisibility: strict},
+			Agents: []config.Agent{{
+				Name:              "dog",
+				MinActiveSessions: &minActive,
+				MaxActiveSessions: &maxOne,
+			}},
+		},
+	}
+
+	m.dispatch(context.Background(), t.TempDir(), time.Now())
+	m.drain(context.Background())
+	return store, rec, stderr
+}
+
+func TestOrderDispatchPoolLegacyFormulaFailsFastWhenStrictScaleFromZeroRootIsNotReadyVisible(t *testing.T) {
+	store, rec, _ := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 0, true)
+
+	if !rec.hasType(events.OrderFailed) {
+		t.Fatal("missing order.failed event for scale-from-zero pool route visibility failure")
+	}
+	all := trackingBeads(t, store, "order-run:legacy-cleanup")
+	if len(all) != 1 {
+		t.Fatalf("tracking beads with order-run label = %d, want 1", len(all))
+	}
+	if !strings.HasPrefix(all[0].Title, "order:") {
+		t.Fatalf("created bead title = %q, want only the tracking bead", all[0].Title)
+	}
+	if !containsString(all[0].Labels, "wisp-failed") {
+		t.Fatalf("tracking bead labels = %v, want wisp-failed marker", all[0].Labels)
+	}
+}
+
+func TestOrderDispatchPoolLegacyFormulaOnlyWarnsForScaleFromZeroPoolByDefault(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 0, false)
+
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event without strict_pool_route_visibility")
+	}
+	if !strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:legacy-cleanup")
+	if work.Type != "molecule" {
+		t.Fatalf("legacy root Type = %q, want molecule", work.Type)
+	}
+}
+
+func TestOrderDispatchPoolLegacyFormulaStillWarnsWhenStrictFloorPoolRootIsNotReadyVisible(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 1, true)
+
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event for floor pool route visibility warning")
+	}
+	if !strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:legacy-cleanup")
+	if work.Type != "molecule" {
+		t.Fatalf("legacy root Type = %q, want molecule", work.Type)
+	}
+}
+
+func TestOrderDispatchPoolRootOnlyFormulaDoesNotWarnOrFailForStrictScaleFromZeroPool(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "root-only-cleanup", "root-only-cleanup", rootOnlyPoolOrderFormula, 0, true)
+
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event for Ready-visible formula")
+	}
+	if strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want no pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:root-only-cleanup")
+	if work.Type != "task" {
+		t.Fatalf("root-only wisp Type = %q, want task", work.Type)
+	}
+}
+
 func TestOrderDispatchPrefersCityShadowForPool(t *testing.T) {
 	store := beads.NewMemStore()
 
@@ -7749,20 +7875,23 @@ func slicesContain(values []string, want string) bool {
 
 func orderDispatchTestEnv(t *testing.T, envCh <-chan []string) map[string]string {
 	t.Helper()
-	select {
-	case entries := <-envCh:
-		env := map[string]string{}
-		for _, entry := range entries {
-			key, value, ok := strings.Cut(entry, "=")
-			if ok {
-				env[key] = value
-			}
+	var entries []string
+	awaitCond(t, func() bool {
+		select {
+		case entries = <-envCh:
+			return true
+		default:
+			return false
 		}
-		return env
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for order exec env")
+	}, "order exec env")
+	env := map[string]string{}
+	for _, entry := range entries {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[key] = value
+		}
 	}
-	return nil
+	return env
 }
 
 // --- rig-scoped dispatch tests ---
@@ -8513,11 +8642,7 @@ func TestOrderDispatchConditionUsesScopedEnv(t *testing.T) {
 
 	ad.dispatch(context.Background(), cityDir, time.Now())
 
-	select {
-	case <-ran:
-	case <-time.After(2 * time.Second):
-		t.Fatal("condition order did not dispatch with scoped cwd/env")
-	}
+	awaitClose(t, ran, "condition order dispatching with scoped cwd/env")
 }
 
 func TestOrderDispatchSkipsRigCooldownWhenLegacyOpenWorkReadFails(t *testing.T) {
@@ -10232,11 +10357,7 @@ func TestOrderDispatcherDrainWaitsForInFlightDispatch(t *testing.T) {
 
 	close(release)
 
-	select {
-	case <-drainDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("drain did not return after in-flight dispatch released")
-	}
+	awaitClose(t, drainDone, "drain returning after in-flight dispatch released")
 
 	all := trackingBeads(t, store, "order-run:drain-test")
 	hasExec := false
@@ -11029,6 +11150,9 @@ func TestOrderDispatchCancelsConditionCheckOnContextCancel(t *testing.T) {
 
 	select {
 	case <-done:
+	// Latency assertion, not a generic hang guard: asserts prompt return well
+	// under the documented 30s check_timeout constant. hangBudget would be the
+	// wrong tool — it could mask a real cancellation-promptness regression.
 	case <-time.After(20 * time.Second):
 		t.Fatal("dispatch did not return within 20s of ctx cancel; want prompt return well under the 30s check_timeout")
 	}
@@ -11647,11 +11771,7 @@ func TestRunDispatchGuardedRecoversPanic(t *testing.T) {
 		m.runDispatchGuarded(context.Background(), beads.NewMemStore(), execStoreTarget{}, order, "/city", "track-x", nil, nil)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("runDispatchGuarded did not return — a dispatch-goroutine panic was not recovered")
-	}
+	awaitClose(t, done, "runDispatchGuarded returning after a recovered panic")
 	if !strings.Contains(logs.String(), "panic") {
 		t.Errorf("expected the recovered panic to be logged, got %q", logs.String())
 	}
