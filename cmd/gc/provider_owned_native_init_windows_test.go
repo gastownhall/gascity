@@ -104,6 +104,7 @@ func TestNativeBdProviderInitRunsTheScriptsBdInit(t *testing.T) {
 			requireCallDir(t, call, scope)
 			requireCallEnv(t, call, "BEADS_DIR", filepath.Join(scope, ".beads"))
 			requireCallEnv(t, call, "GC_BEADS_PROVIDER_INIT", "1")
+			requireCallEnv(t, call, "BD_NO_REMOTE_ADOPT", "1")
 			if tt.proxied {
 				requireCallEnv(t, call, "BEADS_DOLT_PROXIED_SERVER", "1")
 			} else {

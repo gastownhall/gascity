@@ -221,7 +221,7 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 			scope, city, capture := t.TempDir(), t.TempDir(), t.TempDir()
 			bdSource := "#!/bin/sh\nset -eu\nscope=''\nfor arg in \"$@\"; do scope=\"$arg\"; done\n"
 			// The init child's view of the keys nativeBdInitRunEnv decides.
-			initKeys := []string{"BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER", "GC_BEADS_PROVIDER_INIT"}
+			initKeys := []string{"BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER", "GC_BEADS_PROVIDER_INIT", "BD_NO_REMOTE_ADOPT"}
 			for i, key := range initKeys {
 				bdSource += "printf '%s' \"${" + key + "-<unset>}\" > " + shellSingleQuote(filepath.Join(capture, "init-"+strconv.Itoa(i))) + "\n"
 			}
@@ -235,7 +235,7 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 			bd := writeNamedTestScript(t, "bd", bdSource)
 			argvPath := filepath.Join(capture, "argv")
 			gcSource := "#!/bin/sh\nset -eu\nprintf '%s\\000' \"$@\" > " + shellSingleQuote(argvPath) + "\n"
-			keys := []string{"GC_CITY_PATH", "GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "BEADS_DOLT_SERVER_SOCKET", "BEADS_DIR", "BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER", "GC_BEADS_PROVIDER_INIT", "FAKE_IDENTITY_PASSTHROUGH"}
+			keys := []string{"GC_CITY_PATH", "GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "BEADS_DOLT_SERVER_SOCKET", "BEADS_DIR", "BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER", "GC_BEADS_PROVIDER_INIT", "FAKE_IDENTITY_PASSTHROUGH", "BD_NO_REMOTE_ADOPT"}
 			for i, key := range keys {
 				gcSource += "printf '%s' \"${" + key + "-<unset>}\" > " + shellSingleQuote(filepath.Join(capture, strconv.Itoa(i))) + "\n"
 			}
@@ -243,7 +243,7 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 			if row.noGC {
 				gcBin = ""
 			}
-			values := map[string]string{"GC_BEADS_TRANSPORT": row.transport, "GC_BEADS_TARGET": row.target, "GC_BEADS_PROXIED_IDLE_TIMEOUT": "45s", "GC_DOLT_HOST": "::1", "GC_DOLT_PORT": "3310", "GC_DOLT_USER": row.user, "BEADS_DOLT_SERVER_SOCKET": row.socket, "GC_BEADS_PROXY_EXTERNAL_HOST": "upstream.example", "GC_BEADS_PROXY_EXTERNAL_PORT": "3311", "GC_BIN": gcBin, "BEADS_DIR": filepath.Join(city, "original-beads"), "BEADS_DOLT_SHARED_SERVER": "1", "BD_DOLT_SHARED_SERVER": "true", "FAKE_IDENTITY_PASSTHROUGH": "retain-me"}
+			values := map[string]string{"GC_BEADS_TRANSPORT": row.transport, "GC_BEADS_TARGET": row.target, "GC_BEADS_PROXIED_IDLE_TIMEOUT": "45s", "GC_DOLT_HOST": "::1", "GC_DOLT_PORT": "3310", "GC_DOLT_USER": row.user, "BEADS_DOLT_SERVER_SOCKET": row.socket, "GC_BEADS_PROXY_EXTERNAL_HOST": "upstream.example", "GC_BEADS_PROXY_EXTERNAL_PORT": "3311", "GC_BIN": gcBin, "BEADS_DIR": filepath.Join(city, "original-beads"), "BEADS_DOLT_SHARED_SERVER": "1", "BD_DOLT_SHARED_SERVER": "true", "FAKE_IDENTITY_PASSTHROUGH": "retain-me", "BD_NO_REMOTE_ADOPT": "0"}
 			env := nativeInitEnvironment(t, city, scope, bd, values)
 			out, err := runProviderOwnedScriptOp(t, env, "init", scope, "fe", "fixture_db")
 			if err != nil {
@@ -259,6 +259,12 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 				if got != want {
 					t.Errorf("init environment %s=%q; script=%q", key, got, want)
 				}
+			}
+			// Parity alone would pass if both forgot it: bd init must opt out of
+			// adopting git origin's Dolt history over the op's inherited "0",
+			// while the identity step below keeps the op's own value.
+			if got := nativeInitRead(t, filepath.Join(capture, "init-"+strconv.Itoa(slices.Index(initKeys, "BD_NO_REMOTE_ADOPT")))); got != "1" {
+				t.Errorf("script bd init saw BD_NO_REMOTE_ADOPT=%q, want 1", got)
 			}
 			database := ""
 			if row.metadata == "db" {
@@ -309,6 +315,9 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 	}
 }
 
+// TestNativeBdInitRunEnvPinsProxiedInit pins the init run's own environment:
+// the shared-server pin for a proxied init only, and BD_NO_REMOTE_ADOPT=1 for
+// every init, replacing whatever value the op inherited.
 func TestNativeBdInitRunEnvPinsProxiedInit(t *testing.T) {
 	for _, row := range []struct {
 		name, transport, target  string
@@ -324,13 +333,25 @@ func TestNativeBdInitRunEnvPinsProxiedInit(t *testing.T) {
 				"GC_BEADS_TARGET=" + row.target,
 				"BEADS_DOLT_SHARED_SERVER=1",
 				"BD_DOLT_SHARED_SERVER=true",
+				"BD_NO_REMOTE_ADOPT=0",
 				"FAKE_PASSTHROUGH=retain-me",
 				"PATH=/usr/bin",
 			}
 			input := slices.Clone(env)
-			got := nativeInitEnvMap(nativeBdInitRunEnv(env))
+			child := nativeBdInitRunEnv(env)
+			got := nativeInitEnvMap(child)
 			if !slices.Equal(env, input) {
 				t.Errorf("input mutated: %q; was %q", env, input)
+			}
+			// One definition, so no Windows child can read the inherited 0.
+			adopt := 0
+			for _, entry := range child {
+				if key, _, _ := strings.Cut(entry, "="); strings.EqualFold(key, "BD_NO_REMOTE_ADOPT") {
+					adopt++
+				}
+			}
+			if adopt != 1 {
+				t.Errorf("init environment defines BD_NO_REMOTE_ADOPT %d times: %q", adopt, child)
 			}
 			want := map[string]string{
 				"GC_BEADS_TRANSPORT":       row.transport,
@@ -338,6 +359,7 @@ func TestNativeBdInitRunEnvPinsProxiedInit(t *testing.T) {
 				"BEADS_DOLT_SHARED_SERVER": row.wantShared,
 				"BD_DOLT_SHARED_SERVER":    row.wantBDShared,
 				"GC_BEADS_PROVIDER_INIT":   "1",
+				"BD_NO_REMOTE_ADOPT":       "1",
 				"FAKE_PASSTHROUGH":         "retain-me",
 				"PATH":                     "/usr/bin",
 			}

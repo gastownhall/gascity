@@ -1,0 +1,109 @@
+**Verdict:** **PENDING** (review, the v1.5.0-rc.1 switch and PR CI outstanding)
+
+# bd / beads 1.5 link release gate
+
+Evaluated 2026-12-27 for gc 1.6.0: link the beads 1.5 library and move every
+bd anchor gc keeps with it.
+
+- Base: `origin/main@a389789c5255f9262bc4fe39695c03d2efab9641`.
+- Linked beads: `v1.5.0-rc.1` (tag object `f8eeea3c79`, commit
+  `47964734fc0a132cfaf95fc64f88cd53a36acd3a` on release/1.5.0). release/1.5.0
+  was cut at `eaf5b2b835d55dffa586855d217f6dbbd76aa45a`; after the cut it
+  gained only a CI-only BUILD env pin (`ba38898b5934`) and the release-prep
+  commit (CHANGELOG, `cmd/bd/info.go`, version stamps) the tag points at.
+- Until v1.5.0-rc.1's release assets are published, `BD_VERSION`, the
+  workflows, the devcontainer note and the Bazel `bd_bin_*` archives stay on
+  the published v1.4.2.
+- `merge_validation`: PR CI must validate the merge against the base current
+  at merge time. This record authorizes draft PR-open only.
+
+| # | Criterion | Result and evidence |
+|---|---|---|
+| 1 | Review PASS | PENDING. |
+| 2 | Acceptance | PASS for the library link; the rc.1 release-asset pins are PENDING. See "Acceptance" below. |
+| 3 | Tests and required CI | Local container runs below. PR CI PENDING. `TestBdContractCellsRunTheDepsEnvPins` fails by design until the rc.1 archive exists. |
+| 4 | Review findings | PENDING. |
+| 5 | Clean branch | PASS. The worktree was clean apart from this change when it was committed. |
+| 6 | Merge and build | PASS. Builds clean on the base: `go build ./...`, `go vet ./...`, and Bazel `//cmd/gc:gc` with both beads patches applying unchanged. |
+| 7 | One theme | PASS. One dependency link and the changes it forces. The operator-facing consent notice, the BD_REMOTE scrub and the docs follow in stacked PRs. |
+
+## Acceptance
+
+- Pin: go.mod/go.sum (`v1.5.0-rc.1`), deps.env `BD_CURRENT_VERSION=v1.5.0-rc.1`
+  and `BD_CURRENT_REF`, the agent image's bd source (`BD_SOURCE_REF`,
+  `BD_SOURCE_SHA256`, `BD_BUILD`) and its security test, and the integration
+  suite's module literal.
+  - `go mod graph` lists gascity as the only requirer of beads. beads' go.mod
+    is byte-identical to v1.4.2's, so no other module moves.
+  - The link was first made as the pseudo-version of release/1.5.0's tip, and
+    moved to the tag once it existed; the code is the same commit.
+- `BD_PREV_VERSION` and the floor stay at v1.4.0. gc never migrates a store
+  across a beads series, so a bd 1.4.x store stays at v74/31. The native-store
+  preflight blocks a store behind the linked v75/32 and falls back to the
+  city's bd, and a bd 1.4.x keeps serving that store.
+- Bazel patches: `beads_pure.patch` and `beads_migrations.patch` apply
+  unchanged.
+  - Gazelle's generated root deps are identical at the new commit.
+  - Every file the drift filegroups name still exists.
+  - `embeddeddolt` is still imported only by `beads_cgo.go`.
+  - `embeddeddolt` drops out of `deps(@com_github_steveyegge_beads//:beads, 1)`
+    under `--@rules_go//go/config:pure`.
+- Ceiling: `bdSupportedMaxExclusive` is now 1.6.0, the linked series plus one
+  minor (`checkBDRangeCeiling`, with rows for the 1.5 tag, rc and
+  pseudo-version shapes).
+- Inventory: `internal/bdflags/inventory/bd-1.5.0.json(.gz)` is the unedited
+  output of `internal/bdflags/inventorygen/generate.sh` at the tag commit.
+  - It is identical, except for `version` and `provenance.commit`, to a dump
+    of the release-branch tip before the prep.
+  - It covers `bd auth status|token|login|logout`.
+  - It has no `bd remote` and no global `-R/--remote`.
+- The flag manifest gains `list --include-all-types`, `show --head`,
+  `ready --ttl` and `update --ttl`.
+- Split cities refuse bd 1.5's new `auth`, `bdp`, `call`, `pull`, `reflect`,
+  `asbuilt` and `stdlib` until vetted. `auth login` carries its own reason.
+- Schema cursors are 75/32, series "1.5", floor 75. The proxied lane's pinned
+  pair is the same constants. The ignored-lane sentinels are unchanged from
+  1.4.2.
+- `bd init`: every bd init gc spawns runs with `BD_NO_REMOTE_ADOPT=1`, and no
+  other bd command gets it. bd 1.4.x has no `--no-adopt` flag on init and
+  ignores the variable.
+- Consent: see "Real-bd lanes" for the fixtures checked.
+
+## Test evidence
+
+All runs are local and in containers: `golang:1.27.5-bookworm` with
+`libicu-dev`, `GOTOOLCHAIN=local`, `GOEXPERIMENT=nogreenteagc`. Bazel 9.3.1
+ran locally with no remote execution. The real bd 1.5 is a source build of the
+pinned commit (cgo, `gms_pure_go`, as the release builds it). bd 1.4.0, bd
+1.4.2 and Dolt 2.6.0 are the SHA-verified release archives.
+
+| Lane | Command (abridged) | Result |
+|---|---|---|
+| Build | `go build ./...`, `go vet ./...`, `GOOS=windows go vet ./cmd/gc` | PASS |
+| Unit | `go test -count=1` over `./internal/beads/...`, `./internal/bdflags/...`, `./internal/doctor/...`, `./internal/testenv/...`, `./internal/rollout/...`, `./cmd/genschema/...`, `./test/docsync/...` | PASS |
+| Unit | `go test -count=1 ./scripts/...` | PASS except `TestBdContractCellsRunTheDepsEnvPins` (by design, below) and seven go-test-observable timing tests that fail identically on the base in this image |
+| Unit | `go test ./cmd/gc` for the range, credential-method, supervisor, readiness, split allowlist, class-flip and inventory families (340 tests), and the `bd init` families | PASS |
+| Unit | `GC_FAST_UNIT=1 go test ./cmd/gc` (whole package) | PENDING |
+| bdflags integration | `go test -tags integration ./internal/bdflags` with the real bd 1.5 | PASS: `TestBdCommandInventoryCurrent` matches bd-1.5.0; `TestBdFlagManifestCurrent` and `TestBdTopLevelVerbsCurrent` pass |
+| Real bd init | `TestGcBeadsBdProviderOwnedRealInitDoesNotAdoptOriginDoltHistory`, bd 1.5 and Dolt 2.6.0, direct and proxied | PASS. With the opt-out removed, direct init exits 1 ("bd init refuses: git origin already has Dolt history") and proxied init wires origin as its Dolt remote. |
+| Guards | `make check-release-dist-ignore check-routed-test-rows check-split-topology-rows check-residency-boundary` | PASS |
+| Bazel sync | `bazel run //:gazelle` plus `tools/bazel/{repo_tree,hermetic_tags,integration_suite,darwin_check}.py` | no drift |
+| Bazel lint | `bazel build --keep_going --output_groups=nogo_fix //...` | PASS, 1533 targets |
+| Bazel format | `bazel test //:go_format_test` | PASS |
+| Bazel beads | `bazel build` of `@com_github_steveyegge_beads//:beads` (default and pure) and the five drift filegroups; `bazel build //cmd/gc:gc`; `bazel test //internal/beads/contract:contract_test --test_filter=TestMigrateJournalFileMatchesPinnedBeads` | PASS |
+| Bazel beads drift | `TestSchemaCursorsMatchPinnedBeads`, `TestSchemaCursorSeriesFloorMatchesPinnedSeries`, `TestIgnoredSentinelsMatchPinnedBeads` from the Bazel-built `beads_test` | PASS. They ran in an Ubuntu 24.04 container because the binary links the noble sysroot's ICU 74, which the bookworm image lacks. |
+
+`TestBdContractCellsRunTheDepsEnvPins` fails with "MODULE.bazel has no
+http_archive bd_bin_v1_5_0_rc_1 for bd v1.5.0-rc.1". The current cell needs
+the rc.1 release archive, which is pinned once v1.5.0-rc.1's assets are
+published.
+
+## Real-bd lanes
+
+PENDING: the conditional-release contract, the bd CLI contract cells (bd 1.5
+current, bd 1.4.0 prev), and the internal/beads, cmd/gc, test/integration and
+example integration suites against the real bd 1.5 and Dolt 2.6.0.
+
+## Required CI accounting
+
+Pending the PR's first CI run.

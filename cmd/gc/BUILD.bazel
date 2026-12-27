@@ -1254,6 +1254,7 @@ go_test(
         "bd_gc_binary_pin_test.go",
         "bd_gc_binary_windows_test.go",
         "bd_heartbeat_unleased_test.go",
+        "bd_init_no_remote_adopt_test.go",
         "bd_inventory_trust_round5_test.go",
         "bd_inventory_trust_test.go",
         "bd_metadata_file_pin_test.go",

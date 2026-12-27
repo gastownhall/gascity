@@ -728,9 +728,10 @@ func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 // predicate compares version strings only, never schema versions. A future
 // same-series pin move must re-prove the schema premise for its own pair.
 //
-// gascity's own pins do not currently produce that pairing (BD_VERSION and
-// BD_CURRENT_VERSION are both v1.4.2), so this widening is not load-bearing
-// for the current bump. It is kept so that an operator running a bd from
+// gascity's own pins do not currently produce that pairing (go.mod links the
+// commit BD_CURRENT_REF names, and BD_VERSION is a published release at or
+// below BD_CURRENT_VERSION), so this widening is not load-bearing for the
+// current bump. It is kept so that an operator running a bd from
 // elsewhere in a series whose schema identity has been checked is not refused
 // a native store for a skew that pair does not carry.
 //

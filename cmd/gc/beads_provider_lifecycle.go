@@ -2322,6 +2322,13 @@ func initDefaultRigBdStore(cityPath, dir, prefix, doltDatabase string) error {
 	}
 	env := map[string]string{
 		"BEADS_DIR": filepath.Join(dir, ".beads"),
+		// A gc store never adopts a Dolt remote derived from git origin, and a
+		// rig is often a clone of a project whose origin has Dolt history:
+		// bd 1.5 refuses that non-interactive init without consent. The
+		// variable, not --no-adopt, because bd 1.4.x init has no such flag
+		// and ignores the variable. Only this init gets it; bd dolt push and
+		// bd sync read it too.
+		"BD_NO_REMOTE_ADOPT": "1",
 	}
 	if err := pinBdGCEnvironment(env); err != nil {
 		return err
