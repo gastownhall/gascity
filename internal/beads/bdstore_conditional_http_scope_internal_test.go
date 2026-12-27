@@ -1,6 +1,7 @@
 package beads
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,5 +81,33 @@ func TestBdStoreStillProbesConditionalWritesOnADoltScope(t *testing.T) {
 		if calls != 4 {
 			t.Fatalf("scope %s: the probe ran %d subprocesses, want the four-verb probe", dir, calls)
 		}
+	}
+}
+
+// TestBdStoreConditionalVerbsSendNoFenceOnAnHTTPScope pins that a caller that
+// reaches the conditional verbs directly (beads.As, bypassing the seam) still
+// sends no revision-fenced bd command on an http scope: each verb refuses with
+// ErrConditionalWriteUnsupported before running anything.
+func TestBdStoreConditionalVerbsSendNoFenceOnAnHTTPScope(t *testing.T) {
+	var calls []string
+	s := NewBdStore(httpScopeDir(t, "http"), func(_, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return []byte("Flags:\n  --if-revision int   apply only at this revision\n"), nil
+	})
+	title := "renamed"
+	if err := s.UpdateIfMatch("gc-1", 3, UpdateOpts{Title: &title}); !errors.Is(err, ErrConditionalWriteUnsupported) {
+		t.Fatalf("UpdateIfMatch err = %v, want ErrConditionalWriteUnsupported", err)
+	}
+	if err := s.CloseIfMatch("gc-1", 3); !errors.Is(err, ErrConditionalWriteUnsupported) {
+		t.Fatalf("CloseIfMatch err = %v, want ErrConditionalWriteUnsupported", err)
+	}
+	if err := s.DeleteIfMatch("gc-1", 3); !errors.Is(err, ErrConditionalWriteUnsupported) {
+		t.Fatalf("DeleteIfMatch err = %v, want ErrConditionalWriteUnsupported", err)
+	}
+	if ok, err := s.CompareAndSetMetadataKey("gc-1", "k", "", "v"); ok || !errors.Is(err, ErrConditionalWriteUnsupported) {
+		t.Fatalf("CompareAndSetMetadataKey = (%v, %v), want (false, ErrConditionalWriteUnsupported)", ok, err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("bd calls = %q, want none: no probe and no fenced write on an http scope", calls)
 	}
 }
