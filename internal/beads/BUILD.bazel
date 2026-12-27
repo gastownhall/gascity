@@ -346,6 +346,9 @@ go_test(
         ["**"],
         exclude = ["BUILD.bazel"],
     ) + [
+        # deps.env names the linked series when go.mod pins a pseudo-version
+        # (schema_cursor_drift_test.go linkedBeadsRelease).
+        "//:deps.env",
         "//:go.mod",
         "@com_github_steveyegge_beads//internal/storage/issueops:drift_srcs",
         "@com_github_steveyegge_beads//internal/storage/schema:drift_srcs",
@@ -353,17 +356,19 @@ go_test(
         "@com_github_steveyegge_beads//internal/types:drift_srcs",
     ] + select({
         "//:gotags_integration": [
-            "@bd_bin_v1_4_2//:bd",
+            "@bd_bin_v1_5_0_rc_1//:bd",
             "@dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt",
         ],
         "//conditions:default": [],
     }),
     embed = [":beads"],
     # The integration build's tests run bd/dolt by name: GC_TEST_TOOL_PATHS puts
-    # the pinned binaries first on PATH (internal/testenv).
+    # the pinned binaries first on PATH (internal/testenv). GC_TEST_BD_BIN names
+    # the same current-cell bd for tests that take the binary by path.
     env = select({
         "//:gotags_integration": {
-            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_2//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
+            "GC_TEST_BD_BIN": "$(rootpath @bd_bin_v1_5_0_rc_1//:bd)",
+            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_5_0_rc_1//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
         },
         "//conditions:default": {},
     }),
@@ -478,18 +483,18 @@ go_variant_test(
 
 # The ReleaseIfCurrent CAS contract against a real bd
 # (`make test-bd-conditional-release-contract`): beads_test built with
-# -tags integration, with deps.env BD_CURRENT_REF's bd (the v1.4.2 tag,
-# @bd_bin_v1_4_2) first on PATH (GC_TEST_TOOL_PATHS, internal/testenv).
+# -tags integration, with deps.env BD_CURRENT_REF's bd (the v1.5.0-rc.1 tag,
+# @bd_bin_v1_5_0_rc_1) first on PATH (GC_TEST_TOOL_PATHS, internal/testenv).
 # GC_REQUIRE_BD_CONDITIONAL_RELEASE=1 turns the row's capability skip into a
 # failure. The integration-packages lane also runs the row (without that
 # switch); this target is the strict cell, and runs for fork PRs too.
 go_variant_test(
     name = "bd_conditional_release_contract_test",
     args = ["-test.run=^TestBdStoreReleaseIfCurrentAgainstRealBd$$"],
-    data = ["@bd_bin_v1_4_2//:bd"],
+    data = ["@bd_bin_v1_5_0_rc_1//:bd"],
     env = {
         "GC_REQUIRE_BD_CONDITIONAL_RELEASE": "1",
-        "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_2//:bd)",
+        "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_5_0_rc_1//:bd)",
     },
     gotags = ["integration"],
     test = ":beads_test",

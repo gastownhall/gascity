@@ -5123,6 +5123,34 @@ func TestMergeRuntimeEnvStripsInheritedBeadsBackend(t *testing.T) {
 	}
 }
 
+// TestBdPassthroughEnvForwardsInheritedNoRemoteAdopt pins what the k8s
+// controller's store bootstrap (contrib/session-scripts/gc-controller-k8s)
+// rests on: `BD_NO_REMOTE_ADOPT=1 gc bd init ...` reaches bd with the
+// variable. gc bd builds bd's environment as mergeRuntimeEnv(os.Environ(), its
+// projection) (bdCommandEnv), then sets PWD (workQueryEnvForDir) and, for a
+// close only, BEADS_ACTOR (ownClaimCloseEnv); none may drop or rewrite an
+// inherited BD_NO_REMOTE_ADOPT.
+func TestBdPassthroughEnvForwardsInheritedNoRemoteAdopt(t *testing.T) {
+	for _, value := range []string{"1", "0"} {
+		env := mergeRuntimeEnv([]string{"PATH=/usr/bin", "BD_NO_REMOTE_ADOPT=" + value}, map[string]string{
+			"BEADS_DIR":      "/city/.beads",
+			"GC_STORE_ROOT":  "/city",
+			"BD_EXPORT_AUTO": "false",
+		})
+		env = workQueryEnvForDir(env, "/city")
+		env = ownClaimCloseEnv(env, []string{"init", "-p", "gc", "--skip-hooks"}, nil, func(string) string { return "" })
+		var got []string
+		for _, entry := range env {
+			if strings.HasPrefix(entry, "BD_NO_REMOTE_ADOPT=") {
+				got = append(got, entry)
+			}
+		}
+		if len(got) != 1 || got[0] != "BD_NO_REMOTE_ADOPT="+value {
+			t.Errorf("gc bd child env carries %q, want exactly BD_NO_REMOTE_ADOPT=%s", got, value)
+		}
+	}
+}
+
 func projectedKeyStripped(key string) bool {
 	out := mergeRuntimeEnv([]string{key + "=PARENT"}, nil)
 	for _, entry := range out {

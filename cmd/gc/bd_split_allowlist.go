@@ -202,6 +202,8 @@ var bdSplitRefusedAliases = map[string]string{
 	"formula primitives": "an alias of formula schema, which is not allowlisted",
 	"backup add":         "an alias of backup init; use backup init",
 	"backup rm":          "an alias of backup remove, which is not allowlisted",
+	"bdp show":           "an alias of bdp get, which is refused",
+	"bdp patch":          "an alias of bdp update, which is refused",
 }
 
 // bdSplitRefusal is the decision for a command path that is not allowlisted.
@@ -313,6 +315,26 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	// bead the binding holds bd would answer from the work store. It fails
 	// closed until it is vetted.
 	"versions": {"not vetted on split cities yet", bdSplitAltRequest},
+
+	// bd 1.5.0's credential verbs for an HTTP server (bd serve, a hosted
+	// beads service). They read no bead store; they fail closed until vetted.
+	// auth login is refused with its own reason: for a credentials-file
+	// section with method = helper, bd runs the helper in its foreground
+	// process group with the terminal and no timeout, so a gc bd run inside
+	// an agent session would wait on a prompt (a device code, a browser)
+	// nobody answers.
+	"auth":       {"HTTP server credential administration is not vetted on split cities yet", bdSplitAltRequest},
+	"auth login": {"for a method = helper section bd runs the credential helper in the foreground with the terminal and no timeout, so it can wait on a prompt (a device code, a browser) that no agent session answers", bdSplitAltRequest},
+
+	// bd 1.5.0's experimental BDP client verbs. They talk to the BDP service
+	// the workspace is connected to (bd connect), never to a local store, and
+	// gc routes none of that service's reads or writes.
+	"bdp":     {"it runs BDP primitives against a BDP service gc does not route; its create, put, update and delete write there unjudged", bdSplitAltRequest},
+	"call":    {"it calls any operation of the connected BDP service, which gc does not route, so gc cannot judge what it writes", bdSplitAltRequest},
+	"pull":    {"it streams the connected BDP service's events, which gc does not route; not vetted", bdSplitAltRequest},
+	"reflect": {"it lists what the connected BDP service offers, which gc does not route; not vetted", bdSplitAltRequest},
+	"asbuilt": {"it runs the connected BDP service's own command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+	"stdlib":  {"it runs the BDP standard library's command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
 }
 
 // bdSplitRedirectFlags are the flags, on any command, that point bd at a

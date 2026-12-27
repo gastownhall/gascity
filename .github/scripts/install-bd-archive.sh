@@ -61,6 +61,10 @@ case "${version}:${platform_tuple}" in
   v1.4.0:linux_arm64) expected_sha="aeeb3adf3bec5d6d85a682d6e45db42f674d0f874e4dd17b8cc75047dd233ad0" ;;
   v1.4.0:darwin_arm64) expected_sha="2bb68c65ba44767c92c8958ad75faab36b0586da00825430c7fb0af252720039" ;;
   v1.4.0:darwin_amd64) expected_sha="bbf73cc13c9c40ab5a298c47ad61166e36855b331689021ff25a10d4b22944d5" ;;
+  v1.5.0-rc.1:linux_amd64) expected_sha="d112e7e7fbe6b1663182f0c99bbe9327336520bbbcaac2831d6ddff779b021d6" ;;
+  v1.5.0-rc.1:linux_arm64) expected_sha="9466a3b9b0f28c662e44201bc623edc3ca3169bb6c38514a398131dd0f6f0fdc" ;;
+  v1.5.0-rc.1:darwin_arm64) expected_sha="4070d8ea6b4b488f80f2040b577f0ce4c904699cf98bbb7eda3d757a11608537" ;;
+  v1.5.0-rc.1:darwin_amd64) expected_sha="f0e8bfde6dd14486c5532d3b3afac3783217b3217662fa751962b910dba1b937" ;;
   v1.4.2:linux_amd64) expected_sha="14b7d8edd3c45a1799f45bdfdfcf1a57dd85a83ec05432d9bcc8f4eb434d676b" ;;
   v1.4.2:linux_arm64) expected_sha="984bb87255cba294343b22cc2e783531edf2e08842a1eb4b5568313dd80f3318" ;;
   v1.4.2:darwin_arm64) expected_sha="78456b1e8db1f77033b36237adcb77212c68882d57148eae7d530af0758e7673" ;;

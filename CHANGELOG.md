@@ -97,37 +97,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the permission options of its last launch too, where it used to come
   back without them.
 
-- **gc links beads v1.4.2, and CI, the k8s agent image and the pinned
-  installer move to bd v1.4.2.** The linked library's schema is v74/31 (main
-  and ignored migration lanes), up from v66/26. A store a bd 1.3.x created or
-  last migrated stays at v66 until an operator runs `bd migrate schema` with
-  bd 1.4 (one-way; back up first with the bd you have now, since bd 1.4
-  refuses `bd export` and `bd backup` on an unmigrated store). gc does not
-  migrate it: the library refuses to open a behind store unless
-  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is set in gc's own
-  environment, so do not export either where gc runs. The library also
-  refuses a server-mode open of any `dolt sql-server` older than 2.6.0,
-  including external servers gc does not manage: upgrade such a server to
-  Dolt 2.6.0 or newer and restart it. A gc-managed server started by an older
-  Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also runs bd 1.4.0, 1.4.1 and 1.4.2, and refuses bd 1.4's new
-  `versions` command and 1.4.1's new `dolt secure-root` there until they are
-  vetted. bd 1.4.1 and later set a Dolt root password on each proxied-server
-  workspace they create, and a bd older than 1.4.1 cannot open such a
-  workspace; an existing one keeps its passwordless root.
+- **gc links the beads 1.5 library (release/1.5.0, v1.5.0-rc.1), and CI,
+  the k8s agent image and the pinned installer move to bd v1.5.0-rc.1.** The
+  linked library's schema is v75/32 (main and ignored migration lanes), up
+  from v74/31 for beads 1.4 and v66/26 for the beads 1.3 library gc 1.5.x
+  linked. Beads 1.5's new migrations (main 0075 and ignored 0032) add no
+  table or column: they record, then run, a one-time recompute of
+  `is_blocked` (gastownhall/beads#7037). bd 1.5 never migrates an existing
+  store without explicit consent: on a store a bd 1.4.x or 1.3.x left behind,
+  a bd 1.5 write refuses until an operator consents with bd 1.5. Reads keep
+  working on server-mode and proxied stores while the store has every column
+  bd reads; an embedded store refuses reads too. What bd prints depends on the
+  store: an embedded store says bd "no longer migrates a database without
+  explicit consent", while gc's server-mode and proxied stores print bd's
+  shared-server or remote-migrate gate. Upgrade every bd that shares a store
+  together, then consent once per store with `bd migrate schema`, or with
+  the form bd asks for: a proxied-server store, gc's default, needs
+  `bd migrate schema --force` with its clients stopped (`gc stop`, the
+  command, then `gc start`). That is one-way: back up first with the bd you
+  have now, and afterwards a bd 1.4.x refuses the store. See bd's
+  [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0-rc.1/docs/getting-started/upgrading.md#database-migrations)
+  and the [v1.5.0-rc.1 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0-rc.1/CHANGELOG.md#upgrade-notes)
+  for every consent form and for stores shared by several clients. gc does
+  not migrate such a store itself: a store a bd 1.4.x created stays at
+  v74/31, and gc's native store declines it and serves it through the city's
+  bd. The one consent gc's own store open can carry, under
+  `beads.allow_schema_behind_migrate`, never crosses a beads series. Do not
+  export `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` where gc runs. The
+  library also refuses a server-mode open of any `dolt sql-server` older than
+  2.6.0, including external servers gc does not manage: upgrade such a server
+  to Dolt 2.6.0 or newer and restart it. A gc-managed server started by an
+  older Dolt keeps running it until `gc stop` and `gc start`. A split city's
+  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.1 (a later 1.5
+  whose command tree differs is refused until gc pins it), and refuses there,
+  until they are vetted, bd 1.4's `versions`, 1.4.1's `dolt secure-root`, and bd 1.5's new
+  `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt` and `stdlib` commands
+  (`auth login` also because, for a credential helper, it waits on a terminal
+  prompt that no agent session answers). bd 1.4.1 and later set a Dolt root
+  password on each proxied-server workspace they create, and a bd older than
+  1.4.1 cannot open such a workspace; an existing one keeps its passwordless
+  root.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's
   `BD_ALLOW_MIGRATE`.** The opt-in now lets gc's own store migrate only a
   database already in the linked beads series (main schema cursor at or
-  above the series' first release, v74 for beads 1.4) and only while the
+  above the series' first release, v75 for beads 1.5) and only while the
   pinned bd is not of an older series; anything else fails the native-store
   preflight and stays on bd, with the `bd migrate schema` an operator runs.
   An opted-in scope on an external Dolt endpoint whose schema the preflight
   cannot read (a TLS or credential-command gateway) stays on bd as well,
   since the opt-in cannot be checked there; with the opt-in off, such a
   scope opens natively as before and the library's own migrate gate decides.
-  With beads 1.4 linked, the library migrates a store whenever
+  As with beads 1.4, the linked beads 1.5 library migrates a store whenever
   `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` is in gc's environment, so
   gc's direct store opens now always run with `BD_ALLOW_MIGRATE` unset, as
   they already did `BD_ALLOW_REMOTE_MIGRATE` outside the opt-in. As beads
@@ -163,18 +185,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database gc reports as current, and its own message names the schema it
   needs.
 
-- **gc init and gc start refuse a bd outside >= 1.4.0, < 1.5.0.** gc now
-  links the beads 1.4 library, so the supported bd is the 1.4 series: a bd
-  1.3.x cannot serve a store the 1.4 library migrated, and gc has not been
-  qualified against bd 1.5. The check judges the bd the city's stores run (its
+- **gc init and gc start refuse a bd outside >= 1.4.0, < 1.6.0; gc 1.6.0
+  needs bd 1.4.0 or newer and is tested with bd 1.5 (v1.5.0-rc.1).** gc now
+  links the beads 1.5 library, so the supported bd is the 1.5 series and the
+  1.4 series before it: a bd 1.3.x cannot serve a store a bd 1.4 migrated,
+  and gc has not been qualified against bd 1.6. Linking 1.5 does not raise
+  the floor: a store a bd 1.4.x created stays at v74/31, where bd 1.4.x keeps
+  serving it, until an operator migrates it with bd 1.5. Until then gc serves
+  that store through bd rather than its native store, so work that needs the
+  native store waits for the migration: on such a city every
+  `gc storage split` and `gc storage migrate --from-work` refuses, with
+  nothing written, until the city runs bd 1.5 and its work store is
+  migrated. The check judges the bd the city's stores run (its
   `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`), reads it once
   per run, and refuses with `bd (found v1.3.4; this gc supports bd >= 1.4.0
-  and < 1.5.0)` and the remedy: below the range, install a bd 1.4.x release,
-  backing up each store with the bd you have now first (after the upgrade
-  `gc start` and `gc doctor` list each store that needs `bd migrate schema`,
-  which is one-way); at or above it, install a bd 1.4.x release or a Gas City
-  release that supports bd 1.5. A prerelease counts as its release, and a bd
-  whose version is not a release version (`dev`) is allowed with a warning.
+  and < 1.6.0)` and the remedy: below the range, install
+  a bd 1.4.x or 1.5.x release, backing up each store with the bd you have now
+  first (after the upgrade `gc start` and `gc doctor` list each store that
+  needs `bd migrate schema`, which is one-way); at or above it, install a bd
+  1.4.x or 1.5.x release or a Gas City release that supports bd 1.6. A
+  prerelease counts as its release (`1.5.0-rc.1` is accepted, `1.6.0-rc.1`
+  is refused), and a bd whose version is not a release version (`dev`) is
+  allowed with a warning.
   The floor applies to every bd, bd-enterprise builds included (they report
   1.3.4 and are refused like any other bd below the range). The same range
   now also governs the supervisor's city start and `gc doctor`'s
@@ -182,6 +214,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal into a warning. A city with no bd provider never runs bd. The bd
   pack's `check-bd` doctor check and the minimum-supported bd
   (`BD_PREV_VERSION`) move to 1.4.0 with it.
+
+- **With bd 1.5, gc's own `bd init` never adopts a remote derived from
+  `git origin`.**
+  Given no remote, bd 1.5's `bd init` derives one from `git origin`, and when
+  that origin carries Dolt history (`refs/dolt/data`) it adopts it only with
+  consent: a run that cannot ask exits 1 (gastownhall/beads#8353). A rig is
+  often a clone of a project whose origin has Dolt history, so gc runs every
+  `bd init` it starts itself (the bd pack's scope init behind `gc init` and
+  `gc rig add`, the default rig store, and the k8s beads and controller
+  scripts) with `BD_NO_REMOTE_ADOPT=1`, and such a scope still gets a fresh
+  store. With bd 1.5 that store no longer gets `origin` wired as its Dolt
+  remote or written as `sync.remote`; add a remote yourself if you want one.
+  bd 1.4.x has no such check and ignores the variable, so it behaves as
+  before. A `bd init` you run yourself, or `gc bd init` on a single-store
+  city, follows bd 1.5's rule: at a terminal it asks, and elsewhere it needs
+  `--yes` to adopt, or `--no-adopt` or `BD_NO_REMOTE_ADOPT=1` to start fresh.
+  A split city's `gc bd init` refuses both flags, so set
+  `BD_NO_REMOTE_ADOPT=1` there to start fresh.
 
 - **New cities are born split.** `gc init` now writes a `[storage]` section
   that keeps work in the work ledger and puts the five infrastructure classes
