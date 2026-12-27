@@ -3584,7 +3584,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/beads_proxied_suspension_quiescence_test.go"
 resource = "fixed_sleep"
-calls = 2
+calls = 3
 tagged = true
 
 [[count]]
