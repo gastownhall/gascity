@@ -2,6 +2,7 @@ package beads
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 
 	beadslib "github.com/steveyegge/beads"
@@ -73,6 +74,10 @@ type nativeDegradations struct {
 	batchApply  atomic.Bool
 	casMetadata atomic.Bool
 	deleteOp    atomic.Bool
+	// refusals keeps, per capability token, the typed refusal that latched
+	// it, so an error built for a later call of the latched operation still
+	// classifies as that capability's refusal (latchedRefusal).
+	refusals sync.Map // capability token -> *beadslib.ErrUnsupported
 }
 
 // nativeCapabilityRefusal reports err as any typed *beadslib.ErrUnsupported
@@ -87,7 +92,10 @@ func nativeCapabilityRefusal(err error) (*beadslib.ErrUnsupported, bool) {
 
 // nativeCapabilityAbsent reports err as the backend refusing the operation
 // guarded by capability as not served: a typed *beadslib.ErrUnsupported
-// anywhere in its chain naming exactly that capability token.
+// anywhere in its chain naming exactly that capability token. It is exact on
+// purpose, unlike beads.IsCapabilityRefusal's prefix match: a refusal of
+// issues.batchApplyLarge on one large Store.Tx says nothing about the
+// single-item batch an assignee edit sends, and must not latch it off.
 func nativeCapabilityAbsent(capability string, err error) bool {
 	if err == nil {
 		return false
@@ -108,9 +116,27 @@ func (s *NativeDoltStore) noteCapabilityAbsent(capability, fallback string, err 
 	if flag == nil || !flag.CompareAndSwap(false, true) {
 		return true
 	}
+	if refusal, ok := nativeCapabilityRefusal(err); ok {
+		s.degraded.refusals.Store(capability, refusal)
+	}
 	s.listLogger().Warn("native bead store: the bead server does not serve an optional operation; degrading that operation only, the native transport stays on",
 		"prefix", s.idPrefix, "capability", capability, "fallback", fallback, "err", err)
 	return true
+}
+
+// latchedRefusal is the typed refusal an error for a latched operation wraps:
+// the one that latched capability, or, before it is recorded, one naming the
+// capability. A caller then classifies a latched call exactly as it does the
+// first refusal: errors.As a *beadslib.ErrUnsupported, or
+// beads.IsCapabilityRefusal(err, token), as molecule instantiation's rollback
+// does for issues.delete.
+func (s *NativeDoltStore) latchedRefusal(capability string) error {
+	if v, ok := s.degraded.refusals.Load(capability); ok {
+		if refusal, ok := v.(*beadslib.ErrUnsupported); ok && refusal != nil {
+			return refusal
+		}
+	}
+	return &beadslib.ErrUnsupported{Op: capability, Backend: "served", Capability: capability}
 }
 
 // capabilityDegraded reports a capability already latched off for this store.

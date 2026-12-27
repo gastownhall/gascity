@@ -417,6 +417,9 @@ func TestNativeDegradeCompareAndSetRefusesByName(t *testing.T) {
 		if swapped || !errors.Is(err, ErrConditionalWriteUnsupported) {
 			t.Fatalf("CAS call %d = %v, %v; want false, ErrConditionalWriteUnsupported", i+1, swapped, err)
 		}
+		if !IsCapabilityRefusal(err, nativeCapCASMetadata) {
+			t.Fatalf("CAS call %d = %v, want it classified as an issues.casMetadata capability refusal", i+1, err)
+		}
 	}
 	if got, _ := store.Get(b.ID); got.Metadata["owner"] != "" {
 		t.Errorf("owner = %q, want nothing written", got.Metadata["owner"])
@@ -440,12 +443,19 @@ func TestNativeDegradeDeleteRefusesByName(t *testing.T) {
 	b := mustCreateForDegrade(t, store, "bead")
 
 	for i := 0; i < 2; i++ {
-		if err := store.Delete(b.ID); !errors.Is(err, ErrDeleteUnsupported) {
+		err := store.Delete(b.ID)
+		if !errors.Is(err, ErrDeleteUnsupported) {
 			t.Fatalf("Delete call %d = %v, want ErrDeleteUnsupported", i+1, err)
 		}
+		// The latched call (i == 1) must still read as the capability's own
+		// refusal: molecule instantiation's rollback stops deleting on
+		// IsCapabilityRefusal(err, "issues.delete").
+		if !IsCapabilityRefusal(err, nativeCapDeleteIssues) {
+			t.Fatalf("Delete call %d = %v, want it classified as an issues.delete capability refusal", i+1, err)
+		}
 	}
-	if err := store.DeleteBatch([]string{b.ID}); !errors.Is(err, ErrDeleteUnsupported) {
-		t.Fatalf("DeleteBatch = %v, want ErrDeleteUnsupported", err)
+	if err := store.DeleteBatch([]string{b.ID}); !errors.Is(err, ErrDeleteUnsupported) || !IsCapabilityRefusal(err, nativeCapDeleteIssues) {
+		t.Fatalf("DeleteBatch = %v, want ErrDeleteUnsupported classified as an issues.delete capability refusal", err)
 	}
 	if _, err := store.Get(b.ID); err != nil {
 		t.Errorf("Get after refused deletes: %v, want the bead kept", err)

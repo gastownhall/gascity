@@ -92,7 +92,7 @@ func (s *NativeDoltStore) ApplyGuarded(ctx context.Context, b GuardedBatch) (Gua
 	defer cancel()
 
 	if s.capabilityDegraded(nativeCapBatchApply) {
-		return GuardedResult{}, fmt.Errorf("native Dolt store: %w: the server does not serve %s", ErrGuardedBatchUnsupported, nativeCapBatchApply)
+		return GuardedResult{}, fmt.Errorf("native Dolt store: %w: %w", ErrGuardedBatchUnsupported, s.latchedRefusal(nativeCapBatchApply))
 	}
 	applier, err := storage.BatchApplier()
 	if err != nil {

@@ -689,7 +689,7 @@ func (s *NativeDoltStore) CompareAndSetMetadataKey(id, key, expected, next strin
 		return false, err
 	}
 	if s.capabilityDegraded(nativeCapCASMetadata) {
-		return false, fmt.Errorf("bead %q: %w: the server does not serve %s", id, ErrConditionalWriteUnsupported, nativeCapCASMetadata)
+		return false, fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, s.latchedRefusal(nativeCapCASMetadata))
 	}
 	swapped, err := s.compareAndSetMetadataKeyViaRole(id, key, expected, next)
 	if s.noteCapabilityAbsent(nativeCapCASMetadata, "metadata compare-and-set refused (ErrConditionalWriteUnsupported)", err) {

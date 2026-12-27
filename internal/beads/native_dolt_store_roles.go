@@ -467,7 +467,7 @@ func (s *NativeDoltStore) deleteIDs(ids []string) error {
 	ctx, cancel := nativeDoltOperationContext(context.TODO())
 	defer cancel()
 	if s.capabilityDegraded(nativeCapDeleteIssues) {
-		return fmt.Errorf("%w: the server does not serve %s", ErrDeleteUnsupported, nativeCapDeleteIssues)
+		return fmt.Errorf("%w: %w", ErrDeleteUnsupported, s.latchedRefusal(nativeCapDeleteIssues))
 	}
 	deleter, err := storage.Deleter()
 	if err != nil {
