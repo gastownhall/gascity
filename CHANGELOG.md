@@ -2771,6 +2771,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend as having no Dolt target, and check it by opening and pinging the
   store, so an unreachable server or a refused credential is still an error.
 
+### Known Issues
+
+- **A pool seat waiting at the prompt can be drained on a single-store Beads
+  Cloud city.** On a city whose sessions live in its Beads Cloud project
+  (typically one created before 1.6; a new city keeps its sessions in a local
+  SQLite store), the execution backstop cannot record a non-graph pool claim
+  as started. A seat that idles at the prompt while it waits on detached
+  background work is therefore drained about 12 minutes after three claim
+  nudges. Formula steps are not affected. Wait on long work in the
+  foreground, with a time limit, instead (#6748).
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
