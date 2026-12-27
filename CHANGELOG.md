@@ -110,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   store's schema while it has every column bd reads) until an operator runs
   `bd migrate schema` with bd 1.5. That is one-way: back up first with the bd
   you have now, and afterwards a bd 1.4.x refuses the store. See bd's
-  [upgrade guide](https://github.com/gastownhall/beads/blob/release/1.5.0/docs/getting-started/upgrading.md#database-migrations)
+  [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0-rc.1/docs/getting-started/upgrading.md#database-migrations)
+  and the [v1.5.0-rc.1 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0-rc.1/CHANGELOG.md#upgrade-notes)
   for the consent forms and for stores shared by several clients. gc does
   not migrate a store and never gives that consent itself: a store a bd
   1.4.x created stays at v74/31, and gc's native store declines it and
@@ -182,7 +183,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before it: a bd 1.3.x cannot serve a store a bd 1.4 migrated, and gc has
   not been qualified against bd 1.6. Linking 1.5 does not raise the floor: a
   store a bd 1.4.x created stays at v74/31, where bd 1.4.x keeps serving it,
-  until an operator migrates it with bd 1.5. The check judges the bd the
+  until an operator migrates it with bd 1.5. Until then gc serves that store
+  through bd rather than its native store, so work that needs the native
+  store waits for the migration (a storage move of edges that carry a payload
+  refuses, with nothing written). The check judges the bd the
   city's stores run (its `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on
   `PATH`), reads it once per run, and refuses with `bd (found v1.3.4; this gc
   supports bd >= 1.4.0 and < 1.6.0)` and the remedy: below the range, install
