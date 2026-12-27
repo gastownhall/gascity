@@ -1602,6 +1602,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc refuses a bd too old to read a Beads Cloud city's credential method.**
+  From Beads 1.5, a credentials-file section can select a method
+  (`method = client_credentials` or `method = helper`). gc's in-process store
+  reads it, but a bd older than 1.5.0 reads only `password` and sends no
+  credential, so gc's own bd commands and agents' bd were refused while the
+  store worked. gc start, the supervisor's city start and gc doctor's
+  `bd-version-range` check now refuse that pairing, naming the scope, the
+  section and the fix. A section that keeps a `password` beside its method
+  still works with an older bd and is not refused. `GC_BD_VERSION_GUARD=warn`
+  turns the refusal into a warning, as it does for an out-of-range bd.
+
 - **Opening a `bd connect` (http) store no longer stalls the process's other
   store opens.** gc opened such a store, and read its issue prefix from the
   server, inside the one process-wide window it uses to project a Dolt store's
