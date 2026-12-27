@@ -96,6 +96,7 @@ never a credential.
 | Gates and conditions | The same file by its absolute path, because gates run with `HOME` set to the city directory. |
 | Orders | The same file by its absolute path. |
 | A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, sessions, gates and orders. |
+| Agents in Kubernetes pods, on ssh boxes, or under an exec runtime that does not declare its boxes local | Not from the controller. Gas City sends these sessions none of its own credential settings and never a raw `BEADS_HTTP_TOKEN`, because they name files and a network on the controller's machine. Put a credentials file on the box (for Kubernetes, mount it through `[session.k8s] secret_mounts`) and set `BEADS_CREDENTIALS_FILE` to its path in the agent's env. Gas City 1.6.0 does not test these session providers with a Beads Cloud store. |
 
 Use an absolute path: `bd` resolves a relative `BEADS_CREDENTIALS_FILE` against
 each process's own working directory, and turns its token cache off for it. On
@@ -107,14 +108,16 @@ a section names a host and port, not a city. So each Beads Cloud host gets
 one API key per user account on the machine. Gas City ignores a
 `BEADS_CREDENTIALS_FILE` set for one city in `[workspace.env]`, or in a
 provider's or an agent's environment: the orchestrator and that city's agents
-both use the file named in the environment `gc start` runs in, and `gc` warns
-once.
+on this machine both use the file named in the environment `gc start` runs in,
+and `gc` warns once. Only agents whose sessions run elsewhere, in the last row
+of the table, use the value you set.
 
 Behind an egress proxy, set `HTTPS_PROXY` (and `NO_PROXY`) in the environment
 `gc start` runs in. Gas City carries them to the supervisor, sessions and gates
 of a city with a Beads Cloud store. The supervisor then uses the proxy for all
 of its outbound traffic, and keeps the value it captured until the service
-file is rewritten.
+file is rewritten. Sessions that run elsewhere get a proxy only from
+`[workspace.env]` or the agent's env.
 
 ## How the token is shared
 
