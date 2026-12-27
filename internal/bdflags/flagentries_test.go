@@ -156,7 +156,7 @@ func TestFlagEntriesRoundTripEveryInventory(t *testing.T) {
 						t.Errorf("%s --%s: shorthand %q head %q, want %q %q", where, e.Long, e.Shorthand, e.Head, short, head)
 					}
 					want := wantDefaultSuffix(f)
-					if e.Usage+e.DefaultSuffix != usage+want || e.Deprecated != "" {
+					if e.Usage+e.DefaultSuffix != usage+want || e.Text != usage+want || e.Deprecated != "" {
 						t.Errorf("%s --%s: usage %q + suffix %q (deprecated %q), want %q + %q", where, e.Long, e.Usage, e.DefaultSuffix, e.Deprecated, usage, want)
 					}
 					if e.DefaultSuffix != want {
@@ -164,6 +164,13 @@ func TestFlagEntriesRoundTripEveryInventory(t *testing.T) {
 						// ends in "(default x)" reads that text as the suffix.
 						if want != "" || !strings.HasSuffix(usage, e.DefaultSuffix) {
 							t.Errorf("%s --%s: default suffix %q, want %q", where, e.Long, e.DefaultSuffix, want)
+						}
+						// A bool cannot hide a default change behind it (its
+						// only non-zero default renders "(default true)"),
+						// but any other type could: a regenerated inventory
+						// with one must be looked at.
+						if f.Type != "bool" {
+							t.Errorf("%s --%s: %s flag with a zero default whose usage ends in %q reads that text as its default suffix, so a real default of the same value would compare equal", where, e.Long, f.Type, e.DefaultSuffix)
 						}
 						ambiguous++
 					}
@@ -351,6 +358,7 @@ func TestParseFlagEntriesMultiLineUsage(t *testing.T) {
 		Usage:         "line one\n  - indented item\n\nline four (default y) here",
 		DefaultSuffix: ` (default "x")`,
 		Deprecated:    "gone\nsoon",
+		Text:          "line one\n  - indented item\n\nline four (default y) here (default \"x\") (DEPRECATED: gone\nsoon)",
 	}
 	if len(e.Lines) != 5 {
 		t.Errorf("--notes has %d lines, want 5: %q", len(e.Lines), e.Lines)
@@ -473,5 +481,154 @@ func TestParseFlagEntriesFailsClosed(t *testing.T) {
 	// Leading blank lines and blank lines between entries are not errors.
 	if _, err := ParseFlagEntries("\n\n" + good + "\n\n"); err != nil {
 		t.Errorf("blank lines around a block: %v", err)
+	}
+}
+
+// TestParseFlagEntriesAmbiguousDeprecationFailsClosed: a " (DEPRECATED: "
+// marker that could hide the default suffix is an error, so a changed
+// default cannot compare equal behind it.
+func TestParseFlagEntriesAmbiguousDeprecationFailsClosed(t *testing.T) {
+	cases := map[string]flagSetSpec{
+		"marker in the usage over a real default": func(fs *pflag.FlagSet) {
+			fs.Int("limit", 50, "Maximum results (DEPRECATED: use --max)")
+		},
+		"default marker in the deprecation message": func(fs *pflag.FlagSet) {
+			fs.Int("limit", 0, "Maximum results")
+			fs.Lookup("limit").Deprecated = "use --max (default 50)"
+		},
+		"marker in the usage and a real deprecation": func(fs *pflag.FlagSet) {
+			fs.Int("limit", 0, "Maximum results (DEPRECATED: old)")
+			fs.Lookup("limit").Deprecated = "use --max"
+		},
+		"marker in the deprecation message": func(fs *pflag.FlagSet) {
+			fs.Int("limit", 0, "Maximum results")
+			fs.Lookup("limit").Deprecated = "x (DEPRECATED: y"
+		},
+	}
+	for name, spec := range cases {
+		t.Run(name, func(t *testing.T) {
+			block := renderBlock(func(fs *pflag.FlagSet) { fs.BoolP("help", "h", false, "help") }, spec)
+			if entries, err := ParseFlagEntries(block); err == nil {
+				t.Fatalf("ParseFlagEntries succeeded with %+v on:\n%s", entries, block)
+			}
+		})
+	}
+	// One deprecation whose message holds parentheses is not ambiguous: the
+	// message runs from the last marker to the final ")".
+	e := mustParse(t, renderBlock(func(fs *pflag.FlagSet) {
+		fs.Int("limit", 50, "Maximum (results)")
+		fs.Lookup("limit").Deprecated = "use --max (or --top)"
+	}))[0]
+	if e.Usage != "Maximum (results)" || e.DefaultSuffix != " (default 50)" || e.Deprecated != "use --max (or --top)" {
+		t.Errorf("--limit = %+v", e)
+	}
+	// A usage that ends in a marker over a zero default reads as a
+	// deprecation: no default can hide there.
+	e = mustParse(t, renderBlock(func(fs *pflag.FlagSet) { fs.Int("limit", 0, "Maximum (DEPRECATED: soon)") }))[0]
+	if e.Usage != "Maximum" || e.DefaultSuffix != "" || e.Deprecated != "soon" {
+		t.Errorf("--limit = %+v", e)
+	}
+}
+
+// TestParseFlagEntriesTruncatedHeadFailsClosed: a value name or string
+// NoOptDefVal holding a run of three or more spaces cuts the matched head
+// short. When that entry is the longest, the column check alone passes, so
+// the blank its neighbours' text starts with at the computed column is what
+// catches it; otherwise a NoOptDefVal would slide into the ignored usage.
+func TestParseFlagEntriesTruncatedHeadFailsClosed(t *testing.T) {
+	help := func(fs *pflag.FlagSet) { fs.BoolP("help", "h", false, "help for list") }
+	cases := map[string]flagSetSpec{
+		"value name with a run of spaces, NoOptDefVal behind it": func(fs *pflag.FlagSet) {
+			fs.String("dependency-format", "", "Render edges as `format   (tree|dot)`")
+			fs.Lookup("dependency-format").NoOptDefVal = "tree"
+		},
+		`string NoOptDefVal holding "] and spaces`: func(fs *pflag.FlagSet) {
+			fs.String("dependency-format", "", "Render edges")
+			fs.Lookup("dependency-format").NoOptDefVal = `x"]   y`
+		},
+		`string NoOptDefVal holding a quote`: func(fs *pflag.FlagSet) {
+			fs.String("mode", "", "Mode")
+			fs.Lookup("mode").NoOptDefVal = `a"b`
+		},
+		"usage that starts with a blank": func(fs *pflag.FlagSet) {
+			fs.String("mode", "", " Mode")
+		},
+	}
+	for name, spec := range cases {
+		t.Run(name, func(t *testing.T) {
+			block := renderBlock(help, spec)
+			if entries, err := ParseFlagEntries(block); err == nil {
+				t.Fatalf("ParseFlagEntries succeeded with %+v on:\n%s", entries, block)
+			}
+		})
+	}
+	// An empty usage's suffixes start with a blank and are accepted.
+	entries := mustParse(t, renderBlock(help, func(fs *pflag.FlagSet) {
+		fs.Int("n", 5, "")
+		fs.Int("m", 0, "")
+		fs.Lookup("m").Deprecated = "gone"
+	}))
+	if e := entryByName(t, entries, "n"); e.Usage != "" || e.DefaultSuffix != " (default 5)" {
+		t.Errorf("--n = %+v", e)
+	}
+	if e := entryByName(t, entries, "m"); e.Usage != "" || e.Deprecated != "gone" {
+		t.Errorf("--m = %+v", e)
+	}
+}
+
+// TestParseFlagEntriesEmptyNonStringDefault: pflag renders " (default )"
+// for a non-string flag whose default is "" but not its type's zero value;
+// that is a default, and a change to it is detected.
+func TestParseFlagEntriesEmptyNonStringDefault(t *testing.T) {
+	pinned := mustParse(t, renderBlock(func(fs *pflag.FlagSet) { fs.StringSlice("label", nil, "Labels") }))
+	live := mustParse(t, renderBlock(func(fs *pflag.FlagSet) {
+		fs.StringSlice("label", nil, "Labels")
+		fs.Lookup("label").DefValue = ""
+	}))
+	if e := live[0]; e.Usage != "Labels" || e.DefaultSuffix != " (default )" {
+		t.Fatalf("--label = %+v", e)
+	}
+	if got := CompareFlagEntries(pinned, live).Strings(); !reflect.DeepEqual(got, []string{`--label default none → ""`}) {
+		t.Errorf("differences = %q", got)
+	}
+}
+
+// TestParseFlagEntriesSliceDefaultWithMarker documents the last-marker rule's
+// limit: a non-string default that itself contains " (default " is split
+// inside the default, and a change before the inner marker is not seen.
+func TestParseFlagEntriesSliceDefaultWithMarker(t *testing.T) {
+	pinned := mustParse(t, renderBlock(func(fs *pflag.FlagSet) { fs.StringSlice("exclude", []string{"a (default b"}, "Exclude") }))
+	live := mustParse(t, renderBlock(func(fs *pflag.FlagSet) { fs.StringSlice("exclude", []string{"c (default b"}, "Exclude") }))
+	if e := pinned[0]; e.Usage != "Exclude (default [a" || e.DefaultSuffix != " (default b])" {
+		t.Errorf("--exclude = %+v", e)
+	}
+	if c := CompareFlagEntries(pinned, live); !c.Empty() {
+		t.Errorf("the documented limit changed: %q", c.Strings())
+	}
+}
+
+// TestFlagDiffStringIsOneLine: bd text with line breaks or control
+// characters is quoted, so every String is one printable line.
+func TestFlagDiffStringIsOneLine(t *testing.T) {
+	pinned := mustParse(t, renderBlock(func(fs *pflag.FlagSet) {
+		fs.String("notes", "", "Notes")
+		fs.StringSlice("label", nil, "Labels")
+		fs.String("mode", "", "Mode")
+	}))
+	live := mustParse(t, renderBlock(func(fs *pflag.FlagSet) {
+		fs.String("notes", "", "Notes")
+		fs.Lookup("notes").Deprecated = "gone\nsoon"
+		fs.StringSlice("label", []string{"a\nb"}, "Labels")
+		fs.String("mode", "", "Mode")
+		fs.Lookup("mode").Deprecated = "esc \x1b]0;t\x07"
+	}))
+	got := CompareFlagEntries(pinned, live).Strings()
+	want := []string{
+		`--label default none → "[\"a\nb\"]"`,
+		`--mode is now deprecated: "esc \x1b]0;t\a"`,
+		`--notes is now deprecated: "gone\nsoon"`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Strings = %q\nwant %q", got, want)
 	}
 }

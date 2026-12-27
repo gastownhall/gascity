@@ -33,8 +33,12 @@ import (
 //     plus that byte. It appends the usage, then " (default %q)" for a string
 //     flag or " (default %s)" for any other type, only when the default is
 //     not the type's zero value (defaultIsZeroValue: "false"/"" for bool,
-//     "0"/"0s" for duration, "0" for numbers, "" for string, "[]" for slices
-//     and arrays, "<nil>" for IP types), then " (DEPRECATED: msg)" when
+//     "0"/"0s" for duration, "0" for numbers and count, "" for string, "[]"
+//     for intSlice, stringSlice and stringArray, "<nil>" for IP types, and
+//     "false", "<nil>", "" or "0" for every other type, so a non-string flag
+//     whose default is "" renders nothing while one whose default is "[]"
+//     but whose type is not one of those three renders " (default [])"),
+//     then " (DEPRECATED: msg)" when
 //     Deprecated is set (MarkDeprecated also hides the flag, so this shows
 //     only for a flag whose Deprecated field is set directly).
 //   - Each line is written as Fprintln(head, spacing, text) with spacing =
@@ -65,6 +69,12 @@ type FlagEntry struct {
 	DefaultSuffix string
 	// Deprecated is the message inside a trailing " (DEPRECATED: …)", or "".
 	Deprecated string
+	// Text is the entry's whole text as pflag built it: usage, default
+	// suffix and deprecation suffix, continuation lines joined by "\n".
+	// Usage, DefaultSuffix and Deprecated split it; a reader that needs
+	// another split (a type-aware default) must start from Text and keep
+	// ParseFlagEntries' ambiguity checks.
+	Text string
 	// Lines are the entry's lines as they appear in the block.
 	Lines []string
 }
@@ -95,9 +105,13 @@ func isFlagEntryStart(line string) bool {
 //
 // Attribution fails closed: it is an error when a non-blank line precedes
 // the first entry, when an entry's first line does not parse as a pflag head,
-// when two entries share a long name, or when the block does not follow
+// when two entries share a long name, when the block does not follow
 // pflag's alignment (every entry's text, and every continuation line, starts
-// at the column three past the longest head).
+// at the column three past the longest head, and that text starts with a
+// non-blank unless it is an empty usage's suffix), or when an entry's
+// deprecation suffix is ambiguous (see splitFlagText). One unattributable
+// entry fails the whole block: the caller cannot tell which neighboring
+// entries the misattributed text belongs to.
 //
 // The default and deprecation suffixes are taken from the end of the entry's
 // text. pflag appends them after the usage with nothing to tell them apart
@@ -168,7 +182,15 @@ func ParseFlagEntries(block string) ([]FlagEntry, error) {
 			if len(p.first) <= col || strings.TrimLeft(p.first[p.headEnd:col], " ") != "" {
 				return nil, fmt.Errorf("flag --%s: text does not start at the block's column %d: %q", e.Long, col, p.first)
 			}
-			text = append(text, p.first[col:])
+			t0 := p.first[col:]
+			// pflag's text starts at col. Text that starts with a blank there
+			// means the head was cut short (a value name or NoOptDefVal with a
+			// run of spaces) and the rest of the head would slide into the
+			// ignored usage, unless it is an empty usage's suffix.
+			if strings.HasPrefix(t0, " ") && !strings.HasPrefix(t0, defaultMarker) && !strings.HasPrefix(t0, deprecatedMarker) {
+				return nil, fmt.Errorf("flag --%s: text at the block's column %d starts with a blank, so the head is ambiguous: %q", e.Long, col, p.first)
+			}
+			text = append(text, t0)
 		} else {
 			text = append(text, "")
 		}
@@ -183,7 +205,11 @@ func ParseFlagEntries(block string) ([]FlagEntry, error) {
 			}
 			text = append(text, c[col:])
 		}
-		e.Usage, e.DefaultSuffix, e.Deprecated = splitFlagText(strings.Join(text, "\n"))
+		e.Text = strings.Join(text, "\n")
+		var err error
+		if e.Usage, e.DefaultSuffix, e.Deprecated, err = splitFlagText(e.Text); err != nil {
+			return nil, fmt.Errorf("flag --%s: %w", e.Long, err)
+		}
 		out = append(out, e)
 	}
 	return out, nil
@@ -191,15 +217,30 @@ func ParseFlagEntries(block string) ([]FlagEntry, error) {
 
 // splitFlagText splits an entry's text, as pflag built it (usage, then the
 // default suffix, then the deprecation suffix), into its three parts.
-func splitFlagText(t string) (usage, defaultSuffix, deprecated string) {
+//
+// The deprecation is the text after the last " (DEPRECATED: " marker. When
+// the text holds a second marker, or the message holds a default marker,
+// the split is ambiguous (prose could hide a real default suffix inside the
+// message) and it is an error, so the block fails closed instead of a
+// changed default comparing equal.
+//
+// A non-string default is taken after the last " (default " marker, so a
+// non-string default that itself contains " (default " (a slice such as
+// [a (default b]) is split inside the default: the part before the inner
+// marker lands in Usage, which comparisons ignore. pflag gives no way to
+// tell; a %q string default is split exactly.
+func splitFlagText(t string) (usage, defaultSuffix, deprecated string, err error) {
 	if strings.HasSuffix(t, ")") {
 		if i := strings.LastIndex(t, deprecatedMarker); i >= 0 {
 			deprecated = t[i+len(deprecatedMarker) : len(t)-1]
 			t = t[:i]
+			if strings.Contains(t, deprecatedMarker) || strings.Contains(deprecated, defaultMarker) {
+				return "", "", "", fmt.Errorf("ambiguous deprecation suffix in %q", t+deprecatedMarker+deprecated+")")
+			}
 		}
 	}
 	if !strings.HasSuffix(t, ")") {
-		return t, "", deprecated
+		return t, "", deprecated, nil
 	}
 	// A string default is %q-quoted: take the earliest marker whose remainder
 	// is one valid Go quoted string, so a default containing " (default "
@@ -213,16 +254,16 @@ func splitFlagText(t string) (usage, defaultSuffix, deprecated string) {
 		v := t[at+len(defaultMarker) : len(t)-1]
 		if strings.HasPrefix(v, `"`) {
 			if _, err := strconv.Unquote(v); err == nil {
-				return t[:at], t[at:], deprecated
+				return t[:at], t[at:], deprecated, nil
 			}
 		}
 		i = at + 1
 	}
 	// Any other default is %s: take the last marker.
-	if at := strings.LastIndex(t, defaultMarker); at >= 0 && at+len(defaultMarker) < len(t)-1 {
-		return t[:at], t[at:], deprecated
+	if at := strings.LastIndex(t, defaultMarker); at >= 0 {
+		return t[:at], t[at:], deprecated, nil
 	}
-	return t, "", deprecated
+	return t, "", deprecated, nil
 }
 
 // FlagEntries returns the entries of the inventory's projection of path:
@@ -274,29 +315,43 @@ type FlagDiff struct {
 	Pinned, Live string
 }
 
-// String renders the difference on one line.
+// String renders the difference on one line. Text that comes from bd is
+// printed as is only when it is non-empty, printable and free of line
+// breaks; otherwise it is Go-quoted, so a String is always one line with no
+// control characters.
 func (d FlagDiff) String() string {
+	long := oneLine(d.Long)
 	switch d.Kind {
 	case FlagDiffMissing:
-		return fmt.Sprintf("--%s is missing", d.Long)
+		return fmt.Sprintf("--%s is missing", long)
 	case FlagDiffHead:
-		return fmt.Sprintf("--%s: %q → %q", d.Long, d.Pinned, d.Live)
+		return fmt.Sprintf("--%s: %q → %q", long, d.Pinned, d.Live)
 	case FlagDiffDefault:
-		return fmt.Sprintf("--%s default %s → %s", d.Long, defaultValue(d.Pinned), defaultValue(d.Live))
+		return fmt.Sprintf("--%s default %s → %s", long, defaultValue(d.Pinned), defaultValue(d.Live))
 	case FlagDiffAdded:
-		return fmt.Sprintf("adds --%s", d.Long)
+		return fmt.Sprintf("adds --%s", long)
 	case FlagDiffDeprecated:
-		return fmt.Sprintf("--%s is now deprecated: %s", d.Long, d.Live)
+		return fmt.Sprintf("--%s is now deprecated: %s", long, oneLine(d.Live))
 	}
-	return fmt.Sprintf("--%s: %s %q → %q", d.Long, d.Kind, d.Pinned, d.Live)
+	return fmt.Sprintf("--%s: %s %q → %q", long, oneLine(string(d.Kind)), d.Pinned, d.Live)
 }
 
-// defaultValue returns the value inside a default suffix, or "none".
+// defaultValue returns the value inside a default suffix for display, or
+// "none" when there is no suffix.
 func defaultValue(suffix string) string {
 	if suffix == "" {
 		return "none"
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(suffix, defaultMarker), ")")
+	return oneLine(strings.TrimSuffix(strings.TrimPrefix(suffix, defaultMarker), ")"))
+}
+
+// oneLine returns s unchanged when it is non-empty and every rune is
+// printable (no line breaks or control characters), else s Go-quoted.
+func oneLine(s string) string {
+	if s == "" || strings.IndexFunc(s, func(r rune) bool { return !strconv.IsPrint(r) }) >= 0 {
+		return strconv.Quote(s)
+	}
+	return s
 }
 
 // FlagComparison is the structural difference between a pinned and a live
