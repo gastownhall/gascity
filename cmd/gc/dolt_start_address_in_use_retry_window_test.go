@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -859,6 +860,125 @@ func TestStartManagedDoltProcessWithOptions_FiveAttemptCapExhausts(t *testing.T)
 	}
 	if startCalls != 5 {
 		t.Errorf("startCalls=%d; expected 5 (one start per attempt)", startCalls)
+	}
+}
+
+// foreignHolderLoopStubs drives a start whose first child is still alive when
+// the readiness wait refuses the port with held, and whose second child is
+// ready. The log stays empty, as when the child is stopped before it reports
+// the conflict itself. startCalls counts the starts.
+func foreignHolderLoopStubs(startCalls *int32, held *managedDoltPortHeldByOtherError, portAvailableFn func(string, int) bool) startManagedDoltLoopStubs {
+	return startManagedDoltLoopStubs{
+		startFn: func(cityPath, _, _ string, _ *os.File) (managedDoltStartedProcess, error) {
+			atomic.AddInt32(startCalls, 1)
+			return managedDoltStartedProcess{CityPath: cityPath, PID: 0}, nil
+		},
+		waitReadyFn: func(_, _, _, _ string, _ int, _ time.Duration, _ bool) (managedDoltWaitReadyReport, error) {
+			if atomic.LoadInt32(startCalls) >= 2 {
+				return managedDoltWaitReadyReport{Ready: true, PIDAlive: true}, nil
+			}
+			return managedDoltWaitReadyReport{PIDAlive: true}, held
+		},
+		logSuffixFn:     func(string, int64) (string, error) { return "", nil },
+		portAvailableFn: portAvailableFn,
+		retryWindow:     50 * time.Millisecond,
+	}
+}
+
+// TestStartManagedDoltProcessWithOptions_ForeignHolderRecovers covers a live
+// child whose port a named foreign process holds: the start must take the
+// address-in-use wait/bump path instead of failing.
+func TestStartManagedDoltProcessWithOptions_ForeignHolderRecovers(t *testing.T) {
+	const originalPort = 17781
+	for name, tc := range map[string]struct {
+		portAvailableFn func(string, int) bool
+		wantBump        bool
+	}{
+		"port stays busy":          {portBusyForFirstNCallsThenAvailable(2), true},
+		"port frees in the window": {func(string, int) bool { return true }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var startCalls int32
+			held := &managedDoltPortHeldByOtherError{Port: strconv.Itoa(originalPort), PID: 4242, HolderPID: 4343}
+			cityPath := installStartManagedDoltLoopStubs(t, foreignHolderLoopStubs(&startCalls, held, tc.portAvailableFn))
+
+			report, err := startManagedDoltProcessWithOptions(cityPath, "0.0.0.0", strconv.Itoa(originalPort), "root", "warning", -1, time.Second, false)
+			if err != nil {
+				t.Fatalf("expected success on attempt 2; got %v", err)
+			}
+			if !report.Ready || report.Attempts != 2 || startCalls != 2 {
+				t.Errorf("report=%+v startCalls=%d; expected ready on attempt 2 after two starts", report, startCalls)
+			}
+			if bumped := report.Port != originalPort; bumped != tc.wantBump {
+				t.Errorf("report.Port=%d (original %d); expected bump=%v", report.Port, originalPort, tc.wantBump)
+			}
+		})
+	}
+}
+
+// TestStartManagedDoltProcessWithOptions_UnidentifiedHolderFails covers a
+// refusal that names no holder: it is not proof of a port conflict, so the
+// start fails once and keeps the reason.
+func TestStartManagedDoltProcessWithOptions_UnidentifiedHolderFails(t *testing.T) {
+	const originalPort = 17782
+	var startCalls int32
+	held := &managedDoltPortHeldByOtherError{Port: strconv.Itoa(originalPort), PID: 4242}
+	cityPath := installStartManagedDoltLoopStubs(t, foreignHolderLoopStubs(&startCalls, held, func(string, int) bool { return true }))
+
+	report, err := startManagedDoltProcessWithOptions(cityPath, "0.0.0.0", strconv.Itoa(originalPort), "root", "warning", -1, time.Second, false)
+	var got *managedDoltPortHeldByOtherError
+	if !errors.As(err, &got) || got != held {
+		t.Fatalf("error = %v; expected it to wrap the readiness refusal", err)
+	}
+	if !strings.Contains(err.Error(), "did not become query-ready") {
+		t.Errorf("error %q does not say 'did not become query-ready'", err)
+	}
+	if report.Port != originalPort || startCalls != 1 {
+		t.Errorf("report.Port=%d startCalls=%d; expected port %d and one start", report.Port, startCalls, originalPort)
+	}
+}
+
+// TestStartManagedDoltProcessWithOptions_ForeignHolderRefusesRestartWhileLockHeld
+// covers a stopped child that has not released the data dir: starting a second
+// server would race its journal flush, so the start must refuse.
+func TestStartManagedDoltProcessWithOptions_ForeignHolderRefusesRestartWhileLockHeld(t *testing.T) {
+	const originalPort = 17783
+	var startCalls int32
+	held := &managedDoltPortHeldByOtherError{Port: strconv.Itoa(originalPort), PID: 4242, HolderPID: 4343}
+	stubs := foreignHolderLoopStubs(&startCalls, held, func(string, int) bool { return true })
+	waitReady := stubs.waitReadyFn
+	stubs.waitReadyFn = func(cityPath, host, port, user string, pid int, timeout time.Duration, checkDeleted bool) (managedDoltWaitReadyReport, error) {
+		if atomic.LoadInt32(&startCalls) == 1 {
+			layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+			if err != nil {
+				t.Fatalf("resolve layout: %v", err)
+			}
+			nomsDir := filepath.Join(layout.DataDir, "db", ".dolt", "noms")
+			if err := os.MkdirAll(nomsDir, 0o755); err != nil {
+				t.Fatalf("mkdir noms dir: %v", err)
+			}
+			lockPath := filepath.Join(nomsDir, "LOCK")
+			if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+				t.Fatalf("write lock file: %v", err)
+			}
+			holdFlock(t, lockPath)
+		}
+		return waitReady(cityPath, host, port, user, pid, timeout, checkDeleted)
+	}
+	cityPath := installStartManagedDoltLoopStubs(t, stubs)
+	origLockTimeout := managedDoltLockReleaseTimeoutFn
+	t.Cleanup(func() { managedDoltLockReleaseTimeoutFn = origLockTimeout })
+	managedDoltLockReleaseTimeoutFn = func(string) time.Duration { return 20 * time.Millisecond }
+
+	_, err := startManagedDoltProcessWithOptions(cityPath, "0.0.0.0", strconv.Itoa(originalPort), "root", "warning", -1, time.Second, false)
+	if err == nil || !strings.Contains(err.Error(), "refusing to restart dolt sql-server") {
+		t.Fatalf("error = %v; expected a refusal to restart", err)
+	}
+	if !strings.Contains(err.Error(), "still held by a live process") || !errors.Is(err, held) {
+		t.Errorf("error %q; expected both the held lock and the port refusal", err)
+	}
+	if startCalls != 1 {
+		t.Errorf("startCalls=%d; expected 1 (no relaunch while the lock is held)", startCalls)
 	}
 }
 
