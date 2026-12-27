@@ -1,8 +1,8 @@
 {
- "version": "1.5.0-rc.1",
+ "version": "1.5.0-rc.2",
  "build": "dev",
  "provenance": {
-  "commit": "47964734fc0a132cfaf95fc64f88cd53a36acd3a",
+  "commit": "441f485f2fb9f6bf6fe3fdfa81b92165c682a394",
   "build_tags": "gms_pure_go",
   "go_version": "go1.27.5",
   "cobra_version": "v1.10.2",
@@ -185,6 +185,13 @@
      "default": "false",
      "no_opt_def_val": "true",
      "usage": "Read-only mode: block write operations (for worker sandboxes)"
+    },
+    {
+     "name": "remote",
+     "shorthand": "R",
+     "type": "string",
+     "default": "",
+     "usage": "Use a named service for this command"
     },
     {
      "name": "sandbox",
@@ -1020,6 +1027,13 @@
      "default": "false",
      "no_opt_def_val": "true",
      "usage": "help for call"
+    },
+    {
+     "name": "named-arguments",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "send arguments as a named JSON object in one attempt"
     }
    ]
   },
@@ -1609,6 +1623,13 @@
      "default": "false",
      "no_opt_def_val": "true",
      "usage": "help for call"
+    },
+    {
+     "name": "named-arguments",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "send arguments as a named JSON object in one attempt"
     },
     {
      "name": "output-mode",
@@ -2289,7 +2310,7 @@
      "type": "bool",
      "default": "false",
      "no_opt_def_val": "true",
-     "usage": "remove this workspace's http activation sidecar and restore its previous backend selection in metadata.json"
+     "usage": "disconnect this directory (same as bd disconnect)"
     },
     {
      "name": "expect-project-id",
@@ -2316,7 +2337,7 @@
      "name": "protocol",
      "type": "string",
      "default": "",
-     "usage": "the wire to speak: v0 (the bd serve HTTP routes) or bdp (every operation as a BDP call); default: detected"
+     "usage": "Select auto (default, v0 first), bdp or v0"
     },
     {
      "name": "v0",
@@ -3082,6 +3103,18 @@
      "usage": "path the backend server should write its stdout/stderr to"
     },
     {
+     "name": "owner-birth",
+     "type": "string",
+     "default": "",
+     "usage": "procid birth token of --owner-pid, so a recycled PID does not hold the proxy"
+    },
+    {
+     "name": "owner-pid",
+     "type": "int",
+     "default": "0",
+     "usage": "process the proxy stays up for, whatever its idleness, while it lives (with --owner-birth)"
+    },
+    {
      "name": "port",
      "type": "int",
      "default": "0",
@@ -3425,6 +3458,20 @@
      "default": "false",
      "no_opt_def_val": "true",
      "usage": "help for diff"
+    }
+   ]
+  },
+  {
+   "path": "disconnect",
+   "runnable": true,
+   "local": [
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for disconnect"
     }
    ]
   },
@@ -9462,6 +9509,254 @@
      "type": "string",
      "default": "",
      "usage": "Explicit key for the memory (auto-generated from content if not set). If a memory with this key already exists, it will be updated in place"
+    }
+   ]
+  },
+  {
+   "path": "remote",
+   "runnable": false,
+   "local": [
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for remote"
+    }
+   ]
+  },
+  {
+   "path": "remote add",
+   "runnable": true,
+   "local": [
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for add"
+    },
+    {
+     "name": "protocol",
+     "type": "string",
+     "default": "",
+     "usage": "Select auto (default, v0 first), bdp or v0 on first use"
+    }
+   ]
+  },
+  {
+   "path": "remote default",
+   "runnable": true,
+   "local": [
+    {
+     "name": "clear",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Clear the selected default"
+    },
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for default"
+    }
+   ]
+  },
+  {
+   "path": "remote list",
+   "runnable": true,
+   "local": [
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for list"
+    }
+   ]
+  },
+  {
+   "path": "remote login",
+   "runnable": true,
+   "local": [
+    {
+     "name": "all",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Select all registered remotes instead of the current destination"
+    },
+    {
+     "name": "browser",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Reserved, configure browser login in the helper"
+    },
+    {
+     "name": "device",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Reserved, configure device login in the helper"
+    },
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for login"
+    },
+    {
+     "name": "provider",
+     "type": "string",
+     "default": "bearer",
+     "usage": "Authentication provider (see bd remote providers)"
+    },
+    {
+     "name": "token-env",
+     "type": "string",
+     "default": "",
+     "usage": "Read a BD_TOKEN_ variable on every request"
+    },
+    {
+     "name": "token-file",
+     "type": "string",
+     "default": "",
+     "usage": "Read a private token file and save it in the OS keychain (or, without one, bd's private file store)"
+    },
+    {
+     "name": "with-token",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Read a token from stdin and save it in the OS keychain (or, without one, bd's private file store)"
+    }
+   ]
+  },
+  {
+   "path": "remote logout",
+   "runnable": true,
+   "local": [
+    {
+     "name": "all",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Select all registered remotes instead of the current destination"
+    },
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for logout"
+    },
+    {
+     "name": "revoke",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Request issuer revocation as well as local logout (unsupported by bearer)"
+    }
+   ]
+  },
+  {
+   "path": "remote providers",
+   "runnable": true,
+   "local": [
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for providers"
+    }
+   ]
+  },
+  {
+   "path": "remote remove",
+   "runnable": true,
+   "local": [
+    {
+     "name": "force",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Clear all user and directory defaults naming this remote"
+    },
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for remove"
+    }
+   ]
+  },
+  {
+   "path": "remote show",
+   "runnable": true,
+   "local": [
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for show"
+    }
+   ]
+  },
+  {
+   "path": "remote status",
+   "runnable": true,
+   "local": [
+    {
+     "name": "check",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Verify protected access without prompting"
+    },
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for status"
+    }
+   ]
+  },
+  {
+   "path": "remote whoami",
+   "runnable": true,
+   "local": [
+    {
+     "name": "all",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "Select all registered remotes instead of the current destination"
+    },
+    {
+     "name": "help",
+     "shorthand": "h",
+     "type": "bool",
+     "default": "false",
+     "no_opt_def_val": "true",
+     "usage": "help for whoami"
     }
    ]
   },

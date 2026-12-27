@@ -28,10 +28,13 @@ import (
 // --profile and --server-url are value flags of the bd 1.3.0 Enterprise build
 // the fleet runs (`--profile string`, `--server-url string`); OSS bd 1.3.x no
 // longer registers them and rejects them, so carrying them is a safe superset.
+// -R/--remote (`--remote string`, a named service for one command) is bd
+// 1.5.0-rc.2's; an older bd rejects it, so it is the same safe superset.
 var globalValueFlags = map[string]bool{
 	"--actor": true, "--database": true, "--db": true, "-C": true,
 	"--directory": true, "--dolt-auto-commit": true, "--format": true,
 	"--mem-profile": true, "--profile": true, "--server-url": true,
+	"-R": true, "--remote": true,
 }
 
 // globalBoolFlags are accepted by every bd subcommand and take no value.
@@ -50,7 +53,7 @@ var globalBoolFlags = map[string]bool{
 //
 // Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04, and bd 1.3.0
 // Enterprise, 2026-10-26: TestBdFlagManifestCurrent passes against both),
-// plus the flags bd 1.5.0 adds (beads release/1.5.0 at 47964734fc0a,
+// plus the flags bd 1.5.0 adds (beads v1.5.0-rc.2 at 441f485f2fb9,
 // 2026-12-27): ready and update --ttl.
 var valueFlagsBySub = map[string]map[string]bool{
 	"create": {

@@ -752,7 +752,7 @@ How a command gets through:
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
   inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
-  (bd 1.4.1 has the same tree), bd 1.5.0-rc.1 (pinned as bd-1.5.0), and
+  (bd 1.4.1 has the same tree), bd 1.5.0-rc.2 (pinned as bd-1.5.0), and
   the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
   matches one is judged against that inventory; any other is refused, with a `gc_bd.refused` event and a
   `gc doctor` error (check `bd-command-inventory`, which `gc start` also
@@ -976,7 +976,7 @@ refused, `mol fart` and `protomolecule` included.
 | `dolt pull`, `vc`, `federation`, `sync`, `branch`, `conflicts`, `migrate`, `admin`, `init --db` | not available through `gc bd` on a split city: these maintain the store itself, and gc cannot judge what they write. Stop the city (`gc stop`) and have the store's operator carry out the maintenance under that operation's own runbook; then `gc start`, whose boot check refuses to serve if the work store holds an infrastructure row, and `gc doctor` |
 | `serve` | the gc API, which routes writes by class |
 | `create-form`, `edit` | `gc bd create` / `gc bd update` with flags |
-| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `create`/`gate create --repo`, `dolt push --remote`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `-R`/`--remote` (bd 1.5's named-service selector, and `dolt push --remote`), `create`/`gate create --repo`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
 
 There is no override flag for these. gc cannot verify a backup's age or a
 merged revision's contents against the split, so these commands stay refused.

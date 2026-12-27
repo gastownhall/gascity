@@ -335,6 +335,16 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	"reflect": {"it lists what the connected BDP service offers, which gc does not route; not vetted", bdSplitAltRequest},
 	"asbuilt": {"it runs the connected BDP service's own command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
 	"stdlib":  {"it runs the BDP standard library's command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+
+	// bd 1.5.0-rc.2's personal HTTP and BDP services: `remote` names them,
+	// logs in to them and picks defaults (the global -R/--remote selects one
+	// for a command and is refused with the other redirect flags), and
+	// `disconnect` undoes `connect`. None of it touches a store gc routes; it
+	// fails closed until vetted. remote login is refused with its own reason,
+	// as auth login is.
+	"remote":       {"personal HTTP and BDP service administration (named services, their logins and defaults) is not vetted on split cities yet", bdSplitAltRequest},
+	"remote login": {"it reads a token from stdin or runs a credential helper's login, which can wait on input that no agent session answers, and it stores the credential in the OS keychain", bdSplitAltRequest},
+	"disconnect":   {"it detaches the workspace from the HTTP or BDP service bd connect attached, which gc does not route", bdSplitAltRequest},
 }
 
 // bdSplitRedirectFlags are the flags, on any command, that point bd at a

@@ -470,12 +470,13 @@ func pinTestBdInventory(t testing.TB) {
 }
 
 // TestGcBdSplitRefusesTheBd150Verbs pins the split-city decisions for the
-// commands bd 1.5.0 adds. Its HTTP credential verbs and its BDP client verbs
-// reach no bead store gc routes, so a split city's gc bd refuses every one of
-// them (aliases included) until it is vetted, and `auth login` names the
-// reason an agent session must never run it: for a credentials-file section
-// with method = helper, bd runs the helper in the foreground with the
-// terminal and no timeout.
+// commands bd 1.5.0 adds. Its HTTP credential verbs, its BDP client verbs and
+// its personal-service verbs reach no bead store gc routes, so a split city's
+// gc bd refuses every one of them (aliases included) until it is vetted, and
+// the global -R/--remote that selects a service is refused wherever it
+// appears. `auth login` and `remote login` name the reason an agent session
+// must never run them: they can wait on input (a credential helper's prompt,
+// a token on stdin) that no agent session answers.
 func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 	inv := bdflags.InventoryByName("bd-1.5.0")
 	if inv == nil {
@@ -496,14 +497,25 @@ func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 		{"asbuilt"},
 		{"stdlib"},
 		{"dolt", "drop-database"},
+		// bd 1.5.0-rc.2: personal services, and the global -R/--remote that
+		// selects one, which is refused wherever it appears.
+		{"remote", "list"},
+		{"remote", "add", "prod", "https://bd.example.com"},
+		{"remote", "login"},
+		{"remote", "default", "prod"},
+		{"disconnect"},
+		{"-R", "prod", "list"},
+		{"list", "--remote", "prod"},
 	} {
 		res := resolveBdSplitCommand(inv, argv, "/scope")
 		if res.refusal == "" {
 			t.Errorf("gc bd %s was forwarded on a split city (path %q); want a refusal", strings.Join(argv, " "), res.path)
 		}
 	}
-	login := resolveBdSplitCommand(inv, []string{"auth", "login"}, "/scope")
-	if !strings.Contains(login.refusal, "no agent session answers") {
-		t.Errorf("gc bd auth login refusal = %q, want it to say a credential helper can wait on a prompt no agent session answers", login.refusal)
+	for _, argv := range [][]string{{"auth", "login"}, {"remote", "login"}} {
+		login := resolveBdSplitCommand(inv, argv, "/scope")
+		if !strings.Contains(login.refusal, "no agent session answers") {
+			t.Errorf("gc bd %s refusal = %q, want it to say the login can wait on input no agent session answers", strings.Join(argv, " "), login.refusal)
+		}
 	}
 }
