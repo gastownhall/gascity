@@ -1741,6 +1741,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A pending bd schema migration is named on proxied scopes too.** gc start,
+  gc reload and gc doctor's bd-schema check now cover proxied-server scopes
+  (the default for a new city) and scopes bd owns in direct mode. A proxy
+  from bd 1.4 or later serves only bd's own handshake, so for those scopes
+  the notice comes from the warning bd prints when gc's own `bd ping` reads
+  through a pending migration; gc never starts a proxy to check. A scope bd
+  owns in direct mode is read at bd's own server, with the credentials bd
+  would use, never gc's. gc doctor warns about a scope it could not check
+  rather than calling it current. When bd refuses a database for its schema,
+  gc's error keeps bd's text and adds the scope, its directory and the steps;
+  a pull-first or forked-schema stop gets bd's own remedy, and an adopt stop
+  gets `bd dolt pull`, which adopts another clone's migration. The
+  command every notice names is now the pinned bd's own
+  `bd migrate schema`, run in the scope's directory with `BEADS_DIR` set,
+  instead of `gc bd ... migrate schema`, with the steps the Beads upgrade
+  guide gives for the topology: once for a server-mode database; from one
+  machine, with `--force` only if bd names it and a `bd dolt push`, for one
+  with a Dolt remote (every other clone takes it with `bd dolt pull`); and `gc stop`, `bd migrate schema --force`, `gc start`
+  behind bd's proxy. gc's own text names no `BD_ALLOW_*` variable.
+  `beads.migrate_command` replaces only the migrate step, and its template
+  gains `{{.Force}}`.
+
+- **The native-store preflight no longer tells a city to set
+  `beads.allow_schema_behind_migrate` for a database the setting cannot
+  migrate.** For a database below the linked beads series' first schema
+  (every Beads 1.4 database, at v74, once `gc` links Beads 1.5), or one whose
+  pinned `bd` is of an older series, the reason `gc` records when it keeps the
+  scope off its native store suggested the opt-in, which never migrates across
+  a series. It now says why the opt-in does not apply and names bd's consent
+  step, `bd migrate schema` (with `--force` on a proxied workspace or where bd
+  names it), and `gc doctor --check bd-schema` for the exact command.
+
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
   metadata filters answers a filtered ready read 501 (`unsupported`, naming the
