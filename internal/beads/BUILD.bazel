@@ -273,6 +273,7 @@ go_test(
         "native_dolt_store_ready_veto_limit_integration_test.go",
         "native_dolt_store_reconnect_test.go",
         "native_dolt_store_release_role_test.go",
+        "native_dolt_store_remote_scan_test.go",
         "native_dolt_store_roles_test.go",
         "native_dolt_store_spy_roles_test.go",
         "native_dolt_store_test.go",

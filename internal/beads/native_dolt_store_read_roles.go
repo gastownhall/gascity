@@ -150,9 +150,36 @@ func (s *NativeDoltStore) Get(id string) (Bead, error) {
 	return out, err
 }
 
+// RemoteLedgerScanDeadline bounds one whole-ledger read
+// (IsWholeLedgerScan) of a library-extension store — a remote one, such as
+// http — in place of the read budget. Such a read is one request per page of
+// rows, so it takes the ledger's page count times the store's latency: a few
+// thousand beads against a hosted store that answers a page in two seconds
+// already approach the 90s budget with nothing wrong, and a store answering
+// more slowly than usual would fail every such read whatever the ledger held.
+// The retry window stays the read budget, so a store that keeps failing is
+// given up on as fast as before; only a read that keeps making progress may
+// run this long. Ten minutes is the containment lease's own cap on how stale a
+// verdict may be (cmd/gc's strandRecheckFreshCap): a census that took longer
+// could not seed a lease anyone accepts.
+const RemoteLedgerScanDeadline = 10 * time.Minute
+
+// IsWholeLedgerScan reports whether query reads a store's whole ledger: every
+// row, closed included, with no filter and no limit. It is the shape of the
+// storage-class containment census and of the storage verbs' own whole-ledger
+// reads, and the one NativeDoltStore.List gives a library-extension store's
+// read RemoteLedgerScanDeadline for. A read of open rows only, such as a
+// cache reconcile, is not one.
+func IsWholeLedgerScan(query ListQuery) bool {
+	return query.AllowScan && query.IncludeClosed && !query.HasFilter() && query.Limit <= 0
+}
+
 // List returns beads matching the query, through the reader role's listing.
 // It sends NativeListPlan's requests over the store's own pushable type set;
-// see NativeListPlan for what a fanned-out plan reads.
+// see NativeListPlan for what a fanned-out plan reads. A whole-ledger read
+// (IsWholeLedgerScan) of a library-extension store runs to
+// RemoteLedgerScanDeadline rather than the read budget, which still
+// bounds its retries.
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
@@ -168,7 +195,11 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 		out   []Bead
 		tally nativeListTally
 	)
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	deadline, retryWindow := s.readRetryBudget(), s.readRetryBudget()
+	if s.libraryExtension && IsWholeLedgerScan(query) {
+		deadline = RemoteLedgerScanDeadline
+	}
+	err := s.withReadRetryWindow(context.Background(), max(deadline, retryWindow), retryWindow, func(ctx context.Context, storage beadslib.Storage) error {
 		tally = nativeListTally{}
 		reader, err := storage.IssueReader()
 		if err != nil {

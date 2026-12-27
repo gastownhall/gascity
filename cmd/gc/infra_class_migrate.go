@@ -1934,15 +1934,24 @@ func confirmInfraConvergence(cityPath string, target infraBindingTarget, logPref
 // then consulted only when the marker records an identity (storeRecorded):
 // a legacy marker takes the full check regardless of opts, which is also
 // what back-fills the identity below.
+//
+// A one-shot whose lease is not accepted does not go straight to its own
+// full check either: sharedContainmentReport first offers it the verdict the
+// last one-shot full check left, under the same acceptance discipline, and
+// otherwise lets one one-shot at a time run the full check
+// (storage_containment_shared_verdict.go). Every hold above has run by then,
+// exactly as for the lease.
 func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, opts storageBootGateOpts) infraMigrationReport {
 	storeRecorded, current, hold := markerWorkStoreIdentityHold(cityPath, target, logPrefix, stderr)
 	if hold != nil {
 		return *hold
 	}
 	if opts.lease && storeRecorded {
-		if leased, ok := leasedContainmentReport(cityPath, target); ok {
+		leased, answer, ok := leasedContainmentReport(cityPath, target)
+		if ok {
 			return leased
 		}
+		return sharedContainmentReport(cityPath, target, logPrefix, stderr, answer)
 	}
 	report := confirmInfraContainment(cityPath, target, logPrefix, stderr)
 	if report.Outcome == infraMigrationConverged && !storeRecorded && !current.empty() {
@@ -1956,14 +1965,15 @@ func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 		} else {
 			// report.basis was captured before this rewrite (confirmInfraContainment
 			// captures first thing, ahead of this caller's own backfill), so its
-			// Marker stamp already names a file this process itself just changed
-			// underneath it — publishing that basis would hand a caller a basis
-			// no later read of the same marker will ever match again, on this of
-			// all boots. Rather than re-stamp around a write already committed,
-			// drop the basis: newContainmentLease then skips publishing this once,
-			// and the very next check captures a basis after the backfill it will
-			// not race again.
-			report.basis = containmentBasis{}
+			// Marker stamp names the marker as it was before the identity line.
+			// The basis is re-captured instead, and kept only when the back-fill
+			// is provably the one thing that changed since the check's own
+			// capture (rebasedContainmentBasis); otherwise it is dropped, and
+			// newContainmentLease skips publishing this once. Keeping it is what
+			// lets this very boot seed a lease (publishBootContainmentLease):
+			// one-shots consult a lease only once the marker records an identity,
+			// which from now on it does.
+			report.basis = rebasedContainmentBasis(cityPath, target, report.basis)
 		}
 	}
 	return report
