@@ -64,6 +64,13 @@ sh_test(
 # `gc runtime check` compile in, brings it to 218,018,960. main grew
 # 10,883,680 bytes in the 28 days since 9fdc52d82c, ~394KB/day, so
 # 230,000,000 keeps ~5.5% headroom, about 30 days of that growth.
+#
+# Re-baselined 2026-12-27 for the beads v1.5.0-rc.1 link (#10314). CI measured
+# 231,165,584 bytes for that PR merged onto main, over the 230,000,000 cap.
+# The link itself adds about 250 KB (measured locally: 228,210,512 bytes at
+# a389789c52, 228,460,464 with the link); the rest is main's growth since the
+# last re-baseline. 244,000,000 keeps the same ~5.5% headroom over the CI
+# measurement.
 sh_test(
     name = "check_native_dependency_surface_test",
     srcs = ["check-native-dependency-surface.sh"],
@@ -75,7 +82,7 @@ sh_test(
         "//:go.sum",
         "//cmd/gc",
     ],
-    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "230000000"},
+    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "244000000"},
 )
 
 go_test(

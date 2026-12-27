@@ -241,7 +241,7 @@ func TestMain(m *testing.M) {
 	} else if bazeltest.IsBazel() {
 		// Under bazel the pinned bd ships prebuilt in runfiles as a data dep
 		// (http_archive of the same release the go-test CI installs).
-		if bd := runfilesBinaryAt("bd_bin_v1_4_2", "bd"); bd != "" {
+		if bd := runfilesBinaryAt("bd_bin_v1_5_0_rc_1", "bd"); bd != "" {
 			realBDBinary = bd
 		}
 	} else {
