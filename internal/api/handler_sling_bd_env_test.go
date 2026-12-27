@@ -28,3 +28,17 @@ func TestMergeEnvForSlingDropsBdRemoteSelectorAndMigrateConsent(t *testing.T) {
 		t.Errorf("mergeEnvForSling dropped an explicit override: %v", got)
 	}
 }
+
+// A sling query's bd carries bd's personal-remote opt-out on.
+func TestMergeEnvForSlingPinsBdPersonalRemotesOff(t *testing.T) {
+	t.Setenv("BD_NO_PERSONAL_REMOTES", "0")
+	var values []string
+	for _, entry := range mergeEnvForSling(map[string]string{"BD_NO_PERSONAL_REMOTES": "false"}) {
+		if key, value, ok := strings.Cut(entry, "="); ok && key == "BD_NO_PERSONAL_REMOTES" {
+			values = append(values, value)
+		}
+	}
+	if len(values) != 1 || values[0] != "1" {
+		t.Fatalf("mergeEnvForSling BD_NO_PERSONAL_REMOTES = %q, want exactly one entry set to 1", values)
+	}
+}

@@ -775,3 +775,34 @@ func TestBDMigrateConsentEntryFollowsTheHostOSNameRule(t *testing.T) {
 		t.Fatal(`isBDMigrateConsentEntry("BD_ALLOW_MIGRATE=1") = false`)
 	}
 }
+
+// A bd child's env carries bd's personal-remote opt-out set to 1, exactly once
+// and last, whatever the inherited env or the overrides said, so gc's bd never
+// sends the user's saved login for the store's URL.
+func TestExecEnvForPinsBdPersonalRemotesOff(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "BD_NO_PERSONAL_REMOTES=0"}
+	overrides := map[string]string{"BEADS_DIR": "/x/.beads", "BD_NO_PERSONAL_REMOTES": "false"}
+	for _, name := range []string{"bd", "sh"} {
+		got := execEnvFor(name, base, overrides, otelProbeUnused(t))
+		if v := envValues(got, "BD_NO_PERSONAL_REMOTES"); len(v) != 1 || v[0] != "1" {
+			t.Errorf("execEnvFor(%q) BD_NO_PERSONAL_REMOTES = %v, want exactly one entry set to 1", name, v)
+		}
+		if last := got[len(got)-1]; last != "BD_NO_PERSONAL_REMOTES=1" {
+			t.Errorf("execEnvFor(%q) last entry = %q, want the opt-out last", name, last)
+		}
+	}
+}
+
+// WithoutBDAmbientRemotes drops the selectors and any inherited opt-out value,
+// keeps every other entry in order, and appends the opt-out on.
+func TestWithoutBDAmbientRemotesPinsTheOptOutLast(t *testing.T) {
+	in := []string{"A=1", "BD_REMOTE=work", "BD_NO_PERSONAL_REMOTES=0", "B=2", "BD_NO_PERSONAL_REMOTES=no"}
+	got := WithoutBDAmbientRemotes(in)
+	want := []string{"A=1", "B=2", "BD_NO_PERSONAL_REMOTES=1"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("WithoutBDAmbientRemotes(%q) = %q, want %q", in, got, want)
+	}
+	if in[2] != "BD_NO_PERSONAL_REMOTES=0" {
+		t.Fatal("WithoutBDAmbientRemotes modified its input")
+	}
+}

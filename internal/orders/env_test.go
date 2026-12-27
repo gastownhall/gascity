@@ -82,3 +82,29 @@ func TestMergeConditionEnvDropsBdRemoteSelectorAndMigrateConsent(t *testing.T) {
 		t.Errorf("mergeConditionEnv dropped BEADS_DIR: %v", got)
 	}
 }
+
+// An order may not turn bd's personal-remote opt-out off for gc's bd: the key
+// is reserved, like BD_REMOTE.
+func TestReservedExecEnvKeysIncludeBdPersonalRemotesOptOut(t *testing.T) {
+	if !IsReservedExecEnvKey("BD_NO_PERSONAL_REMOTES") {
+		t.Fatal(`IsReservedExecEnvKey("BD_NO_PERSONAL_REMOTES") = false, want true`)
+	}
+	order := Order{Name: "o", Env: map[string]string{"BD_NO_PERSONAL_REMOTES": "0"}}
+	if err := ValidateExecEnvOverrides(order); err == nil {
+		t.Fatal("ValidateExecEnvOverrides() = nil, want error for a reserved BD_NO_PERSONAL_REMOTES override")
+	}
+}
+
+// A condition check's bd carries the opt-out on, whatever either side said.
+func TestMergeConditionEnvPinsBdPersonalRemotesOff(t *testing.T) {
+	got := mergeConditionEnv([]string{"PATH=/usr/bin", "BD_NO_PERSONAL_REMOTES=0"}, []string{"BD_NO_PERSONAL_REMOTES=false"})
+	var values []string
+	for _, entry := range got {
+		if len(entry) > len("BD_NO_PERSONAL_REMOTES=") && entry[:len("BD_NO_PERSONAL_REMOTES=")] == "BD_NO_PERSONAL_REMOTES=" {
+			values = append(values, entry[len("BD_NO_PERSONAL_REMOTES="):])
+		}
+	}
+	if len(values) != 1 || values[0] != "1" {
+		t.Fatalf("mergeConditionEnv BD_NO_PERSONAL_REMOTES = %q, want exactly one entry set to 1", values)
+	}
+}

@@ -33,17 +33,43 @@ func WithoutBDRemoteSelectorEnv(environ []string) []string {
 	return out
 }
 
+// BDPersonalRemotesOptOutEnv is bd's orchestrator opt-out from personal
+// remotes and saved logins (processenv.BeadsPersonalRemotesOptOutEnv).
+const BDPersonalRemotesOptOutEnv = processenv.BeadsPersonalRemotesOptOutEnv
+
+// WithoutBDAmbientRemotes returns environ with bd's ambient remote selection
+// off, for a bd child gc starts for its store, lifecycle or probe work: no
+// BDRemoteSelectorEnvKeys entry, no inherited BDPersonalRemotesOptOutEnv value,
+// and BDPersonalRemotesOptOutEnv=1 last. So the child never selects a personal
+// remote and never sends the user's saved login for the store's URL; it
+// authenticates through the credential ladder gc projects, the one gc's
+// in-process store reads. Every bd child env builder applies it last, beside
+// WithoutBDMigrateConsentEnv.
+func WithoutBDAmbientRemotes(environ []string) []string {
+	scrubbed := WithoutBDRemoteSelectorEnv(environ)
+	out := scrubbed[:0:0]
+	for _, entry := range scrubbed {
+		key := envEntryKey(entry)
+		if processenv.IsBeadsPersonalRemotesOptOutEnv(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, BDPersonalRemotesOptOutEnv+"=1")
+}
+
 func isBDRemoteSelectorEntry(entry string) bool {
-	key, _, _ := cutEnvEntry(entry)
+	key := envEntryKey(entry)
 	return processenv.IsBeadsRemoteSelectorEnv(key)
 }
 
-// cutEnvEntry splits a KEY=VALUE entry at its first "=".
-func cutEnvEntry(entry string) (key, value string, ok bool) {
+// envEntryKey returns the KEY of a KEY=VALUE entry: everything before its
+// first "=", or the whole entry when it has none.
+func envEntryKey(entry string) string {
 	for i := 0; i < len(entry); i++ {
 		if entry[i] == '=' {
-			return entry[:i], entry[i+1:], true
+			return entry[:i]
 		}
 	}
-	return entry, "", false
+	return entry
 }

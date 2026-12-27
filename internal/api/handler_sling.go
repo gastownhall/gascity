@@ -560,7 +560,7 @@ func (s *Server) slingRunner() sling.SlingRunner {
 // neither bd's migrate consent nor a bd remote selector, as gc's other bd
 // child envs (cmd/gc mergeRuntimeEnv) do not.
 func mergeEnvForSling(extra map[string]string) []string {
-	return beads.WithoutBDRemoteSelectorEnv(beads.WithoutBDMigrateConsentEnv(execenv.MergeMap(os.Environ(), extra)))
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(execenv.MergeMap(os.Environ(), extra)))
 }
 
 // apiAgentResolver implements sling.AgentResolver for the API context.

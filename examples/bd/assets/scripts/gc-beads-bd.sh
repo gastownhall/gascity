@@ -99,6 +99,10 @@ unset BD_ALLOW_MIGRATE BD_ALLOW_REMOTE_MIGRATE
 # bd ranks ahead of BD_REMOTE; the unset keeps every other call off an
 # operator's exported remote too.
 unset BD_REMOTE
+# And bd's personal-remote opt-out (beads 1.5): with it set, bd neither selects
+# a personal remote nor sends the user's saved login for the store's URL, so
+# every bd call here authenticates through the credential ladder gc projects.
+export BD_NO_PERSONAL_REMOTES=1
 
 # --- Configuration ---
 

@@ -491,7 +491,7 @@ func conditionCheckSensitiveValues(env []string) []string {
 // remote selector never reaches it (beads.WithoutBDMigrateConsentEnv,
 // beads.WithoutBDRemoteSelectorEnv), as gc's other bd child envs do not.
 func mergeConditionEnv(environ, extra []string) []string {
-	return beads.WithoutBDRemoteSelectorEnv(beads.WithoutBDMigrateConsentEnv(execenv.MergeEntries(environ, extra)))
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(execenv.MergeEntries(environ, extra)))
 }
 
 // checkEvent checks if matching events exist after the last cursor position.

@@ -2743,7 +2743,7 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
 	// gc's first bd read migrate every store. Nor a bd remote selector: gc
 	// resolves the scope's store itself (beads.BDRemoteSelectorEnvKeys).
-	return beads.WithoutBDRemoteSelectorEnv(beads.WithoutBDMigrateConsentEnv(out))
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(out))
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to

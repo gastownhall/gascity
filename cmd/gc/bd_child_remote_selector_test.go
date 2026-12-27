@@ -22,12 +22,90 @@ import (
 // with it pinned empty.
 func TestGCBdChildEnvsNeverCarryABDRemoteSelector(t *testing.T) {
 	t.Setenv("BD_REMOTE", "work")
-	cityDir, rigDir := writeAllowSchemaBehindMigrateCity(t, "[beads]\nprovider = \"bd\"\n")
+	builders := bdChildEnvBuilders(t)
+	for _, b := range builders {
+		env := b.build(t)
+		if len(env) == 0 {
+			t.Fatalf("%s: built an empty env; the census cannot see what it would carry", b.name)
+		}
+		for _, entry := range env {
+			if strings.HasPrefix(entry, "BD_REMOTE=") {
+				t.Errorf("%s carries %s: gc resolves the scope's store itself, so its bd never follows an ambient remote selector", b.name, entry)
+			}
+		}
+	}
 
-	builders := []struct {
-		name  string
-		build func(t *testing.T) []string
-	}{
+	// Sessions inherit the controller's environment, so the selector is
+	// pinned empty (tmux turns that into `env -u BD_REMOTE`) rather than
+	// merely not re-exported.
+	session := passthroughEnv()
+	if got, ok := session["BD_REMOTE"]; !ok || got != "" {
+		t.Errorf("session env BD_REMOTE = %q (present=%v), want it pinned empty", got, ok)
+	}
+}
+
+// TestGCBdChildEnvsPinBdPersonalRemotesOff is the census for bd's
+// personal-remote opt-out (beads 1.5, BD_NO_PERSONAL_REMOTES): every bd child
+// gc starts carries it set to 1 exactly once, overriding an inherited value
+// that would turn it off, so gc's bd never sends the user's saved login for a
+// store's URL instead of the credential ladder gc projects, the one gc's
+// in-process store reads. Agent sessions start with it pinned on.
+func TestGCBdChildEnvsPinBdPersonalRemotesOff(t *testing.T) {
+	t.Setenv("BD_NO_PERSONAL_REMOTES", "0")
+	t.Setenv("BD_REMOTE", "work")
+	for _, b := range bdChildEnvBuilders(t) {
+		env := b.build(t)
+		if len(env) == 0 {
+			t.Fatalf("%s: built an empty env; the census cannot see what it would carry", b.name)
+		}
+		var values []string
+		for _, entry := range env {
+			if key, value, ok := strings.Cut(entry, "="); ok && key == "BD_NO_PERSONAL_REMOTES" {
+				values = append(values, value)
+			}
+		}
+		if len(values) != 1 || values[0] != "1" {
+			t.Errorf("%s carries BD_NO_PERSONAL_REMOTES = %q, want exactly one entry set to 1", b.name, values)
+		}
+	}
+
+	session := passthroughEnv()
+	if got := session["BD_NO_PERSONAL_REMOTES"]; got != "1" {
+		t.Errorf("session env BD_NO_PERSONAL_REMOTES = %q, want it pinned to 1", got)
+	}
+}
+
+// TestGCBeadsBdScriptPinsBdPersonalRemotesOff pins the bd pack's provider
+// script: it exports the opt-out at top level, before any code that can run bd.
+func TestGCBeadsBdScriptPinsBdPersonalRemotesOff(t *testing.T) {
+	data, err := bdpack.PackFS.ReadFile("assets/scripts/gc-beads-bd.sh")
+	if err != nil {
+		t.Fatalf("read gc-beads-bd.sh: %v", err)
+	}
+	script := string(data)
+	export := regexp.MustCompile(`(?m)^export BD_NO_PERSONAL_REMOTES=1$`).FindStringIndex(script)
+	if export == nil {
+		t.Fatal("gc-beads-bd.sh does not export BD_NO_PERSONAL_REMOTES=1 at top level")
+	}
+	firstFunction := regexp.MustCompile(`(?m)^[a-z_]+\(\) \{$`).FindStringIndex(script)
+	if firstFunction != nil && firstFunction[0] < export[0] {
+		t.Fatal("gc-beads-bd.sh exports BD_NO_PERSONAL_REMOTES after its first function definition; export it before any code that can run bd")
+	}
+}
+
+// bdChildEnvBuilder builds one of gc's bd child environments.
+type bdChildEnvBuilder struct {
+	name  string
+	build func(t *testing.T) []string
+}
+
+// bdChildEnvBuilders returns every bd child environment builder the census
+// covers, over a bd-provider city, including a real child run through the city
+// bd command runner.
+func bdChildEnvBuilders(t *testing.T) []bdChildEnvBuilder {
+	t.Helper()
+	cityDir, rigDir := writeAllowSchemaBehindMigrateCity(t, "[beads]\nprovider = \"bd\"\n")
+	return []bdChildEnvBuilder{
 		{name: "mergeRuntimeEnv over the process env", build: func(*testing.T) []string {
 			return mergeRuntimeEnv(os.Environ(), map[string]string{"BEADS_DIR": filepath.Join(cityDir, ".beads")})
 		}},
@@ -61,25 +139,6 @@ func TestGCBdChildEnvsNeverCarryABDRemoteSelector(t *testing.T) {
 			}
 			return strings.Split(string(out), "\n")
 		}},
-	}
-	for _, b := range builders {
-		env := b.build(t)
-		if len(env) == 0 {
-			t.Fatalf("%s: built an empty env; the census cannot see what it would carry", b.name)
-		}
-		for _, entry := range env {
-			if strings.HasPrefix(entry, "BD_REMOTE=") {
-				t.Errorf("%s carries %s: gc resolves the scope's store itself, so its bd never follows an ambient remote selector", b.name, entry)
-			}
-		}
-	}
-
-	// Sessions inherit the controller's environment, so the selector is
-	// pinned empty (tmux turns that into `env -u BD_REMOTE`) rather than
-	// merely not re-exported.
-	session := passthroughEnv()
-	if got, ok := session["BD_REMOTE"]; !ok || got != "" {
-		t.Errorf("session env BD_REMOTE = %q (present=%v), want it pinned empty", got, ok)
 	}
 }
 

@@ -1890,6 +1890,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own `bd` ignores it. On Windows, this scrub and the existing migrate-consent
   scrub now match variable names regardless of case.
 
+- **gc's bd calls, agent sessions, orders and gates never use a personal bd
+  remote or a saved bd login.** From Beads 1.5 (named remotes), bd sends the
+  login a user saved with `bd remote login <url>` for a workspace connected to
+  that URL, instead of the `BEADS_HTTP_TOKEN`, token command or credentials
+  file gc projects, while gc's own in-process store never reads saved logins.
+  One `bd remote login` for a city's Beads Cloud URL, by an operator or by an
+  agent, therefore made the city's bd processes authenticate as that login
+  while gc's store kept the city's credentials. gc now sets bd's opt-out,
+  `BD_NO_PERSONAL_REMOTES=1`, for every bd it starts, the bd provider script,
+  order conditions and gates, and pins it for agent sessions; with it set, bd
+  also ignores `BD_REMOTE`, `bd connect NAME` directory bindings and the
+  user's default remote. An order's `[order.env]` may not set it; a
+  `[workspace.env]`, provider or agent value still applies to that city's
+  sessions. A bd older than 1.5 ignores the variable. Outside gc, a personal
+  `bd remote login` keeps working in your own shell.
+
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method
   (`method = client_credentials` or `method = helper`). gc's in-process store
