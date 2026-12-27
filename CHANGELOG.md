@@ -3233,16 +3233,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run `gc runtime heartbeat --duration <d>`; a foreground wait also holds a
   claude or codex seat on tmux while its busy indicator shows (#6748).
 - **The controller's demand reads can add load to a slow Beads Cloud
-  project.** On a city whose work store is a Beads Cloud (`bd connect`)
-  project opened in process, each patrol tick's demand pass makes two live
-  reads of that store: the open list, and the ready snapshot, whose blocking
-  check reads dependency edges. When the cell is slow, a read can run out its
-  90 s retry budget, and nothing carries the failure to the next pass, so every
-  tick issues both reads again, adding load and 503s. Raise `[daemon]
-  patrol_interval` (for example to `"60s"`; the default is `"30s"`) to space
-  the passes out. Cities whose work store is local (Dolt or SQLite) are not
-  affected. A fix that backs off after a failed read is planned; #10321 tracks
-  the structural fix.
+  project.** On a city whose work store, or a rig's store, is a Beads Cloud
+  (`bd connect`) project opened in process, every demand pass reads that
+  store live: its open beads, and its ready set, whose blocking check reads
+  each candidate's dependency edges and then the blockers they name. When
+  the cell is slow, a read can run out its 90 s retry budget, and nothing
+  backs off after a failure, so the next pass issues the same reads again,
+  adding load and 503s. Raising `[daemon] patrol_interval` (the default is
+  `"30s"`) lowers their rate only while the reads finish quickly: a 60 s
+  interval does not space out reads that run out their 90 s budget. Cities
+  whose stores are all local (Dolt or SQLite) are not affected. A fix that
+  backs off after a failed read is planned; #10321 tracks the structural fix.
 
 ## [1.5.3] - 2026-12-16
 
