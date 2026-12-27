@@ -470,12 +470,15 @@ func pinTestBdInventory(t testing.TB) {
 }
 
 // TestGcBdSplitRefusesTheBd150Verbs pins the split-city decisions for the
-// commands bd 1.5.0 adds. Its HTTP credential verbs and its BDP client verbs
-// reach no bead store gc routes, so a split city's gc bd refuses every one of
-// them (aliases included) until it is vetted, and `auth login` names the
-// reason an agent session must never run it: for a credentials-file section
-// with method = helper, bd runs the helper in the foreground with the
-// terminal and no timeout.
+// commands bd 1.5.0 adds. Its HTTP credential verbs, its BDP client verbs and
+// its personal-service verbs reach no bead store gc routes, so a split city's
+// gc bd refuses every one of them (aliases included) until it is vetted, and
+// both ways bd names a service for one command are refused: the global
+// -R/--remote wherever it appears, and a qualified //NAME/ID operand of the
+// verbs bd reads one on (show, update, close, delete). `auth login` and
+// `remote login` name the reason an agent session must never run them: they
+// can wait on input (a credential helper's prompt, a token on stdin) that no
+// agent session answers.
 func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 	inv := bdflags.InventoryByName("bd-1.5.0")
 	if inv == nil {
@@ -496,14 +499,55 @@ func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 		{"asbuilt"},
 		{"stdlib"},
 		{"dolt", "drop-database"},
+		// bd 1.5.0-rc.2: personal services, and the global -R/--remote that
+		// selects one, which is refused wherever it appears.
+		{"remote", "list"},
+		{"remote", "add", "prod", "https://bd.example.com"},
+		{"remote", "login"},
+		{"remote", "default", "prod"},
+		{"disconnect"},
+		{"-R", "prod", "list"},
+		{"list", "--remote", "prod"},
+		// bd 1.5.0-rc.2's other service selector: a qualified //NAME/ID
+		// operand, which beads cmd/bd/qualified.go planQualified sends to
+		// the named remote NAME on show, update, close and delete. It is
+		// refused under an alias, beside a plain id and after --, too.
+		{"show", "//work/tst-1"},
+		{"view", "//work/tst-1"},
+		{"close", "//work/tst-1"},
+		{"done", "//work/tst-1"},
+		{"close", "tst-2", "//work/tst-1"},
+		{"close", "--", "//work/tst-1"},
+		{"update", "//work/tst-1", "--status", "in_progress"},
+		{"delete", "//work/tst-1", "--force"},
 	} {
 		res := resolveBdSplitCommand(inv, argv, "/scope")
 		if res.refusal == "" {
 			t.Errorf("gc bd %s was forwarded on a split city (path %q); want a refusal", strings.Join(argv, " "), res.path)
 		}
+		qualified := slices.ContainsFunc(argv, func(arg string) bool { return strings.HasPrefix(arg, "//") })
+		if qualified && !strings.Contains(res.refusal, bdSplitQualifiedOperandWhy) {
+			t.Errorf("gc bd %s refusal = %q, want the qualified-operand reason %q", strings.Join(argv, " "), res.refusal, bdSplitQualifiedOperandWhy)
+		}
 	}
-	login := resolveBdSplitCommand(inv, []string{"auth", "login"}, "/scope")
-	if !strings.Contains(login.refusal, "no agent session answers") {
-		t.Errorf("gc bd auth login refusal = %q, want it to say a credential helper can wait on a prompt no agent session answers", login.refusal)
+	// Only a leading // makes an operand qualified, and only those four verbs
+	// read one: a plain id, an id with // inside it, and a // positional of
+	// another verb (comment text here) are not refused on that ground.
+	for _, argv := range [][]string{
+		{"show", "tst-1"},
+		{"close", "tst-1"},
+		{"show", "tst//1"},
+		{"update", "tst-1//x", "--status", "in_progress"},
+		{"comments", "add", "tst-1", "//literal text"},
+	} {
+		if res := resolveBdSplitCommand(inv, argv, "/scope"); res.refusal != "" {
+			t.Errorf("gc bd %s was refused on a split city: %q; want it forwarded to its judge", strings.Join(argv, " "), res.refusal)
+		}
+	}
+	for _, argv := range [][]string{{"auth", "login"}, {"remote", "login"}} {
+		login := resolveBdSplitCommand(inv, argv, "/scope")
+		if !strings.Contains(login.refusal, "no agent session answers") {
+			t.Errorf("gc bd %s refusal = %q, want it to say the login can wait on input no agent session answers", strings.Join(argv, " "), login.refusal)
+		}
 	}
 }
