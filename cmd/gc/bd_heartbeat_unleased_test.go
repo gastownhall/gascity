@@ -19,6 +19,11 @@ import (
 // a proxy that withholds the capabilities a cell lacks.
 const cellHeartbeatRefusal = `Error: heartbeat demo-abc: bd serve at http://127.0.0.1:53235 (bd_version 1.4.2) does not advertise capability "issues.heartbeat", which heartbeatIssue requires`
 
+// enterpriseHeartbeatRefusal is the Enterprise bd build's refusal of the same
+// heartbeat: it classifies the command against the server's advertised
+// capabilities before it dials, in the shape it uses for `bd blocked`.
+const enterpriseHeartbeatRefusal = `Error: bd heartbeat requires server capability "issues.heartbeat"; bd serve at http://127.0.0.1:53235 (bd_version 1.4.2) does not advertise it — upgrade the server or run in a local workspace`
+
 // heartbeatCellBdScript is a fake bd for a cell: `heartbeat` fails with the
 // refusal above (or with HEARTBEAT_ERR when set), and `show` answers the bead
 // SHOW_JSON describes. Every call is appended to CALL_LOG.
@@ -135,7 +140,7 @@ func TestGcBdHeartbeatFailsWhenTheClaimIsGone(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			heartbeatCellSetup(t, tc.showJSON)
+			callLog := heartbeatCellSetup(t, tc.showJSON)
 			t.Setenv("BEADS_ACTOR", "rig/worker")
 
 			var stdout, stderr bytes.Buffer
@@ -145,12 +150,13 @@ func TestGcBdHeartbeatFailsWhenTheClaimIsGone(t *testing.T) {
 			if msg := stderr.String(); !strings.Contains(msg, "no longer yours") || !strings.Contains(msg, tc.want) {
 				t.Fatalf("stderr = %q, want it to say the claim is no longer yours and %s", msg, tc.want)
 			}
+			assertOnlyHeartbeatAndReads(t, heartbeatBdCalls(t, callLog))
 		})
 	}
 }
 
 func TestGcBdHeartbeatFailsWhenTheBeadIsGone(t *testing.T) {
-	heartbeatCellSetup(t, "")
+	callLog := heartbeatCellSetup(t, "")
 	t.Setenv("BEADS_ACTOR", "rig/worker")
 	t.Setenv("SHOW_MISSING", "1")
 
@@ -161,6 +167,26 @@ func TestGcBdHeartbeatFailsWhenTheBeadIsGone(t *testing.T) {
 	if msg := stderr.String(); !strings.Contains(msg, "demo-abc") || !strings.Contains(msg, "no longer exists") {
 		t.Fatalf("stderr = %q, want it to say the bead no longer exists", msg)
 	}
+	assertOnlyHeartbeatAndReads(t, heartbeatBdCalls(t, callLog))
+}
+
+// TestGcBdHeartbeatAnswersTheEnterpriseRefusal pins the Enterprise bd build's
+// refusal, which names the capability as a requirement of the command rather
+// than of the handshake: it is the same missing capability, so it gets the
+// same claim check.
+func TestGcBdHeartbeatAnswersTheEnterpriseRefusal(t *testing.T) {
+	callLog := heartbeatCellSetup(t, `[{"id":"demo-abc","title":"Fix the parser","status":"in_progress","issue_type":"task","assignee":"rig/worker"}]`)
+	t.Setenv("BEADS_ACTOR", "rig/worker")
+	t.Setenv("HEARTBEAT_ERR", enterpriseHeartbeatRefusal)
+
+	var stdout, stderr bytes.Buffer
+	if got := doBd([]string{"heartbeat", "demo-abc"}, &stdout, &stderr); got != 0 {
+		t.Fatalf("doBd(heartbeat) = %d, want 0; stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+	}
+	if out := stdout.String(); !strings.Contains(out, "claim held") {
+		t.Fatalf("stdout = %q, want a heartbeat line saying the claim is held", out)
+	}
+	assertOnlyHeartbeatAndReads(t, heartbeatBdCalls(t, callLog))
 }
 
 // TestGcBdHeartbeatKeepsTheRefusalWithoutAnExplicitActor pins that the claim
@@ -222,6 +248,8 @@ func TestBdHeartbeatCapabilityRefused(t *testing.T) {
 		{text: cellHeartbeatRefusal, want: true},
 		{text: `Error: heartbeat demo-abc: operation "Heartbeater.Heartbeat" not supported by the http backend (capability "issues.heartbeat" not advertised by bd serve at http://h:1)`, want: true},
 		{text: `{"error": "heartbeat demo-abc: bd serve at http://h:1 (bd_version 1.4.2) does not advertise capability \"issues.heartbeat\", which heartbeatIssue requires"}`, want: true},
+		{text: enterpriseHeartbeatRefusal, want: true},
+		{text: `Error: bd blocked requires server capability "issues.blocked"; bd serve at http://h:1 (bd_version 1.4.2) does not advertise it`, want: false},
 		{text: "Error: heartbeat demo-abc: issue already claimed by rig/other", want: false},
 		{text: "Error: heartbeat demo-abc: lease expired", want: false},
 		{text: `Error: bd serve at http://h:1 (bd_version 1.4.2) does not advertise capability "issues.batchApply", which applyBatch requires`, want: false},
@@ -300,6 +328,30 @@ func TestGcBdHeartbeatHoldsAClaimSpelledAnotherWay(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			if got := doBd([]string{"heartbeat", "demo-abc"}, &stdout, &stderr); got != 0 {
 				t.Fatalf("doBd(heartbeat) = %d, want 0: %q holds %q's claim; stderr=%q", got, tc.actor, tc.assignee, stderr.String())
+			}
+		})
+	}
+}
+
+// TestGcBdHeartbeatPrefersBEADSActorOverBDActor pins bd's precedence when
+// both variables are set: BEADS_ACTOR names the actor, and BD_ACTOR is only
+// its deprecated fallback.
+func TestGcBdHeartbeatPrefersBEADSActorOverBDActor(t *testing.T) {
+	for _, tc := range []struct {
+		name, assignee string
+		want           int
+	}{
+		{name: "BEADS_ACTOR holds the claim", assignee: "rig/worker", want: 0},
+		{name: "only BD_ACTOR holds the claim", assignee: "rig/other", want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heartbeatCellSetup(t, `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"`+tc.assignee+`"}]`)
+			t.Setenv("BEADS_ACTOR", "rig/worker")
+			t.Setenv("BD_ACTOR", "rig/other")
+
+			var stdout, stderr bytes.Buffer
+			if got := doBd([]string{"heartbeat", "demo-abc"}, &stdout, &stderr); got != tc.want {
+				t.Fatalf("doBd(heartbeat) = %d, want %d: BEADS_ACTOR (rig/worker) names the caller, not BD_ACTOR; stderr=%q", got, tc.want, stderr.String())
 			}
 		})
 	}

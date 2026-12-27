@@ -51,17 +51,27 @@ func isHeartbeatCapabilityRefusal(err error) bool {
 }
 
 // bdHeartbeatCapabilityRefused reports whether text is bd's refusal of a
-// heartbeat for want of the issues.heartbeat capability (bd 1.3 through 1.4):
-// the handshake's `bd serve at <url> (bd_version <v>) does not advertise
-// capability "issues.heartbeat", which heartbeatIssue requires`, or the http
-// store's `... (capability "issues.heartbeat" not advertised ...)`. Any other
-// heartbeat failure, such as a lost or foreign claim, is not this refusal.
+// heartbeat for want of the issues.heartbeat capability. The shapes:
+//
+//   - OSS bd 1.3 through 1.4, at the handshake: `bd serve at <url>
+//     (bd_version <v>) does not advertise capability "issues.heartbeat",
+//     which heartbeatIssue requires`;
+//   - OSS bd's http store: `... (capability "issues.heartbeat" not
+//     advertised ...)`;
+//   - the Enterprise bd build, which classifies the command before it dials:
+//     `bd heartbeat requires server capability "issues.heartbeat"; bd serve
+//     at <url> (bd_version <v>) does not advertise it ...`, the shape
+//     isBdBlockedUnsupported matches for `bd blocked`.
+//
+// Any other heartbeat failure, such as a lost or foreign claim, is not this
+// refusal.
 func bdHeartbeatCapabilityRefused(text string) bool {
 	msg := strings.ToLower(text)
 	if !strings.Contains(msg, heartbeatCapability) {
 		return false
 	}
 	return strings.Contains(msg, "does not advertise capability") ||
+		strings.Contains(msg, "requires server capability") ||
 		(strings.Contains(msg, "not supported by the") && strings.Contains(msg, "not advertised"))
 }
 
