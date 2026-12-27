@@ -13,6 +13,7 @@ go_test(
     srcs = [
         "claude_underscore_test.go",
         "discovery_test.go",
+        "known_layout_test.go",
         "testenv_import_test.go",
     ],
     embed = [":transcript"],

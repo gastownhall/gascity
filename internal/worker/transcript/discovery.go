@@ -52,6 +52,22 @@ var keyedFinders = map[string]func(searchPaths []string, workDir, sessionID stri
 	},
 }
 
+// HasKnownLayout reports whether provider names a family whose transcript
+// layout gc knows. It is false for a custom wrapper whose name says nothing
+// about the agent CLI it starts: a miss for such a provider does not show that
+// the session has no transcript.
+func HasKnownLayout(provider string) bool {
+	// Claude variants keep their provider name rather than a canonical family.
+	if strings.Contains(strings.ToLower(provider), "claude") {
+		return true
+	}
+	family := sessionlog.ProviderFamily(provider)
+	if _, keyed := keyedFinders[family]; keyed {
+		return true
+	}
+	return family == "mimocode" || family == "auto"
+}
+
 // HasKeyedLookup reports whether DiscoverKeyedPath can resolve a transcript
 // of provider's family by a session key at all: a family-specific by-id
 // lookup, or the generic one SupportsIDLookup allows.

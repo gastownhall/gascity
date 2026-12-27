@@ -60,16 +60,3 @@ func TestDoctorStartupWrapperCodexTranscript(t *testing.T) {
 		})
 	}
 }
-
-func TestDoctorKnownTranscriptProvider(t *testing.T) {
-	for _, tc := range []struct {
-		provider string
-		known    bool
-	}{
-		{"claude-eco", true}, {"codex", true}, {"gemini", true}, {"custom-wrapper", false},
-	} {
-		if got := doctorKnownTranscriptProvider(tc.provider); got != tc.known {
-			t.Errorf("doctorKnownTranscriptProvider(%q) = %v, want %v", tc.provider, got, tc.known)
-		}
-	}
-}

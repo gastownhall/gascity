@@ -10,8 +10,8 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/session"
-	"github.com/gastownhall/gascity/internal/sessionlog"
 	"github.com/gastownhall/gascity/internal/worker"
+	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
 
 // doctorLiveSessionInfos lists every live (non-closed) session from the
@@ -81,7 +81,7 @@ func doctorStartupNudgeActivityLookup(cityPath string, cfg *config.City) doctor.
 				continue
 			}
 			path, provider, resolved, diagnostic := resolveStoredSessionLogSource(cityPath, cfg, front, info.ID, searchPaths)
-			if resolved && path == "" && !doctorKnownTranscriptProvider(provider) {
+			if resolved && path == "" && !workertranscript.HasKnownLayout(provider) {
 				logCtx, ok := resolveSessionLogContext(cityPath, cfg, front, info.ID)
 				if ok && workDirCounts[logCtx.workDir] == 1 && canFallbackStoredSessionLogByWorkDir(front, logCtx) {
 					candidate := factory.DiscoverWorkDirTranscript("codex", logCtx.workDir)
@@ -109,21 +109,6 @@ func doctorStartupNudgeActivityLookup(cityPath string, cfg *config.City) doctor.
 			results[observation.SessionName] = doctor.StartupNudgeActivity{Observed: startupTranscriptHasActivityAfter(transcript.Session.Messages, observation.RecordedAt)}
 		}
 		return results
-	}
-}
-
-// doctorKnownTranscriptProvider restricts the additional Codex search to wrappers
-// whose provider family has no dedicated transcript resolver.
-func doctorKnownTranscriptProvider(provider string) bool {
-	// Claude variants retain their provider name rather than a canonical family.
-	if strings.Contains(strings.ToLower(strings.TrimSpace(provider)), "claude") {
-		return true
-	}
-	switch sessionlog.ProviderFamily(provider) {
-	case "claude", "auto", "auggie", "amp", "codex", "copilot", "cursor", "grok", "kiro", "gemini", "kimi", "mimocode", "opencode", "zcode", "pi", "antigravity":
-		return true
-	default:
-		return false
 	}
 }
 
