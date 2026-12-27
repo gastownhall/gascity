@@ -1760,6 +1760,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names no `BD_ALLOW_*` variable. `beads.migrate_command` replaces only the
   migrate step, and its template gains `{{.Force}}`.
 
+- **The native-store preflight no longer tells a city to set
+  `beads.allow_schema_behind_migrate` for a database the setting cannot
+  migrate.** For a database below the linked beads series' first schema
+  (every Beads 1.4 database, at v74, once `gc` links Beads 1.5), or one whose
+  pinned `bd` is of an older series, the reason `gc` records when it keeps the
+  scope off its native store suggested the opt-in, which never migrates across
+  a series. It now says why the opt-in does not apply and names bd's consent
+  step, `bd migrate schema` (with `--force` on a proxied workspace or where bd
+  names it), and `gc doctor --check bd-schema` for the exact command.
+
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
   metadata filters answers a filtered ready read 501 (`unsupported`, naming the

@@ -140,7 +140,10 @@ pins: migrating changes the schema for every client of the database at once,
 and a `bd` built for the older schema refuses it afterwards, so it is your
 call when every client is ready. The one exception is a city that sets
 `beads.allow_schema_behind_migrate = true`, which lets Gas City's own store
-migrate a database that is behind when it opens it.
+migrate a database that is behind when it opens it, but only within the beads
+series `gc` links: it never migrates a database across a series, such as one
+still at a Beads 1.4 schema (v74) under a `gc` that links Beads 1.5, and it
+does nothing while the pinned `bd` is of an older series than that library.
 
 You do not have to track which databases are left. `gc start`, `gc reload`
 (without `--async`) and the `bd-schema` check of `gc doctor` name each database
