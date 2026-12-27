@@ -667,7 +667,10 @@ func (l *externalReadsLane) readSource(s externalSource, r *sourceRead, ended ch
 // leg's last good result instead while that result is fresh, marked with the
 // failure (FailedRead): a failure says nothing new about the leg's rows, so
 // the pass serves its last good rows, as it does while a read is in flight,
-// until they go stale on their own end time. A partial read answered, and
+// until they go stale on their own end time. The kept result holds both of the
+// leg's reads from one earlier pass, so a fresh read of one kind beside a
+// failed read of the other is not merged into it; with the backoff published,
+// a failed read holds the other back anyway. A partial read answered, and
 // replaces it like a good read. Callers hold mu.
 func (l *externalReadsLane) keepLastGood(key sourceKey, res sourceResult, freshFor time.Duration) sourceResult {
 	failure := res.demandFailure()

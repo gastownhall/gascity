@@ -1719,16 +1719,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every demand pass reads each work store live, its open work and its ready
   set. A store that cannot answer those reads within the read budget, such as
   a hosted HTTP bead store (Beads Cloud) under load, failed them after spending
-  the budget, and the next pass started them again, every patrol, which kept
-  the store's server busy for every other client. Now a live demand read that
-  fails, other than with a partial result, is skipped for that store for one
-  patrol interval (at least 2 seconds), twice as long after each further
-  consecutive failure, up to 5 minutes, and a successful read clears it. A pass
-  inside that window does what a pass does when the read fails: it counts the
-  store's cached rows where it has them and reports its demand partial, which
-  keeps sessions rather than draining them. The skip is logged once per window,
-  not once per assignee. The legacy demand pass and the v2 external-reads lane
-  both back off.
+  the budget, and the next pass, often already queued behind the failed one,
+  started them again, which kept the store's server busy for every other
+  client. Now a live demand read that fails, other than with a partial result,
+  holds both of that store's live demand reads back for one patrol interval
+  (at least 2 seconds), or for twice as long as the failed read ran, up to 5
+  minutes, when that is longer. Each further consecutive failure doubles the
+  hold, up to 5 minutes, or one patrol interval when that is longer, and a
+  successful read clears it. A store that keeps failing still gets one read
+  per hold, so the controller loads it less but does not leave it idle.
+  Meanwhile each reconciler serves what it serves when the read fails: the v2
+  reconciler keeps serving the store's last good read, as complete, while it
+  is fresh (three patrol intervals from that read), the legacy reconciler
+  counts the store's cached rows where it has them, and past that the store's
+  demand is reported partial, which keeps sessions rather than draining them.
+  The skip is logged once per hold, not once per assignee.
 
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
