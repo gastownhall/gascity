@@ -140,22 +140,45 @@ func TestBuildTimeIsSourceDerivedNotWallClock(t *testing.T) {
 func TestBuildTargetDisablesGreenTeaGC(t *testing.T) {
 	makefile := readMakefile(t)
 
-	def := regexp.MustCompile(`(?m)^GC_GOEXPERIMENT\s*\?=\s*(\S*)\s*$`).FindStringSubmatch(makefile)
-	if len(def) != 2 || def[1] != "nogreenteagc" {
-		t.Fatalf("Makefile must default GC_GOEXPERIMENT to nogreenteagc (#9156), got %q", def)
+	defs := regexp.MustCompile(`(?m)^GC_GOEXPERIMENT\s*[:+?!]*=.*$`).FindAllString(makefile, -1)
+	if len(defs) != 1 || !regexp.MustCompile(`^GC_GOEXPERIMENT \?= nogreenteagc$`).MatchString(defs[0]) {
+		t.Fatalf("Makefile must assign GC_GOEXPERIMENT exactly once, as `GC_GOEXPERIMENT ?= nogreenteagc` (#9156); got %q", defs)
+	}
+	// GC_GO must run the toolchain go.mod selects, resolved with GOEXPERIMENT
+	// unset (go1.24's cmd/go panics on nogreenteagc while switching
+	// toolchains), with GOROOT pinned to it.
+	for name, want := range map[string]string{
+		"GC_GOROOT": "$(shell GOEXPERIMENT= go env GOROOT)",
+		"GC_GO":     "GOROOT='$(GC_GOROOT)' '$(GC_GOROOT)/bin/go'",
+	} {
+		def := regexp.MustCompile(`(?m)^`+name+`\s*[:+?!]*=\s*(.*)$`).FindAllStringSubmatch(makefile, -1)
+		if len(def) != 1 || !strings.Contains(def[0][1], want) {
+			t.Errorf("Makefile must define %s exactly once, containing %s; got %q", name, want, def)
+		}
 	}
 
-	lines := goBuildLine.FindAllString(buildRecipe(t, makefile), -1)
-	if len(lines) == 0 {
-		t.Fatal("build recipe has no go build line")
+	// The whole build target, including any conditional blocks, up to the
+	// blank line that ends it.
+	block := regexp.MustCompile(`(?ms)^build:\n(.*?)(?:\n\n|\z)`).FindStringSubmatch(makefile)
+	if len(block) != 2 {
+		t.Fatal("Makefile has no build target")
 	}
-	for _, line := range lines {
-		if !strings.Contains(line, "GOEXPERIMENT=$(GC_GOEXPERIMENT) ") {
-			t.Errorf("go build line does not set GOEXPERIMENT=$(GC_GOEXPERIMENT) (#9156):\n%s", line)
+	// Any line that may run a Go toolchain must be a plain, experiment-carrying
+	// $(GC_GO) build.
+	goLine := regexp.MustCompile(`\bgo\b|\$\(GO|\$\(GC_GO\)|\bGOEXPERIMENT\b`)
+	wantLine := regexp.MustCompile(`^\t@?GOEXPERIMENT=\$\(GC_GOEXPERIMENT\) (?:CGO_ENABLED=[01] )?\$\(GC_GO\) build [^;&|]*$`)
+	builds := 0
+	for _, line := range strings.Split(block[1], "\n") {
+		if !goLine.MatchString(line) {
+			continue
 		}
-		if !strings.Contains(line, "$(GC_GO) build") {
-			t.Errorf("go build line must run $(GC_GO): a base Go older than 1.26 panics on "+
-				"GOEXPERIMENT=nogreenteagc while it switches toolchains:\n%s", line)
+		builds++
+		if !wantLine.MatchString(line) {
+			t.Errorf("build target line must be `GOEXPERIMENT=$(GC_GOEXPERIMENT) [CGO_ENABLED=n] $(GC_GO) build ...` "+
+				"with nothing chained after it (#9156):\n%s", line)
 		}
+	}
+	if builds == 0 {
+		t.Fatal("build target has no go build line")
 	}
 }

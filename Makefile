@@ -38,10 +38,14 @@ BUILD_TIME := $(shell git show -s --format=%cI HEAD 2>/dev/null || echo unknown)
 # GC_GOEXPERIMENT=` to build with Go's default collector. This value replaces
 # any GOEXPERIMENT in the environment.
 GC_GOEXPERIMENT ?= nogreenteagc
-# The go binary of the toolchain go.mod selects, resolved with GOEXPERIMENT
-# unset. A base Go older than 1.26 does not know nogreenteagc, and its cmd/go
-# panics while it switches to the selected toolchain if GOEXPERIMENT names it.
-GC_GO = $(shell GOEXPERIMENT= go env GOROOT)/bin/go
+# The toolchain go.mod selects, resolved with GOEXPERIMENT unset: a base Go
+# older than 1.25 does not know nogreenteagc, and go1.24's cmd/go panics while
+# it switches toolchains if GOEXPERIMENT names it. GC_GO runs that toolchain's
+# go with GOROOT pinned to it, as Go's own toolchain switch does, so an
+# exported GOROOT (mise sets one) cannot pair it with another release's
+# compiler.
+GC_GOROOT = $(or $(shell GOEXPERIMENT= go env GOROOT),$(error cannot resolve the Go toolchain: `go env GOROOT` failed))
+GC_GO = GOROOT='$(GC_GOROOT)' '$(GC_GOROOT)/bin/go'
 
 LDFLAGS := -X main.version=$(VERSION) \
            -X main.commit=$(COMMIT)$(DIRTY) \
