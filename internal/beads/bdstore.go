@@ -570,6 +570,10 @@ type BdStore struct {
 	// broken) so incapable-because-broken stays distinguishable from
 	// incapable-because-old on every later capability answer.
 	condWriteProbeErr error
+	// condWriteHTTPScope records that the probe found an http (`bd connect`)
+	// scope, where conditional writes are never offered
+	// (bdHTTPScopeConditionalWritesReason).
+	condWriteHTTPScope bool
 
 	// condWritesStamp carries the factory-stamped beads.conditional_writes
 	// mode plus the once-per-store degrade latch, under its own mutex
