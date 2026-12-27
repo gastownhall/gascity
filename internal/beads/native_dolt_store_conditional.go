@@ -211,19 +211,12 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 }
 
 // conditionalWriteVeto reports whether refusal is the backend refusing a
-// conditional write as such: it names a capability token (an operation the
-// server does not advertise), or it refuses the revision guard itself (an
-// ExpectedVersion or revision member). A refusal of any other request field
-// names neither.
+// conditional write as such: it names a capability token, an operation the
+// server does not advertise. A refusal of a request field (the client's
+// inexpressible-member refusal names the role method, and no token) is a fact
+// about that request and keeps its own error.
 func conditionalWriteVeto(refusal *beadslib.ErrUnsupported) bool {
-	if refusal == nil {
-		return false
-	}
-	if strings.TrimSpace(refusal.Capability) != "" {
-		return true
-	}
-	op := strings.ToLower(refusal.Op)
-	return strings.Contains(op, "expectedversion") || strings.Contains(op, "revision")
+	return refusal != nil && strings.TrimSpace(refusal.Capability) != ""
 }
 
 // markLibraryExtensionStore records that the factory opened this store
@@ -242,6 +235,10 @@ func conditionalWriteVeto(refusal *beadslib.ErrUnsupported) bool {
 //     fences, so this is decided by the open path, not per server.
 //   - AtomicTx reports false until a batch apply has succeeded on the store,
 //     because the backend may not serve batch apply at all.
+//
+// The mark is a property of this open path only. Another path that opens a
+// native store over a served backend (a storage binding's own open) does not
+// set it, and keeps the store's default answers.
 func (s *NativeDoltStore) markLibraryExtensionStore() {
 	s.revisionFencesWithheld = libraryExtensionConditionalWritesReason
 	s.libraryExtension = true
@@ -655,13 +652,14 @@ func (s *NativeDoltStore) conditionalWriteError(
 	if errors.Is(err, issueops.ErrNotFound) {
 		return fmt.Errorf("bead %q: %w: %w", id, ErrNotFound, err)
 	}
-	// A refusal that wrote nothing because the backend cannot serve this
-	// fenced write -- the batch door or the deleter not advertised, or the
-	// backend refusing the revision guard itself -- is the capability veto,
-	// never a reason to retry unfenced. The latches only record which
-	// operation is missing, for the one-time warning. A refusal of some other
-	// request field is not that veto (callers read ErrConditionalWriteUnsupported
-	// as "this store has no compare-and-set") and keeps its own error.
+	// A refusal that wrote nothing because the backend does not serve this
+	// fenced write -- one naming a capability token, such as the batch door or
+	// the deleter not advertised -- is the capability veto, never a reason to
+	// retry unfenced. The latches only record which operation is missing, for
+	// the one-time warning. A refusal that names no token (a request field the
+	// client cannot express) is not that veto (callers read
+	// ErrConditionalWriteUnsupported as "this store has no compare-and-set")
+	// and keeps its own error.
 	if refusal, unsupported := nativeCapabilityRefusal(err); unsupported && conditionalWriteVeto(refusal) {
 		s.noteCapabilityAbsent(nativeCapBatchApply, "conditional assignee/status writes refused (ErrConditionalWriteUnsupported)", err)
 		s.noteCapabilityAbsent(nativeCapDeleteIssues, "deletes refused (ErrDeleteUnsupported)", err)

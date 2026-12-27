@@ -140,8 +140,11 @@ func (s *NativeDoltStore) runTxAsBatch(ctx context.Context, storage beadslib.Sto
 // ErrTxNotAtomic reports a Store.Tx that was promised atomic (AtomicTx was
 // true when it was called) on a backend that turned out not to serve the
 // batch apply it needs. Nothing was written: the refusal comes from the client
-// before it dials. AtomicTx is false from then on, so the caller's retry takes
-// its non-atomic route.
+// before it dials. After a refusal of issues.batchApply itself, AtomicTx is
+// false from then on, so the caller's retry takes its non-atomic route. A
+// refusal of issues.batchApplyLarge (a Tx over the server's small-batch cap)
+// latches nothing and AtomicTx stays true, so retrying the same Tx fails the
+// same way: such a Tx must be split by its caller.
 var ErrTxNotAtomic = errors.New("beads tx: the store cannot apply this transaction atomically")
 
 // applyTxItemsOneAtATime is the Store.Tx route for a served backend that has

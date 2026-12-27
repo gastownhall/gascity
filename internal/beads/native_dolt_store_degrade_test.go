@@ -45,6 +45,10 @@ type capabilityAbsentStorage struct {
 	// failClose, when set, is refused by the lifecycle's close door, to fail a
 	// replayed write part way through a transaction.
 	failClose string
+	// refuseFencedField makes the plain update door refuse a revision-fenced
+	// update with a field refusal that names no capability token, the shape
+	// of the client's inexpressible-member refusal.
+	refuseFencedField bool
 }
 
 func newCapabilityAbsentStorage(tokens ...string) *capabilityAbsentStorage {
@@ -162,6 +166,9 @@ func (l fencedUpdateLifecycle) Update(ctx context.Context, req issueops.UpdateRe
 	if req.ExpectedVersion != nil {
 		if hook := l.storage.beforeFencedUpdate; hook != nil {
 			hook()
+		}
+		if l.storage.refuseFencedField {
+			return issueops.UpdateResult{}, &beadslib.ErrUnsupported{Op: "IssueLifecycle.Update", Backend: "http"}
 		}
 	}
 	return l.Lifecycle.Update(ctx, req)
@@ -636,4 +643,103 @@ func TestNativeDegradeIsPerOperation(t *testing.T) {
 	if storage.dials[nativeCapBatchApply] != 0 {
 		t.Errorf("batch refusals = %d, want 0", storage.dials[nativeCapBatchApply])
 	}
+}
+
+// A refusal of a request field that names no capability token is not the
+// conditional-write veto: callers read ErrConditionalWriteUnsupported as "this
+// store has no compare-and-set", so the field refusal keeps its own error.
+func TestNativeConditionalFieldRefusalIsNotTheVeto(t *testing.T) {
+	storage := newCapabilityAbsentStorage()
+	storage.refuseFencedField = true
+	store, _ := newDegradeTestStore(t, storage)
+	b := mustCreateForDegrade(t, store, "bead")
+	title := "renamed"
+	err := store.UpdateIfMatch(b.ID, b.Revision, UpdateOpts{Title: &title})
+	if err == nil {
+		t.Fatal("UpdateIfMatch over a field refusal = nil, want the refusal")
+	}
+	if errors.Is(err, ErrConditionalWriteUnsupported) {
+		t.Fatalf("UpdateIfMatch = %v, want the field refusal, not ErrConditionalWriteUnsupported", err)
+	}
+	var unsupported *beadslib.ErrUnsupported
+	if !errors.As(err, &unsupported) {
+		t.Fatalf("UpdateIfMatch = %v, want the field refusal kept in the chain", err)
+	}
+	if store.capabilityDegraded(nativeCapBatchApply) || store.capabilityDegraded(nativeCapDeleteIssues) {
+		t.Error("a field refusal latched an operation off")
+	}
+}
+
+// Every batch apply the backend accepts marks a library-extension store as
+// serving batch apply, so AtomicTx turns true: a Tx, a CloseAll chunk and a
+// graph apply each mark it, as an assignee edit does. A reconnect forgets it.
+func TestLibraryExtensionStoreMarksEveryServedBatchApply(t *testing.T) {
+	fresh := func(t *testing.T) *NativeDoltStore {
+		t.Helper()
+		store, _ := newDegradeTestStore(t, newCapabilityAbsentStorage())
+		store.markLibraryExtensionStore()
+		if store.AtomicTx() {
+			t.Fatal("AtomicTx = true on a fresh library-extension store")
+		}
+		return store
+	}
+
+	t.Run("Tx", func(t *testing.T) {
+		store := fresh(t)
+		a := mustCreateForDegrade(t, store, "a")
+		// The first Tx is not promised atomic, so it is applied as a batch the
+		// server serves, and that batch is what makes the promise.
+		if err := store.Tx("gc: test tx", func(tx Tx) error {
+			return tx.Update(a.ID, UpdateOpts{Metadata: map[string]string{"k": "v"}})
+		}); err != nil {
+			t.Fatalf("Tx: %v", err)
+		}
+		if !store.AtomicTx() {
+			t.Error("AtomicTx = false after a served batch Tx, want true")
+		}
+	})
+
+	t.Run("CloseAll", func(t *testing.T) {
+		store := fresh(t)
+		ids := []string{mustCreateForDegrade(t, store, "a").ID, mustCreateForDegrade(t, store, "b").ID}
+		if _, err := store.CloseAll(ids, nil); err != nil {
+			t.Fatalf("CloseAll: %v", err)
+		}
+		if !store.AtomicTx() {
+			t.Error("AtomicTx = false after a served CloseAll batch, want true")
+		}
+	})
+
+	t.Run("graph apply", func(t *testing.T) {
+		store := fresh(t)
+		plan := &GraphApplyPlan{Nodes: []GraphApplyNode{{Key: "a", Title: "a"}, {Key: "b", Title: "b"}}}
+		if _, err := store.ApplyGraphPlan(context.Background(), plan); err != nil {
+			t.Fatalf("ApplyGraphPlan: %v", err)
+		}
+		if !store.AtomicTx() {
+			t.Error("AtomicTx = false after a served graph apply, want true")
+		}
+	})
+
+	t.Run("reconnect forgets it", func(t *testing.T) {
+		store := fresh(t)
+		b := mustCreateForDegrade(t, store, "bead")
+		assignee := "worker-1"
+		if err := store.Update(b.ID, UpdateOpts{Assignee: &assignee}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if !store.AtomicTx() {
+			t.Fatal("AtomicTx = false after a served batch apply")
+		}
+		store.reopen = func(context.Context) (beadslib.Storage, error) { return newNativeDoltMemStorage(), nil }
+		store.mu.RLock()
+		gen := store.generation
+		store.mu.RUnlock()
+		if err := store.reconnect(context.Background(), gen); err != nil {
+			t.Fatalf("reconnect: %v", err)
+		}
+		if store.AtomicTx() {
+			t.Error("AtomicTx = true right after a reconnect, want false until the fresh handle serves a batch apply")
+		}
+	})
 }

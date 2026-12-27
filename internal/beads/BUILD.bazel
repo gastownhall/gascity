@@ -364,8 +364,11 @@ go_test(
     # rbe-west; 16 cuts it by about a fifth (owner decision 2026-11-21; 12-15
     # each stack more of the 10-30 s tests in one shard). The guard
     # scripts/integration_packages_shards_test.go keeps the tests in
-    # heavy_tests.txt apart.
-    shard_count = 16,
+    # heavy_tests.txt apart: at 16 the native-store degrade tests put
+    # TestRealNativeDoltStoreGuardedBatchConformance and
+    # TestNativeDoltLabelCASRace in one shard, so 14 (the largest count under
+    # the jobs budget that keeps them apart).
+    shard_count = 14,
     deps = [
         "//internal/beadmeta",
         "//internal/beads/beadstest",
