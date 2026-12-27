@@ -307,8 +307,10 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	// A rig suspended on its own can still take a late read from an order run
 	// that listed the rigs before the suspension, and the controller's
 	// convergence stop then retires its pair again. The window starts once
-	// the rig has gone quiet.
-	waitForQuietScope(t, shim, rigDir, suspendDrainWait)
+	// the rig has gone quiet. The drain keeps its own budget, and the settle
+	// gets three quiet periods on top of it, so late calls cannot spend the
+	// drain's.
+	waitForQuietScope(t, shim, rigDir, suspendDrainWait+3*settleQuietPeriod())
 	start := time.Now()
 	// Every city-level order once, so no order's cadence can hide a
 	// visit to the suspended rig behind the window.
