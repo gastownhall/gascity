@@ -333,8 +333,8 @@ func TestBdSchemaGapNoticeNamesTheConfiguredMigrateCommand(t *testing.T) {
 		remote := rigGap
 		remote.hasRemote = true
 		got := remote.notice(bdSchemaCity{path: "/srv/my-city", migrateCommand: tmpl}, "/opt/beads/bd", "")
-		if !strings.Contains(got, wantRig+shellNote+" (it has a Dolt remote") {
-			t.Fatalf("a remote-backed database's notice must follow the configured command with bd's --force note:\n%s", got)
+		if !strings.Contains(got, "3. in the scope, on one clone per remote, run "+wantRig+shellNote+", then publish it with `cd '/srv/my project' && BEADS_DIR='/srv/my project'/.beads /opt/beads/bd dolt push`") {
+			t.Fatalf("a remote-backed database's notice must put the configured command in bd's forced steps:\n%s", got)
 		}
 	})
 	t.Run("template that fails to render", func(t *testing.T) {

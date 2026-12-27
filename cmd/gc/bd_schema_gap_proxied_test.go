@@ -65,9 +65,9 @@ func TestBdSchemaProxiedProbeNamesAGapBehindTheLinkedLibrary(t *testing.T) {
 		for _, want := range []string{
 			`bd schema: rig "mp" database "mp" on 127.0.0.1:41234 is at schema `,
 			"The migrator must move both lanes",
-			"first stop the city with `gc stop /city`",
+			"1. stop every client of the database, with `gc stop /city`",
 			"cd /srv/mp && BEADS_DIR=/srv/mp/.beads bd migrate schema --force (from a shell with no BEADS_DOLT_* variables set)",
-			"then start the city again with `gc start /city`",
+			"4. restart the clients, with `gc start /city`",
 		} {
 			if !strings.Contains(notice, want) {
 				t.Fatalf("notice lacks %q:\n%s", want, notice)
@@ -432,7 +432,7 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 	city := bdSchemaCity{path: "/srv/my city", seriesFloor: linked.Main - 10}
 	const shellNote = " (from a shell with no BEADS_DOLT_* variables set)"
 
-	t.Run("direct", func(t *testing.T) {
+	t.Run("server mode without a Dolt remote", func(t *testing.T) {
 		got := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp"}).notice(city, "/opt/beads/bd", "")
 		if !strings.HasSuffix(got, ": cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema"+shellNote) {
 			t.Fatalf("direct notice does not end with bd's plain migrate command:\n%s", got)
@@ -444,15 +444,43 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 		}
 	})
 
+	t.Run("server mode with a Dolt remote", func(t *testing.T) {
+		remote := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp"})
+		remote.hasRemote = true
+		got := remote.notice(city, "/opt/beads/bd", "")
+		steps := []string{
+			"1. stop every client of the database, with `gc stop '/srv/my city'`",
+			"2. it has a Dolt remote, so run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
+			"if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
+			"3. in the scope, on one clone per remote, run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
+			", then publish it with `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd dolt push`",
+			"4. restart the clients, with `gc start '/srv/my city'`",
+		}
+		at := -1
+		for _, step := range steps {
+			i := strings.Index(got, step)
+			if i < 0 {
+				t.Fatalf("remote-backed notice lacks %q:\n%s", step, got)
+			}
+			if i <= at {
+				t.Fatalf("remote-backed notice has %q out of order:\n%s", step, got)
+			}
+			at = i
+		}
+		if strings.Contains(got, "BD_ALLOW_MIGRATE") || strings.Contains(got, "BD_ALLOW_REMOTE_MIGRATE") {
+			t.Fatalf("remote-backed notice names an env var instead of the command:\n%s", got)
+		}
+	})
+
 	t.Run("proxied", func(t *testing.T) {
 		got := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp", proxied: true}).notice(city, "/opt/beads/bd", "")
 		steps := []string{
-			"first stop the city with `gc stop '/srv/my city'`",
-			"because gc's controller, its reads through the proxy and its agents are the library clients",
-			"if the database has a Dolt remote, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
-			"if it prints a stop (adopt, pull first, forked schema), follow that instead of forcing",
-			"then run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
-			"then start the city again with `gc start '/srv/my city'`",
+			"1. stop every client of the database, with `gc stop '/srv/my city'`",
+			"(gc's controller, its native reads and its agents are among them)",
+			"2. if the database has a Dolt remote, run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
+			"if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing",
+			"3. in the scope, on one clone per remote, run cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd migrate schema --force" + shellNote,
+			"4. restart the clients, with `gc start '/srv/my city'`",
 		}
 		at := -1
 		for _, step := range steps {
@@ -465,8 +493,8 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 			}
 			at = i
 		}
-		if strings.Contains(got, "BD_ALLOW_MIGRATE") || strings.Contains(got, "gc bd") {
-			t.Fatalf("proxied notice names a command bd does not prescribe:\n%s", got)
+		if strings.Contains(got, "BD_ALLOW_MIGRATE") || strings.Contains(got, "gc bd") || strings.Contains(got, "dolt push") {
+			t.Fatalf("proxied notice names a command bd does not prescribe there:\n%s", got)
 		}
 	})
 
@@ -484,10 +512,10 @@ func TestBdSchemaNoticeCommandFollowsTheScopeTopology(t *testing.T) {
 		configured.migrateCommand = "cd {{shq .ScopeDir}} && /opt/migrator/bd migrate schema --force"
 		got := gap(bdSchemaScope{label: `rig "mp"`, root: "/srv/mp", rig: "mp", proxied: true}).notice(configured, "/opt/beads/bd", "")
 		for _, step := range []string{
-			"first stop the city with `gc stop '/srv/my city'`",
+			"1. stop every client of the database, with `gc stop '/srv/my city'`",
 			"run `cd /srv/mp && BEADS_DIR=/srv/mp/.beads /opt/beads/bd list` first",
-			"then run cd /srv/mp && /opt/migrator/bd migrate schema --force (from a shell with no other BEADS_DOLT_* variables set)",
-			"then start the city again with `gc start '/srv/my city'`",
+			"3. in the scope, on one clone per remote, run cd /srv/mp && /opt/migrator/bd migrate schema --force (from a shell with no other BEADS_DOLT_* variables set)",
+			"4. restart the clients, with `gc start '/srv/my city'`",
 		} {
 			if !strings.Contains(got, step) {
 				t.Fatalf("configured proxied notice lacks %q:\n%s", step, got)
@@ -529,10 +557,10 @@ func TestBdMigrateConsentRemediationFollowsTheScopeTopology(t *testing.T) {
 			t.Fatalf("bd's refusal is not kept verbatim ahead of gc's scope line: %s", got)
 		}
 		for _, want := range []string{
-			"first stop the city with `gc stop " + cityPath + "`",
+			"1. stop every client of the database, with `gc stop " + cityPath + "`",
 			"BEADS_DIR=" + rigPath + "/.beads bd list",
 			"BEADS_DIR=" + rigPath + "/.beads bd migrate schema --force",
-			"then start the city again with `gc start " + cityPath + "`",
+			"4. restart the clients, with `gc start " + cityPath + "`",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("proxied remediation lacks %q: %s", want, got)

@@ -1749,10 +1749,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and adds the scope and the steps to take. The command every notice names is
   now the pinned bd's own `bd migrate schema`, run in the scope's directory
   with `BEADS_DIR` set, instead of `gc bd ... migrate schema`. On a proxied
-  scope, where bd refuses the bare verb, the notice brackets
-  `bd migrate schema --force` with `gc stop` and `gc start` (and a `bd list`
-  first for a remote-backed database); a team-server scope is told to upgrade
-  its server. `beads.migrate_command` still replaces the migrate step.
+  scope or a database with a Dolt remote, where bd takes only a forced
+  migration, the notice gives bd's steps: `gc stop`, a `bd list` first for a
+  remote-backed database, `bd migrate schema --force` on one clone per remote,
+  then `gc start`; a team-server scope is told to upgrade its server. `beads.migrate_command` still replaces the migrate step.
 
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops

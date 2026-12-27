@@ -134,12 +134,11 @@ func newBdSchemaCity(cityPath string, cfg *config.City) bdSchemaCity {
 // metadata). bd also takes a server from BEADS_DOLT_* variables, which the
 // notice says to leave unset.
 //
-// On a proxied scope it carries --force: bd refuses the bare verb there
-// (proxy.migrate.unsupported) until the operator says the proxy's library
-// clients are stopped, which migrateInstruction's steps around it arrange.
+// Where bd needs the forced flow (forcedMigrate) it carries --force, and
+// migrateInstruction's steps around it arrange what --force asserts.
 func (g bdSchemaGap) defaultMigrateCommand(bdPath string) string {
 	command := g.scopeBdCommand(bdPath, "migrate schema")
-	if g.scope.proxied {
+	if g.forcedMigrate() {
 		command += " --force"
 	}
 	return command
@@ -157,23 +156,48 @@ func (g bdSchemaGap) scopeBdCommand(bdPath, verb string) string {
 	return fmt.Sprintf("cd %s && BEADS_DIR=%s/.beads %s %s", root, root, bd, verb)
 }
 
+// forcedMigrate reports whether bd takes this database's migration only as
+// `bd migrate schema --force`, with its clients stopped: on a proxied scope,
+// where bd's front door refuses the bare verb (proxy.migrate.unsupported)
+// because it changes the schema under every library client of the proxy, and
+// on a database with a Dolt remote, where bd's remote-migrate gate takes only
+// the designated migrator's --force (beads
+// internal/storage/schema/remote_migrate_gate.go, SharedConsentCommandForced).
+func (g bdSchemaGap) forcedMigrate() bool {
+	return g.scope.proxied || g.hasRemote
+}
+
 // migrateInstruction is what the notice tells an operator to do once every
-// client can take the new schema. For a direct scope it is the migrate
-// command alone. For a proxied scope it is bd's own stop, force and restart
-// route in order: stop the city (gc's controller, its native reads through
-// the proxy and its agents are the proxy's library clients), read first when
-// the database may have a Dolt remote (bd's front door cannot tell, so it
-// says so unconditionally, and so does gc), migrate with --force, and start
-// the city again. A configured beads.migrate_command replaces only the
-// migrate step.
+// client can take the new schema. Where bd takes the plain verb it is the
+// migrate command alone. Where it needs the forced flow (forcedMigrate) it is
+// bd's own steps, in the order the beads 1.4-to-1.5 upgrade guide gives them:
+// stop every client (gc's controller, its native reads and its agents are
+// clients of the database), run a read first when the database has or may
+// have a Dolt remote (bd's proxied front door cannot tell, so it says so
+// unconditionally, and so does gc), migrate with --force on one clone per
+// remote (and publish with `bd dolt push` from a direct scope, which bd
+// allows there), and restart the clients. A configured beads.migrate_command
+// replaces only the migrate step.
 func (g bdSchemaGap) migrateInstruction(city bdSchemaCity, bdPath string) string {
 	command := g.migrateCommand(city, bdPath)
-	if !g.scope.proxied {
+	if !g.forcedMigrate() {
 		return command
 	}
 	cityArg := shellQuotePOSIXPath(city.path)
-	return fmt.Sprintf("first stop the city with `gc stop %s`, because gc's controller, its reads through the proxy and its agents are the library clients the migration changes the schema under; if the database has a Dolt remote, run `%s` first, and if it prints a stop (adopt, pull first, forked schema), follow that instead of forcing; then run %s; then start the city again with `gc start %s`",
-		cityArg, g.scopeBdCommand(bdPath, "list"), command, cityArg)
+	read := g.scopeBdCommand(bdPath, "list")
+	var b strings.Builder
+	fmt.Fprintf(&b, "1. stop every client of the database, with `gc stop %s` (gc's controller, its native reads and its agents are among them); ", cityArg)
+	if g.hasRemote {
+		fmt.Fprintf(&b, "2. it has a Dolt remote, so run `%s` first, and if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing; ", read)
+	} else {
+		fmt.Fprintf(&b, "2. if the database has a Dolt remote, run `%s` first, and if it prints a stop (adopt, pull first, or forked schema), follow it instead of forcing; ", read)
+	}
+	fmt.Fprintf(&b, "3. in the scope, on one clone per remote, run %s", command)
+	if g.hasRemote && !g.scope.proxied {
+		fmt.Fprintf(&b, ", then publish it with `%s`", g.scopeBdCommand(bdPath, "dolt push"))
+	}
+	fmt.Fprintf(&b, "; 4. restart the clients, with `gc start %s`", cityArg)
+	return b.String()
 }
 
 // teamServerInstruction is the notice's remedy for a team-server scope that
@@ -270,9 +294,6 @@ func (g bdSchemaGap) notice(city bdSchemaCity, bdPath, bdVersion string) string 
 		b.WriteString(" gc migrates a database only while bootstrapping it: migrating changes the schema for every client of the database at once, and a bd built for the older schema then refuses it. Until it is migrated, the pinned bd may refuse it too.")
 		b.WriteString(g.twoLaneCaution())
 		fmt.Fprintf(&b, " Once every client of this database runs a bd that knows %s, an operator migrates it with a bd at that schema: %s", bdSchemaCursors(g.linked), g.migrateInstruction(city, bdPath))
-	}
-	if g.hasRemote {
-		b.WriteString(" (it has a Dolt remote: bd asks the one clone that migrates for all of them to add --force and then run `bd dolt push`; follow bd's message)")
 	}
 	return b.String()
 }

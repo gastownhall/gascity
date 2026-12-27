@@ -160,11 +160,18 @@ read only while that proxy is running; Gas City never starts one to check.
 When it cannot read such a database, `gc doctor` names it and says why. For
 such a database `bd` refuses a plain `bd migrate schema`, because migrating
 changes the schema under every program connected to the proxy, Gas City's
-own included. The line then gives `bd`'s steps in order: stop the city with
-`gc stop`, run `bd list` first if the database has a Dolt remote (and follow
-any stop it prints instead of forcing), run `bd migrate schema --force`, then
-start the city again with `gc start`. A database a team server owns is
-migrated by upgrading that server, so the line names no command for it.
+own included. A database with a Dolt remote also takes only a forced
+migration, from one clone. For both, the line gives `bd`'s steps in order:
+
+1. Stop every client of the database (`gc stop`).
+2. If the database has a Dolt remote, run `bd list` first. If it prints a
+   stop (adopt, pull first, or forked schema), follow it instead of forcing.
+3. In the scope, on one clone per remote, run `bd migrate schema --force`
+   (then `bd dolt push`, for a database that is not behind a proxy).
+4. Restart the clients (`gc start`).
+
+A database a team server owns is migrated by upgrading that server, so the
+line names no command for it.
 
 If `bd` itself refuses to open a database until you consent to migrating it,
 the failure Gas City reports keeps `bd`'s message and adds the same
