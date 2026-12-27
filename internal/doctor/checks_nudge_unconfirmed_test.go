@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 )
@@ -251,6 +252,73 @@ func TestNudgeUnconfirmedCheckCountsEverySessionWhenLiveSetUnknown(t *testing.T)
 	joined := strings.Join(r.Details, "\n")
 	if !strings.Contains(joined, "store offline") {
 		t.Fatalf("details = %v, want the reason the live filter was skipped", r.Details)
+	}
+}
+
+func TestNudgeUnconfirmedCheckSupersedesStartupAfterActivityOnly(t *testing.T) {
+	cityRoot := t.TempDir()
+	writeNudgeDiagnostic(t, cityRoot, "gc-live-1", "startup-nudge-unconfirmed.log")
+	writeNudgeDiagnostic(t, cityRoot, "gc-live-1", "nudge-unconfirmed.log")
+	startupPath := filepath.Join(citylayout.SessionDiagnosticsDir(cityRoot), "gc-live-1", "startup-nudge-unconfirmed.log")
+	recordedAt := time.Date(2026, time.December, 27, 18, 0, 0, 123456789, time.UTC)
+	if err := os.Chtimes(startupPath, recordedAt, recordedAt); err != nil {
+		t.Fatalf("set startup diagnostic time: %v", err)
+	}
+	info, err := os.Stat(startupPath)
+	if err != nil {
+		t.Fatalf("stat startup diagnostic: %v", err)
+	}
+
+	var got []StartupNudgeObservation
+	lookup := func(observations []StartupNudgeObservation) map[string]StartupNudgeActivity {
+		got = append(got, observations...)
+		return map[string]StartupNudgeActivity{"gc-live-1": {Observed: true}}
+	}
+	r := NewNudgeUnconfirmedCheck(
+		WithLiveSessionNames(liveSessions("gc-live-1")),
+		WithStartupNudgeActivity(lookup),
+	).Run(&CheckContext{CityPath: cityRoot})
+	if r.Status != StatusWarning {
+		t.Fatalf("informational nudge diagnostic was superseded: status = %v: %s", r.Status, r.Message)
+	}
+	if len(got) != 1 || got[0].SessionName != "gc-live-1" || !got[0].RecordedAt.Equal(info.ModTime()) {
+		t.Fatalf("startup observations = %+v, want gc-live-1 at %s", got, info.ModTime())
+	}
+	if len(r.Details) != 1 || !strings.Contains(r.Details[0], "nudge-unconfirmed.log") || strings.Contains(r.Details[0], "startup-nudge-unconfirmed.log") {
+		t.Fatalf("details = %v, want only the informational diagnostic", r.Details)
+	}
+}
+
+func TestNudgeUnconfirmedCheckKeepsStartupWhenActivityIsAbsentOrUnreadable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result StartupNudgeActivity
+		want   string
+	}{
+		{name: "no activity", result: StartupNudgeActivity{}},
+		{name: "transcript unreadable", result: StartupNudgeActivity{Err: errors.New("transcript unavailable")}, want: "transcript unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityRoot := t.TempDir()
+			writeNudgeDiagnostic(t, cityRoot, "gc-live-1", "startup-nudge-unconfirmed.log")
+			lookup := func(_ []StartupNudgeObservation) map[string]StartupNudgeActivity {
+				return map[string]StartupNudgeActivity{"gc-live-1": tc.result}
+			}
+			r := NewNudgeUnconfirmedCheck(
+				WithLiveSessionNames(liveSessions("gc-live-1")),
+				WithStartupNudgeActivity(lookup),
+			).Run(&CheckContext{CityPath: cityRoot})
+			if r.Status != StatusWarning {
+				t.Fatalf("startup diagnostic status = %v, want warning: %s", r.Status, r.Message)
+			}
+			joined := strings.Join(r.Details, "\n")
+			if !strings.Contains(joined, "startup-nudge-unconfirmed.log") {
+				t.Fatalf("details = %v, want startup diagnostic retained", r.Details)
+			}
+			if tc.want != "" && !strings.Contains(joined, tc.want) {
+				t.Fatalf("details = %v, want transcript lookup error %q", r.Details, tc.want)
+			}
+		})
 	}
 }
 

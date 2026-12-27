@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 )
@@ -21,6 +23,24 @@ var nudgeUnconfirmedDiagnosticFiles = []string{
 // still live (not closed), which is also the directory name its diagnostics
 // are written under.
 type LiveSessionNamesFunc func() (map[string]struct{}, error)
+
+// StartupNudgeObservation identifies one startup diagnostic and when it was
+// written.
+type StartupNudgeObservation struct {
+	SessionName string
+	RecordedAt  time.Time
+}
+
+// StartupNudgeActivity is the result of checking one startup diagnostic's
+// transcript for activity after the diagnostic was written.
+type StartupNudgeActivity struct {
+	Observed bool
+	Err      error
+}
+
+// StartupNudgeActivityLookup checks startup diagnostics in one batch, keyed
+// by session name. Missing results are treated as unreadable evidence.
+type StartupNudgeActivityLookup func([]StartupNudgeObservation) map[string]StartupNudgeActivity
 
 // NudgeUnconfirmedOption configures a NudgeUnconfirmedCheck.
 type NudgeUnconfirmedOption func(*NudgeUnconfirmedCheck)
@@ -39,6 +59,15 @@ func WithLiveSessionNames(fn LiveSessionNamesFunc) NudgeUnconfirmedOption {
 	}
 }
 
+// WithStartupNudgeActivity lets the check supersede a startup diagnostic when
+// that session's transcript proves activity after the diagnostic was written.
+// Missing or unreadable transcript evidence leaves the diagnostic visible.
+func WithStartupNudgeActivity(fn StartupNudgeActivityLookup) NudgeUnconfirmedOption {
+	return func(c *NudgeUnconfirmedCheck) {
+		c.startupNudgeActivity = fn
+	}
+}
+
 // NudgeUnconfirmedCheck surfaces sessions whose most recent nudge or
 // startup-nudge submit could not be confirmed delivered. tmux's fallback
 // nudge path has no busy-state indicator to confirm delivery against, so it
@@ -47,7 +76,8 @@ func WithLiveSessionNames(fn LiveSessionNamesFunc) NudgeUnconfirmedOption {
 // file back so the unconfirmed outcome reaches an operator instead of being
 // silently dropped.
 type NudgeUnconfirmedCheck struct {
-	liveSessions LiveSessionNamesFunc
+	liveSessions         LiveSessionNamesFunc
+	startupNudgeActivity StartupNudgeActivityLookup
 }
 
 // NewNudgeUnconfirmedCheck creates a check for unconfirmed nudge deliveries.
@@ -65,8 +95,9 @@ func (c *NudgeUnconfirmedCheck) Name() string { return "nudge-unconfirmed" }
 
 // nudgeDiagnostic is one diagnostic file found under a session directory.
 type nudgeDiagnostic struct {
-	session  string
-	filename string
+	session    string
+	filename   string
+	recordedAt time.Time
 }
 
 // Run scans the city's runtime sessions directory for unconfirmed-nudge
@@ -105,8 +136,8 @@ func (c *NudgeUnconfirmedCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 		for _, filename := range nudgeUnconfirmedDiagnosticFiles {
 			path := filepath.Join(sessionsDir, name, filename)
-			if _, statErr := os.Stat(path); statErr == nil {
-				found = append(found, nudgeDiagnostic{session: name, filename: filename})
+			if info, statErr := os.Stat(path); statErr == nil {
+				found = append(found, nudgeDiagnostic{session: name, filename: filename, recordedAt: info.ModTime()})
 			} else if !os.IsNotExist(statErr) {
 				r.Status = StatusError
 				r.Severity = SeverityAdvisory
@@ -128,18 +159,63 @@ func (c *NudgeUnconfirmedCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 	}
 
+	var (
+		superseded     int
+		activityErrors []string
+	)
+	if c.startupNudgeActivity != nil {
+		observations := make([]StartupNudgeObservation, 0, len(found))
+		for _, d := range found {
+			if d.filename == "startup-nudge-unconfirmed.log" {
+				observations = append(observations, StartupNudgeObservation{SessionName: d.session, RecordedAt: d.recordedAt})
+			}
+		}
+		if len(observations) > 0 {
+			activity := c.startupNudgeActivity(observations)
+			kept := found[:0]
+			for _, d := range found {
+				if d.filename != "startup-nudge-unconfirmed.log" {
+					kept = append(kept, d)
+					continue
+				}
+				result, ok := activity[d.session]
+				switch {
+				case !ok:
+					kept = append(kept, d)
+					activityErrors = append(activityErrors, fmt.Sprintf("session %q: startup transcript activity unavailable: no lookup result", d.session))
+				case result.Err != nil:
+					kept = append(kept, d)
+					activityErrors = append(activityErrors, fmt.Sprintf("session %q: startup transcript activity unavailable: %v", d.session, result.Err))
+				case result.Observed:
+					superseded++
+				default:
+					kept = append(kept, d)
+				}
+			}
+			found = kept
+		}
+	}
+
 	var details []string
 	sessions := make(map[string]struct{})
 	for _, d := range found {
 		details = append(details, fmt.Sprintf("session %q: %s", d.session, d.filename))
 		sessions[d.session] = struct{}{}
 	}
+	details = append(details, activityErrors...)
 
 	if len(details) == 0 && len(malformed) == 0 {
 		r.Status = StatusOK
 		r.Message = "no unconfirmed nudge deliveries"
+		var notes []string
 		if len(closed) > 0 {
-			r.Message = fmt.Sprintf("no unconfirmed nudge deliveries for live sessions (%d closed session(s) skipped)", len(closed))
+			notes = append(notes, fmt.Sprintf("%d closed session(s) skipped", len(closed)))
+		}
+		if superseded > 0 {
+			notes = append(notes, fmt.Sprintf("%d startup diagnostic(s) superseded by later transcript activity", superseded))
+		}
+		if len(notes) > 0 {
+			r.Message = fmt.Sprintf("no unconfirmed nudge deliveries for live sessions (%s)", strings.Join(notes, "; "))
 		}
 		return r
 	}

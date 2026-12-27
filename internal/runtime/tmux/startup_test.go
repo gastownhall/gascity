@@ -255,6 +255,11 @@ func (f *fakeStartOps) recordUnconfirmedNudge(name, _ string, _ error) string {
 	return f.recordUnconfirmedNudgePath
 }
 
+func (f *fakeStartOps) clearUnconfirmedNudge(name string) error {
+	f.calls = append(f.calls, startCall{method: "clearUnconfirmedNudge", name: name})
+	return nil
+}
+
 func (f *fakeStartOps) runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error {
 	f.calls = append(f.calls, startCall{
 		method:  "runSetupCommand",
@@ -1562,6 +1567,52 @@ func TestDoStartSession_RetriesUnconfirmedStartupNudge(t *testing.T) {
 	if nudgeCalls[0].command != "start working" || nudgeCalls[1].command != "start working" {
 		t.Fatalf("nudge calls = %#v, want both to carry the nudge text", nudgeCalls)
 	}
+	callsByMethod(t, ops, "clearUnconfirmedNudge", 1)
+}
+
+func TestDoStartSessionKeepsStartupDiagnosticUntilNudgeConfirms(t *testing.T) {
+	origBackoffs := startupNudgeRetryBackoffs
+	startupNudgeRetryBackoffs = []time.Duration{time.Millisecond}
+	defer func() { startupNudgeRetryBackoffs = origBackoffs }()
+
+	ops := &fakeStartOps{
+		hasSessionResult: true,
+		sendKeysErr:      ErrNudgeSubmitUnconfirmed,
+	}
+	cfg := runtime.Config{Command: "claude", Nudge: "start working"}
+
+	if err := doStartSession(context.Background(), ops, "test", cfg, DefaultConfig().SetupTimeout); err != nil {
+		t.Fatalf("doStartSession = %v, want nil for an unconfirmed startup nudge", err)
+	}
+	callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
+	callsByMethod(t, ops, "clearUnconfirmedNudge", 0)
+}
+
+func TestTmuxStartOpsClearUnconfirmedNudgeRemovesOnlyStartupDiagnostic(t *testing.T) {
+	runtimeDir := t.TempDir()
+	sessionsDir := citylayout.SessionDiagnosticsDirForRuntimeDir(runtimeDir)
+	sessionDir := filepath.Join(sessionsDir, "test")
+	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
+		t.Fatalf("mkdir session diagnostic dir: %v", err)
+	}
+	startupPath := filepath.Join(sessionDir, "startup-nudge-unconfirmed.log")
+	ordinaryPath := filepath.Join(sessionDir, "nudge-unconfirmed.log")
+	for _, path := range []string{startupPath, ordinaryPath} {
+		if err := os.WriteFile(path, []byte("diagnostic\n"), 0o600); err != nil {
+			t.Fatalf("write diagnostic %s: %v", path, err)
+		}
+	}
+
+	ops := &tmuxStartOps{runtimeDir: runtimeDir}
+	if err := ops.clearUnconfirmedNudge("test"); err != nil {
+		t.Fatalf("clearUnconfirmedNudge() = %v", err)
+	}
+	if _, err := os.Stat(startupPath); !os.IsNotExist(err) {
+		t.Fatalf("startup diagnostic stat error = %v, want not-exist", err)
+	}
+	if _, err := os.Stat(ordinaryPath); err != nil {
+		t.Fatalf("ordinary nudge diagnostic was changed: %v", err)
+	}
 }
 
 // TestDoStartSession_WarnsAfterExhaustingNudgeRetries proves the start still
@@ -2247,6 +2298,7 @@ func TestDoStartSession_SessionSetupScriptRunsAfterCommands(t *testing.T) {
 		"runSetupCommand",
 		"runSetupCommand",
 		"sendKeys",
+		"clearUnconfirmedNudge",
 	})
 
 	setupCalls := callsByMethod(t, ops, "runSetupCommand", 2)
@@ -2310,8 +2362,8 @@ func TestDoStartSession_SessionSetupFailureNonFatal(t *testing.T) {
 	// Nudge should still run after failed setup.
 	methods := ops.callMethods()
 	last := methods[len(methods)-1]
-	if last != "sendKeys" {
-		t.Errorf("last call = %q, want sendKeys (nudge after setup failure)", last)
+	if last != "clearUnconfirmedNudge" {
+		t.Errorf("last call = %q, want clearUnconfirmedNudge after confirmed nudge delivery", last)
 	}
 }
 

@@ -1550,6 +1550,7 @@ type startOps interface {
 	paneDeadInfo(name string) (status, signal string)
 	recordStartCrash(name, paneContent, status, signal string) string
 	recordUnconfirmedNudge(name, message string, cause error) string
+	clearUnconfirmedNudge(name string) error
 	sendKeys(name, text string) error
 	paneBusy(name string) (bool, error)
 	setRemainOnExit(name string) error
@@ -1824,6 +1825,21 @@ func (o *tmuxStartOps) recordUnconfirmedNudge(name, message string, cause error)
 	writeDiagnosticTextBlock(&b, "--- startup nudge text ---\n", message)
 
 	return o.writeDiagnostic(name, "startup-nudge-unconfirmed.log", b.String())
+}
+
+// clearUnconfirmedNudge removes a prior startup-nudge warning after a later
+// startup prompt is confirmed. The diagnostic is stale only once a send has
+// been confirmed by the startup retry ladder.
+func (o *tmuxStartOps) clearUnconfirmedNudge(name string) error {
+	sessionsDir := citylayout.SessionDiagnosticsDirForRuntimeDir(o.runtimeDir)
+	if sessionsDir == "" {
+		return nil
+	}
+	path := filepath.Join(sessionsDir, name, "startup-nudge-unconfirmed.log")
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing startup nudge diagnostic %s: %w", path, err)
+	}
+	return nil
 }
 
 // writeDiagnostic writes a per-session diagnostic and warns on stderr when the
@@ -2446,6 +2462,8 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			// alongside the warning so a later observer (gc trace, a human,
 			// or an automated sweep) can find and act on it.
 			ops.recordUnconfirmedNudge(name, cfg.Nudge, err)
+		} else if err := ops.clearUnconfirmedNudge(name); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: session %q prior startup nudge diagnostic not cleared: %v\n", name, err)
 		}
 	}
 
