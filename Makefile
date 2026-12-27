@@ -31,6 +31,18 @@ COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 DIRTY      := $(shell test -n "$$(git status --porcelain 2>/dev/null)" && echo "-dirty" || true)
 BUILD_TIME := $(shell git show -s --format=%cI HEAD 2>/dev/null || echo unknown)
 
+# Go experiments for `make build` (and so `make install`). Release builds
+# (.goreleaser.yml) turn the Green Tea garbage collector off after a
+# long-running supervisor hit `fatal error: found pointer to free object`
+# (#9156); source builds match them. Override with `make build
+# GC_GOEXPERIMENT=` to build with Go's default collector. This value replaces
+# any GOEXPERIMENT in the environment.
+GC_GOEXPERIMENT ?= nogreenteagc
+# The go binary of the toolchain go.mod selects, resolved with GOEXPERIMENT
+# unset. A base Go older than 1.26 does not know nogreenteagc, and its cmd/go
+# panics while it switches to the selected toolchain if GOEXPERIMENT names it.
+GC_GO = $(shell GOEXPERIMENT= go env GOROOT)/bin/go
+
 LDFLAGS := -X main.version=$(VERSION) \
            -X main.commit=$(COMMIT)$(DIRTY) \
            -X main.date=$(BUILD_TIME)
@@ -138,8 +150,8 @@ bazel-tmpdir:
 
 ## build: compile gc and its gc-osc7501 companion with version metadata
 build:
-	go build -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY) ./cmd/gc
-	CGO_ENABLED=0 go build -buildvcs=false -ldflags "-X main.version=$(VERSION)" -o $(BUILD_DIR)/$(COMPANION) ./cmd/gc-osc7501
+	GOEXPERIMENT=$(GC_GOEXPERIMENT) $(GC_GO) build -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY) ./cmd/gc
+	GOEXPERIMENT=$(GC_GOEXPERIMENT) CGO_ENABLED=0 $(GC_GO) build -buildvcs=false -ldflags "-X main.version=$(VERSION)" -o $(BUILD_DIR)/$(COMPANION) ./cmd/gc-osc7501
 ifeq ($(shell uname),Darwin)
 	@scripts/sign-darwin-local.sh $(BUILD_DIR)/$(BINARY)
 	@GC_SIGN_IDENTIFIER=com.gascity.gc-osc7501 scripts/sign-darwin-local.sh $(BUILD_DIR)/$(COMPANION)

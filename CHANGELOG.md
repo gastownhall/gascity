@@ -2496,9 +2496,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fatal error: found pointer to free object` (#9156). The release, RC and
   edge builds (GoReleaser) now set `GOEXPERIMENT=nogreenteagc` for every
   binary, and the GoReleaser config check fails if a build entry drops it.
-  A gc built straight from source with `go build` (including a Homebrew
-  source build) does not get this setting unless its build sets
-  `GOEXPERIMENT=nogreenteagc` itself.
+  `make build` and `make install` now set it too (override with
+  `GC_GOEXPERIMENT=`). A gc built straight from source with `go build`
+  (including a Homebrew source build) does not get this setting unless its
+  build sets `GOEXPERIMENT=nogreenteagc` itself.
 
 ## [1.5.3] - 2026-12-16
 
