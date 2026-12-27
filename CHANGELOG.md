@@ -2495,7 +2495,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A seat that answers by running its claim hook is then not drained wherever
   the hook records the claim as started: a graph step on any store, and any
   claim on a session store with conditional writes. A `lifecycle =
-  "one_shot"` agent with no `nudge` still gets no text, as before.
+  "one_shot"` agent with no `nudge` still gets no text, as before. A seat
+  seen started whose start record failed to save, which was held at once
+  with nothing sent, now gets up to three claim lines first and is then
+  held; the line carries no `--drain-ack`, and the hook hands back the
+  existing assignment.
 
 
 ## [1.5.3] - 2026-12-16

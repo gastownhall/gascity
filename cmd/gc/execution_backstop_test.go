@@ -635,7 +635,19 @@ func TestExecutionBackstopClearsWhenTheClaimCompletes(t *testing.T) {
 // replaying the sequence from zero — the #312/test-5il regression, which is what
 // a purely in-memory grace map produced on every restart.
 func TestExecutionBackstopDoesNotReplayAfterAControllerRestart(t *testing.T) {
+	for _, tc := range []struct{ name, nudge string }{
+		{name: "a configured nudge", nudge: "gc hook --claim --drain-ack --json"},
+		{name: "no nudge configured", nudge: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testExecutionBackstopDoesNotReplayAfterAControllerRestart(t, tc.nudge)
+		})
+	}
+}
+
+func testExecutionBackstopDoesNotReplayAfterAControllerRestart(t *testing.T, nudge string) {
 	f := newExecutionBackstopFixture(t)
+	f.cfg.Agents[0].Nudge = nudge
 	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
 	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)

@@ -952,7 +952,7 @@ func claimNudgeFor(cfg *config.City, session beads.Bead) string {
 // its process rather than answering a prompt (ladderOneShot, #8176).
 func unstartedClaimNudgeFor(cfg *config.City, session beads.Bead) string {
 	nudge, known := configuredClaimNudgeFor(cfg, session)
-	if !known || nudge == "" && ladderOneShot(cfg, session) {
+	if !known || (nudge == "" && ladderOneShot(cfg, session)) {
 		return ""
 	}
 	return ladderClaimedNudge
