@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // A claim whose write fails has not necessarily failed. A Beads Cloud gateway
@@ -26,10 +27,17 @@ import (
 //   - unreadable: nobody can say, so the caller stops rather than claim other
 //     work (errHookClaimUnresolved).
 //
-// "Assigned to the claim's actor" is an exact match on purpose: bd, SQLiteStore
-// and the native store all record the claim's actor verbatim, so a claim of
-// ours that landed reads back exactly so. It is the same identity test
-// hookClaimThroughStore applies to a claim that succeeded.
+// "Assigned to the claim's actor" is an exact match in the hook and the by-id
+// door, a deliberate choice narrower than bd. A claim that writes the row
+// records its actor verbatim in every store (bd, SQLiteStore, the native
+// store), so a claim of ours that landed reads back exactly so. bd also
+// answers success, writing nothing, when the row is already in progress under
+// a spelling that folds to the actor's (actorMatches), but the hook's success
+// path checks identity exactly on top of bd's answer, and SQLiteStore's
+// same-owner re-claim is exact too, so exact keeps failure and success in
+// agreement there. The `gc bd update --claim` passthrough answers for bd
+// instead, so it accepts bd's fold (bdClaimHeldBy), as the unleased
+// heartbeat check does.
 
 // errHookClaimUnresolved marks a claim whose write failed and whose bead could
 // not be read back either, so whether this session now holds the bead is
@@ -44,6 +52,19 @@ func claimLandedFor(b beads.Bead, actor string) bool {
 	return actor != "" &&
 		strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") &&
 		strings.TrimSpace(b.Assignee) == actor
+}
+
+// bdClaimHeldBy reports whether b shows the claim bd would answer as held by
+// actor: in progress and assigned to actor, or to a spelling bd folds alike
+// (config.CanonicalActor is bd's actorMatches fold). The passthrough answers
+// for bd, and bd's re-claim of a row held under a folded spelling succeeds
+// without writing it.
+func bdClaimHeldBy(b beads.Bead, actor string) bool {
+	actor = strings.TrimSpace(actor)
+	holder := strings.TrimSpace(b.Assignee)
+	return actor != "" && holder != "" &&
+		strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") &&
+		(holder == actor || config.CanonicalActor(holder) == config.CanonicalActor(actor))
 }
 
 // claimLostTo reports whether b shows that a claim by actor could not have
@@ -109,12 +130,13 @@ func bdClaimPassthrough(args []string) (id string, jsonOut bool, ok bool) {
 
 // answerBdClaimFailure is the bd CLI passthrough's edge for `gc bd update <id>
 // --claim`. Given bd's buffered output and a failed exit, it reads the bead
-// back: when the claim landed for the caller's actor (bdEnvActor), gc answers
-// as a successful claim does (bd's own line, or the bead as JSON) and notes on
-// stderr why. answered is false otherwise, and the caller replays bd's output
-// and exit as they were, followed by note when it is not empty: a read that
-// failed leaves the claim's outcome unknown, and the caller must not take bd's
-// failure for "not claimed".
+// back: when the claim landed for the caller's actor (bdEnvActor, matched with
+// bd's fold: bdClaimHeldBy), gc answers as a successful claim does (bd's own
+// line, or the bead as JSON) and notes on stderr why. answered is false
+// otherwise, and the caller replays bd's output and exit as they were,
+// followed by note when it is not empty: a read that failed leaves the claim's
+// outcome unknown, and the caller must not take bd's failure for "not
+// claimed".
 //
 // bd's refusals by the bead's own state (held by another actor, not claimable)
 // are never settled: bd already knows the answer, and the read could only
@@ -137,10 +159,10 @@ func answerBdClaimFailure(exitCode int, bdStdout, bdStderr *bytes.Buffer, id str
 		return 0, false, ""
 	case err != nil:
 		return 0, false, fmt.Sprintf("gc bd: the claim of %s may still have landed: reading it back failed: %v. Check `gc bd show %s` before you treat it as unclaimed.\n", id, err, id)
-	case !claimLandedFor(current, actor):
+	case !bdClaimHeldBy(current, actor):
 		return 0, false, ""
 	}
-	fmt.Fprintf(stderr, "gc bd: bd reported the claim of %s as failed (%s), but %s is in progress and assigned to %s: the claim landed\n", id, claimFailureLine(failure), id, actor) //nolint:errcheck // best-effort stderr
+	fmt.Fprintf(stderr, "gc bd: bd reported the claim of %s as failed (%s), but %s is in progress and assigned to %s: the claim landed\n", id, claimFailureLine(failure), id, strings.TrimSpace(current.Assignee)) //nolint:errcheck // best-effort stderr
 	if jsonOut {
 		return printBdByIDBead(current, true, "", stdout, stderr), true, ""
 	}

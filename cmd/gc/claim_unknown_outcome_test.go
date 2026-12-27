@@ -38,9 +38,14 @@ func TestSettleFailedHookClaim(t *testing.T) {
 		wantBead  bool
 		wantErr   error // errors.Is target; nil means no error
 		wantReads int
+		actor     string // the claim's actor; worker-1 when empty
 	}{
 		{name: "the claim landed", claimErr: claimErr, read: row("in_progress", "worker-1"), wantOK: true, wantBead: true, wantReads: 1},
 		{name: "another worker has it in progress", claimErr: claimErr, read: row("in_progress", "worker-2"), wantBead: true, wantReads: 1},
+		// The hook matches exactly: a claim of its own that landed reads back
+		// verbatim, so a holder under a spelling bd folds alike is another
+		// name, and the claim was lost to it.
+		{name: "a spelling bd folds alike holds it", claimErr: claimErr, read: row("in_progress", "rig--worker"), wantBead: true, wantReads: 1, actor: "rig/worker"},
 		{name: "it is closed", claimErr: claimErr, read: row("closed", ""), wantBead: true, wantReads: 1},
 		{name: "it is still unclaimed", claimErr: claimErr, read: row("open", ""), wantErr: claimErr, wantReads: 1},
 		{name: "it is assigned but not claimed", claimErr: claimErr, read: row("open", "worker-1"), wantErr: claimErr, wantReads: 1},
@@ -61,7 +66,11 @@ func TestSettleFailedHookClaim(t *testing.T) {
 				}
 				return tc.read, tc.readErr
 			}
-			got, ok, err := settleFailedHookClaim("work-1", "worker-1", tc.claimErr, get)
+			actor := tc.actor
+			if actor == "" {
+				actor = "worker-1"
+			}
+			got, ok, err := settleFailedHookClaim("work-1", actor, tc.claimErr, get)
 			if ok != tc.wantOK {
 				t.Fatalf("ok = %v, want %v (err %v)", ok, tc.wantOK, err)
 			}
@@ -406,13 +415,15 @@ func TestDoHookClaimSkipsABeadTheReadBackProvesAbsent(t *testing.T) {
 // claimCellBdScript is a fake bd for `gc bd update <id> --claim` on a cell
 // whose gateway loses the answer: the claim fails with CLAIM_ERR (by default
 // the gateway's 502), writing its --json failure to stderr as bd does, or
-// succeeds with CLAIM_OK; show answers SHOW_JSON, or fails with SHOW_ERR, or
-// reports no such issue with SHOW_MISSING. Every call is appended to CALL_LOG.
+// succeeds with CLAIM_OK, printing CLAIM_STDERR on stderr; show answers
+// SHOW_JSON, or fails with SHOW_ERR, or reports no such issue with
+// SHOW_MISSING. Every call is appended to CALL_LOG.
 const claimCellBdScript = `#!/bin/sh
 printf '%s\n' "$*" >> "${CALL_LOG}"
 case "$1" in
   update)
     if [ -n "${CLAIM_OK}" ]; then
+      [ -n "${CLAIM_STDERR}" ] && echo "${CLAIM_STDERR}" >&2
       echo "✓ Updated issue: $2 — t"
       exit 0
     fi
@@ -508,6 +519,47 @@ func TestGcBdClaimAnswersAClaimThatLandedButAnswered502(t *testing.T) {
 	}
 }
 
+// TestGcBdClaimAnswersALandedClaimUnderAFoldedSpelling pins the passthrough's
+// match on bd's fold: bd answers a claim of a row already in progress under a
+// spelling that folds to the caller's as held, without writing it, and so
+// does the passthrough when bd's answer was lost. The unleased heartbeat
+// check judges the holder the same way, so a claim and its heartbeat agree.
+func TestGcBdClaimAnswersALandedClaimUnderAFoldedSpelling(t *testing.T) {
+	for _, tc := range []struct{ assignee, actor string }{
+		{assignee: "rig--worker", actor: "rig/worker"},
+		{assignee: "city__worker", actor: "city.worker"},
+	} {
+		t.Run(tc.assignee, func(t *testing.T) {
+			claimCellSetup(t, `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"`+tc.assignee+`"}]`)
+			t.Setenv("BEADS_ACTOR", tc.actor)
+
+			var stdout, stderr bytes.Buffer
+			if got := doBd([]string{"update", "demo-abc", "--claim"}, &stdout, &stderr); got != 0 {
+				t.Fatalf("doBd(claim) = %d, want 0: %q holds %q's claim as bd judges it; stderr=%q", got, tc.actor, tc.assignee, stderr.String())
+			}
+			if msg := stderr.String(); !strings.Contains(msg, "the claim landed") || !strings.Contains(msg, tc.assignee) {
+				t.Fatalf("stderr = %q, want a note naming the holder %q", msg, tc.assignee)
+			}
+		})
+	}
+}
+
+// TestGcBdClaimKeepsBdsStderrForTheSilentFallbackCheck pins that buffering a
+// claim's output still feeds bd's stderr to the passthrough's silent-fallback
+// scan: a claim bd reports as done while it fell back to an empty on-disk
+// database wrote nothing, and must not exit 0.
+func TestGcBdClaimKeepsBdsStderrForTheSilentFallbackCheck(t *testing.T) {
+	claimCellSetup(t, heldClaimRow)
+	t.Setenv("BEADS_ACTOR", "rig/worker")
+	t.Setenv("CLAIM_OK", "1")
+	t.Setenv("CLAIM_STDERR", "auto-importing 220929 bytes from .beads/issues.jsonl into empty database... auto-imported 123 issues")
+
+	var stdout, stderr bytes.Buffer
+	if got := doBd([]string{"update", "demo-abc", "--claim"}, &stdout, &stderr); got != bdSilentFallbackExitCode {
+		t.Fatalf("doBd(claim) = %d, want %d for a claim that fell back to an empty database; stderr=%q", got, bdSilentFallbackExitCode, stderr.String())
+	}
+}
+
 func TestGcBdClaimReplaysAFailureTheRowDoesNotContradict(t *testing.T) {
 	for _, tc := range []struct {
 		name, showJSON, claimErr, showErr, actor string
@@ -517,7 +569,9 @@ func TestGcBdClaimReplaysAFailureTheRowDoesNotContradict(t *testing.T) {
 	}{
 		{name: "still unclaimed", showJSON: `[{"id":"demo-abc","title":"t","status":"open","issue_type":"task","assignee":""}]`, actor: "rig/worker", wantReads: 1},
 		{name: "another worker holds it", showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig/other"}]`, actor: "rig/worker", wantReads: 1},
-		{name: "a spelling bd would fold alike is not the claim's own", showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig--worker"}]`, actor: "rig/worker", wantReads: 1},
+		// rig__worker folds to rig_worker, the encoding of rig.worker: another
+		// name, even to bd.
+		{name: "a spelling bd folds differently is not the caller's", showJSON: `[{"id":"demo-abc","title":"t","status":"in_progress","issue_type":"task","assignee":"rig__worker"}]`, actor: "rig/worker", wantReads: 1},
 		{name: "bd refused the claim by the bead's state", showJSON: heldClaimRow, claimErr: "updateIssue: bd serve at http://127.0.0.1:60909 answered 409 already_claimed: issue is claimed by another actor", actor: "rig/worker"},
 		{name: "no actor to check the claim for", showJSON: heldClaimRow},
 		{name: "the read fails", showErr: "Error: getIssue: bd serve at http://127.0.0.1:60909 answered 503 unavailable", actor: "rig/worker", wantReads: 1, wantNote: true},
