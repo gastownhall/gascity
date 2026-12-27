@@ -31,21 +31,30 @@ import (
 // the store as busy as one budget-long read per leg and read.
 //
 // demandLiveBackoff is that memory. After a live read of a store fails (an
-// error that is not a partial result), the store's live demand reads, that read
-// and the other, are skipped until the window ends: both reach the same server,
-// and the one that has not failed yet would only wait out the same budget. A
-// skipped read returns no rows and an error, as the failure did, so every
-// reader takes the path it takes for that failure. The backoff retains no rows.
-// A successful read clears its own read's count; a partial result neither
-// starts nor clears one, since the store answered. It mirrors the API's
-// active-work backoff (activeWorkBackoff), on the controller's patrol.
+// error that is not a partial result), the same read of the same store is
+// skipped until its window ends. While both of a store's reads are failing,
+// each waits for the longer of their windows, since both reach the same server.
+// A read that has not failed since its last success is never held, so a store
+// whose other read still answers keeps serving that read. A skipped read
+// returns no rows and an error, as its own failure did, so every reader takes
+// the path it takes for that failure. The backoff retains no rows. A
+// successful read clears its read's count; a partial result neither starts nor
+// clears one, since the store answered. It mirrors the API's active-work
+// backoff (activeWorkBackoff), on the controller's patrol.
+//
+// The shared wait has one cost, and it is bounded. When both reads failed and
+// one of them recovers while the other keeps failing, the recovered read still
+// counts as failing (no success has cleared it), so the other's windows hold
+// it until its own entry is forgotten, demandLiveBackoffMax after its own
+// window ended. A recovered read is therefore read again within its window
+// plus demandLiveBackoffMax, and on every pass after that success.
 
 // demandLiveBackoffFloor and demandLiveBackoffMax bound the window. A failure
-// skips the store for one patrol interval, or for twice as long as the failed
+// skips the read for one patrol interval, or for twice as long as the failed
 // read itself ran when that is longer (demandLiveBackoffBase). The patrol puts
 // the next patrol pass inside the window; the read's own run time covers what
-// a budget-long read leaves behind it: the ticks that queued while it ran, the
-// lane pass its late end wakes, and the store's other read. The window is never
+// a budget-long read leaves behind it: the ticks that queued while it ran and
+// the lane pass its late end wakes. The window is never
 // shorter than the floor, the active-work backoff's base, so a sub-second
 // patrol does not re-read a failing store in a hot loop. Each further
 // consecutive failure doubles the window up to the max, or up to the first
@@ -66,16 +75,16 @@ const (
 	demandLiveReadReady demandLiveRead = "ready"     // demandReads.ReadyAll, the demand fingerprint
 )
 
-// demandLiveReads are the reads one store's hold covers.
+// demandLiveReads are a store's live demand reads.
 var demandLiveReads = [...]demandLiveRead{demandLiveReadOpen, demandLiveReadReady}
 
 // errDemandLiveReadBackedOff marks a live demand read the backoff skipped.
 var errDemandLiveReadBackedOff = errors.New("live demand read backed off")
 
 // demandLiveReadSkipped is the error a skipped read returns: a hard failure,
-// never a partial result, so each reader treats it as it treats the failure
-// that started the window. It names the skipped read and the read whose
-// failure holds the store (the same read, or the store's other one), and
+// never a partial result, so each reader treats it as it treats its own
+// failure. It names the skipped read and the read whose window holds it (the
+// same read, or, while both are failing, the store's other one), and
 // carries that failure as text only: it unwraps to errDemandLiveReadBackedOff
 // alone, so no reader branches on the earlier failure's identity. Its text is
 // fixed for the window, so a v2 recording or a demand fingerprint that holds
@@ -100,7 +109,7 @@ func (e *demandLiveReadSkipped) Error() string {
 func (e *demandLiveReadSkipped) Unwrap() error { return errDemandLiveReadBackedOff }
 
 // demandLiveBackoff remembers, across demand passes, the live reads that
-// failed and when the store may be read again, by store and read. A caller keys
+// failed and when each may run again, by store and read. A caller keys
 // a store by the physical store it reads, beads.PhysicalStoreKey of
 // demandLabelKey, which looks through the bead-policy front door when that is
 // the outermost layer, as every demand read point passes it, and through the
@@ -138,11 +147,12 @@ func (b *demandLiveBackoff) now() time.Time {
 }
 
 // read runs fetch, the live read named by read of the store keyed store,
-// unless a failure of either of the store's live reads holds the store back;
-// then it returns no rows and a *demandLiveReadSkipped. After fetch, a success
-// clears read's count, a failure that is not a partial result starts or
-// lengthens the store's hold (its first window demandLiveBackoffBase of patrol
-// and fetch's run time), and a partial result leaves both as they were.
+// unless its own failure holds it back, or, while it is failing, the store's
+// other failing read does; then it returns no rows and a
+// *demandLiveReadSkipped. After fetch, a success clears read's count, a
+// failure that is not a partial result starts or lengthens read's window (its
+// first window demandLiveBackoffBase of patrol and fetch's run time), and a
+// partial result leaves it as it was.
 func (b *demandLiveBackoff) read(store string, read demandLiveRead, patrol time.Duration, fetch func() ([]beads.Bead, error)) ([]beads.Bead, error) {
 	if b == nil {
 		return fetch()
@@ -157,16 +167,23 @@ func (b *demandLiveBackoff) read(store string, read demandLiveRead, patrol time.
 	return rows, err
 }
 
-// skip returns the error a read of key returns while its store is held, or
-// nil when it may run. The first skip of each window is logged, after the lock
-// is released.
+// skip returns the error a read of key returns while it is held, or nil when
+// it may run. A read is held by its own window and, while it is failing (its
+// last outcome was a failure no success has cleared), by the store's other
+// read's window too, so of the windows that apply the latest-ending holds it.
+// A read with no failure of its own is never held by the other's. The first
+// skip of each window is logged, from the copy taken under the lock.
 func (b *demandLiveBackoff) skip(key demandLiveBackoffKey) error {
 	b.mu.Lock()
 	now := b.now()
 	b.forgetLocked(now)
+	_, failing := b.entries[key]
 	var cause demandLiveRead
 	var held *demandLiveBackoffEntry
 	for _, read := range demandLiveReads {
+		if read != key.read && !failing {
+			continue
+		}
 		e := b.entries[demandLiveBackoffKey{store: key.store, read: read}]
 		if e != nil && now.Before(e.until) && (held == nil || e.until.After(held.until)) {
 			cause, held = read, e
@@ -185,16 +202,18 @@ func (b *demandLiveBackoff) skip(key demandLiveBackoffKey) error {
 		if logf == nil {
 			logf = log.Printf
 		}
-		logf("demand: skipping the live demand reads of store %s until %s: its live %s read failed %d consecutive time(s); until then its readers serve what they serve on that failure. Last failure: %s",
-			key.store, held.until.UTC().Format(time.RFC3339), cause, held.failures, held.last)
+		logf("demand: skipping the live demand reads of store %s that keep failing, until %s: its live %s read failed %d consecutive time(s); until then their readers serve what they serve on that failure. Last failure: %s",
+			key.store, skipped.until.UTC().Format(time.RFC3339), skipped.cause, skipped.failures, skipped.last)
 	}
 	return skipped
 }
 
-// forgetLocked drops the entries whose window ended more than the max ago:
-// no pass has tried the read since, so its store is no longer read (closed, or
-// reopened as another store), and a store opened later at the same address,
-// which its key would match, must not inherit it. Callers hold mu.
+// forgetLocked drops the entries whose window ended more than the max ago.
+// Such a read has not run since (a run renews or clears its entry): either
+// nothing reads its store any more (closed, or reopened as another store), or
+// the store's other failing read held it. Forgetting lets the next pass probe
+// it again, and keeps a store opened later at the same address, which the key
+// would match, from inheriting an entry that long over. Callers hold mu.
 func (b *demandLiveBackoff) forgetLocked(now time.Time) {
 	for key, e := range b.entries {
 		if now.Sub(e.until) > demandLiveBackoffMax {

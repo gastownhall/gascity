@@ -257,14 +257,14 @@ func wantReads(t *testing.T, backing *liveDemandBacking, when string, open, read
 }
 
 // Kills: a failed live demand read that every pass repeats (no backoff), a
-// backoff that never ends, and a hold that leaves the store's other read
-// running. The Ready read fails: every pass inside the window, one patrol,
-// including the tick queued right behind the failed pass, skips both reads,
-// the open List that never failed too, and is partial, as the failed pass was;
-// the pass at the window's end reads again, and a second consecutive failure
-// doubles the window. The skip is logged once per window, however many passes
-// and reads skip.
-func TestDemandLiveBackoffHoldsTheStoreUntilItsWindowEnds(t *testing.T) {
+// backoff that never ends, and a hold that reaches a read that has not failed.
+// The Ready read fails: every pass inside the window, one patrol, including
+// the tick queued right behind the failed pass, skips it and is partial, as
+// the failed pass was, while the open List, which answers, is read on every
+// pass; the pass at the window's end reads Ready again, and a second
+// consecutive failure doubles the window. The skip is logged once per window,
+// however many passes skip.
+func TestDemandLiveBackoffHoldsAFailedReadUntilItsWindowEnds(t *testing.T) {
 	store, backing := newLiveDemandStore(t, assignedWorkflowRoot("gc-root", "worker-1"))
 	sessions := assigneeSessions(t, store, "worker-a")
 	backing.fail(nil, errLiveDemandDown)
@@ -277,16 +277,16 @@ func TestDemandLiveBackoffHoldsTheStoreUntilItsWindowEnds(t *testing.T) {
 		}
 		wantReads(t, backing, fmt.Sprintf("after the pass at +%s", after), wantOpen, wantReady)
 	}
-	step(0, 1, 1)           // Ready fails: the store is held for one patrol
-	step(time.Second, 1, 1) // the tick queued behind the failed pass
-	step(7*time.Second, 1, 1)
-	step(14*time.Second, 1, 1)
+	step(0, 1, 1)           // Ready fails: it is held for one patrol
+	step(time.Second, 2, 1) // the tick queued behind the failed pass
+	step(7*time.Second, 3, 1)
+	step(14*time.Second, 4, 1)
 	if got := h.logs(); len(got) != 1 {
 		t.Fatalf("the first window logged %d line(s), want 1:\n%s", len(got), strings.Join(got, "\n"))
 	}
-	step(15*time.Second, 2, 2) // the window ended; Ready fails again, now for two patrols
-	step(44*time.Second, 2, 2)
-	step(45*time.Second, 3, 3)
+	step(15*time.Second, 5, 2) // the window ended; Ready fails again, now for two patrols
+	step(44*time.Second, 6, 2)
+	step(45*time.Second, 7, 3)
 	if got := h.logs(); len(got) != 2 {
 		t.Fatalf("two windows logged %d line(s), want 2:\n%s", len(got), strings.Join(got, "\n"))
 	}
@@ -299,10 +299,12 @@ func TestDemandLiveBackoffHoldsTheStoreUntilItsWindowEnds(t *testing.T) {
 
 // Kills: a window that a read slower than the patrol outlives (the incident:
 // each read fails only after spending its 90 s budget), and a window timed
-// from the read's start. The open List fails after 90 s and holds the store
-// for twice that from its end, so the Ready read beside it, the tick queued
-// behind the pass, and a pass 110 s after the failure all skip; the pass 180 s
-// after the failure reads again.
+// from the read's start. Both reads fail after 90 s each, and each is held for
+// twice its run time from its end; while both are failing, each waits for the
+// longer window. So the tick queued behind the pass and a pass 110 s after the
+// last failure skip both; the pass 180 s after it reads again, its failure
+// holding the other failing read too; and that other read, held since, is
+// probed again once its own window ended more than 5 minutes ago.
 func TestDemandLiveBackoffCoversAReadSlowerThanThePatrol(t *testing.T) {
 	store, backing := newLiveDemandStore(t, assignedWorkflowRoot("gc-root", "worker-1"))
 	sessions := assigneeSessions(t, store, "worker-a")
@@ -317,15 +319,15 @@ func TestDemandLiveBackoffCoversAReadSlowerThanThePatrol(t *testing.T) {
 		}
 		wantReads(t, backing, fmt.Sprintf("after the pass at +%s", after), wantOpen, wantReady)
 	}
-	step(0, 1, 0)               // the open List fails at +90s; its Ready is held
-	step(91*time.Second, 1, 0)  // the tick queued while it ran
-	step(200*time.Second, 1, 0) // 110 s after the failure
-	step(269*time.Second, 1, 0) // just inside twice the failed read
-	step(270*time.Second, 2, 0) // retried; fails at +360s, held to the 5 min cap
-	step(659*time.Second, 2, 0) // just inside the cap
-	step(660*time.Second, 3, 0) // retried; fails at +750s
-	if got := h.logs(); len(got) != 3 {
-		t.Fatalf("logged %d skip line(s), want one per window (3):\n%s", len(got), strings.Join(got, "\n"))
+	step(0, 1, 1)               // the open List fails at +90s, held to +270s; Ready at +180s, held to +360s
+	step(181*time.Second, 1, 1) // the tick queued while they ran
+	step(290*time.Second, 1, 1) // 110 s after Ready's failure: the open List waits for Ready's window
+	step(359*time.Second, 1, 1)
+	step(360*time.Second, 2, 1) // the open List fails again at +450s, held to +750s, and holds Ready
+	step(659*time.Second, 2, 1)
+	step(661*time.Second, 2, 2) // Ready's own window ended at +360s, over 5 minutes ago: probed, while the open List stays held
+	if got := h.logs(); len(got) != 2 {
+		t.Fatalf("logged %d skip line(s), want one per window that skipped (2):\n%s", len(got), strings.Join(got, "\n"))
 	}
 }
 
@@ -346,17 +348,17 @@ func TestDemandLiveBackoffRetriesAfterItsWindowAndASuccessClearsIt(t *testing.T)
 		wantReads(t, backing, fmt.Sprintf("after the pass at +%s", after), wantOpen, wantReady)
 	}
 	backing.fail(errLiveDemandDown, errLiveDemandDown)
-	step(0, true, 1, 0) // the open List fails; its Ready is held
-	step(14*time.Second, true, 1, 0)
+	step(0, true, 1, 1) // both fail
+	step(14*time.Second, true, 1, 1)
 	backing.fail(nil, nil)            // the store recovers inside the window
-	step(15*time.Second, false, 2, 1) // retried, and both answer
-	step(16*time.Second, false, 3, 2) // the next pass reads live again
+	step(15*time.Second, false, 2, 2) // retried, and both answer
+	step(16*time.Second, false, 3, 3) // the next pass reads both live again
 	backing.fail(errLiveDemandDown, errLiveDemandDown)
-	step(17*time.Second, true, 4, 2) // fails again
-	step(31*time.Second, true, 4, 2)
-	step(32*time.Second, true, 5, 2) // one patrol, not two: the success reset the count
-	step(61*time.Second, true, 5, 2) // the second consecutive failure doubled it
-	step(62*time.Second, true, 6, 2)
+	step(17*time.Second, true, 4, 4) // both fail again
+	step(31*time.Second, true, 4, 4)
+	step(32*time.Second, true, 5, 4) // one patrol, not two: the success reset the count; its failure holds failing Ready
+	step(61*time.Second, true, 5, 4) // the second consecutive failure doubled it
+	step(62*time.Second, true, 6, 4)
 }
 
 // Kills: a partial result taken for a failure, and a store's hold reaching
@@ -381,7 +383,7 @@ func TestDemandLiveBackoffDoesNotHoldAStoreForAPartialResult(t *testing.T) {
 		}
 		h.pass(failing, failingSessions)
 		wantReads(t, partialBacking, fmt.Sprintf("pass %d, partially answering store", i), i, i)
-		wantReads(t, failingBacking, fmt.Sprintf("pass %d, failing store", i), 1, 0)
+		wantReads(t, failingBacking, fmt.Sprintf("pass %d, failing store", i), 1, 1)
 		h.clk.Advance(time.Second)
 	}
 }
@@ -409,7 +411,7 @@ func TestDemandLiveBackoffReadsAHealthyStoreEveryPassAsToday(t *testing.T) {
 		}
 		h.pass(failing, failingSessions)
 		wantReads(t, healthyBacking, fmt.Sprintf("pass %d, healthy store", i), i, i)
-		wantReads(t, failingBacking, fmt.Sprintf("pass %d, failing store", i), 1, 0)
+		wantReads(t, failingBacking, fmt.Sprintf("pass %d, failing store", i), 1, 1)
 		h.clk.Advance(time.Second)
 	}
 }
@@ -477,7 +479,7 @@ func TestDemandLiveBackoffLogsASkipOncePerWindowNotPerAssignee(t *testing.T) {
 	if got := h.logs(); len(got) != 1 {
 		t.Fatalf("the backoff logged %d line(s) for the window, want 1:\n%s", len(got), strings.Join(got, "\n"))
 	}
-	wantReads(t, backing, "after the window's passes", 1, 1)
+	wantReads(t, backing, "after the window's passes", 4, 1)
 }
 
 // Kills: backoff numbers other than the documented ones. The first window is
@@ -549,10 +551,9 @@ func TestDemandLiveBackoffForgetsAWindowLongOver(t *testing.T) {
 }
 
 // Kills: the v2 external-reads lane re-reading a failed leg on every pass.
-// With the city's backoff published, the open List's failure holds the leg's
-// Ready in the same source read, and the lane pass after it skips both; the
-// recording carries the skips as the leg's failed reads, which the v2 pass
-// serves as it serves a failure.
+// With the city's backoff published, both reads fail once, and the lane pass
+// after them skips both; the recording carries the skips as the leg's failed
+// reads, which the v2 pass serves as it serves a failure.
 func TestExternalReadsLaneBacksOffAFailedLeg(t *testing.T) {
 	ctx := context.Background()
 	cityPath := t.TempDir()
@@ -565,12 +566,12 @@ func TestExternalReadsLaneBacksOffAFailedLeg(t *testing.T) {
 
 	passAndJoin(ctx, at(awaitEveryRead(lane), h.clk.Now()))
 	leg, ok := recordedLeg(lane.recording(), store)
-	if !ok || !errors.Is(leg.RawOpenErr, errLiveDemandDown) || !errors.Is(leg.ReadyAllErr, errDemandLiveReadBackedOff) {
-		t.Fatalf("first pass recorded %+v (ok=%t), want the open List failed and its Ready held", leg, ok)
+	if !ok || !errors.Is(leg.RawOpenErr, errLiveDemandDown) || !errors.Is(leg.ReadyAllErr, errLiveDemandDown) {
+		t.Fatalf("first pass recorded %+v (ok=%t), want both reads failed", leg, ok)
 	}
 	h.clk.Advance(time.Second)
 	passAndJoin(ctx, at(lane, h.clk.Now()))
-	wantReads(t, backing, "after two lane passes", 1, 0)
+	wantReads(t, backing, "after two lane passes", 1, 1)
 	leg, ok = recordedLeg(lane.recording(), store)
 	if !ok || !errors.Is(leg.RawOpenErr, errDemandLiveReadBackedOff) || !errors.Is(leg.ReadyAllErr, errDemandLiveReadBackedOff) {
 		t.Fatalf("second pass recorded %+v (ok=%t), want both reads skipped by the backoff", leg, ok)
@@ -610,10 +611,10 @@ func TestExternalReadsLaneServesALegsLastGoodRowsAfterAFailure(t *testing.T) {
 		after             time.Duration
 		wantOpen, wantRdy int
 	}{
-		{10 * time.Second, 2, 1}, // the open List fails, its Ready held: the good rows (10s old) stay
-		{20 * time.Second, 2, 1}, // inside the window: skipped
-		{26 * time.Second, 3, 1}, // window over: fails again
-		{44 * time.Second, 3, 1}, // skipped; the good rows are 44s old
+		{10 * time.Second, 2, 2}, // both fail: the good rows (10s old) stay
+		{20 * time.Second, 2, 2}, // inside the window: skipped
+		{26 * time.Second, 3, 2}, // window over: the open List fails again and holds failing Ready
+		{44 * time.Second, 3, 2}, // skipped; the good rows are 44s old
 	} {
 		rows, err := passAt(tc.after, tc.wantOpen, tc.wantRdy)
 		if err != nil || !slices.Equal(ids(rows), []string{"gc-r1"}) {
@@ -623,7 +624,7 @@ func TestExternalReadsLaneServesALegsLastGoodRowsAfterAFailure(t *testing.T) {
 			t.Fatalf("pass at +%s: the leg does not count as failing; the steps would read it", tc.after)
 		}
 	}
-	rows, err := passAt(46*time.Second, 3, 1) // the good rows are past three patrols
+	rows, err := passAt(46*time.Second, 3, 2) // the good rows are past three patrols
 	if !errors.Is(err, errDemandLiveReadBackedOff) || len(rows) != 0 {
 		t.Fatalf("pass at +46s served %v, %v; want no rows and the backed-off read: the good rows went stale", ids(rows), err)
 	}
@@ -687,10 +688,10 @@ func TestKeepLastGoodKeepsOnlyAWholeResult(t *testing.T) {
 
 // Kills: a lane read that fails after its pass published and wakes the lane
 // into reading the failing store again at once, under the incident's timing.
-// The held read runs out its 90 s budget and fails late, holding its Ready
-// back; the pass it wakes, a pass 110 s after the failure and one just inside
-// twice the read's run time all skip the leg; the pass 180 s after it reads
-// again.
+// The held source read runs out its 90 s budget twice, the open List and then
+// Ready, and ends late; the pass it wakes, a pass 110 s after Ready's failure
+// and one just inside twice its run time all skip the leg; the pass 180 s after
+// it reads the open List again, whose failure holds failing Ready.
 func TestExternalReadsLateFailedReadDoesNotReadTheStoreAgainAtOnce(t *testing.T) {
 	ctx := context.Background()
 	cityPath := t.TempDir()
@@ -708,7 +709,7 @@ func TestExternalReadsLateFailedReadDoesNotReadTheStoreAgainAtOnce(t *testing.T)
 	if _, ok := recordedLeg(lane.recording(), store); ok {
 		t.Fatal("the first pass recorded the leg; its read should still be held")
 	}
-	close(release) // the held read fails now, 90 s on, after its pass published
+	close(release) // the held reads fail now, 90 s each, after their pass published
 	if err := lane.join(ctx); err != nil {
 		t.Fatalf("join: %v", err)
 	}
@@ -716,19 +717,19 @@ func TestExternalReadsLateFailedReadDoesNotReadTheStoreAgainAtOnce(t *testing.T)
 		t.Fatal("the late read did not wake the lane; the scenario needs the woken pass")
 	}
 	awaitEveryRead(lane) // only the first pass publishes without its read
-	pass := func(after time.Duration, wantOpen int) {
+	pass := func(after time.Duration, wantOpen, wantReady int) {
 		t.Helper()
 		passAndJoin(ctx, at(lane, h.at(after)))
-		wantReads(t, backing, fmt.Sprintf("after the lane pass at +%s", after), wantOpen, 0)
+		wantReads(t, backing, fmt.Sprintf("after the lane pass at +%s", after), wantOpen, wantReady)
 	}
-	pass(92*time.Second, 1) // the pass the late read woke
+	pass(182*time.Second, 1, 1) // the pass the late read woke
 	leg, ok := recordedLeg(lane.recording(), store)
 	if !ok || !errors.Is(leg.RawOpenErr, errDemandLiveReadBackedOff) || !errors.Is(leg.ReadyAllErr, errDemandLiveReadBackedOff) {
 		t.Fatalf("the woken pass recorded %+v (ok=%t), want both reads skipped by the backoff", leg, ok)
 	}
-	pass(200*time.Second, 1)
-	pass(269*time.Second, 1)
-	pass(270*time.Second, 2)
+	pass(290*time.Second, 1, 1)
+	pass(359*time.Second, 1, 1)
+	pass(360*time.Second, 2, 1)
 }
 
 // Kills: the legacy tick's demand fingerprint re-reading a failed store on
@@ -770,10 +771,9 @@ func TestDemandFingerprintBacksOffAFailedReady(t *testing.T) {
 // Kills: the controller's demand pass not reading through its city's
 // published backoff, and a process that runs no controller gaining one. Over a
 // work store whose live reads each fail after 90 s, the first demand build
-// makes one live read while the city's backoff is published, its failure
-// holding every other read point's reads of the store, and the build queued
-// behind it makes none; with none published, both builds make every read, as
-// today.
+// reads each of them once while the city's backoff is published, every later
+// read point skipping them, and the build queued behind it makes none; with
+// none published, both builds make every read, as today.
 func TestDemandBuildReadsThroughItsCitysBackoff(t *testing.T) {
 	cfg := &config.City{
 		Workspace: config.Workspace{Name: "gc"},
@@ -795,10 +795,10 @@ func TestDemandBuildReadsThroughItsCitysBackoff(t *testing.T) {
 			}
 			open1, ready1 := build()
 			if published {
-				if open1 != 1 || ready1 != 0 {
-					t.Fatalf("the first build read the store live %d (open) and %d (ready) time(s), want 1 and 0: the open List's failure holds the rest", open1, ready1)
+				if open1 != 1 || ready1 != 1 {
+					t.Fatalf("the first build read the store live %d (open) and %d (ready) time(s), want 1 of each: each failure holds its own read at the later read points", open1, ready1)
 				}
-				h.at(backoffTestReadBudget + time.Second) // the build queued while the read ran
+				h.at(2*backoffTestReadBudget + time.Second) // the build queued while the reads ran
 			} else if open1 == 0 || ready1 == 0 {
 				t.Fatalf("the first build read the store live %d (open) and %d (ready) time(s), want both read", open1, ready1)
 			}
@@ -810,6 +810,214 @@ func TestDemandBuildReadsThroughItsCitysBackoff(t *testing.T) {
 				t.Fatalf("with no controller the second build read open %d -> %d, ready %d -> %d, want every read again, as today", open1, open2, ready1, ready2)
 			}
 		})
+	}
+}
+
+// dogPool is a city with one default-probed pool, dog, and dogRoutedRow one
+// ready bead routed to it: one desired dog session while the probe can read.
+func dogPool() *config.City {
+	return &config.City{
+		Workspace: config.Workspace{Name: "gc"},
+		Agents:    []config.Agent{{Name: "dog", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)}},
+	}
+}
+
+func dogRoutedRow() beads.Bead {
+	return beads.Bead{Title: "routed", Type: "task", Status: "open", Metadata: map[string]string{"gc.routed_to": "dog"}}
+}
+
+// Kills: an open-List failure that holds the store's Ready read, which still
+// answers, turning a one-read outage into a two-read one: the pool's demand
+// probe goes partial and its creates are blocked. Only the open List fails:
+// Ready is read live on every pass while the open List is held, and the pool
+// is not partial and keeps its desired session, on the legacy build and on v2.
+func TestDemandLiveBackoffOpenOnlyFailureLeavesReadyUnheld(t *testing.T) {
+	cfg := dogPool()
+	t.Run("legacy", func(t *testing.T) {
+		cityPath := t.TempDir()
+		h := newBackoffHarness()
+		t.Cleanup(registerDemandLiveBackoff(context.Background(), cityPath, h.backoff))
+		store, backing := newLiveDemandStore(t, dogRoutedRow())
+		backing.fail(errLiveDemandDown, nil)
+		control, controlBacking := newLiveDemandStore(t, dogRoutedRow())
+		controlBacking.fail(errLiveDemandDown, nil)
+		controlPath := t.TempDir() // no backoff published: today's reads
+		for i := 1; i <= 4; i++ {
+			// A complete (here empty) session snapshot, as a controller pass
+			// has: with none, the build defers every fresh create.
+			got := buildDesiredStateWithSessionBeads("gc", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), store, nil, newSessionBeadSnapshot(nil), nil, io.Discard)
+			want := buildDesiredStateWithSessionBeads("gc", controlPath, time.Now().UTC(), cfg, runtime.NewFake(), control, nil, newSessionBeadSnapshot(nil), nil, io.Discard)
+			if got.ScaleCheckPartialTemplates["dog"] || got.PoolScaleCheckPartialTemplates["dog"] {
+				t.Fatalf("pass %d: pool dog is partial; an open-List outage must not block its creates", i)
+			}
+			if len(want.State) != 1 || len(got.State) != len(want.State) {
+				t.Fatalf("pass %d: %d desired session(s), want today's %d (1)", i, len(got.State), len(want.State))
+			}
+			open, ready := backing.reads()
+			_, wantReady := controlBacking.reads()
+			if ready != wantReady || open != 1 {
+				t.Fatalf("pass %d: the store saw %d live open List(s) and %d live Ready(s), want 1 (held after its failure) and today's %d", i, open, ready, wantReady)
+			}
+			h.clk.Advance(time.Second)
+		}
+	})
+	t.Run("v2", func(t *testing.T) {
+		ctx := context.Background()
+		cityPath := t.TempDir()
+		h := newBackoffHarness()
+		t.Cleanup(registerDemandLiveBackoff(ctx, cityPath, h.backoff))
+		store, backing := newLiveDemandStore(t, dogRoutedRow())
+		backing.fail(errLiveDemandDown, nil)
+		lane, _ := newTestBackstopLane(externalReadsEnv{CityPath: cityPath, Cfg: cfg, CityStore: store})
+		lane.steps = nil
+		awaitEveryRead(lane)
+		for i := 1; i <= 4; i++ {
+			now := h.clk.Now()
+			passAndJoin(ctx, at(lane, now))
+			wantReads(t, backing, fmt.Sprintf("after lane pass %d", i), 1, i)
+			view, err := gatherDemand(demandGatherEnv{CityName: "gc", CityPath: cityPath, Cfg: cfg, CityStore: store}, newV2DemandReads(now, lane.recording()))
+			if err != nil {
+				t.Fatalf("pass %d: gatherDemand: %v", i, err)
+			}
+			if view.Collected.DefaultPartials["dog"] || view.Collected.DefaultCounts["dog"] != 1 {
+				t.Fatalf("pass %d: dog partial=%t count=%d, want not partial with its 1 routed row", i, view.Collected.DefaultPartials["dog"], view.Collected.DefaultCounts["dog"])
+			}
+			h.clk.Advance(time.Second)
+		}
+	})
+}
+
+// Kills: a Ready failure that holds the store's open List, which still
+// answers. On legacy with demand snapshots the tick's fingerprint reads Ready
+// before every build, so each failing probe would re-arm the hold before any
+// open read and the open List would never be read; its rows are the only input
+// to cold control-dispatcher starts and assigned-root wakes. Only Ready fails:
+// the legacy builds read the open List exactly as often as with no backoff,
+// and every v2 lane pass serves the open rows.
+func TestDemandLiveBackoffReadyOnlyFailureKeepsReadingTheOpenList(t *testing.T) {
+	cfg := dogPool()
+	t.Run("legacy", func(t *testing.T) {
+		patrols := func(published bool) (open int) {
+			store, backing := newLiveDemandStore(t, dogRoutedRow())
+			backing.fail(nil, errLiveDemandDown)
+			cr := &CityRuntime{
+				cityName: "gc",
+				cityPath: t.TempDir(),
+				cfg:      cfg,
+				cs:       &controllerState{cityName: "gc", cityBeadStore: store, eventProv: events.NewFake()},
+				stderr:   io.Discard,
+			}
+			h := newBackoffHarness()
+			if published {
+				t.Cleanup(registerDemandLiveBackoff(context.Background(), cr.cityPath, h.backoff))
+			}
+			for i := 0; i < 8; i++ {
+				cr.readyDemandSnapshotFingerprint(nil) // a snapshot patrol reads Ready first
+				buildDesiredStateWithSessionBeads("gc", cr.cityPath, time.Now().UTC(), cfg, runtime.NewFake(), store, nil, nil, nil, io.Discard)
+				h.clk.Advance(backoffTestPatrol)
+			}
+			open, _ = backing.reads()
+			return open
+		}
+		want, got := patrols(false), patrols(true)
+		if want == 0 || got != want {
+			t.Fatalf("8 patrols read the open List live %d time(s) with the backoff, want today's %d", got, want)
+		}
+	})
+	t.Run("v2", func(t *testing.T) {
+		ctx := context.Background()
+		cityPath := t.TempDir()
+		h := newBackoffHarness()
+		t.Cleanup(registerDemandLiveBackoff(ctx, cityPath, h.backoff))
+		store, backing := newLiveDemandStore(t, dogRoutedRow())
+		backing.fail(nil, errLiveDemandDown)
+		lane, _ := newTestBackstopLane(externalReadsEnv{CityPath: cityPath, Cfg: cfg, CityStore: store})
+		lane.steps = nil
+		awaitEveryRead(lane)
+		for i := 1; i <= 8; i++ {
+			now := h.clk.Now()
+			passAndJoin(ctx, at(lane, now))
+			if open, _ := backing.reads(); open != i {
+				t.Fatalf("lane pass %d: %d live open List(s), want one per pass (%d)", i, open, i)
+			}
+			if rows, err := newV2DemandReads(now, lane.recording()).RawOpen(store); err != nil || len(rows) == 0 {
+				t.Fatalf("lane pass %d: the pass got open rows %v, %v; want the open List's rows every pass", i, ids(rows), err)
+			}
+			h.clk.Advance(backoffTestPatrol)
+		}
+	})
+}
+
+// Kills: a recovered read that a still-failing read holds forever. Both reads
+// fail; then the open List recovers while Ready keeps failing, read first in
+// every pass as the legacy fingerprint does. The open List still has its own
+// entry, so each of Ready's windows holds it, until that entry is forgotten
+// demandLiveBackoffMax after its window ended: it is read live again within
+// its window plus the max (and one pass), and on every pass after its success.
+func TestDemandLiveBackoffRecoveredOpenListIsReadWithinItsWindowPlusTheMax(t *testing.T) {
+	h := newBackoffHarness()
+	openFails := true
+	var openReads []time.Duration
+	rows := []beads.Bead{routedDemandBead("gc-r1")}
+	open := func() ([]beads.Bead, error) {
+		openReads = append(openReads, h.clk.Now().Sub(h.start))
+		if openFails {
+			return liveDemandAnswer(rows, nil, errLiveDemandDown)
+		}
+		return rows, nil
+	}
+	ready := func() ([]beads.Bead, error) { return liveDemandAnswer(rows, nil, errLiveDemandDown) }
+	pass := func() {
+		_, _ = h.backoff.read("store-a", demandLiveReadReady, backoffTestPatrol, ready)
+		_, _ = h.backoff.read("store-a", demandLiveReadOpen, backoffTestPatrol, open)
+	}
+	pass() // both fail at +0s; the open List's window ends at +15s
+	openFails = false
+	openWindowEnd := backoffTestPatrol
+	bound := openWindowEnd + demandLiveBackoffMax + backoffTestPatrol
+	var firstRecovered time.Duration
+	for after := backoffTestPatrol; after <= bound+4*backoffTestPatrol; after += backoffTestPatrol {
+		h.at(after)
+		before := len(openReads)
+		pass()
+		read := len(openReads) > before
+		switch {
+		case firstRecovered == 0 && read && after > backoffTestPatrol:
+			firstRecovered = after
+		case firstRecovered != 0 && !read:
+			t.Fatalf("the open List was not read at +%s, after it answered at +%s; a read that answers is never held", after, firstRecovered)
+		}
+	}
+	if firstRecovered == 0 || firstRecovered > bound {
+		t.Fatalf("the recovered open List was first read again at +%s (reads at %v), want within its window plus the max, +%s", firstRecovered, openReads, bound)
+	}
+}
+
+// Kills: a skip that logs its window from the shared entry after releasing the
+// lock, racing a concurrent failure that rewrites it (go test -race). Two
+// goroutines on one store and read: one skips, logging each window's first
+// skip; the other records failures, each starting a window.
+func TestDemandLiveBackoffSkipLogsTheWindowCopiedUnderTheLock(t *testing.T) {
+	h := newBackoffHarness()
+	key := demandLiveBackoffKey{store: "store-a", read: demandLiveReadReady}
+	h.backoff.observe(key, backoffTestPatrol, errLiveDemandDown)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_ = h.backoff.skip(key)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			h.backoff.observe(key, backoffTestPatrol, fmt.Errorf("failure %d: %w", i, errLiveDemandDown))
+		}
+	}()
+	wg.Wait()
+	if len(h.logs()) == 0 {
+		t.Fatal("no skip was logged")
 	}
 }
 

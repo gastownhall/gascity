@@ -175,10 +175,11 @@ serving its last good result while that result is under three patrols old,
 as it does while a slower read is in flight, and the leg still counts as
 failing for the lane's steps. Past that, the leg is partial: its templates
 are held and nothing is created for them. A partial read replaces the last
-good result like a good read. A failed read also holds both of the store's
-live demand reads back, for one patrol or twice as long as the failed read
-ran, whichever is longer, doubling per consecutive failure up to 5 minutes
-(`cmd/gc/demand_live_backoff.go`). A read the hold skips is served like the
+good result like a good read. A failed read is also skipped for one patrol
+or twice as long as it ran, whichever is longer, doubling per consecutive
+failure up to 5 minutes; while both of a store's reads are failing, each
+waits for the longer window, and a read that has not failed is never held
+(`cmd/gc/demand_live_backoff.go`). A skipped read is served like its
 failure.
 
 `gc doctor` has a `daemon-session-reconciler` check:
