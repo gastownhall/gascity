@@ -225,7 +225,7 @@ func (e *signTestEnv) writeStub(t *testing.T, name, body string) {
 
 	path := filepath.Join(e.binDir, name)
 	content := "#!/usr/bin/env sh\n" + body
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+	if err := writeFixtureFile(path, []byte(content), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }

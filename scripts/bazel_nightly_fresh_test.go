@@ -132,7 +132,7 @@ case "$1 $2" in
 *) exit 2 ;;
 esac
 `
-			if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(stub), 0o755); err != nil {
+			if err := writeFixtureFile(filepath.Join(bin, "gh"), []byte(stub), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			out, summary := filepath.Join(dir, "out"), filepath.Join(dir, "summary")

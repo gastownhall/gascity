@@ -210,6 +210,8 @@ go_test(
         "workflow_permissions_test.go",
         "workflow_pr_branch_filter_test.go",
         "workladder_shards_test.go",
+        "write_fixture_file_other_test.go",
+        "write_fixture_file_unix_test.go",
     ],
     data = glob(
         ["**"],

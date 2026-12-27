@@ -75,7 +75,7 @@ func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
 		`exit "$status"`,
 	}
 	harnessPath := filepath.Join(t.TempDir(), "run_fan_out_harness.sh")
-	if err := os.WriteFile(harnessPath, []byte(strings.Join(lines, "\n")+"\n"), 0o755); err != nil {
+	if err := writeFixtureFile(harnessPath, []byte(strings.Join(lines, "\n")+"\n"), 0o755); err != nil {
 		t.Fatalf("write harness script: %v", err)
 	}
 

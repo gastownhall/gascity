@@ -312,7 +312,7 @@ func newDockerProtocolFixture(t *testing.T, fakeSource string) *dockerProtocolFi
 		t.Fatalf("read fake Docker executable: %v", err)
 	}
 	fakeDocker := filepath.Join(binDir, "docker")
-	if err := os.WriteFile(fakeDocker, source, 0o755); err != nil {
+	if err := writeFixtureFile(fakeDocker, source, 0o755); err != nil {
 		t.Fatalf("install fake Docker executable: %v", err)
 	}
 	return &dockerProtocolFixture{
@@ -351,7 +351,7 @@ func (f *dockerProtocolFixture) adapterWrapper(t *testing.T, adapter string) str
 		shellSingleQuote(f.stateDir),
 		shellSingleQuote(adapter),
 	)
-	if err := os.WriteFile(wrapper, []byte(contents), 0o755); err != nil {
+	if err := writeFixtureFile(wrapper, []byte(contents), 0o755); err != nil {
 		t.Fatalf("write Docker adapter wrapper: %v", err)
 	}
 	return wrapper

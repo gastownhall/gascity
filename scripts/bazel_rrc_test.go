@@ -520,7 +520,7 @@ func TestBazelRRCSeedRunsEveryLaneAnalysisOnly(t *testing.T) {
 	stub := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >>" + calls + "\n" +
 		"if [ -n \"${BAZEL_TEST_FAIL:-}\" ]; then echo 'ERROR: no such package'; echo 'ERROR: Build did NOT complete successfully'; exit 1; fi\n" +
 		"echo 'INFO: Build completed successfully, 0 total actions'\necho \"ERROR: Couldn't start the build. Unable to run tests\"\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(bin, "bazel"), []byte(stub), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(bin, "bazel"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	out, err := runWorkflowStepScript(t, dir, step.Run, map[string]string{
@@ -661,7 +661,7 @@ func TestRRCWriterCredential(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, body := range map[string]string{"curl": rrcMintCurlStub, "sleep": "#!/bin/sh\nexit 0\n"} {
-			if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			if err := writeFixtureFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}

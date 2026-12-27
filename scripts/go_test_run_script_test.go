@@ -51,7 +51,7 @@ func TestGoTestRunScript(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
 			exe := filepath.Join(dir, "fake_test")
-			if err := os.WriteFile(exe, []byte("#!/usr/bin/env bash\n"+c.body+"\n"), 0o755); err != nil {
+			if err := writeFixtureFile(exe, []byte("#!/usr/bin/env bash\n"+c.body+"\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			timeout := c.timeout

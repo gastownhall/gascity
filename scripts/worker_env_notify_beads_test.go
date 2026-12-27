@@ -208,7 +208,7 @@ func newNotifyBeadsGH(t *testing.T) *notifyBeadsGH {
 		}
 	}
 	for name, content := range map[string]string{"gh": notifyBeadsGHStub, "sleep": notifyBeadsSleepStub} {
-		if err := os.WriteFile(filepath.Join(g.bin, name), []byte(content), 0o755); err != nil {
+		if err := writeFixtureFile(filepath.Join(g.bin, name), []byte(content), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -632,7 +632,7 @@ func notifyBeadsGitEnv(home string) []string {
 func runNotifyBeadsFixture(t *testing.T, dir, script string, args ...string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fixture.sh")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	if err := writeFixtureFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if _, stderr, err := runRBEScript(dir, notifyBeadsGitEnv(dir), path, args...); err != nil {
@@ -845,7 +845,7 @@ func TestNotifyBeadsGHStubRunsUnderBSDTools(t *testing.T) {
 		"wc":  "#!/bin/sh\n'" + realWC + `' "$@" | awk '{ printf "%8d", $1; for (i = 2; i <= NF; i++) printf " %s", $i; printf "\n" }'` + "\n",
 		"sed": "#!/bin/sh\nif [ \"$1\" = -i ]; then echo \"sed: 1: \\\"$3\\\": invalid command code\" >&2; exit 1; fi\nexec '" + realSed + "' \"$@\"\n",
 	} {
-		if err := os.WriteFile(filepath.Join(bsd, name), []byte(content), 0o755); err != nil {
+		if err := writeFixtureFile(filepath.Join(bsd, name), []byte(content), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

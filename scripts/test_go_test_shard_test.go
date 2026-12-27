@@ -129,14 +129,14 @@ case "${1:-}" in
   *) exit 99 ;;
 esac
 `, filepath.Join(tmpDir, "gopath"), filepath.Join(tmpDir, "gocache"), filepath.Join(tmpDir, "gomodcache"), filepath.Join(tmpDir, "gotmp"), filepath.Join(tmpDir, "goroot"), probeFile, allTestArgsFile, listFile, listFile, productArgsFile, productEnvFile, eventsFile, eventsFile, productExit)
-	if err := os.WriteFile(filepath.Join(binDir, "go"), []byte(fakeGo), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(binDir, "go"), []byte(fakeGo), 0o755); err != nil {
 		t.Fatalf("write fake go: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte("#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 99\nprintf 'Linux\\n'\n"), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(binDir, "uname"), []byte("#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 99\nprintf 'Linux\\n'\n"), 0o755); err != nil {
 		t.Fatalf("write fake uname: %v", err)
 	}
 	fakeGetconf := fmt.Sprintf("#!/bin/sh\n[ \"${1:-}\" = '_NPROCESSORS_ONLN' ] || exit 99\nprintf 'getconf\\n' >> %q\nprintf '16\\n'\n", probeFile)
-	if err := os.WriteFile(filepath.Join(binDir, "getconf"), []byte(fakeGetconf), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(binDir, "getconf"), []byte(fakeGetconf), 0o755); err != nil {
 		t.Fatalf("write fake getconf: %v", err)
 	}
 
