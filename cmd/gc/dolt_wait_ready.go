@@ -75,6 +75,9 @@ func waitForManagedDoltReady(cityPath, host, port, user string, pid int, timeout
 				report.Inconclusive = true
 				return report, fmt.Errorf("could not dial Dolt on %s:%s from this host: %w", managedDoltConnectHost(host), port, localDialErr)
 			}
+			if errors.Is(err, errManagedDoltPortOwnerUnconfirmed) {
+				return report, fmt.Errorf("timed out waiting for Dolt on %s:%s: %w", managedDoltConnectHost(host), port, err)
+			}
 			return report, fmt.Errorf("timed out waiting for Dolt on %s:%s", managedDoltConnectHost(host), port)
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -89,7 +92,7 @@ func managedDoltReadyAttempt(cityPath, host, port, user string, pid int, checkDe
 	if err := managedDoltTCPProbe(host, port); err != nil {
 		return err
 	}
-	if err := checkManagedDoltPortOwner(port, pid); err != nil {
+	if err := checkManagedDoltPortOwner(cityPath, port, pid); err != nil {
 		return err
 	}
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
@@ -126,7 +129,7 @@ func confirmManagedDoltStillReady(cityPath, host, port, user string, pid int, ch
 	if err := managedDoltTCPProbe(host, port); err != nil {
 		return false, err
 	}
-	if err := checkManagedDoltPortOwner(port, pid); err != nil {
+	if err := checkManagedDoltPortOwner(cityPath, port, pid); err != nil {
 		return false, err
 	}
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
@@ -135,8 +138,9 @@ func confirmManagedDoltStillReady(cityPath, host, port, user string, pid int, ch
 	return true, nil
 }
 
-// managedDoltPortHeldByOtherError reports that the process listening on Port is
-// HolderPID, not the PID the caller started.
+// managedDoltPortHeldByOtherError reports that the listener on Port is not the
+// PID the caller started. HolderPID names it, or is 0 when the port lookup
+// could not and PID is not this city's Dolt server.
 type managedDoltPortHeldByOtherError struct {
 	Port      string
 	PID       int
@@ -144,25 +148,57 @@ type managedDoltPortHeldByOtherError struct {
 }
 
 func (e *managedDoltPortHeldByOtherError) Error() string {
+	if e.HolderPID <= 0 {
+		return fmt.Sprintf("port %s has an unidentified listener, and pid %d is not this city's Dolt server", e.Port, e.PID)
+	}
 	return fmt.Sprintf("port %s is held by pid %d, not the Dolt pid %d we started", e.Port, e.HolderPID, e.PID)
 }
 
-// checkManagedDoltPortOwner returns nil when pid is the listener on port. A
-// listener that is some other pid yields a *managedDoltPortHeldByOtherError;
-// no listener at all (or one that cannot be identified) yields a plain error
-// the caller keeps polling through. A non-positive pid is never the owner.
-func checkManagedDoltPortOwner(port string, pid int) error {
+// errManagedDoltPortOwnerUnconfirmed marks an owner check that may pass on a
+// later poll, so a wait that times out on it can say why.
+var errManagedDoltPortOwnerUnconfirmed = errors.New("port owner unconfirmed")
+
+// Tests replace these so the owner rule runs the same on every platform.
+var (
+	managedDoltPortOwnerLookupFn  = func(port string, pid int) (int, error) { return findPortHolder(port, pid) }
+	managedDoltOwnershipInspectFn = inspectManagedDoltOwnership
+)
+
+// checkManagedDoltPortOwner returns nil when pid can be taken as the listener
+// on port. The port lookup has three answers. A named holder settles it: nil
+// for pid, a *managedDoltPortHeldByOtherError for any other. No holder is an
+// error the caller keeps polling through. An unknown holder is decided by the
+// process itself: this city's Dolt passes, another process is refused, and one
+// that cannot be identified is polled again. Where gc cannot read process
+// identity (Windows), no holder and unknown both pass; the caller has already
+// seen pid alive and the port answering. A non-positive pid is never the owner.
+func checkManagedDoltPortOwner(cityPath, port string, pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("invalid pid %d", pid)
 	}
-	holder := findPortHolderPID(port, pid)
+	holder, unknown := managedDoltPortOwnerLookupFn(port, pid)
 	switch {
 	case holder == pid:
 		return nil
 	case holder > 0:
 		return &managedDoltPortHeldByOtherError{Port: port, PID: pid, HolderPID: holder}
+	case managedDoltNativeIdentitySupportedFn() != nil:
+		return nil
+	case unknown == nil:
+		return fmt.Errorf("%w: could not confirm pid %d is listening on port %s", errManagedDoltPortOwnerUnconfirmed, pid, port)
+	}
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		return err
+	}
+	owned, deleted, err := managedDoltOwnershipInspectFn(pid, layout)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: the process listening on port %s could not be identified: %w; %w", errManagedDoltPortOwnerUnconfirmed, port, unknown, err)
+	case !owned || deleted:
+		return &managedDoltPortHeldByOtherError{Port: port, PID: pid}
 	default:
-		return fmt.Errorf("could not confirm pid %d is listening on port %s", pid, port)
+		return nil
 	}
 }
 
