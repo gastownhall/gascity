@@ -2548,14 +2548,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing assignment.
 
 
-- **Release builds run with the Green Tea garbage collector off.** A
+- **Release and `make` builds run with the Green Tea garbage collector off.** A
   long-running supervisor built with Go's default Green Tea collector hit
   `fatal error: found pointer to free object` (#9156). The release, RC and
   edge builds (GoReleaser) now set `GOEXPERIMENT=nogreenteagc` for every
   binary, and the GoReleaser config check fails if a build entry drops it.
-  A gc built straight from source with `go build` (including a Homebrew
-  source build) does not get this setting unless its build sets
-  `GOEXPERIMENT=nogreenteagc` itself.
+  `make build` and `make install` set it too (override with
+  `GC_GOEXPERIMENT=`). A gc built straight from source with `go build`
+  (including a Homebrew source build) does not get this setting unless its
+  build sets `GOEXPERIMENT=nogreenteagc` itself.
 
 - **`gc bd` on a rig of a born-split city runs the pinned bd.** `gc rig add`
   in a born-split city creates a proxied-server rig, whose metadata names a
