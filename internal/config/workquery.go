@@ -317,14 +317,162 @@ func PoolDemandServeRulesForQuery() PoolDemandServeRules {
 // this package and in the control dispatcher's own probe, is built from it, so
 // the descriptor and the queries cannot drift.
 func (r PoolDemandServeRules) ShellArgs() string {
-	var args string
+	return r.pushedFilter().unassignedArg() + r.excludeArgs()
+}
+
+// pushedFilter is the part of the rules a filter-ignoring bead store can drop:
+// --unassigned. The exclusions stay on the server (excludeArgs): stores honor
+// them, and bd expands type aliases a client-side copy would have to mirror.
+func (r PoolDemandServeRules) pushedFilter(metadata ...metadataEq) pushedReadFilter {
+	f := pushedReadFilter{metadata: metadata}
 	if r.RequireUnassigned {
-		args += " --unassigned"
+		f.unassignedFlag = readyUnassignedFlag
 	}
+	return f
+}
+
+// excludeArgs renders the --exclude-type and --exclude-label flags.
+func (r PoolDemandServeRules) excludeArgs() string {
+	var args string
 	for _, typ := range r.ExcludeTypes {
 		args += " --exclude-type=" + typ
 	}
 	return args + excludeLabelArgs(r.ExcludeLabels)
+}
+
+// Unassigned-row flags, as each bd reader spells them.
+const (
+	readyUnassignedFlag = "--unassigned"
+	listUnassignedFlag  = "--no-assignee"
+)
+
+// metadataEq is one `--metadata-field key=value` predicate a generated read
+// pushes to the store. value is shell text that is expanded inside double
+// quotes: a literal, or a variable reference such as $target.
+type metadataEq struct {
+	key, value string
+}
+
+// pushedReadFilter is the row predicate a generated `bd ready` / `bd list` read
+// pushes to the bead store: metadata equalities, and optionally "no assignee".
+//
+// The read renders its flags from this value, and the client-side re-check
+// (clientFilterScript, jqSelect) renders its jq predicates from the same value,
+// so what is asked of the server and what is enforced on its answer cannot
+// diverge.
+//
+// The re-check exists because a store may ignore the predicate and answer with
+// unfiltered rows. Beads Cloud cells (the bd connect / http backend) did exactly
+// that for metadata_field and has_metadata_key on ready, list and count: a
+// routed tier then read every routed row in the store, served rows routed to
+// other agents as if they were this agent's work, and the count form counted
+// them as this pool's demand. On a store that honors the predicate the
+// re-check keeps every row, so it is idempotent.
+//
+// The federated reader (`gc ready`) needs none of this: it re-applies every
+// predicate in Go as the authority (internal/readywork), and its programs are
+// left byte-identical.
+type pushedReadFilter struct {
+	metadata []metadataEq
+	// unassignedFlag is the reader's spelling of "rows with no assignee"
+	// (readyUnassignedFlag, listUnassignedFlag), or "" when the read does not
+	// ask for it.
+	unassignedFlag string
+}
+
+// metadataArgs renders the repeated --metadata-field flags.
+func (f pushedReadFilter) metadataArgs() string {
+	var args string
+	for _, m := range f.metadata {
+		args += ` --metadata-field "` + m.key + `=` + m.value + `"`
+	}
+	return args
+}
+
+// unassignedArg renders the reader's unassigned flag, or "".
+func (f pushedReadFilter) unassignedArg() string {
+	if f.unassignedFlag == "" {
+		return ""
+	}
+	return " " + f.unassignedFlag
+}
+
+func (f pushedReadFilter) empty() bool {
+	return len(f.metadata) == 0 && f.unassignedFlag == ""
+}
+
+// jqArgVar names the jq variable that carries metadata value i.
+func jqArgVar(i int) string {
+	return "gc_mf" + strconv.Itoa(i)
+}
+
+// jqArgs renders the `--arg` options binding every metadata value, so a value
+// read from a shell variable reaches jq as data, never as filter text.
+func (f pushedReadFilter) jqArgs() string {
+	var args string
+	for i, m := range f.metadata {
+		args += ` --arg ` + jqArgVar(i) + ` "` + m.value + `"`
+	}
+	return args
+}
+
+// jqSelect renders the jq select(...) clause admitting exactly the rows the
+// read asked for: each metadata key equal to its value as a string, and an
+// empty or null assignee when the read asked for unassigned rows.
+func (f pushedReadFilter) jqSelect() string {
+	conds := make([]string, 0, len(f.metadata)+1)
+	for i, m := range f.metadata {
+		conds = append(conds, `(.metadata["`+m.key+`"] == $`+jqArgVar(i)+`)`)
+	}
+	if f.unassignedFlag != "" {
+		conds = append(conds, `((.assignee // "") == "")`)
+	}
+	return `select(` + strings.Join(conds, ` and `) + `)`
+}
+
+// WorkQueryFilterWarningPrefix starts the stderr line a generated work query
+// writes when its client-side re-check (clientFilterScript) dropped rows the
+// bead store returned outside the requested filter. `gc hook` forwards such
+// lines to its own stderr even when the query succeeds.
+const WorkQueryFilterWarningPrefix = "gc work query: warning:"
+
+// clientFilterScript re-applies f, in place, to the JSON array a `bd` read left
+// in shellVar, BEFORE anything else reads it. It runs on every non-empty
+// answer, so a store that ignored the read's predicates cannot hand its
+// unfiltered rows to the tier; when it drops rows it writes one
+// WorkQueryFilterWarningPrefix line to stderr naming the count.
+//
+// Output jq cannot parse — or anything other than one JSON array (null reads
+// as empty) — fails the query with workQueryParseFailure, like a failed read,
+// rather than being served or read as empty. A read that printed nothing, or
+// "[]", costs no jq process.
+//
+// jq prints "<dropped> <compact array>" on one line and the shell splits it
+// with parameter expansion, so the count costs no second process.
+func (f pushedReadFilter) clientFilterScript(shellVar, reader string) string {
+	if f.empty() {
+		return ""
+	}
+	prog := `if length != 1 then error("expected one JSON value") else .[0] end` +
+		` | if . == null then [] elif type == "array" then . else error("expected a JSON array") end` +
+		` | . as $gc_rows | [.[] | ` + f.jqSelect() + `] as $gc_kept` +
+		` | "\(($gc_rows | length) - ($gc_kept | length)) \($gc_kept | tojson)"`
+	v := `"$` + shellVar + `"`
+	return `if [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
+		`gc_mf_out=$(printf "%s" ` + v + ` | jq -rs` + f.jqArgs() + ` ` + shellquote.Quote(prog) + `)` + workQueryParseFailure(reader) + `; ` +
+		`gc_mf_dropped="${gc_mf_out%% *}"; ` + shellVar + `="${gc_mf_out#* }"; ` +
+		`if [ "$gc_mf_dropped" != "0" ]; then printf "` + WorkQueryFilterWarningPrefix + ` the bead store ignored --metadata-field; %s rows filtered client-side\n" "$gc_mf_dropped" >&2; fi; ` +
+		`fi; `
+}
+
+// readClientFilterScript is clientFilterScript for a generated ready read: the
+// re-check on the single-store `bd` reader, and nothing on the federated one,
+// which re-applies its predicates in Go (internal/readywork).
+func readClientFilterScript(f pushedReadFilter, shellVar string, topo QueryTopology) string {
+	if topo.FederatedReady {
+		return ""
+	}
+	return f.clientFilterScript(shellVar, readyReaderCommand(false))
 }
 
 // excludeLabelArgs renders labels as the repeated --exclude-label flags both
@@ -337,8 +485,14 @@ func excludeLabelArgs(labels []string) string {
 	return args
 }
 
+// poolDemandReadFilter is the predicate the routed pool-demand read pushes.
+func poolDemandReadFilter() pushedReadFilter {
+	return PoolDemandServeRulesForQuery().pushedFilter(metadataEq{beadmeta.RoutedToMetadataKey, "$target"})
+}
+
 func bdReadyPoolDemandShell(limitFlag string, topo QueryTopology) string {
-	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + ` --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$target"` + PoolDemandServeRulesForQuery().ShellArgs() + ` --json ` + limitFlag
+	f := poolDemandReadFilter()
+	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + f.metadataArgs() + f.unassignedArg() + PoolDemandServeRulesForQuery().excludeArgs() + ` --json ` + limitFlag
 }
 
 // bdReadyPoolDemandMigrationShell is a temporary raw compatibility probe for
@@ -352,7 +506,17 @@ func bdReadyPoolDemandShell(limitFlag string, topo QueryTopology) string {
 // requires jq in the default worker/reconciler environment; remove it with the
 // Go-side legacy candidates after the backfill completion tracked by ga-dhf44.
 func bdReadyPoolDemandMigrationShell(limitFlag string, topo QueryTopology) string {
-	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + ` --metadata-field "` + beadmeta.RunTargetMetadataKey + `=$target" --metadata-field "` + beadmeta.KindMetadataKey + `=` + beadmeta.KindWorkflow + `"` + PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest ` + limitFlag
+	f := poolDemandMigrationReadFilter()
+	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + f.metadataArgs() + f.unassignedArg() + PoolDemandServeRulesForQuery().excludeArgs() + ` --json --sort oldest ` + limitFlag
+}
+
+// poolDemandMigrationReadFilter is the predicate the workflow-root migration
+// read pushes.
+func poolDemandMigrationReadFilter() pushedReadFilter {
+	return PoolDemandServeRulesForQuery().pushedFilter(
+		metadataEq{beadmeta.RunTargetMetadataKey, "$target"},
+		metadataEq{beadmeta.KindMetadataKey, beadmeta.KindWorkflow},
+	)
 }
 
 func poolDemandMigrationFilterJQ(limit int) string {
@@ -522,18 +686,25 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
 		`r=$(` + routedReadyTierCommand(topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		// The window is the read's own answer, taken before the client-side
+		// re-check: a full window that re-checked to nothing is the same
+		// "allowed work may sit past it" case as one the claimant filter
+		// emptied, so it re-reads unbounded too.
 		`gc_routed_window="$r"; ` +
+		readClientFilterScript(poolDemandReadFilter(), "r", topo) +
 		excludeClaimantsFilterScript("r") +
 		// A full window that filtered to nothing may still have allowed work
 		// past it, so re-read the queue unbounded. Only this case pays for it.
 		`if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
 		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
 		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		readClientFilterScript(poolDemandReadFilter(), "r", topo) +
 		excludeClaimantsFilterScript("r") +
 		`fi; ` +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		readClientFilterScript(poolDemandMigrationReadFilter(), "legacy_candidates", topo) +
 		excludeClaimantsFilterScript("legacy_candidates") +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
@@ -610,7 +781,9 @@ func poolDemandCountShell(target string, topo QueryTopology) string {
 	countFilter := `(add // []) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
 	script := `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
+		readClientFilterScript(poolDemandReadFilter(), "ready_json", topo) +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
+		readClientFilterScript(poolDemandMigrationReadFilter(), "legacy_candidates", topo) +
 		`legacy_json=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(0) + `) || exit $?; ` +
 		legacyEphemeralPoolDemandShell(0, topo) +
 		`printf "%s\n%s\n%s\n" "$ready_json" "$legacy_json" "$legacy_ephemeral_json" | ` + shellquote.Join([]string{"jq", "-s", countFilter})
@@ -1208,12 +1381,20 @@ func poolDemandOriginGateScriptWithGraphAnchorFallback() string {
 		`esac; `
 }
 
+// graphAnchorReadFilter is the predicate the assigned graph-anchor ready read
+// pushes: the anchor's own steps, routed to the target, unassigned.
+func graphAnchorReadFilter() pushedReadFilter {
+	return PoolDemandServeRulesForQuery().pushedFilter(
+		metadataEq{beadmeta.RootBeadIDMetadataKey, "$graph_anchor_id"},
+		metadataEq{beadmeta.RoutedToMetadataKey, "$target"},
+	)
+}
+
 func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 	reader := readyReaderCommand(topo.FederatedReady)
+	filter := graphAnchorReadFilter()
 	readyCommand := reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
-		` --metadata-field "` + beadmeta.RootBeadIDMetadataKey + `=$graph_anchor_id"` +
-		` --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$target"` +
-		PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest --limit=20`
+		filter.metadataArgs() + filter.unassignedArg() + PoolDemandServeRulesForQuery().excludeArgs() + ` --json --sort oldest --limit=20`
 	return `probe_assigned_graph_anchor_ready() { ` +
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
@@ -1221,6 +1402,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 		`graph_anchor_id=$(printf "%s" "$gc_assigned_workflow_anchor_json" | jq -r ".[0].id // empty" 2>/dev/null); ` +
 		`[ -z "$graph_anchor_id" ] && return 1; ` +
 		`r=$(` + readyCommand + `)` + workQueryReadFailure(reader) + `; ` +
+		readClientFilterScript(filter, "r", topo) +
 		excludeClaimantsFilterScript("r") +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
@@ -1671,12 +1853,26 @@ func buildOnBoot(a *Agent, topo QueryTopology) string {
 		template = a.PoolName
 	}
 	_ = topo
+	// Each read's jq re-applies the predicate the read pushed
+	// (pushedReadFilter): a store that ignored --metadata-field or
+	// --no-assignee must not get another template's in-progress work reopened.
+	routedFilter := pushedReadFilter{
+		metadata:       []metadataEq{{beadmeta.RoutedToMetadataKey, "$template"}},
+		unassignedFlag: listUnassignedFlag,
+	}
 	routedRead := recoveryReadShell("on_boot", "list "+beadmeta.RoutedToMetadataKey,
-		`bd list --metadata-field "`+beadmeta.RoutedToMetadataKey+`=$template" --status=in_progress --no-assignee --json`,
-		`jq -r '.[].id'`)
+		`bd list`+routedFilter.metadataArgs()+` --status=in_progress`+routedFilter.unassignedArg()+` --json`,
+		`jq -r`+routedFilter.jqArgs()+` '.[] | `+routedFilter.jqSelect()+` | .id'`)
+	runTargetFilter := pushedReadFilter{
+		metadata: []metadataEq{
+			{beadmeta.RunTargetMetadataKey, "$template"},
+			{beadmeta.KindMetadataKey, beadmeta.KindWorkflow},
+		},
+		unassignedFlag: listUnassignedFlag,
+	}
 	runTargetRead := recoveryReadShell("on_boot", "list "+beadmeta.RunTargetMetadataKey,
-		`bd list --metadata-field "`+beadmeta.RunTargetMetadataKey+`=$template" --metadata-field "`+beadmeta.KindMetadataKey+`=`+beadmeta.KindWorkflow+`" --status=in_progress --no-assignee --json`,
-		`jq -r '.[] | select(`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") | .id'`)
+		`bd list`+runTargetFilter.metadataArgs()+` --status=in_progress`+runTargetFilter.unassignedArg()+` --json`,
+		`jq -r`+runTargetFilter.jqArgs()+` '.[] | `+runTargetFilter.jqSelect()+` | select(`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") | .id'`)
 	ephemeralRead := recoveryReadShell("on_boot", "query",
 		bdQueryEphemeralStatusShell("in_progress"),
 		`jq -r --arg template "$template" '.[] | select((.assignee // "") == "") | select((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == $template) or ((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") and (`+jqMeta(beadmeta.RunTargetMetadataKey)+` == $template) and (`+jqMeta(beadmeta.KindMetadataKey)+` == "`+beadmeta.KindWorkflow+`"))) | .id'`)

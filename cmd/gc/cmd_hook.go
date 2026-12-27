@@ -1474,7 +1474,29 @@ func workQueryResult(ctx context.Context, command string, out []byte, stderr *by
 		}
 		return "", fmt.Errorf("running work query %q: %w", command, err)
 	}
+	forwardWorkQueryWarnings(stderr.String(), workQueryWarningSink)
 	return string(out), nil
+}
+
+// workQueryWarningSink receives the warning lines a SUCCESSFUL work query wrote
+// to stderr (forwardWorkQueryWarnings). It is this process's stderr — the
+// hook's own — and a package var so tests can capture it.
+var workQueryWarningSink io.Writer = os.Stderr
+
+// forwardWorkQueryWarnings writes to w each line of a successful work query's
+// stderr that carries config.WorkQueryFilterWarningPrefix: the generated
+// query's note that the bead store returned rows outside a requested metadata
+// filter and the query dropped them. The rest of a successful query's stderr
+// is not part of the answer and stays dropped.
+func forwardWorkQueryWarnings(stderr string, w io.Writer) {
+	if w == nil || !strings.Contains(stderr, config.WorkQueryFilterWarningPrefix) {
+		return
+	}
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, config.WorkQueryFilterWarningPrefix) {
+			fmt.Fprintln(w, line) //nolint:errcheck // best-effort stderr
+		}
+	}
 }
 
 // workQueryEnvForDir ensures the subprocess environment does not carry a

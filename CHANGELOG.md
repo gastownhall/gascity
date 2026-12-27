@@ -1688,6 +1688,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc no longer acts on rows that a bead store returns outside a requested
+  metadata filter.** A Beads Cloud cell (a `bd connect` / http scope) ignored
+  `--metadata-field` on ready, list and count and returned unfiltered rows. The
+  generated work query's routed tier then served other agents' routed rows.
+  `gc hook --claim` already refused them, but a full window of them drained
+  the seat while its own routed bead waited behind the window. An agent running
+  the query from its prompt could claim one. The reconciler's pool-demand count
+  counted them as this pool's demand. The default `on_boot` hook could reopen
+  in-progress work routed to another template. Every generated single-store
+  read that pushes `--metadata-field` or `--unassigned` / `--no-assignee` now
+  re-applies those predicates with jq before anything uses the rows. That
+  covers the routed, workflow-root migration and graph-anchor tiers, the
+  pool-demand count, and `on_boot`'s two reads. Output jq cannot parse fails
+  the query instead of being served. When rows are dropped the query writes a
+  `gc work query: warning:` line, which `gc hook` forwards. The bd and native
+  bead stores re-apply a read's metadata and unassigned predicates too, and log
+  the first drop once per store. Federated cities, which read through
+  `gc ready`, already filtered client-side and run the same commands as before.
+  A server that ignores the metadata filter but honors `--limit` can thin a
+  routed tier to a false "no work" (a liveness cost, never a wrong claim) until
+  the server is fixed.
+
 - **Opening a hosted (http) bead store now rides out a brief overload.** When
   the store or a gateway in front of it answered the open with a 503 ("busy",
   "unavailable", the request was not sent), and that outlasted the beads

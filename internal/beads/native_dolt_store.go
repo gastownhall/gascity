@@ -409,6 +409,11 @@ type NativeDoltStore struct {
 	// read at call time.
 	logger *slog.Logger
 
+	// serverFilter latches the one warning this store logs when its backend
+	// answers a read with rows outside a metadata or unassigned predicate the
+	// read pushed; see server_filter_guard.go.
+	serverFilter serverFilterGuard
+
 	// degraded latches the optional operations the backend refused as not
 	// served, one per operation; see native_dolt_store_degrade.go.
 	degraded nativeDegradations
