@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/materialize"
@@ -74,6 +75,24 @@ func TestPassthroughEnvOmitsUnset(t *testing.T) {
 	got := passthroughEnv()
 	if _, ok := got["GC_DOLT"]; ok {
 		t.Error("passthroughEnv() should omit empty GC_DOLT")
+	}
+}
+
+func TestPassthroughEnvOmitsSessionScopedEnv(t *testing.T) {
+	for _, key := range execenv.SessionScopedEnvKeys {
+		t.Setenv(key, "session-scoped-value")
+	}
+	t.Setenv("GC_BEADS", "file")
+
+	got := passthroughEnv()
+
+	for _, key := range execenv.SessionScopedEnvKeys {
+		if _, ok := got[key]; ok {
+			t.Errorf("passthroughEnv() forwarded session-scoped key %s", key)
+		}
+	}
+	if got["GC_BEADS"] != "file" {
+		t.Errorf("passthroughEnv()[GC_BEADS] = %q, want %q", got["GC_BEADS"], "file")
 	}
 }
 
