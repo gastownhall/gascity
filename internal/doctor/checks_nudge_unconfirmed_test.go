@@ -260,6 +260,9 @@ func TestNudgeUnconfirmedCheckSupersedesStartupAfterActivityOnly(t *testing.T) {
 	writeNudgeDiagnostic(t, cityRoot, "gc-live-1", "startup-nudge-unconfirmed.log")
 	writeNudgeDiagnostic(t, cityRoot, "gc-live-1", "nudge-unconfirmed.log")
 	startupPath := filepath.Join(citylayout.SessionDiagnosticsDir(cityRoot), "gc-live-1", "startup-nudge-unconfirmed.log")
+	if err := os.WriteFile(startupPath, []byte("delivery: delivered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	recordedAt := time.Date(2026, time.December, 27, 18, 0, 0, 123456789, time.UTC)
 	if err := os.Chtimes(startupPath, recordedAt, recordedAt); err != nil {
 		t.Fatalf("set startup diagnostic time: %v", err)
@@ -301,6 +304,10 @@ func TestNudgeUnconfirmedCheckKeepsStartupWhenActivityIsAbsentOrUnreadable(t *te
 		t.Run(tc.name, func(t *testing.T) {
 			cityRoot := t.TempDir()
 			writeNudgeDiagnostic(t, cityRoot, "gc-live-1", "startup-nudge-unconfirmed.log")
+			path := filepath.Join(citylayout.SessionDiagnosticsDir(cityRoot), "gc-live-1", "startup-nudge-unconfirmed.log")
+			if err := os.WriteFile(path, []byte("delivery: delivered\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			lookup := func(_ []StartupNudgeObservation) map[string]StartupNudgeActivity {
 				return map[string]StartupNudgeActivity{"gc-live-1": tc.result}
 			}

@@ -1822,6 +1822,14 @@ func (o *tmuxStartOps) recordUnconfirmedNudge(name, message string, cause error)
 	var b strings.Builder
 	fmt.Fprintf(&b, "session: %s\n", name)
 	fmt.Fprintf(&b, "cause: %v\n", cause)
+	delivery := "unknown"
+	switch {
+	case errors.Is(cause, runtime.ErrSessionBusy), errors.Is(cause, errNudgeSubmitHeld), errors.Is(cause, errStartupNudgeBlocked):
+		delivery = "not-delivered"
+	case errors.Is(cause, ErrNudgeSubmitUnconfirmed), errors.Is(cause, ErrNudgeSubmitDeliveredUnobserved):
+		delivery = "delivered"
+	}
+	fmt.Fprintf(&b, "delivery: %s\n", delivery)
 	writeDiagnosticTextBlock(&b, "--- startup nudge text ---\n", message)
 
 	return o.writeDiagnostic(name, "startup-nudge-unconfirmed.log", b.String())

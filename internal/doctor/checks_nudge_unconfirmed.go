@@ -98,6 +98,7 @@ type nudgeDiagnostic struct {
 	session    string
 	filename   string
 	recordedAt time.Time
+	delivered  bool
 }
 
 // Run scans the city's runtime sessions directory for unconfirmed-nudge
@@ -137,7 +138,7 @@ func (c *NudgeUnconfirmedCheck) Run(ctx *CheckContext) *CheckResult {
 		for _, filename := range nudgeUnconfirmedDiagnosticFiles {
 			path := filepath.Join(sessionsDir, name, filename)
 			if info, statErr := os.Stat(path); statErr == nil {
-				found = append(found, nudgeDiagnostic{session: name, filename: filename, recordedAt: info.ModTime()})
+				found = append(found, nudgeDiagnostic{session: name, filename: filename, recordedAt: info.ModTime(), delivered: filename == "startup-nudge-unconfirmed.log" && startupDiagnosticDelivered(path)})
 			} else if !os.IsNotExist(statErr) {
 				r.Status = StatusError
 				r.Severity = SeverityAdvisory
@@ -166,7 +167,7 @@ func (c *NudgeUnconfirmedCheck) Run(ctx *CheckContext) *CheckResult {
 	if c.startupNudgeActivity != nil {
 		observations := make([]StartupNudgeObservation, 0, len(found))
 		for _, d := range found {
-			if d.filename == "startup-nudge-unconfirmed.log" {
+			if d.delivered {
 				observations = append(observations, StartupNudgeObservation{SessionName: d.session, RecordedAt: d.recordedAt})
 			}
 		}
@@ -174,7 +175,7 @@ func (c *NudgeUnconfirmedCheck) Run(ctx *CheckContext) *CheckResult {
 			activity := c.startupNudgeActivity(observations)
 			kept := found[:0]
 			for _, d := range found {
-				if d.filename != "startup-nudge-unconfirmed.log" {
+				if !d.delivered {
 					kept = append(kept, d)
 					continue
 				}
@@ -246,6 +247,26 @@ func (c *NudgeUnconfirmedCheck) Run(ctx *CheckContext) *CheckResult {
 	}
 	r.Details = details
 	return r
+}
+
+// startupDiagnosticDelivered accepts only the machine-written header, never prompt text.
+// Missing or unreadable markers are conservative: activity cannot prove delivery.
+func startupDiagnosticDelivered(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	header, _, _ := strings.Cut(string(data), "--- startup nudge text ---\n")
+	count := 0
+	for _, line := range strings.Split(header, "\n") {
+		if strings.HasPrefix(line, "delivery: ") {
+			if line != "delivery: delivered" {
+				return false
+			}
+			count++
+		}
+	}
+	return count == 1
 }
 
 // splitLiveDiagnostics keeps the diagnostics of sessions in live and returns
