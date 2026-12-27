@@ -89,9 +89,11 @@ func TestScopeHasCompleteStorageBindingRecognizesLibraryExtensionBackend(t *test
 		if err := os.WriteFile(path, []byte(convertedHTTPMetadata), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		// Before registration gc serves http through the bd CLI (#10095),
+		// which is just as opaque a binding.
 		got, err := scopeHasCompleteStorageBinding(path)
-		if err != nil || got {
-			t.Fatalf("before registration scopeHasCompleteStorageBinding() = (%v, %v), want (false, nil)", got, err)
+		if err != nil || !got {
+			t.Fatalf("before registration scopeHasCompleteStorageBinding() = (%v, %v), want (true, nil) for the bd CLI lane", got, err)
 		}
 	}
 

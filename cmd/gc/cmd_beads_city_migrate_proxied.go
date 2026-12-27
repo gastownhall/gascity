@@ -675,6 +675,15 @@ func classifyMigrateProxiedScope(cityPath string, scope migrateProxiedScope) (mi
 	if strings.EqualFold(backend, "doltlite") || strings.EqualFold(strings.TrimSpace(metadata.Database), "doltlite") {
 		return migrateProxiedClassification{}, fmt.Errorf("%s is a doltlite scope; the embedded engine has no server topology to migrate", scope.Label)
 	}
+	// The metadata loader above refuses only backends this build does not
+	// register, and it registers http (`bd connect`): bd serves that scope
+	// remotely, so there is no data dir to `dolt init`, no server binding for
+	// bd to flip and no config.yaml of gc's to rewrite. A converted workspace
+	// keeps its old dolt_mode, which would otherwise read as migratable or as
+	// already migrated, so refuse every non-Dolt backend here, before any write.
+	if !contract.IsDoltBackend(backend) {
+		return migrateProxiedClassification{}, fmt.Errorf("%s selects backend %q, which has no local Dolt server topology to migrate; %s", scope.Label, backend, contract.BackendNotOpenedGuarantee)
+	}
 	mode := strings.ToLower(strings.TrimSpace(metadata.DoltMode))
 	switch mode {
 	case "proxied-server":
