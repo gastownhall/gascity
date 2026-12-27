@@ -296,6 +296,38 @@ func TestMCPTemplateDataCityName(t *testing.T) {
 	}
 }
 
+func TestEffectiveMCPForSessionExpandsCityName(t *testing.T) {
+	t.Parallel()
+
+	packDir := t.TempDir()
+	mcpDir := filepath.Join(packDir, "mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(mcp): %v", err)
+	}
+	source := `name = "kb"
+url = "http://127.0.0.1:8372/v0/city/{{.CityName}}/svc/kb/mcp"
+`
+	if err := os.WriteFile(filepath.Join(mcpDir, "kb.template.toml"), []byte(source), 0o644); err != nil {
+		t.Fatalf("WriteFile(kb.template.toml): %v", err)
+	}
+
+	cfg := &config.City{
+		ResolvedWorkspaceName:   "my-city",
+		BootstrapImportPackDirs: []string{packDir},
+	}
+	cityPath := filepath.Join(t.TempDir(), "other-dir")
+	catalog, err := EffectiveMCPForSession(cfg, cityPath, &config.Agent{Name: "worker"}, "worker", t.TempDir(), config.QueryTopology{})
+	if err != nil {
+		t.Fatalf("EffectiveMCPForSession: %v", err)
+	}
+	if len(catalog.Servers) != 1 || catalog.Servers[0].Name != "kb" {
+		t.Fatalf("Servers = %+v, want only kb", catalog.Servers)
+	}
+	if got, want := catalog.Servers[0].URL, "http://127.0.0.1:8372/v0/city/my-city/svc/kb/mcp"; got != want {
+		t.Fatalf("kb URL = %q, want %q", got, want)
+	}
+}
+
 func TestMCPTemplateDataPreservesBranchAlias(t *testing.T) {
 	t.Parallel()
 
