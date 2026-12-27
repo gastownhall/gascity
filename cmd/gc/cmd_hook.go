@@ -225,9 +225,13 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	//
 	// The child also gets the deadline its output must beat (hookDeadlineEnv),
 	// so it can skip a destructive step it would not finish in time
-	// (childHookDeadline).
-	cmd.Env = append(removeEnvKey(os.Environ(), hookDeadlineEnv),
-		"GC_HOOK_CALLBACK_LANE=1", hookDeadlineEnv+"="+hookDeadlineEnvValue(childHookDeadline(ctx)))
+	// (childHookDeadline), and the same deadline as its store-open deadline
+	// (beads.StoreOpenDeadlineEnv), so an http store open makes no extra
+	// attempt after a transient refusal that it could not finish in time.
+	childDeadline := childHookDeadline(ctx)
+	cmd.Env = append(removeEnvKey(removeEnvKey(os.Environ(), hookDeadlineEnv), beads.StoreOpenDeadlineEnv),
+		"GC_HOOK_CALLBACK_LANE=1", hookDeadlineEnv+"="+hookDeadlineEnvValue(childDeadline),
+		beads.StoreOpenDeadlineEnvEntry(childDeadline))
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
