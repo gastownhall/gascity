@@ -1542,6 +1542,18 @@ func isBdRequestRefusal(err error) bool {
 	return bdServerErrorStatus.MatchString(msg) || bdRequestNeverAnswered(msg)
 }
 
+// IsBdRequestFailure reports whether err, from a read of a bd-served store,
+// is a failure of the request itself rather than an answer about the ids in
+// it (isBdRequestRefusal): bd serve refusing the request (a 401, 403, 407 or
+// 429) or failing it (any 5xx), the request never reaching the store or
+// never getting its answer (an unreachable server, a failed credential
+// command), or a canceled or expired command. Such a failure proves nothing
+// about whether the store holds a bead, so a caller that acts on absence must
+// not take it for one.
+func IsBdRequestFailure(err error) bool {
+	return isBdRequestRefusal(err)
+}
+
 // isBdOperationUnsupported reports whether err is bd telling us a backend
 // does not implement the attempted operation at all (e.g. the Postgres
 // backend's "IssueRelations" gap behind `bd dep list`, ga-7i7ts) as opposed
@@ -3978,10 +3990,22 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		depsByID[c.ID] = c.Dependencies
 	}
+	// A ':'-holding target whose bd prefix is not its dependent's
+	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
+	// such as "discovered-from:<id>" stored as a blocks target) is one bd
+	// files as external and never blocks on, so bd's verdict never judged it
+	// closed and the veto has nothing to extend. It is not looked up, and
+	// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
+	// would read as absent at best, and at worst fail the whole lookup, and
+	// with it every Ready, on each read. A same-prefix target is looked up
+	// whatever it holds: bd accepts an explicit id with a ':'.
+	vetoes := func(dependentID string, d Dep) bool {
+		return IsReadyBlockingDependencyType(d.Type) && !BlockingTargetIsExternalLiteral(dependentID, d.DependsOnID)
+	}
 	blockerIDSet := make(map[string]bool)
-	for _, deps := range depsByID {
+	for id, deps := range depsByID {
 		for _, d := range deps {
-			if IsReadyBlockingDependencyType(d.Type) {
+			if vetoes(id, d) {
 				blockerIDSet[d.DependsOnID] = true
 			}
 		}
@@ -4001,7 +4025,7 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		blocked := false
 		for _, d := range depsByID[c.ID] {
-			if !IsReadyBlockingDependencyType(d.Type) {
+			if !vetoes(c.ID, d) {
 				continue
 			}
 			if statusByID[d.DependsOnID] == "closed" && workOutcomeByID[d.DependsOnID] == beadmeta.WorkOutcomeBlocked {

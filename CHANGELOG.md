@@ -1993,6 +1993,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of timing out on every retry. The reaper now recognises a Dolt child launched from
   `proxy-child.launch-config.yaml` beside a live bd proxy, as it already did
   for `config.yaml` and `proxy-child.runtime-config.yaml`.
+- **gc no longer sends a typed dependency literal stored as a blocks target
+  to a store.** bd before v1.4 stored `bd dep add <row> discovered-from:<id>`
+  (or `related:<id>`) as a blocks edge to that whole string. bd files such a
+  target as an external reference, since its bd id prefix (`discovered-`) is
+  not its dependent's, and never blocks on it. gc now gives an edge of
+  exactly that shape, a target that holds a ':' and that bd files as
+  external, the answer it gives a target no store holds, without reading it:
+  on a split city the ready gate holds the row and the in-progress tier
+  reports the blocker unresolved, a drain holds its item behind a
+  cross-store gate the release pass keeps open as unresolved, and the
+  `dangling-blocking-edges` doctor scan reports the edge; on a city with no
+  class binding the in-progress tier omits it, as bd does; the work-outcome
+  veto of bd Ready and of the native store's Ready (the path a `bd connect`
+  scope takes by default) ignores it; and `gc storage migrate`, the city
+  copy and `--from-rigs` alike, does not look for it in the city's other
+  stores, dropping and recording the edge as one whose blocker no store
+  holds. A store that refuses such an id (a ':' in a URL path) no longer
+  fails the whole read, the drain or the migration, on every pass.
+  `gc doctor --fix` re-reads the id with a live read of its own in every
+  store before it removes the edge: it keeps the edge when a store returns
+  the bead, and keeps it and reports the row while a store cannot be asked
+  (unreachable, a failed credential command, a 401, 403, 407 or 429, a 5xx,
+  a deadline). Every other id is read as before, including an id holding a
+  ':' with its dependent's prefix (bd accepts `bd create --id gc-a:b`) and
+  every drain-control, manifest and row id.
 - **The opt-in proxied native lane declines a bd 1.4 proxy cleanly.** With
   `GC_BEADS_PROXIED_NATIVE=1`, or inside the `gc storage migrate` window
   that forces the lane on, a proxy whose `proxy.pid` carries bd 1.4's
