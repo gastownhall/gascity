@@ -167,6 +167,28 @@ func TestProviderProcessPassthroughEnvWithholdsInheritedDemandSpawnKeys(t *testi
 	}
 }
 
+// GC_PROVIDER_FAMILY names the CLI a launcher chose for one pane. A copy in
+// the controller process names that pane, so the session overlay pins it
+// empty. An omitted key is an inherited key. The name is spelled out rather
+// than read from LauncherPublishedEnvKeys, so dropping it from the list
+// fails here. It is not a demand-spawn key: those readers restamp a spawn.
+func TestProviderProcessPassthroughEnvWithholdsInheritedProviderFamily(t *testing.T) {
+	const key = "GC_PROVIDER_FAMILY"
+	t.Setenv(key, "codex")
+
+	got := ProviderProcessPassthroughEnv()
+
+	if val, ok := got[key]; !ok || val != "" {
+		t.Errorf("ProviderProcessPassthroughEnv()[%s] = (%q, present=%v), want (\"\", true): an omitted key is an inherited key", key, val, ok)
+	}
+	if !IsLauncherPublishedEnv(key) {
+		t.Errorf("IsLauncherPublishedEnv(%q) = false, want true", key)
+	}
+	if IsDemandSpawnEnv(key) {
+		t.Errorf("IsDemandSpawnEnv(%q) = true, want false", key)
+	}
+}
+
 // Pinning the keys is not enough on its own: config-authored values are expanded
 // against the controller process, so "$GC_CONTROLLER_TOKEN" would copy the token
 // into a session variable no key-level guard is watching.

@@ -131,6 +131,24 @@ func IsDemandSpawnEnv(key string) bool {
 	return slices.Contains(DemandSpawnEnvKeys, key)
 }
 
+// LauncherPublishedEnvKeys are variables a launcher writes onto one pane to
+// name the CLI it chose there. GC_PROVIDER_FAMILY is that name. A copy in
+// the controller process names the pane the controller was started from, not
+// the session being built, so ProviderProcessPassthroughEnv pins every one
+// empty and the GC_ sweep skips it — the same withholding as
+// DemandSpawnEnvKeys. They are not demand-spawn keys: those name one
+// session's spawn, and readers of DemandSpawnEnvKeys restamp them from the
+// session row or treat an empty pin as durable across relaunch.
+var LauncherPublishedEnvKeys = []string{
+	"GC_PROVIDER_FAMILY",
+}
+
+// IsLauncherPublishedEnv reports whether key is one of LauncherPublishedEnvKeys,
+// by exact name.
+func IsLauncherPublishedEnv(key string) bool {
+	return slices.Contains(LauncherPublishedEnvKeys, key)
+}
+
 // ControllerOnlyEnvOverlay returns ControllerOnlyEnvKeys pinned to the empty
 // string, for use as the last layer of a session-env merge — after every
 // config-authored layer, so a city.toml entry naming one of these keys cannot
@@ -190,8 +208,9 @@ func IsProviderCredentialEnv(key string) bool {
 // ProviderProcessPassthroughEnv returns non-GC process context that provider
 // sessions need to start reliably: user/home, provider auth/config, locale,
 // time zone, XDG, telemetry, and Claude nesting resets. It also pins
-// ControllerOnlyEnvKeys and DemandSpawnEnvKeys empty, so every session-env
-// builder that starts here withholds them without having to know they exist.
+// ControllerOnlyEnvKeys, DemandSpawnEnvKeys, and LauncherPublishedEnvKeys
+// empty, so every session-env builder that starts here withholds them
+// without having to know they exist.
 func ProviderProcessPassthroughEnv() map[string]string {
 	m := make(map[string]string)
 	if v := os.Getenv("PATH"); v != "" {
@@ -261,6 +280,9 @@ func ProviderProcessPassthroughEnv() map[string]string {
 		m[key] = val
 	}
 	for _, key := range DemandSpawnEnvKeys {
+		m[key] = ""
+	}
+	for _, key := range LauncherPublishedEnvKeys {
 		m[key] = ""
 	}
 	return m

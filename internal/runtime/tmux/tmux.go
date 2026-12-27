@@ -2455,12 +2455,43 @@ func (t *Tmux) WakePaneIfDetached(session, pane string) {
 	t.WakePane(pane)
 }
 
-func (t *Tmux) providerEnv(target string) string {
-	provider, err := t.GetEnvironment(target, "GC_PROVIDER")
-	if err != nil {
-		return ""
+// paneHandlingProvider is the preference between a pane's two provider
+// variables: the family published under ProviderFamilyEnvKey when it is one of
+// the values that variable takes, else the GC_PROVIDER name. The result picks
+// pane handling only; a reader of the provider's name takes GC_PROVIDER.
+func paneHandlingProvider(family, provider string) string {
+	switch family = strings.TrimSpace(family); family {
+	case "claude", "codex":
+		return family
 	}
 	return strings.TrimSpace(provider)
+}
+
+// readPaneProvider reads the two variables of target's session and returns
+// what paneHandlingProvider picks, "" when neither is set. A read of either
+// that fails, rather than finding it unset, is an error; the name read beside
+// a failed family read is still returned.
+func (t *Tmux) readPaneProvider(target string) (string, error) {
+	read := func(key string) (string, error) {
+		value, err := t.GetEnvironment(target, key)
+		if errors.Is(err, errEnvUnset) {
+			return "", nil
+		}
+		return value, err
+	}
+	family, familyErr := read(ProviderFamilyEnvKey)
+	if published := paneHandlingProvider(family, ""); published != "" {
+		return published, nil
+	}
+	provider, err := read("GC_PROVIDER")
+	return paneHandlingProvider("", provider), errors.Join(familyErr, err)
+}
+
+// providerEnv is readPaneProvider for the callers that take what could not be
+// read as not set.
+func (t *Tmux) providerEnv(target string) string {
+	provider, _ := t.readPaneProvider(target)
+	return provider
 }
 
 func (t *Tmux) requiresHiddenAttachedInterrupt(target string) bool {
@@ -3360,7 +3391,7 @@ func (t *Tmux) submitVerifyEligible(target string) bool {
 
 // sniffVerifyEligibleFamily is the first submitVerifyEligibleFamilies entry
 // whose process target's pane runs, or "" when it runs none: how a pane
-// without GC_PROVIDER (ad hoc sessions, some test harnesses) is identified.
+// that names no provider (ad hoc sessions, some test harnesses) is identified.
 func (t *Tmux) sniffVerifyEligibleFamily(target string) string {
 	for _, family := range submitVerifyEligibleFamilies {
 		if t.targetLooksLikeProvider(target, family) {
@@ -3416,19 +3447,19 @@ func busyReadingTrusted(family string) bool {
 }
 
 // busyTrustFamily is target's provider family for busyReadingTrusted,
-// resolved as submitVerifyEligible resolves it: the pane's GC_PROVIDER, else
-// the first submitVerifyEligibleFamilies entry its process runs, else "" for
-// a pane whose family cannot be told. SnapshotIdle and TurnRunning both take
-// it, so they trust the same panes. A GC_PROVIDER read that fails, rather
-// than finding the variable unset, is an error: the family is unknown, not
-// untrusted, so the reading is a failed observation, not
+// resolved as submitVerifyEligible resolves it: the pane's published provider
+// (readPaneProvider), else the first submitVerifyEligibleFamilies entry its
+// process runs, else "" for a pane whose family cannot be told. SnapshotIdle
+// and TurnRunning both take it, so they trust the same panes. A read that
+// fails, rather than finding the variable unset, is an error: the family is
+// unknown, not untrusted, so the reading is a failed observation, not
 // [runtime.ErrIdleIndeterminate].
 func (t *Tmux) busyTrustFamily(target string) (string, error) {
-	provider, err := t.GetEnvironment(target, "GC_PROVIDER")
-	if err != nil && !errors.Is(err, errEnvUnset) {
+	provider, err := t.readPaneProvider(target)
+	if err != nil {
 		return "", fmt.Errorf("reading the provider family: %w", err)
 	}
-	if provider = strings.TrimSpace(provider); provider != "" {
+	if provider != "" {
 		return sessionlog.ProviderFamily(provider), nil
 	}
 	return t.sniffVerifyEligibleFamily(target), nil
@@ -3436,9 +3467,9 @@ func (t *Tmux) busyTrustFamily(target string) (string, error) {
 
 // nudgeSubmitKeySequence resolves target's declared submit key sequence (see
 // nudgeSubmitKeySequences), identifying the provider family the same way
-// submitVerifyEligible and shouldSendEscapeBeforeEnter do: prefer the
-// GC_PROVIDER pane environment variable, falling back to a process-name
-// sniff for panes without it (ad hoc sessions, some test harnesses).
+// submitVerifyEligible and shouldSendEscapeBeforeEnter do: prefer what the
+// session environment names (providerEnv), falling back to a process-name
+// sniff for panes it names none for (ad hoc sessions, some test harnesses).
 func (t *Tmux) nudgeSubmitKeySequence(target string) []string {
 	return nudgeSubmitKeySequenceForFamily(t.nudgeSubmitFamily(target))
 }
@@ -4065,8 +4096,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 }
 
 func (t *Tmux) shouldSendEscapeBeforeEnter(target string) bool {
-	provider, err := t.GetEnvironment(target, "GC_PROVIDER")
-	if err == nil && providerEnvSkipsEscape(provider) {
+	if providerEnvSkipsEscape(t.providerEnv(target)) {
 		return false
 	}
 	if t.targetLooksLikeNoEscapeProvider(target) {
@@ -5748,6 +5778,13 @@ const PromptObservationLines = 120
 // agent's own prompt.
 const ReadyPromptEnvKey = "GC_READY_PROMPT_PREFIX"
 
+// ProviderFamilyEnvKey is the tmux session environment variable with which a
+// launcher that chooses the CLI at start names that CLI's family, "claude" or
+// "codex". The launcher writes it at every start, before it execs the CLI, and
+// leaves it unset for any other CLI. Pane handling takes the family from it
+// ahead of GC_PROVIDER, which stays the provider's name.
+const ProviderFamilyEnvKey = "GC_PROVIDER_FAMILY"
+
 // IdlePollInterval is the pause between two pane observations in idle
 // detection.
 const IdlePollInterval = 200 * time.Millisecond
@@ -6069,17 +6106,18 @@ func (t *Tmux) WaitForInterruptBoundary(ctx context.Context, session string, sin
 
 // waitForInterruptBoundary is WaitForInterruptBoundary's rollout wait.
 func (t *Tmux) waitForInterruptBoundary(ctx context.Context, session string, since time.Time, timeout time.Duration) error {
-	provider, _ := t.GetEnvironment(session, "GC_PROVIDER")
-	switch sessionlog.ProviderFamily(strings.TrimSpace(provider)) {
+	provider := t.providerEnv(session)
+	switch sessionlog.ProviderFamily(provider) {
 	case "", "codex":
-		// Continue below. GC_PROVIDER carries the configured provider name,
-		// so a wrapped Codex seat (for example "codex-strip") belongs to the
-		// codex family. Empty provider env can happen in tests or with older
-		// sessions; fall back to process-tree detection.
+		// Continue below. The provider is the published family or the
+		// configured provider name, so a wrapped Codex seat (for example
+		// "codex-strip") belongs to the codex family. Empty provider env can
+		// happen in tests or with older sessions; fall back to process-tree
+		// detection.
 	default:
 		return runtime.ErrInteractionUnsupported
 	}
-	if strings.TrimSpace(provider) == "" && !t.targetLooksLikeProvider(session, "codex") {
+	if provider == "" && !t.targetLooksLikeProvider(session, "codex") {
 		return runtime.ErrInteractionUnsupported
 	}
 	// The boundary is read from the rollout the session's own Codex holds

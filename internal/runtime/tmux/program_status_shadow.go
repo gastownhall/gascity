@@ -311,7 +311,7 @@ func (t *Tmux) shadowIdentityOf(session string) (family, id string) {
 		return "", ""
 	}
 	got := shadowIdentity{read: now, id: strings.TrimSpace(env["GC_SESSION_ID"])}
-	if provider := strings.TrimSpace(env["GC_PROVIDER"]); provider != "" {
+	if provider := paneHandlingProvider(env[ProviderFamilyEnvKey], env["GC_PROVIDER"]); provider != "" {
 		got.family = sessionlog.ProviderFamily(provider)
 	}
 	sh.mu.Lock()

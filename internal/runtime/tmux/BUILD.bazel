@@ -144,6 +144,8 @@ go_test(
         "nudge_submit_confirm_test.go",
         "nudge_submit_key_sequence_integration_test.go",
         "nudge_submit_key_sequence_test.go",
+        "pane_family_integration_test.go",
+        "pane_family_test.go",
         "pane_idle_scan_test.go",
         "pane_subtree_linux_test.go",
         "pane_subtree_test.go",
