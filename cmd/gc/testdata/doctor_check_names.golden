@@ -103,6 +103,7 @@ session-model
 startup-health-episodes
 ownerless-runtimes
 program-status-capture
+shared-bead-store
 gate-sandbox-reads
 dolt-server
 fork-rate

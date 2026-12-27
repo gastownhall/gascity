@@ -25,7 +25,9 @@ var (
 // than at the first write. Any other failure to reach the storage is left to
 // the call to report.
 func (s *NativeDoltStore) GuardedBatcherHandle() (GuardedBatcher, bool) {
-	if s.readOnlyGuard() != nil {
+	// A guarded batch fences every item on its revision, so a store whose
+	// revision fences are withheld (markLibraryExtensionStore) offers none.
+	if s.readOnlyGuard() != nil || s.capabilityDegraded(nativeCapBatchApply) || s.revisionFencesWithheld != "" {
 		return nil, false
 	}
 	storage, release, err := s.acquireStorage()
@@ -70,6 +72,9 @@ func (s *NativeDoltStore) ApplyGuarded(ctx context.Context, b GuardedBatch) (Gua
 	if err := s.readOnlyGuard(); err != nil {
 		return GuardedResult{}, err
 	}
+	if reason := s.revisionFencesWithheld; reason != "" {
+		return GuardedResult{}, fmt.Errorf("native Dolt store: %w: %s", ErrGuardedBatchUnsupported, reason)
+	}
 	if err := validateGuardedBatch(b); err != nil {
 		return GuardedResult{}, err
 	}
@@ -91,6 +96,9 @@ func (s *NativeDoltStore) ApplyGuarded(ctx context.Context, b GuardedBatch) (Gua
 	ctx, cancel := nativeDoltOperationContext(ctx)
 	defer cancel()
 
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return GuardedResult{}, fmt.Errorf("native Dolt store: %w: %w", ErrGuardedBatchUnsupported, s.latchedRefusal(nativeCapBatchApply))
+	}
 	applier, err := storage.BatchApplier()
 	if err != nil {
 		var unsupported *beadslib.ErrUnsupported
@@ -119,6 +127,11 @@ func (s *NativeDoltStore) ApplyGuarded(ctx context.Context, b GuardedBatch) (Gua
 		return err
 	})
 	if err != nil {
+		// All or nothing is the whole contract here, so a server that does not
+		// serve the batch applier has no fallback: refuse by name.
+		if s.noteCapabilityAbsent(nativeCapBatchApply, "guarded batches refused (ErrGuardedBatchUnsupported)", err) {
+			return GuardedResult{}, fmt.Errorf("native Dolt store: %w: %w", ErrGuardedBatchUnsupported, err)
+		}
 		return GuardedResult{}, s.nativeGuardedBatchError(ctx, storage, b, err)
 	}
 	revisions, err := nativeGuardedRevisions(b, result)

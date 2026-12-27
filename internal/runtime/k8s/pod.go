@@ -555,7 +555,12 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		suRemoteStageExports(p.cityName, ctrlCity),
 	)
 
-	// Build environment, remapping K8s-specific vars.
+	// Build environment, remapping K8s-specific vars. forwardedEnv keeps the
+	// controller's host context, including its http credential pointers, out
+	// of the pod and drops any raw BEADS_HTTP_TOKEN.
+	if carriesRawHTTPToken(cfg.Env, cfg.OperatorEnv) {
+		p.warnDroppedHTTPToken(agentName)
+	}
 	env, err := buildPodEnvWithSecretEnv(forwardedEnv(cfg.Env, cfg.OperatorEnv), podWorkDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
 	if err != nil {
 		return nil, err

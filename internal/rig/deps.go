@@ -123,6 +123,12 @@ type Deps struct {
 	StoreContract func(cityPath string) bool
 	// DoltSkip reports GC_DOLT=skip (cmd/gc gcDoltSkip). nil = false.
 	DoltSkip func() bool
+	// CheckSharedStore asks whether another live city uses the store the rig
+	// add just initialized or attached (cmd/gc checkSharedRigStore). Provision
+	// calls it after the store init and before city.toml changes, unless the
+	// init was deferred: a non-nil error refuses the add and rolls the init
+	// back like a failed one, and each warning is a warning step. nil = skip.
+	CheckSharedStore func(rigName, rigPath string) (warnings []string, err error)
 	// PostProvision runs caller-specific side effects after the core writes
 	// succeed (CLI: hooks/formulas/.env/reload; API: the mutateAndPoke config
 	// commit + reconciler Poke). nil = skip. Its error does NOT trigger rollback

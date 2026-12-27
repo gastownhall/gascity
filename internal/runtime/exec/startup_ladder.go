@@ -28,16 +28,17 @@ func (p *Provider) launchDeclared() bool {
 	return p.handshakeCapability(runtime.ProtocolCapabilityLaunch)
 }
 
-// launchConfig is the start config the `launch` op receives: the config
-// `provision` received, without the nudge gc queues itself (and, for a pack
-// sharing the host filesystem, without the host work gc does itself).
-func (p *Provider) launchConfig(cfg runtime.Config) ([]byte, error) {
+// launchConfig is the start config the `launch` op receives for name: the
+// config `provision` received, without the nudge gc queues itself (and, for a
+// pack sharing the host filesystem, without the host work gc does itself),
+// its env fit for where the pack's boxes run (wireConfig).
+func (p *Provider) launchConfig(name string, cfg runtime.Config) ([]byte, error) {
 	cfg.Nudge = ""
 	marshal := marshalStartConfig
 	if p.sharesHostFS() {
 		marshal = marshalHostStagedStartConfig
 	}
-	data, err := marshal(cfg)
+	data, err := marshal(p.wireConfig(name, cfg))
 	if err != nil {
 		return nil, fmt.Errorf("exec provider: marshaling launch config: %w", err)
 	}
@@ -54,7 +55,7 @@ func (p *Provider) launchConfig(cfg runtime.Config) ([]byte, error) {
 // held the fence, so an agent the op did replace never gets its
 // predecessor's.
 func (p *Provider) runLaunchOp(ctx context.Context, name string, cfg runtime.Config) error {
-	data, err := p.launchConfig(cfg)
+	data, err := p.launchConfig(name, cfg)
 	if err != nil {
 		return err
 	}

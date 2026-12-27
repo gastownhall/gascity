@@ -11,8 +11,9 @@
 # Full rebuild (base + agent):
 #   make docker-base docker-agent
 #
-# The gc binary should be built first and placed in the build context root:
-#   CGO_ENABLED=0 go build -o gc ./cmd/gc
+# The gc binary should be built first and placed in the build context root,
+# with the Green Tea garbage collector off like release builds (#9156):
+#   GOEXPERIMENT=nogreenteagc CGO_ENABLED=0 go build -o gc ./cmd/gc
 
 # Local build-layer image produced by Dockerfile.base, not a registry pull.
 ARG BASE_IMAGE=gc-agent-base:latest
