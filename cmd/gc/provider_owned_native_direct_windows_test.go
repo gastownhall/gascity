@@ -44,6 +44,27 @@ func TestNativeBdProviderDirectLifecycleRunsTheScriptsBd(t *testing.T) {
 	}
 }
 
+func TestNativeBdProviderPinsOnlyTheDirectPing(t *testing.T) {
+	n := newNativeBdTest(t)
+	scope := n.scope("", nativeDirectLocalScope)
+	env := n.environ(scope, "GC_BEADS_PING_DOLT_HOST=db.example", "GC_BEADS_PING_DOLT_PORT=3307",
+		"BEADS_DOLT_SERVER_SOCKET=stale", "BEADS_DOLT_SHARED_SERVER=1", "BD_DOLT_SHARED_SERVER=true")
+	if stderr, err := n.run(env, "recover"); err != nil {
+		t.Fatalf("recover: %v (stderr %q)", err, stderr)
+	}
+	calls := n.requireArgs([]string{"dolt", "stop"}, []string{"ping"})
+	for _, call := range calls {
+		requireCallEnvAbsent(t, call, "GC_BEADS_PING_DOLT_HOST", "GC_BEADS_PING_DOLT_PORT")
+	}
+	requireCallEnvAbsent(t, calls[0], "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "BEADS_DOLT_SERVER_SOCKET")
+	requireCallEnv(t, calls[1], "BEADS_DOLT_SERVER_HOST", "db.example")
+	requireCallEnv(t, calls[1], "BEADS_DOLT_SERVER_PORT", "3307")
+	requireCallEnv(t, calls[1], "BEADS_DOLT_SERVER_SOCKET", "")
+	requireCallEnv(t, calls[1], "BEADS_DOLT_AUTO_START", "0")
+	requireCallEnv(t, calls[1], "BEADS_DOLT_SHARED_SERVER", "0")
+	requireCallEnv(t, calls[1], "BD_DOLT_SHARED_SERVER", "false")
+}
+
 // TestNativeBdProviderStopTreatsNothingToStopAsDone pins
 // provider_owned_retire_local_dolt: bd's direct stop exits 1 when no server
 // runs, and gc stop has to stay re-runnable. Anything else is bd's failure,
