@@ -1655,6 +1655,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edges unconfirmed instead of retrying with one `bd dep list` per bead
   against the refusing store.
 
+- **`gc bd heartbeat` works on a server that keeps no claim leases.** A Beads
+  Cloud project does not serve `issues.heartbeat`, so bd refused every
+  heartbeat there, and `mol-do-work`, which tells an agent to stop when a
+  heartbeat fails, stopped every agent right after its first one. When bd
+  refuses a heartbeat only because the server lacks that capability, gc now
+  checks the claim instead: the bead must be `in_progress` and assigned to the
+  caller's actor (`BEADS_ACTOR`, or `BD_ACTOR`). The heartbeat succeeds while
+  the claim is held, and fails, naming why, when the bead is closed, released,
+  gone or held by someone else, so the formula's stop rule still means the
+  claim is lost. The check only reads; it never takes a claim back. Without an
+  explicit actor, or for any other heartbeat failure, bd's own error is
+  reported as before.
+
 - **The control dispatcher starts on Windows.** The core pack's
   `control-dispatcher` ran a `sh -c` script, which a Windows session refuses,
   so graph workflow control beads were never processed there. Its
