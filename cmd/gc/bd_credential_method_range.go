@@ -170,13 +170,27 @@ func bdCredentialsSectionKeys(host string, port int) []string {
 	return []string{joined, legacy}
 }
 
+// bdCredentialMethodsFromMinVersion are the credentials-file methods bd
+// reads from bdCredentialMethodMinVersion on. A method outside this set is
+// one no bd of that series reads either, so upgrading to it would not help;
+// bd itself names such a method when it refuses it.
+var bdCredentialMethodsFromMinVersion = map[string]bool{
+	"client_credentials": true,
+	"helper":             true,
+}
+
 // credentialsSectionMethod reports the method the credentials file at path
-// selects for host:port, reading the file the way bd does: '#' starts a
-// comment anywhere on a line, a line in brackets starts a section, and the
-// first value of a key in a section wins. Of bd's spellings of host:port, the
-// first whose section holds `method` or `password` is the one bd uses; ok is
-// true only when that section holds `method`. Only the method's name is
-// returned; no other value is kept. A file that cannot be read answers false.
+// selects for host:port when only a bd that reads methods can use that
+// section. It reads the file the way bd does: '#' starts a comment anywhere
+// on a line, a line in brackets starts a section (its name is taken as
+// written, untrimmed inside the brackets, as bd takes it), and the first value
+// of a key in a section wins. Of bd's spellings of host:port, the first whose
+// section holds `method` or `password` is the one bd uses. ok is true only
+// when that section holds a method from bdCredentialMethodsFromMinVersion and
+// no `password`: a password beside the method is what an older bd reads
+// instead (the beads design's migration aid for mixed versions), so such a
+// section still works there. Only the method's name is returned; no other
+// value is kept. A file that cannot be read answers false.
 func credentialsSectionMethod(path, host string, port int) (section, method string, ok bool) {
 	keys := bdCredentialsSectionKeys(host, port)
 	wanted := make(map[string]bool, len(keys))
@@ -239,7 +253,7 @@ func credentialsSectionMethod(path, host string, port int) (section, method stri
 		if entry == nil || (!entry.hasMethod && !entry.hasPassword) {
 			continue
 		}
-		if entry.hasMethod && entry.method != "" {
+		if entry.hasMethod && !entry.hasPassword && bdCredentialMethodsFromMinVersion[entry.method] {
 			return key, entry.method, true
 		}
 		return "", "", false

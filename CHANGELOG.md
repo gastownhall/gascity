@@ -1609,8 +1609,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credential, so gc's own bd commands and agents' bd were refused while the
   store worked. gc start, the supervisor's city start and gc doctor's
   `bd-version-range` check now refuse that pairing, naming the scope, the
-  section and the fix. `GC_BD_VERSION_GUARD=warn` turns the refusal into a
-  warning, as it does for an out-of-range bd.
+  section and the fix. A section that keeps a `password` beside its method
+  still works with an older bd and is not refused. `GC_BD_VERSION_GUARD=warn`
+  turns the refusal into a warning, as it does for an out-of-range bd.
 
 - **Opening a `bd connect` (http) store no longer stalls the process's other
   store opens.** gc opened such a store, and read its issue prefix from the

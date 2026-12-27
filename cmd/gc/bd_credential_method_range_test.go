@@ -46,10 +46,24 @@ func TestCredentialsSectionMethodReadsTheSectionBdUses(t *testing.T) {
 			host: "api.example.com", port: 443,
 		},
 		{
+			// An older bd reads the password beside the method (the beads
+			// design's migration aid for mixed versions), so the section
+			// still works there.
 			name: "method beside a password for older bd",
 			body: "[api.example.com:443]\npassword = " + credentialMethodCanary + "\nmethod = helper\n",
 			host: "api.example.com", port: 443,
-			wantSection: "api.example.com:443", wantMethod: "helper", wantOK: true,
+		},
+		{
+			// No bd 1.5 reads this method either; bd names it itself.
+			name: "a method bd 1.5 does not read",
+			body: "[api.example.com:443]\nmethod = oidc\n",
+			host: "api.example.com", port: 443,
+		},
+		{
+			// bd takes a section name as written inside the brackets.
+			name: "spaces inside the brackets",
+			body: "[ api.example.com:443 ]\nmethod = helper\n",
+			host: "api.example.com", port: 443,
 		},
 		{
 			name: "comment after the value",
@@ -162,7 +176,7 @@ func credentialMethodCity(t *testing.T, sectionBody string) string {
 }
 
 func TestJudgeBDCredentialMethods(t *testing.T) {
-	const methodSection = "method = client_credentials\nclient_secret_file = /k\npassword = " + credentialMethodCanary + "\n"
+	const methodSection = "method = client_credentials\nclient_secret_file = /" + credentialMethodCanary + "\n"
 	for _, tt := range []struct {
 		name        string
 		section     string
@@ -179,6 +193,7 @@ func TestJudgeBDCredentialMethods(t *testing.T) {
 		{name: "bd 1.5.0-rc.1 reads it", section: methodSection, binary: "bd", line: "bd version 1.5.0-rc.1"},
 		{name: "bd 1.6.0 reads it", section: methodSection, binary: "bd", line: "bd version 1.6.0"},
 		{name: "password-only section", section: "password = " + credentialMethodCanary + "\n", binary: "bd", line: "bd version 1.4.2"},
+		{name: "method beside a password", section: "method = client_credentials\npassword = " + credentialMethodCanary + "\n", binary: "bd", line: "bd version 1.4.2"},
 		{name: "unparsed bd", section: methodSection, binary: "bd", line: "bd version dev"},
 		{name: "unreadable bd", section: methodSection, binary: "bd", readErr: errors.New("exit status 2")},
 		{name: "guard downgrades to a warning", section: methodSection, binary: "bd", line: "bd version 1.4.2", guard: "warn", wantWarning: "cannot read a credentials-file method"},
