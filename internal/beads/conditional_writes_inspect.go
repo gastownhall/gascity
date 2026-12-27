@@ -64,9 +64,12 @@ func (s *BdStore) inspectConditionalWriteState() (probe, latch, reason string) {
 			probe = ConditionalWriteProbeCapable
 		} else {
 			probe = ConditionalWriteProbeIncapable
-			if s.condWriteProbeErr != nil {
+			switch {
+			case s.condWriteHTTPScope:
+				reason = bdHTTPScopeConditionalWritesReason
+			case s.condWriteProbeErr != nil:
 				reason = "capability probe failed: " + s.condWriteProbeErr.Error()
-			} else {
+			default:
 				reason = "bd lacks " + conditionalWriteFlag + " (four-verb capability probe)"
 			}
 		}

@@ -1602,6 +1602,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc sends no revision-fenced writes to a `bd connect` (http) scope through
+  the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
+  store as offering conditional writes. A Beads Cloud cell does not serve the
+  revision check, and the hosted gateway reports its refusal as an unknown
+  outcome (a 502), so a refused fenced write read the same as one that might
+  have committed. A bd CLI store whose scope's `.beads/metadata.json` names the
+  http backend now reports conditional writes as not offered, without running
+  bd's `--help` probe: under `[beads] conditional_writes = "auto"`, the default,
+  writes take the same unfenced path as a store without conditional writes, and
+  under `"require"` they are refused with that reason.
+
 - **gc refuses a bd too old to read a Beads Cloud city's credential method.**
   From Beads 1.5, a credentials-file section can select a method
   (`method = client_credentials` or `method = helper`). gc's in-process store

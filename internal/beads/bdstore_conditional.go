@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -47,10 +49,13 @@ func (s *BdStore) probeConditionalWriteCapability() (bool, string) {
 	if err == nil {
 		err = s.condWriteProbeErr
 	}
+	httpScope := s.condWriteHTTPScope
 	s.condWriteMu.Unlock()
 	switch {
 	case latched:
 		return false, "conditional writes latched unsupported at runtime (bd rejected " + conditionalWriteFlag + ")"
+	case httpScope:
+		return false, bdHTTPScopeConditionalWritesReason
 	case err != nil:
 		return false, "capability probe failed: " + err.Error()
 	default:
@@ -89,6 +94,10 @@ func (s *BdStore) conditionalWritesCapable() (bool, error) {
 	if s.condWriteProbed {
 		return s.condWriteCapable, nil
 	}
+	if bdScopeNamesHTTPBackend(s.dir) {
+		s.condWriteProbed, s.condWriteCapable, s.condWriteHTTPScope = true, false, true
+		return false, nil
+	}
 	for _, verb := range conditionalWriteProbeVerbs {
 		out, err := s.runner(s.dir, "bd", verb, "--help")
 		if err != nil || !bytes.Contains(out, []byte(conditionalWriteFlag)) {
@@ -104,6 +113,32 @@ func (s *BdStore) conditionalWritesCapable() (bool, error) {
 	}
 	s.condWriteProbed, s.condWriteCapable = true, true
 	return true, nil
+}
+
+// bdHTTPScopeConditionalWritesReason is the capability veto for an http
+// (`bd connect`) scope. bd parses --if-revision there too, but the server's
+// answer cannot be trusted: a hosted gateway relays a backend's refusal of a
+// revision check (a Beads Cloud cell does not serve one) as an unknown outcome,
+// so a fenced write that was refused reads the same as one that may have
+// committed.
+const bdHTTPScopeConditionalWritesReason = "conditional writes are not offered on an http (bd connect) scope: a hosted server reports a refused revision check as an unknown outcome"
+
+// bdScopeNamesHTTPBackend reports whether the scope rooted at dir is an http
+// (`bd connect`) scope: its .beads/metadata.json names the http backend. It
+// reads only that one field, so it does not depend on which backends this
+// build's metadata contract admits; an unreadable file is not http.
+func bdScopeNamesHTTPBackend(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, ".beads", "metadata.json"))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		Backend string `json:"backend"`
+	}
+	if json.Unmarshal(data, &meta) != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(meta.Backend), "http")
 }
 
 // markConditionalWritesUnsupported latches this store instance incapable after a
