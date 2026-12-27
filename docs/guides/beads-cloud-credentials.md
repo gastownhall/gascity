@@ -30,8 +30,8 @@ exchanges (see [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 | A Beads Cloud API key, and its key id | The key id is shown next to the key in the Beads Cloud console. |
 
 The city's workspace must already be connected to Beads Cloud with
-`bd connect`. Connecting writes the server address beside the workspace, and
-never a credential.
+`bd connect <url>`. Connecting writes the server address beside the
+workspace, and never a credential.
 
 ## Configure the key
 
@@ -74,13 +74,15 @@ never a credential.
      `beads:issues.sweep`.
 
 3. Check that the key works. A token environment variable outranks the file,
-   so run the checks with those variables unset. Neither command prints a
-   token or the key.
+   and so does a login that `bd remote login` saved for this URL. So run the
+   checks with those variables unset, and with `BD_NO_PERSONAL_REMOTES=1`,
+   which Gas City sets for every `bd` in the city and which makes `bd` ignore
+   saved logins. Neither command prints a token or the key.
 
    ```bash
-   env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND \
+   env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
      bd auth login https://api.gascity.com          # exchanges the key once and prints when the token expires
-   env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND \
+   env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
      bd auth status https://api.gascity.com --check # which section and method answer, and whether the server accepts them
    ```
 
@@ -189,9 +191,13 @@ The helper's documentation lists the `helper.<key>` settings it reads.
 `bd auth login https://api.gascity.com` runs the helper's own login step in
 your terminal.
 
-Keep the city on its workspace connection and the credentials file: Gas City
-and the processes it starts never use a named remote, so tokens that
-`bd remote login` stores in the system keychain do not authenticate the city.
+Keep the city on its workspace connection and the credentials file. A login
+that `bd remote login` saves does not authenticate the city: Gas City sets
+`BD_NO_PERSONAL_REMOTES=1` for every `bd` it starts and in every agent
+session, which makes `bd` ignore saved logins, and its in-process bead store
+never reads them. A `BD_NO_PERSONAL_REMOTES` set in a city's
+`[workspace.env]`, or in a provider's or agent's env, still wins in that
+city's sessions.
 
 ## Move off the token command
 
@@ -229,8 +235,9 @@ credentials file and keeps the old command in use. Once the section works:
 
 - **A refusal names its credential.** It says which environment variable,
   section or method supplied the refused credential, or that none was
-  configured for the host. Run `bd auth status <url> --check` to see the
-  server's answer.
+  configured for the host. Run
+  `BD_NO_PERSONAL_REMOTES=1 bd auth status <url> --check` to see the server's
+  answer.
 - **`gc doctor`** reports the `bd` the city runs against the range this `gc`
   supports. `gc start` and `gc doctor` refuse a section that uses `method`
   while the city runs a `bd` older than 1.5.0, unless the section also keeps a
