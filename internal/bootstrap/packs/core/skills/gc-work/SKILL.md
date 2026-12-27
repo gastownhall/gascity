@@ -61,10 +61,13 @@ gc bd update <id> --append-notes "progress..."  # Append a note (does not replac
 ```
 
 `gc bd update <id> --claim` is safe to repeat for a bead you already hold, but
-it never takes a bead over: it fails when another agent holds the bead. Treat a
-failed claim as "held by someone else" and do not work that bead. To pick up
-routed work in a multi-agent city, prefer `gc hook --claim`, which finds and
-claims one item in a single step.
+it never takes a bead over: it fails when another agent holds the bead. On a
+hosted city (a bead store attached with `bd connect`) it is the guarded claim
+`gc hook --claim` uses, which wins only an open bead that is unassigned or
+slung to this session. Treat a failed claim as "held by someone else" and do
+not work that bead. To pick up routed work — always on a hosted city, and in
+any multi-agent city — prefer `gc hook --claim`, which finds and claims one
+item in a single step.
 
 ## Closing work
 
