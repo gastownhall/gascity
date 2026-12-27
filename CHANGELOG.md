@@ -1688,6 +1688,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc ready` reads a store as empty, with a warning, when it refuses a
+  metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
+  metadata filters answers a filtered ready read 501 (`unsupported`, naming the
+  `metadata_field` or `has_metadata_key` parameter) unless the lane's matches
+  fill the first page. `gc ready` failed the whole federated read on it, so
+  every routed claim tier whose lane in that store was sparse or empty failed
+  on every tick, and the rows the city's other stores held, a split city's
+  local graph steps among them, were hidden. Now that store answers empty for
+  that read and the other stores answer as usual. The store is not retried and
+  is never read again without the filter. Only a read that pushed a metadata
+  filter is answered this way: a 503, a 429, any other 5xx, a 501 that names no
+  metadata parameter, a transport error, and the same refusal of a plain read,
+  a claim or a write still fail. `gc ready` writes one
+  `gc ready: warning: <store> store refused a metadata-filtered read
+  (unsupported); ...` line to stderr, never stdout, and `gc hook` forwards it
+  once per run. The controller relays the notice to `gc ready` through GET
+  `/work/ready`'s new `notices` member and counts it in
+  `gc.ready.leg_notices.total`.
+  Known issue: on Beads Cloud with the gateway's metadata stopgap, a routed lane
+  the server refuses reads as empty until the cell honors metadata filters, so
+  a sparse but non-empty lane's work is not picked up from that store
+  meanwhile. Local rig stores are unaffected. The single-store path
+  (`bd ready --metadata-field` in the generated work query) still fails loud.
+
 - **gc no longer acts on rows that a bead store returns outside a requested
   metadata filter.** A Beads Cloud cell (a `bd connect` / http scope) ignored
   `--metadata-field` on ready, list and count and returned unfiltered rows. The

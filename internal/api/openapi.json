@@ -5061,6 +5061,27 @@
         ],
         "type": "object"
       },
+      "LegNotice": {
+        "additionalProperties": false,
+        "properties": {
+          "leg": {
+            "description": "The store, by the label a failure of it is reported with: city, rig \u003cname\u003e or graph.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.",
+            "enum": [
+              "metadata_filter_unsupported"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "leg",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ListBodyAgentPatch": {
         "additionalProperties": false,
         "properties": {
@@ -33465,6 +33486,16 @@
               "array",
               "null"
             ]
+          },
+          "notices": {
+            "description": "Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each.",
+            "items": {
+              "$ref": "#/components/schemas/LegNotice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -59951,7 +59982,7 @@
     },
     "/v0/city/{cityName}/work/ready": {
       "get": {
-        "description": "Ready work as `gc ready` answers it, read by the controller from the stores it already holds open, over the rigs of the config it has loaded. Every store is read live at request time (never from a read cache), so work that became ready before the request is in the answer. It reads the city store, the serving (non-suspended) rigs and any relocated class binding, merges them first-store-wins in that order, applies the filters, orders and cuts to the limit. Any store that cannot be read fails the whole request with 503 `store-unavailable`; there is no partial answer. A rig added, removed or rebound in the city's config takes effect in the answer at the controller's next config reload. While a config reload or API config write is in progress, or after a failed reload until one succeeds, the request is refused with 503 `service-unavailable`. Either 503 means the caller should read the stores in-process instead.",
+        "description": "Ready work as `gc ready` answers it, read by the controller from the stores it already holds open, over the rigs of the config it has loaded. Every store is read live at request time (never from a read cache), so work that became ready before the request is in the answer. It reads the city store, the serving (non-suspended) rigs and any relocated class binding, merges them first-store-wins in that order, applies the filters, orders and cuts to the limit. Any store that cannot be read fails the whole request with 503 `store-unavailable`; there is no partial answer. The one exception is a store that refuses a metadata-filtered read as unsupported: it is read as empty for that answer and named in `notices`. A rig added, removed or rebound in the city's config takes effect in the answer at the controller's next config reload. While a config reload or API config write is in progress, or after a failed reload until one succeeds, the request is refused with 503 `service-unavailable`. Either 503 means the caller should read the stores in-process instead.",
         "operationId": "get-v0-city-by-city-name-work-ready",
         "parameters": [
           {
