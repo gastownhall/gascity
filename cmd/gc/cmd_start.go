@@ -653,6 +653,10 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 	// or not the city came up (a city store the pinned bd cannot open is one
 	// way it does not).
 	printBdSchemaStartWarnings(cityPath, stderr)
+	// The supervisor's shared bead store warnings went to its log too; a
+	// refusal is already the start's error, but the warnings are repeated
+	// here.
+	printSharedStoreStartWarnings(cityPath, stderr)
 	if code != 0 {
 		return code
 	}
@@ -692,6 +696,33 @@ func printRigFederationStartWarnings(cityPath string, stderr io.Writer) {
 		return
 	}
 	for _, w := range config.RigFederationWarnings(cfg.Rigs) {
+		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// printSharedStoreStartWarnings writes gc start's warnings from the shared
+// bead store check the supervisor ran for this city: a rig another live city
+// shares under another name, a live copy of this city, and a store the check
+// could not read. A conflict is left out: it refused the start, whose error
+// says so. A config that does not load says nothing here; the start reports
+// it.
+func printSharedStoreStartWarnings(cityPath string, stderr io.Writer) {
+	cfg, err := loadCityConfigFS(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), io.Discard)
+	if err != nil {
+		return
+	}
+	resolveRigPaths(cityPath, cfg.Rigs)
+	cityName := loadedCityName(cfg, cityPath)
+	self, warning := sharedStoreSelfOrWarning(cityPath, cityName)
+	if warning != "" {
+		fmt.Fprintf(stderr, "gc start: warning: %s\n", warning) //nolint:errcheck // best-effort stderr
+		return
+	}
+	now := time.Now()
+	report := collectSharedStoreReport(self, cityPresenceCheckTargets(cityPath, cfg), openPresenceCheckStore(cityPath, cfg), now)
+	report.conflicts = nil
+	warnings, _ := judgeSharedStoreReport(cityName, report, now, sharedStoreStart, false)
+	for _, w := range warnings {
 		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
 	}
 }
@@ -947,6 +978,14 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	if err := healthBeadsProvider(cityPath); err != nil {
 		fmt.Fprintf(stderr, "gc start: beads health check: %v\n", err) //nolint:errcheck // best-effort stderr
 		// Non-fatal warning — server may recover by the time agents need it.
+	}
+	// One live city per bead store: refuse while another live city uses one
+	// of the city's stores as the same rig, or either city uses it as its city
+	// store, before the start's own writes to them (the blocked-flag repair,
+	// the controller). --dry-run reads only, and previews the refusal.
+	if err := checkSharedBeadStores(cityPath, cityName, cfg, stderr, "gc start"); err != nil {
+		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
 	}
 	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
 	// it warns and retries on the next start instead of failing this one.
