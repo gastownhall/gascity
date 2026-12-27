@@ -3237,11 +3237,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sustains roughly `<N>` active sessions. Past that, the routed-work and ready
   queries, each a full store read on today's API, saturate the cell: expect
   503s, slow hooks, and some operations failing outright, such as an order
-  whose store cannot open while the cell answers 503. Cap
-  `max_active_sessions` (in `[workspace]`, a rig or an agent) near the
-  sustainable level, and keep `[daemon] max_wakes_per_tick` at its default of
-  5 or lower to spread session starts. Server-side filtering of routed and
-  ready queries (#10321) and cell capacity work are planned.
+  whose store cannot open while the cell answers 503, or a gc command refused
+  by the 45 s containment wait (next item). Cap `max_active_sessions` (in
+  `[workspace]`, a rig or an agent) near the sustainable level, and keep
+  `[daemon] max_wakes_per_tick` at its default of 5 or lower to spread
+  session starts; do not raise it. Server-side filtering of routed and ready
+  queries (#10321) and cell capacity work are planned.
+- **Under Beads Cloud overload, a gc command can be refused by the 45 s
+  containment wait.** A gc CLI command that touches the infrastructure classes
+  (for example `gc session suspend`) waits for another gc process's storage
+  containment check, and refuses when it does not finish within 45 s: "a
+  storage containment check of binding ... is already in progress in another
+  gc process and did not finish within 45s; retry shortly". Retry, or manage
+  sessions through the supervisor API instead: `POST
+  /v0/city/<city>/session/<id>/suspend` or `.../wake`, with an `X-GC-Request`
+  header (any value).
 
 ## [1.5.3] - 2026-12-16
 
