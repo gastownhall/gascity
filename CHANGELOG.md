@@ -2546,6 +2546,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source build) does not get this setting unless its build sets
   `GOEXPERIMENT=nogreenteagc` itself.
 
+- **`gc bd` on a rig of a born-split city runs the pinned bd.** `gc rig add`
+  in a born-split city creates a proxied-server rig, whose metadata names a
+  backend of its own. `gc bd` therefore resolved that rig's bd with a bare
+  `PATH` lookup, while gc's own bd calls for the same rig ran the pinned bd
+  (`BD_BIN` or the `[workspace.env]` pin). With a wrapper script or a mise or
+  asdf shim first on `PATH`, the split-city inventory guard refused it ("bd
+  has no pinned gc bd inventory"), even though the pinned bd was a vetted
+  build. A proxied-server rig now resolves the pin, as the city does
+  (#9262).
+
 ## [1.5.3] - 2026-12-16
 
 Gas City 1.5.3 is a hotfix release on the 1.5.2 line. It fixes the five
