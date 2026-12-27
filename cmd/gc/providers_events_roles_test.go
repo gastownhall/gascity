@@ -170,6 +170,29 @@ func assertNoEventsFilesCreated(t *testing.T, cityDir string) {
 	}
 }
 
+// Windows refuses to remove an open lock file. On Linux unlink succeeds
+// even with a leaked handle, so check the process's file descriptors.
+func assertEventsLockReleased(t *testing.T, cityDir string) {
+	t.Helper()
+	lockPath := cityEventsPath(cityDir) + ".lock"
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		if err := os.Remove(lockPath); err != nil {
+			t.Errorf("removing the events lock: %v", err)
+		}
+		return
+	}
+	lockPath, err = filepath.EvalSymlinks(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name())); err == nil && target == lockPath {
+			t.Errorf("fd %s still holds %s open", fd.Name(), target)
+		}
+	}
+}
+
 // useCityForEventsTest points city resolution at cityDir for openers that
 // resolve the current city themselves.
 func useCityForEventsTest(t *testing.T, cityDir string) {

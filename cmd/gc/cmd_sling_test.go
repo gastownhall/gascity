@@ -1918,6 +1918,7 @@ mode = "on_demand"
 	if code != 0 {
 		t.Fatalf("cmdSling returned %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
+	assertEventsLockReleased(t, cityDir)
 
 	store, err := openStoreAtForCity(cityDir, cityDir)
 	if err != nil {

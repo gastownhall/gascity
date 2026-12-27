@@ -1625,6 +1625,7 @@ title = "Do work"
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("formula cook: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
+	assertEventsLockReleased(t, cityDir)
 
 	var res formulaCookJSONResult
 	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
