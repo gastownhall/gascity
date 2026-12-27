@@ -2846,7 +2846,12 @@ func hookInputDoneWithBdStore(ctx context.Context, dir string, env []string, can
 func hookClaimWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 	store := hookClaimBdStoreContext(ctx, dir, env, assignee)
 	return hookClaimThroughStore(beadID, assignee,
-		func() (beads.Bead, bool, error) { return store.Claim(beadID) },
+		func() (beads.Bead, bool, error) {
+			if sessionID := hookClaimSessionID(env); sessionID != "" && assignee == sessionID {
+				return store.ClaimForSession(beadID, sessionID)
+			}
+			return store.Claim(beadID)
+		},
 		store.Get)
 }
 

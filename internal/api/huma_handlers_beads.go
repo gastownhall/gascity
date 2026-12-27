@@ -261,6 +261,12 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 	// limit-bounded read is unfetchable by design (#3208). next_cursor is the
 	// keyset boundary of the last row served.
 	page, total, hasMore := resolveBeadListPage(all, seek, limit, boundedMode, boundedCounts, pa.partial())
+	for i := range page {
+		page[i].AttemptID = ""
+		if !pa.partial() {
+			page[i].AttemptID = page[i].CurrentAttemptID()
+		}
+	}
 	nextCursor := mintNextCursor(page, hasMore)
 	if page == nil {
 		page = []beads.Bead{}
@@ -763,6 +769,7 @@ func (s *Server) humaHandleBeadGet(_ context.Context, input *BeadGetInput) (*Ind
 		return nil, err
 	}
 	freshness := cacheAgeSeconds(work)
+	b.AttemptID = b.CurrentAttemptID()
 	return &IndexOutput[beads.Bead]{
 		Index:        index,
 		CacheAgeS:    freshness.ageS,

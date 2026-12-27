@@ -338,6 +338,7 @@ export type BackendCredentialResolvedPayload = {
 
 export type Bead = {
     assignee?: string;
+    attempt_id?: string;
     close_reason?: string;
     created_at: string;
     defer_until?: string;

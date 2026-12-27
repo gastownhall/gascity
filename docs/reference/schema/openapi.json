@@ -999,6 +999,9 @@
           "assignee": {
             "type": "string"
           },
+          "attempt_id": {
+            "type": "string"
+          },
           "close_reason": {
             "type": "string"
           },

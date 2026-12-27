@@ -1,6 +1,15 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+)
 
 // TestDecodeHookClaimBeadsToleratesNonStringMetadata pins the fix for the
 // rig-wide claim outage (gcw-d95): the external `bd` CLI type-infers
@@ -51,5 +60,70 @@ func TestDecodeHookClaimBeadsOneBadBeadDoesNotPoisonBatch(t *testing.T) {
 	}
 	if got[1].Metadata["gc.parked"] != "true" {
 		t.Errorf("metadata[gc.parked] = %q, want %q", got[1].Metadata["gc.parked"], "true")
+	}
+}
+
+// Exercise the real hook and BdStore against the proxied command boundary.
+// No clock tick, metadata side write or real store is involved.
+func TestHookClaimAttemptAtCommandBoundary(t *testing.T) {
+	prev := hookClaimCommandRunnerWithEnvContext
+	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = prev })
+	row := beads.Bead{ID: "task-1", Status: "open", Metadata: beads.StringMap{beadmeta.SessionIDMetadataKey: "session-1"}}
+	writes := 0
+	hookClaimCommandRunnerWithEnvContext = func(_ context.Context, env map[string]string) beads.CommandRunner {
+		return func(_ string, name string, args ...string) ([]byte, error) {
+			if name != "bd" {
+				t.Fatalf("unexpected command %s", name)
+			}
+			switch args[0] {
+			case "update":
+				if args[1] != row.ID || args[2] != "--claim" || args[len(args)-1] != "--json" {
+					t.Fatalf("non-claim write %q", args)
+				}
+				actor := env["BEADS_ACTOR"]
+				if row.Assignee != "" && row.Assignee != actor {
+					return nil, errors.New("issue is already assigned to " + row.Assignee)
+				}
+				row.Assignee, row.Status = actor, "in_progress"
+				for i := 3; i < len(args)-1; i += 2 {
+					if args[i] != "--set-metadata" {
+						t.Fatalf("unexpected command %q", args)
+					}
+					key, value, ok := strings.Cut(args[i+1], "=")
+					if !ok {
+						t.Fatalf("bad patch %q", args)
+					}
+					row.Metadata[key] = value
+				}
+				writes++
+			case "show":
+			default:
+				t.Fatalf("unexpected command %q", args)
+			}
+			return json.Marshal([]beads.Bead{row})
+		}
+	}
+	claim := func(who string, win bool) string {
+		b, ok, err := hookClaimWithBdStore(t.Context(), "/rig", []string{"GC_SESSION_ID=" + who}, row.ID, who)
+		if err != nil || ok != win {
+			t.Fatalf("claim: ok=%v err=%v", ok, err)
+		}
+		if !win {
+			return ""
+		}
+		return b.Metadata["gc.claim_attempt_id"]
+	}
+	first := claim("session-1", true)
+	if first == "" {
+		t.Fatal("missing durable claim attempt")
+	}
+	claim("session-2", false)
+	if row.Metadata["gc.claim_attempt_id"] != first || writes != 1 {
+		t.Fatal("losing claimant overwrote the winner")
+	}
+	row.Status, row.Assignee = "open", ""
+	again := claim("session-1", true)
+	if again == "" || again == first || writes != 2 {
+		t.Fatalf("second claim got %q after %q (%d writes)", again, first, writes)
 	}
 }
