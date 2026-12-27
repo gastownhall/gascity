@@ -214,6 +214,7 @@ go_test(
         "native_dolt_events_journal_read_test.go",
         "native_dolt_events_journal_test.go",
         "native_dolt_guarded_batch_export_integration_test.go",
+        "native_dolt_library_extension_window_test.go",
         "native_dolt_open_env_window_test.go",
         "native_dolt_projection_window_test.go",
         "native_dolt_proxied_open_test.go",

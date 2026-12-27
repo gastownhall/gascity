@@ -1602,6 +1602,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Opening a `bd connect` (http) store no longer stalls the process's other
+  store opens.** gc opened such a store, and read its issue prefix from the
+  server, inside the one process-wide window it uses to project a Dolt store's
+  environment. The supervisor runs every city in one process, so a slow server
+  or a slow credential exchange held up every native store open in it, local
+  Dolt cities included, for up to the 120-second command budget. An http
+  store now opens outside that window, reading the same credential environment
+  its later requests read.
+
 - **A bd request that never reached the store is not "bead not found".** A
   missing credential helper fails with the shell's `...: not found`, an
   expired helper session with `session not found`, and a refused key with
