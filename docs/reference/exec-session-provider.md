@@ -763,10 +763,30 @@ session. `GC_SUPERVISOR_OMIT_PROVIDER_CREDS=1` does not change that: it only
 keeps them out of the launchd plist or systemd unit that `gc` generates, and
 out of a `gc supervisor run` that `gc` forks. The bundled
 `contrib/session-scripts/gc-session-k8s` copies `env` into the pod spec as
-literal `env` values (it drops or rewrites a few `GC_*` keys), and Kubernetes
+literal `env` values (it drops or rewrites a few `GC_*` keys, and drops
+`BEADS_HTTP_TOKEN`), and Kubernetes
 gives a literal `env` entry precedence over the same key from `envFrom`, so a
 credential in the supervisor's environment overrides one you supply through
 `envFrom`.
+
+In a city with a Beads Cloud (`bd connect`) store, `env` also carries the
+controller's credential inputs for that store: `BEADS_CREDENTIALS_FILE`,
+`BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE`,
+the `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` keys (either case), and
+`BEADS_HTTP_TOKEN` when gc's own environment holds one. They name files,
+helpers and a network on the controller's host, so gc sends them as they are
+only to a script whose `protocol` handshake declares `"locality": "local"`.
+Any other script, one that declares another locality, declares none or whose
+handshake fails, gets those keys only as the city's `[workspace]`, provider or
+agent env sets them, and never gets `BEADS_HTTP_TOKEN`, even one set there; gc
+warns once when it holds a token back. The same filter applies, in every city,
+to any of those keys that reaches `env` through `GC_SUPERVISOR_ENV`. To
+authenticate `bd` in such a box, put a Beads credentials file on the box and
+set `BEADS_CREDENTIALS_FILE` to its path in the agent env.
+
+A script that declares `"locality": "local"` gets these keys as a tmux session
+does, the raw token included, so it must keep `env` off command lines that
+other users can read and out of stored configuration such as a container's.
 
 ### Startup Hints
 

@@ -1,5 +1,7 @@
 package runtime
 
+import "strings"
+
 // BeadsHTTPTokenEnv is the raw Beads Cloud bearer on the top rung of the http
 // (library-extension) credential ladder. The controller projects it into a
 // session's env only when its own environment holds one.
@@ -21,11 +23,13 @@ const BeadsHTTPTokenEnv = "BEADS_HTTP_TOKEN"
 //     usually unreachable and its NO_PROXY list names the wrong hosts, so they
 //     are host context too.
 //
-// Remote session providers (k8s, ssh) keep a value for these keys only when
-// the operator authored it in config (runtime.Config.OperatorEnv), which is how
-// an operator points a pod or box at its own mounted file, helper, or proxy.
-// Local providers (tmux, subprocess) run on the controller host and receive
-// the projection unchanged.
+// Remote session providers (k8s, ssh, and exec for a runtime whose handshake
+// does not declare its boxes local) keep a value for these keys only when the
+// operator authored it in config (runtime.Config.OperatorEnv), which is how an
+// operator points a pod or box at its own mounted file, helper, or proxy.
+// Local providers (tmux, subprocess, and exec for a runtime that declares its
+// boxes local) run on the controller host and receive the projection
+// unchanged.
 var remoteSessionHostCredentialEnvKeys = map[string]struct{}{
 	"BEADS_CREDENTIALS_FILE":    {},
 	"BEADS_HTTP_TOKEN_COMMAND":  {},
@@ -41,8 +45,8 @@ var remoteSessionHostCredentialEnvKeys = map[string]struct{}{
 
 // IsRemoteSessionHostCredentialEnvKey reports whether name is an http
 // credential-ladder input that describes the controller host and must not be
-// forwarded from the controller into a remote (k8s or ssh) session unless the
-// operator authored it.
+// forwarded from the controller into a remote (k8s, ssh or non-local exec)
+// session unless the operator authored it.
 func IsRemoteSessionHostCredentialEnvKey(name string) bool {
 	_, ok := remoteSessionHostCredentialEnvKeys[name]
 	return ok
@@ -64,14 +68,14 @@ func RemoteSessionHostCredentialEnvKeys() []string {
 // it in a pod spec or on another machine) and without the controller's http
 // host credential pointers, except the ones the operator authored in
 // operatorEnv, which carry the operator's value. env is not modified.
-// droppedToken reports whether a non-empty raw token was removed, so the
-// caller can warn.
+// droppedToken reports whether a raw token that is not blank was removed, so
+// the caller can warn.
 func RemoteSessionEnv(env, operatorEnv map[string]string) (out map[string]string, droppedToken bool) {
 	out = make(map[string]string, len(env))
 	for key, value := range env {
 		switch {
 		case key == BeadsHTTPTokenEnv:
-			if value != "" {
+			if strings.TrimSpace(value) != "" {
 				droppedToken = true
 			}
 		case IsRemoteSessionHostCredentialEnvKey(key):

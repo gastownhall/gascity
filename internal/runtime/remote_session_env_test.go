@@ -59,7 +59,9 @@ func TestRemoteSessionEnvDropsTheRawTokenAndHostPointers(t *testing.T) {
 	if env[BeadsHTTPTokenEnv] != "raw-bearer-sentinel" {
 		t.Error("RemoteSessionEnv modified its input")
 	}
-	if _, dropped := RemoteSessionEnv(map[string]string{BeadsHTTPTokenEnv: ""}, nil); dropped {
-		t.Error("a pinned empty token is not a dropped credential")
+	for _, blank := range []string{"", " \t"} {
+		if _, dropped := RemoteSessionEnv(map[string]string{BeadsHTTPTokenEnv: blank}, nil); dropped {
+			t.Errorf("a blank token %q is not a dropped credential", blank)
+		}
 	}
 }

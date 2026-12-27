@@ -166,7 +166,10 @@ var libraryBackendCredentialsFileWarned sync.Map
 // city's operator-authored session env sets BEADS_CREDENTIALS_FILE. The
 // supervisor is one process with one ambient ladder, so that value could reach
 // sessions but never the in-process client; the controller's value is used in
-// sessions instead.
+// the sessions it runs on its own host instead. A session whose box runs
+// elsewhere (runtime.RemoteSessionEnv: the k8s and ssh providers, and exec
+// runtimes that do not declare their boxes local) gets the operator's value,
+// since the controller's file does not exist there.
 func warnPerCityLibraryBackendCredentialsFile(stderr io.Writer, cityPath string, rigs []config.Rig, operatorLayers ...map[string]string) {
 	if stderr == nil {
 		return
@@ -185,8 +188,11 @@ func warnPerCityLibraryBackendCredentialsFile(stderr io.Writer, cityPath string,
 		return
 	}
 	fmt.Fprintf(stderr, "gc: warning: city %s sets BEADS_CREDENTIALS_FILE in [workspace.env], a provider or an agent env, "+ //nolint:errcheck // best-effort warning
-		"but its http store is opened in process from the controller's own credential ladder; "+
-		"sessions use the controller's BEADS_CREDENTIALS_FILE instead. Set it in the environment `gc start` runs in.\n", cityPath)
+		"but its http store is opened in process from the controller's own credential ladder, "+
+		"so the controller and the sessions it runs on this host use the controller's BEADS_CREDENTIALS_FILE: "+
+		"set it in the environment `gc start` runs in. Only sessions whose boxes run elsewhere "+
+		"(k8s and ssh sessions, and exec runtimes that do not declare their boxes local) use the value you set, "+
+		"which must name a file on that box.\n", cityPath)
 }
 
 // scopeNamesLibraryExtensionBackend reports whether scopeRoot's own

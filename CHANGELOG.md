@@ -1197,12 +1197,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run_as_user`, `run_as_group` or `fs_group` (or their `GC_K8S_*`
   overrides) (#7568; thanks @chris-sanders).
 
-- **http (Beads Cloud) scopes are supported with local/tmux sessions; k8s
-  and ssh session providers with http scopes are untested in 1.6.0.** Those
-  providers no longer receive the controller's http credential inputs (see
-  Fixed), so an agent in a pod or on an ssh box authenticates `bd` only from
-  a credentials file, token helper or proxy you author for it in the agent,
-  provider or `[workspace.env]` config.
+- **http (Beads Cloud) scopes are supported with sessions on the
+  controller's host (tmux, subprocess, and exec runtimes whose `protocol`
+  handshake declares `"locality": "local"`); k8s, ssh and other exec session
+  providers with http scopes are untested in 1.6.0.** Those providers no
+  longer receive the controller's http credential inputs (see Fixed): an
+  agent in a pod, a container or on an ssh box gets neither the controller's
+  credentials file, token helper, CA file, plain-http consent and proxy
+  settings, nor a raw `BEADS_HTTP_TOKEN`. Authenticate `bd` there from a
+  credentials file or token helper on that box, named in the agent, provider
+  or `[workspace.env]` config. Pods, containers and boxes created before the
+  upgrade keep the environment they started with until they are recreated.
+
+- **Proxy and Beads credential settings that reach sessions only through
+  `GC_SUPERVISOR_ENV` no longer reach k8s, ssh or remote exec sessions, in
+  every city.** Those providers now forward `HTTP_PROXY`, `HTTPS_PROXY` and
+  `NO_PROXY` (either case), `BEADS_CREDENTIALS_FILE`,
+  `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE` and
+  `BEADS_HTTP_ALLOW_INSECURE` only when the city's `[workspace.env]`, a
+  provider's or an agent's env sets them, because a value from the
+  controller's environment describes the controller's host. A remote exec
+  session is one whose runtime's handshake does not declare
+  `"locality": "local"`. If agents in pods, containers or on ssh boxes need a
+  proxy, move it to `[workspace.env]` or the agent env. Sessions on the
+  controller's host are unchanged.
 
 ### Added
 
@@ -2644,8 +2662,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that spawned it, which would otherwise outrank the controller's
   credential. An explicit `[workspace.env]` or agent value still wins, except
   for `BEADS_CREDENTIALS_FILE`: the in-process client reads only the
-  controller's, so sessions use it too and gc warns once per city that sets
-  its own. Gates get the token command and CA value, plus the proxy keys and
+  controller's, so sessions on the controller's host use it too and gc warns
+  once per city that sets its own (k8s, ssh and remote exec sessions use the
+  value you set; see below). Gates get the token command and CA value, plus the proxy keys and
   `BEADS_HTTP_ALLOW_INSECURE` on an http store; a gate runs the token command
   with `HOME=<city>` and a narrow `PATH`, and bd stops at a configured
   credential that fails, so name the helper by an absolute path that does not
@@ -2663,16 +2682,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --ca-file`. The raw `BEADS_HTTP_TOKEN` is never written to the unit file;
   persisting it stays the `GC_SUPERVISOR_ENV` opt-in.
 
-- **k8s and ssh sessions no longer receive the controller's Beads Cloud
-  credential inputs.** The http credential projection above also reached
-  pods and ssh boxes: `BEADS_CREDENTIALS_FILE`, `BEADS_HTTP_TOKEN_COMMAND`,
-  `BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE` and the proxy keys named
-  the controller host's files, helpers and network there, and a held raw
-  `BEADS_HTTP_TOKEN` became a plain pod-spec env entry (stored in etcd,
-  readable with pod read access) or was staged on the box. Those providers
-  now keep the pointer keys only when the agent, provider or workspace env sets
-  them, and drop `BEADS_HTTP_TOKEN` always, with one warning per agent.
-  Local (tmux, subprocess) sessions are unchanged.
+- **k8s, ssh and remote exec sessions no longer receive the controller's
+  Beads Cloud credential inputs.** The http credential projection above also
+  reached pods, containers and ssh boxes: `BEADS_CREDENTIALS_FILE`,
+  `BEADS_HTTP_TOKEN_COMMAND`, `BEADS_HTTP_CA_FILE`,
+  `BEADS_HTTP_ALLOW_INSECURE` and the proxy keys named the controller host's
+  files, helpers and network there, and a held raw `BEADS_HTTP_TOKEN` became
+  a plain pod-spec env entry (stored in etcd, readable with pod read access),
+  a `docker run -e` argument that any user on the host could read, or was
+  staged on the box. The k8s and ssh providers, and the exec provider for a
+  runtime whose `protocol` handshake does not declare `"locality": "local"`
+  (the bundled `gc-session-k8s` and `gc-session-docker` among them), now keep
+  the pointer keys only when the agent, provider or workspace env sets them,
+  and drop `BEADS_HTTP_TOKEN` always, with a warning. `gc-session-k8s` and
+  `gc-session-docker` also drop `BEADS_HTTP_TOKEN` themselves. Sessions on the
+  controller's host (tmux, subprocess, and exec runtimes that declare
+  `"locality": "local"`, such as `gc-session-screen`) are unchanged.
 
 ## [1.5.3] - 2026-12-16
 
