@@ -1715,6 +1715,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minutes. The bead cache no longer refreshes a store while a prime of that
   store is still running, or the other way round.
 
+- **The controller no longer repeats a live demand read that just failed.**
+  Every demand pass reads each work store live, its open work and its ready
+  set. A store that cannot answer those reads within the read budget, such as
+  a hosted HTTP bead store (Beads Cloud) under load, failed them after spending
+  the budget, and the next pass, often already queued behind the failed one,
+  started them again, which kept the store's server busy for every other
+  client. Now a live demand read that fails, other than with a partial result,
+  is skipped for that store for one patrol interval (at least 2 seconds), or
+  for twice as long as the failed read ran, up to 5 minutes, when that is
+  longer. Each further consecutive failure doubles the wait, up to 5 minutes,
+  or one patrol interval when that is longer, and a successful read clears it.
+  While both of a store's reads are failing, each waits for the longer of the
+  two; a read that has not failed is never held, so a store whose other read
+  still answers keeps serving it. A store that keeps failing still gets one
+  read per wait, so the controller loads it less but does not leave it idle.
+  Meanwhile each reconciler serves what it serves when the read fails: the v2
+  reconciler keeps serving the store's last good read, as complete, while it
+  is fresh (three patrol intervals from that read), the legacy reconciler
+  counts the store's cached rows where it has them, and past that the store's
+  demand is reported partial, which keeps sessions rather than draining them.
+  The skip is logged once per wait, not once per assignee.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the
