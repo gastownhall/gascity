@@ -1,8 +1,8 @@
 package beads
 
-// A whole-ledger read of a library-extension (remote) store runs to
-// RemoteLedgerScanDeadline rather than the read budget, while every
-// other read, and every retry, keeps the budget.
+// A full scan its caller names as one (ListFullScan) of a library-extension
+// (remote) store runs to RemoteLedgerScanDeadline rather than the read
+// budget, while every other read, and every retry, keeps the budget.
 
 import (
 	"context"
@@ -65,10 +65,11 @@ func remoteScanLedger(n int) []*beadslib.Issue {
 
 // TestLibraryExtensionWholeLedgerReadRunsPastTheReadBudget is the census on
 // a slow remote store: its one whole-ledger listing needs more than the 90s
-// read budget, and on a library-extension store it is given the time and
-// answers with exactly the ledger a single read returns, every row, closed
-// included. The same listing on any other store keeps the read budget and
-// fails as before.
+// read budget, and asked for as a full scan (ListFullScan) on a
+// library-extension store it is given the time and answers with exactly the
+// ledger a single read returns, every row, closed included. The same listing
+// as a plain List, or on any other store, keeps the read budget and fails as
+// before: the deadline is an explicit opt-in, not inferred from the shape.
 func TestLibraryExtensionWholeLedgerReadRunsPastTheReadBudget(t *testing.T) {
 	ledger := remoteScanLedger(7)
 	needs := 2 * nativeReadRetryBudget
@@ -76,7 +77,7 @@ func TestLibraryExtensionWholeLedgerReadRunsPastTheReadBudget(t *testing.T) {
 	var remoteLeft []time.Duration
 	remote := newNativeDoltStoreForTest(slowLedgerReader(ledger, needs, &remoteLeft))
 	remote.markLibraryExtensionStore()
-	got, err := remote.List(remoteScanCensusQuery)
+	got, err := ListFullScan(remote, remoteScanCensusQuery)
 	if err != nil {
 		t.Fatalf("the census of a library-extension store whose listing needs %s failed: %v (time left: %v)", needs, err, remoteLeft)
 	}
@@ -94,10 +95,14 @@ func TestLibraryExtensionWholeLedgerReadRunsPastTheReadBudget(t *testing.T) {
 		t.Fatalf("the census returned %v, want every row of the ledger %v", ids, want)
 	}
 
+	if _, err := remote.List(remoteScanCensusQuery); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the same listing of the same store as a plain List = %v, want the read budget's deadline: only a full scan asked for as one is given longer", err)
+	}
+
 	var localLeft []time.Duration
 	local := newNativeDoltStoreForTest(slowLedgerReader(ledger, needs, &localLeft))
-	if _, err := local.List(remoteScanCensusQuery); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("the same census of a store that is not a library extension = %v, want the read budget's deadline: only a remote store's whole-ledger read is given longer", err)
+	if _, err := ListFullScan(local, remoteScanCensusQuery); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the same census of a store that is not a library extension = %v, want the read budget's deadline: only a remote store's full scan is given longer", err)
 	}
 	for _, left := range localLeft {
 		if left > nativeReadRetryBudget {
@@ -106,30 +111,109 @@ func TestLibraryExtensionWholeLedgerReadRunsPastTheReadBudget(t *testing.T) {
 	}
 }
 
-// TestLibraryExtensionNarrowedReadsKeepTheReadBudget: only a whole-ledger
-// read is given longer. A filtered, limited, open-only or scan-less listing
-// of the same remote store keeps the read budget.
+// TestLibraryExtensionCacheFullScanRunsPastTheReadBudget is the cache's prime
+// and reconcile on a slow remote store: their one full scan of the active rows
+// (cacheFullScanQuery) needs more than the read budget, and on a
+// library-extension store it is given the time, so one prime completes where
+// three attempts used to be cut off at the budget and thrown away. Every open
+// row comes back and no closed one; any other store keeps the read budget.
+func TestLibraryExtensionCacheFullScanRunsPastTheReadBudget(t *testing.T) {
+	ledger := remoteScanLedger(9)
+	needs := 2 * nativeReadRetryBudget
+
+	var remoteLeft []time.Duration
+	remote := newNativeDoltStoreForTest(slowLedgerReader(ledger, needs, &remoteLeft))
+	remote.markLibraryExtensionStore()
+	got, err := ListFullScan(remote, cacheFullScanQuery())
+	if err != nil {
+		t.Fatalf("the cache's full scan of a library-extension store whose listing needs %s failed: %v (time left: %v)", needs, err, remoteLeft)
+	}
+	var ids, want []string
+	for _, b := range got {
+		ids = append(ids, b.ID)
+	}
+	for _, row := range ledger {
+		if row.Status != beadslib.StatusClosed {
+			want = append(want, row.ID)
+		}
+	}
+	slices.Sort(ids)
+	slices.Sort(want)
+	if !slices.Equal(ids, want) {
+		t.Fatalf("the cache's full scan returned %v, want every open row %v", ids, want)
+	}
+
+	var localLeft []time.Duration
+	local := newNativeDoltStoreForTest(slowLedgerReader(ledger, needs, &localLeft))
+	if _, err := ListFullScan(local, cacheFullScanQuery()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the same scan of a store that is not a library extension = %v, want the read budget's deadline", err)
+	}
+}
+
+// fullScanRecordingStore tells a full scan asked for as one (ListFullScan)
+// from a plain List of the same query.
+type fullScanRecordingStore struct {
+	*MemStore
+	full, plain atomic.Int32
+}
+
+func (s *fullScanRecordingStore) ListFullScan(q ListQuery) ([]Bead, error) {
+	s.full.Add(1)
+	return s.MemStore.List(q)
+}
+
+func (s *fullScanRecordingStore) List(q ListQuery) ([]Bead, error) {
+	if IsFullScan(q) {
+		s.plain.Add(1)
+	}
+	return s.MemStore.List(q)
+}
+
+// TestCachePrimeAndReconcileAskForAFullScan: the cache's prime and its
+// reconcile read their snapshot as a full scan asked for as one
+// (ListFullScan), so a remote backing gives them RemoteLedgerScanDeadline.
+func TestCachePrimeAndReconcileAskForAFullScan(t *testing.T) {
+	backing := &fullScanRecordingStore{MemStore: NewMemStore()}
+	cs := NewCachingStoreForTest(backing, nil)
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if got := backing.full.Load(); got != 1 {
+		t.Fatalf("Prime made %d full scan(s) asked for as one, want 1 (plain full-scan Lists: %d)", got, backing.plain.Load())
+	}
+	cs.ReconcileNowForTest()
+	if got := backing.full.Load(); got != 2 {
+		t.Fatalf("Prime and a reconcile made %d full scan(s) asked for as one, want 2 (plain full-scan Lists: %d)", got, backing.plain.Load())
+	}
+	if got := backing.plain.Load(); got != 0 {
+		t.Fatalf("the cache read its snapshot through %d plain List(s), want none", got)
+	}
+}
+
+// TestLibraryExtensionNarrowedReadsKeepTheReadBudget: only a full scan is
+// given longer, even asked for as one. A filtered, limited, parent-walking or
+// scan-less listing of the same remote store keeps the read budget.
 func TestLibraryExtensionNarrowedReadsKeepTheReadBudget(t *testing.T) {
 	cases := map[string]ListQuery{
-		"filtered":  {Status: "in_progress", IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
-		"limited":   {Limit: 1, IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
-		"open only": {TierMode: TierBoth, AllowScan: true, SkipLabels: true},
-		"labeled":   {Label: "gc:session", IncludeClosed: true},
+		"filtered":      {Status: "in_progress", IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
+		"limited":       {Limit: 1, IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
+		"labeled":       {Label: "gc:session", IncludeClosed: true},
+		"a parent walk": {ParentIDs: []string{"gc-1"}, IncludeClosed: true, TierMode: TierBoth, AllowScan: true},
 	}
 	for name, query := range cases {
 		t.Run(name, func(t *testing.T) {
 			var left []time.Duration
 			store := newNativeDoltStoreForTest(slowLedgerReader(remoteScanLedger(1), 0, &left))
 			store.markLibraryExtensionStore()
-			if _, err := store.List(query); err != nil {
-				t.Fatalf("List(%+v): %v", query, err)
+			if _, err := ListFullScan(store, query); err != nil {
+				t.Fatalf("ListFullScan(%+v): %v", query, err)
 			}
 			if len(left) == 0 {
 				t.Fatal("the listing never reached the reader")
 			}
 			for _, l := range left {
 				if l > nativeReadRetryBudget {
-					t.Fatalf("List(%+v) ran with %s left, past the %s read budget: only a whole-ledger read is given longer", query, l, nativeReadRetryBudget)
+					t.Fatalf("List(%+v) ran with %s left, past the %s read budget: only a full scan is given longer", query, l, nativeReadRetryBudget)
 				}
 			}
 		})
@@ -161,7 +245,7 @@ func TestLibraryExtensionWholeLedgerReadStillGivesUpOnAFailingStore(t *testing.T
 	started := time.Now()
 	done := make(chan error, 1)
 	go func() {
-		_, err := store.List(remoteScanCensusQuery)
+		_, err := ListFullScan(store, remoteScanCensusQuery)
 		done <- err
 	}()
 	var err error
@@ -191,8 +275,8 @@ func TestLibraryExtensionWholeLedgerReadStillGivesUpOnAFailingStore(t *testing.T
 	}
 }
 
-// TestIsWholeLedgerScan pins the shape NativeDoltStore.List gives longer.
-func TestIsWholeLedgerScan(t *testing.T) {
+// TestIsFullScan pins the shape NativeDoltStore.List gives longer.
+func TestIsFullScan(t *testing.T) {
 	cases := []struct {
 		name  string
 		query ListQuery
@@ -200,14 +284,15 @@ func TestIsWholeLedgerScan(t *testing.T) {
 	}{
 		{"the containment census", remoteScanCensusQuery, true},
 		{"the census on the issues tier", ListQuery{IncludeClosed: true, AllowScan: true}, true},
-		{"open rows only (a cache reconcile)", ListQuery{AllowScan: true, SkipLabels: true, TierMode: TierBoth}, false},
+		{"the cache's prime and reconcile (open rows)", cacheFullScanQuery(), true},
 		{"a limited read", ListQuery{Limit: 1, IncludeClosed: true, TierMode: TierBoth, AllowScan: true}, false},
 		{"a filtered read", ListQuery{Metadata: map[string]string{"k": "v"}, IncludeClosed: true, TierMode: TierBoth, AllowScan: true}, false},
+		{"a parent walk", ListQuery{ParentIDs: []string{"gc-1"}, IncludeClosed: true, TierMode: TierBoth, AllowScan: true}, false},
 		{"no scan allowed", ListQuery{IncludeClosed: true, TierMode: TierBoth}, false},
 	}
 	for _, tc := range cases {
-		if got := IsWholeLedgerScan(tc.query); got != tc.want {
-			t.Errorf("%s: IsWholeLedgerScan(%+v) = %v, want %v", tc.name, tc.query, got, tc.want)
+		if got := IsFullScan(tc.query); got != tc.want {
+			t.Errorf("%s: IsFullScan(%+v) = %v, want %v", tc.name, tc.query, got, tc.want)
 		}
 	}
 }

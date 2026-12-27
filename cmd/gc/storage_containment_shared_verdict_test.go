@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,23 +23,25 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 )
 
-// censusCountingStore counts the whole-ledger census reads a containment
-// check makes of the work store (readInfraSnapshotRows), and holds each one
-// until hold closes when hold is non-nil.
+// censusCountingStore counts the census reads a containment check makes of
+// the work store (readInfraSnapshotRows), and holds each one until hold
+// closes when hold is non-nil. It counts only a full scan asked for as one
+// (beads.ListFullScan), so every count in this file is also the proof that
+// the census asks for the remote full-scan deadline.
 type censusCountingStore struct {
 	beads.Store
 	censuses *atomic.Int32
 	hold     <-chan struct{}
 }
 
-func (s censusCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if beads.IsWholeLedgerScan(q) {
+func (s censusCountingStore) ListFullScan(q beads.ListQuery) ([]beads.Bead, error) {
+	if beads.IsFullScan(q) {
 		s.censuses.Add(1)
 		if s.hold != nil {
 			<-s.hold
 		}
 	}
-	return s.Store.List(q)
+	return s.List(q)
 }
 
 // countWorkStoreCensuses points the work-store seam at source behind a census
@@ -54,6 +55,26 @@ func countWorkStoreCensuses(t *testing.T, source beads.Store, hold <-chan struct
 	}
 	t.Cleanup(func() { openInfraMigrationSource = prev })
 	return censuses
+}
+
+// trustSharedVerdictBuild runs the test as a build whose classifier basis two
+// processes can share (classifierBuildIdentityTrusted): an untagged make
+// build of a clean commit. The test binary itself carries no commit stamp,
+// so without this the shared path is skipped, as it is for any build whose
+// basis carries a per-process nonce.
+func trustSharedVerdictBuild(t *testing.T) {
+	t.Helper()
+	setGCBuildIdentity(t, "dev", "c91f5744a2", "(devel)")
+	if !classifierBuildIdentityTrusted() {
+		t.Fatal("fixture: the build identity is not trusted, so no verdict could be shared")
+	}
+}
+
+// sharedVerdictCity is convergedInfraCity under a trusted build identity.
+func sharedVerdictCity(t *testing.T) (cityPath string, cfg *config.City, source beads.Store, target infraBindingTarget) {
+	t.Helper()
+	trustSharedVerdictBuild(t)
+	return convergedInfraCity(t)
 }
 
 // oneShotContainmentCheck is the CLI funnel's own call shape: a leased
@@ -103,7 +124,7 @@ func concurrentOneShotChecks(t *testing.T, cityPath string, cfg *config.City, so
 
 	reached := make(chan struct{}, checks)
 	prevLock := acquireContainmentVerdictLock
-	acquireContainmentVerdictLock = func(target infraBindingTarget, wait time.Duration) (func(), bool) {
+	acquireContainmentVerdictLock = func(target infraBindingTarget, wait time.Duration) (func(), containmentVerdictLockOutcome) {
 		reached <- struct{}{}
 		return prevLock(target, wait)
 	}
@@ -143,7 +164,7 @@ func concurrentOneShotChecks(t *testing.T, cityPath string, cfg *config.City, so
 // lock, take it in turn, and accept the verdict it left instead of reading
 // the ledger again. Without the lock every one of them would read it.
 func TestConcurrentOneShotChecksRunOneFullCensus(t *testing.T) {
-	cityPath, cfg, source, target := convergedInfraCity(t)
+	cityPath, cfg, source, target := sharedVerdictCity(t)
 	const checks = 12
 	if got := concurrentOneShotChecks(t, cityPath, cfg, source, checks); got != 1 {
 		t.Fatalf("%d concurrent one-shot checks read the work store's whole ledger %d times, want once between them", checks, got)
@@ -153,50 +174,100 @@ func TestConcurrentOneShotChecksRunOneFullCensus(t *testing.T) {
 	}
 }
 
-// TestOneShotWaitersOutlastASlowRemoteHolder: on a remote work store the
-// holder's census may legitimately run to the whole-ledger deadline, far past
-// the local wait. Waiters there wait as long as that census may take, not the
-// local bound, so a slow remote store never sends them all to censuses of
-// their own at once. Here the local wait is a nanosecond: a waiter that
-// applied it to the remote store would run its own census straight away, and
-// the checks would read the ledger many times.
-func TestOneShotWaitersOutlastASlowRemoteHolder(t *testing.T) {
-	cityPath, cfg, source, _ := convergedInfraCity(t)
-	prevRemote := workStoreReadsRemotely
-	workStoreReadsRemotely = func(string) bool { return true }
-	t.Cleanup(func() { workStoreReadsRemotely = prevRemote })
-	prevLocal, prevRemoteWait := containmentVerdictLockWait, containmentVerdictRemoteLockWait
-	containmentVerdictLockWait, containmentVerdictRemoteLockWait = time.Nanosecond, time.Minute
-	t.Cleanup(func() { containmentVerdictLockWait, containmentVerdictRemoteLockWait = prevLocal, prevRemoteWait })
+// TestOneShotWaitersRefuseTransientlyBehindASlowHolder: a one-shot that waits
+// out containmentVerdictLockWait behind another one-shot's census — a census
+// of a slow remote store may run for minutes — gets a transient refusal naming
+// the check in progress, at once, instead of a census of its own beside the
+// holder's or a block that outlasts its hook. The holder's census is the only
+// one; it still serves the converged city, and the next one-shot accepts the
+// verdict it left.
+func TestOneShotWaitersRefuseTransientlyBehindASlowHolder(t *testing.T) {
+	cityPath, cfg, source, target := sharedVerdictCity(t)
+	hold := make(chan struct{})
+	var release sync.Once
+	releaseHold := func() { release.Do(func() { close(hold) }) }
+	t.Cleanup(releaseHold)
+	censuses := countWorkStoreCensuses(t, source, hold)
+	prevWait := containmentVerdictLockWait
+	containmentVerdictLockWait = 50 * time.Millisecond
+	t.Cleanup(func() { containmentVerdictLockWait = prevWait })
 
-	const checks = 8
-	if got := concurrentOneShotChecks(t, cityPath, cfg, source, checks); got != 1 {
-		t.Fatalf("%d one-shot checks behind a remote holder slower than the local wait read the ledger %d times, want once between them", checks, got)
+	holder := make(chan infraMigrationReport, 1)
+	go func() { holder <- oneShotContainmentCheck(cityPath, cfg) }()
+	awaitCond(t, func() bool { return censuses.Load() == 1 }, "the holder's census starting")
+
+	const waiters = 4
+	for i := range waiters {
+		var log bytes.Buffer
+		report := checkInfraClassConvergenceWith(cityPath, cfg, "gc", &log, storageBootGateOpts{lease: true})
+		if report.Outcome != infraMigrationUncheckable || !report.Transient {
+			t.Fatalf("waiter %d behind a census past the wait = %s (transient %v), want a transient refusal", i, report.Outcome, report.Transient)
+		}
+		for _, want := range []string{"in progress", target.Binding, "retry shortly"} {
+			if report.Fault == nil || !strings.Contains(report.Fault.Error(), want) {
+				t.Fatalf("waiter %d's refusal %v does not say %q", i, report.Fault, want)
+			}
+		}
+	}
+	if got := censuses.Load(); got != 1 {
+		t.Fatalf("%d waiters behind a slow holder made %d census(es) in all, want only the holder's", waiters, got)
+	}
+
+	releaseHold()
+	mustServeConverged(t, "the holder", <-holder)
+	mustServeConverged(t, "a one-shot after the holder finished", oneShotContainmentCheck(cityPath, cfg))
+	if got := censuses.Load(); got != 1 {
+		t.Fatalf("the one-shot after the holder read the ledger again (%d censuses in all), want it to accept the holder's verdict", got)
 	}
 }
 
-// TestContainmentVerdictLockWaitCoversTheHoldersDeadline pins the bounds
-// themselves: a waiter never gives up on a holder still inside its own
-// work-store read deadline, on either kind of work store.
-func TestContainmentVerdictLockWaitCoversTheHoldersDeadline(t *testing.T) {
-	if containmentVerdictRemoteLockWait <= beads.RemoteLedgerScanDeadline {
-		t.Fatalf("the remote lock wait %s does not outlast the remote census deadline %s", containmentVerdictRemoteLockWait, beads.RemoteLedgerScanDeadline)
+// TestUntrustedBuildsDoNotShare: a build whose classifier basis carries a
+// per-process nonce (no trusted commit stamp) can never match another
+// process's verdict, so it does not share at all — no lock, no verdict file,
+// no waiting on another process's census — and every one-shot runs its own
+// full check, exactly as before.
+func TestUntrustedBuildsDoNotShare(t *testing.T) {
+	cityPath, cfg, source, target := convergedInfraCity(t)
+	setGCBuildIdentity(t, "dev", "", "(devel)")
+	if classifierBuildIdentityTrusted() {
+		t.Fatal("fixture: a build with no commit stamp reads as trusted")
 	}
-	if containmentVerdictLockWait <= 90*time.Second {
-		t.Fatalf("the local lock wait %s does not outlast the native read budget", containmentVerdictLockWait)
+	censuses := countWorkStoreCensuses(t, source, nil)
+	mustServeConverged(t, "the first one-shot check", oneShotContainmentCheck(cityPath, cfg))
+	mustServeConverged(t, "the second one-shot check", oneShotContainmentCheck(cityPath, cfg))
+	if got := censuses.Load(); got != 2 {
+		t.Fatalf("an untrusted build's two one-shot checks read the ledger %d times, want two full censuses", got)
 	}
-	city := t.TempDir()
-	if got := containmentVerdictLockWaitFor(city); got != containmentVerdictLockWait {
-		t.Fatalf("a city with no work-store metadata waits %s, want the local wait %s", got, containmentVerdictLockWait)
+	for _, path := range []string{containmentVerdictPath(target), containmentVerdictLockPath(target)} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("an untrusted build left %s behind (err %v)", path, err)
+		}
 	}
-	if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o755); err != nil {
-		t.Fatal(err)
+}
+
+// TestSharedVerdictTakenAtIsTheChecksStart pins taken_at, which the verdict's
+// age is measured from, to the start of the check that produced it: before
+// its work-store read, never at the write after it, so a slow census cannot
+// make its verdict look younger than it is.
+func TestSharedVerdictTakenAtIsTheChecksStart(t *testing.T) {
+	cityPath, cfg, source, target := sharedVerdictCity(t)
+	var censusStarted time.Time
+	prev := openInfraMigrationSource
+	openInfraMigrationSource = func(string) (beads.Store, error) {
+		return &sideEffectOnFirstListStore{Store: source, before: func() { censusStarted = time.Now() }}, nil
 	}
-	if err := os.WriteFile(scopeMetadataJSONPath(city), []byte(`{"backend":"http"}`), 0o644); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { openInfraMigrationSource = prev })
+
+	mustServeConverged(t, "the one-shot check", oneShotContainmentCheck(cityPath, cfg))
+	verdict, ok := readContainmentVerdict(target)
+	if !ok {
+		t.Fatal("the one-shot check left no shared verdict")
 	}
-	if got := containmentVerdictLockWaitFor(city); got != containmentVerdictRemoteLockWait {
-		t.Fatalf("a city on an http work store waits %s, want the remote wait %s", got, containmentVerdictRemoteLockWait)
+	if censusStarted.IsZero() {
+		t.Fatal("fixture: the check never read the work store")
+	}
+	if verdict.TakenAt.After(censusStarted) {
+		t.Fatalf("the verdict's taken_at %s is after its census started at %s: the age would be measured from the write, not the check's start", verdict.TakenAt, censusStarted)
 	}
 }
 
@@ -300,7 +371,7 @@ func TestSharedVerdictDistrustSendsTheCallerToTheFullCheck(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cityPath, cfg, source, target := convergedInfraCity(t)
+			cityPath, cfg, source, target := sharedVerdictCity(t)
 			censuses := countWorkStoreCensuses(t, source, nil)
 			mustServeConverged(t, "the first one-shot check", oneShotContainmentCheck(cityPath, cfg))
 			mustServeConverged(t, "the second one-shot check", oneShotContainmentCheck(cityPath, cfg))
@@ -354,7 +425,7 @@ func TestANewerLeaseAboutTheSameStateSupersedesTheSharedVerdict(t *testing.T) {
 		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cityPath, cfg, source, target := convergedInfraCity(t)
+			cityPath, cfg, source, target := sharedVerdictCity(t)
 			recheck := &strandRecheck{cityPath: cityPath, target: target, stderr: io.Discard, logPrefix: "gc start", routes: &storageRoutes{target: target}}
 			recheck.tick()
 			base := recheck.routes.lease.Load()
@@ -387,7 +458,7 @@ func TestANewerLeaseAboutTheSameStateSupersedesTheSharedVerdict(t *testing.T) {
 // runs, in full, and serves the converged city.
 func TestSharedVerdictFailuresNeverFailTheCommand(t *testing.T) {
 	t.Run("the lock file cannot be opened", func(t *testing.T) {
-		cityPath, cfg, source, target := convergedInfraCity(t)
+		cityPath, cfg, source, target := sharedVerdictCity(t)
 		censuses := countWorkStoreCensuses(t, source, nil)
 		if err := os.MkdirAll(containmentVerdictLockPath(target), 0o755); err != nil {
 			t.Fatal(err)
@@ -396,25 +467,37 @@ func TestSharedVerdictFailuresNeverFailTheCommand(t *testing.T) {
 		if got := censuses.Load(); got != 1 {
 			t.Fatalf("a one-shot check that could not take the lock read the ledger %d times, want its own full census", got)
 		}
+		// Only a lock holder writes the verdict, so a check that ran without
+		// the lock can never overwrite a holder's newer one.
+		if _, err := os.Stat(containmentVerdictPath(target)); !os.IsNotExist(err) {
+			t.Fatalf("a one-shot check that ran without the lock left a shared verdict (err %v)", err)
+		}
 	})
 	t.Run("another one-shot holds the lock past the wait", func(t *testing.T) {
-		cityPath, cfg, source, target := convergedInfraCity(t)
+		// Not a failure of the sharing but the census it exists to protect,
+		// still running: the waiter refuses transiently, without a census of
+		// its own (TestOneShotWaitersRefuseTransientlyBehindASlowHolder), and
+		// the refusal is never memoized.
+		cityPath, cfg, source, target := sharedVerdictCity(t)
 		censuses := countWorkStoreCensuses(t, source, nil)
-		held, ok := lockContainmentVerdict(target, time.Second)
-		if !ok {
+		held, outcome := lockContainmentVerdict(target, time.Second)
+		if outcome != containmentVerdictLocked {
 			t.Fatal("fixture: could not take the verdict lock")
 		}
 		defer held()
 		prevWait := containmentVerdictLockWait
 		containmentVerdictLockWait = 50 * time.Millisecond
 		t.Cleanup(func() { containmentVerdictLockWait = prevWait })
-		mustServeConverged(t, "a one-shot check behind a lock held past the wait", oneShotContainmentCheck(cityPath, cfg))
-		if got := censuses.Load(); got != 1 {
-			t.Fatalf("a one-shot check that timed out on the lock read the ledger %d times, want its own full census", got)
+		report := oneShotContainmentCheck(cityPath, cfg)
+		if report.Outcome != infraMigrationUncheckable || !report.Transient {
+			t.Fatalf("a one-shot behind a lock held past the wait = %s (transient %v), want a transient refusal", report.Outcome, report.Transient)
+		}
+		if got := censuses.Load(); got != 0 {
+			t.Fatalf("a one-shot behind a lock held past the wait read the ledger %d times, want none", got)
 		}
 	})
 	t.Run("the verdict can be neither written nor read", func(t *testing.T) {
-		cityPath, cfg, source, target := convergedInfraCity(t)
+		cityPath, cfg, source, target := sharedVerdictCity(t)
 		censuses := countWorkStoreCensuses(t, source, nil)
 		if err := os.MkdirAll(containmentVerdictPath(target), 0o755); err != nil {
 			t.Fatal(err)
@@ -434,7 +517,7 @@ func TestSharedVerdictFailuresNeverFailTheCommand(t *testing.T) {
 // lease); an uncheckable report leaves it alone (a check that could not run
 // says nothing new, as a transient recheck failure keeps the lease).
 func TestRecordSharedContainmentVerdictFollowsTheLeasesRules(t *testing.T) {
-	cityPath, _, _, target := convergedInfraCity(t)
+	cityPath, _, _, target := sharedVerdictCity(t)
 	serving := confirmInfraContainment(cityPath, target, "gc", io.Discard)
 	mustServeConverged(t, "the fixture's own check", serving)
 
@@ -490,7 +573,7 @@ func TestRecordSharedContainmentVerdictFollowsTheLeasesRules(t *testing.T) {
 func TestKillSwitchTurnsTheSharedVerdictOff(t *testing.T) {
 	resetContainmentLeaseKillSwitchForTest(t)
 	t.Setenv(containmentLeaseKillSwitchEnv, "off")
-	cityPath, cfg, source, target := convergedInfraCity(t)
+	cityPath, cfg, source, target := sharedVerdictCity(t)
 	censuses := countWorkStoreCensuses(t, source, nil)
 	mustServeConverged(t, "the first one-shot check", oneShotContainmentCheck(cityPath, cfg))
 	mustServeConverged(t, "the second one-shot check", oneShotContainmentCheck(cityPath, cfg))
@@ -508,7 +591,7 @@ func TestKillSwitchTurnsTheSharedVerdictOff(t *testing.T) {
 // and the operator commands run their own full check and never read or leave
 // a shared verdict; only the CLI funnel's leased re-check does.
 func TestOnlyTheOneShotFunnelSharesAVerdict(t *testing.T) {
-	cityPath, cfg, source, target := convergedInfraCity(t)
+	cityPath, cfg, source, target := sharedVerdictCity(t)
 	routes, err := storageBootGate(cityPath, cfg, "gc start", nil, io.Discard)
 	if err != nil {
 		t.Fatalf("the converged city refused: %v", err)
@@ -526,9 +609,9 @@ func TestOnlyTheOneShotFunnelSharesAVerdict(t *testing.T) {
 	if _, ok := readContainmentVerdict(target); !ok {
 		t.Fatal("the funnel's one-shot check left no shared verdict")
 	}
-	// censusCountingStore counts only whole-ledger reads
-	// (beads.IsWholeLedgerScan), so this is also the proof that the census is
-	// one: the read a library-extension store gives the whole-ledger deadline.
+	// censusCountingStore counts only a full scan asked for as one
+	// (beads.ListFullScan), so this is also the proof that the census asks
+	// for the remote full-scan deadline.
 	if got := censuses.Load(); got != 1 {
 		t.Fatalf("the funnel's one-shot check made %d whole-ledger read(s) of the work store, want its census to be exactly one", got)
 	}
@@ -549,7 +632,7 @@ func TestOnlyTheOneShotFunnelSharesAVerdict(t *testing.T) {
 // shares its verdict like a converged one, ids and all, so a one-shot behind
 // it warns exactly as one that ran the census would.
 func TestSharedVerdictCarriesADegradedVerdict(t *testing.T) {
-	cityPath, cfg, source, target := convergedInfraCity(t)
+	cityPath, cfg, source, target := sharedVerdictCity(t)
 	stray := mustCreateInfraBead(t, source, beads.Bead{Title: "finding", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "gc-1"}})
 	censuses := countWorkStoreCensuses(t, source, nil)
 

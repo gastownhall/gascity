@@ -2502,8 +2502,13 @@ func infraRowIDs(rows map[string]beads.Bead) map[string]bool {
 // readInfraSnapshotRows is readInfraSnapshotAt, also returning every row the
 // work store holds, infrastructure or not, by id, from the same list: the
 // cross-boundary plan judges the work rows an edge joins by their status.
+//
+// The list is a full scan, and asked for as one (beads.ListFullScan): on a
+// remote work store it runs to beads.RemoteLedgerScanDeadline rather than the
+// read budget, so a census of a slow store finishes instead of failing at
+// 90s with nothing wrong (the read budget still bounds its retries).
 func readInfraSnapshotRows(source infraRowLister, gen coordclass.Generation) ([]beads.Bead, map[string]beads.Bead, error) {
-	rows, err := source.List(beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth, AllowScan: true})
+	rows, err := beads.ListFullScan(source, beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth, AllowScan: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing work store: %w", err)
 	}

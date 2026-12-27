@@ -19,20 +19,33 @@ package main
 //     binding's convergence marker, and accepts it only under the lease's own
 //     discipline (acceptContainmentLease against this process's own basis
 //     capture, its age measured here);
-//  2. otherwise takes the binding's verdict lock, a kernel file lock, for at
-//     most containmentVerdictLockWait, and once it holds the lock reads the
-//     verdict again: the holder it waited for has usually just written one;
-//  3. otherwise runs the full check, as before, and leaves what it found for
-//     the next process.
+//  2. otherwise takes the binding's verdict lock, a kernel file lock, and once
+//     it holds the lock reads the verdict again: the holder it waited for has
+//     usually just written one;
+//  3. otherwise, holding the lock, runs the full check, as before, and leaves
+//     what it found for the next process.
 //
 // So among one-shots at most one full check runs per binding at a time, and
 // about one per freshness window.
 //
-// Nothing here decides a refusal, and nothing here can fail a command. A
-// verdict is accepted only when it is serving or degraded-serving; anything
-// else, and every failure on the way — a lock that cannot be taken or is not
-// released in time, a verdict that will not read, parse or write — leaves the
-// caller running the full check exactly as it did before this file existed.
+// A one-shot waits for the lock at most containmentVerdictLockWait. A holder
+// still checking past that — a census of a slow remote store may run for
+// minutes — gets a transient refusal back, naming the check in progress,
+// rather than a census of the waiter's own beside it (a second concurrent
+// census of the store is what this file exists to prevent) or a block that
+// outlasts the hook that ran it. Agent hooks retry, and by then the holder's
+// verdict, or the controller's lease, usually answers. That transient refusal
+// is the only one this file produces; it is never memoized
+// (storageGateTransientFault).
+//
+// Nothing else here decides a refusal or fails a command. A verdict is
+// accepted only when it is serving or degraded-serving; anything else, and
+// every other failure on the way — a lock file that cannot be opened, a
+// verdict that will not read, parse or write — leaves the caller running the
+// full check exactly as it did before this file existed. A build whose
+// classifier basis carries a per-process nonce (classifierBuildIdentityTrusted
+// false: no verdict it writes can match another process's basis) does not
+// share at all: every one-shot runs its own full check, as before.
 //
 // The verdict is a file, which the lease deliberately is not (Option D in
 // storage_containment_lease.go: a file outlives the process that wrote it).
@@ -45,12 +58,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/platform/filelock"
@@ -71,39 +85,22 @@ const (
 	containmentVerdictLockName = "infra.containment-verdict.lock"
 )
 
-// containmentVerdictLockWait and containmentVerdictRemoteLockWait bound how
-// long a one-shot waits for another one-shot's full check before it runs its
-// own (containmentVerdictLockWaitFor). Each is the longest the holder's
-// work-store read may legitimately run, plus a minute for the rest of its
-// check: the native read budget (90s) on a local work store, and the
-// whole-ledger deadline (beads.RemoteLedgerScanDeadline) on a remote one,
-// whose census may run that long without anything being wrong. So a waiter
-// never gives up on a holder that is still within its own deadline — giving up
-// sooner would send every waiter to its own census exactly when the store is
-// slowest — and only a holder stopped or hung past it costs a waiter its own
-// full check, as before. Vars so a test can shorten them.
-var (
-	containmentVerdictLockWait       = 90*time.Second + time.Minute
-	containmentVerdictRemoteLockWait = beads.RemoteLedgerScanDeadline + time.Minute
-)
-
-// containmentVerdictLockWaitFor is how long a one-shot on cityPath waits for
-// the verdict lock: containmentVerdictRemoteLockWait when the city's work
-// store answers remotely (workStoreReadsRemotely), else
-// containmentVerdictLockWait.
-func containmentVerdictLockWaitFor(cityPath string) time.Duration {
-	if workStoreReadsRemotely(cityPath) {
-		return containmentVerdictRemoteLockWait
-	}
-	return containmentVerdictLockWait
-}
+// containmentVerdictLockWait bounds how long a one-shot waits for another
+// one-shot's full check. A local census takes seconds, so a waiter there
+// almost always finds the holder's verdict well inside it, as it would have
+// finished its own check. A remote census may run for minutes; a waiter there
+// gets a transient refusal once this passes, instead of blocking past the
+// hook that ran it. 45 seconds is under the minute agent hooks commonly allow
+// and far over a healthy local census. A var so a test can shorten it.
+var containmentVerdictLockWait = 45 * time.Second
 
 // workStoreReadsRemotely reports whether cityPath's work store is a remote
 // one — its .beads/metadata.json names a backend that answers every read
-// from a shared server (contract.BackendServesRemotely: http) — whose
-// census may run to the whole-ledger deadline. An unreadable metadata file
-// reads as local, which only shortens the wait. A var so a test can mark a
-// city remote without a server behind it.
+// from a shared server (contract.BackendServesRemotely: http) — whose census
+// may run to beads.RemoteLedgerScanDeadline, and whose controller recheck
+// therefore refreshes its lease ahead of the lapse (strandRecheck.remote).
+// An unreadable metadata file reads as local, which keeps today's cadence. A
+// var so a test can mark a city remote without a server behind it.
 var workStoreReadsRemotely = func(cityPath string) bool {
 	backend, _, err := contract.ReadMetadataBackend(fsys.OSFS{}, scopeMetadataJSONPath(cityPath))
 	return err == nil && contract.BackendServesRemotely(backend)
@@ -174,26 +171,48 @@ func containmentVerdictLockPath(target infraBindingTarget) string {
 // among one-shots. The kill switch (containmentLeaseDisabled) turns the
 // sharing off with the lease: every caller then runs its own full check.
 func sharedContainmentReport(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, lease containmentLeaseAnswer) infraMigrationReport {
-	if containmentLeaseDisabled() {
+	if containmentLeaseDisabled() || !classifierBuildIdentityTrusted() {
 		return confirmInfraContainment(cityPath, target, logPrefix, stderr)
 	}
 	if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
 		return report
 	}
-	if release, locked := acquireContainmentVerdictLock(target, containmentVerdictLockWaitFor(cityPath)); locked {
+	release, outcome := acquireContainmentVerdictLock(target, containmentVerdictLockWait)
+	switch outcome {
+	case containmentVerdictLocked:
 		defer release()
 		if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
 			return report
 		}
-	} else if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
-		// No lock — one this process cannot take, or a holder still at it past
-		// the wait — but the verdict may have landed meanwhile.
+		takenAt := time.Now()
+		report := confirmInfraContainment(cityPath, target, logPrefix, stderr)
+		recordSharedContainmentVerdict(target, report, takenAt, time.Since(takenAt))
 		return report
+	case containmentVerdictBusy:
+		// Another one-shot is still checking past the wait. Its verdict may
+		// have landed meanwhile; otherwise this refuses for now rather than
+		// census the store beside it.
+		if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
+			return report
+		}
+		return containmentCheckInProgressReport(target, logPrefix, stderr)
+	default:
+		// A lock this process cannot take at all costs only the sharing: the
+		// full check runs, as it did before, and leaves nothing behind, since
+		// only a lock holder writes the verdict.
+		return confirmInfraContainment(cityPath, target, logPrefix, stderr)
 	}
-	takenAt := time.Now()
-	report := confirmInfraContainment(cityPath, target, logPrefix, stderr)
-	recordSharedContainmentVerdict(target, report, takenAt, time.Since(takenAt))
-	return report
+}
+
+// containmentCheckInProgressReport is the transient refusal a one-shot gets
+// when another one-shot has held target's verdict lock past
+// containmentVerdictLockWait: the check is in progress, nothing is wrong with
+// the city as far as anything here knows, and a retry shortly finds the
+// holder's verdict or the controller's lease.
+func containmentCheckInProgressReport(target infraBindingTarget, logPrefix string, stderr io.Writer) infraMigrationReport {
+	fault := fmt.Errorf("a storage containment check of binding %q is already in progress in another gc process and did not finish within %s; retry shortly", target.Binding, containmentVerdictLockWait)
+	fmt.Fprintf(stderr, "%s: %v\n", logPrefix, fault) //nolint:errcheck // best-effort stderr
+	return infraMigrationReport{Outcome: infraMigrationUncheckable, Fault: fault, Transient: true}
 }
 
 // acceptSharedContainmentVerdict reads target's shared verdict and accepts
@@ -282,35 +301,56 @@ func recordSharedContainmentVerdict(target infraBindingTarget, report infraMigra
 	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o600)
 }
 
+// containmentVerdictLockOutcome is how an attempt on the verdict lock ended.
+type containmentVerdictLockOutcome int
+
+const (
+	// containmentVerdictLocked: this process holds the lock.
+	containmentVerdictLocked containmentVerdictLockOutcome = iota
+	// containmentVerdictBusy: another process held it for the whole wait.
+	containmentVerdictBusy
+	// containmentVerdictUnavailable: the lock could not be taken at all — a
+	// lock file that cannot be opened or a lock call that failed.
+	containmentVerdictUnavailable
+)
+
 // acquireContainmentVerdictLock is lockContainmentVerdict behind a seam, so a
 // test can tell when every concurrent one-shot has reached the lock.
 var acquireContainmentVerdictLock = lockContainmentVerdict
 
 // lockContainmentVerdict takes target's verdict lock, waiting at most wait,
-// and returns its release. ok is false when it could not: a binding root it
-// cannot create the lock file in, a lock that failed, or another one-shot
-// still holding it when the wait ran out.
-func lockContainmentVerdict(target infraBindingTarget, wait time.Duration) (release func(), ok bool) {
+// and returns its release when it holds it (containmentVerdictLocked).
+// containmentVerdictBusy is another one-shot still holding it when the wait
+// ran out; containmentVerdictUnavailable is a lock that cannot be taken at
+// all: a binding root it cannot create the lock file in, or a lock call that
+// failed.
+func lockContainmentVerdict(target infraBindingTarget, wait time.Duration) (release func(), outcome containmentVerdictLockOutcome) {
 	path := containmentVerdictLockPath(target)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, false
+		return nil, containmentVerdictUnavailable
 	}
-	// A wait that is not positive is one attempt, never filelock's blocking
-	// wait, which a zero Timeout would otherwise ask for.
-	lock, err := filelock.Acquire(f, filelock.Options{
-		Mode:        filelock.Exclusive,
-		NonBlocking: wait <= 0,
-		Timeout:     max(wait, 0),
-		RetryEvery:  containmentVerdictLockPoll,
-		Label:       path,
-	})
-	if err != nil {
-		_ = f.Close()
-		return nil, false
+	// Polled non-blocking, so contention (filelock.ErrBusy) is told apart
+	// from a lock call that failed, and a wait that is not positive is a
+	// single attempt rather than filelock's unbounded blocking wait.
+	deadline := time.Now().Add(wait)
+	for {
+		lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+		if err == nil {
+			return func() {
+				_ = lock.Release()
+				_ = f.Close()
+			}, containmentVerdictLocked
+		}
+		if !errors.Is(err, filelock.ErrBusy) {
+			_ = f.Close()
+			return nil, containmentVerdictUnavailable
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = f.Close()
+			return nil, containmentVerdictBusy
+		}
+		time.Sleep(min(containmentVerdictLockPoll, remaining))
 	}
-	return func() {
-		_ = lock.Release()
-		_ = f.Close()
-	}, true
 }

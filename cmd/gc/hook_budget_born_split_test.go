@@ -265,6 +265,7 @@ func TestHookBudgetBornSplitSharedVerdict(t *testing.T) {
 	}
 	for _, sc := range bornSplitHookBudgetScenarios {
 		t.Run(sc.name, func(t *testing.T) {
+			trustSharedVerdictBuild(t)
 			f := newBornSplitHookBudgetFixture(t)
 			first := recordHookCommand(t, func(stdout, stderr io.Writer) int { return sc.run(t, f, stdout, stderr) })
 			if first.code != 0 {
