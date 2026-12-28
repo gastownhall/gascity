@@ -14944,12 +14944,12 @@ func TestOrphanSweepPassesIDsAfterDoubleDash(t *testing.T) {
 		name string
 		id   string
 	}{
-		{"long flag with a path value", "--db=/tmp/x"},
-		{"short flag joined to a path", "-C/tmp/x"},
-		{"bare short flag", "-C"},
-		{"bare long flag", "--global"},
-		{"long scope flag with a value", "--scope=x"},
-		{"long remote flag with a value", "--remote=x"},
+		{"long flag with a path value", "--a=b/c"},
+		{"short flag joined to a path", "-a/b"},
+		{"bare short flag", "-a"},
+		{"short flag cluster", "-ab"},
+		{"bare long flag", "--a"},
+		{"long flag with a value", "--a=b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			argvLog := filepath.Join(t.TempDir(), "argv.log")

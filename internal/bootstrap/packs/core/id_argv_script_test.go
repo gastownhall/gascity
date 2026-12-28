@@ -10,9 +10,9 @@ import (
 	"testing"
 )
 
-// flagShapedIDs are ids that bd would read as one of its root flags if they
-// arrived before --.
-var flagShapedIDs = []string{"--db=/tmp/x", "-C/tmp/x", "-C", "--global", "--scope=x", "--remote=x"}
+// flagShapedIDs are ids that bd would read as a flag if they arrived before
+// --: short and long, bare, clustered, with a value and with a '/'.
+var flagShapedIDs = []string{"-a", "-ab", "-a/b", "--a", "--a=b", "--a=b/c"}
 
 // argvRecordingGC writes a fake gc that records each call's argv one
 // argument per line (a call starts with a "\x1e" line) and answers as body

@@ -483,8 +483,8 @@ func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
 				{"show", "--json", "--", "--global"},
 				{"list"},
 			} {
-				// A split city refuses a -led id after -- (MF7:
-				// TestBdSplitRefusesDashOperands); a single-store city
+				// A split city refuses a -led id after --
+				// (TestBdSplitRefusesDashOperands); a single-store city
 				// forwards it to bd as a literal.
 				if split && slices.Contains(argv, "--") {
 					continue
@@ -526,7 +526,7 @@ func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
 	}
 }
 
-// TestBdSplitRefusesDashOperands (MF7): on a split city an operand in a
+// TestBdSplitRefusesDashOperands: on a split city an operand in a
 // bead-id position that starts with - (it can only arrive after --) or // is
 // refused before any judge reads it, with or without an inventory; a
 // single-store city forwards it to bd after -- as a literal.

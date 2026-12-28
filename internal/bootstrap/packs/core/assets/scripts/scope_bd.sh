@@ -211,7 +211,7 @@ scope_bd_each_chunk() {
         [ -n "$id" ] || continue
         case "$id" in
             -* | */* | *@*)
-                printf 'scope_bd_each_chunk: skipping %s: not a bead id\n' "$id" >&2
+                printf 'scope_bd_each_chunk: skipping %q: not a bead id\n' "$id" >&2
                 SCOPE_CHUNK_FAILED=$((SCOPE_CHUNK_FAILED + 1))
                 SCOPE_CHUNK_FAILED_IDS="${SCOPE_CHUNK_FAILED_IDS:+$SCOPE_CHUNK_FAILED_IDS }$id"
                 SCOPE_CHUNK_ERRORS="${SCOPE_CHUNK_ERRORS}$id: not a bead id

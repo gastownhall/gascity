@@ -199,7 +199,7 @@ func TestGcBdRefusesOtherServiceSelectorsOnEveryCity(t *testing.T) {
 	}
 }
 
-// TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity (MF8): an id-valued flag
+// TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity: an id-valued flag
 // whose value or --deps entry is not a bead id is refused on a single-store
 // and a split city with no bd exec, before a judge reads it.
 func TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity(t *testing.T) {

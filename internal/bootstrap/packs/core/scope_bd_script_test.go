@@ -130,3 +130,26 @@ func TestScopeBdEachChunkCountsAppliedIDsUnderPipefail(t *testing.T) {
 		t.Errorf("counts = %.200q, want %q", counts, want)
 	}
 }
+
+// TestScopeBdEachChunkRecordsWhyItSkipped: each skipped id's reason is in
+// SCOPE_CHUNK_ERRORS, which the reaper's anomaly reports, as well as on
+// stderr.
+func TestScopeBdEachChunkRecordsWhyItSkipped(t *testing.T) {
+	binDir, _ := fakeGCBin(t, echoAppliedGC)
+	errorsFile := filepath.Join(t.TempDir(), "errors")
+	prelude := `trap 'printf "%s" "$SCOPE_CHUNK_ERRORS" > "` + errorsFile + `"' EXIT`
+	runScopeBdEachChunk(t, binDir, t.TempDir(), prelude, []string{"gc-1", "a/b", "-a", "gc-2"},
+		"5", "close", "--reason", "r")
+	data, err := os.ReadFile(errorsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a/b", "-a"} {
+		if want := id + ": not a bead id\n"; !strings.Contains(string(data), want) {
+			t.Errorf("SCOPE_CHUNK_ERRORS = %q, want it to carry %q", data, want)
+		}
+	}
+	if strings.Contains(string(data), "gc-1") || strings.Contains(string(data), "gc-2") {
+		t.Errorf("SCOPE_CHUNK_ERRORS = %q names an applied id", data)
+	}
+}

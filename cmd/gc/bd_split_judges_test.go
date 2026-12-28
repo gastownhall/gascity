@@ -539,7 +539,7 @@ func TestBdWispGCDefaultAgeMeetsTheFloor(t *testing.T) {
 
 // splitJudgeNonLocalIDs are ids that bd would not read as a plain local bead
 // id if passed positionally.
-var splitJudgeNonLocalIDs = []string{"-C/tmp/x", "--db=/tmp/x", "--global", "a/b", "x@y"}
+var splitJudgeNonLocalIDs = []string{"-a/b", "--a=b/c", "--a", "-ab", "a/b", "a@b"}
 
 // TestSplitJudgeReadsNeverPassANonLocalID: the judges' own bd reads put ids
 // after --, and an id that is not a plain local bead id is refused before bd
