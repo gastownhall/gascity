@@ -1668,9 +1668,7 @@ func splitBdIDSelectors(op string, ids []string) ([]string, error) {
 // withBdIDs appends ids to a bd argv after "--", so bd reads each as an
 // operand, never a flag. Every flag must already be in args.
 func withBdIDs(args []string, ids ...string) []string {
-	out := make([]string, 0, len(args)+1+len(ids))
-	out = append(out, args...)
-	out = append(out, "--")
+	out := append(slices.Clone(args), "--")
 	return append(out, ids...)
 }
 
