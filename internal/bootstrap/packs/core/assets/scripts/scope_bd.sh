@@ -139,14 +139,18 @@ scope_resolve_db() {
 # scope_bd_each_chunk <chunk-size> <ids-file> <verb> [flags...] runs
 # `bd <verb> [flags...] --json -- <ids...>` once per chunk of ids read from
 # <ids-file> (one id per line). The ids follow --, so each is read as a bead
-# id and never as a flag or a gc scope flag; callers pass flags only. bd's multi-id verbs (close, update) report
-# per-id failures on stderr and may still exit 0, so success is counted from
-# the ids bd returns in its --json array, not from the exit status.
-# SCOPE_CHUNK_OK / SCOPE_CHUNK_FAILED count ids bd did / did not apply the
-# verb to; SCOPE_CHUNK_FAILED_IDS and SCOPE_CHUNK_ERRORS carry the failed ids
-# and bd's diagnostics. When SCOPE_DEADLINE (epoch seconds) is set and has
-# passed, no further chunk is issued and the ids left over are counted in
-# SCOPE_CHUNK_DEFERRED.
+# id and never as a flag or a gc scope flag; callers pass flags only. An id
+# that is not a bead id (one holding '/' or '@', or starting with '-'; bd does
+# not read it back as one, and gc bd can refuse the whole call over it) is
+# left out of every chunk with a one-line note on stderr and counted as
+# failed, so the rest of its chunk still runs. bd's multi-id verbs
+# (close, update) report per-id failures on stderr and may still exit 0, so
+# success is counted from the ids bd returns in its --json array, not from the
+# exit status. SCOPE_CHUNK_OK / SCOPE_CHUNK_FAILED count ids bd did / did not
+# apply the verb to; SCOPE_CHUNK_FAILED_IDS and SCOPE_CHUNK_ERRORS carry the
+# failed ids and the diagnostics. When SCOPE_DEADLINE (epoch seconds) is set
+# and has passed, no further chunk is issued and the ids left over are counted
+# in SCOPE_CHUNK_DEFERRED.
 SCOPE_DEADLINE="${SCOPE_DEADLINE:-}"
 SCOPE_CHUNK_DEFERRED=0
 SCOPE_CHUNK_OK=0
@@ -184,7 +188,10 @@ scope_bd_each_chunk() {
         applied=$(printf '%s' "$out" | jq -r 'if type == "array" then .[].id // empty elif type == "object" then .id // empty else empty end' 2>/dev/null || true)
         missing=""
         for id in "${chunk[@]}"; do
-            if printf '%s\n' "$applied" | grep -qxF -- "$id"; then
+            # A here-string, not a pipe: grep -q exits at its first match, and
+            # under a caller's pipefail a printf still writing to it would fail
+            # the pipeline with SIGPIPE and count an applied id as failed.
+            if grep -qxF -- "$id" <<<"$applied"; then
                 SCOPE_CHUNK_OK=$((SCOPE_CHUNK_OK + 1))
             else
                 SCOPE_CHUNK_FAILED=$((SCOPE_CHUNK_FAILED + 1))
@@ -202,6 +209,16 @@ scope_bd_each_chunk() {
     while IFS= read -r id; do
         id="${id%$'\r'}"
         [ -n "$id" ] || continue
+        case "$id" in
+            -* | */* | *@*)
+                printf 'scope_bd_each_chunk: skipping %q: not a bead id\n' "$id" >&2
+                SCOPE_CHUNK_FAILED=$((SCOPE_CHUNK_FAILED + 1))
+                SCOPE_CHUNK_FAILED_IDS="${SCOPE_CHUNK_FAILED_IDS:+$SCOPE_CHUNK_FAILED_IDS }$id"
+                SCOPE_CHUNK_ERRORS="${SCOPE_CHUNK_ERRORS}$id: not a bead id
+"
+                continue
+                ;;
+        esac
         chunk+=("$id")
         if [ "${#chunk[@]}" -ge "$size" ]; then
             flush_chunk "$@"

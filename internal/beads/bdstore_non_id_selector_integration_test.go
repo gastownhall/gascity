@@ -12,9 +12,10 @@ import (
 
 // TestRealBdStoreNonIDSelectors runs against the pinned bd binary. A string
 // BdStore never addresses as a bead id is answered ErrNotFound by Get and
-// refused by a write, whatever bd itself would make of it (bd 1.5 reads a "/"
-// selector as a BDP path id, "ID@REV" as a revision pin, and a leading '-' as
-// a flag), while real ids still read and write through bd, after "--".
+// refused by a write, whatever bd itself would make of it (bd 1.5 reads a
+// selector holding '/' as a path rather than a bead id, one holding '@' as a
+// revision pin, and a leading '-' as a flag), while real ids still read and
+// write through bd, after "--".
 func TestRealBdStoreNonIDSelectors(t *testing.T) {
 	s, dir := newConditionalIntegrationBdStore(t)
 	runner := newConditionalIntegrationRunner(t, dir)
@@ -55,13 +56,15 @@ func TestRealBdStoreNonIDSelectors(t *testing.T) {
 	if err := s.DepAdd(other.ID, created.ID, "blocks"); err != nil {
 		t.Fatalf("DepAdd: %v", err)
 	}
-	if deps, err := s.DepList(other.ID, ""); err != nil || len(deps) != 1 || deps[0].DependsOnID != created.ID {
+	deps, err := s.DepList(other.ID, "")
+	if err != nil || len(deps) != 1 || deps[0].DependsOnID != created.ID {
 		t.Fatalf("DepList(%q) = %v, %v", other.ID, deps, err)
 	}
 	if err := s.DepRemove(other.ID, created.ID); err != nil {
 		t.Fatalf("DepRemove: %v", err)
 	}
-	n, err := s.CloseAll([]string{created.ID, "rig/agent.name"}, map[string]string{"close_reason": "integration close reason"})
+	n, err := s.CloseAll([]string{created.ID, "rig/agent.name"},
+		map[string]string{"close_reason": "integration close reason"})
 	if n != 1 || !errors.Is(err, beads.ErrNotBeadID) {
 		t.Fatalf("CloseAll = %d, %v; want 1 closed and ErrNotBeadID", n, err)
 	}

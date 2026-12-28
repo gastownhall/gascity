@@ -90,7 +90,9 @@ func (s *BdStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, e
 		}
 	}
 	tier := ListQuery{TierMode: TierModeFromOpts(opts)}
-	out, err := s.runBDTransientRead(withBdIDs([]string{"dep", "list", "--direction=up", "--type=parent-child", "--json"}, parentIDs...)...)
+	out, err := s.runBDTransientRead(withBdIDs(
+		[]string{"dep", "list", "--direction=up", "--type=parent-child", "--json"},
+		parentIDs...)...)
 	if err != nil {
 		// Only a single parent can fail as not found, and only as a bead-level
 		// miss (isBdBeadNotFound), not an infrastructure "not found". With

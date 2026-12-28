@@ -483,8 +483,8 @@ func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
 				{"show", "--json", "--", "--global"},
 				{"list"},
 			} {
-				// A split city refuses a -led id after -- (MF7:
-				// TestBdSplitRefusesDashOperands); a single-store city
+				// A split city refuses a -led id after --
+				// (TestBdSplitRefusesDashOperands); a single-store city
 				// forwards it to bd as a literal.
 				if split && slices.Contains(argv, "--") {
 					continue
@@ -526,7 +526,7 @@ func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
 	}
 }
 
-// TestBdSplitRefusesDashOperands (MF7): on a split city an operand in a
+// TestBdSplitRefusesDashOperands: on a split city an operand in a
 // bead-id position that starts with - (it can only arrive after --) or // is
 // refused before any judge reads it, with or without an inventory; a
 // single-store city forwards it to bd after -- as a literal.
@@ -587,8 +587,8 @@ func TestBdOtherServiceRefusesConnectionVerbs(t *testing.T) {
 	}
 }
 
-// bdIDFlagValueRefused are argvs whose id-valued flag (MF8) holds a value, or
-// a --deps entry, that is not a bead id.
+// bdIDFlagValueRefused are argvs whose id-valued flag holds a value, or a
+// --deps entry, that is not a bead id.
 var bdIDFlagValueRefused = [][]string{
 	{"dep", "add", "demo-abc", "--blocked-by", "-Rwork"},
 	{"dep", "add", "demo-abc", "--depends-on", "-Rwork"},
@@ -603,7 +603,7 @@ var bdIDFlagValueRefused = [][]string{
 	{"ready", "--mol", "//work/x"},
 }
 
-// TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag (MF8): every flag whose
+// TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag: every flag whose
 // value names a bead is checked, --deps entry by entry, with or without an
 // inventory, on single-store and split cities.
 func TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag(t *testing.T) {
@@ -643,6 +643,67 @@ func TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag(t *testing.T) {
 	for _, f := range bdIDValueFlags {
 		if !declared[f] {
 			t.Errorf("bdIDValueFlags names %s, which no pinned bd declares", f)
+		}
+	}
+}
+
+// TestBdOtherServiceRefusesNonIDEntriesOfListValuedIDFlags: mol pour's
+// --attach and the tracker syncs' --issues name beads, and a comma-separated
+// value is checked entry by entry, so a non-ID entry after a comma is refused
+// as well as a leading one, with or without an inventory.
+func TestBdOtherServiceRefusesNonIDEntriesOfListValuedIDFlags(t *testing.T) {
+	refused := [][]string{
+		{"mol", "pour", "demo-proto", "--attach", "-x"},
+		{"mol", "pour", "demo-proto", "--attach=//x"},
+		{"mol", "pour", "demo-proto", "--attach", "demo-2,-x"},
+		{"github", "sync", "--issues", "-x"},
+		{"github", "sync", "--issues", "demo-1,-x"},
+		{"github", "sync", "--issues=demo-1,//x"},
+		{"jira", "sync", "--issues", "demo-1, -x"},
+		{"list", "--id", "demo-1,//x"},
+		{"duplicate", "demo-1", "--of=demo-2,-x"},
+	}
+	forwarded := [][]string{
+		{"mol", "pour", "demo-proto", "--attach", "demo-2"},
+		{"mol", "pour", "demo-proto", "--attach=demo-2,demo-3"},
+		{"github", "sync", "--issues", "demo-1,demo-2"},
+		{"list", "--id", "demo-1,demo-2"},
+	}
+	for name, inv := range map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	} {
+		for _, split := range []bool{false, true} {
+			for _, argv := range refused {
+				msg, ok := bdOtherServiceRefusal(argv, split, inv)
+				if !ok {
+					t.Errorf("%s split=%v: gc bd %s was forwarded; want it refused",
+						name, split, strings.Join(argv, " "))
+				} else if msg != bdQualifiedOperandRefusalMsg {
+					t.Errorf("%s split=%v: gc bd %s refusal = %q; want the qualified-operand refusal",
+						name, split, strings.Join(argv, " "), msg)
+				}
+			}
+			for _, argv := range forwarded {
+				if msg, ok := bdOtherServiceRefusal(argv, split, inv); ok {
+					t.Errorf("%s split=%v: gc bd %s was refused: %q; want it forwarded",
+						name, split, strings.Join(argv, " "), msg)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		flag, value string
+		want        bool
+	}{
+		{"--issues", "demo-1,-x", true},
+		{"--issues", "demo-1,//x", true},
+		{"--issues", "demo-1, -x", true},
+		{"--attach", "demo-2,-x", true},
+		{"--issues", "demo-1,demo-2", false},
+	} {
+		if got := bdIDValueRefused(tc.flag, tc.value); got != tc.want {
+			t.Errorf("bdIDValueRefused(%s, %q) = %v, want %v", tc.flag, tc.value, got, tc.want)
 		}
 	}
 }

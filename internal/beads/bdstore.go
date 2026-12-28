@@ -1596,10 +1596,11 @@ var ErrNotBeadID = errors.New("not a bead id")
 // given explicitly (`bd create --id tst-a/b`), but BdStore never addresses
 // one as a bead id, because bd does not read it back as one:
 //
-//   - From bd 1.5, bd show reads a selector holding '/' as a BDP path id,
-//     never as a bd ID, and refuses it on a workspace not connected over BDP.
-//     It reads "ID@REV" as a revision pin and refuses a pinned read of a bd
-//     ID. bd 1.4 answered "not found" for a name of either shape.
+//   - From bd 1.5, bd show reads a selector holding '/' as a path rather
+//     than a bead id, so it never resolves one as a bd ID and refuses it
+//     where the path does not resolve. It reads one holding '@' ("ID@REV")
+//     as a revision pin and refuses a pinned read of a bd ID. bd 1.4
+//     answered "not found" for a name of either shape.
 //   - A dash-led id not preceded by "--" reaches bd as a flag, not as an
 //     id. BdStore puts "--" before its ids (withBdIDs), but an id it
 //     answered for would travel on to argv it does not build.
@@ -1619,8 +1620,9 @@ func IsBdIDSelector(id string) bool {
 }
 
 // isBdIDOperand reports whether bd reads id as a bd ID when it follows "--":
-// there a leading '-' is literal, but bd 1.5 still reads '/' as a BDP path id
-// and '@' as a revision pin (IsBdIDSelector).
+// there a leading '-' is literal, but bd 1.5 still reads a selector holding
+// '/' as a path rather than a bead id, and one holding '@' as a revision pin
+// (IsBdIDSelector).
 func isBdIDOperand(id string) bool {
 	if strings.Contains(id, "/") {
 		return false
@@ -1946,10 +1948,10 @@ func (s *BdStore) readsBySubprocess() bool { return true }
 // Get retrieves a bead by ID via bd show.
 //
 // A string BdStore never addresses as a bead id (IsBdIDSelector), such as a
-// rig-qualified session name, is answered ErrNotFound without running bd. Session resolution
-// asks Get about such names before it falls back to name and alias lookup, and
-// it falls back only on ErrNotFound; bd 1.5's show would refuse the name as a
-// path id or revision pin instead.
+// rig-qualified session name, is answered ErrNotFound without running bd.
+// Session resolution asks Get about such names before it falls back to name
+// and alias lookup, and it falls back only on ErrNotFound; bd 1.5's show would
+// refuse the name as a path or a revision pin instead.
 func (s *BdStore) Get(id string) (Bead, error) {
 	if !IsBdIDSelector(id) {
 		return Bead{}, fmt.Errorf("getting bead %q: %w: %w", id, ErrNotBeadID, ErrNotFound)
@@ -3041,8 +3043,8 @@ func (s *BdStore) Ping() error {
 // fallback close.
 func (s *BdStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
 	// An id BdStore never addresses as a bead id is refused alone, before any
-	// bd runs, and the rest are closed, so one such id cannot stall a batch drawn from the
-	// store. The metadata pre-write covers exactly the ids it closes.
+	// bd runs, and the rest are closed, so one such id cannot stall the batch.
+	// The metadata pre-write covers exactly the ids it closes.
 	ids, refused := splitBdIDSelectors("closing beads", ids)
 	for _, id := range ids {
 		noteSessionKeysByID(s.Get, id, metadata)
@@ -3289,8 +3291,8 @@ const bdDeleteBatchChunk = 256
 // the whole batch as untouched.
 func (s *BdStore) DeleteBatch(ids []string) error {
 	// An id BdStore never addresses as a bead id is refused alone, before any
-	// bd runs, and the rest are deleted; the refusal comes back as a *BatchDeleteError
-	// naming every id that was deleted.
+	// bd runs, and the rest are deleted; the refusal comes back as a
+	// *BatchDeleteError naming every id that was deleted.
 	ids, refused := splitBdIDSelectors("batch delete", ids)
 	for start := 0; start < len(ids); start += bdDeleteBatchChunk {
 		end := start + bdDeleteBatchChunk
@@ -4228,15 +4230,14 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 // blocker, and serving the dependent on it would fail the
 // gc.work_outcome=blocked veto open, so it fails the whole lookup instead.
 //
-// ids come from dependency rows that agents can write, so they follow "--":
-// one that begins with "-" must reach bd as an argument, not as a flag. So
-// unlike the other BdStore reads, this one does look up a blocker id starting
-// with '-': after "--" bd reads it literally. A blocker id holding '/' or '@'
-// (isBdIDOperand) is not looked up at all: bd 1.5's show reads it as a BDP
-// path id or a revision pin even after "--", and refuses a "/" selector mixed
-// with bd IDs, so one such edge would fail the whole lookup, and with it every
-// Ready, on each read. It is absent and vetoes nothing, the treatment
-// filterReadyByWorkOutcome gives a target bd files as external.
+// The ids follow "--", so one that begins with "-" reaches bd as an argument,
+// not as a flag. So unlike the other BdStore reads, this one does look up a
+// blocker id starting with '-': after "--" bd reads it literally. A blocker id
+// holding '/' or '@' (isBdIDOperand) is not looked up at all: bd 1.5's show
+// reads it as a path or a revision pin even after "--", and refuses a "/"
+// selector mixed with bd IDs, so one such edge would fail the whole lookup,
+// and with it every Ready, on each read. It is absent and vetoes nothing, the
+// treatment filterReadyByWorkOutcome gives a target bd files as external.
 func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map[string]string, err error) {
 	statusByID = make(map[string]string, len(ids))
 	workOutcomeByID = make(map[string]string, len(ids))

@@ -17,10 +17,10 @@ import (
 // selector it was handed.
 type selectorMimicBd struct {
 	fake *beadstest.FakeBd
-	// bd15 answers as bd 1.5 does: a selector holding "/" is a BDP path id,
-	// refused on a workspace not connected over BDP, and ID@REV pins a
-	// revision, refused for a bd ID. Without it, the fake answers as bd 1.4.2
-	// does: no issue found.
+	// bd15 answers as bd 1.5 does: a selector holding "/" is read as a path
+	// rather than a bead id and refused, and ID@REV pins a revision, refused
+	// for a bd ID. Without it, the fake answers as bd 1.4.2 does: no issue
+	// found.
 	bd15 bool
 
 	mu    sync.Mutex
@@ -39,11 +39,14 @@ func (m *selectorMimicBd) run(dir, name string, args ...string) ([]byte, error) 
 		if m.bd15 {
 			for _, a := range args[1:] {
 				if strings.Contains(a, "/") {
-					return []byte(`{"error":"` + a + ` is a path id, which names a resource of a BDP service; /fake-bd/.beads is not connected to one (run ` + "`bd connect <url> --protocol bdp`" + `)"}`),
-						fmt.Errorf("exit status 1: Error: %s is a path id, which names a resource of a BDP service; /fake-bd/.beads is not connected to one (run `bd connect <url> --protocol bdp`)", a)
+					msg := a + " is a path, not a bd ID"
+					return []byte(`{"error":"` + msg + `"}`),
+						fmt.Errorf("exit status 1: Error: %s", msg)
 				}
 				if id, rev, ok := strings.Cut(a, "@"); ok && rev != "current" && rev != "unpinned" {
-					return nil, fmt.Errorf("exit status 1: Error: %s pins revision %q, but bd IDs have no pinned reads: only a BDP path id (with \"/\") on a workspace connected over BDP takes @REV. Read the current revision with 'bd show %s', or use --id for an ID that contains \"@\"", a, rev, id)
+					return nil, fmt.Errorf("exit status 1: Error: %s pins revision %q, "+
+						"but bd IDs have no pinned reads; read the current revision "+
+						"with 'bd show %s'", a, rev, id)
 				}
 			}
 		}
@@ -77,8 +80,8 @@ func TestResolveSessionIDOverBdStoreFallsBackForNonIDSelectors(t *testing.T) {
 		}{
 			{name: "session_name", metaKey: "session_name", selector: "rig/agent.name"},
 			{name: "alias", metaKey: "alias", selector: "rig/agent.alias"},
-			{name: "revision-shaped alias", metaKey: "alias", selector: "x@y"},
-			{name: "flag-shaped alias", metaKey: "alias", selector: "-Ralias"},
+			{name: "revision-shaped alias", metaKey: "alias", selector: "a@b"},
+			{name: "flag-shaped alias", metaKey: "alias", selector: "-alias"},
 		} {
 			t.Run(release.name+"/"+tc.name, func(t *testing.T) {
 				fake := beadstest.NewFakeBd()
@@ -96,14 +99,16 @@ func TestResolveSessionIDOverBdStoreFallsBackForNonIDSelectors(t *testing.T) {
 
 				id, err := session.ResolveSessionID(beadstest.Sessions(store), tc.selector)
 				if err != nil {
-					t.Fatalf("ResolveSessionID(%q) = %v, want the session bead by %s", tc.selector, err, tc.metaKey)
+					t.Fatalf("ResolveSessionID(%q) = %v, want the session bead by %s",
+						tc.selector, err, tc.metaKey)
 				}
 				if id != seeded.ID {
 					t.Fatalf("ResolveSessionID(%q) = %q, want %q", tc.selector, id, seeded.ID)
 				}
 				for _, shown := range mimic.shownSelectors() {
 					if shown == tc.selector {
-						t.Fatalf("bd show was handed %q, which the store never addresses as a bead id", tc.selector)
+						t.Fatalf("bd show was handed %q, which the store never addresses as a bead id",
+							tc.selector)
 					}
 				}
 
@@ -124,10 +129,13 @@ func TestResolveSessionIDByExactIDOverBdStoreNonIDSelector(t *testing.T) {
 	for _, bd15 := range []bool{false, true} {
 		mimic := &selectorMimicBd{fake: beadstest.NewFakeBd(), bd15: bd15}
 		store := beads.NewBdStore("/fake-bd", mimic.run)
-		for _, selector := range []string{"rig/agent.name", "a/b", "x@y", "--remote=x", "-Rx"} {
+		for _, selector := range []string{
+			"rig/agent.name", "a/b", "a@b", "-a", "--a=b",
+		} {
 			_, err := session.ResolveSessionIDByExactID(beadstest.Sessions(store), selector)
 			if !errors.Is(err, session.ErrSessionNotFound) {
-				t.Fatalf("bd15=%v: ResolveSessionIDByExactID(%q) = %v, want ErrSessionNotFound", bd15, selector, err)
+				t.Fatalf("bd15=%v: ResolveSessionIDByExactID(%q) = %v, want ErrSessionNotFound",
+					bd15, selector, err)
 			}
 		}
 	}

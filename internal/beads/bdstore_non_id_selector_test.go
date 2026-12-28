@@ -13,17 +13,18 @@ import (
 )
 
 // pathOrPinnedSelectors are strings BdStore never addresses as bead ids
-// because bd 1.5 reads them as something else even after "--": rig-qualified
-// and slash-qualified names (bd 1.5 reads "/" as a BDP path id, "//work/x"
-// included) and a revision-shaped one (it reads "@" as a revision pin).
-var pathOrPinnedSelectors = []string{"rig/agent.name", "a/b", "/x/y", "//work/x", "//x", "x@y"}
+// because bd 1.5 reads them as something else even after "--": one holding
+// '/' (a rig-qualified session name among them) as a path rather than a bead
+// id, and one holding '@' as a revision pin.
+var pathOrPinnedSelectors = []string{
+	"rig/agent.name", "a/b", "/a", "/a/b", "a//b", "//a", "a@b",
+}
 
 // flagShapedSelectors start with "-": a dash-led id not preceded by "--"
-// reaches bd as a flag, not as an id. They take the shapes of bd's root
-// flags, with and without a value, and bare.
+// reaches bd as a flag, not as an id. They take the shapes of a short and a
+// long flag, bare, clustered and with a value, some holding '/'.
 var flagShapedSelectors = []string{
-	"--remote=x", "-Rx", "-R=x",
-	"--db=/tmp/x", "-C/tmp/x", "-C", "--db", "--global", "--scope=x", "--database=x",
+	"-a", "-ab", "-a=b", "-a/b", "--a", "--a=b", "--a=b/c",
 }
 
 // nonIDSelectors is every string BdStore never addresses as a bead id.
@@ -33,7 +34,8 @@ var nonIDSelectors = append(slices.Clone(pathOrPinnedSelectors), flagShapedSelec
 func noBdExecStore(t *testing.T) *beads.BdStore {
 	t.Helper()
 	return beads.NewBdStore(t.TempDir(), func(_, name string, args ...string) ([]byte, error) {
-		t.Errorf("ran %s %s, want no bd exec for a selector BdStore never addresses as a bead id", name, strings.Join(args, " "))
+		t.Errorf("ran %s %s, want no bd exec for a selector BdStore never addresses as a bead id",
+			name, strings.Join(args, " "))
 		return nil, errors.New("unexpected bd exec")
 	})
 }
@@ -42,12 +44,14 @@ func TestBdStoreReadsAnswerNonIDSelectorsAsAbsentWithoutBd(t *testing.T) {
 	for _, sel := range nonIDSelectors {
 		t.Run(sel, func(t *testing.T) {
 			s := noBdExecStore(t)
-			if _, err := s.Get(sel); !errors.Is(err, beads.ErrNotFound) || !errors.Is(err, beads.ErrNotBeadID) {
+			_, err := s.Get(sel)
+			if !errors.Is(err, beads.ErrNotFound) || !errors.Is(err, beads.ErrNotBeadID) {
 				t.Errorf("Get(%q) = %v, want ErrNotFound (ErrNotBeadID)", sel, err)
 			}
 			found, unresolved, err := s.GetExactBatch([]string{sel})
 			if err != nil || len(found) != 0 || !slices.Equal(unresolved, []string{sel}) {
-				t.Errorf("GetExactBatch([%q]) = %v, %v, %v; want no rows, %q unresolved", sel, found, unresolved, err, sel)
+				t.Errorf("GetExactBatch([%q]) = %v, %v, %v; want no rows, %q unresolved",
+					sel, found, unresolved, err, sel)
 			}
 			if deps, err := s.DepList(sel, ""); err != nil || len(deps) != 0 {
 				t.Errorf("DepList(%q) = %v, %v; want no deps", sel, deps, err)
@@ -69,7 +73,8 @@ func TestBdStoreChildrenOfAnyRefusesANonIDParentWithoutBd(t *testing.T) {
 		t.Run(sel, func(t *testing.T) {
 			kids, err := noBdExecStore(t).ChildrenOfAny([]string{"tst-1", sel})
 			if err == nil || errors.Is(err, beads.ErrNotFound) || len(kids) != 0 {
-				t.Fatalf("ChildrenOfAny([tst-1 %q]) = %v, %v; want an error that is not ErrNotFound", sel, kids, err)
+				t.Fatalf("ChildrenOfAny([tst-1 %q]) = %v, %v; want an error that is not ErrNotFound",
+					sel, kids, err)
 			}
 		})
 	}
@@ -337,7 +342,8 @@ func TestBdStoreBatchWritesRefuseEachNonIDAndWriteTheRest(t *testing.T) {
 			}
 			wantRefused := func(op string, err error) {
 				t.Helper()
-				if !errors.Is(err, beads.ErrNotBeadID) || !strings.Contains(err.Error(), fmt.Sprintf("%q is not a bead id", sel)) {
+				want := fmt.Sprintf("%q is not a bead id", sel)
+				if !errors.Is(err, beads.ErrNotBeadID) || !strings.Contains(err.Error(), want) {
 					t.Fatalf("%s = %v, want ErrNotBeadID naming %q", op, err, sel)
 				}
 			}
@@ -390,7 +396,7 @@ func TestBdStoreBatchWritesRefuseEachNonIDAndWriteTheRest(t *testing.T) {
 
 // TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker: a ready row whose blocks
 // edges include targets holding '/' or '@', next to a real blocker. bd 1.5
-// reads such a target as a BDP path id or a revision pin even after "--", so it
+// reads such a target as a path or a revision pin even after "--", so it
 // is never handed to bd show and cannot fail the work-outcome lookup; Ready
 // still answers and the real blocker is still read. A blocker id starting with
 // '-' is looked up: after "--" bd reads it literally.
@@ -401,9 +407,12 @@ func TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker(t *testing.T) {
 		`{"issue_id":"bd-dependent","depends_on_id":"-bd-dash","type":"blocks"}`,
 	}
 	for _, sel := range pathOrPinnedSelectors {
-		deps = append(deps, fmt.Sprintf(`{"issue_id":"bd-dependent","depends_on_id":%q,"type":"blocks"}`, sel))
+		deps = append(deps, fmt.Sprintf(
+			`{"issue_id":"bd-dependent","depends_on_id":%q,"type":"blocks"}`, sel))
 	}
-	readyRows := fmt.Sprintf(`[{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","dependency_count":%d,"dependencies":[%s]}]`,
+	readyRows := fmt.Sprintf(`[{"id":"bd-dependent","title":"dependent","status":"open",`+
+		`"issue_type":"task","created_at":"2025-01-15T10:30:00Z",`+
+		`"dependency_count":%d,"dependencies":[%s]}]`,
 		len(deps), strings.Join(deps, ","))
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		looked = append(looked, append([]string(nil), args...))
@@ -416,13 +425,15 @@ func TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker(t *testing.T) {
 		case "show":
 			for _, a := range args[1:] {
 				if strings.Contains(a, "/") {
-					return nil, errors.New(`path ids (with "/") cannot be mixed with bd IDs or --id in one bd show`)
+					return nil, errors.New(
+						`path ids (with "/") cannot be mixed with bd IDs or --id in one bd show`)
 				}
 				if strings.Contains(a, "@") {
 					return nil, fmt.Errorf("%s pins revision, but bd IDs have no pinned reads", a)
 				}
 			}
-			return []byte(`[{"id":"bd-blocker","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`), nil
+			return []byte(`[{"id":"bd-blocker","title":"blocker","status":"closed",` +
+				`"issue_type":"task","created_at":"2025-01-15T10:00:00Z"}]`), nil
 		case "query":
 			return []byte(`[]`), nil
 		}
@@ -453,7 +464,8 @@ func TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker(t *testing.T) {
 		t.Fatalf("bd show argv = %q, want exactly one", shows)
 	}
 	dash := slices.Index(shows[0], "--")
-	if dash < 0 || !slices.Contains(shows[0][dash+1:], "bd-blocker") || !slices.Contains(shows[0][dash+1:], "-bd-dash") {
+	afterDash := shows[0][dash+1:]
+	if dash < 0 || !slices.Contains(afterDash, "bd-blocker") || !slices.Contains(afterDash, "-bd-dash") {
 		t.Fatalf("bd show argv = %q, want bd-blocker and -bd-dash after \"--\"", shows[0])
 	}
 }
@@ -463,9 +475,12 @@ func TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker(t *testing.T) {
 func TestBdStoreReadyLooksUpAFlagShapedBlockerAfterDoubleDash(t *testing.T) {
 	var deps []string
 	for _, sel := range flagShapedSelectors {
-		deps = append(deps, fmt.Sprintf(`{"issue_id":"bd-dependent","depends_on_id":%q,"type":"blocks"}`, sel))
+		deps = append(deps, fmt.Sprintf(
+			`{"issue_id":"bd-dependent","depends_on_id":%q,"type":"blocks"}`, sel))
 	}
-	readyRows := fmt.Sprintf(`[{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","dependency_count":%d,"dependencies":[%s]}]`,
+	readyRows := fmt.Sprintf(`[{"id":"bd-dependent","title":"dependent","status":"open",`+
+		`"issue_type":"task","created_at":"2025-01-15T10:30:00Z",`+
+		`"dependency_count":%d,"dependencies":[%s]}]`,
 		len(deps), strings.Join(deps, ","))
 	var shows [][]string
 	runner := func(_, name string, args ...string) ([]byte, error) {
@@ -497,8 +512,8 @@ func TestBdStoreReadyLooksUpAFlagShapedBlockerAfterDoubleDash(t *testing.T) {
 	if dash < 0 {
 		t.Fatalf("bd show argv = %q, want its ids after \"--\"", shows[0])
 	}
-	// One holding '/' ("--db=/tmp/x", "-C/tmp/x") is left out like any '/'
-	// target: bd 1.5 reads it as a BDP path id even after "--".
+	// One holding '/' ("-a/b", "--a=b/c") is left out like any '/' target:
+	// bd 1.5 reads it as a path rather than a bead id even after "--".
 	var want []string
 	for _, sel := range flagShapedSelectors {
 		if !strings.Contains(sel, "/") {
@@ -516,7 +531,7 @@ func TestBdStoreReadyLooksUpAFlagShapedBlockerAfterDoubleDash(t *testing.T) {
 // Create passes the title as --title=<title>, so bd keeps a title that looks
 // like a flag literal instead of reading it as one.
 func TestBdStoreCreatePassesAFlagShapedTitleLiterally(t *testing.T) {
-	for _, title := range []string{"-C", "--db=/tmp/x", "--global", "two words here"} {
+	for _, title := range []string{"-a", "--a", "--a=b/c", "two words here"} {
 		t.Run(title, func(t *testing.T) {
 			rec := newRecordingFakeBd()
 			s := beads.NewBdStore("/fake-bd", rec.run)

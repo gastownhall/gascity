@@ -2264,7 +2264,7 @@ calls = 1
 [[count]]
 path = "internal/bootstrap/packs/core/scope_bd_script_test.go"
 resource = "subprocess"
-calls = 1
+calls = 2
 
 [[count]]
 path = "internal/builtinpacks/filemode_windows_test.go"
