@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
@@ -13,6 +14,9 @@ import (
 // steps. The count now reads the binding as one more ready leg, and a city whose
 // graph class is not relocated counts exactly what it did.
 func TestStatusReadyCountIncludesTheSplitGraphBinding(t *testing.T) {
+	// The split case reads a real SQLite file, and the test asserts what is
+	// counted, not how fast: a busy host must not turn a read into a timeout.
+	pinStatusStoreReadTimeout(t, time.Minute)
 	for _, split := range []bool{false, true} {
 		name := map[bool]string{false: "single-store", true: "split"}[split]
 		t.Run(name, func(t *testing.T) {
