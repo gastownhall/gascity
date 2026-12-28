@@ -91,6 +91,7 @@ var nativeStoreMethodKinds = map[string]nativeStoreMethodKind{
 	"TransferIfCurrent":           nativeStoreMutation,
 	"Claim":                       nativeStoreMutation,
 	"UpdateIfMatch":               nativeStoreMutation,
+	"UpdateIfAssignment":          nativeStoreMutation,
 	"ApplyGuarded":                nativeStoreMutation,
 	"WaitForParentProjection":     nativeStoreRead,
 	"Count":                       nativeStoreRead,
