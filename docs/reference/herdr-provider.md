@@ -163,6 +163,23 @@ path:
 - Once agents are on herdr, their workspaces and tabs are visible through
   herdr's own UI (`herdr` lists the per-rig/town workspaces and per-agent tabs).
 
+## Server restarts
+
+When herdr's server restarts, it restores each session's panes as new
+interactive shells: layout and working directories come back, running commands
+do not, and public pane numbers may change.
+
+When gc binds a shell-mode pane (a raw command or a bare shell), it records
+which process owns the pane's root. gc counts the pane as the session only
+while that process is still the root, so a restored shell reads as not running
+and the next start replaces it. A binding made before this behavior shipped has
+no recorded owner and keeps being treated as running until its session
+restarts, so restart sessions after upgrading to get the protection.
+
+When gc cannot read the owner, it leaves the pane alone and defers the start
+rather than guess. gc also reaps the herdr server process it starts, so a
+restarted server leaves no defunct process behind.
+
 ## What is not wired yet
 
 **The controller does not consume herdr's session-event stream.** herdr pushes

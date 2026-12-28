@@ -49,6 +49,7 @@ instructions-file
 service-secrets-perms
 skill-collision
 skill-dangling-sink
+skill-missing-sink
 order-firing-current
 order-outcome-healthy
 order-dispatch-floor
@@ -102,6 +103,7 @@ session-model
 startup-health-episodes
 ownerless-runtimes
 program-status-capture
+shared-bead-store
 gate-sandbox-reads
 dolt-server
 fork-rate

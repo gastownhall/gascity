@@ -4978,13 +4978,16 @@ func useCancelableProviderLifecycleContext(t *testing.T) <-chan context.CancelFu
 
 func waitForProviderLifecycleCancel(t *testing.T, cancelCh <-chan context.CancelFunc) context.CancelFunc {
 	t.Helper()
-	select {
-	case cancel := <-cancelCh:
-		return cancel
-	case <-time.After(2 * time.Second):
-		t.Fatal("provider lifecycle context was not created")
-		return nil
-	}
+	var cancel context.CancelFunc
+	awaitCond(t, func() bool {
+		select {
+		case cancel = <-cancelCh:
+			return true
+		default:
+			return false
+		}
+	}, "provider lifecycle context creation")
+	return cancel
 }
 
 func waitForProviderTestChildPID(t *testing.T, path string) int {
@@ -12904,12 +12907,7 @@ func TestAcquireProviderSemaphore_SerializesConcurrentOps(t *testing.T) {
 	// Release first — second should unblock.
 	release1()
 
-	select {
-	case <-acquired:
-		// Expected.
-	case <-time.After(2 * time.Second):
-		t.Fatal("second acquire did not unblock after release")
-	}
+	awaitClose(t, acquired, "second acquire unblocking after release")
 }
 
 func TestAcquireProviderSemaphore_IndependentCities(t *testing.T) {
@@ -12938,6 +12936,9 @@ func TestAcquireProviderSemaphore_IndependentCities(t *testing.T) {
 	case <-acquired:
 		// Expected — different cities are independent.
 	case <-time.After(2 * time.Second):
+		// Negative assertion: asserts acquire for an independent city does not
+		// block past 2s. hangBudget is the wrong tool here — widening this would
+		// let a real (but shorter-than-budget) blocking regression pass silently.
 		t.Fatal("acquire for different city blocked unexpectedly")
 	}
 }

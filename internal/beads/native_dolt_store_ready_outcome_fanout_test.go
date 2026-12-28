@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -361,6 +363,44 @@ func TestNativeDoltStoreReadyWorkOutcomeFilterPropagatesBlockerFetchFailure(t *t
 	}
 	if len(got) != 0 {
 		t.Errorf("filtered = %v, want empty: a failed blocker read must not silently pass the candidate it would have vetoed", readyOutcomeFanoutIDs(got))
+	}
+}
+
+// TestNativeDoltStoreReadyWorkOutcomeFilterNeverReadsAnExternalLiteral: on the
+// http leg (List refused, one Get per blocker) a ready row's blocks edge to a
+// typed literal ("discovered-from:<id>"), which bd files as external to the
+// row and never blocks on, is never looked up. A served store refuses such an
+// id with an answer that is not a not-found, which would fail the whole
+// filter, and with it every Ready on the leg. The row's real blocker is still
+// read, and a same-prefix blocker whose id holds a ':' is read too, and vetoes
+// its dependent when it closed blocked.
+func TestNativeDoltStoreReadyWorkOutcomeFilterNeverReadsAnExternalLiteral(t *testing.T) {
+	const literal = "discovered-from:gc-origin"
+	refused := errors.New("show: bd serve at https://bd.example answered 404 ROUTE_NOT_FOUND")
+	storage := &readyOutcomeFanoutStorage{
+		edges: map[string][]*beadslib.Dependency{
+			"gc-ready": {fanoutEdge("gc-ready", "gc-blocker"), fanoutEdge("gc-ready", literal)},
+			"gc-held":  {fanoutEdge("gc-held", "gc-a:b")},
+		},
+		issues: map[string]*beadslib.Issue{
+			"gc-blocker": fanoutIssue("gc-blocker", beadslib.StatusClosed, ""),
+			"gc-a:b":     fanoutIssue("gc-a:b", beadslib.StatusClosed, fanoutBlockedMeta),
+		},
+		getErr: map[string]error{literal: refused},
+	}
+	store := newNativeDoltStoreForTest(storage)
+
+	got, err := store.filterReadyByWorkOutcome(context.Background(), storage, []Bead{{ID: "gc-ready"}, {ID: "gc-held"}})
+	if err != nil {
+		t.Fatalf("filterReadyByWorkOutcome: %v; a typed literal bd files as external must not fail the filter", err)
+	}
+	if len(got) != 1 || got[0].ID != "gc-ready" {
+		t.Errorf("filtered = %v, want only gc-ready: gc-held's same-prefix blocker gc-a:b closed blocked", readyOutcomeFanoutIDs(got))
+	}
+	looked := append([]string(nil), storage.getCallIDs...)
+	sort.Strings(looked)
+	if want := []string{"gc-a:b", "gc-blocker"}; !slices.Equal(looked, want) {
+		t.Errorf("Get called for %v, want exactly %v: %s is never read", looked, want, literal)
 	}
 }
 
