@@ -70,8 +70,15 @@ type Fake struct {
 	// BackgroundWorkStopErrors configures Fake.StopBackgroundWork errors per
 	// session name; an absent entry stops successfully.
 	BackgroundWorkStopErrors map[string]error
-	RemoveMetaErrors         map[string]map[string]error // per-session/key RemoveMeta errors for testing
-	GetMetaErrors            map[string]map[string]error // per-session/key GetMeta errors for testing
+	// BackgroundWork makes a FullFake's HasBackgroundWork report work
+	// running in the background by session name; an absent entry reports
+	// none.
+	BackgroundWork map[string]bool
+	// BackgroundWorkErrors fail a FullFake's HasBackgroundWork by
+	// session name, as a screen whose report cannot be read does.
+	BackgroundWorkErrors map[string]error
+	RemoveMetaErrors     map[string]map[string]error // per-session/key RemoveMeta errors for testing
+	GetMetaErrors        map[string]map[string]error // per-session/key GetMeta errors for testing
 	// WaitForIdleGates blocks WaitForIdle on a per-name channel until the
 	// caller closes it. A nil or absent entry returns the configured
 	// WaitForIdleErrors value immediately. The gate is read under f.mu

@@ -1000,7 +1000,7 @@ func TestCycleAliveSessionForFreshReassign_EarlyReturnsEmitNoEvent(t *testing.T)
 			info := sessionpkg.Info{ID: "gm-missing", CurrentlyProcessingBeadID: "wb-prev"}
 			var stderr strings.Builder
 			ran, fold := cycleAliveSessionForFreshReassign("", fake, info, TemplateParams{TemplateName: "witness"},
-				runtime.NewFake(), store, &config.City{}, nil, "witness", tc.newBeadID, "", time.Now(), nil, &stderr, nil)
+				runtime.NewFake(), store, &config.City{}, nil, "witness", tc.newBeadID, "", time.Now(), freshCycleRun{}, nil, &stderr, nil)
 			if ran || fold != nil {
 				t.Fatalf("ran = %v, fold = %v, want false, nil", ran, fold)
 			}
@@ -1051,7 +1051,7 @@ func TestCycleAliveSessionForFreshReassign_WriteFailureAfterKillEmitsNoEvent(t *
 			var stderr strings.Builder
 
 			ran, fold := cycleAliveSessionForFreshReassign(env.city, fake, sessionInfoFromBead(session), env.desiredState[sessionName],
-				env.sp, store, env.cfg, nil, sessionName, "wb-new", "", time.Now(), nil, &stderr, nil)
+				env.sp, store, env.cfg, nil, sessionName, "wb-new", "", time.Now(), freshCycleRun{}, nil, &stderr, nil)
 
 			if ran || fold != nil {
 				t.Fatalf("ran = %v, fold = %v, want false, nil", ran, fold)
@@ -1086,7 +1086,7 @@ func TestCycleAliveSessionForFreshReassign_NilRecorderStillCycles(t *testing.T) 
 	var stderr strings.Builder
 
 	ran, fold := cycleAliveSessionForFreshReassign(env.city, nil, sessionInfoFromBead(session), env.desiredState[sessionName],
-		env.sp, env.store, env.cfg, nil, sessionName, "wb-new", "", time.Now(), nil, &stderr, nil)
+		env.sp, env.store, env.cfg, nil, sessionName, "wb-new", "", time.Now(), freshCycleRun{}, nil, &stderr, nil)
 
 	if !ran || fold == nil {
 		t.Fatalf("ran = %v, fold = %v, want true and a fold (stderr %q)", ran, fold, stderr.String())

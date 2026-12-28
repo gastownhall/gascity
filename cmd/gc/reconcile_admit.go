@@ -164,6 +164,15 @@ type intent struct {
 	// S7): the rollback stops its own runtime and keeps the row, which A18
 	// relaunches on the same bead.
 	Relaunch bool
+	// ForcedCycle marks a fresh cycle held past its agent's drain_timeout
+	// (freshCycleBound): its stop reads no turn boundary and runs whatever
+	// the session is doing, as an idle-exhausted stop skips its idle proof.
+	ForcedCycle bool
+	// BackoffLifted marks an intent its arm proposes past a live record on
+	// its own backoff key (settledBackoffKey), which the arm found spent: a
+	// fresh cycle's boundary hold the lane read end, or one held past its
+	// bound. Admission then holds it on the row's key alone.
+	BackoffLifted bool
 	// Occupant marks an A10 rollback that rests on another runtime under
 	// the row's name: Occupied (another row's) or S7's StaleSelf. The
 	// effect rolls back only while its fresh read still finds one (F1).
@@ -382,7 +391,7 @@ func (a *admission) admitOne(it *intent) string {
 	}
 	spec, ok := effectSpecs[it.Kind]
 	backoff, own := a.in.Backoff[rowBackoffKey(it.Key)], backoffRecord{}
-	if k := settledBackoffKey(it.Kind, it.Reason, it.Key); k != rowBackoffKey(it.Key) {
+	if k := settledBackoffKey(it.Kind, it.Reason, it.Key); k != rowBackoffKey(it.Key) && !it.BackoffLifted {
 		own = a.in.Backoff[k] // a drift kind's or an idle stop's own key holds it alone
 	}
 	var held time.Time // when the row's live backoff records release it

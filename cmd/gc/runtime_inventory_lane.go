@@ -405,8 +405,8 @@ func (l *runtimeInventoryLane) publish(ctx context.Context, listing inventoryLis
 
 	// The batched inventory reads and the process probes share one bound,
 	// less the content reads' reserved share.
-	want := l.cache.contentWanted()
-	reserve := contentReserve(want)
+	want, turns := l.cache.contentWanted(), l.cache.turnsWanted()
+	reserve := contentReserve(want, turns)
 	enrichCtx, cancel := context.WithTimeout(ctx, inventoryEnrichBound-reserve)
 	defer cancel()
 	phase := l.clock.Now()
@@ -430,7 +430,7 @@ func (l *runtimeInventoryLane) publish(ctx context.Context, listing inventoryLis
 	report.activityRead = l.clock.Now().Sub(phase)
 	phase = l.clock.Now()
 	contentCtx, cancelContent := context.WithTimeout(ctx, reserve+remaining(enrichCtx))
-	report.contentReads = readContents(contentCtx, attrs, hosts, want, concurrency)
+	report.contentReads = readContents(contentCtx, attrs, hosts, want, turns, concurrency)
 	cancelContent()
 	report.contentRead = l.clock.Now().Sub(phase)
 
@@ -1180,25 +1180,39 @@ func readActivities(ctx context.Context, attrs map[string]InventoryAttrs, hosts 
 
 // readContents reads, within ctx (the content reads' share of the pass's
 // enrichment bound, contentReserve), the pane content of each enriched name
-// the planner wants (WantContent: the rows on A15's content clock) on a
-// leaf that can snapshot it, at most concurrency at a time, and returns
-// the reads it made; a read past ctx stays unread.
-func readContents(ctx context.Context, attrs map[string]InventoryAttrs, hosts map[string]runtime.Provider, want map[string]bool, concurrency int) int {
+// the planner wants (WantContent: the rows on A15's content clock and those
+// whose fresh cycle is due) on a leaf that can snapshot it, and the turn of
+// each it wants read by protocol (WantTurns) on a leaf with no pane that
+// reports its turn, at most concurrency at a time, and returns the reads it
+// made; a read past ctx stays unread.
+func readContents(ctx context.Context, attrs map[string]InventoryAttrs, hosts map[string]runtime.Provider, want, turns map[string]bool, concurrency int) int {
 	type answer struct {
 		name string
 		got  contentState
 	}
-	var names []string
+	reads := make(map[string]func(context.Context) contentState)
 	for name := range want {
-		_, enriched := attrs[name]
-		if _, ok := hosts[name].(runtime.IdleSnapshotProvider); ok && enriched {
+		if snap, ok := hosts[name].(runtime.IdleSnapshotProvider); ok {
+			reads[name] = func(context.Context) contentState { return snapshotContent(snap, name) }
+		}
+	}
+	for name := range turns {
+		if _, snapshots := hosts[name].(runtime.IdleSnapshotProvider); !snapshots {
+			if tf, ok := hosts[name].(runtime.TurnFenceProvider); ok {
+				reads[name] = func(ctx context.Context) contentState { return turnContent(ctx, tf, name) }
+			}
+		}
+	}
+	var names []string
+	for name := range reads {
+		if _, enriched := attrs[name]; enriched {
 			names = append(names, name)
 		}
 	}
 	sort.Strings(names)
 	answers := make(chan answer, len(names))
 	sem := make(chan struct{}, max(concurrency, 1))
-	reads := 0
+	n := 0
 	for _, name := range names {
 		select {
 		case sem <- struct{}{}:
@@ -1207,26 +1221,42 @@ func readContents(ctx context.Context, attrs map[string]InventoryAttrs, hosts ma
 		if ctx.Err() != nil {
 			break
 		}
-		reads++
-		go func(snap runtime.IdleSnapshotProvider) {
+		n++
+		go func(read func(context.Context) contentState) {
 			defer func() { <-sem }()
 			done := make(chan contentState, 1)
-			go func() { done <- snapshotContent(snap, name) }()
+			go func() { done <- read(ctx) }()
 			select {
 			case got := <-done:
 				answers <- answer{name, got}
 			case <-ctx.Done():
 				answers <- answer{name, contentUnread}
 			}
-		}(hosts[name].(runtime.IdleSnapshotProvider))
+		}(reads[name])
 	}
-	for range reads {
+	for range n {
 		got := <-answers
 		a := attrs[got.name]
 		a.Content = got.got
 		attrs[got.name] = a
 	}
-	return reads
+	return n
+}
+
+// turnContent is one protocol turn read within ctx, in a pane read's terms:
+// a turn in progress is busy, none is indeterminate (no pane shows a
+// prompt), and a read that fails, or panics, is an erring one.
+func turnContent(ctx context.Context, tf runtime.TurnFenceProvider, name string) (got contentState) {
+	got = contentError
+	defer func() { _ = recover() }()
+	st, err := tf.ObserveTurn(ctx, name)
+	switch {
+	case err != nil:
+		return contentError
+	case st.Active():
+		return contentBusy
+	}
+	return contentIndeterminate
 }
 
 // snapshotContent is one pane snapshot, classified as legacy's
@@ -1247,10 +1277,10 @@ func snapshotContent(snap runtime.IdleSnapshotProvider, name string) (got conten
 }
 
 // contentReserve is the share of the enrichment bound held back for the
-// content reads when the planner wants any (v5.9s): the reads before them
-// stop that much early.
-func contentReserve(want map[string]bool) time.Duration {
-	if len(want) == 0 {
+// content reads when the planner wants any, of panes or of turns (v5.9s):
+// the reads before them stop that much early.
+func contentReserve(want, turns map[string]bool) time.Duration {
+	if len(want) == 0 && len(turns) == 0 {
 		return 0
 	}
 	return inventoryEnrichBound / 4

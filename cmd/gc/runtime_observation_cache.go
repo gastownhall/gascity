@@ -171,7 +171,10 @@ type RuntimeObservation struct {
 	LastActivity       time.Time
 	LastActivityKnown  bool
 	// Content is the pass's read of the pane's content, for a name the
-	// planner asked the lane to read (WantContent): A15's content clock.
+	// planner asked the lane to read (WantContent): A15's content clock. On
+	// a leaf with no pane it is the pass's read of the turn by protocol, for
+	// a name the planner asked that of (WantTurns): busy while a turn is in
+	// progress, indeterminate when none is.
 	Content contentState
 	// RestartRequested is the runtime's restart marker as the pass that
 	// enriched the name read it (InventoryAttrs.RestartRequested): A13's
@@ -346,7 +349,8 @@ type InventoryAttrs struct {
 }
 
 // contentState is a pane content read (runtime.IdleSnapshotProvider), a
-// digest of legacy's checkIdleByContent's observation.
+// digest of legacy's checkIdleByContent's observation, or a protocol turn
+// read (runtime.TurnFenceProvider) in the same terms (readContents).
 type contentState uint8
 
 const (
@@ -511,6 +515,9 @@ type ObservationCache struct {
 	// wantContent are the names whose pane content the lane reads, as the
 	// planner last asked (WantContent).
 	wantContent atomic.Pointer[map[string]bool]
+	// wantTurns are the names whose turn the lane reads by protocol on a
+	// leaf with no pane, as the planner last asked (WantTurns).
+	wantTurns atomic.Pointer[map[string]bool]
 }
 
 // WantContent sets the names whose pane content the lane reads each pass:
@@ -527,6 +534,27 @@ func (c *ObservationCache) contentWanted() map[string]bool {
 		return nil
 	}
 	if p := c.wantContent.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// WantTurns sets the names whose turn the lane reads each pass by protocol
+// (runtime.TurnFenceProvider), on a leaf with no pane to snapshot: the
+// planner's rows whose fresh cycle is due.
+func (c *ObservationCache) WantTurns(names map[string]bool) {
+	if c != nil {
+		c.wantTurns.Store(&names)
+	}
+}
+
+// turnsWanted is the names the planner last asked the lane to read the
+// turn of.
+func (c *ObservationCache) turnsWanted() map[string]bool {
+	if c == nil {
+		return nil
+	}
+	if p := c.wantTurns.Load(); p != nil {
 		return *p
 	}
 	return nil
