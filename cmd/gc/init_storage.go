@@ -38,22 +38,11 @@ const initSplitBindingName = "infra"
 const initSplitBDMinVersion = "1.3.2"
 
 // initSplitBDRemedy is how an operator whose bd, reporting version, keeps a
-// split request single-store gets the split. It names exact pinned builds
-// (Inventory.PinnedVersion), by what the bd reports:
-//   - older than the oldest pinned OSS build: upgrade bd to the newest one;
-//   - newer than every pinned build, or unmatched in a pinned series:
-//     install the closest pinned build (bdClosestPinned);
-//   - a version gc cannot read or order: install one of the pinned builds.
+// split request single-store gets the split: what to install
+// (bdInstallRemedy, the same remedy gc bd's refusal gives), then gc storage
+// migrate.
 func initSplitBDRemedy(version string) string {
-	const then = " (https://github.com/gastownhall/beads/releases), then run gc storage migrate (docs/runbooks/split-storage-classes.md)."
-	oss := bdOSSPinnedBuilds()
-	if _, err := bdflags.CompareBdVersions(version, version); err != nil || len(oss) == 0 {
-		return "To split it, install a bd build gc pins: " + bdPinnedVersionList() + then
-	}
-	if older, err := bdflags.CompareBdVersions(version, oss[len(oss)-1].PinnedVersion()); err == nil && older < 0 {
-		return "To split it, upgrade bd to " + oss[0].PinnedVersion() + then
-	}
-	return "To split it, install bd " + bdClosestPinned(version).PinnedVersion() + then
+	return "To split it, " + bdInstallRemedy(version) + " (https://github.com/gastownhall/beads/releases), then run gc storage migrate (docs/runbooks/split-storage-classes.md)."
 }
 
 // parseInitStorageChoice parses --storage. Empty is initStorageUnset.
@@ -305,8 +294,9 @@ func initStorageLayout(cityPath string) (string, error) {
 //
 // A split city's gc bd runs only a bd whose command tree matches a pinned
 // inventory (bd_inventory_trust.go), so the bd is judged the same way: by its
-// tree, never by its version string alone, because every Enterprise build
-// reports 1.3.0 and an OSS build from main reports 1.3.2 with another tree. On
+// tree, never by its version string alone, because the pinned Enterprise
+// build reports 1.3.0 like OSS 1.3.0 and an OSS build from main reports 1.3.2
+// with another tree. On
 // top of that the floor holds OSS releases before 1.3.2 single-store (bd 1.3.1
 // has 1.3.2's tree): a binary reporting an older version is admitted only as
 // the pinned build its tree matched (the Enterprise 1.3.0 build). With no bd
@@ -325,7 +315,7 @@ func splitBDFloorHold() initSplitHold {
 		return initSplitHold{reason: fmt.Sprintf("gc could not check the command tree of bd%s at %s (%v), and a split city's gc bd runs only a bd whose tree gc pins", versionLabel(version), bdPath, err), remedy: initSplitBDRemedy(version)}
 	}
 	if inv == nil {
-		return initSplitHold{reason: fmt.Sprintf("the command tree of bd%s at %s matches no pinned gc bd inventory (gc pins %s), so a split city's gc bd would refuse it", versionLabel(version), bdPath, bdPinnedVersionList()), remedy: initSplitBDRemedy(version)}
+		return initSplitHold{reason: fmt.Sprintf("the command tree of bd%s at %s matches no pinned gc bd inventory (gc supports %s), so a split city's gc bd would refuse it", versionLabel(version), bdPath, bdPinnedVersionList()), remedy: initSplitBDRemedy(version)}
 	}
 	// A bd that reports no version gc can find (parseDepVersionLine takes
 	// the first token that starts with a digit and has a dot, so "v1.3.2"

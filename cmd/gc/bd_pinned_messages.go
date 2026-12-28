@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -53,12 +54,10 @@ func bdPinnedBuilds() []*bdflags.Inventory {
 	return out
 }
 
-// bdPinnedVersionList names the pinned OSS builds, newest first: "bd
-// 1.5.0-rc.2, 1.4.2, 1.4.0, 1.3.4 or 1.3.2". Messages never recommend the
-// pinned Enterprise build (bd-enterprise is deprecated); it is still
-// admitted on an exact tree match.
+// bdPinnedVersionList names the pinned builds a remedy may recommend
+// (bdSupportedPinnedBuilds), newest first: "bd 1.5.0-rc.2, 1.4.2 or 1.4.0".
 func bdPinnedVersionList() string {
-	builds := bdOSSPinnedBuilds()
+	builds := bdSupportedPinnedBuilds()
 	labels := make([]string, 0, len(builds))
 	for _, inv := range builds {
 		labels = append(labels, bdPinnedBuildLabel(inv))
@@ -82,6 +81,65 @@ func bdOSSPinnedBuilds() []*bdflags.Inventory {
 		}
 	}
 	return out
+}
+
+// bdSupportedPinnedBuilds returns the pinned OSS builds in the bd range this
+// gc supports ([bdSupportedMin, bdSupportedMaxExclusive), bd_version_range.go),
+// newest first: the only builds a remedy names, because gc start refuses a
+// bd outside the range. Messages never recommend the pinned Enterprise build
+// (bd-enterprise is deprecated), and older pins (1.3.x) are still admitted on
+// an exact tree match but never recommended.
+func bdSupportedPinnedBuilds() []*bdflags.Inventory {
+	var out []*bdflags.Inventory
+	for _, inv := range bdOSSPinnedBuilds() {
+		lo, lerr := bdflags.CompareBdVersions(inv.PinnedVersion(), bdSupportedMin)
+		hi, herr := bdflags.CompareBdVersions(inv.PinnedVersion(), bdSupportedMaxExclusive)
+		if lerr == nil && herr == nil && lo >= 0 && hi < 0 {
+			out = append(out, inv)
+		}
+	}
+	if len(out) == 0 {
+		return bdOSSPinnedBuilds()
+	}
+	return out
+}
+
+// bdInstallRemedy is what to install, for a bd reporting version that gc
+// cannot admit, naming only supported pins (bdSupportedPinnedBuilds):
+//   - a version gc cannot read or order: "install a bd build gc supports:
+//     bd 1.5.0-rc.2, 1.4.2 or 1.4.0";
+//   - a newer series than every pin (1.6.x): "install bd 1.5.0-rc.2 or
+//     upgrade gc" (a store a newer bd has touched may not reopen under the
+//     older one, so upgrading gc can be the only way);
+//   - older than every supported pin: "upgrade bd to 1.5.0-rc.2";
+//   - otherwise the closest pin when it is supported, else the newest:
+//     "install bd 1.4.2", or "install the released bd 1.4.2" when bd reports
+//     exactly that version.
+//
+// It starts lower-case; callers capitalize it at a sentence start.
+func bdInstallRemedy(version string) string {
+	supported := bdSupportedPinnedBuilds()
+	newest, oldest := supported[0], supported[len(supported)-1]
+	if _, err := bdflags.CompareBdVersions(version, version); err != nil {
+		return "install a bd build gc supports: " + bdPinnedVersionList()
+	}
+	if series, err := bdflags.BdVersionSeries(version); err == nil {
+		top, _ := bdflags.BdVersionSeries(newest.PinnedVersion())
+		if c, err := bdflags.CompareBdVersions(series+".0", top+".0"); err == nil && c > 0 {
+			return "install bd " + newest.PinnedVersion() + " or upgrade gc"
+		}
+	}
+	if c, err := bdflags.CompareBdVersions(version, oldest.PinnedVersion()); err == nil && c < 0 {
+		return "upgrade bd to " + newest.PinnedVersion()
+	}
+	target := newest
+	if closest := bdClosestPinned(version); slices.Contains(supported, closest) {
+		target = closest
+	}
+	if c, err := bdflags.CompareBdVersions(version, target.PinnedVersion()); err == nil && c == 0 {
+		return "install the released bd " + target.PinnedVersion()
+	}
+	return "install bd " + target.PinnedVersion()
 }
 
 // bdClosestPinned is the pinned build a refused binary is compared with and
@@ -156,20 +214,37 @@ func bdVerdictClosest(v bdTrustVerdict) *bdflags.Inventory {
 type bdUninventoriedError struct {
 	// msg names the binary and its first differences.
 	msg string
-	// closest labels the pinned build the remedy names ("1.5.0-rc.2").
-	closest string
+	// remedy is what to install (bdInstallRemedy), lower-case.
+	remedy string
 }
 
 // newBdUninventoriedError describes the refused binary at path: its
 // reported version, path and short sha256, then at most
 // bdRefusalDiffLimit differences from the closest pinned build.
 func newBdUninventoriedError(path string, v bdTrustVerdict) *bdUninventoriedError {
-	closest := bdPinnedBuildLabel(bdVerdictClosest(v))
-	msg := bdBinaryLabel(v.Version, path, v.SHA256) + " matches no bd build gc pins"
-	if len(v.Diffs) > 0 {
-		msg += "; differences from bd " + closest + ": " + bdVerdictDiffSummary(v)
+	return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdInstallRemedy(v.Version)}
+}
+
+// bdRefusalSummary names a refused binary and its first differences from
+// the closest pinned build. A binary reporting exactly that build's version
+// is told so: "bd 1.4.2 at … reports 1.4.2 but its commands differ from the
+// pinned 1.4.2 build: …".
+func bdRefusalSummary(path string, v bdTrustVerdict) string {
+	closest := bdVerdictClosest(v)
+	label := bdPinnedBuildLabel(closest)
+	msg := bdBinaryLabel(v.Version, path, v.SHA256)
+	if c, err := bdflags.CompareBdVersions(v.Version, closest.PinnedVersion()); err == nil && c == 0 {
+		msg += " reports " + v.Version + " but its commands differ from the pinned " + label + " build"
+		if len(v.Diffs) > 0 {
+			msg += ": " + bdVerdictDiffSummary(v)
+		}
+		return msg
 	}
-	return &bdUninventoriedError{msg: msg, closest: closest}
+	msg += " matches no bd build gc pins"
+	if len(v.Diffs) > 0 {
+		msg += "; differences from bd " + label + ": " + bdVerdictDiffSummary(v)
+	}
+	return msg
 }
 
 func (e *bdUninventoriedError) Error() string { return e.msg }
@@ -193,4 +268,12 @@ func bdInventoryLabel(name string) string {
 		return bdPinnedBuildLabel(inv)
 	}
 	return "an inventory this gc does not embed"
+}
+
+// bdCapitalize upper-cases the first letter of an ASCII sentence.
+func bdCapitalize(s string) string {
+	if s == "" || s[0] < 'a' || s[0] > 'z' {
+		return s
+	}
+	return string(s[0]-'a'+'A') + s[1:]
 }

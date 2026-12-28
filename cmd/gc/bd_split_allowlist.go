@@ -711,9 +711,9 @@ func (in bdClassGuardInput) pass() bdClassGuard { return bdClassGuard{args: in.b
 func bdUninventoriedRefusal(err error) string {
 	var uerr *bdUninventoriedError
 	if errors.As(err, &uerr) {
-		return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins (%s), because another build can have commands and flags gc has not vetted. Install bd %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", uerr, bdPinnedVersionList(), uerr.closest)
+		return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins, because another build can have commands and flags gc has not vetted (supported: %s). %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", uerr, bdPinnedVersionList(), bdCapitalize(uerr.remedy))
 	}
-	return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins (%s), because another build can have commands and flags gc has not vetted. Run `gc doctor` to check this city's bd, install bd %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err, bdPinnedVersionList(), bdPinnedBuildLabel(bdClosestPinned("")))
+	return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins, because another build can have commands and flags gc has not vetted (supported: %s). Run `gc doctor` to check this city's bd, %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err, bdPinnedVersionList(), bdInstallRemedy(""))
 }
 
 // bdClassFlipGuard is gc bd's split-city gate: the bd build check, the

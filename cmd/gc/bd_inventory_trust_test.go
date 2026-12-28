@@ -179,7 +179,7 @@ func TestBdTrustMatchesTheCommandTreeNotTheVersion(t *testing.T) {
 	if !slices.Contains(v.Diffs, `"update": --claim is missing`) {
 		t.Errorf("the refusal does not name the difference: %v", v.Diffs)
 	}
-	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), "matches no bd build gc pins") || !errors.Is(err, errBdUninventoried) {
+	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
 		t.Fatalf("bdInventoryForScope on a refused tree: %v", err)
 	}
 }
@@ -262,7 +262,7 @@ func TestBdTrustWalkIgnoresTheCallersEnvironment(t *testing.T) {
 	writeFakeTreeBd(t, bin, filepath.Join(dir, "help"), filepath.Join(dir, "log"), oss.HelpTree())
 	data, _ := os.ReadFile(bin)
 	// The colorized root: what CLICOLOR_FORCE does to bd's help.
-	script := strings.Replace(string(data), "key=\"\"\n", "if [ -n \"$CLICOLOR_FORCE$BD_NAME$BEADS_DIR\" ]; then printf '\\033[1mUsage\\033[0m\\n'; exit 0; fi\nkey=\"\"\n", 1)
+	script := strings.Replace(string(data), "key=\"\"\n", fmt.Sprintf("if [ -n \"$CLICOLOR_FORCE$BD_NAME\" ] || [ \"$BEADS_DIR\" = %q ]; then printf '\\033[1mUsage\\033[0m\\n'; exit 0; fi\nkey=\"\"\n", dir), 1)
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package bdflags
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -164,4 +165,80 @@ func TestDiffHelpTreesNeverEmbedsAnUnreadableBlock(t *testing.T) {
 	if !slices.Equal(d, []string{`"list": flags differ (gc cannot read the binary's flag block)`}) {
 		t.Fatalf("diffs = %q", d)
 	}
+}
+
+// TestDiffHelpTreesRefusesADuplicatedListing: a live listing that names a
+// command or alias twice (ParseHelp sorts but keeps duplicates) differs from
+// the pinned listing and matches no inventory (fail closed).
+func TestDiffHelpTreesRefusesADuplicatedListing(t *testing.T) {
+	pinned := InventoryByName("bd-1.5.0").HelpTree()
+	for _, tc := range []struct {
+		name, want string
+		mutate     func(HelpTree)
+	}{
+		{"root command", `bd: lists subcommand "show" 2 times; the pinned build lists it 1`, func(l HelpTree) {
+			r := l[""]
+			r.Subcommands = slices.Sorted(slices.Values(append(slices.Clone(r.Subcommands), "show")))
+			l[""] = r
+		}},
+		{"child command", `"comments": lists subcommand "add" 2 times; the pinned build lists it 1`, func(l HelpTree) {
+			c := l["comments"]
+			c.Subcommands = slices.Sorted(slices.Values(append(slices.Clone(c.Subcommands), "add")))
+			l["comments"] = c
+		}},
+		{"alias", "", func(l HelpTree) {
+			s := l["show"]
+			s.Aliases = slices.Sorted(slices.Values(append(slices.Clone(s.Aliases), s.Aliases[0])))
+			l["show"] = s
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := cloneHelpTree(pinned)
+			tc.mutate(live)
+			want := tc.want
+			if want == "" {
+				want = fmt.Sprintf(`"show": lists alias %q 2 times; the pinned build lists it 1`, pinned["show"].Aliases[0])
+			}
+			if d := DiffHelpTrees(pinned, live, -1); !slices.Equal(d, []string{want}) {
+				t.Errorf("diffs = %q, want [%q]", d, want)
+			}
+			if inv, _ := MatchHelpTree(live); inv != nil {
+				t.Errorf("a duplicated listing matched %s", inv.Name)
+			}
+		})
+	}
+	reordered := cloneHelpTree(pinned)
+	r := reordered[""]
+	subs := slices.Clone(r.Subcommands)
+	subs[0], subs[1] = subs[1], subs[0]
+	r.Subcommands = subs
+	reordered[""] = r
+	if d := DiffHelpTrees(pinned, reordered, -1); !slices.Equal(d, []string{"bd: subcommand listing is in another order"}) {
+		t.Errorf("reordered listing diffs = %q", d)
+	}
+}
+
+// TestDiffHelpTreesQuotesHostileNames: every name and value a difference
+// carries from bd's help is quoted, so no line breaks or control characters
+// reach a message, whatever the binary prints.
+func TestDiffHelpTreesQuotesHostileNames(t *testing.T) {
+	pinned := HelpTree{
+		"":     {Subcommands: []string{"list"}},
+		"list": {Aliases: []string{"ls"}, Flags: "      --limit int   max (default 5)"},
+	}
+	live := HelpTree{
+		"":                    {Subcommands: []string{"list", "x\n  -s, --sneaky"}},
+		"list":                {Aliases: []string{"ls", "l\x1b[1m"}, Flags: "      --limit int   max (default 5\x1b[31m)"},
+		"x\n      --injected": {},
+	}
+	d := DiffHelpTrees(pinned, live, -1)
+	if len(d) < 4 {
+		t.Fatalf("diffs = %q, want one per hostile difference", d)
+	}
+	for _, line := range d {
+		if strings.ContainsAny(line, "\n\r\x1b") {
+			t.Errorf("difference carries a raw control character: %q", line)
+		}
+	}
+	assertOneLineDiffs(t, d)
 }

@@ -28,10 +28,11 @@ import (
 
 // The bd trust policy for split cities: gc bd's allowlist is pinned to bd
 // COMMAND TREES, not to version strings. Version strings cannot be trusted —
-// every Enterprise build says 1.3.0, and OSS main says 1.3.2 with a tree that
-// differs from the v1.3.2 tag's — so a binary is accepted only when its
-// command tree equals the visible projection of a pinned inventory
-// (bdflags.MatchHelpTree), and that inventory's decisions then apply.
+// the pinned Enterprise build says 1.3.0 like OSS 1.3.0, and OSS main says
+// 1.3.2 with a tree that differs from the v1.3.2 tag's — so a binary is
+// accepted only when its command tree equals the visible projection of a
+// pinned inventory (bdflags.MatchHelpTree), and that inventory's decisions
+// then apply.
 //
 // How a binary's verdict is reached, cheapest first:
 //
@@ -277,7 +278,8 @@ func checkBdBuildInfo(bi *debug.BuildInfo, inv *bdflags.Inventory) error {
 		}
 		if v, ok := want[dep.Path]; ok {
 			if m.Version != v {
-				return fmt.Errorf("it was built with %s %s; inventory %s was dumped with %s, and gc resolves argv with that version", dep.Path, m.Version, inv.Name, v)
+				name := dep.Path[strings.LastIndex(dep.Path, "/")+1:]
+				return fmt.Errorf("built with %s %s; gc parses with %s; install a bd built with %s or upgrade gc", name, m.Version, v, v)
 			}
 			delete(want, dep.Path)
 		}
@@ -463,8 +465,8 @@ func bdBuildInfoRefusal(cityPath, bdPath, sum string, inv *bdflags.Inventory, er
 }
 
 // bdVerdictVersionProbe reads the version a refused binary reports (`bd
-// version`), in a walk scratch directory with the walk's fixed minimal
-// environment, or "" when it cannot. Tests replace it.
+// version`) in the walk's sandbox (bdSandboxCommand), or "" when it cannot.
+// Tests replace it.
 var bdVerdictVersionProbe = func(cityPath, bdPath string) string {
 	home, err := bdWalkScratchDir(cityPath)
 	if err != nil {
@@ -473,13 +475,7 @@ var bdVerdictVersionProbe = func(cityPath, bdPath string) string {
 	defer os.RemoveAll(home) //nolint:errcheck // best-effort cleanup
 	ctx, cancel := context.WithTimeout(context.Background(), bdWalkCommandTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bdPath, "version")
-	cmd.Dir = home
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + home}
-	cmd.Stdin = nil
-	cancelBdCommandAsGroup(cmd)
-	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.Output()
+	out, err := bdSandboxCommand(ctx, bdPath, home, "version").Output()
 	if err != nil {
 		return ""
 	}
@@ -499,12 +495,22 @@ const bdDiffDetailCap = 400
 func bdWalkScratchDir(cityPath string) (string, error) {
 	base := filepath.Join(cityPath, ".gc", "cache", "tmp")
 	removeStaleBdWalkDirs(base)
+	dir := ""
 	if err := os.MkdirAll(base, 0o755); err == nil {
-		if dir, err := os.MkdirTemp(base, "bd-walk-"); err == nil {
-			return dir, nil
+		dir, _ = os.MkdirTemp(base, "bd-walk-")
+	}
+	if dir == "" {
+		var err error
+		if dir, err = os.MkdirTemp("", "gc-bd-walk-"); err != nil {
+			return "", err
 		}
 	}
-	return os.MkdirTemp("", "gc-bd-walk-")
+	// The empty directory the sandbox's BEADS_DIR names (bdSandboxEnv).
+	if err := os.Mkdir(filepath.Join(dir, bdSandboxNoBeadsDir), 0o755); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
 }
 
 // removeStaleBdWalkDirs removes walk scratch dirs a killed gc left behind:
@@ -578,25 +584,54 @@ func fileSHA256(path string) (string, error) {
 }
 
 // bdHelpRunnerFor runs the bd binary at bdPath for a structural walk, in
-// home, with a fixed minimal environment: PATH, and HOME and TMPDIR both the
-// walk's scratch directory. The caller's environment never reaches the walk:
-// CLICOLOR_FORCE, BD_NAME, TMPDIR, a BEADS_DIR or a scope's config can all
-// change what --help prints. Each run is its own process group, killed whole
-// on timeout.
+// home, in the sandbox every judging run shares (bdSandboxCommand): the
+// caller's environment never reaches the walk, because CLICOLOR_FORCE,
+// BD_NAME, TMPDIR, a BEADS_DIR or a scope's config can all change what
+// --help prints. Each run is its own process group, killed whole on timeout.
 func bdHelpRunnerFor(bdPath, home string) bdHelpRunner {
-	env := []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + home}
 	return func(ctx context.Context, path []string) (string, error) {
 		ctx, cancel := context.WithTimeout(ctx, bdWalkCommandTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, bdPath, append(append([]string(nil), path...), "--help")...)
-		cmd.Dir = home
-		cmd.Env = env
-		cmd.Stdin = nil
-		cancelBdCommandAsGroup(cmd)
-		cmd.WaitDelay = 2 * time.Second
-		out, err := cmd.CombinedOutput()
+		out, err := bdSandboxCommand(ctx, bdPath, home, append(append([]string(nil), path...), "--help")...).CombinedOutput()
 		return string(out), err
 	}
+}
+
+// bdSandboxNoBeadsDir is the empty directory, inside a walk's scratch
+// directory, that BEADS_DIR names in the sandbox.
+const bdSandboxNoBeadsDir = "no-beads"
+
+// bdSandboxEnv is the whole environment of every bd process gc runs to judge
+// a binary (the help walk and the version probe): a fixed PATH; HOME and
+// TMPDIR the scratch directory, so no user config or caller's temp is read;
+// BEADS_DIR an empty directory, so a city inside a git work tree cannot
+// bind its .beads; and bd's metrics opt-outs (BD_DISABLE_METRICS,
+// DO_NOT_TRACK, BD_DISABLE_EVENT_FLUSH). The opt-out matters because the
+// sandbox hides the user's own (it lives in the environment or under HOME),
+// and `bd version` runs bd's root pre-run hook, which starts metrics.
+func bdSandboxEnv(home string) []string {
+	return []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + home,
+		"TMPDIR=" + home,
+		"BEADS_DIR=" + filepath.Join(home, bdSandboxNoBeadsDir),
+		"BD_DISABLE_METRICS=1",
+		"DO_NOT_TRACK=1",
+		"BD_DISABLE_EVENT_FLUSH=1",
+	}
+}
+
+// bdSandboxCommand is one bd run in a walk's sandbox: in home, with
+// bdSandboxEnv and no stdin, as its own process group killed whole when ctx
+// ends.
+func bdSandboxCommand(ctx context.Context, bdPath, home string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bdPath, args...)
+	cmd.Dir = home
+	cmd.Env = bdSandboxEnv(home)
+	cmd.Stdin = nil
+	cancelBdCommandAsGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	return cmd
 }
 
 // errBdUninventoried is wrapped by the error a split city returns for a bd

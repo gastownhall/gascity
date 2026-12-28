@@ -124,7 +124,11 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 			if claimed.Vouched {
 				how = "vouched for"
 			}
-			lines := []string{fmt.Sprintf("%s: %s was %s as bd %s, but its command tree matches %s", target.ScopeRoot, bdPath, how, bdInventoryLabel(claimed.Inventory), orNone(v.Inventory))}
+			head := fmt.Sprintf("%s: %s was %s as bd %s, but its command tree matches %s", target.ScopeRoot, bdPath, how, bdInventoryLabel(claimed.Inventory), orNone(v.Inventory))
+			if v.Inventory == "" {
+				head += fmt.Sprintf("; differences from bd %s:", bdPinnedBuildLabel(bdVerdictClosest(v)))
+			}
+			lines := []string{head}
 			if v.Inventory == "" {
 				lines = append(lines, bdDoctorDiffLines(v)...)
 			}
@@ -143,7 +147,7 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		r.Message = fmt.Sprintf("%d scope(s) run a bd whose command tree matches no pinned gc bd inventory, so gc bd refuses every command there", badScopes)
 		bad = append(bad, warn...)
 		r.Details = bad
-		r.FixHint = fmt.Sprintf("install a bd build gc pins: %s (each scope's details name the closest), or have the gc maintainers inventory this build", bdPinnedVersionList())
+		r.FixHint = fmt.Sprintf("install a bd build gc supports: %s (each scope's details name the build its differences are from), or have the gc maintainers inventory this build", bdPinnedVersionList())
 		return r
 	}
 	if len(warn) > 0 {

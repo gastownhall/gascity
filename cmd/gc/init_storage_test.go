@@ -478,7 +478,7 @@ func TestInitStorageSplitJudgesTheBDByItsCommandTree(t *testing.T) {
 		{name: "OSS 1.3.4", version: "bd version 1.3.4 (7ef2fd05e: HEAD@7ef2fd05eb0c)", inventory: "bd-1.3.4", wantSplit: true},
 		{name: "the pinned Enterprise 1.3.0 build", version: "bd version 1.3.0 (Enterprise dev, Observer unknown; 77612097cec0: enterprise@77612097cec0)", inventory: "bd-1.3.0-enterprise-77612097cec0", wantSplit: true},
 		{name: "an Enterprise build with no pinned tree", version: "bd version 1.3.0 (Enterprise dev, Observer unknown; d4c35678ec5e: enterprise@d4c35678ec5e)", remedy: upgrade},
-		{name: "an OSS main build reporting 1.3.2 with another tree", version: "bd version 1.3.2 (dev)", remedy: "install bd 1.3.2"},
+		{name: "an OSS main build reporting 1.3.2 with another tree", version: "bd version 1.3.2 (dev)", remedy: upgrade},
 		{name: "a release gc pins no tree for yet", version: "bd version 1.4.1", remedy: "install bd 1.4.2"},
 		{name: "an unversioned build with a pinned tree", version: "bd (development build)", inventory: "bd-1.3.4", wantSplit: true},
 	} {
@@ -890,7 +890,7 @@ func TestResolveInitStorageSplitAdmissionRuling(t *testing.T) {
 		{name: "OSS 1.3.2-rc.1, a prerelease of the floor", version: "bd version 1.3.2-rc.1 (dev)", inventory: "bd-1.3.2", want: []string{upgrade, "v" + initSplitBDMinVersion}},
 		{name: "OSS 1.3.3-rc.1, a prerelease above the floor", version: "bd version 1.3.3-rc.1 (dev)", inventory: "bd-1.3.2", wantSplit: true},
 		// A version gc cannot order is held, never guessed above the floor.
-		{name: "unorderable version", version: "bd version 1.3.x (dev)", inventory: "bd-1.3.2", want: []string{"cannot order", `"1.3.x"`, "install a bd build gc pins: " + bdPinnedVersionList()}},
+		{name: "unorderable version", version: "bd version 1.3.x (dev)", inventory: "bd-1.3.2", want: []string{"cannot order", `"1.3.x"`, "install a bd build gc supports: " + bdPinnedVersionList()}},
 		// At the floor exactly, on a later pinned tree: admitted.
 		{name: "OSS 1.3.2 on 1.3.4's tree", version: "bd version 1.3.2 (dev)", inventory: "bd-1.3.4", wantSplit: true},
 	} {
@@ -1047,7 +1047,7 @@ func TestInitFromSplitStorageNoticeAppliesPlainInitAdmission(t *testing.T) {
 				stubInitSplitBDJudge(t, "", nil)
 				return bd
 			},
-			wantNotice: []string{"matches no pinned gc bd inventory", "single-store", "install bd 1.3.4"},
+			wantNotice: []string{"matches no pinned gc bd inventory", "single-store", "upgrade bd to " + bdOSSPinnedBuilds()[0].PinnedVersion()},
 		},
 		{
 			name:   "remote session runtime",

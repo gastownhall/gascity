@@ -15,12 +15,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// The bd trust policy matches COMMAND TREES, not version strings: every
-// Enterprise build reports 1.3.0 and OSS main reports 1.3.2 with a tree
-// different from the tag's, so a version line cannot say which commands and
-// flags a binary has. gc accepts a bd only when the binary's visible command
-// tree equals the visible projection of a pinned inventory, and then applies
-// that inventory's decisions.
+// The bd trust policy matches COMMAND TREES, not version strings: OSS main
+// reports 1.3.2 with a tree different from the tag's, and the pinned
+// Enterprise build reports 1.3.0 like OSS 1.3.0, so a version line cannot
+// say which commands and flags a binary has. gc accepts a bd only when the
+// binary's visible command tree equals the visible projection of a pinned
+// inventory, and then applies that inventory's decisions.
 //
 // The live tree comes from bd's --help output (WalkHelp), the only structural
 // view bd exposes today. It shows every visible command, alias and flag with
@@ -313,12 +313,14 @@ func MatchHelpTree(live HelpTree) (*Inventory, map[string][]string) {
 //	"list": adds global --sneaky
 //	"comments": adds subcommand "foo"
 //
-// It never embeds a raw flag block.
+// It never embeds a raw flag block, and every name or value taken from bd's
+// help is quoted where it is formatted (helpPathLabel, %q, oneLine), so a
+// line never carries a line break or control character.
 func DiffHelpTrees(pinned, live HelpTree, limit int) []string {
 	var out []string
 	add := func(line string) {
 		if limit < 0 || len(out) < limit {
-			out = append(out, oneLine(line))
+			out = append(out, line)
 		}
 	}
 	for _, p := range slices.Sorted(mapsKeys(pinned)) {
@@ -329,17 +331,11 @@ func DiffHelpTrees(pinned, live HelpTree, limit int) []string {
 			continue
 		}
 		pv := pinned[p]
-		for _, a := range setDiff(pv.Aliases, lv.Aliases) {
-			add(fmt.Sprintf("%s: lacks alias %q", label, a))
+		for _, line := range listDiffLines("alias", pv.Aliases, lv.Aliases) {
+			add(label + ": " + line)
 		}
-		for _, a := range setDiff(lv.Aliases, pv.Aliases) {
-			add(fmt.Sprintf("%s: adds alias %q", label, a))
-		}
-		for _, sub := range setDiff(pv.Subcommands, lv.Subcommands) {
-			add(fmt.Sprintf("%s: lacks subcommand %q", label, sub))
-		}
-		for _, sub := range setDiff(lv.Subcommands, pv.Subcommands) {
-			add(fmt.Sprintf("%s: adds subcommand %q", label, sub))
+		for _, line := range listDiffLines("subcommand", pv.Subcommands, lv.Subcommands) {
+			add(label + ": " + line)
 		}
 		if pv.Flags != lv.Flags {
 			for _, line := range flagBlockDiffLines(pv.Flags, lv.Flags, false) {
@@ -417,6 +413,48 @@ func flagDiffLine(d FlagDiff, kind string) string {
 		return fmt.Sprintf("%s is now deprecated: %s", name, oneLine(d.Live))
 	}
 	return fmt.Sprintf("%s: %s %q → %q", name, oneLine(string(d.Kind)), d.Pinned, d.Live)
+}
+
+// listDiffLines compares a pinned and a live listing (aliases or
+// subcommands) exactly, as lists, and returns one line per difference: a
+// name one side lacks, a name listed a different number of times (a live
+// listing that names a command twice is a difference, never a match), or,
+// when the lists hold the same names the same number of times in another
+// order, one line saying so. Equal lists give no line.
+func listDiffLines(kind string, pinned, live []string) []string {
+	if slices.Equal(pinned, live) {
+		return nil
+	}
+	var out []string
+	for _, n := range setDiff(pinned, live) {
+		out = append(out, fmt.Sprintf("lacks %s %q", kind, n))
+	}
+	for _, n := range setDiff(live, pinned) {
+		out = append(out, fmt.Sprintf("adds %s %q", kind, n))
+	}
+	count := func(list []string, n string) int {
+		c := 0
+		for _, x := range list {
+			if x == n {
+				c++
+			}
+		}
+		return c
+	}
+	seen := map[string]bool{}
+	for _, n := range live {
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		if pc, lc := count(pinned, n), count(live, n); pc > 0 && pc != lc {
+			out = append(out, fmt.Sprintf("lists %s %q %d times; the pinned build lists it %d", kind, n, lc, pc))
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, kind+" listing is in another order")
+	}
+	return out
 }
 
 // setDiff returns the elements of a not in b, in a's order.

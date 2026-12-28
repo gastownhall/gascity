@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -114,26 +117,19 @@ func assertNoRawFlagBlock(t *testing.T, what string, lines ...string) {
 func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 	list := bdPinnedVersionList()
 	assertNamesNoInventoryID(t, "the pinned list", list)
-	if !strings.HasPrefix(list, "bd ") {
-		t.Fatalf("list = %q", list)
-	}
-	last := -1
-	for _, inv := range bdOSSPinnedBuilds() {
-		label := bdPinnedBuildLabel(inv)
-		at := strings.Index(list, label)
-		if at < 0 {
-			t.Fatalf("list %q does not name %s's version %q", list, inv.Name, label)
+	supported := bdSupportedPinnedBuilds()
+	labels := make([]string, 0, len(supported))
+	for _, inv := range supported {
+		labels = append(labels, inv.PinnedVersion())
+		if c, _ := bdflags.CompareBdVersions(inv.PinnedVersion(), bdSupportedMin); c < 0 {
+			t.Errorf("%s is below the supported bd range", inv.PinnedVersion())
 		}
-		if at < last {
-			t.Errorf("list %q is not newest first at %q", list, label)
+		if c, _ := bdflags.CompareBdVersions(inv.PinnedVersion(), bdSupportedMaxExclusive); c >= 0 {
+			t.Errorf("%s is above the supported bd range", inv.PinnedVersion())
 		}
-		last = at
 	}
-	if want := "bd " + bdOSSPinnedBuilds()[0].PinnedVersion() + ", "; !strings.HasPrefix(list, want) {
-		t.Errorf("list %q does not start with the newest build %q", list, want)
-	}
-	if strings.Contains(list, "Enterprise") {
-		t.Errorf("list %q recommends the Enterprise build", list)
+	if want := "bd 1.5.0-rc.2, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.0-rc.2,1.4.2,1.4.0" {
+		t.Errorf("list = %q (%v), want %q", list, labels, want)
 	}
 }
 
@@ -230,7 +226,7 @@ func TestBdSplitRefusalWithAnUnreadableVersion(t *testing.T) {
 		t.Fatalf("verdict = %+v, %v; want a refusal against %s with no version", v, err, newest.Name)
 	}
 	refusal := bdUninventoriedRefusal(newBdUninventoriedError(f.bin, v))
-	for _, want := range []string{"refused on this split city: bd at " + f.bin, `"list": --watch is missing`, "Install bd " + newest.PinnedVersion()} {
+	for _, want := range []string{"refused on this split city: bd at " + f.bin, `"list": --watch is missing`, "Install a bd build gc supports: " + bdPinnedVersionList()} {
 		if !strings.Contains(refusal, want) {
 			t.Errorf("refusal does not say %q:\n%s", want, refusal)
 		}
@@ -244,7 +240,7 @@ func TestBdSplitRefusalWithAnUnreadableVersion(t *testing.T) {
 // when gc could not judge the binary at all.
 func TestBdSplitRefusalOfAnUndeterminedTree(t *testing.T) {
 	refusal := bdUninventoriedRefusal(fmt.Errorf("checking /opt/bd's command tree: %w", errors.New("the walk exceeded 2m0s")))
-	for _, want := range []string{"the walk exceeded", bdPinnedVersionList(), "gc doctor", "install bd " + bdOSSPinnedBuilds()[0].PinnedVersion()} {
+	for _, want := range []string{"the walk exceeded", "gc doctor", "install a bd build gc supports: " + bdPinnedVersionList()} {
 		if !strings.Contains(refusal, want) {
 			t.Errorf("refusal does not say %q:\n%s", want, refusal)
 		}
@@ -330,11 +326,16 @@ func TestInitSplitBDRemedyMatrix(t *testing.T) {
 	for _, tc := range []struct{ name, version, want string }{
 		{"older than the oldest pinned build", "1.3.1", "upgrade bd to " + newest},
 		{"a prerelease of the oldest pinned build", oldest + "-rc.1", "upgrade bd to " + newest},
-		{"newer than every pinned build", "1.6.0", "install bd " + newest},
+		{"newer series than every pinned build", "1.6.0", "install bd " + newest + " or upgrade gc"},
 		{"a later patch of the newest series", "1.5.3", "install bd " + newest},
 		{"same series, unmatched", "1.4.1", "install bd 1.4.2"},
-		{"unreadable", "", "install a bd build gc pins: " + bdPinnedVersionList()},
-		{"unorderable", "1.x", "install a bd build gc pins: " + bdPinnedVersionList()},
+		{"exactly a pinned version, unmatched", "1.4.2", "install the released bd 1.4.2"},
+		// 1.3.x pins are admitted on an exact tree but outside the range
+		// gc supports, so a remedy never names one.
+		{"a 1.3 build below the supported range", "1.3.3", "upgrade bd to " + newest},
+		{"OSS 1.3.0", "1.3.0", "upgrade bd to " + newest},
+		{"unreadable", "", "install a bd build gc supports: " + bdPinnedVersionList()},
+		{"unorderable", "1.x", "install a bd build gc supports: " + bdPinnedVersionList()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := initSplitBDRemedy(tc.version)
@@ -358,7 +359,7 @@ func TestInitSplitHoldNamesPinnedVersions(t *testing.T) {
 	stubInitBDVersion(t, "bd version 1.5.3 (dev)")
 	stubInitSplitBDJudge(t, "", nil)
 	notice := splitBDFloorHold().notice()
-	for _, want := range []string{"bd v1.5.3", "gc pins " + bdPinnedVersionList(), "install bd " + bdOSSPinnedBuilds()[0].PinnedVersion()} {
+	for _, want := range []string{"bd v1.5.3", "gc supports " + bdPinnedVersionList(), "install bd " + bdOSSPinnedBuilds()[0].PinnedVersion()} {
 		if !strings.Contains(notice, want) {
 			t.Errorf("notice %q does not say %q", notice, want)
 		}
@@ -386,8 +387,8 @@ func TestBdOSS130GetsAnOSSPin(t *testing.T) {
 		t.Fatalf("verdict = %+v, %v; want a refusal against an OSS pin", v, err)
 	}
 	refusal := bdUninventoriedRefusal(newBdUninventoriedError(f.bin, v))
-	if !strings.Contains(refusal, "Install bd 1.3.4,") || strings.Contains(refusal, "Enterprise") {
-		t.Errorf("refusal for OSS 1.3.0 = %s; want install bd 1.3.4 and no Enterprise build", refusal)
+	if !strings.Contains(refusal, "Upgrade bd to "+bdOSSPinnedBuilds()[0].PinnedVersion()+",") || strings.Contains(refusal, "Enterprise") || strings.Contains(refusal, "Install bd 1.3") {
+		t.Errorf("refusal for OSS 1.3.0 = %s; want upgrade to the newest supported pin and no Enterprise build", refusal)
 	}
 
 	// A build-info failure on the Enterprise tree is not answered with the
@@ -443,5 +444,172 @@ func TestBdVerdictClosestNeverNamesTheEnterpriseBuild(t *testing.T) {
 	}
 	if msg := bdUninventoriedRefusal(newBdUninventoriedError("/opt/bd", v)); strings.Contains(msg, " Enterprise") {
 		t.Errorf("refusal names the Enterprise build: %s", msg)
+	}
+}
+
+// TestBdVersionProbeRunsInTheWalkSandbox pins the `bd version` probe's
+// environment, working directory and process handling: exactly the walk's
+// sandbox environment (bd's metrics opt-outs set, BEADS_DIR an empty scratch
+// directory, nothing from the caller), the scratch directory as cwd, and a
+// timed-out probe killed with its whole process group.
+func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
+	city := t.TempDir()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bd")
+	dump := filepath.Join(dir, "dump")
+	writeScriptBd(t, bin, fmt.Sprintf("env | sort > %q\npwd > %q.cwd\n[ -d \"$BEADS_DIR\" ] && [ -z \"$(ls -A \"$BEADS_DIR\")\" ] && echo empty > %q.beads\necho 'bd version 1.5.3 (dev)'\n", dump, dump, dump))
+	t.Setenv("BD_DISABLE_METRICS", "")
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("BEADS_DIR", city)
+	t.Setenv("GC_PROBE_LEAK", "1")
+	if got := bdVerdictVersionProbe(city, bin); got != "1.5.3" {
+		t.Fatalf("probe = %q, want 1.5.3", got)
+	}
+	cwdData, err := os.ReadFile(dump + ".cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := strings.TrimSpace(string(cwdData))
+	if want := filepath.Join(city, ".gc", "cache", "tmp"); filepath.Dir(cwd) != want || !strings.HasPrefix(filepath.Base(cwd), "bd-walk-") {
+		t.Errorf("probe cwd = %q, want a bd-walk- scratch directory under %s", cwd, want)
+	}
+	envData, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(envData)), "\n") {
+		// The shell itself adds these.
+		if k, _, _ := strings.Cut(line, "="); k == "PWD" || k == "SHLVL" || k == "_" || k == "OLDPWD" {
+			continue
+		}
+		got = append(got, line)
+	}
+	want := bdSandboxEnv(cwd)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("probe environment =\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+	for _, need := range []string{"BD_DISABLE_METRICS=1", "DO_NOT_TRACK=1", "BD_DISABLE_EVENT_FLUSH=1", "BEADS_DIR=" + filepath.Join(cwd, bdSandboxNoBeadsDir)} {
+		if !slices.Contains(want, need) {
+			t.Errorf("the sandbox environment lacks %s", need)
+		}
+	}
+	if _, err := os.Stat(dump + ".beads"); err != nil {
+		t.Errorf("BEADS_DIR was not an existing empty directory: %v", err)
+	}
+
+	// A probe that hangs is killed with its process group: a child it
+	// started does not outlive it.
+	pidFile := filepath.Join(dir, "child.pid")
+	writeScriptBd(t, bin, fmt.Sprintf("sleep 300 &\necho $! > %q\nwait\n", pidFile))
+	prev := bdWalkCommandTimeout
+	bdWalkCommandTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { bdWalkCommandTimeout = prev })
+	if got := bdVerdictVersionProbe(city, bin); got != "" {
+		t.Fatalf("a hung probe = %q, want none", got)
+	}
+	pidData, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("the hung probe's child %d outlived it", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestBdBuildInfoRefusalNamesVersionsNotIDs runs the real build-info check
+// on a bd built with another pflag, matching the pinned Enterprise tree: the
+// refusal uses the parser-drift wording, names versions only (never an
+// inventory id, in any case) and never the Enterprise build.
+func TestBdBuildInfoRefusalNamesVersionsNotIDs(t *testing.T) {
+	enterprise := bdflags.InventoryByName("bd-1.3.0-enterprise-77612097cec0")
+	f := newTrustFixture(t, enterprise.HelpTree())
+	bdBuildInfoCheck = func(_ string, inv *bdflags.Inventory) error {
+		return checkBdBuildInfo(&debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
+			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion},
+			{Path: "github.com/spf13/pflag", Version: "v1.0.11"},
+		}}, inv)
+	}
+	stubBdVerdictVersion(t, "1.5.3")
+	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil || v.Inventory != "" {
+		t.Fatalf("verdict = %+v, %v; want a build-info refusal", v, err)
+	}
+	refusal := bdUninventoriedRefusal(newBdUninventoriedError(f.bin, v))
+	want := "built with pflag v1.0.11; gc parses with " + enterprise.Provenance.PflagVersion + "; install a bd built with " + enterprise.Provenance.PflagVersion + " or upgrade gc"
+	if !strings.Contains(refusal, want) {
+		t.Errorf("refusal does not say %q:\n%s", want, refusal)
+	}
+	lower := strings.ToLower(refusal)
+	for _, inv := range bdflags.Inventories() {
+		if strings.Contains(lower, strings.ToLower(inv.Name)) {
+			t.Errorf("refusal names inventory id %s: %s", inv.Name, refusal)
+		}
+	}
+	if strings.Contains(lower, "enterprise") || strings.Contains(lower, "inventory bd-") {
+		t.Errorf("refusal names the Enterprise build or an inventory: %s", refusal)
+	}
+}
+
+// TestBdVouchRefusalNamesVersionsNotIDs: gc storage vouch-bd's refusal of a
+// binary matching nothing names the closest pinned build by version.
+func TestBdVouchRefusalNamesVersionsNotIDs(t *testing.T) {
+	c := newBdParityCity(t, bdParityOpts{storage: bdSQLRefusalSplitStorage})
+	pinBdBuildInfoForTest(t)
+	cfg, err := loadBdPassthroughConfig(c.city, os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(c.bin, "bd")
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help"), filepath.Join(c.scratch, "log"), withoutFlag(bdflags.InventoryByName("bd-1.4.2").HelpTree(), "update", "--claim"))
+	stubBdVerdictVersion(t, "1.4.1")
+	_, err = vouchBdForScope(c.city, bdCityScopeTarget(c.city, cfg))
+	if err == nil {
+		t.Fatal("vouch-bd vouched for a tree matching nothing")
+	}
+	msg := err.Error()
+	for _, want := range []string{"refusing to vouch", "bd 1.4.1 at " + bin, "differences from bd 1.4.2: ", `"update": --claim is missing`, "gc supports " + bdPinnedVersionList()} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("vouch refusal does not say %q: %s", want, msg)
+		}
+	}
+	lower := strings.ToLower(msg)
+	for _, inv := range bdflags.Inventories() {
+		if strings.Contains(lower, strings.ToLower(inv.Name)) {
+			t.Errorf("vouch refusal names inventory id %s: %s", inv.Name, msg)
+		}
+	}
+	assertNoRawFlagBlock(t, "vouch refusal", msg)
+}
+
+// TestBdTrustRefusesADuplicatedListing: a bd whose root help lists a
+// command twice matches no pinned build, end to end.
+func TestBdTrustRefusesADuplicatedListing(t *testing.T) {
+	oss := bdflags.InventoryByName("bd-1.5.0")
+	tree := bdflags.HelpTree{}
+	for p, v := range oss.HelpTree() {
+		tree[p] = v
+	}
+	root := tree[""]
+	root.Subcommands = slices.Sorted(slices.Values(append(slices.Clone(root.Subcommands), "show")))
+	tree[""] = root
+	f := newTrustFixture(t, tree)
+	stubBdVerdictVersion(t, oss.PinnedVersion())
+	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil || v.Inventory != "" {
+		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
+	}
+	if want := `bd: lists subcommand "show" 2 times; the pinned build lists it 1`; !slices.Contains(v.Diffs, want) {
+		t.Errorf("diffs = %q, want %q", v.Diffs, want)
 	}
 }
