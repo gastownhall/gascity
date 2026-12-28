@@ -202,6 +202,8 @@ var bdSplitRefusedAliases = map[string]string{
 	"formula primitives": "an alias of formula schema, which is not allowlisted",
 	"backup add":         "an alias of backup init; use backup init",
 	"backup rm":          "an alias of backup remove, which is not allowlisted",
+	"bdp show":           "an alias of bdp get, which is refused",
+	"bdp patch":          "an alias of bdp update, which is refused",
 }
 
 // bdSplitRefusal is the decision for a command path that is not allowlisted.
@@ -306,6 +308,45 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	"migrate-issues":    {"a hidden spelling of migrate issues, which is not vetted", bdSplitAltBulk},
 	"__gw-credential":   {"a hidden enterprise credential helper", bdSplitAltRequest},
 	"observer":          {"enterprise observer administration is not vetted", bdSplitAltRequest},
+
+	// bd 1.4.0's versioned-history read, `versions <id>`. The by-id door does
+	// not route it (bdByIDSubjectTable takes a verb only when every pinned
+	// inventory resolves it alike, and bd 1.3.x has no versions), so for a
+	// bead the binding holds bd would answer from the work store. It fails
+	// closed until it is vetted.
+	"versions": {"not vetted on split cities yet", bdSplitAltRequest},
+
+	// bd 1.5.0's credential verbs for an HTTP server (bd serve, a hosted
+	// beads service). They read no bead store; they fail closed until vetted.
+	// auth login is refused with its own reason: for a credentials-file
+	// section with method = helper, bd runs the helper in its foreground
+	// process group with the terminal and no timeout, so a gc bd run inside
+	// an agent session would wait on a prompt (a device code, a browser)
+	// nobody answers.
+	"auth":       {"HTTP server credential administration is not vetted on split cities yet", bdSplitAltRequest},
+	"auth login": {"for a method = helper section bd runs the credential helper in the foreground with the terminal and no timeout, so it can wait on a prompt (a device code, a browser) that no agent session answers", bdSplitAltRequest},
+
+	// bd 1.5.0's experimental BDP client verbs. They talk to the BDP service
+	// the workspace is connected to (bd connect), never to a local store, and
+	// gc routes none of that service's reads or writes.
+	"bdp":     {"it runs BDP primitives against a BDP service gc does not route; its create, put, update and delete write there unjudged", bdSplitAltRequest},
+	"call":    {"it calls any operation of the connected BDP service, which gc does not route, so gc cannot judge what it writes", bdSplitAltRequest},
+	"pull":    {"it streams the connected BDP service's events, which gc does not route; not vetted", bdSplitAltRequest},
+	"reflect": {"it lists what the connected BDP service offers, which gc does not route; not vetted", bdSplitAltRequest},
+	"asbuilt": {"it runs the connected BDP service's own command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+	"stdlib":  {"it runs the BDP standard library's command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+
+	// bd 1.5.0-rc.2's personal HTTP and BDP services: `remote` names them,
+	// logs in to them and picks defaults (the global -R/--remote selects one
+	// for a command and is refused with the other redirect flags, and a
+	// qualified //NAME/ID operand is refused with it:
+	// bdSplitQualifiedOperandPaths), and
+	// `disconnect` undoes `connect`. None of it touches a store gc routes; it
+	// fails closed until vetted. remote login is refused with its own reason,
+	// as auth login is.
+	"remote":       {"personal HTTP and BDP service administration (named services, their logins and defaults) is not vetted on split cities yet", bdSplitAltRequest},
+	"remote login": {"it reads a token from stdin or runs a credential helper's login, which can wait on input that no agent session answers, and it stores the credential in the OS keychain", bdSplitAltRequest},
+	"disconnect":   {"it detaches the workspace from the HTTP or BDP service bd connect attached, which gc does not route", bdSplitAltRequest},
 }
 
 // bdSplitRedirectFlags are the flags, on any command, that point bd at a
@@ -341,6 +382,20 @@ var bdSplitRedirectFlags = map[string]string{
 	"--discard-remote": "it replaces remote history",
 	"--destroy-token":  "it authorizes destroying a store",
 }
+
+// bdSplitQualifiedOperandPaths are the commands whose operands bd 1.5.0-rc.2
+// reads as qualified //NAME/ID references (beads cmd/bd/qualified.go,
+// planQualified): such an operand sends the command to the named remote NAME,
+// as the global -R/--remote does, and it is refused on a split city wherever
+// it appears among the operands (after --, and under an alias, too). The bdp
+// verbs planQualified also reads are refused outright. planQualified reads
+// only positional operands: a show --id value is a literal local id, and bd
+// itself refuses a // line in delete --from-file.
+var bdSplitQualifiedOperandPaths = map[string]bool{"show": true, "update": true, "close": true, "delete": true}
+
+// bdSplitQualifiedOperandWhy is why a qualified operand is refused, in the
+// words of the redirect flags it stands in for.
+const bdSplitQualifiedOperandWhy = "a qualified //NAME/ID operand names a bd named remote, outside the store gc judged"
 
 // bdSplitReviewedPathFlags are path-shaped flags that do NOT redirect the
 // store, and why. TestGcBdSplitRefusesEveryRedirectFlag requires every
@@ -557,6 +612,13 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 	for _, long := range slices.Sorted(maps.Keys(res.Flags)) {
 		if ok, why := bdSplitVetted(cmd, local, long); !ok {
 			return refuse("gc bd %s: refused on this split city: %s is not allowed here (%s). gc forwards only vetted flags for %s (%s). Nothing was written.", label, long, why, label, bdSplitAltRequest)
+		}
+	}
+	if bdSplitQualifiedOperandPaths[path] {
+		for _, operand := range res.Positionals {
+			if strings.HasPrefix(operand, "//") {
+				return refuse("gc bd %s: refused on this split city: the operand %q is not allowed here (%s). Name the bead by its own id; gc bd --rig <rig> picks the scope. Nothing was written.", label, operand, bdSplitQualifiedOperandWhy)
+			}
 		}
 	}
 	return bdSplitResolution{path: path, cmd: cmd, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}

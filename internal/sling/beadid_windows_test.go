@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -59,11 +60,11 @@ func TestSlingBatchRefusesAChildIDCmdExeWouldRead(t *testing.T) {
 	cfg := &config.City{Workspace: config.Workspace{Name: "test"}, Agents: []config.Agent{a}}
 	runner := newFakeRunner()
 	deps := testDeps(cfg, runtime.NewFake(), runner.run)
-	deps.Store = beads.NewMemStoreFrom(0, []beads.Bead{
+	deps.Store = beadstest.Work(beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "BL-0", Title: "convoy", Type: "convoy", Status: "open", Metadata: map[string]string{}},
 		{ID: "BL-1", Title: "clean", Type: "task", Status: "open", ParentID: "BL-0", Metadata: map[string]string{}},
 		{ID: "BL-2&calc", Title: "child", Type: "task", Status: "open", ParentID: "BL-0", Metadata: map[string]string{}},
-	}, nil)
+	}, nil))
 
 	result, _ := DoSlingBatch(SlingOpts{Target: a, BeadOrFormula: "BL-0"}, deps, deps.Store)
 	if want := "custom-dispatch " + runtime.ShellQuote("BL-1"); !slices.Equal(runner.calls, []string{want}) {

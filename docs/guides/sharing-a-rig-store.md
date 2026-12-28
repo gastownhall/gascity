@@ -23,6 +23,59 @@ build". Do not attach a bead store that another city also uses until you run
 a build that enforces the setting.
 </Warning>
 
+## One live city per store
+
+The rule is one live city per bead store: per Beads Cloud project, per Dolt
+database, whichever backs it. Run a second city, on this machine or another,
+against a store of its own. Two live cities on one store take each other's
+work: each adopts the other's sessions and claims the other's tasks as its own.
+
+gc keeps a presence record of each running city in every bead store it uses,
+and checks those records wherever a city attaches to a store:
+
+| Where | Another live city uses the store as the same rig, or either city uses it as its city store | Another live city uses the store as a rig with another name |
+|---|---|---|
+| `gc start`, and the supervisor starting a city | refuses to start the city | warns |
+| `gc rig add`, and a rig created through the API | refuses to add the rig, before `city.toml` changes | warns |
+| `gc init` | warns; the start that follows refuses | warns |
+| `gc doctor` | `shared-bead-store` error | `shared-bead-store` warning |
+| A running city | logs a warning when such a city appears | logs a warning |
+
+The city store counts on either side because a city's city-scoped agents and
+its sessions live there: two cities that share one collide even when their rig
+names differ. Under different rig names, rig-scoped work stays apart, but both
+cities' city-scoped agents read the shared store, so work routed to a
+city-scoped agent can be taken by either city.
+
+A refusal names the other city, where it runs, and when its record expires:
+
+```text
+gc start: another live city uses a bead store of city "north", and two cities on one store adopt each other's sessions and claim each other's work:
+  rig alpha: city "south" (build-2, /srv/south) uses this store as rig alpha, last seen 40s ago, live until 2026-12-26T10:10:00Z
+    fix: rename rig alpha in one of the two cities, or attach it to a bead store no other city uses
+Or stop the other city (gc stop in its directory); a city that is no longer running stops counting when its record expires, at the time shown. A supervised city is retried, so it starts once the other city stops or its record expires. To start anyway, set GC_SHARED_STORE_GUARD=warn (in the supervisor's environment for a supervised city): both cities then take each other's work.
+```
+
+- A running city rewrites its records every two minutes, and a record not
+  rewritten for ten minutes stops counting, so a city that crashed holds a
+  store for at most that long. `gc stop` retires the records at once. A
+  supervised city that is refused is retried automatically, so it starts once
+  the other city stops. A suspended city keeps its stores cold and writes no
+  records; it writes them again when it resumes, and warns if another city
+  took a store meanwhile.
+- A restart never finds the city itself: the records carry an identity gc keeps
+  in `.gc/city-id`, and a record left by an earlier run on the same host and
+  directory also counts as the city's own, even when `.gc/` did not survive (a
+  container whose city directory is recreated on every start). A copy of the
+  city directory that brings `.gc/` along has the same identity, and gc warns
+  when both copies run; remove `.gc/city-id` in the copy to give it its own.
+- A check that cannot read a store warns and lets the command go on.
+- Both cities need a gc with this check: an older gc writes no record.
+- `GC_SHARED_STORE_GUARD=warn` turns the refusals into warnings. For a
+  supervised city it belongs in the supervisor's environment; `gc start` and
+  `gc supervisor install` copy it from the calling shell into the launchd or
+  systemd service file.
+
 ## Set it
 
 ```toml

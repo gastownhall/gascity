@@ -660,7 +660,7 @@ func TestCheckSchemaCompatSummariesAreStable(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.checker.checkSchemaCompat("/city"); got.Summary != tt.want {
+			if got := tt.checker.checkSchemaCompat("/city", ""); got.Summary != tt.want {
 				t.Fatalf("summary = %q, want %q", got.Summary, tt.want)
 			}
 		})
@@ -933,12 +933,15 @@ func TestCheckSchemaCompatGate(t *testing.T) {
 			c := PreflightChecker{
 				SchemaLatestVersion:        tt.latestMain,
 				SchemaLatestIgnoredVersion: tt.latestIgnored,
-				AllowSchemaBehindMigrate:   func(string) bool { return tt.allowBehind },
+				// Every row is a gap within one beads series; the series
+				// rules are TestCheckSchemaCompatOptInNeverCrossesASeries's.
+				SchemaSeriesFloor:        1,
+				AllowSchemaBehindMigrate: func(string) bool { return tt.allowBehind },
 				DatabaseSchemaCursors: func(string) (PreflightSchemaCursors, bool, error) {
 					return tt.cursors, true, nil
 				},
 			}
-			got := c.checkSchemaCompat("/city")
+			got := c.checkSchemaCompat("/city", "")
 			if got.State != tt.want {
 				t.Fatalf("state = %q, want %q (summary: %q)", got.State, tt.want, got.Summary)
 			}
@@ -991,7 +994,7 @@ func TestCheckSchemaCompatNeverReadsBDContextEnvelopeSchemaVersion(t *testing.T)
 			return PreflightSchemaCursors{Main: 66}, true, nil
 		},
 	}
-	got := c.checkSchemaCompat("/city")
+	got := c.checkSchemaCompat("/city", "")
 	if got.State != PreflightCheckPass {
 		t.Fatalf("checkSchemaCompat state = %q, want %q — the envelope's schema_version (1) must never be mistaken for the database schema (66)", got.State, PreflightCheckPass)
 	}
@@ -999,14 +1002,16 @@ func TestCheckSchemaCompatNeverReadsBDContextEnvelopeSchemaVersion(t *testing.T)
 
 // TestPreflightBlocksOnSchemaBehindWithoutOptIn is the Check()-level
 // end-to-end shape of the schema-behind gate: a city whose database schema
-// (65) is behind what the linked beads library can open (66). Opening it
-// would let the linked library migrate the database forward, which requires
-// an explicit opt-in (beads.allow_schema_behind_migrate) — without it, this
-// BLOCKS and stays on BdStore, naming both remedies, even though bd's own
-// semver string ("1.1.0") differs from the linked library's ("1.3.1") in
-// exactly the way TestPreflightEligibleOnSemverSkewWithCompatibleSchema
-// shows is, on its own, never blocking: eligibility here is decided by the
-// schema result, not semver.
+// (65) is behind what the linked beads library can open (66), within the
+// linked series (floor 64). Opening it would let the linked library migrate
+// the database forward, which requires an explicit opt-in
+// (beads.allow_schema_behind_migrate) — without it, this BLOCKS and stays on
+// BdStore, naming both remedies, even though bd's own semver string ("1.3.0")
+// differs from the linked library's ("1.3.1") in exactly the way
+// TestPreflightEligibleOnSemverSkewWithCompatibleSchema shows is, on its own,
+// never blocking: eligibility here is decided by the schema result, not
+// semver. A gap the opt-in could not migrate (across a series) is
+// TestPreflightNeverOffersTheOptInToABdOneFourCityAfterTheOneFiveLink's.
 func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 	scope := "/city/rigs/legacy"
 	fs := fsys.NewFake()
@@ -1022,8 +1027,9 @@ func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 		Provider:            "bd",
 		BeadsLibraryVersion: "1.3.1",
 		SchemaLatestVersion: 66,
+		SchemaSeriesFloor:   64,
 		BDContext: func(string) (PreflightBDContext, error) {
-			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.1.0"}, nil
+			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.3.0"}, nil
 		},
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
@@ -1043,9 +1049,9 @@ func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 	if result.Fallback != PreflightFallbackBdStore {
 		t.Errorf("Fallback = %q, want %q", result.Fallback, PreflightFallbackBdStore)
 	}
-	const wantOptInSubstring = "beads.allow_schema_behind_migrate"
+	const wantOptInSubstring = "beads.allow_schema_behind_migrate = true"
 	if !strings.Contains(result.FallbackReason, wantOptInSubstring) {
-		t.Errorf("FallbackReason = %q, want it to name the opt-in %s", result.FallbackReason, wantOptInSubstring)
+		t.Errorf("FallbackReason = %q, want it to offer the opt-in %s", result.FallbackReason, wantOptInSubstring)
 	}
 	const wantMigrateSubstring = "`bd migrate schema`"
 	if !strings.Contains(result.FallbackReason, wantMigrateSubstring) {
@@ -1054,10 +1060,12 @@ func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 }
 
 // TestPreflightEligibleOnSchemaBehindWithOptIn is the same city with the
-// opt-in set: the schema gate PASSes (opening will migrate the database
+// opt-in set, its gap within the linked beads series (floor 64) and its bd of
+// that series: the schema gate PASSes (opening will migrate the database
 // forward, which the operator has explicitly allowed), and the scope is
 // fully ELIGIBLE — the semver difference remains a non-degrading,
-// informational WARN.
+// informational WARN. An opt-in never crosses a series
+// (TestCheckSchemaCompatOptInNeverCrossesASeries).
 func TestPreflightEligibleOnSchemaBehindWithOptIn(t *testing.T) {
 	scope := "/city/rigs/legacy"
 	fs := fsys.NewFake()
@@ -1073,8 +1081,9 @@ func TestPreflightEligibleOnSchemaBehindWithOptIn(t *testing.T) {
 		Provider:            "bd",
 		BeadsLibraryVersion: "1.3.1",
 		SchemaLatestVersion: 66,
+		SchemaSeriesFloor:   64,
 		BDContext: func(string) (PreflightBDContext, error) {
-			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.1.0"}, nil
+			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.3.0"}, nil
 		},
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil

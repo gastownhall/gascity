@@ -25,7 +25,9 @@ import (
 // allocator can run the same collectors, with every partial rule they carry,
 // and get parity with legacy by construction.
 //
-// legacyDemandReads is today's calls, unchanged: a nil reads is legacy.
+// legacyDemandReads is today's calls, unchanged: a nil reads is legacy. A
+// controller's passes give it the city's live-read backoff, which skips a live
+// read of a store that just failed it (demand_live_backoff.go).
 // v2DemandReads does no remote I/O. An exact leg (its CachingStore's backing
 // declares beads.CachedReadExact) is read through its cache, which refreshes
 // dirty rows and falls back to the local backing when it cannot serve; any
@@ -87,18 +89,35 @@ func newReadyDemandCacheWithReads(reads demandReads) *readyDemandCache {
 }
 
 // legacyDemandReads is the legacy reconciler's demand reads, call for call.
-type legacyDemandReads struct{}
+// The zero value is today's calls. With backoff set (a controller's passes,
+// controllerDemandReads and the external-reads lane), RawOpen and ReadyAll
+// skip a store whose same live read just failed, patrol being the backoff's
+// first window (demandLiveBackoff).
+type legacyDemandReads struct {
+	backoff *demandLiveBackoff
+	patrol  time.Duration
+}
 
-func (legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
-	return listOpenForControllerDemandLive(store)
+func (r legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
+	read := func() ([]beads.Bead, error) { return listOpenForControllerDemandLive(store) }
+	if r.backoff == nil {
+		return read()
+	}
+	return r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadOpen, r.patrol, read)
 }
 
 func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
 	return listBothTiersForControllerDemand(store, query)
 }
 
-func (legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+func (r legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
+	read := func() ([]beads.Bead, error) {
+		return beads.HandlesFor(store).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	}
+	if r.backoff == nil {
+		return read()
+	}
+	return r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadReady, r.patrol, read)
 }
 
 func (legacyDemandReads) CachedReady(store beads.Store) ([]beads.Bead, error) {
@@ -128,10 +147,11 @@ func demandLegCache(store beads.Store) (cache *beads.CachingStore, exact bool) {
 // v2DemandReads is the v2 allocator's demand reads for one pass, at one
 // clock (now). Per read:
 //
-//   - RawOpen and ReadyAll on an exact leg: the cache's List{open} and its
-//     strict ReadyContext, falling back to Ready, which reads the local
-//     backing. On an exact backing the cached status is the raw status and
-//     the cached ready projection is complete.
+//   - RawOpen and ReadyAll on an exact leg: the cache's List{open}, less the
+//     rows the backing's Live "open" leaves out (beads.LiveOpenLeavesOut),
+//     and its strict ReadyContext, falling back to Ready, which reads the
+//     local backing. On an exact backing the cached status is the raw status
+//     and the cached ready projection is complete.
 //   - RawOpen and ReadyAll on any other leg: the recording's copy of
 //     legacy's own live read. A missing source, or one past its freshness,
 //     is a PartialResultError with no rows: the collectors
@@ -194,8 +214,26 @@ func (r *v2DemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 		return r.recorded(store, "raw_open", func(l legRecording) ([]beads.Bead, error) { return l.RawOpen, l.RawOpenErr })
 	}
 	return r.once(demandLegRead{leg: cache, shape: "raw_open"}, func() ([]beads.Bead, error) {
-		return cache.List(beads.ListQuery{Status: "open", AllowScan: true, TierMode: beads.TierBoth})
+		rows, err := cache.List(beads.ListQuery{Status: "open", AllowScan: true, TierMode: beads.TierBoth})
+		return exactLegRawOpen(rows, r.now), err
 	})
+}
+
+// exactLegRawOpen is an exact leg's raw open from its cache's open rows: those
+// rows less the ones the backing's own Live "open" leaves out
+// (beads.LiveOpenLeavesOut). It returns a new slice, since rows may alias the
+// cache.
+func exactLegRawOpen(rows []beads.Bead, now time.Time) []beads.Bead {
+	if len(rows) == 0 {
+		return rows
+	}
+	out := make([]beads.Bead, 0, len(rows))
+	for _, b := range rows {
+		if !beads.LiveOpenLeavesOut(b, now) {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // Cached memoizes by status alone: the collectors' cached Lists differ only

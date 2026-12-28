@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 )
 
@@ -104,4 +105,25 @@ func eventLogOffset(path string) int64 {
 		return 0
 	}
 	return info.Size()
+}
+
+// TestPromptQuerySetupTimeoutCoversProductWaits pins the setup deadline to the
+// product's own wait budget (ga-dqu2v4kt): gc init and gc rig add wait up to
+// config.DefaultStartReadyTimeout inside, and the rig-add reload queues behind
+// the default mayor session start, so a smaller deadline fails on a loaded
+// host whatever the diff. The upper bound keeps the deadline a real bound: a
+// setup that truly hangs must still fail the test.
+//
+// It is declared in the last source file on purpose: rules_go shards tests
+// round-robin in source order, so a test added earlier shifts the long tests
+// after it (scripts/integration_shards_test.go).
+func TestPromptQuerySetupTimeoutCoversProductWaits(t *testing.T) {
+	if promptQuerySetupTimeout <= config.DefaultStartReadyTimeout {
+		t.Errorf("promptQuerySetupTimeout = %s, want more than the product's own wait budget %s",
+			promptQuerySetupTimeout, config.DefaultStartReadyTimeout)
+	}
+	if limit := 2 * config.DefaultStartReadyTimeout; promptQuerySetupTimeout > limit {
+		t.Errorf("promptQuerySetupTimeout = %s, want at most %s so a real hang still fails the test",
+			promptQuerySetupTimeout, limit)
+	}
 }

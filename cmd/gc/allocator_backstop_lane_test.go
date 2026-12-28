@@ -1510,7 +1510,7 @@ func TestBackstopLaneRepairStopsBetweenHalvesOnShutdown(t *testing.T) {
 		{ID: "ga-run", Type: "task", Status: "in_progress", Assignee: clobberSessionName, Metadata: clobberedWorkDir()},
 		workBead("ga-slot", "rig-A/planner-2", "", "open", 5),
 	}, nil)
-	runBackstopDemandRepairs(ctx, externalReadsEnv{Cfg: cfg, CityStore: cancelOnWriteStore{Store: mem, cancel: cancel}, Sessions: newSessionBeadSnapshot([]beads.Bead{stampTestSession(clobberSessionName, clobberLiveWorkDir)})}, io.Discard)
+	runBackstopDemandRepairs(ctx, externalReadsEnv{Cfg: cfg, CityStore: cancelOnWriteStore{Store: mem, cancel: cancel}, Sessions: newSessionBeadSnapshot([]beads.Bead{stampTestSession(clobberSessionName, clobberLiveWorkDir)})}, nil, io.Discard)
 	if ctx.Err() == nil {
 		t.Fatal("fixture: the assigned half wrote nothing, so shutdown never began")
 	}

@@ -131,7 +131,7 @@ var (
 
 var (
 	controllerStatusStandaloneFallbackTimeout = 250 * time.Millisecond
-	statusObservationTimeout                  = 750 * time.Millisecond
+	statusObservationTimeout                  = statusObservationTimeoutDefault
 	statusSessionSnapshotTimeout              = 3 * time.Second
 	// statusOrderHealthTimeout bounds each order-health check in the text
 	// route's Orders leg; a check with no verdict by then is reported

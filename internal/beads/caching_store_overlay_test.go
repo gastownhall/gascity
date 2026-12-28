@@ -23,6 +23,21 @@ type counterMemStore struct {
 	*MemStore
 }
 
+// unprojectedMemStore is a MemStore that offers its cache no ready projection,
+// the backing shape these cache-mechanics tests were written against: the rows
+// keep whatever IsBlocked the test stored, and readiness derives from deps.
+type unprojectedMemStore struct {
+	*MemStore
+}
+
+func (unprojectedMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
+func (counterMemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
+}
+
 func (s counterMemStore) Count(_ context.Context, query ListQuery, excludeTypes ...string) (int, error) {
 	rows, err := s.List(query)
 	if err != nil {
@@ -762,6 +777,12 @@ func TestOverlayConcurrentHammer(t *testing.T) {
 // the shim that reproduces the exact R1 failure the overlay rework must close.
 type depStrippingStore struct {
 	*MemStore
+}
+
+// enrichReadyProjectionForCache declines to project: the shim models a backing
+// whose rows carry neither edges nor a ready verdict.
+func (depStrippingStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return items, nil
 }
 
 func stripDepFields(b Bead) Bead {

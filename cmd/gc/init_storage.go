@@ -312,10 +312,32 @@ func splitBDFloorHold() initSplitHold {
 	if inv == nil {
 		return initSplitHold{reason: fmt.Sprintf("the command tree of bd%s at %s matches no pinned gc bd inventory (%s), so a split city's gc bd would refuse it", versionLabel(version), bdPath, pinnedBdInventoryNames()), remedy: initSplitBDRemedy}
 	}
-	if version != "" && compareVersions(version, initSplitBDMinVersion) < 0 && compareVersions(version, inv.Version) != 0 {
+	if version == "" {
+		return initSplitHold{}
+	}
+	if below, err := splitBDBelowFloor(version, inv); err != nil {
+		return initSplitHold{reason: fmt.Sprintf("bd at %s reports version %q, which gc cannot order against v%s, the oldest bd release a split city admits", bdPath, version, initSplitBDMinVersion), remedy: initSplitBDRemedy}
+	} else if below {
 		return initSplitHold{reason: fmt.Sprintf("bd v%s at %s is older than v%s, the oldest bd release a split city admits", version, bdPath, initSplitBDMinVersion), remedy: initSplitBDRemedy}
 	}
 	return initSplitHold{}
+}
+
+// splitBDBelowFloor reports whether a bd reporting version, whose tree
+// matched inv, falls under the split floor: it orders below
+// initSplitBDMinVersion by semver precedence (bdflags.CompareBdVersions, so
+// 1.3.2-rc.1 is below 1.3.2) and is not inv's own pinned version. It returns
+// the comparison's error for a version gc cannot order, which the caller holds
+// rather than guess it above the floor.
+func splitBDBelowFloor(version string, inv *bdflags.Inventory) (bool, error) {
+	if same, err := bdflags.CompareBdVersions(version, inv.PinnedVersion()); err == nil && same == 0 {
+		return false, nil
+	}
+	below, err := bdflags.CompareBdVersions(version, initSplitBDMinVersion)
+	if err != nil {
+		return false, err
+	}
+	return below < 0, nil
 }
 
 // versionLabel renders a parsed bd version for a notice, or nothing when bd
