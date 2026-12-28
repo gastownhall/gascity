@@ -293,6 +293,15 @@ acknowledgement does not match. If its size stayed the same while some of its
 issues changed, the run closes the ones you did not review too, so release
 right after you review.
 
+To keep records with specific labels out of step 5 permanently, set
+`GC_REAPER_STALE_ISSUE_EXEMPT_LABELS` in the order environment to a
+comma-separated list, for example `keep:record, audit/retained`. Spaces around
+items and empty items are ignored. Each label may contain only letters, digits,
+`.`, `_`, `:`, `/`, and `-`. An invalid item skips step 5 and raises an
+anomaly; other steps continue. Exempt records do not count toward a burst.
+Startup health episodes are also excluded: they are per-session bookkeeping
+records, updated by the session lifecycle rather than closed as work.
+
 To let larger bursts close without review, raise the max in `city.toml`;
 `0` turns the guard off:
 
