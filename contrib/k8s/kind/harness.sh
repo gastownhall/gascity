@@ -19,16 +19,19 @@
 #     already present; INJECT_FAILURE and HARNESS_WORKAROUNDS_OFF exist for
 #     proving the report and the workaround inventory
 #
-# Usage:  harness.sh all          # preflight up build push deploy city smoke, then down + report
-#         harness.sh up|build|push|deploy|city|smoke|down|status|report
+# Usage:  harness.sh all          # preflight up build push deploy city smoke mail, then down + report
+#         harness.sh up|build|push|deploy|city|smoke|mail|down|status|report
 #
 # Everything is configured by environment; no prompts. State lives under
 # $HARNESS_STATE (never /tmp: hosts sweep it daily). Exit 0 only when the slung
 # bead is verified closed AND cleanup of everything this run made succeeded.
 #
-# SMOKE_AGENT=probe (default) runs a deterministic, LLM-free shell agent: it
+# SMOKE_AGENT=probe (default) runs deterministic, LLM-free shell agents: one
 # claims routed work with `gc hook --claim` inside its pod and closes it with
-# bd. It needs no credentials. SMOKE_AGENT=claude runs the example coder agent;
+# bd, and the mail stage proves that one agent pod reads, with gc mail commands,
+# what another agent pod sent (the default provider, mail as beads; no mail
+# setting in the city, no volume shared between the pods). It needs no
+# credentials. SMOKE_AGENT=claude runs the example coder agent;
 # it needs CLAUDE_CREDENTIALS_JSON (its refresh token is removed before it
 # enters the cluster) and spends model tokens; this lane never runs it.
 #
@@ -52,6 +55,7 @@ DOLT_PF_PORT="${DOLT_PF_PORT:-13307}"
 API_PORT="${API_PORT:-19443}"                          # the city controller API (loopback)
 SMOKE_AGENT="${SMOKE_AGENT:-probe}"                    # probe | claude
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-300}"                  # seconds for the slung bead to close
+MAIL_WAIT=180                                          # seconds the reader pod waits for its mail
 INJECT_FAILURE="${INJECT_FAILURE:-none}"               # none | smoke | before-report
 HARNESS_WORKAROUNDS_OFF="${HARNESS_WORKAROUNDS_OFF:-}" # comma-separated inventory ids
 KIND_VERSION="${KIND_VERSION:-v0.33.0}"
@@ -119,7 +123,7 @@ secure_state() {
   fi
 }
 case "$CMD" in
-  all|up|build|push|deploy|city|smoke|down|status|report) secure_state ;;
+  all|up|build|push|deploy|city|smoke|mail|down|status|report) secure_state ;;
 esac
 
 # Time budget (see the T_* settings): WINDOW_END is the $SECONDS value after
@@ -503,7 +507,76 @@ start_dolt_pf() {
   die "dolt port-forward did not come up"
 }
 
-# write_agents writes the probe agent (and, in claude mode, the coder agent).
+# write_probe_agent writes agent $1, which runs its own probe-agent.sh. $2 is
+# max_active_sessions and $3 the pod env line.
+write_probe_agent() {
+  cat > "$CITY/agents/$1/agent.toml" <<EOF
+start_command = "sh {{.ConfigDir}}/agents/$1/probe-agent.sh"
+prompt_mode = "none"
+process_names = ["sh"]
+min_active_sessions = 0
+max_active_sessions = $2
+$3
+EOF
+}
+
+# write_mail_agents writes the two probe agents of the mail check, each a named
+# session with its own identity, so mail-reader resolves as a recipient before
+# its pod has done anything. $1 is the pod env line.
+write_mail_agents() {
+  mkdir -p "$CITY/agents/mail-sender" "$CITY/agents/mail-reader"
+  cat > "$CITY/agents/mail-sender/probe-agent.sh" <<'SH'
+#!/bin/sh
+# Claim routed work, mail a run-unique nonce to mail-reader, close the bead.
+cd "${GC_DIR:-/workspace}" 2>/dev/null || cd /workspace
+while :; do
+  id=$(gc hook --claim --json 2>/dev/null | jq -r 'select(.action == "work") | .bead_id // empty')
+  if [ -n "$id" ]; then
+    if out=$(gc mail send mail-reader "k8s-mail-nonce:$(cat /proc/sys/kernel/random/uuid)" 2>&1); then
+      reason="mail sent"
+    else
+      reason="mail send failed: $out"
+    fi
+    echo "PROBE $reason ($id) $out"
+    bd close "$id" --reason "$reason" || echo "PROBE CLOSE-FAILED $id"
+  fi
+  sleep 3
+done
+SH
+  cat > "$CITY/agents/mail-reader/probe-agent.sh" <<'SH'
+#!/bin/sh
+# Claim routed work, wait for mail (gc mail commands only), and close the bead
+# with the message id and nonce. $1 is the seconds to wait.
+cd "${GC_DIR:-/workspace}" 2>/dev/null || cd /workspace
+while :; do
+  id=$(gc hook --claim --json 2>/dev/null | jq -r 'select(.action == "work") | .bead_id // empty')
+  if [ -n "$id" ]; then
+    reason="no mail before the deadline"
+    end=$(( $(date +%s) + $1 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+      msg=$(gc mail inbox --json | jq -r '.messages[0].id // empty')
+      if [ -n "$msg" ]; then
+        nonce=$(gc mail read "$msg" --json | jq -r '.message.body' | sed -n 's/.*k8s-mail-nonce:\([0-9a-f-]*\).*/\1/p')
+        if [ -n "$nonce" ]; then reason="mail $msg nonce $nonce"; break; fi
+      fi
+      sleep 3
+    done
+    echo "PROBE $reason ($id)"
+    bd close "$id" --reason "$reason" || echo "PROBE CLOSE-FAILED $id"
+  fi
+  sleep 3
+done
+SH
+  local a
+  for a in mail-sender mail-reader; do
+    write_probe_agent "$a" 1 "$1"
+    printf '\n[[named_session]]\ntemplate = "%s"\nmode = "always"\n' "$a" >> "$CITY/city.toml"
+  done
+  sed -i "s|agents/mail-reader/probe-agent.sh\"|agents/mail-reader/probe-agent.sh $MAIL_WAIT\"|" "$CITY/agents/mail-reader/agent.toml"
+}
+
+# write_agents writes the probe agent and the mail check's two (and, in claude
+# mode, the coder agent).
 # Arguments: database name and project id; both are empty when the pod env is
 # left to gc (workaround switched off).
 write_agents() {
@@ -539,14 +612,8 @@ SH
   if wa_on pod-init-no-database; then kv+=("GC_DOLT_DATABASE = \"$db\"" "GC_BEADS_PROJECT_ID = \"$pid\""); fi
   kv+=('BD_DISABLE_METRICS = "1"')
   local podenv="env = { $(IFS=,; printf '%s' "${kv[*]}" | sed 's/,/, /g') }"
-  cat > "$CITY/agents/probe/agent.toml" <<EOF
-start_command = "sh {{.ConfigDir}}/agents/probe/probe-agent.sh"
-prompt_mode = "none"
-process_names = ["sh"]
-min_active_sessions = 0
-max_active_sessions = 2
-$podenv
-EOF
+  write_probe_agent probe 2 "$podenv"
+  if [ "$SMOKE_AGENT" = probe ]; then write_mail_agents "$podenv"; fi
   if [ "$SMOKE_AGENT" = claude ]; then
     cp -rf "$GASCITY_SRC/contrib/k8s/agents/coder" "$CITY/agents/"
     printf '\n%s\n' "$podenv" >> "$CITY/agents/coder/agent.toml"
@@ -654,6 +721,40 @@ smoke() {
     nap $(( left < 5 ? left : 5 ))
   done
   die "$id not verified closed within ${limit}s (last host status: $st)"
+}
+
+# sling_bead slings $2 to agent $1 and prints the new bead's id.
+sling_bead() {
+  local out id
+  out=$(cd "$CITY" && GCX_CAP=$T_GC gcx gc sling "$1" "$2") || die "gc sling $1 failed: $out"
+  id=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | head -1)
+  [ -n "$id" ] || die "sling printed no bead id: $out"
+  printf '%s' "$id"
+}
+
+# mail proves mail between two agent pods. The host gives the verdict from its
+# own gc (mail-verdict.py), not from what the pods claim.
+mail() {
+  if [ "$SMOKE_AGENT" != probe ]; then log "mail check: probe mode only"; return 0; fi
+  local reader sender id t0=$SECONDS limit left msg
+  limit=$(cap_for $(( MAIL_WAIT + 60 )))
+  reader=$(sling_bead mail-reader "k8s mail smoke: read your mail and close this bead.")
+  sender=$(sling_bead mail-sender "k8s mail smoke: send mail to mail-reader and close this bead.")
+  log "mail check: $sender -> mail-sender, $reader -> mail-reader; waiting up to ${limit}s"
+  for id in "$sender" "$reader"; do
+    while [ "$(host_status "$id")" != closed ]; do
+      left=$(( limit - (SECONDS - t0) ))
+      [ "$left" -gt 0 ] || die "mail check: $id not verified closed within ${limit}s"
+      nap $(( left < 5 ? left : 5 ))
+    done
+  done
+  ( cd "$CITY" && GCX_CAP=$T_QUERY gcx gc bd show "$reader" --json ) >"$RUN/mail-bead.json" || die "mail check: cannot read $reader"
+  msg=$(python3 -I "$KIND_DIR/mail-verdict.py" message-id "$RUN/mail-bead.json") || die "mail check: the reader got no mail"
+  ( cd "$CITY" && GCX_CAP=$T_QUERY gcx gc mail count mail-reader --json ) >"$RUN/mail-count.json" || die "mail check: host gc mail count"
+  ( cd "$CITY" && GCX_CAP=$T_QUERY gcx gc mail peek "$msg" --json ) >"$RUN/mail-message.json" || die "mail check: host gc mail peek $msg"
+  msg=$(python3 -I "$KIND_DIR/mail-verdict.py" check mail-sender mail-reader "$RUN/mail-count.json" "$RUN/mail-message.json" "$RUN/mail-bead.json") \
+    || die "mail check failed"
+  log "PASS: mail between pods in $(( SECONDS - t0 ))s ($msg, verified on the host)"
 }
 
 status() { bounded "$T_QUERY" kubectl -n "$NAMESPACE" get pods -o wide 2>&1; cat "$CREATED" 2>/dev/null; }
@@ -827,7 +928,7 @@ run_all() {
   trap finish EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
-  stage preflight; stage up; stage build; stage push; stage deploy; stage city; stage smoke
+  stage preflight; stage up; stage build; stage push; stage deploy; stage city; stage smoke; stage mail
 }
 
 # A stage subcommand continues the run recorded in the state dir. `up` starts
@@ -835,7 +936,7 @@ run_all() {
 # run's resources.
 case "$CMD" in
   all) run_all ;;
-  up|build|push|deploy|city|smoke)
+  up|build|push|deploy|city|smoke|mail)
     mkdirs; : >> "$RUN/stages.tsv"; : >> "$RUN/evidence.tsv"; : >> "$RUN/versions.tsv"
     trap finish EXIT; trap 'exit 143' TERM; trap 'exit 130' INT
     if [ "$CMD" = up ]; then claim; else OWNED=1; fi
@@ -843,5 +944,5 @@ case "$CMD" in
   down) mkdirs; OWNED=1; trap finish EXIT; down ;;
   report) mkdirs; OWNED=1; trap finish EXIT; : ;;
   status) status ;;
-  *) echo "usage: $0 all|up|build|push|deploy|city|smoke|down|status|report" >&2; exit 2 ;;
+  *) echo "usage: $0 all|up|build|push|deploy|city|smoke|mail|down|status|report" >&2; exit 2 ;;
 esac

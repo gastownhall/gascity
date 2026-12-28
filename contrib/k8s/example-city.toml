@@ -72,9 +72,6 @@ namespace = "gc"
 # allocate pod UIDs. LINUX_USERNAME retains its legacy root/useradd/chown/su
 # startup and therefore cannot be admitted by Restricted Pod Security.
 
-[mail]
-provider = "exec:gc-mail-mcp-agent-mail"
-
 # For 50+ agents, increase patrol_interval to reduce API pressure.
 # Default is 30s. Increase further for 100+ agents.
 # [daemon]

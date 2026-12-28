@@ -25,8 +25,6 @@
 #   GC_K8S_CONTEXT     - kubectl context (default: current)
 #   GC_K8S_DOLT_HOST   - Deprecated Dolt service DNS compatibility fallback (default: dolt.gc.svc.cluster.local)
 #   GC_K8S_DOLT_PORT   - Deprecated Dolt service port compatibility fallback (default: 3307)
-#   GC_K8S_MCP_MAIL_HOST - mcp-agent-mail service DNS (default: mcp-mail.gc.svc.cluster.local)
-#   GC_K8S_MCP_MAIL_PORT - mcp-agent-mail service port (default: 8765)
 #   GC_K8S_CPU_REQUEST - Pod CPU request (default: 500m)
 #   GC_K8S_MEM_REQUEST - Pod memory request (default: 1Gi)
 #   GC_K8S_CPU_LIMIT   - Pod CPU limit (default: 2)
@@ -53,8 +51,6 @@ NS="${GC_K8S_NAMESPACE:-gc}"
 IMAGE="${GC_K8S_IMAGE:-}"
 DEFAULT_DOLT_HOST="${GC_K8S_DOLT_HOST:-dolt.gc.svc.cluster.local}"
 DEFAULT_DOLT_PORT="${GC_K8S_DOLT_PORT:-3307}"
-MCP_MAIL_HOST="${GC_K8S_MCP_MAIL_HOST:-mcp-mail.gc.svc.cluster.local}"
-MCP_MAIL_PORT="${GC_K8S_MCP_MAIL_PORT:-8765}"
 CPU_REQ="${GC_K8S_CPU_REQUEST:-500m}"
 MEM_REQ="${GC_K8S_MEM_REQUEST:-1Gi}"
 CPU_LIM="${GC_K8S_CPU_LIMIT:-2}"
@@ -290,9 +286,6 @@ case "$op" in
 
     # Build env array for the pod. Remove controller-only exec providers
     # (GC_BEADS, GC_SESSION, GC_EVENTS) — agents use native bd against dolt.
-    # Derive mail project from city name so all agents share one namespace.
-    mail_project=$(echo "$env_json" | jq -r '.GC_CITY // "/workspace"')
-
     dolt_env_json=$(jq -n       --arg emit_dolt_env "$emit_dolt_env"       --arg dolt_host "$dolt_host"       --arg dolt_port "$dolt_port" '
       if $emit_dolt_env == "true" then
         {
@@ -329,21 +322,17 @@ case "$op" in
     # to write. This script mounts only the claude-credentials secret
     # (read-only, mode 0644), so bake both files into the image that way, or
     # copy them out of that secret with `install -m 600` in pre_start.
-    env_array=$(echo "$env_json" | jq       --arg stage_ctrl "$ctrl_city"       --arg stage_city "$stage_city_name"       --argjson dolt_env "$dolt_env_json"       --arg mcp_mail_url "http://${MCP_MAIL_HOST}:${MCP_MAIL_PORT}"       --arg mcp_mail_project "$mail_project"       --arg tmux_session "$TMUX_SESSION"       --arg pod_dir "$pod_work_dir" '
+    env_array=$(echo "$env_json" | jq       --arg stage_ctrl "$ctrl_city"       --arg stage_city "$stage_city_name"       --argjson dolt_env "$dolt_env_json"       --arg tmux_session "$TMUX_SESSION"       --arg pod_dir "$pod_work_dir" '
       del(.BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT,
           .BEADS_HTTP_TOKEN,
           .GC_BEADS, .GC_SESSION, .GC_EVENTS,
           .GC_DOLT_HOST, .GC_DOLT_PORT, .GC_DOLT_MANAGED_LOCAL,
-          .GC_K8S_DOLT_HOST, .GC_K8S_DOLT_PORT,
-          .GC_MAIL, .GC_MCP_MAIL_URL, .GC_MCP_MAIL_PROJECT)
+          .GC_K8S_DOLT_HOST, .GC_K8S_DOLT_PORT)
       | .GC_CITY = "/workspace" | .GC_DIR = $pod_dir
       | . + $dolt_env
       | to_entries
       | map({name: .key, value: (.value | tostring)})
-      + [{name: "GC_MCP_MAIL_URL", value: $mcp_mail_url},
-         {name: "GC_MCP_MAIL_PROJECT", value: $mcp_mail_project},
-         {name: "GC_MAIL", value: "exec:gc-mail-mcp-agent-mail"},
-         {name: "GC_TMUX_SESSION", value: $tmux_session},
+      + [{name: "GC_TMUX_SESSION", value: $tmux_session},
          {name: "CLAUDE_CONFIG_DIR", value: "/home/gcagent/.claude"}]
       + (if $stage_ctrl != "" then
            [{name: "GC_REMOTE_STAGE_CONTROLLER", value: $stage_ctrl},

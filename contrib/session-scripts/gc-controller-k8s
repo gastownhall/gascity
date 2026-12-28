@@ -326,12 +326,7 @@ case "$op" in
                 {name: "GC_K8S_IMAGE", value: $agent_image},
                 {name: "GC_K8S_NAMESPACE", value: $ns},
                 {name: "GC_K8S_PREBAKED", value: $prebaked},
-                {name: "GC_K8S_SERVICE_ACCOUNT", value: $agent_sa},
-                {name: "GC_K8S_MCP_MAIL_HOST", value: "mcp-mail.gc.svc.cluster.local"},
-                {name: "GC_K8S_MCP_MAIL_PORT", value: "8765"},
-                {name: "GC_MAIL", value: "exec:gc-mail-mcp-agent-mail"},
-                {name: "GC_MCP_MAIL_URL", value: "http://mcp-mail.gc.svc.cluster.local:8765"},
-                {name: "GC_MCP_MAIL_PROJECT", value: "/workspace"}
+                {name: "GC_K8S_SERVICE_ACCOUNT", value: $agent_sa}
               ]
               + (if $agent_run_as_user != "" then [{name: "GC_K8S_RUN_AS_USER", value: $agent_run_as_user}] else [] end)
               + (if $agent_run_as_group != "" then [{name: "GC_K8S_RUN_AS_GROUP", value: $agent_run_as_group}] else [] end)

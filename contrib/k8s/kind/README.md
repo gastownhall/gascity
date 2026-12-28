@@ -85,11 +85,22 @@ measured nothing about necessity, so its report and job summary print
 "verified needed: not measured" and `verified_needed_measured` is `false`; a
 zero there would read as "none needed".
 
+## The mail check
+
+After the smoke stage, the `mail` stage proves mail between two agent pods with
+the default provider (mail as beads): the city has no `[mail]` section and the
+pods share no volume. `mail-sender` sends `mail-reader` a run-unique nonce;
+`mail-reader` reads it with `gc mail` commands and closes its bead with the
+message id and nonce. The host's own `gc` then gives the verdict
+(`mail-verdict.py`): one message, from the sender to the reader, carrying the
+nonce in the reader's close reason.
+
 ## What the probe lane does not cover
 
 `SMOKE_AGENT=probe` (the only mode CI runs) needs no credential and covers no
-Claude login, trust, inference, mail or rig path. `SMOKE_AGENT=claude` needs
-`CLAUDE_CREDENTIALS_JSON` and spends model tokens; it is for a person to run.
+Claude login, trust, inference or rig path. `SMOKE_AGENT=claude` needs
+`CLAUDE_CREDENTIALS_JSON` and spends model tokens; it is for a person to run,
+and it skips the mail check.
 The docker engine path is only exercised on a runner. The namespace is
 `gc`, as `contrib/k8s` hard-codes it.
 

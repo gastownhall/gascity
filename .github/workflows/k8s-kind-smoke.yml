@@ -16,7 +16,7 @@ name: Kubernetes kind smoke
 # runs locally. Every accommodation it makes for a gascity defect is a marked,
 # derived inventory entry (contrib/k8s/kind/workaround-inventory.json), and
 # the report counts them per mode: probe mode covers no Claude login, trust,
-# inference, mail or rig path. Refs #9522.
+# inference or rig path. Refs #9522.
 on:
   pull_request:
     types:

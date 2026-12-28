@@ -287,7 +287,7 @@ def render_markdown(report: dict) -> str:
         lines.append("Applied: " + ", ".join(wa["applied"]))
         lines.append("")
     if report.get("mode") == "probe":
-        lines.append("This probe run exercises no Claude login, trust, inference, mail or rig path; "
+        lines.append("This probe run exercises no Claude login, trust, inference or rig path; "
                      "those are not covered by this lane.")
     return "\n".join(lines) + "\n"
 

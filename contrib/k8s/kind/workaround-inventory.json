@@ -82,7 +82,7 @@
         "claude": "applied"
       },
       "mode_notes": {
-        "probe": "applied (mcp-mail rollout is waited on even though the probe sends no mail)"
+        "probe": "applied (mcp-mail rollout is waited on even though the probe's mail check does not use it)"
       },
       "necessity_evidence": "journal 23:31",
       "removal_condition": "after ga-61pa5gih.7: drop the securityContext patch (keep only the image override until the image is published), mcp-mail rolls out, probe bead closes"

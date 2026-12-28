@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **Kubernetes agents use mail as beads, gc's default mail provider.** The
+  example city, the session script and the controller script no longer select
+  `exec:gc-mail-mcp-agent-mail` or set `GC_MCP_MAIL_*`, and
+  `GC_K8S_MCP_MAIL_HOST`/`GC_K8S_MCP_MAIL_PORT` are gone. A `city.toml` copied
+  from the old example still selects that provider: delete its `[mail]`
+  section. Mail held on an mcp_agent_mail server is not migrated. A mail
+  provider you configure yourself still reaches agent pods.
+
 - **A config that writes both the unrestricted mode and a restriction no longer
   loads, and a restriction written alone replaces the unrestricted default.**
   This covers the claude, codex, gemini, grok and antigravity harnesses
