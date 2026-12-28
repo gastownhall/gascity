@@ -3234,25 +3234,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   claude or codex seat on tmux while its busy indicator shows (#6748).
 - **A Beads Cloud project cell sustains a limited number of sessions.** On a
   city whose work store is a Beads Cloud project, a cell on the current image
-  sustains roughly `<N>` active sessions. Past that, the routed-work and ready
+  sustains a limited number of active sessions: in our own testing, about 40
+  active sessions already saturated today's smallest cell (a measured figure
+  follows in a later release candidate). Past that, the routed-work and ready
   queries, each a full store read on today's API, saturate the cell: expect
   503s, slow hooks, and some operations failing outright, such as an order
   whose store cannot open while the cell answers 503, or a gc command refused
   by the 45 s containment wait (next item). Cap `max_active_sessions` (in
   `[workspace]`, a rig or an agent) near the sustainable level, and keep
-  `[daemon] max_wakes_per_tick` at its default of 5 or lower to spread
-  session starts; do not raise it. Narrower controller reads (#10321),
-  metadata filtering in the cell, and cell capacity work are planned.
-- **Under Beads Cloud overload, a gc command can be refused by the 45 s
+  `[daemon] max_wakes_per_tick` at its default of 5 or lower to spread session
+  starts; do not raise it. Narrower controller reads (#10321), metadata
+  filtering in the cell, and cell capacity work are planned.
+- **On Beads Cloud, a gc command or order can be refused by the 45 s
   containment wait.** On a split city, a gc CLI command that touches the
-  infrastructure classes (for example `gc session suspend`) and cannot use
-  the controller's containment lease waits for another gc process's storage
+  infrastructure classes (for example `gc session suspend`) and cannot use the
+  controller's containment lease waits for another gc process's storage
   containment check, and refuses when it does not finish within 45 s: "a
-  storage containment check of binding ... is already in progress in another
-  gc process and did not finish within 45s; retry shortly". Retry, or manage
-  sessions through the supervisor API instead: `POST
-  /v0/city/<city>/session/<id>/suspend` or `.../wake`, with an `X-GC-Request`
-  header (any non-empty value).
+  storage containment check of binding ... is already in progress in another gc
+  process and did not finish within 45s; retry shortly". This is not limited to
+  overload or startup: on a CPU-bound cell, refusals can recur in steady state,
+  including from pack orders that touch the infrastructure classes (for example
+  `spawn-storm-detect`). An order run refused this way fails, and the order
+  runs again on its next scheduled run. Retry, or manage sessions through the
+  supervisor API instead: `POST /v0/city/<city>/session/<id>/suspend` or
+  `.../wake`, with an `X-GC-Request` header (any non-empty value).
 - **Pack orders that walk `gc bd list` by metadata read the whole store on
   Beads Cloud.** Today's Beads Cloud cells do not apply metadata filters, so an
   order that runs `gc bd list --status open --metadata-field ...` reads every
