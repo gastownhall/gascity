@@ -45,7 +45,7 @@ func TestMatchHelpTreeMatchesTreesNotVersions(t *testing.T) {
 		t.Fatalf("OSS main's tree matched %s", got.Name)
 	}
 	joined := strings.Join(diffs["bd-1.3.2"], "\n")
-	for _, want := range []string{`"versions"`, `"admin compact" flags differ`} {
+	for _, want := range []string{`bd: adds subcommand "versions"`, `"versions": command the pinned build does not have`, `"admin compact": flag help text differs (usage or padding only)`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("bd-1.3.2 diffs do not name %s:\n%s", want, joined)
 		}
@@ -141,22 +141,5 @@ func TestEmbeddedInventoriesMatchTheirJSON(t *testing.T) {
 		if string(got) != string(want) {
 			t.Errorf("%s.gz does not decompress to %s; regenerate it with gzip -n -9 -c %s > %s.gz", name, name, name, name)
 		}
-	}
-}
-
-// TestDiffHelpTreesReportsGlobalFlags: a binary whose inherited (global)
-// flags differ — a new persistent flag on the root — matches no inventory.
-func TestDiffHelpTreesReportsGlobalFlags(t *testing.T) {
-	pinned := InventoryByName("bd-1.3.2").HelpTree()
-	live := cloneHelpTree(pinned)
-	v := live["list"]
-	v.GlobalFlags += "\n      --sneaky string   a new persistent flag"
-	live["list"] = v
-	d := DiffHelpTrees(pinned, live, 8)
-	if len(d) != 1 || d[0] != `"list" global flags differ` {
-		t.Fatalf("diffs = %v, want the list global-flags difference", d)
-	}
-	if inv, _ := MatchHelpTree(live); inv != nil {
-		t.Fatalf("a tree with an extra global flag matched %s", inv.Name)
 	}
 }

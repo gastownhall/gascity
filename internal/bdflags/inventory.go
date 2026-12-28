@@ -209,6 +209,18 @@ func InventoryByName(name string) *Inventory {
 // 1.5.0-rc.2", never the inventory id "bd-1.5.0", which reads as a match.
 func (inv *Inventory) PinnedVersion() string { return inv.Version }
 
+// Enterprise reports whether the inventory was dumped from an Enterprise bd
+// build (its build tags carry "enterprise"). An Enterprise build's version
+// says little about its tree: the pinned one reports 1.3.0, like OSS 1.3.0.
+func (inv *Inventory) Enterprise() bool {
+	for _, tag := range strings.Split(inv.Provenance.BuildTags, ",") {
+		if strings.TrimSpace(tag) == "enterprise" {
+			return true
+		}
+	}
+	return false
+}
+
 // Command returns the command at path, or nil.
 func (inv *Inventory) Command(p string) *InventoryCommand { return inv.byPath[p] }
 

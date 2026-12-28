@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -144,7 +145,7 @@ func TestBdVouchBdNeverReusesACachedOrForgedVerdict(t *testing.T) {
 	}
 	saveBdTrustCache(c.city, forged)
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
-	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was cached as "+oss.Name+", but its command tree matches no pinned inventory") {
+	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was cached as bd "+oss.PinnedVersion()+", but its command tree matches no pinned inventory") {
 		t.Fatalf("gc doctor over a forged cache row: %+v", r)
 	}
 }
@@ -251,6 +252,7 @@ func TestBdTrustSetupErrorsAreNotRemembered(t *testing.T) {
 // depth 1 is refused without running any depth-2 command.
 func TestBdTrustWalkStopsAtDepthOne(t *testing.T) {
 	f := newTrustFixture(t, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "update", "--claim"))
+	stubBdVerdictVersion(t, "1.3.2")
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil || v.Inventory != "" {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
@@ -268,7 +270,7 @@ func TestBdTrustWalkStopsAtDepthOne(t *testing.T) {
 	if depth1 == 0 {
 		t.Fatal("the walk never reached depth 1")
 	}
-	if !strings.Contains(strings.Join(v.Diffs, "\n"), `"update" flags differ`) {
+	if !slices.Contains(v.Diffs, `"update": --claim is missing`) {
 		t.Fatalf("diffs = %v", v.Diffs)
 	}
 }

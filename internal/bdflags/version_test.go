@@ -25,6 +25,11 @@ func TestEveryInventoryVersionIsInItsSeries(t *testing.T) {
 			t.Errorf("%s: version: %v", inv.Name, err)
 			continue
 		}
+		// Messages print PinnedVersion verbatim, so it must be the bare
+		// form bd prints: no "v", no surrounding space.
+		if sv != "v"+v {
+			t.Errorf("%s: version %q is not the bare form bd prints", inv.Name, v)
+		}
 		m := nameRE.FindStringSubmatch(inv.Name)
 		if m == nil {
 			t.Errorf("inventory id %q names no bd release", inv.Name)

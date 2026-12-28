@@ -75,6 +75,11 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		return r
 	}
 	var bad, warn, pending []string
+	badScopes := 0
+	fail := func(lines ...string) {
+		badScopes++
+		bad = append(bad, lines...)
+	}
 	if _, err := loadBdVouches(c.cityPath); err != nil {
 		warn = append(warn, fmt.Sprintf("the vouch file is ignored: %v (gc storage vouch-bd rewrites it)", err))
 	}
@@ -87,7 +92,7 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		}
 		bdPath, err := resolveBdBinaryForScope(c.cityPath, target.ScopeRoot)
 		if err != nil {
-			bad = append(bad, fmt.Sprintf("%s: %v", target.ScopeRoot, err))
+			fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
 			continue
 		}
 		key := pathutil.NormalizePathForCompare(bdPath)
@@ -101,9 +106,9 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 			case errors.Is(err, errBdVerdictPending):
 				pending = append(pending, bdPath)
 			case err != nil:
-				bad = append(bad, fmt.Sprintf("%s: %v", target.ScopeRoot, err))
+				fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
 			case v.Inventory == "":
-				bad = append(bad, fmt.Sprintf("%s: %s (sha256 %s) matches no pinned gc bd inventory: %s", target.ScopeRoot, bdPath, shortSHA(v.SHA256), strings.Join(v.Diffs, "; ")))
+				fail(bdDoctorRefusalDetails(target.ScopeRoot, bdPath, v)...)
 			}
 			continue
 		}
@@ -119,22 +124,26 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 			if claimed.Vouched {
 				how = "vouched for"
 			}
-			bad = append(bad, fmt.Sprintf("%s: %s was %s as %s, but its command tree matches %s: %s", target.ScopeRoot, bdPath, how, orNone(claimed.Inventory), orNone(v.Inventory), strings.Join(v.Diffs, "; ")))
+			lines := []string{fmt.Sprintf("%s: %s was %s as bd %s, but its command tree matches %s", target.ScopeRoot, bdPath, how, bdInventoryLabel(claimed.Inventory), orNone(v.Inventory))}
+			if v.Inventory == "" {
+				lines = append(lines, bdDoctorDiffLines(v)...)
+			}
+			fail(lines...)
 			continue
 		}
 		switch {
 		case err != nil:
-			bad = append(bad, fmt.Sprintf("%s: %v", target.ScopeRoot, err))
+			fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
 		case v.Inventory == "":
-			bad = append(bad, fmt.Sprintf("%s: %s (sha256 %s) matches no pinned gc bd inventory: %s", target.ScopeRoot, bdPath, shortSHA(v.SHA256), strings.Join(v.Diffs, "; ")))
+			fail(bdDoctorRefusalDetails(target.ScopeRoot, bdPath, v)...)
 		}
 	}
 	if len(bad) > 0 {
 		r.Status = doctor.StatusError
-		r.Message = fmt.Sprintf("%d scope(s) run a bd whose command tree matches no pinned gc bd inventory, so gc bd refuses every command there", len(bad))
+		r.Message = fmt.Sprintf("%d scope(s) run a bd whose command tree matches no pinned gc bd inventory, so gc bd refuses every command there", badScopes)
 		bad = append(bad, warn...)
 		r.Details = bad
-		r.FixHint = "install a pinned bd build (see internal/bdflags/inventory), or have the gc maintainers inventory this build"
+		r.FixHint = fmt.Sprintf("install a bd build gc pins: %s (each scope's details name the closest), or have the gc maintainers inventory this build", bdPinnedVersionList())
 		return r
 	}
 	if len(warn) > 0 {
@@ -152,11 +161,39 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	return r
 }
 
+// orNone names the pinned build a verdict matched by its version, or "no
+// pinned inventory".
 func orNone(s string) string {
 	if s == "" {
 		return "no pinned inventory"
 	}
-	return s
+	return "bd " + bdInventoryLabel(s)
+}
+
+// bdDoctorRefusalDetails are a refused binary's doctor details: one line
+// naming the scope, the binary's reported version, path and short sha256,
+// and the closest pinned build, then its differences (bdDoctorDiffLines).
+func bdDoctorRefusalDetails(scopeRoot, bdPath string, v bdTrustVerdict) []string {
+	head := fmt.Sprintf("%s: %s matches no pinned gc bd inventory; differences from bd %s:", scopeRoot, bdBinaryLabel(v.Version, bdPath, v.SHA256), bdPinnedBuildLabel(bdVerdictClosest(v)))
+	return append([]string{head}, bdDoctorDiffLines(v)...)
+}
+
+// bdDoctorDiffLines are a refusal verdict's differences, one detail line
+// each, up to bdDoctorDiffLimit, then "(and N more)". A line never starts
+// with a flag block's indentation.
+func bdDoctorDiffLines(v bdTrustVerdict) []string {
+	var out []string
+	for i, d := range v.Diffs {
+		if i >= bdDoctorDiffLimit {
+			break
+		}
+		out = append(out, "  "+d)
+	}
+	total := max(v.DiffCount, len(v.Diffs))
+	if more := total - len(out); more > 0 {
+		out = append(out, fmt.Sprintf("  (and %d more)", more))
+	}
+	return out
 }
 
 func shortSHA(sum string) string {

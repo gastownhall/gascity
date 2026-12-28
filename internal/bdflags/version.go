@@ -51,3 +51,13 @@ func CompareBdVersions(a, b string) (int, error) {
 	}
 	return semver.Compare(ca, cb), nil
 }
+
+// BdVersionSeries returns a bd version's release series, its major.minor
+// ("1.5" for 1.5.0-rc.2), or the error CompareBdVersions gives for it.
+func BdVersionSeries(v string) (string, error) {
+	sv, err := canonicalBdVersion(v)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(semver.MajorMinor(sv), "v"), nil
+}

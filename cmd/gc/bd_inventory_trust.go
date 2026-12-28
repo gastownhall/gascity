@@ -63,9 +63,19 @@ import (
 // bdTrustVerdict is what gc concluded about one bd binary.
 type bdTrustVerdict struct {
 	// Inventory is the matched pinned inventory's id, "" when none matched.
-	Inventory string   `json:"inventory,omitempty"`
+	Inventory string `json:"inventory,omitempty"`
+	// Diffs, for a refused binary, are up to bdDoctorDiffLimit one-line
+	// differences from Closest (bdflags.DiffHelpTrees), or the one build-info
+	// failure; DiffCount is how many there are in all.
 	Diffs     []string `json:"diffs,omitempty"`
-	SHA256    string   `json:"sha256"`
+	DiffCount int      `json:"diff_count,omitempty"`
+	// Closest is the inventory id of the pinned build a refused binary was
+	// compared with (bdClosestPinned), the build a remedy names.
+	Closest string `json:"closest,omitempty"`
+	// Version is the version a refused binary reports (`bd version`), ""
+	// when gc could not read one.
+	Version string `json:"version,omitempty"`
+	SHA256  string `json:"sha256"`
 	// Vouched reports that the city's vouch file, not a walk,
 	// admitted the binary. The doctor re-walks vouched binaries.
 	Vouched bool `json:"vouched,omitempty"`
@@ -120,7 +130,22 @@ type bdTrustCacheEntry struct {
 	// never a verdict: the caller gets the error, not a refusal.
 	WalkError  string    `json:"walk_error,omitempty"`
 	ErrorUntil time.Time `json:"error_until,omitempty"`
+	// Format is the verdict format the entry was written in. A refusal
+	// written in an older format (whose diffs were raw flag blocks against
+	// every inventory) is re-judged, never shown.
+	Format int `json:"format,omitempty"`
 	bdTrustVerdict
+}
+
+// bdTrustVerdictFormat is the verdict format this gc writes: refusals carry
+// one-line differences from the closest pinned build, and the binary's
+// reported version.
+const bdTrustVerdictFormat = 2
+
+// usable reports whether a cached entry's verdict may be used: a refusal
+// must be in the current format.
+func (e bdTrustCacheEntry) usable() bool {
+	return e.WalkError != "" || e.Inventory != "" || e.Format >= bdTrustVerdictFormat
 }
 
 type bdTrustCache struct {
@@ -315,6 +340,9 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 			if e.Inventory != "" && bdflags.InventoryByName(e.Inventory) == nil {
 				continue
 			}
+			if !e.usable() {
+				continue
+			}
 			v := e.bdTrustVerdict
 			v.Source = "cache"
 			if v.Vouched {
@@ -330,7 +358,7 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 		if !cached {
 			return
 		}
-		e.bdBinaryID, e.InventorySet, e.CheckedAt = id, set, time.Now().UTC()
+		e.bdBinaryID, e.InventorySet, e.CheckedAt, e.Format = id, set, time.Now().UTC(), bdTrustVerdictFormat
 		kept := make([]bdTrustCacheEntry, 0, len(cache.Entries)+1)
 		for _, old := range cache.Entries {
 			if old.bdBinaryID != id {
@@ -350,7 +378,7 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 			inv := bdflags.InventoryByName(vouch.Inventory)
 			v := bdTrustVerdict{Inventory: vouch.Inventory, SHA256: sum, Vouched: true}
 			if err := bdBuildInfoCheck(id.Path, inv); err != nil {
-				v = bdTrustVerdict{SHA256: sum, Diffs: []string{"build info: " + err.Error()}}
+				v = bdBuildInfoRefusal(cityPath, id.Path, sum, inv, err)
 			}
 			record(bdTrustCacheEntry{bdTrustVerdict: v})
 			if v.Vouched {
@@ -360,7 +388,7 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 			return v, nil
 		}
 		for _, e := range cache.Entries {
-			if e.InventorySet == set && e.WalkError == "" && e.SHA256 == sum && (e.Inventory == "" || bdflags.InventoryByName(e.Inventory) != nil) {
+			if e.InventorySet == set && e.WalkError == "" && e.SHA256 == sum && e.usable() && (e.Inventory == "" || bdflags.InventoryByName(e.Inventory) != nil) {
 				record(bdTrustCacheEntry{bdTrustVerdict: e.bdTrustVerdict})
 				v := e.bdTrustVerdict
 				v.Source = "cache"
@@ -382,26 +410,32 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 	}
 	v := bdTrustVerdict{SHA256: sum}
 	var inv *bdflags.Inventory
-	var diffs map[string][]string
 	if stopped {
-		inv, diffs = bdflags.MatchHelpTreeToDepth(tree, depth)
+		inv, _ = bdflags.MatchHelpTreeToDepth(tree, depth)
 	} else {
-		inv, diffs = bdflags.MatchHelpTree(tree)
+		inv, _ = bdflags.MatchHelpTree(tree)
 	}
 	if inv != nil {
 		if err := bdBuildInfoCheck(id.Path, inv); err != nil {
-			v.Diffs = []string{"build info: " + err.Error()}
+			v = bdBuildInfoRefusal(cityPath, id.Path, sum, inv, err)
 		} else {
 			v.Inventory = inv.Name
 		}
 	} else {
-		for _, name := range bdSortedDiffKeys(diffs) {
-			for i, d := range diffs[name] {
-				if i >= 3 {
-					break
-				}
-				v.Diffs = append(v.Diffs, bdTruncateUTF8(name+": "+d, bdDiffDetailCap))
+		walked := -1
+		if stopped {
+			walked = depth
+		}
+		v.Version = bdVerdictVersionProbe(cityPath, id.Path)
+		closest := bdClosestPinned(v.Version)
+		v.Closest = closest.Name
+		all := bdflags.DiffInventory(closest, tree, walked, -1)
+		v.DiffCount = len(all)
+		for i, d := range all {
+			if i >= bdDoctorDiffLimit {
+				break
 			}
+			v.Diffs = append(v.Diffs, bdTruncateUTF8(d, bdDiffDetailCap))
 		}
 	}
 	record(bdTrustCacheEntry{bdTrustVerdict: v})
@@ -409,9 +443,49 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 	return v, nil
 }
 
-// bdDiffDetailCap bounds one difference's text in a verdict (a flags block
-// can run to dozens of lines).
-const bdDiffDetailCap = 1200
+// bdBuildInfoRefusal is the verdict for a binary whose tree matched inv but
+// whose build info failed bdBuildInfoCheck: refused, with that one
+// difference, against inv.
+func bdBuildInfoRefusal(cityPath, bdPath, sum string, inv *bdflags.Inventory, err error) bdTrustVerdict {
+	return bdTrustVerdict{
+		SHA256:    sum,
+		Diffs:     []string{bdTruncateUTF8("build info: "+err.Error(), bdDiffDetailCap)},
+		DiffCount: 1,
+		Closest:   inv.Name,
+		Version:   bdVerdictVersionProbe(cityPath, bdPath),
+	}
+}
+
+// bdVerdictVersionProbe reads the version a refused binary reports (`bd
+// version`), in a walk scratch directory with the walk's fixed minimal
+// environment, or "" when it cannot. Tests replace it.
+var bdVerdictVersionProbe = func(cityPath, bdPath string) string {
+	home, err := bdWalkScratchDir(cityPath)
+	if err != nil {
+		return ""
+	}
+	defer os.RemoveAll(home) //nolint:errcheck // best-effort cleanup
+	ctx, cancel := context.WithTimeout(context.Background(), bdWalkCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bdPath, "version")
+	cmd.Dir = home
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + home}
+	cmd.Stdin = nil
+	cancelBdCommandAsGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	version := parseDepVersionLine(bdFirstLine(string(out)))
+	if _, err := bdflags.CompareBdVersions(version, version); err != nil {
+		return ""
+	}
+	return version
+}
+
+// bdDiffDetailCap bounds one difference's text in a verdict.
+const bdDiffDetailCap = 400
 
 // bdWalkScratchDir creates the walk's HOME, cwd and TMPDIR: under the city's
 // .gc/cache/tmp, else (a read-only .gc) under the system temp directory.
@@ -479,15 +553,6 @@ func bdTruncateUTF8(s string, n int) string {
 	return s[:cut] + "…"
 }
 
-func bdSortedDiffKeys(m map[string][]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func bdFirstLine(s string) string {
 	line, _, _ := strings.Cut(s, "\n")
 	return line
@@ -537,7 +602,8 @@ var errBdUninventoried = errors.New("bd has no pinned gc bd inventory")
 var bdSplitInventoryResolver = bdInventoryForScope
 
 // bdInventoryForScope returns the pinned inventory the scope's bd binary
-// matches, or an error wrapping errBdUninventoried that says what differed.
+// matches, or a *bdUninventoriedError (wrapping errBdUninventoried) that
+// names the binary and its first differences from the closest pinned build.
 func bdInventoryForScope(cityPath string, _ *config.City, target execStoreTarget) (*bdflags.Inventory, error) {
 	bdPath, err := resolveBdBinaryForScope(cityPath, target.ScopeRoot)
 	if err != nil {
@@ -549,7 +615,7 @@ func bdInventoryForScope(cityPath string, _ *config.City, target execStoreTarget
 	}
 	inv := bdflags.InventoryByName(v.Inventory)
 	if v.Inventory == "" || inv == nil {
-		return nil, fmt.Errorf("%w: %s (sha256 %s) matches none (%s)", errBdUninventoried, bdPath, shortSHA(v.SHA256), strings.Join(v.Diffs, "; "))
+		return nil, newBdUninventoriedError(bdPath, v)
 	}
 	return inv, nil
 }

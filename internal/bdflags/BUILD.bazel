@@ -40,6 +40,7 @@ go_test(
         "commands_test.go",
         "flagentries_test.go",
         "freshness_test.go",
+        "helptree_diff_test.go",
         "helptree_test.go",
         "inventory_test.go",
         "testenv_import_test.go",

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -702,6 +703,19 @@ func (in bdClassGuardInput) refuse(format string, a ...any) bdClassGuard {
 
 func (in bdClassGuardInput) pass() bdClassGuard { return bdClassGuard{args: in.bdArgs} }
 
+// bdUninventoriedRefusal is gc bd's refusal on a split city whose bd gc
+// cannot admit. The key facts come first (the gc_bd.refused event keeps 400
+// characters): the binary's reported version, path and short sha256, and at
+// most bdRefusalDiffLimit one-line differences from the closest pinned
+// build; then the pinned builds by version, and the closest one to install.
+func bdUninventoriedRefusal(err error) string {
+	var uerr *bdUninventoriedError
+	if errors.As(err, &uerr) {
+		return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins (%s), because another build can have commands and flags gc has not vetted. Install bd %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", uerr, bdPinnedVersionList(), uerr.closest)
+	}
+	return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins (%s), because another build can have commands and flags gc has not vetted. Run `gc doctor` to check this city's bd, install bd %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err, bdPinnedVersionList(), bdPinnedBuildLabel(bdClosestPinned("")))
+}
+
 // bdClassFlipGuard is gc bd's split-city gate: the bd build check, the
 // allowlist, then the allowlisted command's judge. It runs after the by-id
 // door (maybeRouteBdByID), which has served or refused every binding resident
@@ -725,7 +739,7 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	}
 	inv, err := deps.inventory()
 	if err != nil || inv == nil {
-		return bdClassGuard{kind: bdRefusalUninventoried, refusal: fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd whose command tree matches a pinned, vetted inventory, because a different tree can have commands and flags gc has not vetted. Run `gc doctor` to see the differences, install a pinned bd build, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err)}
+		return bdClassGuard{kind: bdRefusalUninventoried, refusal: bdUninventoriedRefusal(err)}
 	}
 	res := resolveBdSplitCommand(inv, args, scopeRoot)
 	if res.refusal != "" {
