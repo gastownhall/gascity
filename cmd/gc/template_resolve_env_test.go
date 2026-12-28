@@ -321,7 +321,7 @@ func TestResolveTemplateWithholdsControllerTokenFromConfigAuthoredEnv(t *testing
 // layers — workspace.Env, the resolved provider's Env, and agent.Env — with
 // the same last-wins override order as the main Env merge, so a resolved
 // config env change drives runtime.Config.OperatorEnv and lands on the
-// Launch-tier fingerprint instead of being a silent no-op. It must exclude
+// Provision-tier fingerprint instead of being a silent no-op. It must exclude
 // everything else that also flows into tp.Env: passthrough (host/controller
 // process env) and agentEnv (generated GC_* plumbing).
 func TestResolveTemplatePopulatesOperatorEnvFromOperatorAuthoredLayers(t *testing.T) {

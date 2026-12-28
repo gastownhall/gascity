@@ -4044,9 +4044,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// and self-heals.
 						storedProvision := infoByID[id].StartedProvisionHash
 						storedLaunch := infoByID[id].StartedLaunchHash
-						launchOnlyDrift := storedProvision != "" && storedLaunch != "" &&
-							runtime.ProvisionHashMatches(storedProvision, agentCfg) &&
-							!runtime.LaunchHashMatches(storedLaunch, agentCfg)
+						launchOnlyDrift := launchOnlyConfigDrift(infoByID[id], agentCfg)
 						restartedInPlace := false
 						// Attached sessions never get config-drift restarts.
 						// The human will restart when ready; drift applies

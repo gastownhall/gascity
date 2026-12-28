@@ -54,6 +54,7 @@ type BreakdownCopyEntry struct {
 // its own dedicated Launch-tier identity field (Config.OperatorEnv), separate
 // from Env and FingerprintExtra (Option A', ga-3a42sp). The bump rebaselines
 // existing v5 hashes silently rather than draining the fleet. (ga-i91hrn)
+// OperatorEnv has since moved to the Provision tier (#8072).
 //
 // v7: FingerprintExtra hashes only its Restart-policy keys
 // (FingerprintExtraChangePolicy), so a pool sizing or skill edit no longer

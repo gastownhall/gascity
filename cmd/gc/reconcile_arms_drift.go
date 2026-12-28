@@ -2,6 +2,7 @@ package main
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -86,8 +87,7 @@ func armConfigDrift(r *rowFacts) (intent, bool) {
 	}
 	key, now, obs := stored+":"+core, r.w.Now, r.w.Observed[r.k]
 	_, active := activeStop(r.row)
-	launchOnly := r.w.Env.relaunches() && info.StartedProvisionHash != "" && info.StartedLaunchHash != "" && // a conjoined runtime takes the full path
-		runtime.ProvisionHashMatches(info.StartedProvisionHash, cfg) && !runtime.LaunchHashMatches(info.StartedLaunchHash, cfg)
+	launchOnly := r.w.Env.relaunches() && launchOnlyConfigDrift(info, cfg) // a conjoined runtime takes the full path
 	switch {
 	case obs.Attached || obs.Uncertain:
 		if driftStampFresh(info.AttachedConfigDriftDeferredKey, info.AttachedConfigDriftDeferredAt, key, now, sessionAttachedConfigDriftRefreshInterval) {
@@ -115,6 +115,23 @@ func armConfigDrift(r *rowFacts) (intent, bool) {
 	}
 	res, _ := r.w.Templates.lookup(info)
 	return r.drainBegin(drainConfigDrift, &events.Event{Type: events.SessionDraining, Actor: "gc", Subject: res.TP.DisplayName(), Message: "config drift detected", SessionID: info.ID})
+}
+
+// launchOnlyConfigDrift reports that a warm-box Relaunch delivers all of info's
+// drift to cfg: the stored provision sub-hash matches cfg and the stored launch
+// sub-hash does not. A row without both sub-hashes is not launch-only.
+// OperatorEnv and Upstream reach the agent only as box env, so a drift in either
+// is never launch-only, whatever the sub-hashes say: a row stamped while they
+// were in the launch half matches cfg's provision hash once the last of them is
+// removed, because they add no bytes when empty (#8072).
+func launchOnlyConfigDrift(info session.Info, cfg runtime.Config) bool {
+	if info.StartedProvisionHash == "" || info.StartedLaunchHash == "" ||
+		!runtime.ProvisionHashMatches(info.StartedProvisionHash, cfg) ||
+		runtime.LaunchHashMatches(info.StartedLaunchHash, cfg) {
+		return false
+	}
+	drifted := runtime.CoreFingerprintDriftFieldsFromJSON(info.CoreHashBreakdown, cfg)
+	return !slices.Contains(drifted, "OperatorEnv") && !slices.Contains(drifted, "Upstream")
 }
 
 // driftHeldWork is SESS-559's deferral over open work bead workBeadID,

@@ -339,6 +339,8 @@ Do not bump the version for:
 - Moving a field between the Provision and Launch partitions
   (`internal/runtime/fingerprint_partition.go`): `CoreFingerprint` does not
   change, so sessions with a current core hash are left alone.
+  A field leaving the Launch half must also stay out of launch-only drift when
+  removed (`launchOnlyConfigDrift` in `cmd/gc`).
 
 ### PR Review Checklist
 

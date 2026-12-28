@@ -635,7 +635,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// OperatorEnv carries only the operator-authored layers (workspace,
 	// resolved provider, agent) — excluding passthrough and the generated
 	// agentEnv plumbing — so a resolved config env change fingerprints as
-	// Launch-tier identity instead of a no-op.
+	// Provision-tier identity instead of a no-op.
 	operatorEnv := mergeEnv(expandEnvMap(workspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(cfgAgent.Env))
 	operatorEnv = convergence.ScrubTokenEnv(operatorEnv)
 
