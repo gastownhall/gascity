@@ -256,6 +256,12 @@ func TestGcBdRefusalsNeverAdviseRawBd(t *testing.T) {
 	// gc bd prints the qualified-operand refusal on every city.
 	check("qualified-operand refusal", bdQualifiedOperandRefusalMsg)
 	check("-R/--remote refusal", bdRemoteFlagRefusalMsg)
+	for _, f := range bdStoreFlags {
+		check("store flag refusal "+f.label, bdStoreFlagRefusalMsg(f))
+	}
+	for verb := range bdConnectionVerbs {
+		check("connection verb refusal "+verb, bdConnectionVerbRefusalMsg(verb))
+	}
 	// The documents the refusals point at.
 	for _, rel := range []string{"docs/runbooks/split-storage-classes.md", "examples/bd/dolt/docs/journal-corruption-recovery.md"} {
 		doc, err := os.ReadFile(filepath.Join(repoRoot(t), filepath.FromSlash(rel)))

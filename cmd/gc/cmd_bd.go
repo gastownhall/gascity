@@ -1392,11 +1392,10 @@ func bdScopeCandidatesAgree(candidates []bdScopeProbe, fallback execStoreTarget)
 // returned rather than printed, so a caller that resolved via a candidate
 // never emits it.
 //
-// Honor -C / --directory passed to bd: if it names a path inside a registered
-// rig, use that rig's store. This lets `gc bd create -C /path/to/packs-rig ...`
-// route to the packs rig even when GC_RIG or cwd point elsewhere. The flag
-// stays in bdArgs so bd itself still sees it and changes directory
-// accordingly.
+// Honor -C / --directory: if it names a path inside a registered rig, use
+// that rig's store. doBd then refuses the flag itself (bdOtherServiceRefusal:
+// gc bd always works on the city's own store; `gc bd --rig <rig>` picks a
+// scope), so this only decides which scope that refusal is reported for.
 //
 // Then honor GC_RIG env (set by the controller on every rig agent). This is a
 // weaker signal than an explicit flag or a bead-prefix hit, but a stronger

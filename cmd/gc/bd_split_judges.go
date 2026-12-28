@@ -932,6 +932,9 @@ func (in bdClassGuardInput) bdBurnMembers(roots []string) ([]string, error) {
 		add(id)
 	}
 	for i := 0; i < len(members); i++ {
+		if bdIDSelectorUnsafe(members[i]) {
+			return nil, fmt.Errorf("%q is not a plain local bead id", members[i])
+		}
 		out, err := in.bdRead(bdBurnChildrenArgs(members[i])...)
 		if err != nil {
 			return nil, err
@@ -952,8 +955,11 @@ func (in bdClassGuardInput) bdBurnMembers(roots []string) ([]string, error) {
 // bdDependentsArgs lists the beads that depend on ids, through any edge type,
 // in either plane and in every status: bd's dep list read upward, one answer
 // for all of ids.
+//
+// The ids follow --, so bd never reads one as a flag; bdGuardRead refuses an
+// id that is not a plain local id before running bd.
 func bdDependentsArgs(ids []string) []string {
-	return append([]string{"dep", "list", "--direction=up", "--json"}, ids...)
+	return append([]string{"dep", "list", "--direction=up", "--json", "--"}, ids...)
 }
 
 // bdBurnDependents returns the beads outside ids that depend on one of them,
@@ -1047,6 +1053,11 @@ func judgeBdMolWispGC(in bdClassGuardInput) bdClassGuard {
 	if err != nil {
 		return in.refuse("gc bd mol wisp gc: refused on this split city: gc could not ask bd which wisps it would delete (%v). Nothing was written.", err)
 	}
+	// Fail closed: one id that is not a plain local bead id refuses the
+	// whole gc, before anything reads it, so nothing is partly deleted.
+	if i := slices.IndexFunc(wisps, bdIDSelectorUnsafe); i >= 0 {
+		return in.refuse("gc bd mol wisp gc: refused on this split city: bd's dry run selected %q, which is not a plain local bead id. Nothing was written.", wisps[i])
+	}
 	id, dependents, err := in.bindingDependentOf(wisps)
 	switch {
 	case err != nil:
@@ -1088,7 +1099,9 @@ func judgeBdMolWispGC(in bdClassGuardInput) bdClassGuard {
 // (--json, --actor and the rest, restated as --flag=value). --force makes it
 // the delete the gc itself runs on bd's direct route (deleteBatch with force
 // and no cascade, bd 1.3.2 and 1.3.0 Enterprise): it deletes without asking,
-// removes the wisps' edges, and orphans what depends on them.
+// removes the wisps' edges, and orphans what depends on them. The ids follow
+// --, so bd never reads one as a flag; the judge has already refused any id
+// that is not a plain local bead id.
 func (in bdClassGuardInput) bdWispGCDeleteArgs(ids []string) []string {
 	args := []string{"delete", "--force"}
 	for _, g := range bdflags.GlobalFlagSpecs() {
@@ -1096,7 +1109,7 @@ func (in bdClassGuardInput) bdWispGCDeleteArgs(ids []string) []string {
 			args = append(args, g.Long+"="+v)
 		}
 	}
-	return append(args, ids...)
+	return append(append(args, "--"), ids...)
 }
 
 // bdWispGCCandidates asks bd which wisps this `mol wisp gc` argv would

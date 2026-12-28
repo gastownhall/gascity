@@ -281,6 +281,11 @@ func TestBdOtherServiceRefusesTheRemoteFlag(t *testing.T) {
 				}
 			}
 			for _, argv := range bdRemoteFlagForwarded {
+				// On a split city without a parse, any argument after -- that
+				// starts with - is refused (TestBdSplitRefusesDashOperands).
+				if split && name == "no inventory" && slices.Contains(argv, "--") {
+					continue
+				}
 				if msg, refused := bdOtherServiceRefusal(argv, split, inv); refused {
 					t.Errorf("%s split=%v: gc bd %s was refused: %q; want it forwarded", name, split, strings.Join(argv, " "), msg)
 				}
@@ -418,6 +423,164 @@ func TestStoredIDsAfterDoubleDashStayLiteralInEveryPinnedBd(t *testing.T) {
 					if _, set := res.Flags[root]; set {
 						t.Errorf("%s: %q set %s", inv.Name, tc.argv, root)
 					}
+				}
+			}
+		}
+	}
+}
+
+// bdStoreFlagForms are every spelling of each root store flag gc bd refuses,
+// keyed by the flag's long name.
+var bdStoreFlagForms = map[string][][]string{
+	"directory": {{"-C", "/tmp/b"}, {"-C/tmp/b"}, {"-C=/tmp/b"}, {"--directory", "/tmp/b"}, {"--directory=/tmp/b"}, {"-qC", "/tmp/b"}},
+	"db":        {{"--db", "/tmp/b.db"}, {"--db=/tmp/b.db"}},
+	"database":  {{"--database", "b"}, {"--database=b"}},
+	"scope":     {{"--scope", "b"}, {"--scope=b"}},
+	"global":    {{"--global"}, {"--global=true"}},
+	"remote":    {{"-R", "b"}, {"-Rb"}, {"-R=b"}, {"--remote", "b"}, {"--remote=b"}, {"-qR", "b"}},
+}
+
+func bdStoreFlagNamed(t *testing.T, long string) bdStoreFlag {
+	t.Helper()
+	for _, f := range bdStoreFlags {
+		if f.long == long {
+			return f
+		}
+	}
+	t.Fatalf("no store flag %q", long)
+	return bdStoreFlag{}
+}
+
+// TestBdOtherServiceRefusesEveryStoreFlag: each root store flag, in every
+// spelling, before or after the verb, is refused with or without an
+// inventory, on single-store and split cities; a command's own flag of the
+// same name is kept, and nothing after -- is refused.
+func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
+	invs := map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.3.2":     inventoryOf(t, "bd-1.3.2"),
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	}
+	for name, inv := range invs {
+		for _, split := range []bool{false, true} {
+			for long, forms := range bdStoreFlagForms {
+				want := bdStoreFlagRefusalMsg(bdStoreFlagNamed(t, long))
+				for _, form := range forms {
+					for _, argv := range [][]string{
+						append(slices.Clone(form), "list"),
+						append([]string{"delete", "gc-1", "--force"}, form...),
+						append(append([]string{"--actor", "bob"}, form...), "show", "gc-1"),
+					} {
+						if msg, refused := bdOtherServiceRefusal(argv, split, inv); !refused || msg != want {
+							t.Errorf("%s split=%v: gc bd %s = (%q, %v); want %q", name, split, strings.Join(argv, " "), msg, refused, want)
+						}
+					}
+				}
+			}
+			for _, argv := range [][]string{
+				{"comments", "add", "gc-1", "--", "-C"},
+				{"show", "--json", "--", "--db=/tmp/x"},
+				{"show", "--json", "--", "--global"},
+				{"list"},
+			} {
+				// A split city refuses a -led id after -- (MF7:
+				// TestBdSplitRefusesDashOperands); a single-store city
+				// forwards it to bd as a literal.
+				if split && slices.Contains(argv, "--") {
+					continue
+				}
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); refused {
+					t.Errorf("%s split=%v: gc bd %s was refused: %q; want it forwarded", name, split, strings.Join(argv, " "), msg)
+				}
+			}
+		}
+	}
+	// A command's own flag of the same name keeps its meaning.
+	for name, inv := range invs {
+		for _, argv := range [][]string{
+			{"setup", "--global"},
+			{"db-proxy-child", "--database", "x"},
+			{"dolt", "push", "--remote=origin"},
+		} {
+			if msg, refused := bdOtherServiceRefusal(argv, false, inv); refused {
+				t.Errorf("%s: gc bd %s was refused: %q; it is the command's own flag", name, strings.Join(argv, " "), msg)
+			}
+		}
+	}
+	// bdp's own --scope names the BDP service bdp talks to: refused in every
+	// form, on every city, with or without an inventory.
+	scope := bdStoreFlagRefusalMsg(bdStoreFlagNamed(t, "scope"))
+	for _, argv := range [][]string{
+		{"bdp", "--scope", "https://bdp.example", "get", "x"},
+		{"bdp", "get", "x", "--scope=https://bdp.example"},
+		{"bdp", "list", "--scope=https://bdp.example"},
+		{"--scope", "https://bdp.example", "bdp", "list"},
+	} {
+		for name, inv := range invs {
+			for _, split := range []bool{false, true} {
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); !refused || msg != scope {
+					t.Errorf("%s split=%v: gc bd %s = (%q, %v); want %q", name, split, strings.Join(argv, " "), msg, refused, scope)
+				}
+			}
+		}
+	}
+}
+
+// TestBdSplitRefusesDashOperands (MF7): on a split city an operand in a
+// bead-id position that starts with - (it can only arrive after --) or // is
+// refused before any judge reads it, with or without an inventory; a
+// single-store city forwards it to bd after -- as a literal.
+func TestBdSplitRefusesDashOperands(t *testing.T) {
+	inv15 := inventoryOf(t, "bd-1.5.0")
+	pinned, _ := inv15()
+	invs := map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inv15,
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	}
+	for _, bad := range []string{"-Rwork", "--db=/tmp/x", "-C/tmp/x", "--global"} {
+		for _, argv := range [][]string{
+			{"dep", "add", "tst-1", "--", bad},
+			{"dep", "add", "--", "tst-1", bad},
+			{"link", "tst-1", "--", bad},
+			{"dep", "relate", "--", "tst-1", bad},
+			{"mol", "burn", "--", bad},
+			{"show", "--json", "--", bad},
+		} {
+			for name, inv := range invs {
+				if msg, refused := bdOtherServiceRefusal(argv, true, inv); !refused || msg != bdQualifiedOperandRefusalMsg {
+					t.Errorf("%s split: gc bd %s = (%q, %v); want the refusal", name, strings.Join(argv, " "), msg, refused)
+				}
+			}
+			if res := resolveBdSplitCommand(pinned, argv, "/scope"); res.refusal != bdQualifiedOperandRefusalMsg {
+				t.Errorf("split gate: gc bd %s refusal = %q; want the qualified-operand refusal", strings.Join(argv, " "), res.refusal)
+			}
+		}
+	}
+}
+
+// TestBdOtherServiceRefusesConnectionVerbs: connect, disconnect and remote
+// (every subcommand) are refused on every city, with or without an inventory.
+func TestBdOtherServiceRefusesConnectionVerbs(t *testing.T) {
+	for name, inv := range map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.4.2":     inventoryOf(t, "bd-1.4.2"),
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	} {
+		for _, split := range []bool{false, true} {
+			for verb, argvs := range map[string][][]string{
+				"connect":    {{"connect", "https://bd.example"}, {"--actor", "bob", "connect", "x"}, {"connect", "--help"}},
+				"disconnect": {{"disconnect"}},
+				"remote":     {{"remote", "list"}, {"remote", "add", "prod", "https://bd.example"}, {"remote", "login"}, {"-q", "remote", "default", "prod"}},
+			} {
+				for _, argv := range argvs {
+					if msg, refused := bdOtherServiceRefusal(argv, split, inv); !refused || msg != bdConnectionVerbRefusalMsg(verb) {
+						t.Errorf("%s split=%v: gc bd %s = (%q, %v); want the %s refusal", name, split, strings.Join(argv, " "), msg, refused, verb)
+					}
+				}
+			}
+			for _, argv := range [][]string{{"dolt", "remote", "list"}, {"list", "--title", "connect"}, {"comments", "add", "gc-1", "remote"}} {
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); refused {
+					t.Errorf("%s split=%v: gc bd %s was refused: %q; want it forwarded", name, split, strings.Join(argv, " "), msg)
 				}
 			}
 		}

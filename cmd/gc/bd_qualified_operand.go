@@ -42,25 +42,33 @@ const bdQualifiedOperandRefusalMsg = "gc bd: refused: `//NAME/ID` names a bead i
 const bdRemoteFlagRefusalMsg = "gc bd: refused: -R/--remote names another bd service, outside this city's store. Nothing was written."
 
 // bdOtherServiceRefusal reports whether gc bd must refuse bdArgs because they
-// name another bd service: a //NAME/ID operand of a qualified verb, or the
-// root -R/--remote flag in any form. inventory returns the pinned inventory
-// the bd about to run matches (the split guard's resolver); it is consulted
-// only when some argument starts with //, or could spell -R/--remote.
+// name another bd store, workspace or service: a //NAME/ID operand of a
+// qualified verb, or one of bd's root store flags (bdStoreFlags: -R/--remote,
+// -C/--directory, --db, --database, --scope, --global) in any form.
+// inventory returns the pinned inventory the bd about to run matches (the
+// split guard's resolver); it is consulted only when some argument starts
+// with //, could spell a store flag, or is an id-valued flag's suspect value.
+// Only the incoming argv is checked, never flags gc adds when it runs bd.
 //
 // With an inventory that parses the argv, the argv is resolved exactly as
 // that bd's cobra tree would:
 //   - only the positional operands (including those after --) of a
 //     qualified path count, so a flag value such as `close --reason //x`
 //     never does;
-//   - --remote is refused when the flag the resolved command reads is the
-//     root persistent -R/--remote (however it was spelled: -R x, -Rx, -R=x,
-//     -qR x, --remote=x, before or after the verb), and not when the command
-//     declares its own --remote (dolt push, dolt pull, init, sync).
+//   - a store flag is refused when the flag the resolved command reads is
+//     bd's root persistent one (however it was spelled: -C dir, -Cdir,
+//     -C=dir, -qC dir, --db=x, --global=true, before or after the verb), and
+//     not when the command declares its own flag of that name (dolt push's
+//     --remote, setup's --global, db-proxy-child's --database); --scope is
+//     refused wherever it is declared, bdp's included;
+//   - connect, disconnect and remote (every subcommand) are refused: they
+//     change where the city's store lives, which the city's configuration
+//     manages (bdConnectionVerbs).
 //
 // Without an inventory (no pinned tree matches the binary, which a
 // single-store city allows), or when the inventory cannot parse the argv,
 // gc uses conservative argv scans (bdQualifiedFallbackScan,
-// bdRemoteFlagFallbackScan). Either way bd would reject such an argv, but gc's
+// bdStoreFlagFallbackScan, bdIDValueFlagFallbackScan). Either way bd would reject such an argv, but gc's
 // own guards read ids from it first, so it is refused here rather than
 // passed on.
 //
@@ -68,13 +76,19 @@ const bdRemoteFlagRefusalMsg = "gc bd: refused: -R/--remote names another bd ser
 // read their values as ids, so a value that starts with // or - is refused,
 // in either the separate or the =value form.
 //
-// On a split city (split true) with an inventory, a //-prefixed operand in
-// any bead-id position of an allowlisted command is refused here too
-// (bdSplitQualifiedIDOperand), before the by-id door reads an id; the split
-// gate (resolveBdSplitCommand) refuses it again.
+// On a split city (split true), an operand that starts with // or - in any
+// bead-id position of an allowlisted command is refused here too
+// (bdSplitQualifiedIDOperand), before the by-id door or a judge reads an id;
+// without an inventory that parses the argv, any argument after -- that
+// starts with // or - is. The split gate (resolveBdSplitCommand) refuses it
+// again.
 func bdOtherServiceRefusal(bdArgs []string, split bool, inventory func() (*bdflags.Inventory, error)) (string, bool) {
 	args, _ := stripGCOwnFlags(bdArgs)
-	if !slices.ContainsFunc(args, isQualifiedOperand) && !bdMayNameRemoteFlag(args) && !bdIDValueFlagFallbackScan(args) {
+	if verb, _ := bdflags.SplitGlobalFlags(args); bdConnectionVerbs[verb] {
+		return bdConnectionVerbRefusalMsg(verb), true
+	}
+	splitSuspect := split && slices.ContainsFunc(bdArgsAfterTerminator(args), bdNotABeadID)
+	if !slices.ContainsFunc(args, isQualifiedOperand) && !bdMayNameStoreFlag(args) && !bdIDValueFlagFallbackScan(args) && !splitSuspect {
 		return "", false
 	}
 	var inv *bdflags.Inventory
@@ -89,21 +103,26 @@ func bdOtherServiceRefusal(bdArgs []string, split bool, inventory func() (*bdfla
 		res, err = inv.Resolve(args)
 	}
 	if err != nil {
-		if bdRemoteFlagFallbackScan(args) {
-			return bdRemoteFlagRefusalMsg, true
+		if msg, refused := bdStoreFlagFallbackScan(args); refused {
+			return msg, true
 		}
-		if bdQualifiedFallbackScan(args) || bdIDValueFlagFallbackScan(args) {
+		if bdQualifiedFallbackScan(args) || bdIDValueFlagFallbackScan(args) || splitSuspect {
 			return bdQualifiedOperandRefusalMsg, true
 		}
 		return "", false
+	}
+	if verb, ok := bdConnectionVerbOf(inv, args); ok {
+		return bdConnectionVerbRefusalMsg(verb), true
 	}
 	for _, long := range bdIDValueFlags {
 		if slices.ContainsFunc(res.Flags[long], bdNotABeadID) {
 			return bdQualifiedOperandRefusalMsg, true
 		}
 	}
-	if _, set := res.Flags["--remote"]; set && bdRemoteFlagIsRoot(inv, res.Path) {
-		return bdRemoteFlagRefusalMsg, true
+	for _, f := range bdStoreFlags {
+		if _, set := res.Flags["--"+f.long]; set && (f.anyCommand || bdRootFlag(inv, res.Path, f.long)) {
+			return bdStoreFlagRefusalMsg(f), true
+		}
 	}
 	if bdQualifiedOperandPaths[res.Path] && slices.ContainsFunc(res.Positionals, isQualifiedOperand) {
 		return bdQualifiedOperandRefusalMsg, true
@@ -137,67 +156,145 @@ func bdQualifiedFallbackScan(args []string) bool {
 	return false
 }
 
-// bdRemoteFlagToken reports whether one argument, before --, can spell the
-// root -R/--remote: --remote, --remote=x, or a single-dash token with R
-// before any = (-R, -Rx, -R=x, -qR, -qRx, -vR=x).
-func bdRemoteFlagToken(a string) bool {
-	if a == "--remote" || strings.HasPrefix(a, "--remote=") {
-		return true
-	}
-	if len(a) < 2 || a[0] != '-' || a[1] == '-' {
-		return false
-	}
-	shorts, _, _ := strings.Cut(a[1:], "=")
-	return strings.ContainsRune(shorts, 'R')
+// bdConnectionVerbs are the bd commands that change where a workspace's
+// store lives (connect, disconnect, and remote with every subcommand). The
+// city's configuration manages that, so gc bd refuses them on every city.
+var bdConnectionVerbs = map[string]bool{"connect": true, "disconnect": true, "remote": true}
+
+// bdConnectionVerbRefusalMsg is what gc bd prints when it refuses verb.
+func bdConnectionVerbRefusalMsg(verb string) string {
+	return "gc bd: refused: `" + verb + "` changes where this city's store lives, which the city's configuration manages. Nothing was written."
 }
 
-// bdMayNameRemoteFlag reports whether any argument before -- has the shape
-// of -R/--remote.
-func bdMayNameRemoteFlag(args []string) bool {
+// bdConnectionVerbOf returns the connection verb argv runs, if any: the
+// resolved path's first word with an inventory that parses argv, else the
+// first argument that is not a flag or a known global flag's value.
+func bdConnectionVerbOf(inv *bdflags.Inventory, args []string) (string, bool) {
+	verb, _ := bdflags.SplitGlobalFlags(args)
+	if inv != nil {
+		if res, err := inv.Resolve(args); err == nil {
+			verb, _, _ = strings.Cut(res.Path, " ")
+		}
+	}
+	return verb, bdConnectionVerbs[verb]
+}
+
+// bdStoreFlag is one of bd's root flags that selects another bd store,
+// workspace or service for the command.
+type bdStoreFlag struct {
+	long  string // the long name, without dashes
+	short byte   // the shorthand, or 0
+	label string // how the refusal names it
+	// anyCommand refuses the flag wherever it is declared, not only as bd's
+	// root flag: bdp's persistent --scope names the BDP service bdp talks to.
+	anyCommand bool
+}
+
+// bdStoreFlags are bd's root store-, workspace- and service-selecting
+// flags. gc bd always works on the city's own store, so each is refused on
+// every city in every spelling, unless the resolved command declares its own
+// flag of that name (bdRootFlag: dolt push/pull, init and sync's --remote,
+// setup's --global, db-proxy-child's --database). --scope is refused on any
+// command, bdp's included.
+var bdStoreFlags = []bdStoreFlag{
+	{long: "remote", short: 'R', label: "-R/--remote"},
+	{long: "directory", short: 'C', label: "-C/--directory"},
+	{long: "db", label: "--db"},
+	{long: "database", label: "--database"},
+	{long: "scope", label: "--scope", anyCommand: true},
+	{long: "global", label: "--global"},
+}
+
+// bdStoreFlagRefusalMsg is what gc bd prints when it refuses f.
+func bdStoreFlagRefusalMsg(f bdStoreFlag) string {
+	if f.long == "remote" {
+		return bdRemoteFlagRefusalMsg
+	}
+	return "gc bd: refused: " + f.label + " selects another bd store or workspace; gc bd always works on the city's own store (use `gc bd --rig <rig>` to pick a scope). Nothing was written."
+}
+
+// bdStoreFlagToken returns the store flag one argument, before --, can
+// spell: --name, --name=x, or a single-dash token whose shorthands (before
+// any =) include the flag's shorthand (-C, -Cdir, -C=dir, -qC, -vR=x).
+func bdStoreFlagToken(a string) (bdStoreFlag, bool) {
+	if strings.HasPrefix(a, "--") {
+		name, _, _ := strings.Cut(a[2:], "=")
+		for _, f := range bdStoreFlags {
+			if name == f.long {
+				return f, true
+			}
+		}
+		return bdStoreFlag{}, false
+	}
+	if len(a) < 2 || a[0] != '-' {
+		return bdStoreFlag{}, false
+	}
+	shorts, _, _ := strings.Cut(a[1:], "=")
+	for _, f := range bdStoreFlags {
+		if f.short != 0 && strings.IndexByte(shorts, f.short) >= 0 {
+			return f, true
+		}
+	}
+	return bdStoreFlag{}, false
+}
+
+// bdMayNameStoreFlag reports whether any argument before -- has the shape
+// of a store flag.
+func bdMayNameStoreFlag(args []string) bool {
 	for _, a := range args {
 		if a == "--" {
 			return false
 		}
-		if bdRemoteFlagToken(a) {
+		if _, ok := bdStoreFlagToken(a); ok {
 			return true
 		}
 	}
 	return false
 }
 
-// bdRemoteFlagFallbackScan refuses, without an inventory, any argument before
-// -- with the shape of -R/--remote. Over-refusing is safe: a value that only
-// looks like a cluster with R is refused too. A long --remote is allowed only
-// on a command that declares its own --remote in some pinned bd
-// (bdLocalRemotePaths), as dolt push does.
-func bdRemoteFlagFallbackScan(args []string) bool {
+// bdStoreFlagFallbackScan refuses, without an inventory, any argument before
+// -- with the shape of a store flag. Over-refusing is safe: a value that only
+// looks like a short-flag cluster with C or R is refused too. A long flag is
+// allowed only on a command that declares its own flag of that name in some
+// pinned bd (bdLocalFlagPaths), as dolt push does --remote; --scope never is.
+func bdStoreFlagFallbackScan(args []string) (string, bool) {
 	verb, rest := bdflags.SplitGlobalFlags(args)
 	sub, _ := bdflags.SplitGlobalFlags(rest)
-	local := bdLocalRemotePaths()
-	ownRemote := local[verb] || local[verb+" "+sub]
 	for _, a := range args {
 		if a == "--" {
-			return false
+			return "", false
 		}
-		if !bdRemoteFlagToken(a) {
+		f, ok := bdStoreFlagToken(a)
+		if !ok {
 			continue
 		}
-		if ownRemote && (a == "--remote" || strings.HasPrefix(a, "--remote=")) {
-			continue
+		if strings.HasPrefix(a, "--") && !f.anyCommand {
+			local := bdLocalFlagPaths(f.long)
+			if local[verb] || local[verb+" "+sub] {
+				continue
+			}
 		}
-		return true
+		return bdStoreFlagRefusalMsg(f), true
 	}
-	return false
+	return "", false
 }
 
-// bdLocalRemotePaths are the command paths that declare their own --remote
-// in any pinned inventory.
-func bdLocalRemotePaths() map[string]bool {
+// bdLocalFlagPaths are the command paths that declare their own flag name
+// (locally, or as a non-root persistent flag) in any pinned inventory.
+func bdLocalFlagPaths(name string) map[string]bool {
 	out := map[string]bool{}
 	for _, inv := range bdflags.Inventories() {
 		for _, c := range inv.Commands {
 			for _, f := range c.Local {
-				if f.Name == "remote" {
+				if f.Name == name {
+					out[c.Path] = true
+				}
+			}
+			if c.Path == "" {
+				continue
+			}
+			for _, f := range c.Persistent {
+				if f.Name == name {
 					out[c.Path] = true
 				}
 			}
@@ -206,12 +303,12 @@ func bdLocalRemotePaths() map[string]bool {
 	return out
 }
 
-// bdRemoteFlagIsRoot reports whether the --remote that path reads is bd's
-// root persistent -R/--remote: the nearest declaration wins (the command's
-// own flags, then each ancestor's persistent flags), as in cobra.
-func bdRemoteFlagIsRoot(inv *bdflags.Inventory, path string) bool {
+// bdRootFlag reports whether the flag name that path reads is bd's root
+// persistent flag: the nearest declaration wins (the command's own flags,
+// then each ancestor's persistent flags), as in cobra.
+func bdRootFlag(inv *bdflags.Inventory, path, name string) bool {
 	declares := func(flags []bdflags.InventoryFlag) bool {
-		return slices.ContainsFunc(flags, func(f bdflags.InventoryFlag) bool { return f.Name == "remote" })
+		return slices.ContainsFunc(flags, func(f bdflags.InventoryFlag) bool { return f.Name == name })
 	}
 	for p, first := path, true; ; first = false {
 		if c := inv.Command(p); c != nil && ((first && declares(c.Local)) || declares(c.Persistent)) {
@@ -226,6 +323,14 @@ func bdRemoteFlagIsRoot(inv *bdflags.Inventory, path string) bool {
 			p = ""
 		}
 	}
+}
+
+// bdArgsAfterTerminator returns the arguments after the first --.
+func bdArgsAfterTerminator(args []string) []string {
+	if i := slices.Index(args, "--"); i >= 0 {
+		return args[i+1:]
+	}
+	return nil
 }
 
 func isQualifiedOperand(arg string) bool { return strings.HasPrefix(arg, "//") }
@@ -266,6 +371,9 @@ func bdIDValueFlagFallbackScan(args []string) bool {
 // bdIDSelectorUnsafe reports whether id would not be read by bd as a plain
 // local id when passed positionally: it contains / or @ (a qualified or
 // pinned reference), or starts with - (a flag).
+//
+// beads.IsBdIDSelector states the same rule at the store layer; switch to it
+// once both are on one branch.
 func bdIDSelectorUnsafe(id string) bool {
 	return strings.HasPrefix(id, "-") || strings.ContainsAny(id, "/@")
 }
@@ -323,7 +431,8 @@ var bdSplitNoIDOperandPaths = []string{
 }
 
 // bdSplitQualifiedIDOperand reports whether an id position of path's
-// positionals holds a //-prefixed operand.
+// positionals holds an operand that is not a bead id: one that starts with //
+// or -.
 func bdSplitQualifiedIDOperand(path string, positionals []string) bool {
 	ids := positionals
 	switch bdSplitIDOperandPaths[path] {
@@ -335,5 +444,7 @@ func bdSplitQualifiedIDOperand(path string, positionals []string) bool {
 	default:
 		return false
 	}
-	return slices.ContainsFunc(ids, isQualifiedOperand)
+	// A positional that starts with - arrives only after --; neither it nor
+	// a // operand is ever a bead id.
+	return slices.ContainsFunc(ids, bdNotABeadID)
 }

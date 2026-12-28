@@ -59,8 +59,17 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 			}
 		}
 	}
-	// On a split city a // operand in any bead-id position is refused too.
+	// On a split city a // or - operand in any bead-id position is refused
+	// too (a - one only arrives after --).
 	for _, argv := range [][]string{
+		{"dep", "add", "demo-abc", "--", "-Rwork"},
+		{"dep", "add", "demo-abc", "--", "--db=/tmp/x"},
+		{"link", "demo-abc", "--", "-Rwork"},
+		{"link", "demo-abc", "--", "--db=/tmp/x"},
+		{"dep", "relate", "--", "demo-abc", "-Rwork"},
+		{"dep", "relate", "--", "demo-abc", "--db=/tmp/x"},
+		{"mol", "burn", "--", "-Rwork"},
+		{"mol", "burn", "--", "--db=/tmp/x"},
 		{"dep", "add", "demo-abc", "//work/x"},
 		{"label", "add", "//work/x", "triage"},
 		{"reopen", "--", "//work/x"},
@@ -123,6 +132,27 @@ func TestGcBdRefusesOtherServiceSelectorsOnEveryCity(t *testing.T) {
 			{"-qR", "prod", "list"},
 			{"list", "--remote", "prod"},
 		},
+		bdStoreFlagRefusalMsg(bdStoreFlag{long: "directory", label: "-C/--directory"}): {
+			{"-C", "/tmp/b", "delete", "demo-abc", "--force"},
+			{"delete", "demo-abc", "--force", "-C/tmp/b"},
+			{"--directory=/tmp/b", "list"},
+			{"-qC", "/tmp/b", "list"},
+		},
+		bdStoreFlagRefusalMsg(bdStoreFlag{long: "db", label: "--db"}): {
+			{"--db=/tmp/b.db", "update", "demo-abc", "--status", "open"},
+			{"list", "--db", "/tmp/b.db"},
+		},
+		bdStoreFlagRefusalMsg(bdStoreFlag{long: "database", label: "--database"}): {{"list", "--database=b"}},
+		bdStoreFlagRefusalMsg(bdStoreFlag{long: "scope", label: "--scope"}): {
+			{"close", "demo-abc", "--scope=b"},
+			{"bdp", "--scope", "https://bdp.example", "get", "demo-abc"},
+			{"bdp", "get", "demo-abc", "--scope=https://bdp.example"},
+			{"bdp", "list", "--scope=https://bdp.example"},
+		},
+		bdStoreFlagRefusalMsg(bdStoreFlag{long: "global", label: "--global"}): {{"--global=true", "list"}, {"list", "--global"}},
+		bdConnectionVerbRefusalMsg("connect"):                                 {{"connect", "https://bd.example"}},
+		bdConnectionVerbRefusalMsg("disconnect"):                              {{"disconnect"}},
+		bdConnectionVerbRefusalMsg("remote"):                                  {{"remote", "list"}, {"remote", "add", "prod", "https://bd.example"}},
 		bdQualifiedOperandRefusalMsg: {
 			{"duplicate", "demo-abc", "--of", "//work/x"},
 			{"supersede", "demo-abc", "--with=//work/x"},

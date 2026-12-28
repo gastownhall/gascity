@@ -1552,15 +1552,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- gc bd refuses bd's store- and workspace-selecting flags (-C, --db,
+  --database, --scope, --global, -R/--remote): it always works on the city's
+  own store. Use `gc bd --rig <rig>` to pick a scope. A command's own flag of
+  the same name still works: the `--remote` of `dolt push`, `dolt pull`,
+  `init` and `sync`, `setup --global` and `db-proxy-child --database`. gc bd
+  also refuses `connect`, `disconnect` and `remote`: the city's
+  configuration manages where its store lives.
 - gc bd refuses a qualified //NAME/ID operand on every city; it acts on the
-  city's own store only. It also refuses bd's root `-R`/`--remote` in every
-  form (a command's own `--remote`, as on `dolt push`, still works), and a
-  value of `--id`, `--of`, `--with`, `--parent` or `--blocks`, or an id of a
-  write or of `release-if-current`, that starts with `//` or `-`. On a split
-  city it also refuses an operand that starts with // wherever an
-  allowlisted command reads a bead id. The core pack's scripts pass bead ids
-  to `gc bd` after `--`, so bd never reads one as a flag, and `gc bd` reads
-  no `--city` or `--rig` after `--`.
+  city's own store only. It also refuses a value of `--id`, `--of`,
+  `--with`, `--parent` or `--blocks`, or an id of a write or of
+  `release-if-current`, that starts with `//` or `-`. On a split city it also
+  refuses an operand that starts with `//` or `-` wherever an allowlisted
+  command reads a bead id. The core pack's scripts pass bead ids to `gc bd`
+  after `--`, so bd never reads one as a flag, and `gc bd` reads no `--city`
+  or `--rig` after `--`.
 - **API: list responses read each work store once for active beads, and
   back off a store whose read fails.** `GET /sessions`, `GET /v0/sessions`
   and `GET /agents` read each work store's in_progress work once per
