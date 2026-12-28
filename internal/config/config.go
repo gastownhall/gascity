@@ -4054,7 +4054,8 @@ type Agent struct {
 	// Upstream selects the model-serving endpoint (a key in [upstreams]) for
 	// this agent — WHO serves the model. "" (default) falls back to
 	// agent_defaults.upstream; if still empty, no upstream env is injected
-	// (ambient behavior). Switching it relaunches the agent in the warm box.
+	// (ambient behavior). Switching it restarts the session so the new serving
+	// env reaches the agent.
 	Upstream string `toml:"upstream,omitempty"`
 	// InheritedProvider records the pack-scoped default provider for agents
 	// loaded from imported packs. Runtime-only.

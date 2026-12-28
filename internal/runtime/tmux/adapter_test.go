@@ -393,8 +393,8 @@ func TestProvider_RelaunchInWarmSession(t *testing.T) {
 	}
 }
 
-// Relaunch keeps the box's process env and does not deliver cfg.Env. That is
-// why every fingerprint field the agent receives only as process env is
+// The tmux Relaunch keeps the box's process env and does not deliver cfg.Env.
+// That is why every fingerprint field the agent receives only as process env is
 // provision-half (runtime.ProvisionFingerprint): making Relaunch deliver env
 // means revisiting that classification along with this test.
 func TestProvider_RelaunchKeepsProvisionTimeEnv(t *testing.T) {

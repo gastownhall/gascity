@@ -250,8 +250,8 @@ func TestFreshOnlyExcludedFromCoreFingerprint(t *testing.T) {
 // An operator-authored env edit and an upstream switch reach the agent only
 // through its process environment: template resolution writes the values into
 // Env (unhashed, not allow-listed) and hashes OperatorEnv or the upstream name.
-// No Relaunch carrier delivers process env, so each must move the Provision
-// half and leave the Launch half alone (#8072).
+// Not every Relaunch carrier delivers process env, so each must move the
+// Provision half and leave the Launch half alone (#8072).
 func TestFingerprintPartitionEnvDeliveredFieldsAreProvision(t *testing.T) {
 	base := goldenFixtures()["comprehensive"]
 	for _, tc := range []struct {

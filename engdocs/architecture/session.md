@@ -336,10 +336,14 @@ Do not bump the version for:
 - Comments, tests, or documentation.
 - Changes to consumers such as `session_reconciler.go` or
   `LogCoreFingerprintDrift` that do not change hash output.
+- Moving a field between the Provision and Launch partitions
+  (`internal/runtime/fingerprint_partition.go`): `CoreFingerprint` does not
+  change, so sessions with a current core hash are left alone.
 
 ### PR Review Checklist
 
-For PRs that touch `internal/runtime/fingerprint.go`:
+For PRs that touch `internal/runtime/fingerprint.go` or
+`internal/runtime/fingerprint_partition.go`:
 
 - [ ] Does the change affect hash output for any valid input?
       If unclear, compare the affected cross-tick stability fixture before and
@@ -348,6 +352,9 @@ For PRs that touch `internal/runtime/fingerprint.go`:
 - [ ] If yes, is there a new row in the version changelog with the adoption
       date and a one-line description?
 - [ ] Does the relevant cross-tick stability test still pass?
+- [ ] Does the change add a field to the Launch half, or move one between
+      halves? If it is Launch, name the step that delivers it on every carrier
+      that implements Relaunch.
 
 ### Version Changelog
 
@@ -355,7 +362,7 @@ For PRs that touch `internal/runtime/fingerprint.go`:
 |---|---|---|
 | `v1` | 2026-04-27 | Initial introduction of the `vN:` prefix. Pre-existing unversioned hashes are silently rebaselined to `v1` on the first reconciler tick after upgrade. |
 | `v5` | 2026-07-01 | Operational/host-tooling scripts (`city-*.sh`, `update-*.sh`) excluded from the `.gc/scripts` probed CopyFiles content hash, so editing one no longer flips every agent's fingerprint into a fleet-wide drift. Existing hashes rebaseline silently on upgrade. (#3840) |
-| `v6` | 2026-09-12 | Operator-authored config env gets its own Launch-tier identity field (`Config.OperatorEnv`), separate from `Env` and `FingerprintExtra`. Existing hashes rebaseline silently on upgrade. (#6321) |
+| `v6` | 2026-09-12 | Operator-authored config env gets its own Launch-tier identity field (`Config.OperatorEnv`), separate from `Env` and `FingerprintExtra`. Existing hashes rebaseline silently on upgrade. (#6321) `OperatorEnv` later moved to the Provision tier with no version bump (#8072, ga-00thjwip). |
 | `v7` | 2026-10-18 | `FingerprintExtra` hashes only its Restart-policy keys (`runtime.FingerprintExtraChangePolicy`), so a pool sizing, skill or `wake_mode` edit no longer drains the sessions it reaches. A `v6` hash rebaselines silently only for config unchanged since; a session whose config changed while `v6` ran drains once. (#8079) |
 
 ## Known Limitations

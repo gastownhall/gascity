@@ -102,16 +102,18 @@ func TestHostContextProducerSentinelAudit(t *testing.T) {
 	}
 }
 
-// P1: these values are seeded from unmodified main, after canonicalizing only
-// the owned fixture root and its native path separators. The fixture includes
-// real workspace/provider/agent/rig-patch composition and controller resolution.
+// P1: these values are seeded from main, after canonicalizing only the owned
+// fixture root and its native path separators. The fixture includes real
+// workspace/provider/agent/rig-patch composition and controller resolution.
+// provision and launch were re-pinned when OperatorEnv moved to the provision
+// half; core and live did not move.
 func TestControllerPathFingerprintsUnchanged(t *testing.T) {
 	cfg, city := controllerHostEnvFixture4a(t)
 	cfg = canonicalControllerFixture4a(t, cfg, city)
 	want := map[string]string{
 		"core":      "v8:c3f89ad6957f5f6a6ebd0bf1783a359a33b2ddedffa883515746fa20728d345d",
-		"provision": "v8:f45002ab8200e85c17e3ccd7803f66d9fc7671b9f3ea06a50b25bd3f83a02d66",
-		"launch":    "v8:84ac01fb2f9f92746a4d0b2ea84b89359f817cfe50656a80dab55cb929fbbac9",
+		"provision": "v8:88f80fcc3eea75fe27efbc20484f6b30b05fc91ab0fb5fa3c2ef20061f1d358e",
+		"launch":    "v8:8cc0d55dd77773755e5c281fc75dfcce73fb1783f853cb55fc795344f25a2c6c",
 		"live":      "v8:4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
 	}
 	for name, got := range controllerHashes4a(cfg) {
@@ -121,7 +123,7 @@ func TestControllerPathFingerprintsUnchanged(t *testing.T) {
 	}
 }
 
-// P3: an actual edit in an operator layer must still move launch/core identity;
+// P3: an actual edit in an operator layer must still move provision/core identity;
 // repeated resolution of the unchanged fixture must remain stable.
 func TestOperatorEnvEditStillDrifts(t *testing.T) {
 	before, city := controllerHostEnvFixture4a(t)
@@ -142,8 +144,8 @@ func TestOperatorEnvEditStillDrifts(t *testing.T) {
 		t.Fatal(err)
 	}
 	edited := resolveControllerHostEnvAt4a(t, city, "edited-rig-patch")
-	if runtime.CoreFingerprint(before) == runtime.CoreFingerprint(edited) || runtime.LaunchFingerprint(before) == runtime.LaunchFingerprint(edited) {
-		t.Error("a real rig-patch operator value edit no longer changes launch/core identity")
+	if runtime.CoreFingerprint(before) == runtime.CoreFingerprint(edited) || runtime.ProvisionFingerprint(before) == runtime.ProvisionFingerprint(edited) {
+		t.Error("a real rig-patch operator value edit no longer changes provision/core identity")
 	}
 }
 

@@ -79,7 +79,7 @@ func TestProgramStatusEnvDoesNotMoveLaunchFingerprint(t *testing.T) {
 			t.Fatalf("%s: Env[%s] = %q, want the binding's forced env", mode, programStatusTestEnvKey, got)
 		}
 		if _, ok := armed.OperatorEnv[programStatusTestEnvKey]; ok {
-			t.Errorf("%s: program-status env leaked into OperatorEnv (hashed launch identity)", mode)
+			t.Errorf("%s: program-status env leaked into OperatorEnv (hashed identity)", mode)
 		}
 		if armed.ProgramStatus != programStatusTestArm {
 			t.Errorf("%s: ProgramStatus = %+v, want %+v", mode, armed.ProgramStatus, programStatusTestArm)

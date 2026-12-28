@@ -455,7 +455,7 @@ func TestResolveTemplatePopulatesOperatorEnvWithExplicitProviderSelection(t *tes
 // Step 10b (the upstream-credential injection loop, template_resolve.go)
 // runs strictly after operatorEnv is already computed and writes only into
 // env, never operatorEnv, so this holds by construction today. It is still
-// worth locking in: OperatorEnv is hashed into the Launch-tier fingerprint
+// worth locking in: OperatorEnv is hashed into the core fingerprint
 // (internal/runtime/fingerprint.go), and admitting a live upstream-serving
 // secret into that hash-preimage would be a real regression even though it
 // would change no observable session behavior.

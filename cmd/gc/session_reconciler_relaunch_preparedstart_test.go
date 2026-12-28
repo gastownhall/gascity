@@ -454,9 +454,9 @@ func seedEnvDeliveredSession(t *testing.T, env *reconcilerTestEnv) (runtime.Conf
 	return sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID)), session
 }
 
-// An operator env edit on an alive session restarts it: no Relaunch carrier
-// delivers process env, so a relaunch would drop the edit and record it
-// applied (#8072).
+// An operator env edit on an alive session restarts it: a Relaunch carrier that
+// does not deliver process env would drop the edit and record it applied
+// (#8072).
 func TestReconcileSessionBeads_OperatorEnvDriftRestartsInsteadOfRelaunching(t *testing.T) {
 	env := newReconcilerTestEnv(t)
 	agentCfg, session := seedEnvDeliveredSession(t, env)

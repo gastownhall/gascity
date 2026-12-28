@@ -1204,6 +1204,13 @@ type BackgroundWorkObserver interface {
 // acp / t3bridge) do NOT implement this — the reconciler falls back to Stop+Start
 // for them.
 //
+// Relaunch is not required to re-deliver process env: the tmux, ssh and k8s
+// carriers respawn into the box's existing environment, so a changed cfg.Env
+// does not reach their agent (an exec pack's launch op does receive it). The
+// fingerprint partition therefore keeps every env-delivered field in the
+// provision half (ProvisionFingerprint); one may move to the launch half only
+// when every carrier delivers it.
+//
 // tmux / ssh / k8s implement it directly (respawn-pane in the warm box); the exec
 // provider relaunches the agent over the exec op for a separable pack and falls
 // back to Stop+Start for a welded pack. See worker-runtime-transport-unweld-v0.md.
@@ -1491,8 +1498,8 @@ type Config struct {
 
 	// Upstream is the model-serving selection identity ("anthropic", "bedrock",
 	// "proxy:<name>") — WHO serves+resolves the model. It is hashed into the
-	// LAUNCH half of the fingerprint (Phase C), so switching upstream relaunches
-	// the agent in the warm box (B2.3) rather than reprovisioning; the resolved
+	// PROVISION half of the fingerprint, so switching upstream restarts the
+	// session: the serving env reaches the agent only as process env. The resolved
 	// serving env (ANTHROPIC_BASE_URL/_API_KEY, injected into Env) is deliberately
 	// NOT hashed, so a credential rotation never moves a fingerprint. Empty = no
 	// upstream selected (behavior-identical; contributes nothing to the hash).
@@ -1505,14 +1512,12 @@ type Config struct {
 	// captured from config — [workspace].env, [providers.*].env, [[agent]].env,
 	// and [[rigs.patches]].env — before passthrough, generated, or
 	// resolved-credential values are merged into Env. It is the dedicated
-	// Launch-tier identity surface decided by Option A' (ga-3a42sp): distinct
-	// from Env (the fully merged process environment, allow-list-filtered in
-	// the fingerprint) and from FingerprintExtra (opaque non-behavioral extra
-	// data) — widening either would misclassify config-authored env as
-	// Provision-tier. Hashed into the LAUNCH half of the fingerprint, so a
-	// change relaunches the agent in the existing warm box rather than
-	// triggering a reprovision. Nil and empty are equivalent (no keys set
-	// contributes nothing to the hash).
+	// identity surface for that env: distinct from Env (the fully merged process
+	// environment, allow-list-filtered in the fingerprint) and from
+	// FingerprintExtra (opaque non-behavioral extra data). Hashed into the
+	// PROVISION half of the fingerprint, so a change restarts the session: the
+	// values reach the agent only as process env. Nil and empty are equivalent
+	// (no keys set contributes nothing to the hash).
 	OperatorEnv map[string]string
 
 	// MCPServers is the effective ACP session/new MCP server list for this

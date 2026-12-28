@@ -26,12 +26,22 @@ import (
 // Classification (settled adversarially; see
 // docs/architecture/worker-runtime-transport-unweld-v0.md §6):
 //
-//	PROVISION (box):  Env (allow-listed), FingerprintExtra (Restart-policy
-//	                  keys), PreStart, OverlayDir, OverlayProviders,
-//	                  CopyFiles.
-//	LAUNCH (agent):   Command, Lifecycle, Upstream, OperatorEnv, MCPServers,
-//	                  AcceptStartupDialogs, MouseOn, SessionSetup,
-//	                  SessionSetupScript.
+//	PROVISION (box):  Env (allow-listed), OperatorEnv, Upstream,
+//	                  FingerprintExtra (Restart-policy keys), PreStart,
+//	                  OverlayDir, OverlayProviders, CopyFiles.
+//	LAUNCH (agent):   Command, Lifecycle, MCPServers, AcceptStartupDialogs,
+//	                  MouseOn, SessionSetup, SessionSetupScript.
+//
+// A field may be LAUNCH-half only if every carrier that implements
+// RelaunchProvider delivers a change to it. A carrier that cannot must fail
+// Relaunch (ErrRelaunchUnsupported), never succeed: the reconciler records a
+// successful relaunch as the whole config applied.
+//
+// Identity the agent receives only through its process environment is
+// PROVISION, because not every Relaunch carrier delivers process env (tmux,
+// ssh and k8s respawn into the box's existing environment): OperatorEnv (the
+// values are in Env, which hashes only its allow-list) and Upstream (the
+// serving env it selects is in Env too).
 //
 // SessionSetup/SessionSetupScript are LAUNCH-half as of B2: the carriers now
 // replay them idempotently on relaunch (tmux launchOrchestration; ssh/k8s
@@ -99,6 +109,23 @@ func hashProvisionFieldsExtra(h hash.Hash, cfg Config, extra map[string]string) 
 			h.Write([]byte{0})         //nolint:errcheck // separator between entries
 		}
 	}
+
+	// Upstream (model-serving selection identity): the serving env it selects
+	// reaches the agent only as process env, so a switch needs a rebuilt box.
+	// Same conditional framing as hashCoreFields, so an unset Upstream
+	// contributes nothing. The resolved credentials in Env are NOT hashed
+	// (allow-list).
+	hashOptionalString(h, "upstream", cfg.Upstream)
+
+	// OperatorEnv (config-authored env identity): the values reach the agent
+	// only as process env, so a change needs a rebuilt box. Same conditional
+	// "operator_env" framing as hashCoreFields, so an unset OperatorEnv
+	// contributes nothing.
+	if len(cfg.OperatorEnv) > 0 {
+		h.Write([]byte("operator_env")) //nolint:errcheck // hash.Write never errors
+		h.Write([]byte{0})              //nolint:errcheck // hash.Write never errors
+		hashSortedMap(h, cfg.OperatorEnv)
+	}
 }
 
 // hashLaunchFields writes the agent-affecting core fields to h, using the same
@@ -125,22 +152,4 @@ func hashLaunchFields(h hash.Hash, cfg Config) {
 
 	h.Write([]byte(cfg.SessionSetupScript)) //nolint:errcheck // hash.Write never errors
 	h.Write([]byte{0})                      //nolint:errcheck // hash.Write never errors
-
-	// Upstream (Phase C — model-serving selection identity) is LAUNCH-half: the
-	// serving env is consumed by the agent at launch, so switching upstream
-	// relaunches the agent in the warm box (B2.3) without reprovisioning. Same
-	// conditional framing as hashCoreFields, so an unset Upstream contributes
-	// nothing. The resolved credentials in Env are NOT hashed (allow-list).
-	hashOptionalString(h, "upstream", cfg.Upstream)
-
-	// OperatorEnv (Option A', ga-3a42sp) is LAUNCH-half: the agent reads
-	// config-authored env at invoke time, so a change relaunches the agent in
-	// the existing warm box rather than reprovisioning. Same conditional
-	// "operator_env" framing as hashCoreFields, so an unset OperatorEnv
-	// contributes nothing.
-	if len(cfg.OperatorEnv) > 0 {
-		h.Write([]byte("operator_env")) //nolint:errcheck // hash.Write never errors
-		h.Write([]byte{0})              //nolint:errcheck // hash.Write never errors
-		hashSortedMap(h, cfg.OperatorEnv)
-	}
 }

@@ -257,9 +257,9 @@ Write a restriction in the Gas City config, where these rules can see it:
 **This is the newest axis.** The *model* is *what* you ask for; the *upstream* is
 *who serves and resolves it* — direct Anthropic, Bedrock, Vertex, a self-run
 proxy, an OpenAI-compatible gateway. Switching upstream changes the base URL and
-credentials the harness talks to, **without changing the model, the harness, or
-the box** — and (post-un-weld) without re-provisioning: it relaunches the agent
-in the warm box.
+credentials the harness talks to, **without changing the model or the harness**.
+The new serving env reaches the agent as process env, so a switch restarts the
+session.
 
 ### Declare an upstream, select it
 
@@ -352,9 +352,9 @@ gateways supply the name themselves.
 - **Secrets are never inlined.** Abstract and raw values may reference controller
   env vars with `$VAR` / `${VAR}`, expanded at resolution — so `api_key =
   "$ANTHROPIC_API_KEY"` keeps the secret out of `city.toml`.
-- **Switching the upstream name** relaunches the agent in the warm box (it is a
-  launch-half fingerprint change). **Rotating the key** within the same upstream
-  moves no fingerprint — the resolved serving env is excluded from the hash, so a
+- **Switching the upstream name** restarts the session, so the new serving env
+  reaches the agent. **Rotating the key** within the same upstream moves no
+  fingerprint — the resolved serving env is excluded from the hash, so a
   credential rotation never churns live sessions.
 
 ## Axis 4 — Transport (`session`)

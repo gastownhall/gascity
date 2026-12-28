@@ -175,16 +175,18 @@ func PrePolicyCoreFingerprint(cfg Config) string {
 	return fmt.Sprintf("%s:%x", prePolicyFingerprintVersion, h.Sum(nil))
 }
 
-// PrePolicyProvisionFingerprint is ProvisionFingerprint as the v6 binary
-// computed it, every FingerprintExtra key hashed.
+// PrePolicyProvisionFingerprint is ProvisionFingerprint with every
+// FingerprintExtra key hashed. It equals the v6 binary's digest for a config
+// with no OperatorEnv and no Upstream, which v6 hashed into the launch half.
 func PrePolicyProvisionFingerprint(cfg Config) string {
 	h := sha256.New()
 	hashProvisionFieldsExtra(h, cfg, cfg.FingerprintExtra)
 	return fmt.Sprintf("%s:%x", prePolicyFingerprintVersion, h.Sum(nil))
 }
 
-// PrePolicyLaunchFingerprint is LaunchFingerprint as the v6 binary computed
-// it: the same digest, which never hashed FingerprintExtra.
+// PrePolicyLaunchFingerprint is LaunchFingerprint under the v6 prefix, which
+// never hashed FingerprintExtra. It equals the v6 binary's digest for a config
+// with no OperatorEnv and no Upstream, which v6 hashed into the launch half.
 func PrePolicyLaunchFingerprint(cfg Config) string {
 	h := sha256.New()
 	hashLaunchFields(h, cfg)
@@ -434,17 +436,17 @@ func hashCoreFieldsExtra(h hash.Hash, cfg Config, extra map[string]string) {
 		}
 	}
 
-	// Upstream (Phase C — the model-serving selection identity). LAUNCH-half:
-	// also hashed by hashLaunchFields, so switching upstream relaunches the agent
-	// in the warm box (B2.3) rather than reprovisioning. The resolved serving env
+	// Upstream (Phase C — the model-serving selection identity). PROVISION-half:
+	// also hashed by hashProvisionFields, so switching upstream restarts the
+	// session and the new serving env reaches the agent. The resolved serving env
 	// (ANTHROPIC_*) lives in Env and is NOT hashed (the allow-list excludes it),
 	// so a credential rotation moves no fingerprint. Optional/conditional, so an
 	// unset Upstream leaves every existing config's fingerprint byte-identical.
 	hashOptionalString(h, "upstream", cfg.Upstream)
 
 	// OperatorEnv (Option A', ga-3a42sp — config-authored env identity).
-	// LAUNCH-half: also hashed by hashLaunchFields, so a config-authored env
-	// change relaunches the agent in the warm box rather than reprovisioning.
+	// PROVISION-half: also hashed by hashProvisionFields, so a config-authored
+	// env change restarts the session.
 	// Prefixed with "operator_env" so its framing cannot collide with the
 	// FingerprintExtra map hashed above, even when both carry the same
 	// key/value pairs. Conditional, so an empty/nil OperatorEnv leaves every

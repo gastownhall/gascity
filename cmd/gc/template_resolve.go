@@ -66,14 +66,14 @@ type TemplateParams struct {
 	// OperatorEnv carries only the operator-authored environment layers —
 	// workspace.Env, the resolved provider's Env, and agent.Env — a subset
 	// of Env that excludes passthrough and generated agentEnv plumbing.
-	// Carried to runtime.Config.OperatorEnv (launch-tier fingerprint) so a
-	// resolved config env change drives a warm-box relaunch instead of a
+	// Carried to runtime.Config.OperatorEnv (provision-half fingerprint) so a
+	// resolved config env change restarts the session instead of being a
 	// no-op.
 	OperatorEnv map[string]string
 	// Upstream is the selected model-serving endpoint name (a key in [upstreams],
-	// Phase C). Carried to runtime.Config.Upstream (launch-half fingerprint) so a
-	// switch relaunches the warm box; the resolved serving env is already merged
-	// into Env (and is not fingerprinted).
+	// Phase C). Carried to runtime.Config.Upstream (provision-half fingerprint)
+	// so a switch restarts the session; the resolved serving env is already
+	// merged into Env (and is not fingerprinted).
 	Upstream string
 	// Hints contains startup behavior (pre_start, session_setup, etc.).
 	Hints agent.StartupHints
@@ -647,7 +647,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// resolve from the controller environment via expandEnvMap; the resolved
 	// credentials are NOT fingerprinted (the Config.Env allow-list excludes
 	// them), only the selected NAME — carried to runtime.Config.Upstream
-	// (launch-half) so switching upstream relaunches the agent in the warm box.
+	// (provision-half) so switching upstream restarts the session.
 	if upstreamName := cfgAgent.Upstream; upstreamName != "" {
 		var upstreams map[string]config.UpstreamSpec
 		if p.city != nil {
@@ -1159,7 +1159,7 @@ func templateParamsToConfigWithDelivery(tp TemplateParams) (runtime.Config, prom
 // launch whose transport is not ACP: the capture arm, and the forced env
 // written over the template env. resolveTemplate's managed pins (the
 // usage-metrics opt-out and the controller-only keys) stay the last writers.
-// The forced env never reaches OperatorEnv, so it stays off the launch
+// The forced env never reaches OperatorEnv, so it stays out of the
 // fingerprint.
 func applyTemplateProgramStatus(cfg *runtime.Config, tp TemplateParams) {
 	cfg.ProgramStatus = tp.ProgramStatusArm
