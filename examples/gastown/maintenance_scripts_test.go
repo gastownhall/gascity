@@ -4667,30 +4667,83 @@ type loggedVerbCall struct {
 	ids   []string
 }
 
-// loggedVerbCalls lists, in log order, the bd <verb> calls in a bd call log
-// ("... args=<verb> ...") or gc call log ("bd [--city C] [--rig R] <verb>
-// ..."). scope_bd_each_chunk passes the ids after --, behind the flags, so a
-// line without " -- " carries no ids and is skipped.
+// loggedVerbCalls lists, in log order, the bd <verb> calls in a bd or gc call
+// log. A line is a call only in one of the forms the doubles write: a bd call
+// log's "<verb> ..." ("$*") or "[key=value ...] args=<verb> ...", or a gc call
+// log's "bd [--city C] [--rig R] <verb> ...". Any other line (an escalation,
+// a mail send) is not a call, even when it mentions the verb.
+// scope_bd_each_chunk passes the ids after --, behind the flags, so a call
+// without " -- " carries no ids and is skipped.
 func loggedVerbCalls(log, verb string) []loggedVerbCall {
 	var calls []loggedVerbCall
 	for _, line := range strings.Split(log, "\n") {
-		var rest string
-		if _, after, ok := strings.Cut(line, "args="+verb+" "); ok {
-			rest = after
-		} else if _, after, ok := strings.Cut(line, " "+verb+" "); ok {
-			rest = after
-		} else if after, ok := strings.CutPrefix(line, verb+" "); ok {
-			rest = after
-		} else {
+		rest, ok := strings.CutPrefix(loggedCallArgs(line), verb+" ")
+		if !ok {
 			continue
 		}
 		sep := strings.LastIndex(rest, " -- ")
 		if sep < 0 {
 			continue
 		}
-		calls = append(calls, loggedVerbCall{flags: rest[:sep], ids: strings.Fields(rest[sep+len(" -- "):])})
+		calls = append(calls, loggedVerbCall{
+			flags: rest[:sep],
+			ids:   strings.Fields(rest[sep+len(" -- "):]),
+		})
 	}
 	return calls
+}
+
+// loggedCallArgs returns the bd argv, from its verb on, of a call log line in
+// the forms loggedVerbCalls reads: after "bd [--city C] [--rig R] ", after
+// "args=" when only key=value fields precede it, and otherwise the whole line
+// (a bd call log's "$*"), so the verb must lead it.
+func loggedCallArgs(line string) string {
+	if gc, ok := strings.CutPrefix(line, "bd "); ok {
+		for _, flag := range []string{"--city ", "--rig "} {
+			if after, ok := strings.CutPrefix(gc, flag); ok {
+				_, gc, _ = strings.Cut(after, " ")
+			}
+		}
+		return gc
+	}
+	prefix, args, ok := strings.Cut(" "+line, " args=")
+	if !ok {
+		return line
+	}
+	for _, f := range strings.Fields(prefix) {
+		if !strings.Contains(f, "=") {
+			return line
+		}
+	}
+	return args
+}
+
+// TestLoggedVerbCallsReadsOnlyCallLines: loggedVerbCalls reads a call in each
+// form the doubles log, and not a line that only mentions the verb.
+func TestLoggedVerbCallsReadsOnlyCallLines(t *testing.T) {
+	log := strings.Join([]string{
+		"close --reason r --json -- a-1",
+		"pwd=/c beads=/c/.beads args=close --force --json -- a-2 a-3",
+		"scope=rig:fe args=close --json -- a-4",
+		"bd --city /c --rig fe close --reason r --json -- a-5",
+		"bd --city /c close --json -- a-6",
+		"ESCALATION reaper: close failed --json -- x-1",
+		"mail send mayor close stale -- x-2",
+		"bd --city /c update --set-metadata a=close --json -- x-3",
+		"pwd=/c args=update --reason close --json -- x-4",
+		"note args=close --json -- x-5",
+	}, "\n")
+	got := loggedCloseIDs(log)
+	want := []string{"a-1", "a-2", "a-3", "a-4", "a-5", "a-6"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("loggedCloseIDs = %q, want %q", got, want)
+	}
+	if !loggedVerbForced(log, "close", "a-3") || loggedVerbForced(log, "close", "a-1") {
+		t.Fatalf("loggedVerbForced: want a-3 forced and a-1 not")
+	}
+	if loggedVerbForced(log, "update", "x-3") || len(loggedVerbCalls(log, "update")) != 2 {
+		t.Fatalf("update calls = %v; want two, neither forced", loggedVerbCalls(log, "update"))
+	}
 }
 
 // loggedCloseIDs lists, in log order, the ids of every bd close call in a bd

@@ -17,17 +17,17 @@ func TestIsBdIDSelector(t *testing.T) {
 		}
 	}
 	for _, id := range []string{
-		"rig/agent.name", "a/b", "/x/y", "//work/x", "issues/team-a/bd-42",
-		"x@y", "bd-a3f8e9@3", "bd-a3f8e9@current",
-		"--remote=x", "-Rx", "-R=x", "-bd-42", "--remote=x-1",
-		"--db=/tmp/x", "-C/tmp/x", "-C", "--db", "--global", "--scope=x", "--database=x",
+		"rig/agent.name", "a/b", "/a", "/a/b", "a//b", "//a", "a/b/c-1",
+		"a@b", "bd-a3f8e9@3", "bd-a3f8e9@current",
+		"-a", "-ab", "-a=b", "-a/b", "-bd-42",
+		"--a", "--a=b", "--a=b/c", "--a=b-1",
 	} {
 		if IsBdIDSelector(id) {
 			t.Errorf("IsBdIDSelector(%q) = true, want false", id)
 		}
 	}
 	// After "--" a leading '-' is literal; '/' and '@' are not.
-	if !isBdIDOperand("-bd-42") || isBdIDOperand("a/b") || isBdIDOperand("x@y") {
+	if !isBdIDOperand("-bd-42") || isBdIDOperand("a/b") || isBdIDOperand("a@b") {
 		t.Error("isBdIDOperand must admit a leading '-' and refuse '/' and '@'")
 	}
 }
@@ -41,15 +41,17 @@ func TestBlockerStatusesAsksBdOnlyAboutBdIDOperands(t *testing.T) {
 	s := NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "show" {
 			shows = append(shows, append([]string(nil), args...))
-			return []byte(`[{"id":"tst-1","title":"t","status":"open","issue_type":"task"},{"id":"-tst-2","title":"t","status":"closed","issue_type":"task"}]`), nil
+			return []byte(`[{"id":"tst-1","title":"t","status":"open","issue_type":"task"},` +
+				`{"id":"-tst-2","title":"t","status":"closed","issue_type":"task"}]`), nil
 		}
 		t.Errorf("unexpected bd %s", strings.Join(args, " "))
 		return nil, errors.New("unexpected")
 	})
 
-	status, _, err := s.blockerStatuses([]string{"a/b", "/x/y", "//work/x", "x@y"})
+	status, _, err := s.blockerStatuses([]string{"a/b", "/a", "a//b", "a@b"})
 	if err != nil || len(status) != 0 || len(shows) != 0 {
-		t.Fatalf("blockerStatuses(path or pinned) = %v, %v with %d bd show(s); want absent and no bd", status, err, len(shows))
+		t.Fatalf("blockerStatuses(path or pinned) = %v, %v with %d bd show(s); want absent and no bd",
+			status, err, len(shows))
 	}
 
 	status, _, err = s.blockerStatuses([]string{"tst-1", "rig/agent.name", "-tst-2"})
@@ -72,8 +74,9 @@ func TestSetMetadataBatchAllRefusesANonIDWithoutBd(t *testing.T) {
 		t.Errorf("unexpected bd %s", strings.Join(args, " "))
 		return nil, errors.New("unexpected")
 	})
-	for _, id := range []string{"a/b", "x@y", "-Rx"} {
-		if err := s.setMetadataBatchAll([]string{"tst-1", id}, map[string]string{"k": "v"}); !errors.Is(err, ErrNotBeadID) {
+	for _, id := range []string{"a/b", "a@b", "-a"} {
+		err := s.setMetadataBatchAll([]string{"tst-1", id}, map[string]string{"k": "v"})
+		if !errors.Is(err, ErrNotBeadID) {
 			t.Errorf("setMetadataBatchAll([tst-1 %q]) = %v, want ErrNotBeadID", id, err)
 		}
 	}

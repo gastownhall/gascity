@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -205,9 +206,9 @@ type fakeBdRaw struct {
 // status=S AND assignee=A"` return only rows whose STORED status is literally S
 // and whose assignee is literally A. In particular a raw blocked/deferred row is
 // never returned for --status=open, though BdStore's read-side normalization
-// would later fold it into "open". `show --json <id>` is supported only so a
-// regression to a Get-based verification is observed (and fails) rather than
-// crashing the fake. Any other command fails the test.
+// would later fold it into "open". `show --json -- <ids...>` is supported
+// only so a regression to a Get-based verification is observed (and fails)
+// rather than crashing the fake. Any other command fails the test.
 type fakeScopedBdCLI struct {
 	t    *testing.T
 	rows []fakeBdRaw
@@ -257,10 +258,13 @@ func (f *fakeScopedBdCLI) run(_, name string, args ...string) ([]byte, error) {
 		}
 		return f.encode(f.match(true, status, assignee, false))
 	case "show":
-		if len(args) >= 3 && args[1] == "--json" {
+		// BdStore builds `show [flags...] -- <ids...>`.
+		dash := slices.Index(args, "--")
+		if dash > 0 && slices.Contains(args[1:dash], "--json") && dash+1 < len(args) {
+			ids := args[dash+1:]
 			var out []fakeBdRaw
 			for _, r := range f.rows {
-				if r.id == args[2] {
+				if slices.Contains(ids, r.id) {
 					out = append(out, r)
 				}
 			}

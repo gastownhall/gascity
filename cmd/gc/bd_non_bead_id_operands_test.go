@@ -7,9 +7,10 @@ import (
 )
 
 // nonBeadIDOperands are id-valued arguments the store layer never hands bd as
-// a bead id: bd 1.5 reads "//work/x" and "//x" as BDP path ids, "x@y" as a
-// revision pin, and an argument starting with '-' as a flag.
-var nonBeadIDOperands = []string{"//work/x", "//x", "x@y", "--remote=x", "-Rx", "-R=x"}
+// a bead id: bd 1.5 reads one holding '/' ("a//b", "//a") as a path rather
+// than a bead id, one holding '@' ("a@b") as a revision pin, and an argument
+// starting with '-' as a flag.
+var nonBeadIDOperands = []string{"a//b", "//a", "a@b", "-a", "-a=b", "--a=b"}
 
 // storeReadsOf returns the lines of a bd call log the store layer issued as
 // reads by id (bd show and bd dep list), the reads gc's guards make through
@@ -93,7 +94,8 @@ func TestGcBdReleaseIfCurrentNeverHandsBdANonBeadIDOperand(t *testing.T) {
 			setCwd(t, cityDir)
 			calls := writeBatchGuardBdStub(t, `    *) printf '[]\n' ;;`)
 			var stdout, stderr bytes.Buffer
-			if code := doBd([]string{"release-if-current", operand, "worker-1"}, &stdout, &stderr); code == 0 {
+			code := doBd([]string{"release-if-current", operand, "worker-1"}, &stdout, &stderr)
+			if code == 0 {
 				t.Errorf("release-if-current %q exited 0; stdout=%q", operand, stdout.String())
 			}
 			log := readBdCallLog(t, calls)

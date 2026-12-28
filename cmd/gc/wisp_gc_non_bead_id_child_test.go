@@ -10,7 +10,8 @@ import (
 
 // A closed root on a bd store whose closure holds an open child with an id
 // the store never addresses as a bead id ("tst-e/f": bd accepts it given
-// explicitly, and bd 1.5 reads it back as a BDP path id). The level walk
+// explicitly, and bd 1.5 reads it back as a path rather than a bead id). The
+// level walk
 // cannot read that child by id, so the purge must fail rather than read it as
 // gone: deleting the root and its closed members would strand the open child.
 func TestWispGCClosureDeleteKeepsARootWhoseChildCannotBeReadByID(t *testing.T) {
