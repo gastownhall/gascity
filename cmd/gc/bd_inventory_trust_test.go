@@ -30,7 +30,19 @@ func renderBdHelp(path string, v bdflags.HelpView) string {
 		name = fields[len(fields)-1]
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Some command.\n\nUsage:\n  bd %s [flags]\n", path)
+	b.WriteString("Some command.\n\nUsage:\n")
+	switch {
+	case len(v.Usage) > 0:
+		for _, block := range v.Usage {
+			for _, l := range block {
+				fmt.Fprintf(&b, "  %s\n", l)
+			}
+		}
+	case path == "":
+		b.WriteString("  bd [flags]\n  bd [command]\n")
+	default:
+		fmt.Fprintf(&b, "  bd %s [flags]\n", path)
+	}
 	if len(v.Aliases) > 0 {
 		fmt.Fprintf(&b, "\nAliases:\n  %s, %s\n", name, strings.Join(v.Aliases, ", "))
 	}
@@ -62,8 +74,20 @@ func writeFakeTreeBd(t *testing.T, binPath, helpDir, logPath string, tree bdflag
 		if path != "" {
 			key = strings.ReplaceAll(path, " ", "_")
 		}
-		if err := os.WriteFile(filepath.Join(helpDir, key+".txt"), []byte(renderBdHelp(path, v)), 0o644); err != nil {
+		help := []byte(renderBdHelp(path, v))
+		if err := os.WriteFile(filepath.Join(helpDir, key+".txt"), help, 0o644); err != nil {
 			t.Fatal(err)
+		}
+		// bd answers an alias with the canonical command's help: the
+		// identity probes run `bd <parent> <alias> --help`.
+		parent := ""
+		if i := strings.LastIndex(path, " "); i >= 0 {
+			parent = strings.ReplaceAll(path[:i], " ", "_") + "_"
+		}
+		for _, a := range v.Aliases {
+			if err := os.WriteFile(filepath.Join(helpDir, parent+a+".txt"), help, 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	script := fmt.Sprintf(`#!/bin/sh
@@ -199,7 +223,7 @@ func TestBdTrustVouchAndShaCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	binID, _ := statBdBinary(bin)
-	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint()}); err != nil {
+	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint(), Policy: bdTrustPolicy(oss)}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := resolveBdInventory(c.city, bin, bdTrustOpts{})
@@ -666,7 +690,7 @@ func TestBdInventoryDoctorRewalksVouchedBinaries(t *testing.T) {
 	sum, _ := fileSHA256(bin)
 	// A vouch someone wrote by hand for a binary that does not match.
 	binID, _ := statBdBinary(bin)
-	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: enterprise.Name, InventorySet: bdflags.InventorySetFingerprint()}); err != nil {
+	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: enterprise.Name, InventorySet: bdflags.InventorySetFingerprint(), Policy: bdTrustPolicy(enterprise)}); err != nil {
 		t.Fatal(err)
 	}
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})

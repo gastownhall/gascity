@@ -91,8 +91,10 @@ var defaultWorkDirExportExcludes = []string{
 	// would share one identity there.
 	".gc/city-id",
 	// gc bd's trust state for this host's bd binaries: the verdict cache,
-	// its lock, the walks' scratch dirs, and the operator's vouches.
+	// its lock, the walks' scratch dirs, and the operator's vouches and
+	// overrides.
 	".gc/bd-inventory-vouch.json",
+	".gc/bd-inventory-override.json",
 	".gc/cache/bd-inventory.json",
 	".gc/cache/bd-inventory.json.lock",
 	".gc/cache/tmp/**",

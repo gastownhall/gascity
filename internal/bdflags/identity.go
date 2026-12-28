@@ -1,0 +1,352 @@
+package bdflags
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
+
+// Identity: gc credits a help output to a command path only when bd's own
+// router says which command answered. A walk reads `bd <path> --help` and
+// files the output under <path>; nothing in the flag blocks or the listing
+// says that <path> is the command that printed it. A new or hidden sibling
+// whose alias captures a word (cobra's findNext takes the first command, in
+// registration order, whose name or alias matches), a same-name sibling
+// registered first, or a command that no longer parses flags (so --help is an
+// argument, and its Run runs) would answer instead. Cobra's Usage section
+// names the command that answered by its canonical path, so:
+//
+//   - I1: every walked path p, and every path of the identity set (R plus
+//     every pinned child of a forwarding parent, IdentitySet), must answer
+//     `bd <p> --help` with cobra Usage sections that all name it: each
+//     section has a line "bd <p>" or one starting "bd <p> ". Every pinned
+//     alias of a command in R, probed as `bd <parent path> <alias> --help`,
+//     must answer as its canonical path the same way. A missing Usage
+//     section fails, and so does a Usage section that names anything else
+//     (bd prints a command's Long text before cobra's usage, so a line
+//     "  bd <word>" elsewhere in the output proves nothing). No walked
+//     listing may name a word twice, by name or by a walked child's alias.
+//   - I2: the root's usage lines must show the pinned root's runnable state:
+//     "bd [flags]" when the pinned root is runnable, "bd [command]" when it
+//     has subcommands. gc forwards bare `gc bd` and `gc bd --json`, which
+//     bd's root runs only when it is runnable.
+
+// AnswersAs reports whether the help's Usage sections name path: there is at
+// least one, and each has a line that is "bd <path>" or starts with
+// "bd <path> ".
+func (v HelpView) AnswersAs(path string) bool {
+	if len(v.Usage) == 0 {
+		return false
+	}
+	want := usageName(path)
+	for _, block := range v.Usage {
+		if !slices.ContainsFunc(block, func(l string) bool { return l == want || strings.HasPrefix(l, want+" ") }) {
+			return false
+		}
+	}
+	return true
+}
+
+// usageName is how cobra's usage line names path: "bd" for the root, else
+// "bd <path>".
+func usageName(path string) string {
+	return strings.TrimSpace(usageRoot + " " + path)
+}
+
+// usageRoot is bd's root command name, which every usage line starts with.
+const usageRoot = "bd"
+
+// RouteSets returns, for the paths gc forwards (allowlisted), the required
+// set R: every allowlisted path this inventory has, plus every ancestor, the
+// root included; and the forwarding parents F: the allowlisted paths with
+// children in the pinned tree (hidden children included). Both are sorted.
+func (inv *Inventory) RouteSets(allowlisted []string) (required, forwardingParents []string) {
+	r := map[string]bool{}
+	for _, p := range allowlisted {
+		if inv.Command(p) == nil {
+			continue
+		}
+		if len(inv.Subcommands(p)) > 0 {
+			forwardingParents = append(forwardingParents, p)
+		}
+		for cur := p; ; cur, _ = splitParent(cur) {
+			r[cur] = true
+			if cur == "" {
+				break
+			}
+		}
+	}
+	for p := range r {
+		required = append(required, p)
+	}
+	sort.Strings(required)
+	sort.Strings(forwardingParents)
+	return required, forwardingParents
+}
+
+// IdentitySet is every path that must prove its identity: R, plus every
+// pinned child (hidden ones included) of each forwarding parent in F. gc
+// forwards `bd P <word> ...` for a forwarding parent P, so every word under P
+// must route where the pinned tree says, including the children gc does not
+// forward: a child that stopped parsing flags lists no aliases, which
+// equals a pinned empty alias list, yet its alias could capture a word.
+func (inv *Inventory) IdentitySet(required, forwardingParents []string) []string {
+	set := map[string]bool{}
+	for _, p := range required {
+		set[p] = true
+	}
+	for _, p := range forwardingParents {
+		for _, c := range inv.Subcommands(p) {
+			set[p+" "+c] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AliasProbe is one spelling a walk runs --help through beyond the walk
+// itself: Path ("dep rm") must answer as Canonical ("dep remove"). A probe
+// whose Path equals Canonical reads an identity-set path the walk did not
+// list (a hidden child of a forwarding parent).
+type AliasProbe struct {
+	Path      string `json:"path"`
+	Canonical string `json:"canonical"`
+}
+
+// AliasProbes returns a probe for every pinned alias of every command in
+// required, sorted by path. required is closed under ancestors (RouteSets),
+// so this is every alias of every word on a route to a forwarded command. A
+// command bd does not parse flags for (in any pinned inventory) is not
+// probed: --help would be its argument, and its Run would run.
+func (inv *Inventory) AliasProbes(required []string) []AliasProbe {
+	var out []AliasProbe
+	for _, p := range required {
+		c := inv.Command(p)
+		if p == "" || c == nil || SkipUnparsedHelp(p) {
+			continue
+		}
+		parent, _ := splitParent(p)
+		for _, a := range c.Aliases {
+			out = append(out, AliasProbe{Path: strings.TrimSpace(parent + " " + a), Canonical: p})
+		}
+	}
+	return sortProbes(out)
+}
+
+// IdentityProbes is the probe set a walk of live runs for inv: AliasProbes
+// of R, plus a self-probe for every identity-set path the walk did not read
+// and bd parses flags for. (An identity-set path bd does not parse flags
+// for cannot prove its identity, and CheckIdentity fails it.)
+func (inv *Inventory) IdentityProbes(identity, required []string, live HelpTree) []AliasProbe {
+	out := inv.AliasProbes(required)
+	for _, p := range identity {
+		if _, walked := live[p]; walked || inv.Command(p) == nil || SkipUnparsedHelp(p) {
+			continue
+		}
+		out = append(out, AliasProbe{Path: p, Canonical: p})
+	}
+	return sortProbes(out)
+}
+
+func sortProbes(out []AliasProbe) []AliasProbe {
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return slices.CompactFunc(out, func(a, b AliasProbe) bool { return a == b })
+}
+
+// ProbeAnswer is what one probe printed, or the error running it.
+type ProbeAnswer struct {
+	View HelpView
+	Err  error
+}
+
+// IdentityFailure is one path whose help did not identify it.
+type IdentityFailure struct {
+	// Path is the probed spelling ("done", "dep rm", or a walked path).
+	Path string
+	// Detail is one line saying what answered instead.
+	Detail string
+}
+
+func (f IdentityFailure) String() string { return f.Detail }
+
+// IdentityResult is CheckIdentity's verdict.
+type IdentityResult struct {
+	// Failures are the I1 and I2 failures: walked paths (sorted), duplicate
+	// words, unverifiable identity-set paths, probes, then the root's
+	// runnable state.
+	Failures []IdentityFailure
+	// Paths and Probes count what was checked.
+	Paths, Probes int
+	// RootUsage is the live root's usage lines; RootUsageOK is I2.
+	RootUsage   []string
+	RootUsageOK bool
+}
+
+// OK reports that every check held.
+func (r IdentityResult) OK() bool { return len(r.Failures) == 0 }
+
+// CheckIdentity checks I1 for every walked path of live, for every path of
+// identity, and for every probe, and I2 for the root, against inv.
+func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []AliasProbe, answers map[string]ProbeAnswer) IdentityResult {
+	var res IdentityResult
+	fail := func(path, format string, a ...any) {
+		res.Failures = append(res.Failures, IdentityFailure{Path: path, Detail: fmt.Sprintf(format, a...)})
+	}
+	paths := slices.Sorted(mapsKeys(live))
+	for _, p := range paths {
+		res.Paths++
+		if f, bad := identityFailure(p, p, live[p]); bad {
+			res.Failures = append(res.Failures, f)
+		}
+	}
+	for _, p := range paths {
+		seen := map[string]string{}
+		for _, sub := range live[p].Subcommands {
+			child := strings.TrimSpace(p + " " + sub)
+			words := append([]string{sub}, live[child].Aliases...)
+			for _, w := range words {
+				if prev, dup := seen[w]; dup {
+					if prev == child {
+						fail(child, "%q is listed twice under %q: bd runs whichever was registered first", w, orRoot(p))
+					} else {
+						fail(child, "%q names both %q and %q under %q: bd runs whichever was registered first", w, prev, child, orRoot(p))
+					}
+					continue
+				}
+				seen[w] = child
+			}
+		}
+	}
+	probed := map[string]bool{}
+	for _, pr := range probes {
+		if pr.Path == pr.Canonical {
+			probed[pr.Path] = true
+		}
+	}
+	for _, p := range identity {
+		if _, walked := live[p]; !walked && !probed[p] && inv.Command(p) != nil {
+			fail(p, "%q was neither walked nor probed, so its identity is unproven (bd does not parse its flags in a pinned inventory, or it is missing)", p)
+		}
+	}
+	for _, pr := range probes {
+		res.Probes++
+		a, ok := answers[pr.Path]
+		switch {
+		case !ok:
+			fail(pr.Path, "%q (for %q) was not probed", pr.Path, pr.Canonical)
+		case a.Err != nil:
+			fail(pr.Path, "%q (for %q) did not answer --help: %v", pr.Path, pr.Canonical, a.Err)
+		default:
+			if f, bad := identityFailure(pr.Path, pr.Canonical, a.View); bad {
+				res.Failures = append(res.Failures, f)
+			}
+		}
+	}
+	res.RootUsageOK = true
+	if root, ok := live[""]; ok {
+		res.RootUsage = slices.Concat(root.Usage...)
+		wantRun, wantSubs := inv.rootUsageShape()
+		for _, block := range root.Usage {
+			if gotRun, gotSubs := rootUsageShape(block); gotRun != wantRun || gotSubs != wantSubs {
+				res.RootUsageOK = false
+				fail("", "the root's usage is %q, not %q (runnable %v, pinned %v)", block, pinnedRootUsage(wantRun, wantSubs), gotRun, wantRun)
+				break
+			}
+		}
+	}
+	return res
+}
+
+func orRoot(p string) string {
+	if p == "" {
+		return "bd"
+	}
+	return p
+}
+
+// identityFailure checks that view, the help printed for spelling, answers
+// as canonical: its Usage sections name canonical's path and, when it lists
+// aliases, the Aliases line starts with canonical's own name. The Aliases
+// line comes from cobra's Name(), which a command's DisplayName annotation
+// or a newline in its Use (both of which reshape the usage line) does not
+// change, so a capturing command cannot borrow the captured one's name
+// there.
+func identityFailure(spelling, canonical string, view HelpView) (IdentityFailure, bool) {
+	want := usageName(canonical)
+	if view.AnswersAs(canonical) {
+		if _, leaf := splitParent(canonical); canonical != "" && view.Name != "" && view.Name != leaf {
+			return IdentityFailure{Path: spelling, Detail: fmt.Sprintf("%q answers as %q by its Aliases line, not %q", spelling, view.Name, want)}, true
+		}
+		return IdentityFailure{}, false
+	}
+	if len(view.Usage) == 0 {
+		return IdentityFailure{Path: spelling, Detail: fmt.Sprintf("%q printed no Usage section, so it is not answering as %q (bd may no longer parse its flags)", spelling, want)}, true
+	}
+	got := ""
+	for _, block := range view.Usage {
+		if len(block) == 0 {
+			got = "an empty Usage section"
+			break
+		}
+		if !slices.ContainsFunc(block, func(l string) bool { return l == want || strings.HasPrefix(l, want+" ") }) {
+			got = fmt.Sprintf("%q", block[0])
+			break
+		}
+	}
+	return IdentityFailure{Path: spelling, Detail: fmt.Sprintf("%q answers as %s, not %q", spelling, got, want)}, true
+}
+
+// rootUsageShape reads the root's runnable state from one usage section: a
+// "bd [command]" line means subcommands; any other "bd ..." line is the use
+// line cobra prints only for a runnable command.
+func rootUsageShape(block []string) (runnable, subcommands bool) {
+	for _, l := range block {
+		switch {
+		case l == "bd [command]":
+			subcommands = true
+		case l == "bd" || strings.HasPrefix(l, "bd "):
+			runnable = true
+		}
+	}
+	return runnable, subcommands
+}
+
+// rootUsageShape is the pinned root's: its Runnable flag, and whether it has
+// visible subcommands.
+func (inv *Inventory) rootUsageShape() (runnable, subcommands bool) {
+	return inv.Command("").Runnable, len(inv.HelpTree()[""].Subcommands) > 0
+}
+
+func pinnedRootUsage(runnable, subcommands bool) []string {
+	var out []string
+	if runnable {
+		out = append(out, "bd [flags]")
+	}
+	if subcommands {
+		out = append(out, "bd [command]")
+	}
+	return out
+}
+
+// BuildMirror returns a fresh mirror of the inventory's cobra tree, as
+// Resolve uses, with each command's path: for in-process fakes of bd (a
+// test can mutate the tree and run cobra's ExecuteC on it, which gives
+// bd's real routing, help and usage).
+func (inv *Inventory) BuildMirror() (*cobra.Command, map[*cobra.Command]string) {
+	return inv.buildCobra()
+}
+
+// VettedParserSet is the cobra and pflag gc's mirror resolves argv and
+// renders help with (go.mod; TestInventoryProvenanceMatchesGoMod keeps them
+// equal), as "module version". The trust policy hash covers it: a gc built
+// with another set re-judges every binary.
+func VettedParserSet() []string {
+	return []string{"github.com/spf13/cobra v1.10.2", "github.com/spf13/pflag v1.0.10"}
+}

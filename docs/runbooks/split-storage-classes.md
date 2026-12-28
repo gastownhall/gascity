@@ -761,12 +761,29 @@ How a command gets through:
   with its provenance (commit, build tags, Go, cobra and pflag versions).
   Hidden commands and flags are not in `--help`, so for those gc relies on
   the pinned inventory of the build whose visible tree matched.
+- **Every command must answer as itself.** gc credits a `--help` output to
+  a command only when every cobra Usage section in it names that command
+  (`bd <path>`) and, when it lists aliases, its `Aliases:` line starts with
+  that command's name. This covers every walked command, every child of a
+  command whose subcommands gc forwards, and every pinned alias of a command
+  on the way to one `gc bd` forwards. bd 1.5.0-rc.2 has eight such aliases
+  (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
+  `view`), each run once more as `bd <alias> --help`. No listing may name a
+  word twice. The root's usage must also show the pinned root's runnable
+  state (`bd [flags]`), since `gc bd` alone runs bd's root. A command whose
+  alias another command captured, or that stopped parsing its flags, fails
+  this even when every flag block still matches, and the binary is refused.
+  An alias run that fails to run at all (killed at its timeout) is a failed
+  walk, not a refusal.
 - **The walk is isolated and must be conclusive.** gc runs each
   `bd <path> --help` in a scratch directory under `.gc/cache/tmp` that is
   also bd's `HOME` and `TMPDIR`, with only `PATH` besides, so a caller's
   environment (`CLICOLOR_FORCE`, `BD_NAME`, `BEADS_DIR`, `TMPDIR`) cannot
   change what it reads. The walk stops at the first level of the tree that
-  no inventory matches, and never runs a command no inventory knows. On a
+  no inventory matches, and only ever runs `--help` for a path or alias that
+  a pinned inventory has and parses flags for. A build that stopped parsing
+  flags for such a command runs that command with `--help` as its argument;
+  the identity check then refuses the build. On a
   city whose `.gc` is read-only the cache is read but not written. Each run
   is killed with its process group after 20 seconds, and the whole walk
   after two minutes; stale scratch dirs are removed on the next walk. The
@@ -776,9 +793,12 @@ How a command gets through:
 - **Only conclusive verdicts are cached.** gc keys a verdict by the binary's
   resolved path, device, inode, size, modification time and change time, and
   by the set of inventories this gc embeds, in `.gc/cache/bd-inventory.json`
-  (locked across processes, so a cold cache costs one walk). Any replacement
-  (`cp`, `cp -p`, `install -p`, `rsync -t`, `tar`, a rename into place) and
-  any gc upgrade that changes the inventories re-judges the binary. A walk
+  (locked across processes, so a cold cache costs one walk), and records the
+  trust policy it was judged under: a hash of the rule version, the commands
+  `gc bd` forwards and their routes, the reads gc's own judges run, and the
+  cobra and pflag versions gc parses with. Any replacement (`cp`, `cp -p`,
+  `install -p`, `rsync -t`, `tar`, a rename into place) and any gc upgrade
+  that changes the inventories or the policy re-judges the binary. A walk
   that fails, times out or reads a root with no commands is reported as an
   error and remembered for a minute; it is never cached as a refusal.
 - **The vouch is a convenience.** `gc storage vouch-bd` (with `--rig <rig>`
@@ -789,9 +809,10 @@ How a command gets through:
   The first admission by a vouch in each gc process (from the vouch or from
   the cached verdict it produced) records a `gc_bd.vouch_used` event. A
   binary that matches nothing is refused and nothing is written. A gc whose
-  pinned inventories differ (an upgrade) ignores the vouch and walks the
-  binary again. The vouch never goes in `city.toml`, so every gc version
-  still loads the city, and you never edit a file to vouch.
+  pinned inventories or trust policy differ (an upgrade) ignores the vouch
+  and walks the binary again. The vouch only ever records an exact match.
+  The vouch never goes in `city.toml`, so every gc version still loads the
+  city, and you never edit a file to vouch.
 - **Neither the vouch nor the cache is a security boundary.** Anyone who can
   write `.gc` can forge either. `gc doctor` therefore walks each distinct bd
   binary for real once per run and reports a binary whose cached or vouched

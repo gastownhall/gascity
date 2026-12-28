@@ -75,14 +75,14 @@ func TestBdVouchIsTiedToTheInventorySet(t *testing.T) {
 	f := newTrustFixture(t, oss.HelpTree())
 	id, _ := statBdBinary(f.bin)
 	sum, _ := fileSHA256(f.bin)
-	if err := writeBdVouch(f.city, bdVouch{BinaryPath: id.Path, SHA256: sum, Inventory: oss.Name, InventorySet: "an-older-gc"}); err != nil {
+	if err := writeBdVouch(f.city, bdVouch{BinaryPath: id.Path, SHA256: sum, Inventory: oss.Name, InventorySet: "an-older-gc", Policy: bdTrustPolicy(oss)}); err != nil {
 		t.Fatal(err)
 	}
 	if v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err != nil || v.Vouched || v.Source != "walk" {
 		t.Fatalf("a vouch from another inventory set = %+v, %v; want a walk", v, err)
 	}
 
-	if err := writeBdVouch(f.city, bdVouch{BinaryPath: id.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint()}); err != nil {
+	if err := writeBdVouch(f.city, bdVouch{BinaryPath: id.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint(), Policy: bdTrustPolicy(oss)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(bdTrustCachePath(f.city)); err != nil {
@@ -110,7 +110,7 @@ func TestBdVouchRunsTheBuildInfoCheck(t *testing.T) {
 	f := newTrustFixture(t, oss.HelpTree())
 	id, _ := statBdBinary(f.bin)
 	sum, _ := fileSHA256(f.bin)
-	if err := writeBdVouch(f.city, bdVouch{BinaryPath: id.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint()}); err != nil {
+	if err := writeBdVouch(f.city, bdVouch{BinaryPath: id.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint(), Policy: bdTrustPolicy(oss)}); err != nil {
 		t.Fatal(err)
 	}
 	bdBuildInfoCheck = func(string, *bdflags.Inventory) error { return errors.New("built with pflag v9") }
@@ -135,7 +135,7 @@ func TestBdVouchBdNeverReusesACachedOrForgedVerdict(t *testing.T) {
 	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), filepath.Join(c.scratch, "log"), withoutFlag(oss.HelpTree(), "update", "--claim"))
 	id, _ := statBdBinary(bin)
 	sum, _ := fileSHA256(bin)
-	forged := bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: bdflags.InventorySetFingerprint(), CheckedAt: time.Now(), bdTrustVerdict: bdTrustVerdict{Inventory: oss.Name, SHA256: sum}}}}
+	forged := bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: bdflags.InventorySetFingerprint(), CheckedAt: time.Now(), bdTrustVerdict: newBdExactVerdict(sum, oss)}}}
 	saveBdTrustCache(c.city, forged)
 	if v, err := resolveBdInventory(c.city, bin, bdTrustOpts{}); err != nil || v.Inventory != oss.Name {
 		t.Fatalf("the fixture's forged row was not served: %+v, %v", v, err)

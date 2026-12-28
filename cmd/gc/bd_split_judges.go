@@ -899,6 +899,25 @@ func judgeBdMolBurn(in bdClassGuardInput) bdClassGuard {
 	return in.pass()
 }
 
+// bdSplitJudgeReads is J: the bd reads gc's own split-city judges run
+// (bdBurnChildrenArgs, bdDependentsArgs, and bdWispGCCandidates' --dry-run
+// --json re-run of the judged argv), with placeholder ids. The bd trust
+// policy hash (bdTrustPolicy) covers it, so a change to what the judges
+// read re-judges every binary.
+func bdSplitJudgeReads() []string {
+	return []string{
+		strings.Join(bdBurnChildrenArgs("<id>"), " "),
+		strings.Join(bdDependentsArgs([]string{"<id>"}), " "),
+		strings.Join(bdDryRunJSONArgs([]string{"mol", "wisp", "gc", "<judged argv>"}), " "),
+	}
+}
+
+// bdDryRunJSONArgs is argv re-run as a dry run with JSON output, as
+// bdWispGCCandidates asks bd which wisps a mol wisp gc would delete.
+func bdDryRunJSONArgs(argv []string) []string {
+	return append(slices.Clone(argv), "--dry-run", "--json")
+}
+
 // bdBurnChildrenArgs lists, in every status, type and plane and unpaged, the
 // beads bd's `list --parent` filter puts under id: its parent-child
 // dependents, and any hierarchical id below it (id.N, id.N.M) that has no
@@ -1111,7 +1130,7 @@ func (in bdClassGuardInput) bdWispGCCandidates() ([]string, error) {
 	if in.bdRead == nil {
 		return nil, errors.New("gc cannot ask bd for a dry run here")
 	}
-	out, err := in.bdRead(append(slices.Clone(in.bdArgs), "--dry-run", "--json")...)
+	out, err := in.bdRead(bdDryRunJSONArgs(in.bdArgs)...)
 	if err != nil {
 		return nil, err
 	}

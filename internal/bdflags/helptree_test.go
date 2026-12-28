@@ -106,6 +106,9 @@ func TestInventoryProvenanceMatchesGoMod(t *testing.T) {
 		return string(m[1])
 	}
 	cobraV, pflagV := version("github.com/spf13/cobra"), version("github.com/spf13/pflag")
+	if got, want := strings.Join(VettedParserSet(), ","), "github.com/spf13/cobra "+cobraV+",github.com/spf13/pflag "+pflagV; got != want {
+		t.Errorf("VettedParserSet() = %s; go.mod links %s", got, want)
+	}
 	for _, inv := range Inventories() {
 		p := inv.Provenance
 		if p.Commit == "" || p.GoVersion == "" || p.BuildTags == "" || p.CGOEnabled == "" {

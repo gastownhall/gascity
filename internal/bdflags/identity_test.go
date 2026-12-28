@@ -1,0 +1,258 @@
+package bdflags
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// mirrorHelpRunner runs cobra's ExecuteC on a fresh mirror of inv for each
+// `bd <path> --help`: an in-process bd with cobra's routing, help and usage.
+func mirrorHelpRunner(inv *Inventory) func(path []string) (string, error) {
+	return func(path []string) (string, error) {
+		root, byCmd := inv.buildCobra()
+		for c, p := range byCmd {
+			if p == "help" {
+				root.SetHelpCommand(c)
+			}
+		}
+		var b bytes.Buffer
+		root.SetOut(&b)
+		root.SetErr(&b)
+		root.SetArgs(append(append([]string(nil), path...), "--help"))
+		_, err := root.ExecuteC()
+		return b.String(), err
+	}
+}
+
+// TestParseHelpReadsUsageSections: ParseHelp keeps every Usage section's
+// lines, one slice per section, and AnswersAs requires each to name the
+// path.
+func TestParseHelpReadsUsageSections(t *testing.T) {
+	inv := InventoryByName("bd-1.5.0")
+	run := mirrorHelpRunner(inv)
+	for _, tc := range []struct {
+		path []string
+		want [][]string
+	}{
+		{nil, [][]string{{"bd [flags]", "bd [command]"}}},
+		{[]string{"close"}, [][]string{{"bd close [flags]"}}},
+		{[]string{"mol"}, [][]string{{"bd mol [command]"}}},
+		{[]string{"done"}, [][]string{{"bd close [flags]"}}},
+	} {
+		out, err := run(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := ParseHelp(out, len(tc.path) == 0)
+		if len(v.Usage) != len(tc.want) || !slices.Equal(v.Usage[0], tc.want[0]) {
+			t.Errorf("bd %v --help usage = %q, want %q", tc.path, v.Usage, tc.want)
+		}
+	}
+	if got := inv.HelpTree()["mol wisp"].Usage; len(got) != 1 || !slices.Equal(got[0], []string{"bd mol wisp [flags]", "bd mol wisp [command]"}) {
+		t.Errorf("the pinned projection's mol wisp usage = %q", got)
+	}
+
+	spoofed := ParseHelp("Shows.\n\nUsage:\n  bd show [flags]\n\nUsage:\n  bd aa [flags]\n\nFlags:\n  -h, --help   help\n", false)
+	if len(spoofed.Usage) != 2 || spoofed.AnswersAs("show") || spoofed.AnswersAs("aa") {
+		t.Errorf("a Long text's Usage block must not vouch for the command: %+v", spoofed)
+	}
+	for _, tc := range []struct {
+		usage [][]string
+		path  string
+		want  bool
+	}{
+		{[][]string{{"bd close [id...] [flags]"}}, "close", true},
+		{[][]string{{"bd close"}}, "close", true},
+		{[][]string{{"bd close-all [flags]"}}, "close", false},
+		{[][]string{{"bd mol", "bd molecule [flags]"}}, "mol", true},
+		{[][]string{{"bd molecule [flags]"}}, "mol", false},
+		{[][]string{{"bd close [flags]"}, {"bd show [flags]"}}, "close", false},
+		{[][]string{{"bd mol wisp [command]"}}, "mol wisp", true},
+		{[][]string{{}}, "close", false},
+		{nil, "close", false},
+		{[][]string{{"bd [flags]", "bd [command]"}}, "", true},
+	} {
+		if got := (HelpView{Usage: tc.usage}).AnswersAs(tc.path); got != tc.want {
+			t.Errorf("AnswersAs(%q) on %q = %v, want %v", tc.path, tc.usage, got, tc.want)
+		}
+	}
+	if HelpTree(map[string]HelpView{"": {Usage: [][]string{{"x"}}}}).Fingerprint() != (HelpTree{"": {}}).Fingerprint() {
+		t.Error("usage changed the fingerprint; it is identity evidence, not tree structure")
+	}
+}
+
+// TestParseHelpFlagBlankLineContinuation is the NIT: a flag whose usage
+// holds a blank line renders a whitespace-only line inside its entry, and the
+// block must not end there. An unchanged binary whose pinned flag has such a
+// usage matches its own projection exactly.
+func TestParseHelpFlagBlankLineContinuation(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("inventory", "bd-1.5.0.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	edited := 0
+	for _, c := range raw["commands"].([]any) {
+		cmd := c.(map[string]any)
+		switch cmd["path"] {
+		case "close", "":
+			key := "local"
+			if cmd["path"] == "" {
+				key = "persistent"
+			}
+			for _, f := range cmd[key].([]any) {
+				flag := f.(map[string]any)
+				if flag["name"] == "reason" || flag["name"] == "actor" {
+					flag["usage"] = flag["usage"].(string) + "\n\nA second paragraph.\n\n\nAnd a third."
+					edited++
+				}
+			}
+		}
+	}
+	if edited != 2 {
+		t.Fatalf("edited %d flags, want close --reason and the root's --actor", edited)
+	}
+	data, _ = json.Marshal(raw)
+	inv, err := ParseInventory("bd-blank-lines", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := mirrorHelpRunner(inv)
+	out, err := run([]string{"close"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "\n\n") {
+		t.Fatal("the fixture renders no blank line")
+	}
+	got := ParseHelp(out, false)
+	want := inv.HelpTree()["close"]
+	if got.Flags != want.Flags || got.GlobalFlags != want.GlobalFlags {
+		t.Fatalf("ParseHelp(close --help):\nflags\n%s\nglobal\n%s\n--- want ---\nflags\n%s\nglobal\n%s", got.Flags, got.GlobalFlags, want.Flags, want.GlobalFlags)
+	}
+	if !strings.Contains(got.Flags, "--suggest-next") || !strings.Contains(got.GlobalFlags, "--verbose") {
+		t.Fatal("a block was truncated at its blank line")
+	}
+	live, err := WalkHelp(run, SkipUnparsedHelp, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := DiffHelpTrees(inv.HelpTree(), live, 8); len(d) != 0 {
+		t.Fatalf("an unchanged binary with blank-line usages does not match its own projection: %v", d)
+	}
+	// The section after a block still ends it.
+	tail := ParseHelp("Usage:\n  bd x [flags]\n\nFlags:\n  -h, --help   help\n\nGlobal Flags:\n      --json   JSON\n\nUse \"bd [command] --help\" for more.\n  indented trailer\n", false)
+	if tail.Flags != "  -h, --help   help" || tail.GlobalFlags != "      --json   JSON" {
+		t.Fatalf("blocks after the flags: %+v", tail)
+	}
+}
+
+// TestCheckIdentityOnTheMirror: every pinned inventory's own mirror, walked
+// and probed in process, proves its identity.
+func TestCheckIdentityOnTheMirror(t *testing.T) {
+	allow := []string{"show", "close", "create", "status", "heartbeat", "dep remove", "backup init", "mol wisp list", "graph check", "human list"}
+	for _, inv := range Inventories() {
+		run := mirrorHelpRunner(inv)
+		live, err := WalkHelp(run, SkipUnparsedHelp, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		required, parents := inv.RouteSets(allow)
+		identity := inv.IdentitySet(required, parents)
+		probes := inv.IdentityProbes(identity, required, live)
+		answers := map[string]ProbeAnswer{}
+		for _, p := range probes {
+			out, err := run(strings.Fields(p.Path))
+			answers[p.Path] = ProbeAnswer{View: ParseHelp(out, false), Err: err}
+		}
+		res := CheckIdentity(inv, live, identity, probes, answers)
+		if !res.OK() || !res.RootUsageOK || res.Probes == 0 {
+			t.Errorf("%s: %+v", inv.Name, res)
+		}
+	}
+}
+
+// TestCheckIdentityUnprovenAndDuplicates: an identity-set path the walk did
+// not read is self-probed, and fails when it cannot be; a listing that names
+// a word twice, or a child's alias that is a sibling's name, fails.
+func TestCheckIdentityUnprovenAndDuplicates(t *testing.T) {
+	inv := InventoryByName("bd-1.5.0")
+	required, parents := inv.RouteSets([]string{"graph"})
+	if !slices.Equal(parents, []string{"graph"}) {
+		t.Fatalf("F = %v", parents)
+	}
+	identity := inv.IdentitySet(required, parents)
+	live := HelpTree{}
+	for p, v := range inv.HelpTree() {
+		if p != "graph check" {
+			live[p] = v
+		}
+	}
+	probes := inv.IdentityProbes(identity, required, live)
+	if !slices.Contains(probes, AliasProbe{Path: "graph check", Canonical: "graph check"}) {
+		t.Fatalf("probes = %v; want a self-probe of the unwalked graph check", probes)
+	}
+	res := CheckIdentity(inv, live, identity, nil, nil)
+	if !strings.Contains(failuresText(res), `"graph check" was neither walked nor probed`) {
+		t.Fatalf("failures:\n%s", failuresText(res))
+	}
+
+	dup := HelpTree{}
+	for p, v := range inv.HelpTree() {
+		dup[p] = v
+	}
+	root := dup[""]
+	root.Subcommands = append(slices.Clone(root.Subcommands), "show")
+	dup[""] = root
+	listCopy := dup["list"]
+	listCopy.Aliases = []string{"ready"}
+	dup["list"] = listCopy
+	res = CheckIdentity(inv, dup, nil, nil, nil)
+	text := failuresText(res)
+	for _, want := range []string{`"show" is listed twice under "bd"`, `"ready" names both`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("failures lack %s:\n%s", want, text)
+		}
+	}
+}
+
+func failuresText(r IdentityResult) string {
+	var out []string
+	for _, f := range r.Failures {
+		out = append(out, f.String())
+	}
+	return strings.Join(out, "\n")
+}
+
+// TestIdentityChecksTheAliasesLineName: the first name on the Aliases line is
+// the answering command's own (cobra's Name, which neither DisplayName nor a
+// newline in Use reshapes); a usage line that names the path does not rescue
+// a help whose Aliases line names another command.
+func TestIdentityChecksTheAliasesLineName(t *testing.T) {
+	v := ParseHelp("Usage:\n  bd aa\n  bd close [flags]\n\nAliases:\n  aa, done\n\nFlags:\n  -h, --help   help\n", false)
+	if v.Name != "aa" || !slices.Equal(v.Aliases, []string{"done"}) || !v.AnswersAs("close") {
+		t.Fatalf("parsed %+v", v)
+	}
+	if f, bad := identityFailure("done", "close", v); !bad || !strings.Contains(f.Detail, `answers as "aa" by its Aliases line`) {
+		t.Fatalf("identityFailure = %+v, %v", f, bad)
+	}
+	v.Name = "close"
+	if f, bad := identityFailure("done", "close", v); bad {
+		t.Fatalf("the canonical name failed: %+v", f)
+	}
+	v.Name = ""
+	if _, bad := identityFailure("done", "close", v); bad {
+		t.Fatal("a help with no Aliases line failed on its name")
+	}
+	if _, bad := identityFailure("dep rm", "dep remove", HelpView{Usage: [][]string{{"bd dep remove [flags]"}}, Name: "remove"}); bad {
+		t.Fatal("a nested command's own leaf name failed")
+	}
+}
