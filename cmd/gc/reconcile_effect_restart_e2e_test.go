@@ -385,7 +385,7 @@ func TestReadLegsActivity(t *testing.T) {
 	select {
 	case <-started:
 		cancel()
-	case <-time.After(2 * fenceProbeTimeout):
+	case <-time.After(hangBudget):
 		t.Fatal("activity read did not start")
 	}
 	select {
@@ -393,7 +393,7 @@ func TestReadLegsActivity(t *testing.T) {
 		if got == nil || !got.Reportable || !errors.Is(got.Err, errProbeExpired) {
 			t.Fatalf("a read past its bound: %+v, want reportable expired", got)
 		}
-	case <-time.After(2 * fenceProbeTimeout):
+	case <-time.After(hangBudget):
 		t.Fatal("readLegs did not return when the activity bound expired")
 	}
 	if f := readLegs(context.Background(), noActivityLeaf{leaf.P}, "s-gc-1", needs{Activity: true}, gatherNow, gatherNow, nil); f.Activity == nil || f.Activity.Reportable {
