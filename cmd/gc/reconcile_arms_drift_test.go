@@ -366,3 +366,35 @@ func TestDriftRepairSkipsAClassifiedDeadRuntime(t *testing.T) {
 		}
 	}
 }
+
+// The v2 arm on the rows of TestReconcileSessionBeads_EnvRemovalOnOldPartitionRowRestarts.
+func TestDecideRowEnvRemovalOnOldPartitionRow(t *testing.T) {
+	withoutA7(t)
+	base := censusRowOf(t, drainRow()).Info
+	for _, tc := range envRemovalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			startedTP, editedTP := envDeliveredTP(), envDeliveredTP()
+			tc.started(&startedTP)
+			tc.edited(&editedTP)
+			var meta []string
+			for k, v := range oldPartitionBaselines(t, sessionCoreConfigForHashInfo(startedTP, base)) {
+				meta = append(meta, k, v)
+			}
+			it, _ := decideDrain(t, meta, func(e *selectionEntry) {
+				e.InDesired, e.Desired = true, desireKeep
+			}, func(w *World) {
+				info := w.Census.Rows[rowKeyOf("gc-1")].Info
+				w.Env = &reconcileEnv{Cfg: &config.City{Agents: []config.Agent{{Name: "worker"}}}, SP: runtime.NewFake()}
+				w.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(info): {TP: editedTP}}}
+				w.Observed = map[rowKey]rowObservation{rowKeyOf("gc-1"): {Liveness: livenessAlive}}
+			})
+			wantKind, wantReason := intentDrainBegin, decideDrainBegin+drainConfigDrift
+			if tc.wantRelaunch {
+				wantKind, wantReason = intentDriftRelaunch, decideDriftRelaunch
+			}
+			if it.Kind != wantKind || it.Reason != wantReason {
+				t.Fatalf("decideRow = (%q, %q), want (%q, %q)", it.Kind, it.Reason, wantKind, wantReason)
+			}
+		})
+	}
+}

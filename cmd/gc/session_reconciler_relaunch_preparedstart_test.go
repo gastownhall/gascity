@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -537,4 +538,106 @@ func driftMetadata(meta map[string]string) map[string]string {
 		}
 	}
 	return out
+}
+
+// oldPartitionBaselines is the metadata a binary that hashed OperatorEnv and
+// Upstream into the launch half stored for a session started on cfg. The two
+// fields add no bytes to the provision hash when empty, so clearing them gives
+// that binary's provision digest; its launch digest matches nothing computed
+// now.
+func oldPartitionBaselines(t *testing.T, cfg runtime.Config) map[string]string {
+	t.Helper()
+	cleared := cfg
+	cleared.OperatorEnv, cleared.Upstream = nil, ""
+	breakdown, err := json.Marshal(runtime.CoreFingerprintBreakdown(cfg))
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	return map[string]string{
+		"started_config_hash":    runtime.CoreFingerprint(cfg),
+		"started_provision_hash": runtime.ProvisionFingerprint(cleared),
+		"started_launch_hash":    runtime.FingerprintVersion + ":old-launch",
+		"started_live_hash":      runtime.LiveFingerprint(cfg),
+		"live_hash":              runtime.LiveFingerprint(cfg),
+		"core_hash_breakdown":    string(breakdown),
+	}
+}
+
+// envRemovalCases are edits to a session stamped with oldPartitionBaselines.
+// wantRelaunch is whether a warm-box relaunch delivers the edit: it never
+// does when the edit removes env the box was built with.
+var envRemovalCases = []struct {
+	name            string
+	started, edited func(*TemplateParams)
+	wantRelaunch    bool
+}{
+	{
+		name:    "last operator env removed",
+		started: func(tp *TemplateParams) { tp.Upstream = "" },
+		edited:  func(tp *TemplateParams) { tp.Env, tp.OperatorEnv, tp.Upstream = nil, nil, "" },
+	},
+	{
+		name:    "upstream cleared",
+		started: func(tp *TemplateParams) { tp.Env, tp.OperatorEnv = nil, nil },
+		edited:  func(tp *TemplateParams) { tp.Env, tp.OperatorEnv, tp.Upstream = nil, nil, "" },
+	},
+	{
+		name:    "operator env and upstream removed with a command edit",
+		started: func(*TemplateParams) {},
+		edited: func(tp *TemplateParams) {
+			tp.Env, tp.OperatorEnv, tp.Upstream, tp.Command = nil, nil, "", "claude --verbose"
+		},
+	},
+	{
+		name:    "command edit on a session without env",
+		started: func(tp *TemplateParams) { tp.Env, tp.OperatorEnv, tp.Upstream = nil, nil, "" },
+		edited: func(tp *TemplateParams) {
+			tp.Env, tp.OperatorEnv, tp.Upstream, tp.Command = nil, nil, "", "claude --verbose"
+		},
+		wantRelaunch: true,
+	},
+}
+
+// Removing the last operator env var or upstream from a session stamped by the
+// old partition leaves the provision sub-hash matching and the launch sub-hash
+// differing. A relaunch would keep the box env and record the removal applied
+// (#8072), so it restarts instead.
+func TestReconcileSessionBeads_EnvRemovalOnOldPartitionRowRestarts(t *testing.T) {
+	for _, tc := range envRemovalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newReconcilerTestEnv(t)
+			env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+			startedTP, editedTP := envDeliveredTP(), envDeliveredTP()
+			tc.started(&startedTP)
+			tc.edited(&editedTP)
+			env.desiredState["worker"] = editedTP
+			if err := env.sp.Start(context.Background(), "worker", runtime.Config{Command: "claude"}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			session := env.createSessionBead("worker", "worker")
+			env.markSessionActive(&session)
+			env.setSessionMetadata(&session, map[string]string{"session_key": "warm-conversation"})
+			startedCfg := sessionCoreConfigForHashInfo(startedTP, env.sessionInfo(session.ID))
+			env.setSessionMetadata(&session, oldPartitionBaselines(t, startedCfg))
+
+			env.reconcile([]beads.Bead{session})
+
+			relaunches := env.sp.CountCalls("Relaunch", "worker")
+			if tc.wantRelaunch {
+				if relaunches != 1 {
+					t.Fatalf("Relaunch calls = %d, want 1; stderr=%s", relaunches, env.stderr.String())
+				}
+				return
+			}
+			if relaunches != 0 {
+				t.Errorf("Relaunch calls = %d, want 0: a warm relaunch keeps the removed env", relaunches)
+			}
+			if ds := env.dt.get(session.ID); ds == nil || ds.reason != "config-drift" {
+				t.Errorf("drain = %+v, want a config-drift drain; stderr=%s", ds, env.stderr.String())
+			}
+			if got, want := env.sessionInfo(session.ID).StartedConfigHash, runtime.CoreFingerprint(startedCfg); got != want {
+				t.Errorf("started_config_hash = %q, want %q kept until the restart", got, want)
+			}
+		})
+	}
 }
