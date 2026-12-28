@@ -9,6 +9,11 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 )
 
+// Kills either reconciler dropping the conversation of a provider with
+// transcript_probe_command on a rapid crash, and a kept one escaping the resume
+// backstop. The row is a named mode=always one: every other row loses its
+// continuation to the runtime-missing heal in both reconcilers, whatever its
+// provider (TestAsleepHealPatchMatchesLegacy).
 func TestRapidCrashTranscriptProbeRetention(t *testing.T) {
 	now := gatherNow
 	for _, tc := range []struct {
@@ -19,7 +24,7 @@ func TestRapidCrashTranscriptProbeRetention(t *testing.T) {
 		{"probe", true, 1}, {"probe-backstop", true, maxResumeFailuresBeforeReset}, {"unprobeable", false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := map[string]string{"session_name": "worker", "template": "worker", "session_origin": "ephemeral", "provider": "wrapper", "work_dir": "/work", "session_key": "k-1", "started_config_hash": "h-1", "wake_attempts": "0", "resume_launch": "true"}
+			base := map[string]string{"session_name": "worker", "template": "worker", "configured_named_session": "true", "configured_named_mode": "always", "provider": "wrapper", "work_dir": "/work", "session_key": "k-1", "started_config_hash": "h-1", "wake_attempts": "0", "resume_launch": "true"}
 			legacy := makeBead("b1", maps.Clone(base))
 			store := newTestStore()
 			city := t.TempDir()

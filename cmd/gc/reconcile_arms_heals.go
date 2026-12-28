@@ -338,20 +338,11 @@ func deadRuntimePatch(r *rowFacts, heal bool) (patch session.MetadataPatch, clas
 		// a rapid crash of a resume launch counts, and the bound resets it here.
 		// recordWakeFailure and failureKeepsConversation keep by the same
 		// rule; change the three together.
-		resolved, _ := r.w.Templates.lookup(info)
-		asks := asksTranscriptRoot(resolved.TP.ResolvedProvider)
-		if asks {
-			// The generic heal cannot locate this provider's transcript. Leave
-			// its conversation for the next launch to probe, unless the resume
-			// backstop below requires a reset.
-			for key := range session.ConversationResetPatch(true, r.w.Now) {
-				delete(patch, key)
-			}
-		}
 		attempts, _ := strconv.Atoi(info.WakeAttemptsMetadata)
 		if folded := foldInfo(info, patch); strings.TrimSpace(folded.SessionKey) != "" || strings.TrimSpace(folded.StartedConfigHash) != "" {
 			manual := session.HasStartedManualConversation(folded)
-			kept := manual || asks || transcript.ProviderHasKeyedTranscript(sessionTranscriptProvider(nil, info))
+			resolved, _ := r.w.Templates.lookup(info)
+			kept := manual || asksTranscriptRoot(resolved.TP.ResolvedProvider) || transcript.ProviderHasKeyedTranscript(sessionTranscriptProvider(nil, info))
 			failures, _ := strconv.Atoi(folded.ResumeFailures)
 			backstop, count := resumeBackstop(failures, kept, resumeFailure{counted: folded.ResumeLaunch == "true"})
 			if !kept || backstop {
