@@ -114,7 +114,7 @@ func TestGcBdSplitReadsALeadingHelpFlagAsBdDoes(t *testing.T) {
 			if fakePath != c.path || res.Path != c.path || ran == c.help || res.Help != c.help {
 				t.Errorf("%s: %q: fake bd answered as %q (ran %v), Resolve %q (help %v); want %q (help %v)", inv.Name, c.argv, fakePath, ran, res.Path, res.Help, c.path, c.help)
 			}
-			got := resolveBdSplitCommand(inv, argv, "/city")
+			got := resolveBdSplitCommand(inv, argv)
 			if forwarded := got.refusal == ""; forwarded != c.forward {
 				t.Errorf("%s: %q: forwarded %v (refusal %q), want %v", inv.Name, c.argv, forwarded, got.refusal, c.forward)
 				continue

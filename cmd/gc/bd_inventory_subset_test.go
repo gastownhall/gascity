@@ -668,10 +668,8 @@ func TestBdDoctorWarnsAboutASubsetAdmission(t *testing.T) {
 // at most three reasons, and keeps the key facts in 400 characters.
 func TestBdSubsetRefusalMessageBranches(t *testing.T) {
 	sixChanges := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
-		for _, p := range []string{"list", "ready", "show", "update", "close", "create"} {
-			if f := cmds[p].Flags().Lookup("help"); f != nil {
-				f.Shorthand = ""
-			}
+		for p, flag := range map[string]string{"list": "limit", "ready": "limit", "show": "watch", "update": "claim", "close": "reason", "create": "title"} {
+			cmds[p].Flags().Lookup(flag).Hidden = true
 		}
 	}
 	for _, tc := range []struct {
@@ -1405,5 +1403,47 @@ func TestBdVersionProbeScratchFailureIsASetupError(t *testing.T) {
 	}
 	if entries := loadBdTrustCache(f.city).Entries; len(entries) != 0 {
 		t.Fatalf("a setup error was remembered: %+v", entries)
+	}
+}
+
+// TestBdSubsetHelpAsBdLooksItUp: under a subset admission, an argv whose
+// leading help flag bd's lookup reads as taking the next word is resolved
+// as bd resolves it, and refused when that is not a proved command; bd's
+// help command forwards help only for a command whose identity the walk
+// proved, named with no extra word.
+func TestBdSubsetHelpAsBdLooksItUp(t *testing.T) {
+	v, _ := subsetVerdict(t, func(root *cobra.Command, cmds map[string]*cobra.Command) {
+		cmds["sync"].DisableFlagParsing = true
+		root.AddCommand(newCommandThatRuns("zz-run", true))
+	}, "1.5.3")
+	adm, ok := bdAdmissionFromVerdict(v)
+	if !ok || adm.exact() {
+		t.Fatalf("verdict = %+v; want a subset admission", v)
+	}
+	for _, argv := range [][]string{
+		{"--help", "mol", "wisp", "gc"},
+		{"--help", "--actor", "bob", "show"},
+		{"--help", "show", "sync", "x"},
+		{"-h", "close", "sync"},
+		{"-h", "show", "zz-run", "x"},
+		{"help", "sync"},
+		{"help", "zz-run"},
+		{"help", "show", "zz-run"},
+		{"-h", "dep", "list"},
+	} {
+		if got := resolveBdSplitCommandFor(adm, argv, "/scope"); got.refusal == "" {
+			t.Errorf("subset: %q forwarded as %q", argv, got.path)
+		}
+	}
+	for _, argv := range [][]string{{"help", "show"}, {"help", "dep", "list"}, {"help"}, {"dep", "list", "-h"}} {
+		if got := resolveBdSplitCommandFor(adm, argv, "/scope"); got.refusal != "" {
+			t.Errorf("subset: %q refused: %s", argv, got.refusal)
+		}
+	}
+	exact := bdExactAdmission(rc2(t))
+	for _, argv := range [][]string{{"help", "sync"}, {"help", "show"}} {
+		if got := resolveBdSplitCommandFor(exact, argv, "/scope"); got.refusal != "" {
+			t.Errorf("exact: %q refused: %s", argv, got.refusal)
+		}
 	}
 }
