@@ -3518,6 +3518,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "scripts/release_beads_pin_guard_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "scripts/shard_cgo_test.go"
 resource = "subprocess"
 calls = 2

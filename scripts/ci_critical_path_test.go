@@ -980,6 +980,40 @@ func TestReleasePipelinesVerifyExactBinaryMetadata(t *testing.T) {
 	}
 }
 
+// TestReleaseRefusesUnreleasedBeadsBeforeGoReleaser verifies that the stable
+// release job checks the beads pins before anything is built or published.
+func TestReleaseRefusesUnreleasedBeadsBeforeGoReleaser(t *testing.T) {
+	const target = "check-release-beads-pin"
+	job, ok := readCriticalPathWorkflow(t, "release.yml").Jobs["release"]
+	if !ok {
+		t.Fatal("workflow release.yml has no release job")
+	}
+
+	guardIndex, goreleaserIndex := -1, -1
+	for i, step := range job.Steps {
+		if strings.HasPrefix(step.Uses, "goreleaser/goreleaser-action@") {
+			goreleaserIndex = i
+		}
+		if strings.TrimSpace(step.Run) == "make "+target {
+			guardIndex = i
+			if step.If != "" || step.ContinueOnError {
+				t.Errorf("%s step must always run and block the release", target)
+			}
+		}
+	}
+	if guardIndex < 0 || guardIndex >= goreleaserIndex {
+		t.Fatalf("%s step index = %d, want before GoReleaser index %d", target, guardIndex, goreleaserIndex)
+	}
+
+	makefile, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	if want := "\n" + target + ":\n\tbash scripts/check-release-beads-pin.sh go.mod deps.env\n"; !strings.Contains(string(makefile), want) {
+		t.Errorf("Makefile target %s does not check go.mod and deps.env", target)
+	}
+}
+
 // goreleaserGCDistPath returns where GoReleaser writes the linux/amd64 gc
 // binary. GoReleaser names a build's dist directory after its id (defaulting
 // to the project name), so renaming the gc build id silently moves the binary

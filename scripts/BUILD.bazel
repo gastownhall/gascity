@@ -190,6 +190,7 @@ go_test(
         "rbe_worker_h5_test.go",
         "rbe_worker_shim_test.go",
         "rebase_resolve_lib_test.go",
+        "release_beads_pin_guard_test.go",
         "release_binary_metadata_test.go",
         "residency_boundary_test.go",
         "residency_expression_rules_test.go",
