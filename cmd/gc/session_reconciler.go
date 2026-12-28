@@ -1713,7 +1713,11 @@ func pendingCreateWakeProtected(i sessionpkg.Info, cfg *config.City) bool {
 }
 
 // pendingCreateNeverStartedLeaseExpiredAt is
-// pendingCreateNeverStartedLeaseExpiredInfo at now.
+// pendingCreateNeverStartedLeaseExpiredInfo at now. A caller that closes or
+// rolls back the row must pass cfg, here and through the predicates built on
+// this one: without it a queued wake counts as protected, and the row of a
+// removed named session would hold its alias forever. A caller that only keeps
+// the row for the reconciler to decide may leave cfg out.
 func pendingCreateNeverStartedLeaseExpiredAt(i sessionpkg.Info, now time.Time, cfg ...*config.City) bool {
 	if !i.PendingCreateClaim {
 		return false
