@@ -372,13 +372,48 @@ func TestReadLegsActivity(t *testing.T) {
 	leaf := newFenceLeaf(runtime.ProfileTmux)
 	startRuntime(t, leaf.Fake, "s-gc-1", nil)
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if f := readLegs(ctx, leaf.P, "s-gc-1", needs{Activity: true}, gatherNow, gatherNow, nil); f.Activity == nil || f.Activity.Reportable && !errors.Is(f.Activity.Err, errProbeExpired) {
-		t.Fatalf("a read past its bound: %+v, want expired", f.Activity)
+	defer cancel()
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	blocking := blockingActivityProvider{Provider: leaf.P, started: started, release: release}
+	defer close(release)
+	result := make(chan *activityRead, 1)
+	go func() {
+		f := readLegs(ctx, blocking, "s-gc-1", needs{Activity: true}, gatherNow, gatherNow, nil)
+		result <- f.Activity
+	}()
+	select {
+	case <-started:
+		cancel()
+	case <-time.After(2 * fenceProbeTimeout):
+		t.Fatal("activity read did not start")
+	}
+	select {
+	case got := <-result:
+		if got == nil || !got.Reportable || !errors.Is(got.Err, errProbeExpired) {
+			t.Fatalf("a read past its bound: %+v, want reportable expired", got)
+		}
+	case <-time.After(2 * fenceProbeTimeout):
+		t.Fatal("readLegs did not return when the activity bound expired")
 	}
 	if f := readLegs(context.Background(), noActivityLeaf{leaf.P}, "s-gc-1", needs{Activity: true}, gatherNow, gatherNow, nil); f.Activity == nil || f.Activity.Reportable {
 		t.Fatalf("a leaf that cannot report activity: %+v, want unreportable", f.Activity)
 	}
+}
+
+// blockingActivityProvider keeps the read's result unavailable until the
+// caller has observed its expired context, so boundedProbeCtx has only one
+// ready outcome to select.
+type blockingActivityProvider struct {
+	runtime.Provider
+	started chan<- struct{}
+	release <-chan struct{}
+}
+
+func (p blockingActivityProvider) GetLastActivity(name string) (time.Time, error) {
+	p.started <- struct{}{}
+	<-p.release
+	return p.Provider.GetLastActivity(name)
 }
 
 // noActivityLeaf is a leaf whose sleep capability reports no activity.
