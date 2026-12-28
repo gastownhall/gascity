@@ -167,7 +167,7 @@ func TestTestFastParallelUsesSanitizedEnvironmentAndMachineAwareConcurrency(t *t
 func TestTestFastParallelForwardsCallerLogDir(t *testing.T) {
 	repoRoot := repoRoot(t)
 	const runner = "./scripts/test-local-parallel fast"
-	cmd := exec.Command("make", "-n", "test-fast-parallel")
+	cmd := exec.Command("make", "--no-print-directory", "-n", "test-fast-parallel")
 	cmd.Dir = repoRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {
