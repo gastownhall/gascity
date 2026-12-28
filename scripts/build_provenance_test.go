@@ -18,6 +18,10 @@ func buildRecipe(t *testing.T, makefile string) string {
 	return recipe[1]
 }
 
+// goBuildLine matches a recipe line that runs `go build`, directly or through
+// $(GC_GO), the go binary of the toolchain go.mod selects.
+var goBuildLine = regexp.MustCompile(`(?m)^\t.*(?:\bgo|\$\(GC_GO\)) build\b.*$`)
+
 func readMakefile(t *testing.T) string {
 	t.Helper()
 	makefile, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
@@ -46,7 +50,7 @@ func readMakefile(t *testing.T) string {
 // competing stamps in the binary, one of which can describe another project.
 func TestBuildTargetDisablesToolchainVCSStamping(t *testing.T) {
 	recipe := buildRecipe(t, readMakefile(t))
-	if !strings.Contains(recipe, "go build") {
+	if !goBuildLine.MatchString(recipe) {
 		t.Fatalf("build recipe does not invoke go build:\n%s", recipe)
 	}
 	if !strings.Contains(recipe, "-buildvcs=false") {
@@ -126,5 +130,55 @@ func TestBuildTimeIsSourceDerivedNotWallClock(t *testing.T) {
 	if !strings.Contains(expr, "unknown") {
 		t.Fatalf("BUILD_TIME must fall back to a literal value when git metadata is "+
 			"unavailable (e.g. a non-git build context), got: %s", expr)
+	}
+}
+
+// TestBuildTargetDisablesGreenTeaGC asserts that `make build` (and so `make
+// install`) turns Go's Green Tea garbage collector off by default, matching
+// the release builds in .goreleaser.yml. A long-running supervisor built with
+// Green Tea hit `fatal error: found pointer to free object` (#9156).
+func TestBuildTargetDisablesGreenTeaGC(t *testing.T) {
+	makefile := readMakefile(t)
+
+	defs := regexp.MustCompile(`(?m)^GC_GOEXPERIMENT\s*[:+?!]*=.*$`).FindAllString(makefile, -1)
+	if len(defs) != 1 || !regexp.MustCompile(`^GC_GOEXPERIMENT \?= nogreenteagc$`).MatchString(defs[0]) {
+		t.Fatalf("Makefile must assign GC_GOEXPERIMENT exactly once, as `GC_GOEXPERIMENT ?= nogreenteagc` (#9156); got %q", defs)
+	}
+	// GC_GO must run the toolchain go.mod selects, resolved with GOEXPERIMENT
+	// unset (go1.24's cmd/go panics on nogreenteagc while switching
+	// toolchains), with GOROOT pinned to it.
+	for name, want := range map[string]string{
+		"GC_GOROOT": "$(shell GOEXPERIMENT= go env GOROOT)",
+		"GC_GO":     "GOROOT='$(GC_GOROOT)' '$(GC_GOROOT)/bin/go'",
+	} {
+		def := regexp.MustCompile(`(?m)^`+name+`\s*[:+?!]*=\s*(.*)$`).FindAllStringSubmatch(makefile, -1)
+		if len(def) != 1 || !strings.Contains(def[0][1], want) {
+			t.Errorf("Makefile must define %s exactly once, containing %s; got %q", name, want, def)
+		}
+	}
+
+	// The whole build target, including any conditional blocks, up to the
+	// blank line that ends it.
+	block := regexp.MustCompile(`(?ms)^build:\n(.*?)(?:\n\n|\z)`).FindStringSubmatch(makefile)
+	if len(block) != 2 {
+		t.Fatal("Makefile has no build target")
+	}
+	// Any line that may run a Go toolchain must be a plain, experiment-carrying
+	// $(GC_GO) build.
+	goLine := regexp.MustCompile(`\bgo\b|\$\(GO|\$\(GC_GO\)|\bGOEXPERIMENT\b`)
+	wantLine := regexp.MustCompile(`^\t@?GOEXPERIMENT=\$\(GC_GOEXPERIMENT\) (?:CGO_ENABLED=[01] )?\$\(GC_GO\) build [^;&|]*$`)
+	builds := 0
+	for _, line := range strings.Split(block[1], "\n") {
+		if !goLine.MatchString(line) {
+			continue
+		}
+		builds++
+		if !wantLine.MatchString(line) {
+			t.Errorf("build target line must be `GOEXPERIMENT=$(GC_GOEXPERIMENT) [CGO_ENABLED=n] $(GC_GO) build ...` "+
+				"with nothing chained after it (#9156):\n%s", line)
+		}
+	}
+	if builds == 0 {
+		t.Fatal("build target has no go build line")
 	}
 }

@@ -1002,14 +1002,16 @@ func TestCheckSchemaCompatNeverReadsBDContextEnvelopeSchemaVersion(t *testing.T)
 
 // TestPreflightBlocksOnSchemaBehindWithoutOptIn is the Check()-level
 // end-to-end shape of the schema-behind gate: a city whose database schema
-// (65) is behind what the linked beads library can open (66). Opening it
-// would let the linked library migrate the database forward, which requires
-// an explicit opt-in (beads.allow_schema_behind_migrate) — without it, this
-// BLOCKS and stays on BdStore, naming both remedies, even though bd's own
-// semver string ("1.1.0") differs from the linked library's ("1.3.1") in
-// exactly the way TestPreflightEligibleOnSemverSkewWithCompatibleSchema
-// shows is, on its own, never blocking: eligibility here is decided by the
-// schema result, not semver.
+// (65) is behind what the linked beads library can open (66), within the
+// linked series (floor 64). Opening it would let the linked library migrate
+// the database forward, which requires an explicit opt-in
+// (beads.allow_schema_behind_migrate) — without it, this BLOCKS and stays on
+// BdStore, naming both remedies, even though bd's own semver string ("1.3.0")
+// differs from the linked library's ("1.3.1") in exactly the way
+// TestPreflightEligibleOnSemverSkewWithCompatibleSchema shows is, on its own,
+// never blocking: eligibility here is decided by the schema result, not
+// semver. A gap the opt-in could not migrate (across a series) is
+// TestPreflightNeverOffersTheOptInToABdOneFourCityAfterTheOneFiveLink's.
 func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 	scope := "/city/rigs/legacy"
 	fs := fsys.NewFake()
@@ -1025,8 +1027,9 @@ func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 		Provider:            "bd",
 		BeadsLibraryVersion: "1.3.1",
 		SchemaLatestVersion: 66,
+		SchemaSeriesFloor:   64,
 		BDContext: func(string) (PreflightBDContext, error) {
-			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.1.0"}, nil
+			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.3.0"}, nil
 		},
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
@@ -1046,9 +1049,9 @@ func TestPreflightBlocksOnSchemaBehindWithoutOptIn(t *testing.T) {
 	if result.Fallback != PreflightFallbackBdStore {
 		t.Errorf("Fallback = %q, want %q", result.Fallback, PreflightFallbackBdStore)
 	}
-	const wantOptInSubstring = "beads.allow_schema_behind_migrate"
+	const wantOptInSubstring = "beads.allow_schema_behind_migrate = true"
 	if !strings.Contains(result.FallbackReason, wantOptInSubstring) {
-		t.Errorf("FallbackReason = %q, want it to name the opt-in %s", result.FallbackReason, wantOptInSubstring)
+		t.Errorf("FallbackReason = %q, want it to offer the opt-in %s", result.FallbackReason, wantOptInSubstring)
 	}
 	const wantMigrateSubstring = "`bd migrate schema`"
 	if !strings.Contains(result.FallbackReason, wantMigrateSubstring) {

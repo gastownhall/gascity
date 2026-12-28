@@ -1226,6 +1226,7 @@ func TestSupervisorLaunchctlGetenvStripsDarwinOutputNewline(t *testing.T) {
 
 func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	homeDir := t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(homeDir))
 	nvmBin := filepath.Join(homeDir, ".nvm", "versions", "node", "v22.14.0", "bin")
 	if err := os.MkdirAll(nvmBin, 0o755); err != nil {
 		t.Fatalf("mkdir nvm bin: %v", err)
@@ -1244,6 +1245,29 @@ func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	}
 	if data.XDGRuntimeDir != "/tmp/gc-run" {
 		t.Fatalf("buildSupervisorServiceData XDGRuntimeDir = %q, want /tmp/gc-run", data.XDGRuntimeDir)
+	}
+}
+
+func TestSupervisorServiceNamesUseAccountDefaultAcrossLauncherHOME(t *testing.T) {
+	accountHome, xdg := t.TempDir(), t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(accountHome))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", filepath.Join(accountHome, ".gc"))
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	if supervisor.UsesIsolatedGCHomeOverride() {
+		t.Error("account-default GC_HOME must not be isolated under launcher HOME")
+	}
+	if got := supervisor.RuntimeDir(); got != filepath.Join(xdg, "gc") {
+		t.Errorf("RuntimeDir() = %q, want %q", got, filepath.Join(xdg, "gc"))
+	}
+	if got := supervisorServiceSuffix(); got != "" {
+		t.Errorf("supervisorServiceSuffix() = %q, want empty", got)
+	}
+	if got := supervisorSystemdServiceName(); got != defaultSupervisorSystemdUnit {
+		t.Errorf("supervisorSystemdServiceName() = %q, want %q", got, defaultSupervisorSystemdUnit)
+	}
+	if got := supervisorLaunchdLabel(); got != defaultSupervisorLaunchdLabel {
+		t.Errorf("supervisorLaunchdLabel() = %q, want %q", got, defaultSupervisorLaunchdLabel)
 	}
 }
 
@@ -1520,14 +1544,14 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1547,8 +1571,8 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -1571,16 +1595,16 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user enable gascity-supervisor.service",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user reset-failed gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user enable " + service,
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user reset-failed " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q", calls, want)
 		}
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should signal the old main PID before starting the refreshed unit", calls)
 	}
 	if strings.Contains(joined, "--signal=SIGKILL") {
@@ -1599,14 +1623,14 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1626,8 +1650,8 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 		calls = append(calls, strings.Join(args, " "))
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		return service == "gascity-supervisor.service"
+	supervisorSystemctlActive = func(name string) bool {
+		return name == service
 	}
 	// Bypass the systemd-user availability probe so it doesn't appear in
 	// the recorded call list; this test asserts no side-effecting
@@ -2160,14 +2184,14 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -2192,10 +2216,10 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 		t.Fatalf("installSupervisorSystemd code = %d, want 0; stderr=%q", code, stderr.String())
 	}
 	joined := strings.Join(calls, "\n")
-	if !strings.Contains(joined, "--user start gascity-supervisor.service") {
+	if !strings.Contains(joined, "--user start "+service) {
 		t.Fatalf("systemctl calls = %v, want start for inactive service", calls)
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should not restart inactive service", calls)
 	}
 }
@@ -4723,13 +4747,17 @@ func TestRunSupervisorSIGTERMPreservesSessionsEndToEnd(t *testing.T) {
 	}
 	sigCh <- syscall.SIGTERM
 
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("runSupervisor code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-done:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatalf("runSupervisor did not exit after SIGTERM; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}, "runSupervisor exiting after SIGTERM")
+	if code != 0 {
+		t.Fatalf("runSupervisor code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	got := stdout.String()
 	for _, want := range []string{
@@ -5595,11 +5623,7 @@ func TestSupervisorSignalLoopKeepsLateDestructiveEscalationUntilShutdownDone(t *
 	}, func() {}, io.Discard)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case <-shutdownStarted:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for preserve shutdown request")
-	}
+	awaitClose(t, shutdownStarted, "preserve shutdown request")
 	sigCh <- syscall.SIGINT
 	defer close(done)
 
@@ -5626,13 +5650,17 @@ func TestSupervisorSignalLoopRecordsSignalAttribution(t *testing.T) {
 	}, func() {}, io.Discard)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-gotMode:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("mode = %v, want destructive (SIGTERM without preserve env)", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-gotMode:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown request after SIGTERM")
+	}, "shutdown request after SIGTERM")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("mode = %v, want destructive (SIGTERM without preserve env)", mode)
 	}
 	trigger := <-gotTrigger
 	if trigger.Source != "signal" {
@@ -5661,11 +5689,7 @@ func TestRequestSupervisorShutdownRecordsBreadcrumbAndEvent(t *testing.T) {
 	if !ctl.preservesSessions() {
 		t.Fatal("shutdown controller did not record preserve-sessions mode")
 	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cancel was not called")
-	}
+	awaitClose(t, ctx.Done(), "shutdown cancel to be called")
 
 	if len(rec.Events) != 1 {
 		t.Fatalf("recorded events = %d, want 1", len(rec.Events))
@@ -5706,11 +5730,7 @@ func TestRequestSupervisorShutdownWithoutRecorderStillLogsAndCancels(t *testing.
 	if ctl.preservesSessions() {
 		t.Fatal("shutdown controller recorded preserve-sessions mode for destructive shutdown")
 	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("shutdown cancel was not called")
-	}
+	awaitClose(t, ctx.Done(), "shutdown cancel to be called")
 }
 
 // TestHandleSupervisorConnStopRecordsSocketAttribution ensures the
@@ -5737,13 +5757,17 @@ func TestHandleSupervisorConnStopRecordsSocketAttribution(t *testing.T) {
 	if _, err := client.Write([]byte("stop\n")); err != nil {
 		t.Fatalf("Write(stop): %v", err)
 	}
-	select {
-	case mode := <-gotMode:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("mode = %v, want destructive (socket stop is always destructive)", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-gotMode:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for shutdown request after socket stop")
+	}, "shutdown request after socket stop")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("mode = %v, want destructive (socket stop is always destructive)", mode)
 	}
 	trigger := <-gotTrigger
 	if trigger.Source != "socket_stop" {
@@ -5760,11 +5784,7 @@ func TestHandleSupervisorConnStopRecordsSocketAttribution(t *testing.T) {
 	if string(ack) != "ok\n" {
 		t.Fatalf("ack = %q, want %q", string(ack), "ok\n")
 	}
-	select {
-	case <-handlerDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for socket handler to exit")
-	}
+	awaitClose(t, handlerDone, "socket handler to exit")
 }
 
 func TestSupervisorShutdownModeNameHandlesKnownAndUnknownModes(t *testing.T) {
@@ -5855,13 +5875,17 @@ func TestSupervisorSignalLoopHardExitsOnSecondDestructiveSignal(t *testing.T) {
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("first signal mode = %v, want destructive", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("first SIGTERM did not trigger requestShutdown")
+	}, "first SIGTERM to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("first signal mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5870,13 +5894,17 @@ func TestSupervisorSignalLoopHardExitsOnSecondDestructiveSignal(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("second SIGTERM did not trigger hard exit")
+	}, "second SIGTERM to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 	select {
 	case mode := <-shutdowns:
@@ -5898,13 +5926,17 @@ func TestSupervisorSignalLoopHardExitsAfterSocketShutdownThenDestructiveSignal(t
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGTERM after socket shutdown did not trigger hard exit")
+	}, "SIGTERM after socket shutdown to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 	select {
 	case mode := <-shutdowns:
@@ -5926,23 +5958,30 @@ func TestSupervisorSignalLoopHardExitsOnDestructiveAfterPreserveEscalation(t *te
 	defer close(done)
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownPreserveSessions {
-			t.Fatalf("first signal mode = %v, want preserve", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("first SIGTERM did not trigger requestShutdown")
+	}, "first SIGTERM to trigger requestShutdown")
+	if mode != supervisorShutdownPreserveSessions {
+		t.Fatalf("first signal mode = %v, want preserve", mode)
 	}
 
 	sigCh <- syscall.SIGINT
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("escalation mode = %v, want destructive", mode)
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGINT escalation did not trigger requestShutdown")
+	}, "SIGINT escalation to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("escalation mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5951,13 +5990,17 @@ func TestSupervisorSignalLoopHardExitsOnDestructiveAfterPreserveEscalation(t *te
 	}
 
 	sigCh <- syscall.SIGINT
-	select {
-	case code := <-hardExitCalls:
-		if code != supervisorHardExitCodeRepeatedShutdown {
-			t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-hardExitCalls:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("second destructive signal after escalation did not trigger hard exit")
+	}, "second destructive signal after escalation to trigger hard exit")
+	if code != supervisorHardExitCodeRepeatedShutdown {
+		t.Fatalf("hard exit code = %d, want %d", code, supervisorHardExitCodeRepeatedShutdown)
 	}
 }
 
@@ -5978,11 +6021,7 @@ func TestSupervisorSignalLoopSIGHUPDoesNotCountTowardHardExit(t *testing.T) {
 	sigCh <- syscall.SIGHUP
 	sigCh <- syscall.SIGHUP
 	for i := 0; i < 2; i++ {
-		select {
-		case <-reconciles:
-		case <-time.After(time.Second):
-			t.Fatalf("SIGHUP %d did not trigger reconcile", i+1)
-		}
+		awaitClose(t, reconciles, fmt.Sprintf("SIGHUP %d to trigger reconcile", i+1))
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -5991,13 +6030,17 @@ func TestSupervisorSignalLoopSIGHUPDoesNotCountTowardHardExit(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGTERM
-	select {
-	case mode := <-shutdowns:
-		if mode != supervisorShutdownDestructive {
-			t.Fatalf("SIGTERM after SIGHUPs mode = %v, want destructive", mode)
+	var mode supervisorShutdownMode
+	awaitCond(t, func() bool {
+		select {
+		case mode = <-shutdowns:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(time.Second):
-		t.Fatal("SIGTERM after SIGHUPs did not trigger requestShutdown")
+	}, "SIGTERM after SIGHUPs to trigger requestShutdown")
+	if mode != supervisorShutdownDestructive {
+		t.Fatalf("SIGTERM after SIGHUPs mode = %v, want destructive", mode)
 	}
 	select {
 	case code := <-hardExitCalls:
@@ -6772,9 +6815,9 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	runningExe, err := os.Executable()
 	if err != nil {
@@ -6816,8 +6859,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -6852,8 +6895,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q (warm-refresh path)", calls, want)

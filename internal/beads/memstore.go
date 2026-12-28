@@ -91,6 +91,10 @@ type MemStore struct {
 
 var _ ConditionalAssignmentReleaser = (*MemStore)(nil)
 
+// MemStore projects readiness for a cache over it; losing the method reopens the
+// missing-blocker and blocked-outcome gaps the ready-parity conformance closes.
+var _ readyProjectionEnrichmentStore = (*MemStore)(nil)
+
 // NewMemStore returns a new empty MemStore.
 func NewMemStore() *MemStore {
 	return &MemStore{}
@@ -498,7 +502,7 @@ func (m *MemStore) ListOpen(status ...string) ([]Bead, error) {
 }
 
 // Ready returns all open beads with no open blocking dependencies, in
-// creation order.
+// canonical (priority, created_at, id) order.
 func (m *MemStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	q := readyQueryFromArgs(query)
 	m.mu.Lock()
@@ -531,29 +535,19 @@ func (m *MemStore) ReadyContext(ctx context.Context, query ...ReadyQuery) ([]Bea
 	return m.readyLocked(ctx, readyQueryFromArgs(query))
 }
 
+// readyLocked lists the ready candidates in canonical (priority, created_at,
+// id) order and applies Limit to that ordered set, so a bounded read cuts the
+// same prefix as the SQL-backed ready readers and a cache built over this store.
 func (m *MemStore) readyLocked(ctx context.Context, q ReadyQuery) ([]Bead, error) {
-	cancellable := ctx != nil && ctx.Done() != nil
-	contextErr := func() error {
-		if !cancellable {
-			return nil
-		}
-		return ctx.Err()
-	}
-
-	statusByID := make(map[string]string, len(m.beads))
-	workOutcomeByID := make(map[string]string, len(m.beads))
-	for _, bead := range m.beads {
-		if err := contextErr(); err != nil {
-			return nil, err
-		}
-		statusByID[bead.ID] = bead.Status
-		workOutcomeByID[bead.ID] = ReadinessWorkOutcome(bead.Metadata)
+	statusByID, workOutcomeByID, err := m.readyBlockerIndexLocked(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	var result []Bead
 	now := time.Now().UTC()
 	for _, b := range m.beads {
-		if err := contextErr(); err != nil {
+		if err := readyContextErr(ctx); err != nil {
 			return nil, err
 		}
 		if !IsReadyCandidateForTier(b, now, q.TierMode) {
@@ -562,32 +556,102 @@ func (m *MemStore) readyLocked(ctx context.Context, q ReadyQuery) ([]Bead, error
 		if q.Assignee != "" && b.Assignee != q.Assignee {
 			continue
 		}
-		blocked := false
-		for _, dep := range m.deps {
-			if err := contextErr(); err != nil {
-				return nil, err
-			}
-			if dep.IssueID != b.ID {
-				continue
-			}
-			switch dep.Type {
-			case "blocks", "waits-for", "conditional-blocks":
-			default:
-				continue
-			}
-			if !DependencySatisfied(statusByID[dep.DependsOnID], workOutcomeByID[dep.DependsOnID]) {
-				blocked = true
-				break
-			}
+		blocked, err := m.readyBlockedLocked(ctx, b.ID, statusByID, workOutcomeByID)
+		if err != nil {
+			return nil, err
 		}
 		if !blocked {
-			result = append(result, cloneBead(b))
-			if q.Limit > 0 && len(result) >= q.Limit {
-				break
-			}
+			result = append(result, b)
 		}
 	}
+	if err := sortBeadsReadyOrderContext(ctx, result); err != nil {
+		return nil, err
+	}
+	if q.Limit > 0 && len(result) > q.Limit {
+		result = result[:q.Limit]
+	}
+	for i := range result {
+		result[i] = cloneBead(result[i])
+	}
 	return result, nil
+}
+
+// enrichReadyProjectionForCache stamps IsBlocked on every non-closed item with
+// the verdict readyLocked reaches for it, so a CachingStore over this store
+// answers readiness as Ready does, including for a blocker the cache does not
+// hold (missing or foreign) and a closed blocker with gc.work_outcome=blocked.
+// An id the store no longer holds keeps its current value, matching the SQLite,
+// bd and native projections.
+func (m *MemStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	statusByID, workOutcomeByID, err := m.readyBlockerIndexLocked(context.Background())
+	if err != nil {
+		return items, err
+	}
+	enriched := make([]Bead, len(items))
+	copy(enriched, items)
+	for i := range enriched {
+		if enriched[i].Status == "closed" {
+			continue
+		}
+		if _, held := statusByID[enriched[i].ID]; !held {
+			continue
+		}
+		blocked, err := m.readyBlockedLocked(context.Background(), enriched[i].ID, statusByID, workOutcomeByID)
+		if err != nil {
+			return items, err
+		}
+		enriched[i].IsBlocked = cloneBoolPtr(&blocked)
+	}
+	return enriched, nil
+}
+
+// readyBlockerIndexLocked maps every held bead to the status and readiness
+// work outcome a dependent judges it by.
+func (m *MemStore) readyBlockerIndexLocked(ctx context.Context) (statusByID, workOutcomeByID map[string]string, err error) {
+	statusByID = make(map[string]string, len(m.beads))
+	workOutcomeByID = make(map[string]string, len(m.beads))
+	for _, bead := range m.beads {
+		if err := readyContextErr(ctx); err != nil {
+			return nil, nil, err
+		}
+		statusByID[bead.ID] = bead.Status
+		workOutcomeByID[bead.ID] = ReadinessWorkOutcome(bead.Metadata)
+	}
+	return statusByID, workOutcomeByID, nil
+}
+
+// readyBlockedLocked reports whether any blocking edge of issueID points at a
+// bead that is not a satisfied dependency. A target the store does not hold has
+// no status, so it blocks.
+func (m *MemStore) readyBlockedLocked(ctx context.Context, issueID string, statusByID, workOutcomeByID map[string]string) (bool, error) {
+	for _, dep := range m.deps {
+		if err := readyContextErr(ctx); err != nil {
+			return false, err
+		}
+		if dep.IssueID != issueID {
+			continue
+		}
+		switch dep.Type {
+		case "blocks", "waits-for", "conditional-blocks":
+		default:
+			continue
+		}
+		if !DependencySatisfied(statusByID[dep.DependsOnID], workOutcomeByID[dep.DependsOnID]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// readyContextErr reports ctx's error only for a cancellable context, so the
+// scans stay free of per-iteration work for a plain Background read.
+func readyContextErr(ctx context.Context) error {
+	if ctx == nil || ctx.Done() == nil {
+		return nil
+	}
+	return ctx.Err()
 }
 
 // Get retrieves a bead by ID. Returns a wrapped ErrNotFound if the ID does

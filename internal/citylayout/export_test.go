@@ -290,6 +290,7 @@ var soleMatchProbes = map[string]string{
 	".gc/agents/**":                    ".gc/agents/dog/src/main.go",
 	".gc/scope-ownership.json":         ".gc/scope-ownership.json",
 	".gc/dolt-database-id":             ".gc/dolt-database-id",
+	".gc/city-id":                      ".gc/city-id",
 	".gc/bd-inventory-vouch.json":      ".gc/bd-inventory-vouch.json",
 	".gc/cache/bd-inventory.json":      ".gc/cache/bd-inventory.json",
 	".gc/cache/bd-inventory.json.lock": ".gc/cache/bd-inventory.json.lock",

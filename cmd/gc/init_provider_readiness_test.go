@@ -1574,9 +1574,10 @@ func TestCheckHardDependenciesAcceptsPythonFallbackForBdContract(t *testing.T) {
 }
 
 // TestCheckHardDependenciesEnforcesTheBd140Floor pins the minimum supported bd.
-// bd 1.4.0 is the series gc links (PHASE3 OD-P3-2): a bd 1.3.x cannot serve a
-// store the 1.4 library migrated. Every older line is refused with the found
-// version and the supported range; 1.4.0 itself passes.
+// bd 1.4.0 is the floor (PHASE3 OD-P3-2), kept when gc linked the 1.5 series:
+// a bd 1.3.x cannot serve a store a 1.4 bd migrated. Every older line is
+// refused with the found version and the supported range; 1.4.0 itself
+// passes.
 func TestCheckHardDependenciesEnforcesTheBd140Floor(t *testing.T) {
 	if bdMinVersion != "1.4.0" {
 		t.Fatalf("bdMinVersion = %q, want 1.4.0", bdMinVersion)
@@ -1593,6 +1594,8 @@ func TestCheckHardDependenciesEnforcesTheBd140Floor(t *testing.T) {
 		{bd: "1.3.4", refuse: true},
 		{bd: "1.4.0", refuse: false},
 		{bd: "1.4.1", refuse: false},
+		{bd: "1.5.0", refuse: false},
+		{bd: "1.6.0", refuse: true},
 	} {
 		t.Run(tc.bd, func(t *testing.T) {
 			t.Setenv("GC_BEADS", "bd")
@@ -1628,7 +1631,7 @@ func TestCheckHardDependenciesEnforcesTheBd140Floor(t *testing.T) {
 			if len(missing) != 1 {
 				t.Fatalf("missing deps = %#v, want only the bd version rejection", missing)
 			}
-			if want := "bd (found v" + tc.bd + "; this gc supports bd >= 1.4.0 and < 1.5.0)"; missing[0].name != want {
+			if want := "bd (found v" + tc.bd + "; this gc supports bd >= 1.4.0 and < 1.6.0)"; missing[0].name != want {
 				t.Fatalf("missing dep = %q, want %q", missing[0].name, want)
 			}
 		})

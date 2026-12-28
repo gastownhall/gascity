@@ -8,18 +8,19 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
 )
 
-// The bd trust policy matches COMMAND TREES, not version strings: every
-// Enterprise build reports 1.3.0 and OSS main reports 1.3.2 with a tree
-// different from the tag's, so a version line cannot say which commands and
-// flags a binary has. gc accepts a bd only when the binary's visible command
-// tree equals the visible projection of a pinned inventory, and then applies
-// that inventory's decisions.
+// The bd trust policy matches COMMAND TREES, not version strings: OSS main
+// reports 1.3.2 with a tree different from the tag's, and the pinned
+// Enterprise build reports 1.3.0 like OSS 1.3.0, so a version line cannot
+// say which commands and flags a binary has. gc accepts a bd only when the
+// binary's visible command tree equals the visible projection of a pinned
+// inventory, and then applies that inventory's decisions.
 //
 // The live tree comes from bd's --help output (WalkHelp), the only structural
 // view bd exposes today. It shows every visible command, alias and flag with
@@ -248,19 +249,30 @@ func SkipUnpinnedOrUnparsed(path string) bool {
 func MatchHelpTreeToDepth(live HelpTree, depth int) (*Inventory, map[string][]string) {
 	diffs := map[string][]string{}
 	for _, inv := range Inventories() {
-		pinned := HelpTree{}
-		for p, v := range inv.HelpTree() {
-			if len(strings.Fields(p)) <= depth {
-				pinned[p] = v
-			}
-		}
-		d := DiffHelpTrees(pinned, live, 8)
+		d := DiffInventory(inv, live, depth, 8)
 		if len(d) == 0 {
 			return inv, nil
 		}
 		diffs[inv.Name] = d
 	}
 	return nil, diffs
+}
+
+// DiffInventory lists up to limit differences (every one when limit < 0)
+// between inv's projection, cut to paths of at most depth words when depth
+// >= 0, and a live tree: what a walk stopped at depth can see.
+func DiffInventory(inv *Inventory, live HelpTree, depth, limit int) []string {
+	pinned := inv.HelpTree()
+	if depth >= 0 {
+		cut := HelpTree{}
+		for p, v := range pinned {
+			if len(strings.Fields(p)) <= depth {
+				cut[p] = v
+			}
+		}
+		pinned = cut
+	}
+	return DiffHelpTrees(pinned, live, limit)
 }
 
 // SkipUnparsedHelp reports the paths whose --help is not cobra's in any pinned
@@ -288,40 +300,159 @@ func MatchHelpTree(live HelpTree) (*Inventory, map[string][]string) {
 	return nil, diffs
 }
 
-// DiffHelpTrees lists up to limit differences between a pinned projection
-// and a live tree.
+// DiffHelpTrees lists up to limit differences (every one when limit < 0)
+// between a pinned projection and a live tree, one line each, in path order.
+// Each line names the command ("list", or bd for the root) and one
+// difference: a missing or extra command, one alias or subcommand added or
+// lacking, or one flag (CompareFlagEntries on the parsed blocks), for
+// example
+//
+//	"list": --limit default "50" → "100"
+//	"show": --x is missing
+//	"ready": --sort shorthand or value changed: "-s, --sort string" → "--sort string"
+//	"list": adds global --sneaky
+//	"comments": adds subcommand "foo"
+//
+// It never embeds a raw flag block, and every name or value taken from bd's
+// help is quoted where it is formatted (helpPathLabel, %q, oneLine), so a
+// line never carries a line break or control character.
 func DiffHelpTrees(pinned, live HelpTree, limit int) []string {
 	var out []string
-	add := func(format string, a ...any) {
-		if len(out) < limit {
-			out = append(out, fmt.Sprintf(format, a...))
+	add := func(line string) {
+		if limit < 0 || len(out) < limit {
+			out = append(out, line)
 		}
 	}
 	for _, p := range slices.Sorted(mapsKeys(pinned)) {
+		label := helpPathLabel(p)
 		lv, ok := live[p]
 		if !ok {
-			add("command %q is missing from the binary", p)
+			add(label + ": command is missing")
 			continue
 		}
 		pv := pinned[p]
-		if !slices.Equal(pv.Aliases, lv.Aliases) {
-			add("%q aliases: pinned %v, binary %v", p, pv.Aliases, lv.Aliases)
+		for _, line := range listDiffLines("alias", pv.Aliases, lv.Aliases) {
+			add(label + ": " + line)
 		}
-		if !slices.Equal(pv.Subcommands, lv.Subcommands) {
-			added, missing := setDiff(lv.Subcommands, pv.Subcommands), setDiff(pv.Subcommands, lv.Subcommands)
-			add("%q subcommands differ: the binary adds %v and lacks %v", p, added, missing)
+		for _, line := range listDiffLines("subcommand", pv.Subcommands, lv.Subcommands) {
+			add(label + ": " + line)
 		}
 		if pv.Flags != lv.Flags {
-			add("%q flags differ:\n--- pinned\n%s\n--- binary\n%s", p, pv.Flags, lv.Flags)
+			for _, line := range flagBlockDiffLines(pv.Flags, lv.Flags, false) {
+				add(label + ": " + line)
+			}
 		}
 		if pv.GlobalFlags != lv.GlobalFlags {
-			add("%q global flags differ", p)
+			for _, line := range flagBlockDiffLines(pv.GlobalFlags, lv.GlobalFlags, true) {
+				add(label + ": " + line)
+			}
 		}
 	}
 	for _, p := range slices.Sorted(mapsKeys(live)) {
 		if _, ok := pinned[p]; !ok {
-			add("the binary has command %q, which the inventory does not", p)
+			add(helpPathLabel(p) + ": command the pinned build does not have")
 		}
+	}
+	return out
+}
+
+// helpPathLabel names a command path in a difference line: quoted, or bd
+// for the root.
+func helpPathLabel(p string) string {
+	if p == "" {
+		return "bd"
+	}
+	return strconv.Quote(p)
+}
+
+// flagBlockDiffLines compares two differing flag blocks flag by flag
+// (ParseFlagEntries, CompareFlagEntries) and returns one line per
+// difference. Blocks that differ only in usage prose or padding give one line
+// saying so, and a block gc cannot parse gives one line saying that, never
+// the block.
+func flagBlockDiffLines(pinned, live string, global bool) []string {
+	kind := ""
+	if global {
+		kind = "global "
+	}
+	pe, perr := ParseFlagEntries(pinned)
+	le, lerr := ParseFlagEntries(live)
+	switch {
+	case lerr != nil:
+		return []string{kind + "flags differ (gc cannot read the binary's flag block)"}
+	case perr != nil:
+		return []string{kind + "flags differ (gc cannot read the pinned flag block)"}
+	}
+	var out []string
+	c := CompareFlagEntries(pe, le)
+	for _, group := range [][]FlagDiff{c.Missing, c.Changed, c.Added, c.DeprecatedNow} {
+		for _, d := range group {
+			out = append(out, flagDiffLine(d, kind))
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, kind+"flag help text differs (usage or padding only)")
+	}
+	return out
+}
+
+// flagDiffLine renders one flag difference on one line, as FlagDiff.String
+// does but naming a head change for what it is; kind is "" or "global ".
+func flagDiffLine(d FlagDiff, kind string) string {
+	name := kind + "--" + oneLine(d.Long)
+	switch d.Kind {
+	case FlagDiffMissing:
+		return name + " is missing"
+	case FlagDiffHead:
+		return fmt.Sprintf("%s shorthand or value changed: %q → %q", name, d.Pinned, d.Live)
+	case FlagDiffDefault:
+		return fmt.Sprintf("%s default %s → %s", name, defaultValue(d.Pinned), defaultValue(d.Live))
+	case FlagDiffAdded:
+		return "adds " + name
+	case FlagDiffDeprecated:
+		return fmt.Sprintf("%s is now deprecated: %s", name, oneLine(d.Live))
+	}
+	return fmt.Sprintf("%s: %s %q → %q", name, oneLine(string(d.Kind)), d.Pinned, d.Live)
+}
+
+// listDiffLines compares a pinned and a live listing (aliases or
+// subcommands) exactly, as lists, and returns one line per difference: a
+// name one side lacks, a name listed a different number of times (a live
+// listing that names a command twice is a difference, never a match), or,
+// when the lists hold the same names the same number of times in another
+// order, one line saying so. Equal lists give no line.
+func listDiffLines(kind string, pinned, live []string) []string {
+	if slices.Equal(pinned, live) {
+		return nil
+	}
+	var out []string
+	for _, n := range setDiff(pinned, live) {
+		out = append(out, fmt.Sprintf("lacks %s %q", kind, n))
+	}
+	for _, n := range setDiff(live, pinned) {
+		out = append(out, fmt.Sprintf("adds %s %q", kind, n))
+	}
+	count := func(list []string, n string) int {
+		c := 0
+		for _, x := range list {
+			if x == n {
+				c++
+			}
+		}
+		return c
+	}
+	seen := map[string]bool{}
+	for _, n := range live {
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		if pc, lc := count(pinned, n), count(live, n); pc > 0 && pc != lc {
+			out = append(out, fmt.Sprintf("lists %s %q %d times; the pinned build lists it %d", kind, n, lc, pc))
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, kind+" listing is in another order")
 	}
 	return out
 }

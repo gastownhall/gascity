@@ -1091,7 +1091,7 @@ func TestSplitBdVouchStatus(t *testing.T) {
 	if err := os.WriteFile(bdVouchPath(city), vouch, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := splitBdVouchStatus(city); !ok || !strings.Contains(got, "vouched as inventory "+inv) {
+	if got, ok := splitBdVouchStatus(city); !ok || !strings.Contains(got, "vouched as pinned bd "+bdInventoryLabel(inv)) {
 		t.Fatalf("vouched: %q, %t", got, ok)
 	}
 	if err := os.Remove(bdVouchPath(city)); err != nil {
@@ -1102,12 +1102,12 @@ func TestSplitBdVouchStatus(t *testing.T) {
 		ok             bool
 		want           string
 	}{
-		{inv, set, true, "matched inventory " + inv},
+		{inv, set, true, "matched pinned bd " + bdInventoryLabel(inv)},
 		{"", set, false, "matches no pinned inventory"},
 		// N11: a verdict judged against another inventory set says nothing.
 		{inv, "another-set", false, "not checked"},
 	} {
-		saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: tc.set, CheckedAt: time.Now(), bdTrustVerdict: bdTrustVerdict{Inventory: tc.inventory, Diffs: []string{"a diff"}}}}})
+		saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: tc.set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: bdTrustVerdict{Inventory: tc.inventory, Diffs: []string{"a diff"}}}}})
 		if got, ok := splitBdVouchStatus(city); ok != tc.ok || !strings.Contains(got, tc.want) {
 			t.Errorf("cached %q: %q, %t", tc.inventory, got, ok)
 		}

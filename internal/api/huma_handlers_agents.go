@@ -90,7 +90,7 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 	}
 	index := s.latestIndex()
 	started := time.Now()
-	bucket := responseCacheTimeBucket(started)
+	bucket := responseCacheTimeBucket(s.responseCacheNow())
 
 	cfg := s.state.Config()
 	sp := s.state.SessionProvider()
@@ -151,7 +151,7 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 	runtimeSessions := s.newAgentSessionResolver(ctx, cfg, cityName)
 
 	pools := newRequestSessionListing(sp)
-	activeWork := newActiveWorkLookup(ctx)
+	activeWork := s.newActiveWorkLookup(ctx)
 	var agents []agentResponse
 	var partialErrors []string
 	for _, a := range cfg.Agents {

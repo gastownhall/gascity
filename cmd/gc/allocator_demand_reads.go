@@ -25,7 +25,9 @@ import (
 // allocator can run the same collectors, with every partial rule they carry,
 // and get parity with legacy by construction.
 //
-// legacyDemandReads is today's calls, unchanged: a nil reads is legacy.
+// legacyDemandReads is today's calls, unchanged: a nil reads is legacy. A
+// controller's passes give it the city's live-read backoff, which skips a live
+// read of a store that just failed it (demand_live_backoff.go).
 // v2DemandReads does no remote I/O. An exact leg (its CachingStore's backing
 // declares beads.CachedReadExact) is read through its cache, which refreshes
 // dirty rows and falls back to the local backing when it cannot serve; any
@@ -87,18 +89,35 @@ func newReadyDemandCacheWithReads(reads demandReads) *readyDemandCache {
 }
 
 // legacyDemandReads is the legacy reconciler's demand reads, call for call.
-type legacyDemandReads struct{}
+// The zero value is today's calls. With backoff set (a controller's passes,
+// controllerDemandReads and the external-reads lane), RawOpen and ReadyAll
+// skip a store whose same live read just failed, patrol being the backoff's
+// first window (demandLiveBackoff).
+type legacyDemandReads struct {
+	backoff *demandLiveBackoff
+	patrol  time.Duration
+}
 
-func (legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
-	return listOpenForControllerDemandLive(store)
+func (r legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
+	read := func() ([]beads.Bead, error) { return listOpenForControllerDemandLive(store) }
+	if r.backoff == nil {
+		return read()
+	}
+	return r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadOpen, r.patrol, read)
 }
 
 func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
 	return listBothTiersForControllerDemand(store, query)
 }
 
-func (legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+func (r legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
+	read := func() ([]beads.Bead, error) {
+		return beads.HandlesFor(store).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	}
+	if r.backoff == nil {
+		return read()
+	}
+	return r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadReady, r.patrol, read)
 }
 
 func (legacyDemandReads) CachedReady(store beads.Store) ([]beads.Bead, error) {

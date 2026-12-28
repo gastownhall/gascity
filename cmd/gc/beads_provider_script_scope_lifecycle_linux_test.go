@@ -817,6 +817,81 @@ func TestGcBeadsBdProviderOwnedRealInitIgnoresAncestorBeadsWorkspace(t *testing.
 	}
 }
 
+// A city (or rig) created inside a clone whose git origin already carries Dolt
+// history (refs/dolt/data, which `bd dolt push` writes to a git remote) must
+// still get a fresh store of its own: gc's stores never adopt a remote derived
+// from origin. Given no remote, bd 1.5 derives one from origin; it then refuses
+// a direct init without consent and, on the proxied route, wires origin as the
+// store's Dolt remote, unless the init carries BD_NO_REMOTE_ADOPT
+// (gastownhall/beads#8353). bd 1.4.x init has no opt-out at all (it ignores the
+// variable and adopts as before), so this needs bd 1.5 or later.
+func TestGcBeadsBdProviderOwnedRealInitDoesNotAdoptOriginDoltHistory(t *testing.T) {
+	bdPath := waitTestRealBDPath(t)
+	if _, err := exec.LookPath("dolt"); err != nil {
+		t.Skip("dolt not installed")
+	}
+	line, err := readBDVersionLine(bdPath)
+	if err != nil {
+		t.Fatalf("read bd version: %v", err)
+	}
+	if v := classifyVersionLineInRange(line, "1.5.0", ""); !v.Parsed || v.BelowMin {
+		t.Skipf("bd %q predates bd init's origin-adoption gate (beads 1.5); bd 1.4.x init has no opt-out", line)
+	}
+	// origin carries refs/dolt/data: what bd's probe looks for.
+	seed, _ := testutil.InitGitRepo(t)
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	testutil.RunGit(t, filepath.Dir(origin), "init", "-q", "--bare", origin)
+	testutil.RunGit(t, seed, "push", "-q", origin, "HEAD:refs/heads/main", "HEAD:refs/dolt/data")
+	for _, transport := range []string{"direct", "proxied"} {
+		t.Run(transport, func(t *testing.T) {
+			parent := t.TempDir()
+			testutil.RunGit(t, parent, "init", "-q")
+			testutil.RunGit(t, parent, "remote", "add", "origin", origin)
+			home := filepath.Join(t.TempDir(), "home")
+			if err := os.MkdirAll(home, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := testutil.SeedDoltGlobalConfig(home); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(parent, "city")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := sanitizedBaseEnv(append([]string{"HOME=" + home, "DOLT_ROOT_PATH=" + home, "GC_CITY_PATH=" + dir, "BEADS_DIR=" + filepath.Join(dir, ".beads"), "BD_BIN=" + bdPath, "GC_BEADS_PROVIDER_OWNED=1", "GC_BEADS_TRANSPORT=" + transport, "GC_BEADS_TARGET=local", "GC_BEADS_PROXIED_IDLE_TIMEOUT=0"}, testutil.UnroutableHTTPSProxyEnv()...)...)
+			t.Cleanup(func() {
+				_, _ = runProviderOwnedScriptOp(t, env, "stop")
+				if leaked := providerOwnedDoltPIDsUnderRoot(t, dir); len(leaked) != 0 {
+					if errs := reapDoltLeakPIDs(leaked); len(errs) != 0 {
+						t.Errorf("reap processes under %s: %v", dir, errs)
+					}
+				}
+			})
+			if out, err := runProviderOwnedScriptOp(t, env, "init", dir, "hq", "hq"); err != nil {
+				t.Fatalf("gc-beads-bd init in a clone whose origin has Dolt history: %v\n%s", err, out)
+			}
+			meta, ok, err := contract.LoadMetadataState(fsys.OSFS{}, filepath.Join(dir, ".beads", "metadata.json"))
+			if err != nil || !ok || meta.DoltDatabase != "hq" {
+				t.Fatalf("scope metadata after init: %+v ok=%v err=%v, want dolt_database hq", meta, ok, err)
+			}
+			// Nothing the store persisted names origin: no sync.remote, and no
+			// Dolt remote wired to it.
+			stores, _ := filepath.Glob(filepath.Join(dir, ".beads", "dolt", "*", ".dolt", "repo_state.json"))
+			if len(stores) == 0 {
+				t.Fatalf("no Dolt database under %s after init", filepath.Join(dir, ".beads", "dolt"))
+			}
+			for _, path := range append(stores, filepath.Join(dir, ".beads", "config.yaml"), filepath.Join(dir, ".beads", "metadata.json")) {
+				if data, err := os.ReadFile(path); err == nil && bytes.Contains(data, []byte(origin)) {
+					t.Errorf("%s names git origin %s, so the store adopted it:\n%s", path, origin, data)
+				}
+			}
+			if out, err := runProviderOwnedScriptOp(t, env, "health"); err != nil {
+				t.Fatalf("gc-beads-bd health after init: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
 // providerOwnedDoltPIDsUnderRoot lists live bd proxy / Dolt server processes
 // whose command line names root. It reads /proc directly so this file keeps a
 // single subprocess call site (see runProviderOwnedScriptOp).

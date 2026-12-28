@@ -2481,9 +2481,9 @@ func TestCloseConvoyWithReasonBdStoreForwardsReasonWithoutShow(t *testing.T) {
 			return nil, fmt.Errorf("unexpected bd show before convoy close")
 		}
 		switch strings.Join(args, " ") {
-		case "update --json " + id + " --set-metadata close_reason=" + convoyAutocloseReason:
+		case "update --json --set-metadata close_reason=" + convoyAutocloseReason + " -- " + id:
 			return []byte(`[{"id":"bd-x","title":"batch","status":"open","issue_type":"convoy","created_at":"2025-01-15T10:30:00Z"}]`), nil
-		case "close --force --json --reason " + convoyAutocloseReason + " " + id:
+		case "close --force --json --reason " + convoyAutocloseReason + " -- " + id:
 			closeArgs = append([]string(nil), args...)
 			return []byte(`[{"id":"bd-x","title":"batch","status":"closed","issue_type":"convoy","created_at":"2025-01-15T10:30:00Z"}]`), nil
 		default:
@@ -2496,7 +2496,7 @@ func TestCloseConvoyWithReasonBdStoreForwardsReasonWithoutShow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"close", "--force", "--json", "--reason", convoyAutocloseReason, id}
+	want := []string{"close", "--force", "--json", "--reason", convoyAutocloseReason, "--", id}
 	if got := fmt.Sprint(closeArgs); got != fmt.Sprint(want) {
 		t.Fatalf("close args = %v, want %v", closeArgs, want)
 	}

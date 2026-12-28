@@ -28,8 +28,17 @@ import (
 // on a backend that cannot record it fails the open, closing the store, rather
 // than returning a handle whose writes would silently go unrecorded.
 func openNativeDoltStorage(ctx context.Context, beadsDir string) (beadslib.Storage, error) {
+	return openNativeDoltStorageWithJournalLookup(ctx, beadsDir, nativeEventsJournalEnabledFor)
+}
+
+// openNativeDoltStorageWithJournalLookup is openNativeDoltStorage with the
+// events-journal activation read through journalEnabled: the bare
+// nativeEventsJournalEnabledFor inside a projection window, and
+// ambientEventsJournalEnabledFor for an open that runs outside one
+// (openLibraryExtensionStorage).
+func openNativeDoltStorageWithJournalLookup(ctx context.Context, beadsDir string, journalEnabled func(beadsDir string) bool) (beadslib.Storage, error) {
 	storage, err := nativeDoltOpenBestAvailable(ctx, beadsDir)
-	if err != nil || storage == nil || !nativeEventsJournalEnabledFor(beadsDir) {
+	if err != nil || storage == nil || !journalEnabled(beadsDir) {
 		return storage, err
 	}
 	configurer, ok := storage.(interface{ SetEventsJournalEnabled(bool) })

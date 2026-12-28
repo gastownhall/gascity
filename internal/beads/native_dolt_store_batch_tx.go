@@ -97,6 +97,13 @@ func (s *NativeDoltStore) runTxAsBatch(ctx context.Context, storage beadslib.Sto
 	if len(recorder.items) == 0 {
 		return nil
 	}
+	// Whether this Tx was promised atomic is decided now, before any refusal
+	// can latch: a caller that read AtomicTx() == true before calling Tx must
+	// never have its writes replayed one at a time.
+	promisedAtomic := s.AtomicTx()
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return s.applyTxItemsOneAtATime(ctx, storage, commitMsg, recorder.items)
+	}
 	if len(recorder.items) > issueops.MaxApplyBatchItems {
 		return errBatchTxTooLarge
 	}
@@ -108,7 +115,82 @@ func (s *NativeDoltStore) runTxAsBatch(ctx context.Context, storage beadslib.Sto
 		// commit message, so this is where a gc-authored label survives.
 		Provenance: commitMsg,
 	}); err != nil {
+		latched := s.noteCapabilityAbsent(nativeCapBatchApply, "Store.Tx writes applied one at a time (not atomic)", err)
+		// A batch of more than the server's small-batch cap is refused naming
+		// issues.batchApplyLarge by a server that serves batch apply only up
+		// to that cap. That refusal is about this request's size, so it latches
+		// nothing; it is answered exactly like a batch-apply refusal.
+		large := nativeCapabilityAbsent(nativeCapBatchApplyLarge, err)
+		if latched || large {
+			// Every such refusal comes from the client before it dials, so
+			// nothing was written. A Tx promised atomic fails rather than
+			// being replayed; one that was not is replayed one write at a
+			// time, which is what its caller was told to expect.
+			if promisedAtomic {
+				return fmt.Errorf("beads tx %q: %w: %w", commitMsg, ErrTxNotAtomic, err)
+			}
+			return s.applyTxItemsOneAtATime(ctx, storage, commitMsg, recorder.items)
+		}
 		return fmt.Errorf("beads tx %q: %w", commitMsg, err)
+	}
+	s.noteBatchApplyServed()
+	return nil
+}
+
+// ErrTxNotAtomic reports a Store.Tx that was promised atomic (AtomicTx was
+// true when it was called) on a backend that turned out not to serve the
+// batch apply it needs. Nothing was written: the refusal comes from the client
+// before it dials. After a refusal of issues.batchApply itself, AtomicTx is
+// false from then on, so the caller's retry takes its non-atomic route. A
+// refusal of issues.batchApplyLarge (a Tx over the server's small-batch cap)
+// latches nothing and AtomicTx stays true, so retrying the same Tx fails the
+// same way: such a Tx must be split by its caller.
+var ErrTxNotAtomic = errors.New("beads tx: the store cannot apply this transaction atomically")
+
+// applyTxItemsOneAtATime is the Store.Tx route for a served backend that has
+// neither a transaction nor the batch applier (issues.batchApply not
+// advertised). It replays the recorded writes in order through the plain
+// lifecycle doors, which is what BdStore.Tx does against the same server, so
+// it is the route a native_transport = "off" store would have taken.
+//
+// It is NOT atomic, and says so: AtomicTx reports false once this route is
+// latched, and a failure part-way returns how many writes landed. An update
+// item's ForceAssigneeTransfer waiver cannot ride the plain door (the http
+// client refuses it there), so the server's own assignee guard applies, as it
+// does to `bd update --assignee`. A close keeps Force, which the close door
+// does carry.
+func (s *NativeDoltStore) applyTxItemsOneAtATime(ctx context.Context, storage beadslib.Storage, commitMsg string, items []issueops.ApplyItem) error {
+	lifecycle, err := storage.IssueLifecycle()
+	if err != nil {
+		return fmt.Errorf("beads tx %q: %w", commitMsg, err)
+	}
+	for i, item := range items {
+		var id string
+		switch item.Kind {
+		case issueops.ItemUpdate:
+			id = item.Update.Target.ID
+			_, err = lifecycle.Update(ctx, issueops.UpdateRequest{
+				Actor:   s.actor,
+				IssueID: id,
+				Patch:   item.Update.Patch,
+			})
+		case issueops.ItemClose:
+			id = item.Close.Target.ID
+			_, err = lifecycle.Close(ctx, issueops.CloseRequest{
+				Actor:   s.actor,
+				IssueID: id,
+				Reason:  item.Close.Reason,
+				Force:   item.Close.Force,
+			})
+		default:
+			// nativeBatchTx records only updates and closes; anything else is a
+			// recorder change this replay has not been taught.
+			err = fmt.Errorf("%w: item kind %q has no one-at-a-time replay", errBatchTxUnrecordable, item.Kind)
+		}
+		if err != nil {
+			return fmt.Errorf("beads tx %q: applied %d of %d writes one at a time (the server does not serve %s): %w",
+				commitMsg, i, len(items), nativeCapBatchApply, nativeStoreError(id, err))
+		}
 	}
 	return nil
 }

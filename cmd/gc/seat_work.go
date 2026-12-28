@@ -32,6 +32,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // seatWorkStatuses are the statuses a seat's work can hold: what a SeatWork reads.
@@ -57,9 +58,16 @@ type SeatWork struct {
 }
 
 type seatWorkLeg struct {
+	ref        storeref.StoreRef
 	store      beads.Store
-	errs       map[string]error // by status: a list that failed leaves that status unknown on the leg
+	onError    storeref.ErrPolicy // the plan's
+	errs       map[string]error   // by status: a list that failed leaves that status unknown on the leg
 	byAssignee map[string][]beads.Bead
+}
+
+// unanswered is l as a leg whose read failed with err.
+func (l seatWorkLeg) unanswered(err error) unreadLeg {
+	return unreadLeg{LegError: storeref.LegError{Ref: l.ref, Err: err}, onError: l.onError}
 }
 
 // unread is why the leg cannot answer for statuses: a failed list of one of
@@ -70,6 +78,12 @@ func (l seatWorkLeg) unread(statuses []string) error {
 		err = errors.Join(err, l.errs[s])
 	}
 	return err
+}
+
+// unreadLeg is a leg that did not answer a question about a seat's work.
+type unreadLeg struct {
+	storeref.LegError
+	onError storeref.ErrPolicy // what the plan makes of that
 }
 
 // seatWorkQuery is one question about a seat's work: beads in one of statuses,
@@ -146,7 +160,7 @@ type seatWorkList struct {
 // load lists every leg once, concurrently: one live list per status (per
 // identity on a seat's read), both tiers.
 func (sw *SeatWork) load() {
-	sw.legs.each(func(s beads.Store) { sw.read = append(sw.read, seatWorkLeg{store: s}) })
+	sw.read = sw.legs.seatWorkLegs()
 	var lists []seatWorkList
 	for i := range sw.read {
 		sw.read[i].byAssignee = make(map[string][]beads.Bead)
@@ -195,6 +209,12 @@ func (sw *SeatWork) match(q seatWorkQuery, first bool) ([]seatWorkHit, error) {
 	return sw.find(q, first, sw != nil && sw.ids == nil)
 }
 
+// matchLegs is match, every hit, with the legs that did not answer apart from the
+// error, for a question that decides leg by leg what that means.
+func (sw *SeatWork) matchLegs(q seatWorkQuery) ([]seatWorkHit, []unreadLeg, error) {
+	return sw.search(q, false, sw != nil && sw.ids == nil)
+}
+
 // snapshot is match on the rows as read, without the live re-read. It serves
 // answers that are safe on a stale row: a started-work hit only keeps a seat,
 // and a release is fenced on the row's status and assignee at the write.
@@ -216,15 +236,24 @@ func (sw *SeatWork) stores(q seatWorkQuery) ([]beads.Store, error) {
 	return out, err
 }
 
+// find is search with the legs that did not answer in the error.
 func (sw *SeatWork) find(q seatWorkQuery, first, recheck bool) ([]seatWorkHit, error) {
+	hits, unread, err := sw.search(q, first, recheck)
+	for _, leg := range unread {
+		err = errors.Join(err, leg.LegError)
+	}
+	return hits, err
+}
+
+func (sw *SeatWork) search(q seatWorkQuery, first, recheck bool) ([]seatWorkHit, []unreadLeg, error) {
 	if err := sw.Legs().unusable(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// A refusing question gates ending a live runtime, which a snapshot "no
 	// work" never authorizes: on the tick's read every form of it (match,
 	// snapshot, stores) is answered by a live read of the seat.
 	if q.scope.refuses() && sw.ids == nil {
-		return sw.fresh(q.scope).find(q, first, false)
+		return sw.fresh(q.scope).search(q, first, false)
 	}
 	sw.once.Do(sw.load)
 	ids := make(map[string]bool)
@@ -246,9 +275,10 @@ func (sw *SeatWork) find(q seatWorkQuery, first, recheck bool) ([]seatWorkHit, e
 		statuses[s] = true
 	}
 	var hits []seatWorkHit
+	var unread []unreadLeg
 	for _, leg := range sw.read {
 		if err := leg.unread(q.statuses); err != nil {
-			unknown = errors.Join(unknown, err)
+			unread = append(unread, leg.unanswered(err))
 			continue
 		}
 		seen := make(map[string]bool)
@@ -264,28 +294,28 @@ func (sw *SeatWork) find(q seatWorkQuery, first, recheck bool) ([]seatWorkHit, e
 						continue
 					}
 					if err != nil {
-						unknown = errors.Join(unknown, err)
+						unread = append(unread, leg.unanswered(err))
 						continue
 					}
 					row = live
 				}
 				ok, err := q.accepts(leg.store, row, ids, statuses)
 				if err != nil {
-					return hits, err
+					return hits, nil, err
 				}
 				if !ok {
 					continue
 				}
 				hits = append(hits, seatWorkHit{store: leg.store, bead: row})
 				if first {
-					return hits, nil
+					return hits, nil, nil
 				}
 			}
 		}
 	}
 	// Only reached without a first hit: in the all-hits form an unreadable leg
 	// still means the answer is incomplete.
-	return hits, unknown
+	return hits, unread, unknown
 }
 
 func (q seatWorkQuery) accepts(store beads.Store, b beads.Bead, ids, statuses map[string]bool) (bool, error) {

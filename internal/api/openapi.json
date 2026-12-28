@@ -5058,6 +5058,27 @@
         ],
         "type": "object"
       },
+      "LegNotice": {
+        "additionalProperties": false,
+        "properties": {
+          "leg": {
+            "description": "The store, by the label a failure of it is reported with: city, rig \u003cname\u003e or graph.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.",
+            "enum": [
+              "metadata_filter_unsupported"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "leg",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ListBodyAgentPatch": {
         "additionalProperties": false,
         "properties": {
@@ -5578,7 +5599,7 @@
         "additionalProperties": false,
         "properties": {
           "active_work_errors": {
-            "description": "Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread.",
+            "description": "Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget, or the store left unread because its last live read failed and its backoff (2s, doubling per consecutive failure to 30s) has not ended. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread; a partial result still answers the sessions its decoded rows hold.",
             "items": {
               "type": "string"
             },
@@ -33459,6 +33480,16 @@
               "array",
               "null"
             ]
+          },
+          "notices": {
+            "description": "Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each.",
+            "items": {
+              "$ref": "#/components/schemas/LegNotice"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -40588,6 +40619,16 @@
             "name": "since",
             "schema": {
               "description": "Filter events since duration ago (Go duration string, e.g. 5m).",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only return events with sequence number greater than this value. Omit to include events from the beginning (0 = no filter).",
+            "explode": false,
+            "in": "query",
+            "name": "after_seq",
+            "schema": {
+              "description": "Only return events with sequence number greater than this value. Omit to include events from the beginning (0 = no filter).",
               "type": "string"
             }
           }
@@ -59935,7 +59976,7 @@
     },
     "/v0/city/{cityName}/work/ready": {
       "get": {
-        "description": "Ready work as `gc ready` answers it, read by the controller from the stores it already holds open, over the rigs of the config it has loaded. Every store is read live at request time (never from a read cache), so work that became ready before the request is in the answer. It reads the city store, the serving (non-suspended) rigs and any relocated class binding, merges them first-store-wins in that order, applies the filters, orders and cuts to the limit. Any store that cannot be read fails the whole request with 503 `store-unavailable`; there is no partial answer. A rig added, removed or rebound in the city's config takes effect in the answer at the controller's next config reload. While a config reload or API config write is in progress, or after a failed reload until one succeeds, the request is refused with 503 `service-unavailable`. Either 503 means the caller should read the stores in-process instead.",
+        "description": "Ready work as `gc ready` answers it, read by the controller from the stores it already holds open, over the rigs of the config it has loaded. Every store is read live at request time (never from a read cache), so work that became ready before the request is in the answer. It reads the city store, the serving (non-suspended) rigs and any relocated class binding, merges them first-store-wins in that order, applies the filters, orders and cuts to the limit. Any store that cannot be read fails the whole request with 503 `store-unavailable`; there is no partial answer. The one exception is a store that refuses a metadata-filtered read as unsupported: it is read as empty for that answer and named in `notices`. A rig added, removed or rebound in the city's config takes effect in the answer at the controller's next config reload. While a config reload or API config write is in progress, or after a failed reload until one succeeds, the request is refused with 503 `service-unavailable`. Either 503 means the caller should read the stores in-process instead.",
         "operationId": "get-v0-city-by-city-name-work-ready",
         "parameters": [
           {

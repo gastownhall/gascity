@@ -25,7 +25,15 @@ func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
 	if !initNeedsBdTooling(cityPath) {
 		return nil
 	}
-	return judgeBDVersion(cityBDBinary(cityPath), func(msg string) {
+	warn := func(msg string) {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s\n", cityName, msg) //nolint:errcheck // best-effort stderr
-	})
+	}
+	binary := cityBDBinary(cityPath)
+	if err := judgeBDVersion(binary, warn); err != nil {
+		return err
+	}
+	// A bd inside the range can still be too old to read the credential
+	// method a Beads Cloud scope's section selects (bd_credential_method_range.go).
+	cfg, _ := initSessionSelectionConfig(cityPath)
+	return judgeBDCredentialMethods(cityPath, cfg, binary, warn)
 }
