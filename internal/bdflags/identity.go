@@ -1,6 +1,7 @@
 package bdflags
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -166,13 +167,54 @@ type ProbeAnswer struct {
 	Err  error
 }
 
+// ProbeExit is a ProbeAnswer's Err for a probe bd ran to completion and
+// exited non-zero (an alias or command it does not have): an answer, which
+// fails the identity check, not a failure to run.
+type ProbeExit struct {
+	// Code is bd's exit status.
+	Code int
+	// Line is the first line of what bd printed that says why ("unknown
+	// command "done" for "bd""), "" when it printed none.
+	Line string
+}
+
+func (e ProbeExit) Error() string {
+	if e.Line == "" {
+		return fmt.Sprintf("bd exited %d", e.Code)
+	}
+	return fmt.Sprintf("bd exited %d: %s", e.Code, e.Line)
+}
+
 // IdentityFailure is one path whose help did not identify it.
 type IdentityFailure struct {
-	// Path is the probed spelling ("done", "dep rm", or a walked path).
+	// Kind is which check failed.
+	Kind IdentityKind
+	// Path is the probed spelling ("done", "dep rm", or a walked path); for
+	// a duplicate word, the child path listed under the duplicate.
 	Path string
+	// Word is the duplicated word, for a duplicate.
+	Word string
 	// Detail is one line saying what answered instead.
 	Detail string
 }
+
+// IdentityKind names the identity check an IdentityFailure failed.
+type IdentityKind string
+
+// The identity checks.
+const (
+	// IdentityUsage: a walked path whose help answers as another (I1).
+	IdentityUsage IdentityKind = "usage"
+	// IdentityDuplicate: a walked listing names a word twice.
+	IdentityDuplicate IdentityKind = "duplicate"
+	// IdentityUnproven: an identity-set path neither walked nor probed.
+	IdentityUnproven IdentityKind = "unproven"
+	// IdentityProbe: a probe that was not run, did not answer, or answered
+	// as another (I1).
+	IdentityProbe IdentityKind = "probe"
+	// IdentityRoot: the root's runnable state differs from the pin (I2).
+	IdentityRoot IdentityKind = "root"
+)
 
 func (f IdentityFailure) String() string { return f.Detail }
 
@@ -196,13 +238,18 @@ func (r IdentityResult) OK() bool { return len(r.Failures) == 0 }
 // identity, and for every probe, and I2 for the root, against inv.
 func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []AliasProbe, answers map[string]ProbeAnswer) IdentityResult {
 	var res IdentityResult
-	fail := func(path, format string, a ...any) {
-		res.Failures = append(res.Failures, IdentityFailure{Path: path, Detail: fmt.Sprintf(format, a...)})
+	fail := func(kind IdentityKind, path, format string, a ...any) {
+		res.Failures = append(res.Failures, IdentityFailure{Kind: kind, Path: path, Detail: fmt.Sprintf(format, a...)})
+	}
+	failDup := func(w, child, format string, a ...any) {
+		fail(IdentityDuplicate, child, format, a...)
+		res.Failures[len(res.Failures)-1].Word = w
 	}
 	paths := slices.Sorted(mapsKeys(live))
 	for _, p := range paths {
 		res.Paths++
 		if f, bad := identityFailure(p, p, live[p]); bad {
+			f.Kind = IdentityUsage
 			res.Failures = append(res.Failures, f)
 		}
 	}
@@ -214,9 +261,9 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 			for _, w := range words {
 				if prev, dup := seen[w]; dup {
 					if prev == child {
-						fail(child, "%q is listed twice under %q: bd runs whichever was registered first", w, orRoot(p))
+						failDup(w, child, "%q is listed twice under %q: bd runs whichever was registered first", w, orRoot(p))
 					} else {
-						fail(child, "%q names both %q and %q under %q: bd runs whichever was registered first", w, prev, child, orRoot(p))
+						failDup(w, child, "%q names both %q and %q under %q: bd runs whichever was registered first", w, prev, child, orRoot(p))
 					}
 					continue
 				}
@@ -232,7 +279,7 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 	}
 	for _, p := range identity {
 		if _, walked := live[p]; !walked && !probed[p] && inv.Command(p) != nil {
-			fail(p, "%q was neither walked nor probed, so its identity is unproven (bd does not parse its flags in a pinned inventory, or it is missing)", p)
+			fail(IdentityUnproven, p, "%q was neither walked nor probed, so its identity is unproven (bd does not parse its flags in a pinned inventory, or it is missing)", p)
 		}
 	}
 	for _, pr := range probes {
@@ -240,15 +287,20 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 		a, ok := answers[pr.Path]
 		switch {
 		case !ok:
-			fail(pr.Path, "%q (for %q) was not probed", pr.Path, pr.Canonical)
+			fail(IdentityProbe, pr.Path, "%q (for %q) was not probed", pr.Path, pr.Canonical)
 		case a.Err != nil:
-			fail(pr.Path, "%q (for %q) did not answer --help: %v", pr.Path, pr.Canonical, a.Err)
+			if exit := (ProbeExit{}); errors.As(a.Err, &exit) {
+				fail(IdentityProbe, pr.Path, "%q did not answer --help (%v)", pr.Path, exit)
+				break
+			}
+			fail(IdentityProbe, pr.Path, "%q (for %q) did not answer --help: %v", pr.Path, pr.Canonical, a.Err)
 		default:
 			if f, bad := identityFailure(pr.Path, pr.Canonical, a.View); bad {
+				f.Kind = IdentityProbe
 				res.Failures = append(res.Failures, f)
 			} else if _, alias := splitParent(pr.Path); pr.Path != pr.Canonical && !slices.Contains(a.View.Aliases, alias) {
 				// The command answering an alias lists that alias.
-				fail(pr.Path, "%q answers as %q but its Aliases line does not list %q", pr.Path, usageName(pr.Canonical), alias)
+				fail(IdentityProbe, pr.Path, "%q answers as %q but its Aliases line does not list %q", pr.Path, usageName(pr.Canonical), alias)
 			}
 		}
 	}
@@ -259,7 +311,7 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 		for _, block := range root.Usage {
 			if gotRun, gotSubs := rootUsageShape(block); gotRun != wantRun || gotSubs != wantSubs {
 				res.RootUsageOK = false
-				fail("", "the root's usage is %q, not %q (runnable %v, pinned %v)", block, pinnedRootUsage(wantRun, wantSubs), gotRun, wantRun)
+				fail(IdentityRoot, "", "the root's usage is %q, not %q (runnable %v, pinned %v)", block, pinnedRootUsage(wantRun, wantSubs), gotRun, wantRun)
 				break
 			}
 		}

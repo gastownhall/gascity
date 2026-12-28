@@ -90,32 +90,57 @@ func (inv *Inventory) HelpTree() HelpTree {
 		if inv.byPath[p].DisableFlagParsing {
 			return
 		}
-		v := HelpView{Aliases: slices.Sorted(slices.Values(c.Aliases))}
-		var subs []*cobra.Command
+		tree[p] = helpViewOf(c)
 		for _, sub := range c.Commands() {
 			if sub.IsAvailableCommand() {
-				v.Subcommands = append(v.Subcommands, sub.Name())
-				subs = append(subs, sub)
+				walk(sub)
 			}
-		}
-		sort.Strings(v.Subcommands)
-		if c.HasAvailableLocalFlags() {
-			v.Flags = normalizeHelpBlock(c.LocalFlags().FlagUsages())
-		}
-		if c.HasAvailableInheritedFlags() {
-			v.GlobalFlags = normalizeHelpBlock(c.InheritedFlags().FlagUsages())
-		}
-		if len(v.Aliases) == 0 {
-			v.Aliases = nil
-		}
-		v.Usage = [][]string{usageLines(c)}
-		tree[p] = v
-		for _, sub := range subs {
-			walk(sub)
 		}
 	}
 	walk(root)
 	helpTreeOnce.Store(inv, tree)
+	return tree
+}
+
+// helpViewOf is what c's --help shows, as HelpTree renders it.
+func helpViewOf(c *cobra.Command) HelpView {
+	v := HelpView{Aliases: slices.Sorted(slices.Values(c.Aliases))}
+	for _, sub := range c.Commands() {
+		if sub.IsAvailableCommand() {
+			v.Subcommands = append(v.Subcommands, sub.Name())
+		}
+	}
+	sort.Strings(v.Subcommands)
+	if c.HasAvailableLocalFlags() {
+		v.Flags = normalizeHelpBlock(c.LocalFlags().FlagUsages())
+	}
+	if c.HasAvailableInheritedFlags() {
+		v.GlobalFlags = normalizeHelpBlock(c.InheritedFlags().FlagUsages())
+	}
+	if len(v.Aliases) == 0 {
+		v.Aliases = nil
+	}
+	v.Usage = [][]string{usageLines(c)}
+	return v
+}
+
+var fullHelpTreeOnce sync.Map // *Inventory → HelpTree
+
+// fullHelpTree is HelpTree with the hidden commands too: what `bd <path>
+// --help` shows for every command bd parses flags for, listed or not (a
+// hidden command still answers its own --help).
+func (inv *Inventory) fullHelpTree() HelpTree {
+	if cached, ok := fullHelpTreeOnce.Load(inv); ok {
+		return cached.(HelpTree)
+	}
+	_, byCmd := inv.buildCobra()
+	tree := HelpTree{}
+	for c, p := range byCmd {
+		if !inv.byPath[p].DisableFlagParsing {
+			tree[p] = helpViewOf(c)
+		}
+	}
+	fullHelpTreeOnce.Store(inv, tree)
 	return tree
 }
 
