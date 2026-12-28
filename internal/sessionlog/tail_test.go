@@ -2,9 +2,11 @@ package sessionlog
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -514,6 +516,97 @@ func TestExtractTailMetaActivity(t *testing.T) {
 				t.Errorf("Activity = %q, want %q", meta.Activity, tt.wantAct)
 			}
 		})
+	}
+}
+
+// tailAttachment sizes the entire record, including the newline writeJSONL adds.
+func tailAttachment(size int) string {
+	const prefix = `{"type":"attachment","attachment":{"type":"invoked_skills","content":"`
+	const suffix = `"}}`
+	return prefix + strings.Repeat("x", size-len(prefix)-len(suffix)-1) + suffix
+}
+
+// Claude Code can append a single attachment larger than the first window
+// after an assistant starts a tool call (#10395).
+func TestExtractTailMetaAfterAttachment(t *testing.T) {
+	const toolUse = `{"type":"assistant","message":{"stop_reason":"tool_use","model":"claude-opus-4-5-20251101","usage":{"input_tokens":10000}}}`
+	wantUsage := ContextUsage{InputTokens: 10000, Percentage: 5, ContextWindow: 200_000}
+	for _, kb := range []int{10, 60, 64, 70, 600} {
+		t.Run(fmt.Sprintf("%dKB", kb), func(t *testing.T) {
+			// At exactly 64KB the window starts on a line boundary but
+			// still omits the assistant entry.
+			path := writeJSONL(t, toolUse, tailAttachment(kb*1024))
+			meta, err := ExtractTailMeta(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta == nil || meta.Activity != "in-turn" || meta.Model != "claude-opus-4-5-20251101" || meta.MalformedTail {
+				t.Fatalf("got %+v, want in-turn with the assistant model and a valid tail", meta)
+			}
+			if meta.ContextUsage == nil || *meta.ContextUsage != wantUsage {
+				t.Errorf("ContextUsage = %+v, want %+v", meta.ContextUsage, wantUsage)
+			}
+		})
+	}
+}
+
+func TestExtractTailMetaWindowGrowth(t *testing.T) {
+	const (
+		toolUse   = `{"type":"assistant","message":{"stop_reason":"tool_use"}}`
+		endTurn   = `{"type":"assistant","message":{"stop_reason":"end_turn"}}`
+		duration  = `{"type":"system","subtype":"turn_duration"}`
+		modelOnly = `{"type":"assistant","message":{"model":"claude-opus-4-5-20251101"}}`
+	)
+	large := tailAttachment(70 * 1024)
+	for _, tt := range []struct {
+		name  string
+		lines []string
+		want  TailMeta
+	}{
+		{"end_turn", []string{endTurn, large}, TailMeta{Activity: "idle"}},
+		{"turn_duration", []string{toolUse, duration, large}, TailMeta{Activity: "idle"}},
+		{"multiple", []string{toolUse, large, large, large}, TailMeta{Activity: "in-turn"}},
+		{"malformed_tail", []string{toolUse, large, `{"type":`}, TailMeta{Activity: "in-turn", MalformedTail: true}},
+		{"model_without_activity", []string{modelOnly, large}, TailMeta{Model: "claude-opus-4-5-20251101"}},
+		{"model_before_activity_found", []string{toolUse, large, modelOnly}, TailMeta{Activity: "in-turn", Model: "claude-opus-4-5-20251101"}},
+		{"stop_at_activity", []string{modelOnly, large, toolUse}, TailMeta{Activity: "in-turn"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			meta, err := ExtractTailMeta(writeJSONL(t, tt.lines...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta == nil || *meta != tt.want {
+				t.Fatalf("got %+v, want %+v", meta, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtractTailMetaScanCap(t *testing.T) {
+	// A full doubling to 128KB would incorrectly recover the tool call in
+	// both files. The cap falls between the first and second window sizes.
+	const maxScanBytes = 96 * 1024
+	const toolUse = `{"type":"assistant","message":{"stop_reason":"tool_use"}}`
+	path := writeJSONL(t, toolUse, tailAttachment(100*1024))
+	meta, err := extractTailMeta(path, maxScanBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta != nil {
+		t.Errorf("got %+v, want nil for a single partial attachment", meta)
+	}
+
+	// The model is outside the first window but inside the cap.
+	path = writeJSONL(t, toolUse, tailAttachment(30*1024),
+		`{"type":"assistant","message":{"model":"claude-opus-4-5-20251101"}}`, tailAttachment(70*1024))
+	meta, err = extractTailMeta(path, maxScanBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := TailMeta{Model: "claude-opus-4-5-20251101"}
+	if meta == nil || *meta != want {
+		t.Errorf("got %+v, want %+v", meta, want)
 	}
 }
 
