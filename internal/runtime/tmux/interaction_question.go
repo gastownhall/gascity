@@ -124,11 +124,6 @@ const (
 )
 
 const (
-	// askUserQuestionFooterWrapRows is how many rows from the pane's bottom
-	// the select footer may span: its own row plus the adjacent rows a
-	// narrow pane wraps it onto, joined to match askUserQuestionFooterRe.
-	askUserQuestionFooterWrapRows = 3
-
 	// questionDialogMaxRows bounds how far above the footer the question
 	// page's header row may sit.
 	questionDialogMaxRows = 60
@@ -236,7 +231,7 @@ func parseQuestionPage(lines []string) *parsedQuestion {
 // puts the footer on adjacent rows, so a blank row ends it.
 func questionFooterRow(block []string) int {
 	top := len(block)
-	for top > 0 && len(block)-top < askUserQuestionFooterWrapRows && strings.TrimSpace(block[top-1]) != "" {
+	for top > 0 && len(block)-top < dialogFooterMaxRows && strings.TrimSpace(block[top-1]) != "" {
 		top--
 	}
 	// Bottom-most candidate first: the footer's own row, then any row it
@@ -246,11 +241,9 @@ func questionFooterRow(block []string) int {
 			return start
 		}
 	}
-	if last := len(block) - 1; last >= 0 {
-		hints := footerHints(block[last])
-		if (slices.Contains(hints, "enter to submit") || slices.Contains(hints, "enter to confirm")) && questionTitleRow(block[:last]) >= 0 {
-			return last
-		}
+	start, hints := paneFooter(block)
+	if (slices.Contains(hints, "enter to submit") || slices.Contains(hints, "enter to confirm")) && questionTitleRow(block[:start]) >= 0 {
+		return start
 	}
 	return -1
 }
@@ -286,7 +279,7 @@ func questionTitleRow(rows []string) int {
 }
 
 // parseUnrecognizedDialog returns the dialog lines end in when neither the
-// question nor the approval parser reads it but its last row is a dialog's
+// question nor the approval parser reads it but it ends in a dialog's
 // footer. Claude Code redraws its dialogs between releases, and a message
 // typed into one answers it, so a dialog gc cannot read is reported as a
 // question answered in the terminal instead of as an idle pane. Dialogs that
@@ -294,11 +287,7 @@ func questionTitleRow(rows []string) int {
 // dismissers (runtime.DismissMidSessionDialogs, runtime.AcceptStartupDialogs),
 // which a refused nudge would not reach.
 func parseUnrecognizedDialog(lines []string) *parsedQuestion {
-	block := trimTrailingBlankRows(lines)
-	if len(block) == 0 {
-		return nil
-	}
-	hints := footerHints(block[len(block)-1])
+	_, hints := paneFooter(trimTrailingBlankRows(lines))
 	if hints == nil || slices.Contains(hints, "enter to confirm") {
 		return nil
 	}
