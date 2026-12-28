@@ -344,7 +344,7 @@ func (p *decidePass) classifyRows() {
 			p.none[k] = reasonUnknownState
 		case isFailedCreateSessionInfo(info):
 			p.none[k] = reasonFailedCreate
-		case notRunning && pendingCreateNeverStartedExpiredAt(info, p.in.Now) && // A10's never-started deadline, no lease (v5 P4, SC A5)
+		case notRunning && pendingCreateNeverStartedExpiredAt(info, p.in.Now, p.cfg) && // A10's never-started deadline, no lease (v5 P4, SC A5)
 			!endpointHolds:
 			p.none[k] = reasonRollbackCandidate
 		case o.Liveness == livenessOccupied:

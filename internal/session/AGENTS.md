@@ -87,7 +87,9 @@ evidence from tests, source, an issue, or a commit.
 
 - Recheck queued explicit wakes before rolling back an expired named session
   create. A wake can arrive without changing the generation or instance token.
-  PreWake consumes the request and records the attempt (SESSION-START-031).
+  Protect it while the named session is configured or configuration is uncertain;
+  a removed named session expires normally. PreWake consumes the request and
+  records the attempt (SESSION-START-031).
 
 - `Store.Tx` groups rollback writes but cannot read, so it does not fence a
   stale creating snapshot against completion. `WithPendingCreateRollback` and

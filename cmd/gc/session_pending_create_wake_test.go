@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 func TestPendingCreateExplicitWake(t *testing.T) {
@@ -82,5 +84,72 @@ func TestPendingCreateExplicitWakeAllocation(t *testing.T) {
 	d := newAllocFixture(t, chatCity("on_demand")).sessions(row).decide()
 	if e := entryOf(t, d, row.ID); e.Desired != desireWake {
 		t.Fatalf("queued wake allocated %s/%s, want wake", e.Desired, e.Reason)
+	}
+}
+
+func TestPendingCreateExplicitWakeOfARemovedSessionExpires(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		removeAgent bool
+	}{
+		{name: "named session removed"},
+		{name: "named session and agent removed", removeAgent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSessionChaosHarness(t, 20261228)
+			h.createSessionIntent()
+			markConfiguredNamedPendingCreate(t, h, map[string]string{
+				"wake_request":      "explicit",
+				"wake_requested_at": h.env.clk.Now().UTC().Format(time.RFC3339),
+			})
+			h.env.cfg.NamedSessions = nil
+			if tc.removeAgent {
+				h.env.cfg.Agents = nil
+			}
+			h.setDesired(false)
+			h.env.clk.Advance(pendingCreateNeverStartedTimeout + time.Minute)
+			h.reconcileTick()
+			if b := h.mustBead(); b.Status != "closed" {
+				t.Fatalf("got %s/%s with claim %q, want closed", b.Status, b.Metadata["state"], b.Metadata["pending_create_claim"])
+			}
+		})
+	}
+}
+
+func TestPendingCreateRemovedWakeAllocation(t *testing.T) {
+	row := chatRow("gc-removed", "1", "state", "start-pending", "configured_named_mode", "on_demand",
+		"pending_create_claim", "true", "pending_create_started_at", ago(30*time.Minute),
+		"wake_request", "explicit", "wake_requested_at", ago(20*time.Minute))
+	cfg := chatCity("on_demand")
+	cfg.NamedSessions = nil
+	d := newAllocFixture(t, cfg).sessions(row).decide()
+	if e := entryOf(t, d, row.ID); e.Reason != reasonRollbackCandidate {
+		t.Fatalf("removed queued wake allocated %s/%s, want rollback candidate", e.Desired, e.Reason)
+	}
+	v := txView{It: intent{Kind: intentRollback}, World: &World{Env: &reconcileEnv{Cfg: cfg}}, Row: sessionInfoFromBead(row), RT: &txRuntime{Class: rtAbsent}, Now: allocNow, prev: teardown{}}
+	if step := rollbackClose(v); step.Refuse != "" || step.Terminal == nil {
+		t.Fatalf("rollback removed session = %+v, want terminal close", step)
+	}
+}
+
+// A missing configuration or an unresolved backing agent is not evidence of removal.
+func TestPendingCreateWakeConfigUncertain(t *testing.T) {
+	row := chatRow("gc-queued", "1", "state", "start-pending", "pending_create_claim", "true", "pending_create_started_at", ago(30*time.Minute), "wake_request", "explicit", "wake_requested_at", ago(20*time.Minute))
+	info := sessionInfoFromBead(row)
+	partial := chatCity("on_demand")
+	partial.Agents = nil
+	for _, tc := range []struct {
+		name string
+		cfg  *config.City
+	}{{"unavailable", nil}, {"missing backing agent", partial}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if pendingCreateNeverStartedExpiredAt(info, allocNow, tc.cfg) {
+				t.Fatal("uncertain config expired queued wake")
+			}
+			v := txView{It: intent{Kind: intentRollback}, World: &World{Env: &reconcileEnv{Cfg: tc.cfg}}, Row: info, RT: &txRuntime{Class: rtAbsent}, Now: allocNow, prev: teardown{}}
+			if step := rollbackClose(v); step.Refuse != causeRedecided {
+				t.Fatalf("uncertain config rollback = %+v, want refusal", step)
+			}
+		})
 	}
 }
