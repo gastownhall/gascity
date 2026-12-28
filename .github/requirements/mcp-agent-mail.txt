@@ -201,6 +201,7 @@ anyio==4.14.2 \
     # via
     #   -r .github/requirements/mcp-agent-mail.in
     #   httpx
+    #   litellm
     #   mcp
     #   openai
     #   py-key-value-aio
@@ -1310,15 +1311,15 @@ keyring==25.7.0 \
     --hash=sha256:be4a0b195f149690c166e850609a477c532ddbfbaed96a404d4e43f8d5e2689f \
     --hash=sha256:fe01bd85eb3f8fb3dd0405defdeac9a5b4f6f0439edbb3149577f244a2e8245b
     # via py-key-value-aio
-litellm==1.106.6 \
-    --hash=sha256:42ce43ffb0161c9a844e8b0cd02a8796d0423b11d84fe304bff925378ca55085 \
-    --hash=sha256:8bf6d33b5ca32a5fc6858784b64c82e7f3bfab462d571d7d0def5596c3e1acc3 \
-    --hash=sha256:a2876545a652de5070fa5905849b479cee977680b0616b603a6ab21fd5599524 \
-    --hash=sha256:a51f2a7317ab9cb1ef01a93c619f3c7ff69fe1fe13a59b409d0130748b5d8af9 \
-    --hash=sha256:ac74f9ff9faae1a424dc7be873b80ccf1cea1681a9f4dac03bac068ae3a8d8b0 \
-    --hash=sha256:af0b6f4a3df53194b74188a972f103f41ee5ed86afeefc7d9a1ea40156cc0f2e \
-    --hash=sha256:ec3cae6c87971657c9ae905b6d23aef456e979c8848f22bbc5096a31e1a1da4d \
-    --hash=sha256:f3398d8c21ac9fe851f1788a2d811af7f369fb485d775a25a9b3f517b0b3e88b
+litellm==1.113.7 \
+    --hash=sha256:7d03e04ddfbafdbefea9d2101cc57f8127eb8f53110f4a5def2175bae1767263 \
+    --hash=sha256:8da51ca5257d02aa3e21bd938b98e7802180fc41ac5301f9ccd94108f0049578 \
+    --hash=sha256:98e90498de905c144c8586754a252c45c1cb9c726681f3657b340743a913e90e \
+    --hash=sha256:be01dea63bf293c362c6cd26d78840b11d2e8b2e1ee89234e1050bab28185f5e \
+    --hash=sha256:ca5abfd71b20f55dd34b1ad75a7399774daa587c338c7e4fafd9c360b2c5f6bf \
+    --hash=sha256:cf5ca6c617f05482c40cfa14b5ea4b615fa2acc4a6d1d5253b180f2b53f8a7f2 \
+    --hash=sha256:eaa7e6078e94b9ebfd34c0d865b4b4dada24f7c9668d3bfe130e99f59f947474 \
+    --hash=sha256:f6ecf385b3af33814b45b36fd5c4730059bebd962473c29d31c341e02a378c47
     # via
     #   -r .github/requirements/mcp-agent-mail.in
     #   mcp-agent-mail

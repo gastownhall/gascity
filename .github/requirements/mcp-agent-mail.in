@@ -72,22 +72,20 @@ fsspec>=2026.6.0
 # carry the patched version themselves.
 idna>=3.15
 
-# Security floor: CVE-2026-49468 (CRITICAL, authentication bypass via Host
-# Header Injection) in litellm < 1.84.0. CVE-2026-84377 (MEDIUM) affects
-# litellm < 1.88.6 and each line from 1.89 through 1.96 before its patch
-# release (1.89.7, 1.90.7, 1.91.5, 1.92.2, 1.93.2, 1.94.3, 1.95.1, 1.96.2).
-# The eMudhra intermediate-CA compromise
-# (https://emudhra.we-have-a-problem.com/) is fixed per line in 1.103.8,
-# 1.104.6, 1.105.4 and 1.106.3. GHSA-w4c7-34wj-hqm8 (CRITICAL, unauthenticated
-# file read leaks the master key on an Enterprise-licensed proxy) is fixed per
-# line in 1.103.10, 1.104.8, 1.105.6 and 1.106.5, so the floor is 1.106.5.
-# A bare floor cannot express per-line patches, so any litellm move must land
-# on a patched release. Drop once mcp-agent-mail's transitive constraint carries
-# the patched version itself. Before dropping it, move this note next to the
-# litellm lock-pin row in TestMCPMailImagePinsPatchedPythonDependencies
-# (scripts/container_tool_security_test.go). That exact pin, not this
-# floor, is what makes a re-lock onto an unpatched 1.90-1.96 release fail.
-litellm>=1.106.5
+# Floor: litellm 1.102.0 through 1.111.1 raise ModuleNotFoundError on every
+# cache hit in an install without litellm's proxy extra (orjson, soundfile),
+# because the cache-hit path imports litellm.proxy modules. 1.112.0 is the
+# first fixed release (https://github.com/BerriAI/litellm/issues/42195).
+# mcp-agent-mail catches the error, so with LLM_ENABLED=true a repeated summary
+# silently loses its LLM result; contrib/k8s/Dockerfile.mail checks a cache hit
+# while it builds the image.
+# The floor is also the security floor: it is past every affected line of
+# CVE-2026-49468 (CRITICAL, fixed in 1.84.0), CVE-2026-84377 (MEDIUM, last
+# patched in 1.96.2), the eMudhra intermediate-CA compromise
+# (https://emudhra.we-have-a-problem.com/, 1.106.3) and GHSA-w4c7-34wj-hqm8
+# (CRITICAL, 1.106.5). Drop once mcp-agent-mail's transitive constraint carries
+# a fixed version itself.
+litellm>=1.112.0
 
 # Security floor: CVE-2026-49852 (HIGH, HS256/HS384/HS512 verify accepts an
 # empty/nil HMAC key — cross-language sibling of CVE-2026-45363) in joserfc

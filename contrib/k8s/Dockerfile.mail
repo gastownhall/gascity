@@ -110,6 +110,18 @@ RUN python -m pip install --no-cache-dir --require-hashes \
     -r /tmp/requirements-mcp-agent-mail.txt \
     && rm -f /tmp/requirements-mcp-agent-mail.txt
 
+# mcp_agent_mail caches LLM completions with litellm. A litellm release whose
+# cache-hit path imports packages the lock does not install
+# (https://github.com/BerriAI/litellm/issues/42195) fails every repeated call,
+# and the server hides that error behind its non-LLM summary. Repeat a mocked
+# call here, offline, so such a release fails the image build instead.
+RUN LITELLM_LOCAL_MODEL_COST_MAP=True python -c "\
+import litellm; \
+litellm.enable_cache(); \
+ask = [{'role': 'user', 'content': 'cache check'}]; \
+first, repeat = (litellm.completion(model='gpt-4o-mini', messages=ask, mock_response=text) for text in ('one', 'two')); \
+assert repeat.choices[0].message.content == 'one', 'litellm did not serve the repeated call from its cache'"
+
 EXPOSE 8765
 
 # mcp_agent_mail uses SQLite internally — data dir for persistence.
