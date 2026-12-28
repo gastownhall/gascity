@@ -404,7 +404,7 @@ func TestGcBdCrossScopeByIDRunsBdOnce(t *testing.T) {
 	}{
 		{"city bead read from a rig cwd", true, []string{"show", "demo-abc", "--json"}, []string{"show demo-abc --json"}, "city"},
 		{"rig bead read from the city cwd", false, []string{"show", "fe-abc"}, []string{"show fe-abc"}, `rig "frontend"`},
-		{"city bead write from a rig cwd", true, []string{"update", "demo-abc", "--status", "in_progress"}, []string{"show --json demo-abc", "update demo-abc --status in_progress"}, ""},
+		{"city bead write from a rig cwd", true, []string{"update", "demo-abc", "--status", "in_progress"}, []string{"show --json -- demo-abc", "update demo-abc --status in_progress"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -625,10 +625,10 @@ func TestGcBdReleaseIfCurrentReleasesARigBeadHeldByACitySession(t *testing.T) {
 	}
 	var released bool
 	for _, call := range singleExecBdCalls(t, log) {
-		if strings.HasPrefix(call, "city|update fe-abc") {
+		if strings.HasPrefix(call, "city|update ") && strings.HasSuffix(call, " -- fe-abc") {
 			t.Fatalf("the release ran against the city store: %q", call)
 		}
-		if strings.HasPrefix(call, "rig|update fe-abc --if-assignee demo-wisp-8ft") {
+		if strings.HasPrefix(call, "rig|update --if-assignee demo-wisp-8ft ") && strings.HasSuffix(call, " -- fe-abc") {
 			released = true
 		}
 	}

@@ -44,7 +44,7 @@ func exitErrorWithDetail(t *testing.T, code int, detail string) error {
 }
 
 // releaseVerbRunner records every bd invocation, answers the exact-ID preflight
-// (`bd show --json <id>`) with the bead the caller named, and answers the
+// (`bd show --json -- <id>`) with the bead the caller named, and answers the
 // conditional release verb with reply.
 type releaseVerbRunner struct {
 	mu    sync.Mutex
@@ -91,10 +91,10 @@ func (r *releaseVerbRunner) releaseVerbArgv() [][]string {
 }
 
 func showedID(args []string) (string, bool) {
-	if len(args) != 3 || args[0] != "show" {
+	if len(args) != 4 || args[0] != "show" || args[1] != "--json" || args[2] != "--" {
 		return "", false
 	}
-	return args[2], true
+	return args[3], true
 }
 
 func isReleaseVerb(args []string) bool {
@@ -122,7 +122,7 @@ func TestReleaseIfCurrentPrefersTheNativeVerb(t *testing.T) {
 	if !released {
 		t.Fatal("ReleaseIfCurrent released = false, want true")
 	}
-	want := []string{"bd", "update", "bd-42", "--if-assignee", "worker-1", "--if-status", "in_progress", "--status", "open", "--assignee", ""}
+	want := []string{"bd", "update", "--if-assignee", "worker-1", "--if-status", "in_progress", "--status", "open", "--assignee", "", "--", "bd-42"}
 	calls := runner.releaseVerbArgv()
 	if len(calls) != 1 {
 		t.Fatalf("calls = %v, want exactly one", calls)

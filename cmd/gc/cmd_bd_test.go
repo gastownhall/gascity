@@ -3068,7 +3068,7 @@ prefix = "fe"
 	if err != nil {
 		t.Fatalf("read argv log: %v", err)
 	}
-	for _, want := range []string{"update fe-abc", "--if-assignee worker-1", "--if-status in_progress", "--status open"} {
+	for _, want := range []string{"update --if-assignee worker-1", "--if-status in_progress", "--status open", "-- fe-abc"} {
 		if !strings.Contains(string(argv), want) {
 			t.Errorf("bd argv %q does not contain %q", string(argv), want)
 		}
