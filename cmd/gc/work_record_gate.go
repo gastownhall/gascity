@@ -182,6 +182,9 @@ func cityRigsLoader(cityPath string) func() []config.Rig {
 // stamps metadata and closes in one call). Ambiguous or
 // ID-less invocations report not-a-close so the gate stays out of the way.
 func workRecordCloseTargets(bdArgs []string) ([]string, bool) {
+	// An alias (close's done) or a leading global flag does not hide the
+	// verb (bdGuardArgv).
+	bdArgs = bdGuardArgv(bdArgs, nil)
 	if len(bdArgs) == 0 {
 		return nil, false
 	}
