@@ -34,11 +34,12 @@ SCOPE_NOT_BD=0
 SCOPE_SQL_UNSUPPORTED=0
 
 # core_rig_names prints one configured rig name per line. Suspended rigs are
-# left out: gc does not touch a suspended scope, because any bd read restarts
-# its retired proxy and Dolt, and nothing writes to it while it is suspended,
-# so its maintenance waits for it to resume. Prints nothing and returns 1 when
-# the rig list cannot be read, so the caller can record that the rig scopes
-# were not visited.
+# left out: a run that starts while a rig is suspended does not visit it,
+# because any bd read restarts its retired proxy and Dolt, so its maintenance
+# waits for it to resume. The list is taken once, when the run starts: a rig
+# suspended after that can still be visited by this run until it ends (#10362).
+# Prints nothing and returns 1 when the rig list cannot be read, so the caller
+# can record that the rig scopes were not visited.
 core_rig_names() {
     local raw
     if ! raw=$(cd "$CITY_ABS" && gc rig list --json 2>/dev/null); then
