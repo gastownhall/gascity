@@ -341,7 +341,7 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	// logs in to them and picks defaults (the global -R/--remote selects one
 	// for a command and is refused with the other redirect flags, and a
 	// qualified //NAME/ID operand is refused with it:
-	// bdSplitQualifiedOperandPaths), and
+	// bdQualifiedOperandRefusal), and
 	// `disconnect` undoes `connect`. None of it touches a store gc routes; it
 	// fails closed until vetted. remote login is refused with its own reason,
 	// as auth login is.
@@ -384,19 +384,15 @@ var bdSplitRedirectFlags = map[string]string{
 	"--destroy-token":  "it authorizes destroying a store",
 }
 
-// bdSplitQualifiedOperandPaths are the commands whose operands bd 1.5.0-rc.2
-// reads as qualified //NAME/ID references (beads cmd/bd/qualified.go,
-// planQualified): such an operand sends the command to the named remote NAME,
-// as the global -R/--remote does, and it is refused on a split city wherever
-// it appears among the operands (after --, and under an alias, too). The bdp
-// verbs planQualified also reads are refused outright. planQualified reads
-// only positional operands: a show --id value is a literal local id, and bd
-// itself refuses a // line in delete --from-file.
-var bdSplitQualifiedOperandPaths = map[string]bool{"show": true, "update": true, "close": true, "delete": true}
-
-// bdSplitQualifiedOperandWhy is why a qualified operand is refused, in the
-// words of the redirect flags it stands in for.
-const bdSplitQualifiedOperandWhy = "a qualified //NAME/ID operand names a bd named remote, outside the store gc judged"
+// A qualified //NAME/ID operand (bd 1.5.0-rc.2, beads cmd/bd/qualified.go
+// planQualified) sends the command to the named remote NAME, as the global
+// -R/--remote does. doBd refuses one on every city before this gate runs
+// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommand also
+// refuses a //-prefixed operand in any bead-id position of an allowlisted
+// command (bdSplitIDOperandPaths), after -- and under an alias too: a bead id
+// never starts with //. The bdp verbs planQualified also reads are refused outright
+// here. planQualified reads only positional operands: a show --id value is a
+// literal local id, and bd itself refuses a // line in delete --from-file.
 
 // bdSplitReviewedPathFlags are path-shaped flags that do NOT redirect the
 // store, and why. TestGcBdSplitRefusesEveryRedirectFlag requires every
@@ -615,12 +611,8 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 			return refuse("gc bd %s: refused on this split city: %s is not allowed here (%s). gc forwards only vetted flags for %s (%s). Nothing was written.", label, long, why, label, bdSplitAltRequest)
 		}
 	}
-	if bdSplitQualifiedOperandPaths[path] {
-		for _, operand := range res.Positionals {
-			if strings.HasPrefix(operand, "//") {
-				return refuse("gc bd %s: refused on this split city: the operand %q is not allowed here (%s). Name the bead by its own id; gc bd --rig <rig> picks the scope. Nothing was written.", label, operand, bdSplitQualifiedOperandWhy)
-			}
-		}
+	if bdSplitQualifiedIDOperand(path, res.Positionals) {
+		return refuse("%s", bdQualifiedOperandRefusalMsg)
 	}
 	return bdSplitResolution{path: path, cmd: cmd, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -537,6 +538,25 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// A qualified //NAME/ID operand and the root -R/--remote name another bd
+	// service, and gc bd acts on this city's store only: refuse them on every
+	// city before any guard below reads an id or runs bd
+	// (bd_qualified_operand.go). A bead id never starts with // or -, so the
+	// write-id guard below never reads one that does.
+	if msg, refused := bdOtherServiceRefusal(bdArgs, workStoreClassHolds(cfg) != nil, func() (*bdflags.Inventory, error) {
+		return bdSplitInventoryResolver(cityPath, cfg, target)
+	}); refused {
+		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if ids, ok, _ := bdMutationWriteIDs(bdArgs); ok && slices.ContainsFunc(ids, bdNotABeadID) {
+		fmt.Fprintln(stderr, bdQualifiedOperandRefusalMsg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if _, _, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok && err != nil {
+		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// A `--metadata @file` is read once, here, and every check below and bd
 	// read that private copy (bd_metadata_file_pin.go).
 	bdArgs, unpinMetadata, err := bdPinMetadataFiles(target.ScopeRoot, bdArgs)
@@ -971,6 +991,10 @@ func parseBdReleaseIfCurrentArgs(args []string) (id, expectedAssignee string, ok
 	if len(args) != 3 || invalidBdReleaseIfCurrentArg(args[1]) || invalidBdReleaseIfCurrentArg(args[2]) {
 		return "", "", true, fmt.Errorf("usage: gc bd release-if-current <issue-id> <assignee>")
 	}
+	if bdNotABeadID(args[1]) {
+		// A bead id never starts with // or -: refuse before anything reads it.
+		return "", "", true, errors.New(strings.TrimPrefix(bdQualifiedOperandRefusalMsg, "gc bd: "))
+	}
 	return args[1], args[2], true, nil
 }
 
@@ -1187,6 +1211,11 @@ func extractBdScopeFlags(args []string) (string, string, []string) {
 	var rigName string
 	var rest []string
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			// Everything after -- is bd's: operands, never gc's scope flags.
+			rest = append(rest, args[i:]...)
+			break
+		}
 		switch {
 		case args[i] == "--city" && i+1 < len(args):
 			cityName = args[i+1]
@@ -1363,11 +1392,10 @@ func bdScopeCandidatesAgree(candidates []bdScopeProbe, fallback execStoreTarget)
 // returned rather than printed, so a caller that resolved via a candidate
 // never emits it.
 //
-// Honor -C / --directory passed to bd: if it names a path inside a registered
-// rig, use that rig's store. This lets `gc bd create -C /path/to/packs-rig ...`
-// route to the packs rig even when GC_RIG or cwd point elsewhere. The flag
-// stays in bdArgs so bd itself still sees it and changes directory
-// accordingly.
+// Honor -C / --directory: if it names a path inside a registered rig, use
+// that rig's store. doBd then refuses the flag itself (bdOtherServiceRefusal:
+// gc bd always works on the city's own store; `gc bd --rig <rig>` picks a
+// scope), so this only decides which scope that refusal is reported for.
 //
 // Then honor GC_RIG env (set by the controller on every rig agent). This is a
 // weaker signal than an explicit flag or a bead-prefix hit, but a stronger

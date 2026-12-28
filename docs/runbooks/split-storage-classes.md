@@ -977,7 +977,7 @@ refused, `mol fart` and `protomolecule` included.
 | `serve` | the gc API, which routes writes by class |
 | `create-form`, `edit` | `gc bd create` / `gc bd update` with flags |
 | flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `-R`/`--remote` (bd 1.5's named-service selector, and `dolt push --remote`), `create`/`gate create --repo`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
-| a qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete` (or their aliases), which bd 1.5 sends to its named remote NAME | the bead's own id, with `gc bd --rig <rig>` to pick a scope |
+| a qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete` (or their aliases) or of a `bdp` verb, which bd 1.5 sends to its named remote NAME (refused on every city, not only split ones), and any operand starting with `//` where an allowlisted command reads a bead id; the root `-R`/`--remote` is refused on every city too | the bead's own id, with `gc bd --rig <rig>` to pick a scope |
 
 There is no override flag for these. gc cannot verify a backup's age or a
 merged revision's contents against the split, so these commands stay refused.

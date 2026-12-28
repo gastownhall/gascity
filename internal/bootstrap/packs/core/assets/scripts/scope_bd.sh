@@ -137,8 +137,9 @@ scope_resolve_db() {
 }
 
 # scope_bd_each_chunk <chunk-size> <ids-file> <verb> [flags...] runs
-# `bd <verb> <ids...> [flags...] --json` once per chunk of ids read from
-# <ids-file> (one id per line). bd's multi-id verbs (close, update) report
+# `bd <verb> [flags...] --json -- <ids...>` once per chunk of ids read from
+# <ids-file> (one id per line). The ids follow --, so each is read as a bead
+# id and never as a flag or a gc scope flag; callers pass flags only. bd's multi-id verbs (close, update) report
 # per-id failures on stderr and may still exit 0, so success is counted from
 # the ids bd returns in its --json array, not from the exit status.
 # SCOPE_CHUNK_OK / SCOPE_CHUNK_FAILED count ids bd did / did not apply the
@@ -179,7 +180,7 @@ scope_bd_each_chunk() {
             chunk=()
             return 0
         fi
-        out=$(scope_bd "$verb" "${chunk[@]}" "$@" --json 2>"$err_file") || true
+        out=$(scope_bd "$verb" "$@" --json -- "${chunk[@]}" 2>"$err_file") || true
         applied=$(printf '%s' "$out" | jq -r 'if type == "array" then .[].id // empty elif type == "object" then .id // empty else empty end' 2>/dev/null || true)
         missing=""
         for id in "${chunk[@]}"; do

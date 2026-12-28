@@ -773,6 +773,26 @@ func bdEndpointScope(cityPath string, cfg *config.City, id, fallback string) str
 	return best
 }
 
+// bdGuardReadArgsProblem returns the first positional argument of a judge
+// read that bdIDSelectorUnsafe rejects: any argument not starting with -
+// before --, and every argument after it.
+func bdGuardReadArgsProblem(args []string) (string, bool) {
+	operands := false
+	for _, a := range args {
+		switch {
+		case operands:
+			if bdIDSelectorUnsafe(a) {
+				return a, true
+			}
+		case a == "--":
+			operands = true
+		case !strings.HasPrefix(a, "-") && bdIDSelectorUnsafe(a):
+			return a, true
+		}
+	}
+	return "", false
+}
+
 // bdReadEdgeEndpoints reads edge endpoints across the city's work stores,
 // grouped by the store each id's prefix names, batched where the store can.
 func bdReadEdgeEndpoints(cityPath string, cfg *config.City, scopeRoot string, ids []string) map[string]bdReadResult {
@@ -852,7 +872,14 @@ var bdGuardReadTimeout = 2 * time.Minute
 // doBd runs the command it judges: the scope's bd binary, in the scope root,
 // with the passthrough's environment. It returns bd's stdout. The run is its
 // own process group, killed whole on timeout.
+//
+// A positional argument that bd would not read as a plain local id (one
+// containing / or @, or after -- starting with -) is never passed: the read
+// is refused instead (bdGuardReadArgsProblem).
 func bdGuardRead(cityPath string, cfg *config.City, target execStoreTarget, args []string) ([]byte, error) {
+	if arg, bad := bdGuardReadArgsProblem(args); bad {
+		return nil, fmt.Errorf("gc bd: refused to read %q as a bead id: it is not a plain local id", arg)
+	}
 	bdPath, err := resolveBdBinaryForScope(cityPath, target.ScopeRoot)
 	if err != nil {
 		return nil, err
