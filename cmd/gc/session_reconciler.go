@@ -1704,6 +1704,12 @@ func pendingCreateNeverStartedLeaseExpiredAt(i sessionpkg.Info, now time.Time) b
 	if strings.TrimSpace(i.LastWokeAt) != "" {
 		return false
 	}
+	// A queued wake is durable demand even after the controller loses its
+	// in-memory start deferrals. PreWake consumes it and records last_woke_at.
+	// Keep the lease active for both rollback and orphan cleanup.
+	if pendingCreateRollbackState(i.MetadataState) && sessionpkg.LeaseFromInfo(i).QueuedWake {
+		return false
+	}
 	anchor := pendingCreateLeaseAnchor(i)
 	if anchor.IsZero() {
 		return true

@@ -77,8 +77,12 @@ func armRollback(r *rowFacts) (intent, bool) {
 	case e.Desired == desireNone && e.Reason == reasonRollbackCandidate:
 	case e.Desired == desireDrain && e.Liveness.startCandidate():
 	case e.Liveness == livenessOccupied && r.occupantCorpseInLease():
-		r.after(requeueUntil(r.w.Now, r.pendingCreateLeaseEnd())) // a pass when the lease lapses
-		return intent{Reason: decideRollbackHeld}, true           // the effect would find the occupant gone and the lease holding it (F1)
+		// An unserved wake can outlast the timer. Once it has elapsed,
+		// wait for a change instead of scheduling a pass in the past.
+		if end := r.pendingCreateLeaseEnd(); end.After(r.w.Now) {
+			r.after(requeueUntil(r.w.Now, end))
+		}
+		return intent{Reason: decideRollbackHeld}, true // the effect would find the occupant gone and the lease holding it (F1)
 	case e.Liveness == livenessOccupied:
 		occupant = true
 	case e.Liveness == livenessAlive && compareIdentity(info, r.w.Observed[r.k].Identity) == identityStaleSelf:
