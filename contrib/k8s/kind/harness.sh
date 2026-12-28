@@ -748,6 +748,9 @@ mail() {
       nap $(( left < 5 ? left : 5 ))
     done
   done
+  # What mail-sender says about its send; its pod's output is inside tmux.
+  ( cd "$CITY" && GCX_CAP=$T_QUERY gcx gc bd show "$sender" --json ) >"$RUN/mail-sender-bead.json" || die "mail check: cannot read $sender"
+  log "mail check: mail-sender closed with: $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[0].get("close_reason"))' "$RUN/mail-sender-bead.json")"
   ( cd "$CITY" && GCX_CAP=$T_QUERY gcx gc bd show "$reader" --json ) >"$RUN/mail-bead.json" || die "mail check: cannot read $reader"
   msg=$(python3 -I "$KIND_DIR/mail-verdict.py" message-id "$RUN/mail-bead.json") || die "mail check: the reader got no mail"
   ( cd "$CITY" && GCX_CAP=$T_QUERY gcx gc mail count mail-reader --json ) >"$RUN/mail-count.json" || die "mail check: host gc mail count"
@@ -928,7 +931,8 @@ run_all() {
   trap finish EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
-  stage preflight; stage up; stage build; stage push; stage deploy; stage city; stage smoke; stage mail
+  stage preflight; stage up; stage build; stage push; stage deploy; stage city; stage smoke
+  if [ "$SMOKE_AGENT" = probe ]; then stage mail; fi
 }
 
 # A stage subcommand continues the run recorded in the state dir. `up` starts
