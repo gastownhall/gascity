@@ -11,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/readywork"
+	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
 var _ api.ReadyWorkReader = (*controllerState)(nil)
@@ -129,6 +130,7 @@ func (cs *controllerState) ReadyWork(ctx context.Context, q readywork.Query) ([]
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
+	ctx = readywork.WithLegNotices(ctx, countReadyLegNotice)
 	var rows []readywork.ReadyBead
 	var err error
 	// The refusal outranks an error from the same read: a read taken under a
@@ -146,6 +148,14 @@ func (cs *controllerState) ReadyWork(ctx context.Context, q readywork.Query) ([]
 		return nil, err
 	}
 	return rows, nil
+}
+
+// countReadyLegNotice counts a store a ready-work read answered as empty
+// instead of failing on (readywork.LegNotice) in gc.ready.leg_notices.total, by
+// leg and reason. The read also relays the notice to the CLI, which warns; the
+// counter is how a controller-side operator finds a sparse lane read as empty.
+func countReadyLegNotice(n readywork.LegNotice) {
+	telemetry.RecordReadyLegNotice(context.Background(), n.Leg, n.Reason)
 }
 
 // readyWorkScopedStore binds one leg's store to a request; a variable so a test

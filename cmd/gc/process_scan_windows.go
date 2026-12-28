@@ -65,6 +65,9 @@ func cityRuntimeExecutables(cfg *config.City) []string {
 		if strings.TrimSpace(command) == "" {
 			return
 		}
+		// {{.GCBin}} runs GC_BIN, which is gc or this binary; both are
+		// already in names.
+		command = strings.ReplaceAll(command, "{{.GCBin}}", "gc")
 		programs := runtime.ShellCommandPrograms(command)
 		if len(programs) == 0 {
 			resolved = false

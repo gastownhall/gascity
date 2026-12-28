@@ -6,6 +6,7 @@ go_library(
         "artifact.go",
         "claim_exact.go",
         "cleanup.go",
+        "continuation.go",
         "graph_apply.go",
         "molecule.go",
         "native_step_topology.go",
@@ -60,6 +61,7 @@ go_test(
         "//internal/fsys",
         "//internal/rollout/gate",
         "//internal/testenv",
+        "@com_github_steveyegge_beads//issueops",
     ],
 )
 

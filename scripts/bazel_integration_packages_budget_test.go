@@ -43,7 +43,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/api:api_test":                                    6,
 	"//internal/bdflags:bdflags_test":                            1,
 	"//internal/beads/exec:exec_test":                            1,
-	"//internal/beads:beads_test":                                16,
+	"//internal/beads:beads_test":                                14,
 	"//internal/beads/proxyendpoint:proxyendpoint_test":          1,
 	"//internal/credentialprovider:credentialprovider_test":      1,
 	"//internal/doctor:doctor_test":                              1,

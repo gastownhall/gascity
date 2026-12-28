@@ -1742,6 +1742,9 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 	want := map[reflect.Type][]string{
 		reflect.TypeOf(&beads.NativeDoltStore{}): {
 			"AdvanceSequenceFloor", "AtomicConditionalCloserHandle", "CachedReadExact",
+			// AssignmentGuardedUpdaterHandle over native Dolt answers with the
+			// wrapper, the updater a bare assertion on it finds.
+			"AssignmentGuardedUpdaterHandle",
 			"ConditionalWritesModeSource",
 			"CreateWithStorage", "DepAddWithMetadata",
 			// DepMetadataAbsentByProtocol forwards the engine's declaration, and
@@ -1757,6 +1760,9 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 			"StrandsAbsentTargets",
 		},
 		reflect.TypeOf(&beads.SQLiteStore{}): {
+			// AssignmentGuardedUpdaterHandle over a SQLite binding answers no,
+			// as discovery over the bare engine does.
+			"AssignmentGuardedUpdaterHandle",
 			"ConditionalWritesModeSource", "Count",
 			// CreatedForm over a SQLite binding returns the bead as it is: the
 			// store round-trips every field, as its absence says. And
@@ -1768,11 +1774,23 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 			// beads.ErrExactBatchGetUnsupported, and the caller reads per id:
 			// the path it takes when the wrapper lacks the method.
 			"GetExactBatch",
+			// ListFullScan over a SQLite binding is beads.ListFullScan's
+			// fallback, List itself: the same read, under the same budget, as
+			// a caller without the method takes.
+			"ListFullScan",
 			// ReadyOrdered over a SQLite binding delegates to beads.ReadyOrdered,
 			// which reads a store without the capability whole and reports
 			// ordered=false: the path a caller takes when the wrapper lacks it.
 			"ReadOnly", "ReadyOrdered", "SawRows",
-			"SupportsEphemeralGraphApply", "TransferIfCurrent", "WaitForParentProjection",
+			"SupportsEphemeralGraphApply", "TransferIfCurrent",
+			// UpdateIfAssignment over a SQLite binding is not discovered
+			// (AssignmentGuardedUpdaterHandle), and a direct call answers
+			// beads.ErrConditionalWriteUnsupported with nothing written:
+			// releaseAssignmentFenced takes its revision-fenced tier, the path
+			// it takes when the wrapper lacks the method
+			// (TestGuardedAssignmentStacks_EmitterOverSQLiteAnswersAsItsAbsence).
+			"UpdateIfAssignment",
+			"WaitForParentProjection",
 		},
 	}
 	if len(want) != len(bindingEngineTypes) {

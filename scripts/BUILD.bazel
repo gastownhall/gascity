@@ -64,6 +64,14 @@ sh_test(
 # `gc runtime check` compile in, brings it to 218,018,960. main grew
 # 10,883,680 bytes in the 28 days since 9fdc52d82c, ~394KB/day, so
 # 230,000,000 keeps ~5.5% headroom, about 30 days of that growth.
+#
+# Re-baselined 2026-12-27 for the beads v1.5.0-rc.1 link (#10314). CI measured
+# 231,165,584 bytes for that PR merged onto main, over the 230,000,000 cap that
+# main itself still met. On current main the link adds about 1.2-1.7 MB,
+# mostly beads 1.5's larger HTTP client (internal/httpapi/spec and the
+# httpclient packages), which main links since #10174; against a base from
+# before #10174 it adds only about 330 KB. 244,000,000 keeps the same ~5.5%
+# headroom over the CI measurement.
 sh_test(
     name = "check_native_dependency_surface_test",
     srcs = ["check-native-dependency-surface.sh"],
@@ -75,7 +83,7 @@ sh_test(
         "//:go.sum",
         "//cmd/gc",
     ],
-    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "230000000"},
+    env = {"GC_NATIVE_DEP_MAX_BINARY_BYTES": "244000000"},
 )
 
 go_test(
@@ -95,6 +103,7 @@ go_test(
         "bazel_go_repository_tools_test.go",
         "bazel_hermetic_cc_test.go",
         "bazel_hermetic_tags_test.go",
+        "bazel_ignore_test.go",
         "bazel_integration_packages_budget_test.go",
         "bazel_integration_smoke_test.go",
         "bazel_integration_suite_test.go",
@@ -189,6 +198,7 @@ go_test(
         "residency_halves_agree_test.go",
         "residency_ratchet_test.go",
         "residency_signature_rule_test.go",
+        "review_formulas_source_test.go",
         "runtime_tmux_lane_test.go",
         "runtime_tmux_manifest_test.go",
         "security_scan_allowlist_test.go",

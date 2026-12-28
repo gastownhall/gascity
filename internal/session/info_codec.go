@@ -204,6 +204,7 @@ var infoKeyCodec = []infoKeySpec{
 	{"restart_requested", func(i *Info, v string) { i.RestartRequested = v }},
 	{"session_id_flag", func(i *Info, v string) { i.SessionIDFlag = v }},
 	{"template_overrides", func(i *Info, v string) { i.TemplateOverrides = v }},
+	{WorkPermissionsMetadataKey, func(i *Info, v string) { i.WorkPermissions = v }},
 	{"provider_kind", func(i *Info, v string) { i.ProviderKind = v }},
 	{"builtin_ancestor", func(i *Info, v string) { i.BuiltinAncestor = v }},
 	{"wake_refused_event_at", func(i *Info, v string) { i.WakeRefusedEventAt = v }},

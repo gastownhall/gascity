@@ -907,7 +907,9 @@ func validateUnsetEnvKeys(env map[string]string) error {
 // SURVIVE into later processes, rather than only applying to the command tmux
 // execs first.
 //
-// That is controller-scope credentials, the BEADS_ namespace, and the
+// That is controller-scope credentials, the BEADS_ namespace, bd's ambient
+// remote selectors (processenv.BeadsRemoteSelectorEnvKeys: a BD_REMOTE in the
+// tmux server's global env would redirect a relaunched agent's bd), and the
 // demand-spawn keys. A selected workspace can pin any current or future BEADS_
 // key empty to prevent ambient state from redirecting it, and a warm respawn
 // must retain that choice. Any copy of a demand-spawn key pinned empty
@@ -921,7 +923,7 @@ func validateUnsetEnvKeys(env map[string]string) error {
 func durableWithholdKeys(env map[string]string) []string {
 	var keys []string
 	for _, k := range sessionEnvUnsetKeys(env) {
-		if processenv.IsControllerOnlyEnv(k) || processenv.IsDemandSpawnEnv(k) || strings.HasPrefix(k, "BEADS_") {
+		if processenv.IsControllerOnlyEnv(k) || processenv.IsDemandSpawnEnv(k) || processenv.IsBeadsRemoteSelectorEnv(k) || strings.HasPrefix(k, "BEADS_") {
 			keys = append(keys, k)
 		}
 	}

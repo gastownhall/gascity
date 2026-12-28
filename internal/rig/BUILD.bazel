@@ -45,6 +45,7 @@ go_test(
         "rollback_beads_store_test.go",
         "rollback_provision_test.go",
         "rollback_test.go",
+        "shared_store_test.go",
         "testenv_import_test.go",
     ],
     embed = [":rig"],

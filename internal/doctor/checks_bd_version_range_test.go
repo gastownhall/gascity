@@ -31,6 +31,12 @@ func TestBDVersionRangeCheck(t *testing.T) {
 			wantMessage: "bd 1.4.0-rc.4 (supported)",
 		},
 		{
+			name:        "linked series prerelease in range",
+			report:      BDVersionRangeReport{Raw: "bd version 1.5.0-rc.1", Version: "1.5.0-rc.1", Parsed: true, Supported: true, Series: "1.5"},
+			wantStatus:  StatusOK,
+			wantMessage: "bd 1.5.0-rc.1 (supported)",
+		},
+		{
 			name:        "older series in range",
 			report:      BDVersionRangeReport{Raw: "bd version 1.3.4", Version: "1.3.4", Parsed: true, Supported: true, Series: "1.3"},
 			wantStatus:  StatusOK,
@@ -39,7 +45,7 @@ func TestBDVersionRangeCheck(t *testing.T) {
 		{
 			name: "out of range",
 			report: BDVersionRangeReport{
-				Raw: "bd version 1.5.0", Version: "1.5.0", Parsed: true, Series: "1.5",
+				Raw: "bd version 1.6.0", Version: "1.6.0", Parsed: true, Series: "1.6",
 				Message: "range message", FixHint: "range fix",
 			},
 			wantStatus:  StatusError,
@@ -49,7 +55,7 @@ func TestBDVersionRangeCheck(t *testing.T) {
 		{
 			name: "out of range under the guard override",
 			report: BDVersionRangeReport{
-				Raw: "bd version 1.5.0", Version: "1.5.0", Parsed: true, Series: "1.5",
+				Raw: "bd version 1.6.0", Version: "1.6.0", Parsed: true, Series: "1.6",
 				Message: "range message", FixHint: "range fix", GuardOverride: "GUARD=warn",
 			},
 			wantStatus:  StatusWarning,

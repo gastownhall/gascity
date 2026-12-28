@@ -86,6 +86,9 @@ type recorderInstruments struct {
 
 	// Bead-store write conflicts that reached the end of the retry budget
 	storeWriteConflictTotal metric.Int64Counter
+
+	// Ready-work legs read as empty instead of failing the read
+	readyLegNoticeTotal metric.Int64Counter
 }
 
 var (
@@ -215,6 +218,11 @@ func initInstruments() {
 		// Bead-store write conflicts
 		inst.storeWriteConflictTotal, _ = m.Int64Counter("gc.beads.write_conflicts.total",
 			metric.WithDescription("Total bead-store writes that met a retryable conflict on their final attempt, by operation, conflict class and outcome"),
+		)
+
+		// Ready-work leg notices
+		inst.readyLegNoticeTotal, _ = m.Int64Counter("gc.ready.leg_notices.total",
+			metric.WithDescription("Total ready-work reads that answered a store as empty instead of failing on it, by leg and reason"),
 		)
 	})
 }
@@ -641,6 +649,20 @@ func RecordWriteConflict(ctx context.Context, operation, beadID, class, outcome 
 		attribute.String("bead_id", beadID),
 		attribute.String("class", class),
 		attribute.Int64("attempts", int64(attempts)),
+	)
+}
+
+// RecordReadyLegNotice records a ready-work read that answered one store as
+// empty instead of failing on it: gc.ready.leg_notices.total, labeled with the
+// leg (city, rig <name> or graph) and the reason token
+// (metadata_filter_unsupported). No row, query or error text is recorded.
+func RecordReadyLegNotice(ctx context.Context, leg, reason string) {
+	initInstruments()
+	inst.readyLegNoticeTotal.Add(ctx, 1,
+		metric.WithAttributes(
+			attribute.String("leg", leg),
+			attribute.String("reason", reason),
+		),
 	)
 }
 
