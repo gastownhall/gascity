@@ -1284,6 +1284,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subprocess, and exec runtimes that declare `"locality": "local"`) are
   unchanged.
 
+- **`gc bd` no longer takes bd's store- and workspace-selecting root flags or
+  its connection commands, on every city.** It refuses `-C`/`--directory`,
+  `--db`, `--database`, `--global`, `-R`/`--remote` and bdp's `--scope` in
+  every form (`-C dir`, `-Cdir`, `-C=dir`, `--db=x`, a short-flag cluster such
+  as `-qC dir`, before or after the verb), and the `connect`, `disconnect` and
+  `remote` commands, because the city's configuration manages which store
+  `gc bd` works on and how it connects. A command's own flag of the same name
+  still works, such as the `--remote` of `dolt push`. A script or alias that
+  passed one of these to `gc bd` now fails: drop the flag, pick a rig's store
+  with `gc bd --rig <rig>`, and set where a city's or rig's store lives in the
+  city's configuration (`city.toml`, see the configuration reference).
+
 ### Added
 
 - **gc recognizes a workspace connected to `bd serve` (backend `http`).** A
