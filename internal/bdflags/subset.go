@@ -103,6 +103,15 @@ type SubsetFailure struct {
 	Block string `json:"block,omitempty"`
 	// Detail is one line saying what differs.
 	Detail string `json:"detail"`
+	// Kind is, for an identity failure, which identity check failed
+	// (IdentityKind: usage, probe, unproven, duplicate, root), so a reader
+	// can tell the root's runnable state (IdentityRoot) from the rest
+	// without reading Detail.
+	Kind IdentityKind `json:"kind,omitempty"`
+	// Word is, for a duplicate (IdentityDuplicate), the word listed twice
+	// under Path's parent: the pinned path it names there is
+	// pinnedWordPath(parent, Word), even when Path is a new command.
+	Word string `json:"word,omitempty"`
 
 	// unseen marks a failure because the walk has not read a help yet; the
 	// walk's early stop ignores it (SubsetViable).
@@ -259,7 +268,7 @@ func SubsetIdentityFailures(in SubsetInput, id IdentityResult) []SubsetFailure {
 			keep = true
 		}
 		if keep {
-			out = append(out, SubsetFailure{Rule: RuleIdentity, Path: f.Path, Detail: "identity: " + f.Detail})
+			out = append(out, SubsetFailure{Rule: RuleIdentity, Path: f.Path, Kind: f.Kind, Word: f.Word, Detail: "identity: " + f.Detail})
 		}
 	}
 	return out

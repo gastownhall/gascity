@@ -921,3 +921,42 @@ func TestBdSubsetNeverForAnEnterpriseBuild(t *testing.T) {
 		t.Fatalf("an exact match with Enterprise build info = %+v, %v", v, err)
 	}
 }
+
+// TestBdSubsetIdentityFailureRecordsKindAndWord: end to end, a refused
+// later build's recorded identity failures carry their kind (the root's
+// runnable state; a word listed twice) and the duplicated word, and keep
+// them through the cache.
+func TestBdSubsetIdentityFailureRecordsKindAndWord(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate bdMirrorMutation
+		kind   bdflags.IdentityKind
+		path   string
+		word   string
+	}{
+		{"root runnable state", func(root *cobra.Command, _ map[string]*cobra.Command) { root.Run = nil }, bdflags.IdentityRoot, "", ""},
+		{"duplicate name", func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			registerFirst(root, cloneFlagsOf(cmds["show"], "show", false))
+		}, bdflags.IdentityDuplicate, "show", "show"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, f := subsetVerdict(t, tc.mutate, "1.5.3")
+			v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+			if err != nil || v.Source != "cache" || v.Subset == nil {
+				t.Fatalf("cached verdict = %+v, %v", v, err)
+			}
+			found := false
+			for _, fl := range v.Subset.Failures {
+				if fl.Rule == bdflags.RuleIdentity && fl.Kind == tc.kind {
+					found = true
+					if fl.Path != tc.path || fl.Word != tc.word {
+						t.Errorf("failure = %+v; want path %q, word %q", fl, tc.path, tc.word)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("no %s identity failure in %+v", tc.kind, v.Subset.Failures)
+			}
+		})
+	}
+}

@@ -438,3 +438,30 @@ func TestEntriesAgreeRefusesANewDeprecation(t *testing.T) {
 		t.Fatalf("a new deprecation: %q", problem)
 	}
 }
+
+// TestSubsetIdentityFailuresCarryKindAndWord: an identity failure the
+// subset rule keeps records which check failed and, for a duplicate, the
+// word, so a reader needs no Detail text to tell the root's runnable state
+// from the rest or to find the pinned path a duplicated word names.
+func TestSubsetIdentityFailuresCarryKindAndWord(t *testing.T) {
+	pinned := InventoryByName("bd-1.5.0")
+	in := SubsetInput{Inv: pinned, Live: pinned.HelpTree(), Allowlisted: testAllowlist}
+	res := IdentityResult{Failures: []IdentityFailure{
+		{Kind: IdentityRoot, Path: "", Detail: "the root's usage is [\"bd [command]\"]"},
+		{Kind: IdentityDuplicate, Path: "aa-new", Word: "view", Detail: "\"view\" names both"},
+		{Kind: IdentityUsage, Path: "show", Detail: "answers as another"},
+	}}
+	got := SubsetIdentityFailures(in, res)
+	if len(got) != 3 {
+		t.Fatalf("kept %+v", got)
+	}
+	if got[0].Kind != IdentityRoot || got[0].Word != "" {
+		t.Errorf("root failure = %+v", got[0])
+	}
+	if got[1].Kind != IdentityDuplicate || got[1].Word != "view" || pinned.pinnedWordPath("", got[1].Word) != "show" {
+		t.Errorf("duplicate failure = %+v", got[1])
+	}
+	if got[2].Kind != IdentityUsage || got[2].Word != "" {
+		t.Errorf("usage failure = %+v", got[2])
+	}
+}
