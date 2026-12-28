@@ -20,6 +20,7 @@ func TestIsBdIDSelector(t *testing.T) {
 		"rig/agent.name", "a/b", "/x/y", "//work/x", "issues/team-a/bd-42",
 		"x@y", "bd-a3f8e9@3", "bd-a3f8e9@current",
 		"--remote=x", "-Rx", "-R=x", "-bd-42", "--remote=x-1",
+		"--db=/tmp/x", "-C/tmp/x", "-C", "--db", "--global", "--scope=x", "--database=x",
 	} {
 		if IsBdIDSelector(id) {
 			t.Errorf("IsBdIDSelector(%q) = true, want false", id)

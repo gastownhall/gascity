@@ -89,7 +89,7 @@ func TestBdStoreCreate(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd create --json Build a widget -t task`: {
+		`bd create --json --title=Build a widget -t task`: {
 			out: []byte(`{"id":"bd-abc-123","title":"Build a widget","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","owner":""}`),
 		},
 	})

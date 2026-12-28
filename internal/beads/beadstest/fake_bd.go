@@ -184,6 +184,9 @@ func (f *FakeBd) create(flags map[string][]string, positional []string) ([]byte,
 	if len(positional) > 0 {
 		b.Title = positional[0]
 	}
+	if v, ok := lastFlag(flags, "--title"); ok {
+		b.Title = v
+	}
 	if v, ok := lastFlag(flags, "-t", "--type"); ok {
 		b.Type = v
 	}

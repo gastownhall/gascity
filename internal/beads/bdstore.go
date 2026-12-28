@@ -1842,7 +1842,10 @@ func (s *BdStore) CreateWithStorage(b Bead, storage StorageClass) (Bead, error) 
 	if typ == "" {
 		typ = "task"
 	}
-	args := []string{"create", "--json", b.Title, "-t", typ}
+	// The title travels as --title=<title>, never positionally: bd reads a
+	// positional title that starts with '-' as a flag (a bare "-C" would also
+	// take the next argument as its value). Every supported bd takes --title.
+	args := []string{"create", "--json", "--title=" + b.Title, "-t", typ}
 	hasStableID := false
 	if id := strings.TrimSpace(b.ID); id != "" {
 		args = append(args, "--id", id)

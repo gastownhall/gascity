@@ -19,8 +19,12 @@ import (
 var pathOrPinnedSelectors = []string{"rig/agent.name", "a/b", "/x/y", "//work/x", "//x", "x@y"}
 
 // flagShapedSelectors start with "-": a dash-led id not preceded by "--"
-// reaches bd as a flag, not as an id.
-var flagShapedSelectors = []string{"--remote=x", "-Rx", "-R=x"}
+// reaches bd as a flag, not as an id. They take the shapes of bd's root
+// flags, with and without a value, and bare.
+var flagShapedSelectors = []string{
+	"--remote=x", "-Rx", "-R=x",
+	"--db=/tmp/x", "-C/tmp/x", "-C", "--db", "--global", "--scope=x", "--database=x",
+}
 
 // nonIDSelectors is every string BdStore never addresses as a bead id.
 var nonIDSelectors = append(slices.Clone(pathOrPinnedSelectors), flagShapedSelectors...)
@@ -451,5 +455,87 @@ func TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker(t *testing.T) {
 	dash := slices.Index(shows[0], "--")
 	if dash < 0 || !slices.Contains(shows[0][dash+1:], "bd-blocker") || !slices.Contains(shows[0][dash+1:], "-bd-dash") {
 		t.Fatalf("bd show argv = %q, want bd-blocker and -bd-dash after \"--\"", shows[0])
+	}
+}
+
+// A blocks edge to a flag-shaped target is looked up as a literal id after
+// "--", never as a flag, and does not fail Ready.
+func TestBdStoreReadyLooksUpAFlagShapedBlockerAfterDoubleDash(t *testing.T) {
+	var deps []string
+	for _, sel := range flagShapedSelectors {
+		deps = append(deps, fmt.Sprintf(`{"issue_id":"bd-dependent","depends_on_id":%q,"type":"blocks"}`, sel))
+	}
+	readyRows := fmt.Sprintf(`[{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","dependency_count":%d,"dependencies":[%s]}]`,
+		len(deps), strings.Join(deps, ","))
+	var shows [][]string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("unexpected command: %s", name)
+		}
+		switch args[0] {
+		case "ready":
+			return []byte(readyRows), nil
+		case "show":
+			shows = append(shows, append([]string(nil), args...))
+			return []byte(`[]`), nil
+		case "query":
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+	}
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatalf("Ready() = %v; a flag-shaped blocks target must not fail the lookup", err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]", got)
+	}
+	if len(shows) != 1 {
+		t.Fatalf("bd show argv = %q, want exactly one", shows)
+	}
+	dash := slices.Index(shows[0], "--")
+	if dash < 0 {
+		t.Fatalf("bd show argv = %q, want its ids after \"--\"", shows[0])
+	}
+	// One holding '/' ("--db=/tmp/x", "-C/tmp/x") is left out like any '/'
+	// target: bd 1.5 reads it as a BDP path id even after "--".
+	var want []string
+	for _, sel := range flagShapedSelectors {
+		if !strings.Contains(sel, "/") {
+			want = append(want, sel)
+		}
+	}
+	operands := slices.Clone(shows[0][dash+1:])
+	slices.Sort(operands)
+	slices.Sort(want)
+	if !slices.Equal(operands, want) {
+		t.Fatalf("bd show operands = %q, want exactly %q after \"--\"", operands, want)
+	}
+}
+
+// Create passes the title as --title=<title>, so bd keeps a title that looks
+// like a flag literal instead of reading it as one.
+func TestBdStoreCreatePassesAFlagShapedTitleLiterally(t *testing.T) {
+	for _, title := range []string{"-C", "--db=/tmp/x", "--global", "two words here"} {
+		t.Run(title, func(t *testing.T) {
+			rec := newRecordingFakeBd()
+			s := beads.NewBdStore("/fake-bd", rec.run)
+			b, err := s.Create(beads.Bead{Title: title})
+			if err != nil {
+				t.Fatalf("Create(%q): %v", title, err)
+			}
+			if b.Title != title {
+				t.Fatalf("Create(%q) title = %q", title, b.Title)
+			}
+			rec.mu.Lock()
+			argv := rec.argv[0]
+			rec.mu.Unlock()
+			if !slices.Contains(argv, "--title="+title) {
+				t.Fatalf("bd create argv = %q, want --title=%s as one argument", argv, title)
+			}
+			if slices.Contains(argv, title) {
+				t.Fatalf("bd create argv = %q carries the title as its own argument", argv)
+			}
+		})
 	}
 }
