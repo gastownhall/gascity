@@ -246,6 +246,9 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 		default:
 			if f, bad := identityFailure(pr.Path, pr.Canonical, a.View); bad {
 				res.Failures = append(res.Failures, f)
+			} else if _, alias := splitParent(pr.Path); pr.Path != pr.Canonical && !slices.Contains(a.View.Aliases, alias) {
+				// The command answering an alias lists that alias.
+				fail(pr.Path, "%q answers as %q but its Aliases line does not list %q", pr.Path, usageName(pr.Canonical), alias)
 			}
 		}
 	}
@@ -272,12 +275,14 @@ func orRoot(p string) string {
 }
 
 // identityFailure checks that view, the help printed for spelling, answers
-// as canonical: its Usage sections name canonical's path and, when it lists
-// aliases, the Aliases line starts with canonical's own name. The Aliases
-// line comes from cobra's Name(), which a command's DisplayName annotation
-// or a newline in its Use (both of which reshape the usage line) does not
-// change, so a capturing command cannot borrow the captured one's name
-// there.
+// as canonical: every Usage section names canonical's path, and, when the
+// help has an Aliases line, that line's first name is canonical's own name.
+// The first name is cobra's Name(): the command's Use up to its first space.
+// A Use holding a newline reshapes the usage line and can split the Aliases
+// line, so this check alone does not hold for a Use that starts with the
+// canonical name ("close\nx y"). CheckIdentity therefore also requires the
+// help answering an alias probe to list that alias on its Aliases line,
+// which such a split line does not.
 func identityFailure(spelling, canonical string, view HelpView) (IdentityFailure, bool) {
 	want := usageName(canonical)
 	if view.AnswersAs(canonical) {

@@ -764,7 +764,8 @@ How a command gets through:
 - **Every command must answer as itself.** gc credits a `--help` output to
   a command only when every cobra Usage section in it names that command
   (`bd <path>`) and, when it lists aliases, its `Aliases:` line starts with
-  that command's name. This covers every walked command, every child of a
+  that command's name; the help answering an alias must also list that alias.
+  This covers every walked command, every child of a
   command whose subcommands gc forwards, and every pinned alias of a command
   on the way to one `gc bd` forwards. bd 1.5.0-rc.2 has eight such aliases
   (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
@@ -773,17 +774,20 @@ How a command gets through:
   state (`bd [flags]`), since `gc bd` alone runs bd's root. A command whose
   alias another command captured, or that stopped parsing its flags, fails
   this even when every flag block still matches, and the binary is refused.
-  An alias run that fails to run at all (killed at its timeout) is a failed
-  walk, not a refusal.
+  A probe that fails to run (killed at its timeout, or exiting non-zero) is
+  a failed walk, not a refusal.
 - **The walk is isolated and must be conclusive.** gc runs each
   `bd <path> --help` in a scratch directory under `.gc/cache/tmp` that is
-  also bd's `HOME` and `TMPDIR`, with only `PATH` besides, so a caller's
+  also bd's `HOME` and `TMPDIR`, with a fixed `PATH`, a `BEADS_DIR` naming
+  an empty directory, and bd's metrics opt-outs (`BD_DISABLE_METRICS`,
+  `DO_NOT_TRACK`, `BD_DISABLE_EVENT_FLUSH`) and nothing else, so a caller's
   environment (`CLICOLOR_FORCE`, `BD_NAME`, `BEADS_DIR`, `TMPDIR`) cannot
   change what it reads. The walk stops at the first level of the tree that
   no inventory matches, and only ever runs `--help` for a path or alias that
   a pinned inventory has and parses flags for. A build that stopped parsing
-  flags for such a command runs that command with `--help` as its argument;
-  the identity check then refuses the build. On a
+  flags for such a command runs that command with `--help` as its argument.
+  That fails closed: either the identity check refuses the build or, when
+  the run exits non-zero, the walk fails and is retried after a minute. On a
   city whose `.gc` is read-only the cache is read but not written. Each run
   is killed with its process group after 20 seconds, and the whole walk
   after two minutes; stale scratch dirs are removed on the next walk. The

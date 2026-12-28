@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // The in-process fake bd: the walk's runner runs cobra's
@@ -1034,5 +1035,131 @@ func TestBdTrustFormatIsCheckedBesideThePolicy(t *testing.T) {
 	walks := f.calls.Load()
 	if v, err := resolveBdInventory(f.city, other, bdTrustOpts{}); err != nil || v.Source != "walk" || f.calls.Load() == walks {
 		t.Fatalf("a copy over an old-format refusal = %+v, %v; want a walk", v, err)
+	}
+}
+
+// TestBdTrustUseStartingWithTheCanonicalNameFailsIdentity: a hidden root
+// command registered first, with alias done and a Use that starts with
+// "close" followed by a newline, prints a usage line naming bd close and an
+// Aliases line whose first name is close; the newline splits that line, so
+// done is not listed. The visible tree matches exactly. The alias probe's
+// answer must list the alias, so identity refuses it.
+func TestBdTrustUseStartingWithTheCanonicalNameFailsIdentity(t *testing.T) {
+	inv := rc2(t)
+	for _, use := range []string{"close\nx y", "close\nbd close"} {
+		t.Run(strings.ReplaceAll(use, "\n", `\n`), func(t *testing.T) {
+			startsWithClose := func(root *cobra.Command, cmds map[string]*cobra.Command) {
+				aa := cloneFlagsOf(cmds["close"], "aa", true, "done")
+				aa.Use = use
+				registerFirst(root, aa)
+			}
+			run := inProcessBd(inv, startsWithClose, nil, nil)("", "")
+			out, err := run(context.Background(), []string{"done"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view := bdflags.ParseHelp(out, false); !view.AnswersAs("close") || view.Name != "close" || slices.Contains(view.Aliases, "done") {
+				t.Fatalf("the fixture does not reach the alias check, so it tests nothing: %+v", view)
+			}
+			f := newBdIdentityFixture(t, inv, startsWithClose, nil)
+			v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+			if err != nil || v.Inventory != "" {
+				t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
+			}
+			if want := `identity: "done" answers as "bd close" but its Aliases line does not list "done"`; !slices.Contains(v.Diffs, want) {
+				t.Fatalf("diffs = %q, want %q", v.Diffs, want)
+			}
+		})
+	}
+}
+
+// TestSplitBdVouchStatusChecksPolicyAndFormat: the split preflight's status
+// line reads a cached verdict only under the current policy and, for a
+// refusal, the current format; otherwise the binary is "not checked".
+func TestSplitBdVouchStatusChecksPolicyAndFormat(t *testing.T) {
+	city := storageTestRequest(t, &config.City{}).CityPath
+	bin := t.TempDir()
+	bd := filepath.Join(bin, "bd")
+	if err := os.WriteFile(bd, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	id, err := statBdBinary(bd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, _ := fileSHA256(bd)
+	inv := rc2(t)
+	set := bdflags.InventorySetFingerprint()
+	noPolicy := newBdExactVerdict(sum, inv)
+	noPolicy.Policy = ""
+	for name, e := range map[string]bdTrustCacheEntry{
+		"policy-less exact verdict": {bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: noPolicy},
+		"old-format refusal":        {bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat - 1, bdTrustVerdict: newBdRefusedVerdict(sum, []string{"a diff"})},
+	} {
+		saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{e}})
+		if got, ok := splitBdVouchStatus(city); ok || !strings.HasPrefix(got, "not checked") {
+			t.Errorf("%s: %q, %t; want not checked", name, got, ok)
+		}
+	}
+	current := bdTrustCacheEntry{bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: newBdExactVerdict(sum, inv)}
+	saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{current}})
+	if got, ok := splitBdVouchStatus(city); !ok || !strings.Contains(got, "matched pinned bd "+bdPinnedBuildLabel(inv)) {
+		t.Errorf("a current exact verdict: %q, %t", got, ok)
+	}
+}
+
+// TestBdCapVerdictDiffsCutsEachTo400: a verdict stores each difference cut to
+// bdDiffDetailCap (400 bytes), and at most bdDoctorDiffLimit of them.
+func TestBdCapVerdictDiffsCutsEachTo400(t *testing.T) {
+	if bdDiffDetailCap != 400 {
+		t.Fatalf("bdDiffDetailCap = %d, want 400", bdDiffDetailCap)
+	}
+	long := strings.Repeat("x", 1000)
+	var all []string
+	for range bdDoctorDiffLimit + 5 {
+		all = append(all, long)
+	}
+	got := bdCapVerdictDiffs(all)
+	if len(got) != bdDoctorDiffLimit {
+		t.Fatalf("kept %d differences, want %d", len(got), bdDoctorDiffLimit)
+	}
+	if want := strings.Repeat("x", 400) + "…"; got[0] != want {
+		t.Fatalf("a 1000-byte difference is stored as %d bytes, want 400 plus the ellipsis", len(got[0]))
+	}
+}
+
+// TestBdRefusalClosestNeverStoresEnterprise: a refusal of a binary whose tree
+// matched the pinned Enterprise build names the closest OSS build instead,
+// as a unit and end to end through an identity refusal.
+func TestBdRefusalClosestNeverStoresEnterprise(t *testing.T) {
+	var ent *bdflags.Inventory
+	for _, inv := range bdflags.Inventories() {
+		if inv.Enterprise() {
+			ent = inv
+		}
+	}
+	if ent == nil {
+		t.Fatal("no pinned Enterprise build")
+	}
+	for _, version := range []string{"", ent.PinnedVersion(), "1.5.3"} {
+		if c := bdRefusalClosest(ent, version); c.Enterprise() {
+			t.Errorf("version %q: closest is the Enterprise build %s", version, c.Name)
+		}
+	}
+	if c := bdRefusalClosest(rc2(t), "1.5.3"); c != rc2(t) {
+		t.Errorf("an OSS match's closest = %s, want itself", c.Name)
+	}
+	f := newBdIdentityFixture(t, ent, func(root *cobra.Command, _ map[string]*cobra.Command) { root.Run = nil }, nil)
+	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil || v.Inventory != "" || v.Identity == nil || v.Identity.RootUsageOK {
+		t.Fatalf("verdict = %+v, %v; want an I2 refusal of the Enterprise tree", v, err)
+	}
+	if c := bdflags.InventoryByName(v.Closest); c == nil || c.Enterprise() {
+		t.Fatalf("the refusal's closest = %q; want an OSS build", v.Closest)
+	}
+	sum, _ := fileSHA256(f.bin)
+	if b := bdBuildInfoRefusal(f.city, f.bin, sum, ent, errors.New("x")); bdflags.InventoryByName(b.Closest).Enterprise() {
+		t.Fatalf("a build-info refusal's closest = %q", b.Closest)
 	}
 }
