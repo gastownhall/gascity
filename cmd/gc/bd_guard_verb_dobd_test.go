@@ -226,3 +226,72 @@ func pinBdGuardInventory(t *testing.T, inv *bdflags.Inventory) {
 		return inv, nil
 	}
 }
+
+// TestGcBdRefusesAValueClusterBeforeAHelpFlag: `-qr -h A close B`
+// closes A and B on real bd. gc bd refuses it, and its siblings, before bd
+// runs: on a single-store city by the write guard's ambiguity refusal, with
+// and without an inventory, exactly as the canonical spelling; on a split
+// city by the split gate.
+func TestGcBdRefusesAValueClusterBeforeAHelpFlag(t *testing.T) {
+	for _, tc := range []struct{ argv, canonical []string }{
+		{[]string{"-qr", "-h", "dv7", "close", "demo-abc"}, []string{"close", "-qr", "-h", "dv7", "demo-abc"}},
+		{[]string{"-fr", "-h", "dv7", "close", "demo-abc"}, []string{"close", "-fr", "-h", "dv7", "demo-abc"}},
+		{[]string{"-qd", "-h", "dv7", "update", "demo-abc", "--set-metadata", "k=v"}, []string{"update", "-qd", "-h", "dv7", "demo-abc", "--set-metadata", "k=v"}},
+	} {
+		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+			t.Run("single-store/"+invName+"/"+strings.Join(tc.argv, " "), func(t *testing.T) {
+				want := runBdGuardCase(t, bdParityOpts{}, inv, false, tc.canonical)
+				got := runBdGuardCase(t, bdParityOpts{}, inv, false, tc.argv)
+				if got.code != 1 || got.ran || !strings.Contains(got.stderr, "cannot safely verify") {
+					t.Errorf("gc bd %q = exit %d, ran %v, stderr %q; want the write guard's ambiguity refusal before bd runs", tc.argv, got.code, got.ran, got.stderr)
+				}
+				if got.code != want.code || got.ran != want.ran || strings.Join(got.reads, "\n") != strings.Join(want.reads, "\n") {
+					t.Errorf("gc bd %q = exit %d, ran %v, reads %q; the canonical %q = exit %d, ran %v, reads %q", tc.argv, got.code, got.ran, got.reads, tc.canonical, want.code, want.ran, want.reads)
+				}
+			})
+		}
+		t.Run("split/"+strings.Join(tc.argv, " "), func(t *testing.T) {
+			got := runBdGuardCase(t, bdParityOpts{storage: bdSQLRefusalSplitStorage}, bdflags.InventoryByName("bd-1.5.0"), false, tc.argv)
+			if got.code != 1 || got.ran {
+				t.Errorf("split: gc bd %q = exit %d, ran %v, stderr %q; want a refusal before bd runs", tc.argv, got.code, got.ran, got.stderr)
+			}
+		})
+	}
+}
+
+// TestGcBdGuardKeepsAFlagsValueBeforeTheVerb: doBd treats a command flag and
+// its value written before the verb as it treats them after the verb.
+func TestGcBdGuardKeepsAFlagsValueBeforeTheVerb(t *testing.T) {
+	type pair struct {
+		name               string
+		variant, canonical []string
+		enforce            bool
+	}
+	pairs := []pair{
+		{"empty reason before close", []string{"--reason", "", "close", "dv7"}, []string{"close", "dv7", "--reason", ""}, false},
+		{"reason spelled as a root flag", []string{"--reason", "--json", "close", "dv7"}, []string{"close", "dv7", "--reason", "--json"}, false},
+		{"reason spelled as an inline help flag", []string{"--reason", "--help=true", "close", "dv7"}, []string{"close", "dv7", "--reason", "--help=true"}, false},
+		{"empty reason before close (close gate)", []string{"--reason", "", "close", "demo-abc"}, []string{"close", "demo-abc", "--reason", ""}, true},
+		{"title spelled as a root flag before update (close gate)", []string{"--title", "--json", "update", "demo-abc", "--status", "closed"}, []string{"update", "demo-abc", "--title", "--json", "--status", "closed"}, true},
+	}
+	for cityName, opts := range map[string]bdParityOpts{"single-store": {}, "split": {storage: bdSQLRefusalSplitStorage}} {
+		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+			if cityName == "split" && inv == nil {
+				continue
+			}
+			for _, p := range pairs {
+				t.Run(cityName+"/"+invName+"/"+p.name, func(t *testing.T) {
+					want := runBdGuardCase(t, opts, inv, p.enforce, p.canonical)
+					got := runBdGuardCase(t, opts, inv, p.enforce, p.variant)
+					if got.code != want.code || got.ran != want.ran || strings.Join(got.reads, "\n") != strings.Join(want.reads, "\n") {
+						t.Errorf("gc bd %q = exit %d, ran %v, reads %q; %q = exit %d, ran %v, reads %q\nstderr: %q\ncanonical stderr: %q",
+							p.variant, got.code, got.ran, got.reads, p.canonical, want.code, want.ran, want.reads, got.stderr, want.stderr)
+					}
+					if want.code == 0 {
+						t.Errorf("%q was not refused (stderr %q); the case proves nothing", p.canonical, want.stderr)
+					}
+				})
+			}
+		}
+	}
+}

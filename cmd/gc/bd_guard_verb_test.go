@@ -334,3 +334,30 @@ func TestBdGlobalFlagTablesMatchEveryPinnedRoot(t *testing.T) {
 		}
 	}
 }
+
+// TestBdGuardArgvKeepsAFlagsValueBeforeTheVerb: an argument cobra's lookup
+// reads as the value of a command flag written before the verb stays that
+// flag's value, whatever it looks like (empty, or spelled as a root flag), so
+// the operand after the verb is still read. Real bd 1.4.0, 1.4.2 and
+// 1.5.0-rc.2 run each of these as a close of X.
+func TestBdGuardArgvKeepsAFlagsValueBeforeTheVerb(t *testing.T) {
+	for _, argv := range [][]string{
+		{"--reason", "", "close", "X"},
+		{"--reason", "--json", "close", "X"},
+		{"--reason", "--help", "close", "X"},
+		{"-r", "-q", "done", "X"},
+		{"--reason", "--help=true", "close", "X"},
+		{"--reason", "-qv", "close", "X"},
+		{"--title", "--json", "update", "X", "--status", "closed"},
+	} {
+		for _, inv := range []*bdflags.Inventory{bdflags.InventoryByName("bd-1.5.0"), nil} {
+			g := bdGuardArgsFor(argv, func() (*bdflags.Inventory, error) { return inv, nil })
+			if ids, ok, ambiguous := bdMutationWriteIDs(g); !ok || ambiguous || !slices.Equal(ids, []string{"X"}) {
+				t.Errorf("inventory %v: %q: the write guard reads (%q, ok=%v, ambiguous=%v) from %q, want X", inv != nil, argv, ids, ok, ambiguous, g)
+			}
+			if targets, closes := workRecordCloseTargets(g); !closes || !slices.Equal(targets, []string{"X"}) {
+				t.Errorf("inventory %v: %q: the close gate reads (%q, %v) from %q, want a close of X", inv != nil, argv, targets, closes, g)
+			}
+		}
+	}
+}

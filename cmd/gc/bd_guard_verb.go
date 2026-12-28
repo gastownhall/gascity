@@ -81,9 +81,15 @@ func bdIsCobraDefaultHelpFlag(f bdflags.InventoryFlag) bool {
 
 // bdGuardHelpBeforeVerb reports whether an argument before the command word
 // sets -h/--help inline (--help=true): bd then prints the command's help and
-// runs nothing.
-func bdGuardHelpBeforeVerb(pre []string) bool {
-	for _, a := range pre {
+// runs nothing. An argument the lookup reads as another flag's value
+// (`--reason --help=true`) sets nothing.
+func bdGuardHelpBeforeVerb(pre []string, flags bdRootFlagSet, unknownTakesNone bool) bool {
+	for j := 0; j < len(pre); j++ {
+		a := pre[j]
+		if j+1 < len(pre) && bdLookupTakesValue(a, flags, unknownTakesNone) {
+			j++ // a's value
+			continue
+		}
 		name, value, inline := strings.Cut(a, "=")
 		if inline && (name == "--help" || name == "-h") {
 			if on, err := strconv.ParseBool(value); err == nil && on {
@@ -94,13 +100,25 @@ func bdGuardHelpBeforeVerb(pre []string) bool {
 	return false
 }
 
+// bdLookupTakesValue reports whether cobra's lookup rule (stripFlags) reads
+// the argument after a as a's value: a long flag without = that is not a
+// known bool, and a two-character short flag without = that is not a known
+// bool (an unknown flag counts as taking one, unless unknownTakesNone).
+func bdLookupTakesValue(a string, flags bdRootFlagSet, unknownTakesNone bool) bool {
+	if a == "--" || !strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
+		return false
+	}
+	if !strings.HasPrefix(a, "--") && len(a) != 2 {
+		return false // a shorthand cluster takes nothing in the lookup
+	}
+	return !flags.bools[a] && (flags.values[a] || !unknownTakesNone)
+}
+
 // bdCobraVerbIndex returns the index of the argument cobra reads as the
-// command word, by its lookup rule (stripFlags): -- ends the lookup; a long
-// flag without = that is not a known bool, and a two-character short flag
-// without = that is not a known bool, take the next argument (an unknown
-// flag counts as taking one, unless unknownTakesNone); every other flag
-// takes none; an empty argument is skipped. It returns -1 when no argument
-// is the command word.
+// command word, by its lookup rule (stripFlags): -- ends the lookup; a flag
+// takes the next argument when bdLookupTakesValue says so; every other flag
+// takes none; an empty argument is skipped. It returns -1 when no argument is
+// the command word.
 func bdCobraVerbIndex(args []string, flags bdRootFlagSet, unknownTakesNone bool) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -111,12 +129,7 @@ func bdCobraVerbIndex(args []string, flags bdRootFlagSet, unknownTakesNone bool)
 			continue
 		case !strings.HasPrefix(a, "-"):
 			return i
-		case strings.Contains(a, "="):
-			continue
-		case strings.HasPrefix(a, "--") || len(a) == 2:
-			if flags.bools[a] || (unknownTakesNone && !flags.values[a]) {
-				continue
-			}
+		case bdLookupTakesValue(a, flags, unknownTakesNone):
 			if i+2 >= len(args) {
 				return -1 // cobra stops: nothing can follow the value
 			}
@@ -151,19 +164,26 @@ func bdGuardDropsPreVerb(a string, flags bdRootFlagSet) bool {
 // bdGuardArgvAt builds the guard's argv for the command word at index i:
 // the canonical verb, then every other argument in order, with the known
 // root flags (and their values), all-bool shorthand clusters and empty
-// arguments before the verb dropped. A `done` with no reason flag and two or
+// arguments before the verb dropped. An argument the lookup reads as a
+// flag's value goes with that flag, kept or dropped, whatever it looks like
+// (`--reason ""`, `--reason --json`). A `done` with no reason flag and two or
 // more positionals drops its last positional, which bd reads as the reason.
-func bdGuardArgvAt(args []string, i int, canonical string, flags bdRootFlagSet) []string {
+func bdGuardArgvAt(args []string, i int, canonical string, flags bdRootFlagSet, unknownTakesNone bool) []string {
 	out := []string{canonical}
 	for j := 0; j < i; j++ {
 		a := args[j]
+		takesValue := j+1 < i && bdLookupTakesValue(a, flags, unknownTakesNone)
 		if bdGuardDropsPreVerb(a, flags) {
-			if flags.values[a] && j+1 < i {
+			if takesValue {
 				j++ // the flag's value
 			}
 			continue
 		}
 		out = append(out, a)
+		if takesValue {
+			j++
+			out = append(out, args[j]) // the kept flag's value
+		}
 	}
 	out = append(out, args[i+1:]...)
 	if args[i] == "done" {
@@ -248,7 +268,7 @@ func bdGuardArgv(args []string, inv *bdflags.Inventory) []string {
 			if i < 0 || (args[i] != res.Path && !slices.Contains(inv.Command(res.Path).Aliases, args[i])) {
 				return nil
 			}
-			return bdGuardArgvAt(args, i, res.Path, flags)
+			return bdGuardArgvAt(args, i, res.Path, flags, false)
 		}
 	}
 	flags := bdRootFlagsOf(nil)
@@ -262,10 +282,10 @@ func bdGuardArgv(args []string, inv *bdflags.Inventory) []string {
 			canonical = target
 		}
 		if bdGuardVerbs[canonical] {
-			if bdGuardHelpBeforeVerb(args[:i]) {
+			if bdGuardHelpBeforeVerb(args[:i], flags, unknownTakesNone) {
 				return nil
 			}
-			return bdGuardArgvAt(args, i, canonical, flags)
+			return bdGuardArgvAt(args, i, canonical, flags, unknownTakesNone)
 		}
 	}
 	return nil
