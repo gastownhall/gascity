@@ -1813,6 +1813,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails the work-outcome check of the store's ready read. Cities on gc's
   in-process store were unaffected.
 
+- **A sling_query is checked for a bead ID bd would not read as one on every
+  OS, not only on Windows.** A custom sling_query receives the bead ID for
+  `{}` as one quoted word, but when the sling program is bd it reads an ID
+  starting with `-` as a flag, and one holding `/` or `@` as a path or a
+  revision. gc sling and the API's sling now refuse such an ID, or an empty
+  one, before running the sling_query, as they already did on Windows; in a
+  convoy only that child fails and its siblings still route. bd and gc never
+  mint an ID of these shapes. The Windows rule is unchanged.
+
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops
   metadata filters answers a filtered ready read 501 (`unsupported`, naming the
