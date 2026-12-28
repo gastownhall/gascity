@@ -8,6 +8,18 @@ func NewNativeDoltStoreForConformance() Store {
 	return newNativeDoltStoreForTest(newNativeDoltMemStorage())
 }
 
+// NewLibraryExtensionNativeDoltStoreForConformance is
+// NewNativeDoltStoreForConformance marked as the factory marks a store it
+// opens through the library-extension arm (an http `bd connect` scope opened
+// in process): its revision fences are withheld, so the suite's
+// revision-fenced rows skip and the rows that remain are the ones that lane
+// serves.
+func NewLibraryExtensionNativeDoltStoreForConformance() Store {
+	store := newNativeDoltStoreForTest(newNativeDoltMemStorage())
+	store.markLibraryExtensionStore()
+	return store
+}
+
 // NewNativeDoltStoreForPinnedIDFenceConformance returns a NativeDoltStore
 // minting under mintPrefix and fenced to exactly the given namespaces, for
 // beadstest.RunPinnedIDFenceConformance.

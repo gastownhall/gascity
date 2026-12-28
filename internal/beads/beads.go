@@ -419,12 +419,27 @@ type AssignmentGuardedUpdater interface {
 // following declared conditional-writes resolution targets exactly as
 // MetadataCASWriterFor does. Like ConditionalWriterForTarget it applies no
 // rollout mode.
+//
+// A wrapper that carries the method structurally whatever it wraps answers
+// through AssignmentGuardedUpdaterHandleProvider, so discovery over it finds
+// the capability only when its backing has one.
 func AssignmentGuardedUpdaterFor(store Store) (AssignmentGuardedUpdater, bool) {
 	if store == nil {
 		return nil, false
 	}
-	updater, ok := followConditionalWritesResolveTarget(store).(AssignmentGuardedUpdater)
+	store = followConditionalWritesResolveTarget(store)
+	if provider, ok := store.(AssignmentGuardedUpdaterHandleProvider); ok {
+		return provider.AssignmentGuardedUpdaterHandle()
+	}
+	updater, ok := store.(AssignmentGuardedUpdater)
 	return updater, ok
+}
+
+// AssignmentGuardedUpdaterHandleProvider lets a wrapper expose the guarded
+// update of its backing, still writing through itself, without claiming it
+// when that backing cannot provide it.
+type AssignmentGuardedUpdaterHandleProvider interface {
+	AssignmentGuardedUpdaterHandle() (AssignmentGuardedUpdater, bool)
 }
 
 // ConditionalWriter is implemented by stores that can apply a write only when
