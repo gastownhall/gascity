@@ -2162,6 +2162,7 @@ go_test(
         "order_outcome_test.go",
         "order_scan_contract_test.go",
         "order_store_concurrency_test.go",
+        "order_suspension_quiescence_test.go",
         "order_tracking_retention_budget_test.go",
         "orders_lane_cadence_test.go",
         "orders_lane_fs_pressure_test.go",

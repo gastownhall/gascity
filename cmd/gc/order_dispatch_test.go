@@ -4244,6 +4244,7 @@ func TestOrderRigSuspended(t *testing.T) {
 		{"qualified pool active", orders.Order{Pool: "active/polecat"}, false},
 		{"unqualified pool", orders.Order{Pool: "polecat"}, false},
 		{"cross-rig qualified pool", orders.Order{Rig: "active", Pool: "frozen/polecat"}, true},
+		{"suspended rig, pool in an active rig", orders.Order{Rig: "frozen", Pool: "active/polecat"}, true},
 		{"no rig no pool", orders.Order{}, false},
 		{"nil cfg", orders.Order{Rig: "frozen"}, false}, // handled separately
 	}
