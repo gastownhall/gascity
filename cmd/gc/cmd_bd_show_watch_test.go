@@ -15,6 +15,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 func TestParseBdShowWatchArgs(t *testing.T) {
@@ -386,7 +389,17 @@ func TestGcBdShowWatchNeverPassesTheIDPositionally(t *testing.T) {
 				}
 				return 0
 			}
-			runBdShowWatch(ctx, req, run, time.Millisecond, newSyncBuffer(), newSyncBuffer())
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				runBdShowWatch(ctx, req, run, time.Millisecond, newSyncBuffer(), newSyncBuffer())
+			}()
+			select {
+			case <-finished:
+			case <-time.After(10 * time.Second):
+				cancel()
+				t.Fatal("the watch did not stop")
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if len(calls) == 0 {
@@ -403,6 +416,11 @@ func TestGcBdShowWatchNeverPassesTheIDPositionally(t *testing.T) {
 		t.Run("gc bd refuses "+strings.Join(argv, " "), func(t *testing.T) {
 			cityPath, _ := proxiedEnvTestCity(t)
 			logPath, _ := showWatchFakeBdSetup(t, cityPath)
+			prev := bdSplitInventoryResolver
+			t.Cleanup(func() { bdSplitInventoryResolver = prev })
+			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+				return bdflags.InventoryByName("bd-1.5.0"), nil
+			}
 			var stdout, stderr bytes.Buffer
 			if code := doBd(argv, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
 				t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())

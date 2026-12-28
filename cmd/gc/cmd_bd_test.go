@@ -1723,7 +1723,8 @@ printf '%s' "$*" > "$BD_CAPTURE"
 		{"whole metadata object", []string{"update", "scratch-1", "--metadata", `{"gc.routed_to":"saitoc/polecat-01"}`}},
 		{"unrelated non-string metadata", []string{"update", "scratch-1", "--metadata", `{"attempts":2}`}},
 		{"metadata-looking notes value", []string{"update", "scratch-1", "--notes", "--metadata=not-json"}},
-		{"metadata-looking positional after terminator", []string{"update", "scratch-1", "--", "--metadata=not-json"}},
+		// A positional after -- that starts with - is refused as a write id
+		// (a bead id never starts with -); see TestGcBdRefusesOtherServiceSelectorsOnEveryCity.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.Remove(capture); err != nil && !os.IsNotExist(err) {
