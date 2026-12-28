@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -517,14 +518,35 @@ func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The group was SIGKILLed before the probe returned: the child is gone,
+	// or a zombie awaiting its new parent's reap, within moments. Spin
+	// briefly rather than sleep a fixed interval.
 	deadline := time.Now().Add(5 * time.Second)
-	for syscall.Kill(pid, 0) == nil {
+	for bdTestProcessAlive(pid) {
 		if time.Now().After(deadline) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 			t.Fatalf("the hung probe's child %d outlived it", pid)
 		}
-		time.Sleep(50 * time.Millisecond)
+		runtime.Gosched()
 	}
+}
+
+// bdTestProcessAlive reports whether pid is a live process: present and not
+// a zombie (/proc/<pid>/stat state Z), else whether it still takes signals
+// where there is no /proc.
+func bdTestProcessAlive(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		if _, statErr := os.Stat("/proc/self/stat"); statErr == nil {
+			return false
+		}
+		return syscall.Kill(pid, 0) == nil
+	}
+	// The state follows the parenthesized command name.
+	if i := strings.LastIndexByte(string(data), ')'); i >= 0 && i+2 < len(data) {
+		return data[i+2] != 'Z'
+	}
+	return true
 }
 
 // TestBdBuildInfoRefusalNamesVersionsNotIDs runs the real build-info check
