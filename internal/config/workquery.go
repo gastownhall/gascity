@@ -66,11 +66,23 @@ const (
 
 // readyReaderCommand returns the reader a generated query asks for claimable
 // work with.
+//
+// This is always gcReadyCommand now, regardless of topology (ga-g4odhq).
+// `gc ready` is the only reader that applies the Go-side gc.work_outcome veto
+// (ga-beg8uc / ga-a7v0ex): a bead whose blocking dependency closed
+// work_outcome=blocked must stay excluded from every ready set, not only a
+// federated one. Bare `bd ready` has no notion of gc.work_outcome and cannot
+// see the veto at all, which is what let a vetoed dependent surface as ready
+// on any single-store city (ga-ez8vj8's incident: ga-poygzp.2 closed
+// work_outcome=blocked, and its dependent ga-8noaen was claimed ~20 minutes
+// later).
+//
+// The parameter stays for now — keeping the signature stable avoids a
+// mechanical rewrite of every caller for a decision that may still need the
+// topology bit if the veto is ever moved off this reader.
 func readyReaderCommand(federated bool) string {
-	if federated {
-		return gcReadyCommand
-	}
-	return bdReadyCommand
+	_ = federated
+	return gcReadyCommand
 }
 
 // workQueryReadFailure returns the clause every generated store read appends:
@@ -372,9 +384,9 @@ type metadataEq struct {
 // them as this pool's demand. On a store that honors the predicate the
 // re-check keeps every row, so it is idempotent.
 //
-// The federated reader (`gc ready`) needs none of this: it re-applies every
-// predicate in Go as the authority (internal/readywork), and its programs are
-// left byte-identical.
+// A federated city needs none of this: `gc ready` re-applies every predicate in
+// Go as the authority (internal/readywork), and its programs are left
+// byte-identical.
 type pushedReadFilter struct {
 	metadata []metadataEq
 	// unassignedFlag is the reader's spelling of "rows with no assignee"
@@ -517,8 +529,9 @@ func (f pushedReadFilter) clientFilterScript(shellVar, reader string) string {
 }
 
 // readClientFilterScript is clientFilterScript for a generated ready read: the
-// re-check on the single-store `bd` reader, and nothing on the federated one,
-// which re-applies its predicates in Go (internal/readywork).
+// re-check on a single-store city, and nothing on a federated one. `gc ready`
+// re-applies its predicates in Go (internal/readywork) on both, so on a
+// single-store city this is a second, idempotent guard.
 func readClientFilterScript(f pushedReadFilter, shellVar string, topo QueryTopology) string {
 	if topo.FederatedReady {
 		return ""

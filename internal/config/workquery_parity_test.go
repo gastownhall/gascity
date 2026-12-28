@@ -280,7 +280,8 @@ func TestOnDeathOnBootFlagBlind(t *testing.T) {
 // rather than as prose, exactly which generated commands the federation swap
 // does NOT reach — and therefore what a split city still runs single-store.
 //
-// The swap covers the four `bd ready` call sites. It does not cover
+// The swap covers the four ready call sites, which differ across topology only
+// by the single-store client-side re-check. It does not cover
 // AssignedInProgress (`bd list`, the crash-recovery tier), OnDeath (`bd list` +
 // `bd update`) or OnBoot (the same): there is no federated form of a status list
 // or a write, and building one is the claim-routing slice, ga-601v2. If a later
@@ -318,9 +319,10 @@ func TestQueryKindsWithoutAReadyReadAreTopologyBlind(t *testing.T) {
 }
 
 // TestFederatedSwapChangesOnlyTheReader is the mutation guard on the swap
-// itself: every `bd ready` becomes `gc ready`, none is left behind, and nothing
-// ELSE about the script changes. A swap that also moved a flag, dropped a hold
-// label, or rewrote a `bd list` would pass the golden files (they would just be
+// itself: every read singleStoreReadCount counts is a `gc ready` on the
+// federated side, no `bd ready` appears, and nothing ELSE about the script
+// changes. A swap that also moved a flag, dropped a hold label, or rewrote an
+// unrelated `bd list` would pass the golden files (they would just be
 // regenerated) but fails here.
 func TestFederationBlindOverridesNamesTheBlindKeys(t *testing.T) {
 	single := QueryTopology{}
@@ -357,16 +359,18 @@ func singleQuoteEscaped(s string) string {
 }
 
 // singleStoreReadCount counts the reads in a single-store command that the
-// federation swap replaces: the `bd ready` call sites plus the crash-recovery
-// tier's `bd list --status in_progress`.
+// federated form asks `gc ready`: the ready reads, which already say `gc ready`
+// on a single-store city so the Go-side gc.work_outcome veto applies there too,
+// plus the crash-recovery tier's `bd list --status in_progress`, which only the
+// federated form swaps to `gc ready --status in_progress`.
 func singleStoreReadCount(command string) int {
 	command = stripClientFilterStages(command)
-	return strings.Count(command, bdReadyCommand) +
+	return strings.Count(command, gcReadyCommand) +
 		strings.Count(command, bdListInProgressCommand)
 }
 
 // stripClientFilterStages removes, from a single-store command, the
-// client-side re-checks of its `bd ready` reads (readClientFilterScript). The
+// client-side re-checks of its ready reads (readClientFilterScript). The
 // federated reader re-applies its predicates in Go and carries no such stage,
 // so it is the one sanctioned single-store-only difference. The fragments are
 // generated from the production functions, so a stage that changed shape
@@ -386,8 +390,8 @@ func stripClientFilterStages(command string) string {
 
 // renormalizeFederatedCommand maps a federated command back onto the
 // single-store one by undoing ONLY the differences the swap is allowed to make:
-// the reader words, their failure clauses, and the crash-recovery tier's
-// presence-key prelude.
+// the crash-recovery tier's reader and presence-key prelude. The ready reads and
+// their failure clauses need no undoing, because both topologies ask `gc ready`.
 //
 // The last one is undone by generating both forms from the production function
 // itself rather than by pasting its text here. That keeps the guard honest as
@@ -417,12 +421,6 @@ func renormalizeFederatedCommand(federated string) string {
 			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{FederatedReady: true}),
 			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{}))
 	}
-	// Both topologies fail a read the same way; only the reader the failure
-	// clause names differs.
-	federated = replaceFragment(federated,
-		workQueryReadFailure(gcReadyCommand),
-		workQueryReadFailure(bdReadyCommand))
-	federated = strings.ReplaceAll(federated, gcReadyCommand, bdReadyCommand)
 	return federated
 }
 

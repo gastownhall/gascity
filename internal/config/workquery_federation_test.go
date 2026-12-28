@@ -110,8 +110,10 @@ func TestFederatedPoolDemandPropagatesADeadLeg(t *testing.T) {
 }
 
 // fakeBDFails is a `bd` stand-in that fails every subcommand the way an
-// unreadable store makes the real one fail. A single-store city shells `bd`, not
-// `gc`, so this — not fakeGCReadyFails — is what actually exercises its tiers.
+// unreadable store makes the real one fail. The single-store work query still
+// shells `bd` for its crash-recovery tier (`bd list --status in_progress`)
+// even after ga-g4odhq moved every ready read onto `gc ready`, so this is what
+// exercises THAT tier's fall-through.
 //
 // It appends each invocation to $FAKE_BD_LOG so a case can prove the failure
 // injection was reached at all, not merely that the script exited somewhere.
@@ -121,38 +123,48 @@ printf 'bd: store unreadable\n' >&2
 exit 1
 `
 
+// fakeGCFails is a `gc` stand-in that fails every subcommand the way an
+// unreadable store makes the real `gc ready` fail. It logs its arguments to
+// $FAKE_GC_LOG so a case can prove the failure it injected was invoked.
+const fakeGCFails = `#!/bin/sh
+[ -n "$FAKE_GC_LOG" ] && printf '%s\n' "$*" >> "$FAKE_GC_LOG"
+printf 'gc: store unreadable\n' >&2
+exit 1
+`
+
 // TestSingleStoreRoutedReadFailureFailsTheWorkQuery is the single-store mirror
 // of TestFederatedWorkQueryPropagatesADeadLeg. It used to pin the opposite —
-// that a single-store city swallowed `bd ready`'s failure and fell through to
-// "[]" — and that fall-through is what drained live seats as idle while bd was
-// missing from their PATH. With no session identity only the routed tier reads,
-// so the failure under test is `bd ready`'s.
+// that a single-store city swallowed the ready read's failure and fell through
+// to "[]" — and that fall-through is what drained live seats as idle while the
+// reader was missing from their PATH. With no session identity only the routed
+// tier reads, so the failure under test is that tier's.
 //
-// The failing binary is `bd`, and it has to be: a single-store work query never
-// invokes `gc`, so installing the failure as `gc` would leave every tier reading
-// a healthy stub and the case would pass no matter what the tiers did.
+// The failing binary is `gc`, and it has to be: every ready read goes through
+// `gc ready` on every topology, so that the Go-side gc.work_outcome veto always
+// applies. Installing the failure as `bd` would leave the routed tier reading a
+// healthy stub and the case would pass no matter what the tiers did.
 func TestSingleStoreRoutedReadFailureFailsTheWorkQuery(t *testing.T) {
 	a := &Agent{Name: "worker"}
 	command := a.EffectiveWorkQueryFor(singleStoreTopology())
-	if strings.Contains(command, "gc ready") {
-		t.Fatalf("the single-store work_query shells the federated reader, so a failing `bd` no longer exercises it: %q", command)
+	if strings.Contains(command, "bd ready") {
+		t.Fatalf("the single-store work_query shells `bd ready`, which cannot see the gc.work_outcome veto: %q", command)
 	}
-	bdLog := filepath.Join(t.TempDir(), "bd-invocations")
+	gcLog := filepath.Join(t.TempDir(), "gc-invocations")
 	res := runGeneratedQueryWithBD(t, command, map[string]string{
 		"GC_SESSION_ORIGIN": "ephemeral",
-		"FAKE_BD_LOG":       bdLog,
-	}, fakeGCReadyFails, fakeBDFails)
-	invocations, err := os.ReadFile(bdLog)
+		"FAKE_GC_LOG":       gcLog,
+	}, fakeGCFails, fakeBDFails)
+	invocations, err := os.ReadFile(gcLog)
 	if err != nil || !strings.Contains(string(invocations), "ready") {
-		t.Fatalf("the failing `bd` was never asked for `ready` (log=%q, err=%v); a case whose failure injection is not invoked proves nothing", invocations, err)
+		t.Fatalf("the failing `gc` was never asked for `ready` (log=%q, err=%v); a case whose failure injection is not invoked proves nothing", invocations, err)
 	}
 	if res.exit == 0 {
-		t.Fatalf("the single-store work_query exited 0 over a failing `bd ready` and printed %q; that is the answer an idle queue gives", res.stdout)
+		t.Fatalf("the single-store work_query exited 0 over a failing `gc ready` and printed %q; that is the answer an idle queue gives", res.stdout)
 	}
 	if strings.Contains(res.stdout, "[]") {
-		t.Errorf("single-store work_query printed %q over a failing `bd ready`", res.stdout)
+		t.Errorf("single-store work_query printed %q over a failing `gc ready`", res.stdout)
 	}
-	for _, want := range []string{"gc work query: bd ready failed (exit 1)", "bd: store unreadable"} {
+	for _, want := range []string{"gc work query: gc ready failed (exit 1)", "gc: store unreadable"} {
 		if !strings.Contains(res.stderr, want) {
 			t.Errorf("single-store work_query stderr = %q, want %q", res.stderr, want)
 		}
