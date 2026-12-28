@@ -863,24 +863,24 @@ func TestBdTrustNeverCachesAKilledProbe(t *testing.T) {
 }
 
 // TestBdTrustPolicyHashCoversEveryInput: each input of the policy
-// hash — the rule version, R, F, J, the tripwire's words and the parser set
-// — changes it, and so does moving an element from one input to another.
+// hash — the rule version, R, F, J, the tripwire's words, the supported
+// pins and the parser set — changes it, and so does moving an element from one input to another.
 func TestBdTrustPolicyHashCoversEveryInput(t *testing.T) {
 	inv := rc2(t)
 	required, parents := inv.RouteSets(bdSplitAllowlistPaths())
-	base := []any{bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdflags.VettedParserSet()}
+	base := []any{bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdSupportedPinNames(), bdflags.VettedParserSet()}
 	hash := func(in []any) string {
-		return bdTrustPolicyHash(in[0].(string), in[1].([]string), in[2].([]string), in[3].([]string), in[4].([]string), in[5].([]string))
+		return bdTrustPolicyHash(in[0].(string), in[1].([]string), in[2].([]string), in[3].([]string), in[4].([]string), in[5].([]string), in[6].([]string))
 	}
 	want := hash(base)
 	if got := bdTrustPolicy(inv); got != want {
 		t.Fatalf("bdTrustPolicy = %s, its pure hash %s", got, want)
 	}
-	if got := bdTrustPolicy(nil); got != bdTrustPolicyHash(bdTrustRuleVersion, nil, nil, bdSplitJudgeReads(), bdflags.TripwireWords(), bdflags.VettedParserSet()) {
+	if got := bdTrustPolicy(nil); got != bdTrustPolicyHash(bdTrustRuleVersion, nil, nil, bdSplitJudgeReads(), bdflags.TripwireWords(), bdSupportedPinNames(), bdflags.VettedParserSet()) {
 		t.Fatalf("a refusal's policy = %s", got)
 	}
 	extra := func(s []string) []string { return append(slices.Clone(s), "x") }
-	for i, name := range []string{"rule version", "R", "F", "J", "tripwire words", "parsers"} {
+	for i, name := range []string{"rule version", "R", "F", "J", "tripwire words", "supported pins", "parsers"} {
 		in := slices.Clone(base)
 		if i == 0 {
 			in[0] = bdTrustRuleVersion + "+1"
@@ -1105,8 +1105,11 @@ func TestBdTrustUseStartingWithTheCanonicalNameFailsIdentity(t *testing.T) {
 			if err != nil || v.Inventory != "" {
 				t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 			}
-			if want := `identity: "done" answers as "bd close" but its Aliases line does not list "done"`; !slices.Contains(v.Diffs, want) {
-				t.Fatalf("diffs = %q, want %q", v.Diffs, want)
+			// The usage-shape check (a Use holding a newline prints a usage
+			// line that is not the pinned shape) refuses it first; the
+			// Aliases-line check is its second layer.
+			if !slices.ContainsFunc(v.Diffs, func(d string) bool { return strings.HasPrefix(d, `identity: "done" `) }) {
+				t.Fatalf("diffs = %q, want an identity failure for done", v.Diffs)
 			}
 		})
 	}

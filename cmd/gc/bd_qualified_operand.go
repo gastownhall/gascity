@@ -82,7 +82,7 @@ const bdRemoteFlagRefusalMsg = "gc bd: refused: -R/--remote names another bd ser
 // bead-id position of an allowlisted command is refused here too
 // (bdSplitQualifiedIDOperand), before the by-id door or a judge reads an id;
 // without an inventory that parses the argv, any argument after -- that
-// starts with // or - is. The split gate (resolveBdSplitCommand) refuses it
+// starts with // or - is. The split gate (resolveBdSplitCommandFor) refuses it
 // again.
 func bdOtherServiceRefusal(bdArgs []string, split bool, inventory func() (*bdflags.Inventory, error)) (string, bool) {
 	args, _ := stripGCOwnFlags(bdArgs)

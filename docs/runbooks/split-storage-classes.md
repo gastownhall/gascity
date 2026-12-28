@@ -779,8 +779,10 @@ How a command gets through:
     value name, no-value default and default (read by the flag's type, so
     rewording a usage or re-padding a block changes nothing). A flag that is
     removed, deprecated, or shadowed by a new local flag fails;
-  - a command whose subcommands `gc bd` forwards lists no new subcommand, and
-    its subcommands list exactly their pinned aliases;
+  - a command `gc bd` forwards lists no subcommand its pin lacks, under any
+    listing section (so `gc bd show <word>` can never reach a command added
+    under `show`), and the pinned subcommands of one list exactly their
+    pinned aliases;
   - on a command on the way to a forwarded one, no flag uses a name or
     shorthand that a forwarded command below it uses, unless it is that same
     pinned flag, unchanged (bd's lookup skips a flag's value only for a flag
@@ -790,29 +792,52 @@ How a command gets through:
     shorthand belongs to any pinned flag of that command, hidden ones
     included; a pinned hidden flag shown now must render as gc renders it;
   - no new flag, command or alias anywhere has a store- or remote-shaped
-    name (whole words such as `remote`, `server`, `url`, `host`, `db`,
-    `repo`, `path`, `dir`, `profile`, `connect`, `login`, `token`, `store`,
-    `proxy`, `bdp`);
-  - the binary is built with gc's own cobra (v1.10.2) and pflag (v1.0.10).
+    name (words such as `remote`, `server`, `url`, `host`, `db`, `repo`,
+    `path`, `dir`, `profile`, `connect`, `login`, `token`, `store`, `proxy`,
+    `bdp`, matched as words of the name split at `-`, `_`, `.` and
+    camelCase, in the plural too, and for most of them at the start or end
+    of a longer word, as in `hostname` or `baseurl`);
+  - the binary is built with gc's own cobra (v1.10.2) and pflag (v1.0.10),
+    the released modules themselves: not replaced by another module, and
+    with their go.sum checksums (a vendored or modified copy is refused).
   New commands elsewhere, new flags no forwarded argv can carry, and any
   change to a command `gc bd` neither forwards nor routes through are
   allowed: `gc bd` still resolves every argv against the pinned inventory,
   so it refuses them as it refuses them on the pinned build. On such a
   binary `gc bd <command> --help` is forwarded only for a command the walk
-  proved, and bare `gc bd` only when the root still runs as the pinned
-  root's does. `gc doctor` reports every such binary as a warning, never OK,
+  proved, and only with no word after the command (one could name a command
+  the build added there), and bare `gc bd` only when the root still runs as
+  the pinned root's does. `gc doctor` reports every such binary as a warning, never OK,
   with what differs from the pin (20 lines; `--verbose` shows more). A
   binary whose Go build info carries the `enterprise` build tag, and any
   bd 1.3.x, is admitted on an exact match only; a later 1.3.x is told to
-  upgrade. The rule cannot see
-  hidden elements, invisible routing settings or new semantics behind
-  unchanged help, and one change renders exactly like its pin: a default-true
-  bool whose default becomes false while its usage is reworded to end in
-  "(default true)"; bd's 1.5.x release contract rules these out.
+  upgrade. The rule cannot see hidden elements, invisible routing
+  settings or new semantics behind unchanged help, and some changes render
+  exactly like their pin:
+  - a default-true bool whose default becomes false while its usage is
+    reworded to end in "(default true)";
+  - a default change on an int, duration or string flag, in either
+    direction (zero to non-zero or non-zero to zero), where the usage
+    already ends in that same default text, since only the last default
+    suffix counts;
+  - a flag that stops or starts taking a value with its rendering kept
+    (any type can render without a value name through an empty backticked
+    value name);
+  - a flag whose name holds a space (a bool named `reason string` renders
+    as the string flag `--reason`).
+  bd's 1.5.x release contract rules these out (flag names are lower-case
+  letters, digits and `-`).
 - **Every command must answer as itself.** gc credits a `--help` output to
-  a command only when every cobra Usage section in it names that command
-  (`bd <path>`) and, when it lists aliases, its `Aliases:` line starts with
-  that command's name; the help answering an alias must also list that alias.
+  a command only when it has cobra's shape for the pinned command: one
+  Usage section, every line of it starting `bd `, holding a use line naming
+  the command (`bd <path>`) when it is runnable and `bd <path> [command]`
+  when it has visible subcommands, and nothing else; no structural section
+  (Usage, Aliases, Flags, Global Flags, Available Commands, Additional
+  Commands) twice or before Usage (so text in a command's description is
+  never read as its flags or aliases); every line of a command listing,
+  grouped or not, a command line; and, when it lists aliases, an
+  `Aliases:` line that starts with that command's name. The help answering
+  an alias must also list that alias.
   This covers every walked command, every child of a
   command whose subcommands gc forwards, and every pinned alias of a command
   on the way to one `gc bd` forwards. bd 1.5.0-rc.2 has eight such aliases
@@ -905,10 +930,11 @@ How a command gets through:
   the next argument (`-qC x`); spell such a flag on its own.
 - **Only the commands and flags below are forwarded.** Anything else is
   refused, and nothing is written. The refusal names the command and the `gc`
-  alternative. `--help` on any command is allowed, because bd only prints
-  help, except on a later build admitted by the pinned-subset rule, where
-  it is allowed only for a command the walk proved ("help for a bd command
-  gc has not vetted for this build").
+  alternative. `gc bd <command> --help` on an allowlisted command is
+  allowed, because bd prints that command's help and runs nothing; on a
+  later build admitted by the pinned-subset rule it is allowed only for a
+  command the walk proved ("help for a bd command gc has not vetted for
+  this build"), and only with no word after the command.
 
 Single-store cities are unaffected: there `gc bd` forwards everything
 unchanged.

@@ -412,13 +412,15 @@ func TestBdTrustCacheKey(t *testing.T) {
 }
 
 // TestBdTrustBuildInfo: the binary must be a Go build of bd's cmd/bd with
-// the matched inventory's cobra and pflag.
+// the matched inventory's cobra and pflag: the vetted modules themselves,
+// unreplaced by another module and with their vetted checksums.
 func TestBdTrustBuildInfo(t *testing.T) {
 	inv := bdflags.InventoryByName("bd-1.3.2")
+	vetted := bdflags.VettedParsers()
 	good := func() *debug.BuildInfo {
 		return &debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
-			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion},
-			{Path: "github.com/spf13/pflag", Version: inv.Provenance.PflagVersion},
+			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion, Sum: vetted[0].Sum},
+			{Path: "github.com/spf13/pflag", Version: inv.Provenance.PflagVersion, Sum: vetted[1].Sum},
 		}}
 	}
 	if err := checkBdBuildInfo(good(), inv); err != nil {
@@ -432,10 +434,26 @@ func TestBdTrustBuildInfo(t *testing.T) {
 	replaced.Deps[0].Replace = &debug.Module{Path: "example.com/cobra", Version: "v0.0.1"}
 	missing := good()
 	missing.Deps = missing.Deps[:1]
-	for name, bi := range map[string]*debug.BuildInfo{"a shim": shim, "pflag drift": pflag, "a replaced cobra": replaced, "no pflag": missing} {
+	fork := good()
+	fork.Deps[1].Replace = &debug.Module{Path: "example.com/forked/pflag", Version: fork.Deps[1].Version, Sum: fork.Deps[1].Sum}
+	vendored := good()
+	vendored.Deps[1].Sum = ""
+	modified := good()
+	modified.Deps[0].Sum = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	for name, bi := range map[string]*debug.BuildInfo{
+		"a shim": shim, "pflag drift": pflag, "a replaced cobra": replaced, "no pflag": missing,
+		"pflag replaced by another module at the same version": fork,
+		"a vendored pflag (no checksum)":                       vendored,
+		"a cobra with another checksum":                        modified,
+	} {
 		if err := checkBdBuildInfo(bi, inv); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	self := good()
+	self.Deps[1].Replace = &debug.Module{Path: self.Deps[1].Path, Version: self.Deps[1].Version, Sum: self.Deps[1].Sum}
+	if err := checkBdBuildInfo(self, inv); err != nil {
+		t.Errorf("a replacement by the module itself: %v", err)
 	}
 	script := filepath.Join(t.TempDir(), "bd")
 	writeScriptBd(t, script, "exec /usr/local/bin/bd \"$@\"\n")

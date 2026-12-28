@@ -93,7 +93,7 @@ func walkBdHelpTree(cityPath, bdPath string) (bdWalkResult, error) {
 	readVersion := func() error {
 		if !w.versionRead {
 			w.versionRead = true
-			w.version, versionErr = bdVerdictVersionProbe(cityPath, bdPath)
+			w.version, versionErr = bdVerdictVersionProbe(ctx, cityPath, bdPath)
 			w.gate = bdSubsetGate(bdPath, w.version)
 		}
 		return versionErr
@@ -163,13 +163,18 @@ func walkBdHelpTree(cityPath, bdPath string) (bdWalkResult, error) {
 // in the sandbox a completed non-zero exit is deterministic. probes is
 // sorted, so the error named is stable.
 func runBdProbes(ctx context.Context, help bdHelpRunner, probes []bdflags.AliasProbe, answers map[string]bdflags.ProbeAnswer) error {
+	// The probes to run are chosen before any starts: the goroutines below
+	// write answers, so the loop that starts them must not read it.
+	var todo []bdflags.AliasProbe
+	for _, p := range probes {
+		if _, done := answers[p.Path]; !done {
+			todo = append(todo, p)
+		}
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
-	for _, p := range probes {
-		if _, done := answers[p.Path]; done {
-			continue
-		}
+	for _, p := range todo {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(p bdflags.AliasProbe) {
@@ -245,7 +250,7 @@ func judgeBdWalk(cityPath, bdPath, sum string, w bdWalkResult) (bdTrustVerdict, 
 	}
 	if !w.versionRead {
 		var err error
-		if w.version, err = bdVerdictVersionProbe(cityPath, bdPath); err != nil {
+		if w.version, err = bdVerdictVersionProbe(context.Background(), cityPath, bdPath); err != nil {
 			return bdTrustVerdict{}, fmt.Errorf("bd version: %w", err)
 		}
 		w.gate = bdSubsetGate(bdPath, w.version)
@@ -412,7 +417,7 @@ func bdBuildInfoIsEnterprise(bi *debug.BuildInfo) bool {
 // difference, against inv (or, when inv is the Enterprise build, the closest
 // OSS pin).
 func bdBuildInfoRefusal(cityPath, bdPath, sum string, inv *bdflags.Inventory, err error) bdTrustVerdict {
-	version, _ := bdVerdictVersionProbe(cityPath, bdPath)
+	version, _ := bdVerdictVersionProbe(context.Background(), cityPath, bdPath)
 	v := newBdRefusedVerdict(sum, inv, []string{bdTruncateUTF8("build info: "+err.Error(), bdDiffDetailCap)})
 	v.DiffCount = 1
 	v.Closest = bdRefusalClosest(inv, version).Name
@@ -422,17 +427,18 @@ func bdBuildInfoRefusal(cityPath, bdPath, sum string, inv *bdflags.Inventory, er
 }
 
 // bdVerdictVersionProbe reads the version a binary reports (`bd version`)
-// in the walk's sandbox (bdSandboxCommand): "" when bd answered with no
-// version gc can read. It fails only when `bd version` did not run to
-// completion (it could not start, or was killed at its timeout). Tests
-// replace it.
-var bdVerdictVersionProbe = func(cityPath, bdPath string) (string, error) {
+// in the walk's sandbox (bdSandboxCommand), within ctx (a walk's deadline)
+// and bdWalkCommandTimeout: "" when bd answered with no version gc can
+// read. It fails when `bd version` did not run to completion (it could not
+// start, or was killed), and with a bdWalkSetupError, never remembered,
+// when gc could not create the scratch directory. Tests replace it.
+var bdVerdictVersionProbe = func(ctx context.Context, cityPath, bdPath string) (string, error) {
 	home, err := bdWalkScratchDir(cityPath)
 	if err != nil {
-		return "", nil
+		return "", bdWalkSetupError{fmt.Errorf("creating a scratch directory for bd version: %w", err)}
 	}
 	defer os.RemoveAll(home) //nolint:errcheck // best-effort cleanup
-	ctx, cancel := context.WithTimeout(context.Background(), bdWalkCommandTimeout)
+	ctx, cancel := context.WithTimeout(ctx, bdWalkCommandTimeout)
 	defer cancel()
 	out, err := bdSandboxCommand(ctx, bdPath, home, "version").Output()
 	if err != nil {

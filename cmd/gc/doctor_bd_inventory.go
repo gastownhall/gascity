@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/bdflags"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
@@ -217,9 +218,8 @@ func bdDoctorSubsetDetails(scopeRoot, bdPath string, v bdTrustVerdict, verbose b
 	out := []string{head}
 	var diffs []string
 	total := 0
-	var tripped []string
 	if v.Subset != nil {
-		diffs, total, tripped = v.Subset.Differences, v.Subset.DifferenceCount, v.Subset.Tripped
+		diffs, total = v.Subset.Differences, v.Subset.DifferenceCount
 	}
 	limit := bdDoctorDiffLimit
 	if verbose {
@@ -242,18 +242,55 @@ func bdDoctorSubsetDetails(scopeRoot, bdPath string, v bdTrustVerdict, verbose b
 		}
 		out = append(out, fmt.Sprintf("  (and %d more%s)", more, hint))
 	}
-	for _, t := range tripped {
-		out = append(out, "  tripwire: "+t)
-	}
 	return out
 }
 
 // bdDoctorRefusalDetails are a refused binary's doctor details: one line
 // naming the scope, the binary's reported version, path and short sha256,
-// and the closest pinned build, then its differences (bdDoctorDiffLines).
+// and what failed, as bdRefusalSummary says it (a tree that matched a pin
+// but failed identity or build info, a later build of a pinned series the
+// pinned-subset rule refused, or a tree that matches no pin, with the
+// closest pinned build); then, when the pinned-subset rule did not apply,
+// one line saying why (bdSubsetGateLine); then its reasons
+// (bdDoctorDiffLines), the tripwire's among them.
 func bdDoctorRefusalDetails(scopeRoot, bdPath string, v bdTrustVerdict) []string {
-	head := fmt.Sprintf("%s: %s matches no pinned gc bd inventory; differences from bd %s:", scopeRoot, bdBinaryLabel(v.Version, bdPath, v.SHA256), bdPinnedBuildLabel(bdVerdictClosest(v)))
-	return append([]string{head}, bdDoctorDiffLines(v)...)
+	binary := bdBinaryLabel(v.Version, bdPath, v.SHA256)
+	head := fmt.Sprintf("%s: %s matches no pinned gc bd inventory; differences from bd %s:", scopeRoot, binary, bdPinnedBuildLabel(bdVerdictClosest(v)))
+	judged := bdflags.InventoryByName(v.Judged)
+	switch {
+	case v.TreeMatched && judged != nil && !judged.Enterprise():
+		head = fmt.Sprintf("%s: %s has the commands of the pinned bd %s build, but gc cannot admit it:", scopeRoot, binary, bdPinnedBuildLabel(judged))
+	case v.TreeMatched:
+		head = fmt.Sprintf("%s: %s has the commands of a pinned bd build, but gc cannot admit it:", scopeRoot, binary)
+	case bdSubsetRuleRefused(v) && judged != nil:
+		head = fmt.Sprintf("%s: %s is judged as a later build of bd %s, and gc cannot admit it:", scopeRoot, binary, bdPinnedBuildLabel(judged))
+	}
+	out := []string{head}
+	if line := bdSubsetGateLine(v); line != "" {
+		out = append(out, "  "+line)
+	}
+	return append(out, bdDoctorDiffLines(v)...)
+}
+
+// bdSubsetGateLine says, in one line, why the pinned-subset rule did not
+// apply to a refused binary, or "" when it did or the verdict does not say.
+func bdSubsetGateLine(v bdTrustVerdict) string {
+	if v.Subset == nil {
+		return ""
+	}
+	switch v.Subset.Gate {
+	case bdflags.SubsetGateEnterpriseBuild:
+		return "(Enterprise builds are matched exactly only)"
+	case bdflags.SubsetGateUnreadable:
+		return "(gc cannot read the version it reports, so only an exact match admits it)"
+	case bdflags.SubsetGateNoSeries:
+		return "(gc pins no bd build of the series it reports, so only an exact match admits it)"
+	case bdflags.SubsetGateBelowPin:
+		return "(it reports a version below its series' pinned build, so only an exact match admits it)"
+	case bdflags.SubsetGateUnsupported:
+		return "(its series is matched exactly only)"
+	}
+	return ""
 }
 
 // bdDoctorDiffLines are a refusal verdict's differences, one detail line

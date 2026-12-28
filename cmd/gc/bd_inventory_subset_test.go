@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 )
 
@@ -104,6 +108,15 @@ func TestBdSubsetAdmitsLaterBuildsThatKeepWhatGcForwards(t *testing.T) {
 		},
 		"a command gc does not forward stopped parsing flags": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 			cmds["sync"].DisableFlagParsing = true
+		},
+		"a command gc does not forward prints a Flags section in its Long text": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			cmds["doctor"].Long = "Check the workspace.\n\nFlags:\n  --nothing   prose"
+		},
+		"a command gc does not forward gains a grouped child": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["doctor"]
+			c.AddGroup(&cobra.Group{ID: "more", Title: "More Commands:"})
+			child := &cobra.Command{Use: "deep", GroupID: "more", Run: func(*cobra.Command, []string) {}}
+			c.AddCommand(child)
 		},
 		"a command gc does not forward answers as another": func(root *cobra.Command, cmds map[string]*cobra.Command) {
 			registerFirst(root, cloneFlagsOf(cmds["doctor"], "aa", true, "doctor"))
@@ -291,7 +304,7 @@ func TestBdSubsetRequiresGcsParserSet(t *testing.T) {
 	}, nil)
 	bdBuildInfoCheck = func(_ string, inv *bdflags.Inventory) error {
 		return checkBdBuildInfo(&debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
-			{Path: "github.com/spf13/cobra", Version: "v1.10.2"},
+			{Path: "github.com/spf13/cobra", Version: "v1.10.2", Sum: bdflags.VettedParsers()[0].Sum},
 			{Path: "github.com/spf13/pflag", Version: "v1.0.11"},
 		}}, inv)
 	}
@@ -304,8 +317,9 @@ func TestBdSubsetRequiresGcsParserSet(t *testing.T) {
 		t.Fatalf("refusal = %s", msg)
 	}
 	for _, inv := range bdflags.Inventories() {
-		if got := []string{"github.com/spf13/cobra " + inv.Provenance.CobraVersion, "github.com/spf13/pflag " + inv.Provenance.PflagVersion}; !slices.Equal(got, bdflags.VettedParserSet()) {
-			t.Errorf("%s was dumped with %v, not gc's vetted set %v", inv.Name, got, bdflags.VettedParserSet())
+		vetted := bdflags.VettedParsers()
+		if inv.Provenance.CobraVersion != vetted[0].Version || inv.Provenance.PflagVersion != vetted[1].Version {
+			t.Errorf("%s was dumped with cobra %s and pflag %s, not gc's vetted set %v", inv.Name, inv.Provenance.CobraVersion, inv.Provenance.PflagVersion, vetted)
 		}
 	}
 }
@@ -913,6 +927,9 @@ func TestBdSubsetNeverForAnEnterpriseBuild(t *testing.T) {
 	if v.Match != "" || v.Subset == nil || v.Subset.Gate != bdflags.SubsetGateEnterpriseBuild || v.Judged != "" {
 		t.Fatalf("verdict = %+v (subset %+v); want an exact-only refusal", v, v.Subset)
 	}
+	if d := bdDoctorRefusalDetails("/city", f.bin, v); len(d) < 2 || d[1] != "  (Enterprise builds are matched exactly only)" {
+		t.Errorf("doctor = %q; want the scope gate's line", d)
+	}
 	if msg := newBdUninventoriedError(f.bin, v).Error(); strings.Contains(msg, "1.3.0 Enterprise") || !strings.Contains(msg, "differences from bd 1.5.0-rc.2") {
 		t.Errorf("the refusal = %s; want the OSS pin named, never the Enterprise one", msg)
 	}
@@ -958,5 +975,435 @@ func TestBdSubsetIdentityFailureRecordsKindAndWord(t *testing.T) {
 				t.Fatalf("no %s identity failure in %+v", tc.kind, v.Subset.Failures)
 			}
 		})
+	}
+}
+
+// newCommandThatRuns is a command the pin lacks; its Run says it ran.
+func newCommandThatRuns(name string, disableFlagParsing bool) *cobra.Command {
+	return &cobra.Command{Use: name, DisableFlagParsing: disableFlagParsing, Run: func(c *cobra.Command, args []string) {
+		_, _ = fmt.Fprintf(c.OutOrStdout(), "ran new %q %q\n", c.CommandPath(), args)
+	}}
+}
+
+// subsetFailureAt reports a failure of rule at path (and flag, when set).
+func subsetFailureAt(v bdTrustVerdict, rule bdflags.SubsetRule, path, flag string) bool {
+	return v.Subset != nil && slices.ContainsFunc(v.Subset.Failures, func(f bdflags.SubsetFailure) bool {
+		return f.Rule == rule && f.Path == path && (flag == "" || f.Flag == flag)
+	})
+}
+
+// TestBdSubsetRefusesANewSubcommandOfAForwardedCommand: gc bd forwards
+// `bd show <word>`, so a later build that adds a subcommand under show (or
+// under any forwarded command with no pinned children) is refused: bd would
+// run it for that word, while gc judged show.
+func TestBdSubsetRefusesANewSubcommandOfAForwardedCommand(t *testing.T) {
+	for _, path := range []string{"show", "close", "list", "comments add"} {
+		t.Run(path, func(t *testing.T) {
+			v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+				cmds[path].AddCommand(newCommandThatRuns("history", false))
+			}, "1.5.3")
+			if _, ok := bdAdmissionFromVerdict(v); ok || !subsetFailureAt(v, bdflags.RuleParentWords, path, "") {
+				t.Fatalf("verdict %q, subset %+v; want a refusal naming %q", v.Match, v.Subset, path)
+			}
+		})
+	}
+}
+
+// TestGcBdRefusesQualifiedOperandsUnderASubsetAdmission: on a single-store
+// city gc bd forwards every command, so the //NAME/ID and store-flag refusal
+// is the only guard, and a subset admission vouches for the pinned tree only
+// on what a split city forwards. Here bdp get's --select no longer takes a
+// value, so bd reads //work/x as a qualified operand; the refusal holds on
+// every city type, as do all of bdQualifiedRefused.
+func TestGcBdRefusesQualifiedOperandsUnderASubsetAdmission(t *testing.T) {
+	v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		replaceFlags(cmds["bdp get"], func(f *pflag.Flag) bool { return f.Name != "select" }, func(fs *pflag.FlagSet) {
+			fs.Bool("select", false, "Select the default projection")
+		})
+	}, "1.5.3")
+	adm, ok := bdAdmissionFromVerdict(v)
+	if !ok || adm.exact() {
+		t.Fatalf("verdict = %+v; want a subset admission", v)
+	}
+	argvs := append([][]string{{"bdp", "get", "--select", "//work/x"}}, bdQualifiedRefused...)
+	for name, opts := range map[string]bdParityOpts{"single-store": {}, "split": {storage: bdSQLRefusalSplitStorage}} {
+		for _, argv := range argvs {
+			t.Run(name+"/"+strings.Join(argv, " "), func(t *testing.T) {
+				c := newBdParityCity(t, opts)
+				prev := bdSplitInventoryResolver
+				bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) { return adm, nil }
+				t.Cleanup(func() { bdSplitInventoryResolver = prev })
+				var stdout, stderr bytes.Buffer
+				if code := doBd(argv, &stdout, &stderr); code != 1 {
+					t.Errorf("exit = %d, want 1 (stderr %q)", code, stderr.String())
+				}
+				if log := readBdParityLog(t, c.scratch); log != "" {
+					t.Errorf("bd ran: %s", bdFirstLine(log))
+				}
+			})
+		}
+	}
+}
+
+// TestBdSubsetRouteFlagsByShorthandAndHiddenName: a new root bool spelled
+// -r (close's --reason), -m (batch's --message) or --resolution (close's
+// hidden flag, visible nowhere gc bd forwards) would make bd's lookup read
+// `-r show close gc-1` as show where gc judged close.
+func TestBdSubsetRouteFlagsByShorthandAndHiddenName(t *testing.T) {
+	for name, tc := range map[string]struct{ short, long, want string }{
+		"a forwarded flag's shorthand":         {"r", "zz-recent", "-r"},
+		"a shorthand some forwarded flag uses": {"m", "zz-merge", "-m"},
+		"a hidden forwarded flag's name":       {"", "resolution", "--resolution"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, _ := subsetVerdict(t, func(root *cobra.Command, _ map[string]*cobra.Command) {
+				root.Flags().BoolP(tc.long, tc.short, false, "New")
+			}, "1.5.3")
+			if _, ok := bdAdmissionFromVerdict(v); ok || !subsetFailureAt(v, bdflags.RuleRouteFlags, "", tc.want) {
+				t.Fatalf("verdict %q, subset %+v; want a route-flags refusal at the root for %s", v.Match, v.Subset, tc.want)
+			}
+		})
+	}
+}
+
+// TestBdSubsetRefusesARemovedChildOfAForwardingParent: a build without a
+// pinned child of a forwarding parent that gc does not forward (human
+// dismiss) is refused: its self-probe answers as the parent.
+func TestBdSubsetRefusesARemovedChildOfAForwardingParent(t *testing.T) {
+	v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		cmds["human"].RemoveCommand(cmds["human dismiss"])
+	}, "1.5.3")
+	if _, ok := bdAdmissionFromVerdict(v); ok || v.Subset == nil || !slices.ContainsFunc(v.Subset.Failures, func(f bdflags.SubsetFailure) bool {
+		return strings.Contains(f.String(), `"human dismiss"`)
+	}) {
+		t.Fatalf("verdict %q, subset %+v; want a refusal naming human dismiss", v.Match, v.Subset)
+	}
+}
+
+// TestBdSubsetRefusesAHiddenChildOfAForwardingParentThatStoppedParsingFlags:
+// a pinned child of a forwarding parent, hidden in the later build and
+// switched to DisableFlagParsing with a new alias, is never listed, so only
+// its self-probe can prove its identity, and it fails.
+func TestBdSubsetRefusesAHiddenChildOfAForwardingParentThatStoppedParsingFlags(t *testing.T) {
+	v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		c := cmds["graph check"]
+		c.Hidden, c.DisableFlagParsing = true, true
+		c.Aliases = append(c.Aliases, "foo")
+	}, "1.5.3")
+	if _, ok := bdAdmissionFromVerdict(v); ok {
+		t.Fatalf("admitted: %+v", v.Subset)
+	}
+}
+
+// TestBdVersionIsReadOnlyWithoutAnExactMatch: a walk whose tree matches a
+// pin exactly, with identity holding, never runs `bd version`.
+func TestBdVersionIsReadOnlyWithoutAnExactMatch(t *testing.T) {
+	f := newBdIdentityFixture(t, rc2(t), nil, nil)
+	var reads atomic.Int64
+	prev := bdVerdictVersionProbe
+	bdVerdictVersionProbe = func(context.Context, string, string) (string, error) { reads.Add(1); return "1.5.0-rc.2", nil }
+	t.Cleanup(func() { bdVerdictVersionProbe = prev })
+	if v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err != nil || v.Match != bdMatchExact || reads.Load() != 0 {
+		t.Fatalf("verdict %q, %v; bd version read %d times", v.Match, err, reads.Load())
+	}
+}
+
+// TestBdVersionRunClassification: a `bd version` that does not run to
+// completion is a walk error, never cached; one that completes with output
+// gc cannot read is the unreadable-version refusal, cached like any other.
+func TestBdVersionRunClassification(t *testing.T) {
+	probe := bdVerdictVersionProbe
+	for name, tc := range map[string]struct {
+		script  string
+		walkErr bool
+	}{
+		"killed":      {"case \"$1\" in version) kill -9 $$;; esac\nexit 0\n", true},
+		"unparseable": {"case \"$1\" in version) echo 'bd version garbage'; exit 0;; esac\nexit 0\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBdIdentityFixture(t, rc2(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+				cmds["close"].Flags().Lookup("reason").Usage = "Why the issue was closed"
+			}, nil)
+			bdVerdictVersionProbe = probe
+			writeScriptBd(t, f.bin, tc.script)
+			v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+			if tc.walkErr {
+				if err == nil {
+					t.Fatalf("verdict %+v; want a walk error", v)
+				}
+				for _, e := range loadBdTrustCache(f.city).Entries {
+					if e.WalkError == "" {
+						t.Fatalf("cached as a verdict: %+v", e)
+					}
+				}
+				return
+			}
+			if err != nil || v.Match != "" || v.Subset == nil || v.Subset.Gate != bdflags.SubsetGateUnreadable {
+				t.Fatalf("verdict %+v, %v; want the unreadable-version refusal", v, err)
+			}
+			runs := f.calls.Load()
+			if again, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err != nil || again.Source != "cache" || f.calls.Load() != runs {
+				t.Fatalf("second resolution from %q, %v; want the cached refusal", again.Source, err)
+			}
+		})
+	}
+}
+
+// TestBdDoctorSaysWhatFailed: doctor names what failed as gc bd does: a
+// tree that matched a pin but failed build info, and a later build the
+// pinned-subset rule refused, are never "matches no pinned inventory".
+func TestBdDoctorSaysWhatFailed(t *testing.T) {
+	inv := rc2(t)
+	f := newBdIdentityFixture(t, inv, nil, nil)
+	stubBdVerdictVersion(t, inv.PinnedVersion())
+	bdBuildInfoCheck = func(string, *bdflags.Inventory) error { return errors.New("built with pflag v9") }
+	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil || !v.TreeMatched {
+		t.Fatalf("verdict %+v, %v", v, err)
+	}
+	if d := bdDoctorRefusalDetails("/city", f.bin, v); !strings.Contains(d[0], "has the commands of the pinned bd 1.5.0-rc.2 build, but gc cannot admit it") {
+		t.Errorf("doctor = %q", d)
+	}
+	pinBdBuildInfoForTest(t)
+	v, f = subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		cmds["list"].Flags().Lookup("limit").DefValue = "51"
+	}, "1.5.3")
+	if d := bdDoctorRefusalDetails("/city", f.bin, v); !strings.Contains(d[0], "is judged as a later build of bd 1.5.0-rc.2, and gc cannot admit it") || strings.Contains(d[0], "matches no") {
+		t.Errorf("doctor = %q", d)
+	}
+}
+
+// TestBdExactRuleKeepsIdentityOnEveryWalkedPath: a tree equal to the pin
+// whose command gc does not forward (doctor) no longer prints a Usage
+// section fails the exact rule's identity check on every walked path, so
+// the binary is judged by the pinned-subset rule instead: admitted as a
+// later build, with the failure listed among what differs, never exact.
+func TestBdExactRuleKeepsIdentityOnEveryWalkedPath(t *testing.T) {
+	inv := rc2(t)
+	dropUsage := func(path []string, out string) string {
+		if strings.Join(path, " ") != "doctor" {
+			return out
+		}
+		var kept []string
+		skip := false
+		for _, line := range strings.Split(out, "\n") {
+			switch {
+			case line == "Usage:":
+				skip = true
+				continue
+			case skip && strings.TrimSpace(line) == "":
+				skip = false
+				continue
+			case skip:
+				continue
+			}
+			kept = append(kept, line)
+		}
+		return strings.Join(kept, "\n")
+	}
+	f := newBdIdentityFixture(t, inv, nil, dropUsage)
+	stubBdVerdictVersion(t, "1.5.3")
+	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Match != bdMatchSubset || v.Inventory != "" || v.Subset == nil || !slices.ContainsFunc(v.Subset.Differences, func(d string) bool {
+		return strings.HasPrefix(d, "identity, on a command gc bd does not forward: ") && strings.Contains(d, `"doctor"`)
+	}) {
+		t.Fatalf("verdict %q (inventory %q), subset %+v; want a subset admission listing doctor's identity", v.Match, v.Inventory, v.Subset)
+	}
+}
+
+// TestBdSubsetHelpIsForwardedOnlyWithNoWordAfterTheCommand: under a subset
+// admission --help is forwarded only as `gc bd <command> --help`: a word
+// after the command could name a command the build added there. The exact
+// rule is unchanged.
+func TestBdSubsetHelpIsForwardedOnlyWithNoWordAfterTheCommand(t *testing.T) {
+	inv := rc2(t)
+	v, _ := subsetVerdict(t, func(root *cobra.Command, cmds map[string]*cobra.Command) {
+		root.AddCommand(newCommandThatRuns("zz-run", true))
+		cmds["mol"].AddCommand(newCommandThatRuns("zz-run", true))
+		cmds["dep"].AddCommand(newCommandThatRuns("zz-run", true))
+	}, "1.5.3")
+	adm, ok := bdAdmissionFromVerdict(v)
+	if !ok || adm.exact() {
+		t.Fatalf("verdict = %+v; want a subset admission", v)
+	}
+	for _, argv := range [][]string{
+		{"mol", "zz-run", "--help"},
+		{"dep", "zz-run", "-h"},
+		{"mol", "zz-run", "x", "-h"},
+		{"--help", "show", "zz-run"},
+		{"-h", "mol", "zz-run"},
+		{"--help", "list", "zz-run"},
+		{"--help", "show", "asbuilt"},
+		{"show", "gc-1", "--help"},
+	} {
+		if got := resolveBdSplitCommandFor(adm, argv, "/scope"); got.refusal == "" {
+			t.Errorf("subset: %q forwarded as help for %q", argv, got.path)
+		}
+	}
+	for _, argv := range [][]string{
+		{"show", "--help"},
+		{"view", "--help"},
+		{"dep", "rm", "--help"},
+		{"--help"},
+		{"-h"},
+		{"mol", "wisp", "gc", "--help"},
+		{"--json", "show", "--help"},
+		{"show", "-h", "--json"},
+		{"mol", "--help"},
+		{"dep", "--help"},
+	} {
+		if got := resolveBdSplitCommandFor(adm, argv, "/scope"); got.refusal != "" {
+			t.Errorf("subset: %q refused: %s", argv, got.refusal)
+		}
+	}
+	exact := bdExactAdmission(inv)
+	for _, argv := range [][]string{{"show", "gc-1", "--help"}, {"show", "--help"}, {"mol", "wisp", "gc", "--help"}} {
+		if got := resolveBdSplitCommandFor(exact, argv, "/scope"); got.refusal != "" {
+			t.Errorf("exact: %q refused: %s", argv, got.refusal)
+		}
+	}
+}
+
+// TestBdHelpShapeAndListingsAreRead: a child listed under a command group,
+// a child whose name gc cannot read, flag text in a command's Long text, a
+// hidden command whose Use holds a newline, and a second Aliases section
+// printed from Example text are each seen, for a build reporting the
+// pinned version (where the exact rule used to admit some of them) and for
+// a later one, and the binary is refused.
+func TestBdHelpShapeAndListingsAreRead(t *testing.T) {
+	inv := rc2(t)
+	closeFlags := inv.HelpTree()["close"].Flags
+	var reasonLine string
+	for _, l := range strings.Split(closeFlags, "\n") {
+		if strings.Contains(l, "--reason ") {
+			reasonLine = l
+		}
+	}
+	cases := map[string]bdMirrorMutation{
+		"a child of a forwarded command under a group": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["close"]
+			c.AddGroup(&cobra.Group{ID: "more", Title: "More Commands:"})
+			child := newCommandThatRuns("all", false)
+			child.GroupID = "more"
+			c.AddCommand(child)
+		},
+		"a child of a forwarded command gc cannot read": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			cmds["close"].AddCommand(newCommandThatRuns("all.open", false))
+		},
+		"a forwarding parent's children all grouped, one new": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["comments"]
+			c.AddGroup(&cobra.Group{ID: "all", Title: "Comment Commands:"})
+			for _, sub := range c.Commands() {
+				sub.GroupID = "all"
+			}
+			child := newCommandThatRuns("purge", false)
+			child.GroupID = "all"
+			c.AddCommand(child)
+		},
+		"flag text in the Long text, the flag changed and hidden": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["close"]
+			f := c.Flags().Lookup("reason")
+			f.NoOptDefVal, f.Hidden = "Closed", true
+			c.Long = "Close one or more issues.\n\nFlags:\n" + reasonLine
+		},
+		"the whole flag block in the Long text, every flag hidden": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["close"]
+			c.Flags().Lookup("reason").NoOptDefVal = "Closed"
+			c.Flags().VisitAll(func(f *pflag.Flag) { f.Hidden = true })
+			c.Long = "Close one or more issues.\n\nFlags:\n" + closeFlags
+		},
+		"flag text in the Long text of a command with no alias": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["list"]
+			var line string
+			for _, l := range strings.Split(inv.HelpTree()["list"].Flags, "\n") {
+				if strings.Contains(l, "--limit ") {
+					line = l
+				}
+			}
+			f := c.Flags().Lookup("limit")
+			f.NoOptDefVal, f.Hidden = "50", true
+			c.Long = "List issues.\n\nFlags:\n" + line
+		},
+		"a hidden command whose Use holds a newline": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			x := &cobra.Command{Use: "list\nx", Aliases: []string{"list"}, Hidden: true, Run: func(*cobra.Command, []string) {}}
+			x.Flags().AddFlagSet(cmds["list"].LocalNonPersistentFlags())
+			registerFirst(root, x)
+		},
+		"a second Aliases section from Example text": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			x := &cobra.Command{
+				Use: "aa", Aliases: []string{"done"}, Hidden: true, Run: func(*cobra.Command, []string) {},
+				Annotations: map[string]string{cobra.CommandDisplayNameAnnotation: "close"},
+				Example:     "Aliases:\n  close, done",
+			}
+			x.Flags().AddFlagSet(cmds["close"].LocalNonPersistentFlags())
+			registerFirst(root, x)
+		},
+	}
+	for name, mutate := range cases {
+		for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
+			t.Run(name+"/"+version, func(t *testing.T) {
+				v, _ := subsetVerdict(t, mutate, version)
+				if _, ok := bdAdmissionFromVerdict(v); ok {
+					t.Fatalf("admitted as %q (subset %+v, identity %+v)", v.Match, v.Subset, v.Identity)
+				}
+			})
+		}
+	}
+	// A grouped child's store-shaped name trips the tripwire.
+	v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		c := cmds["close"]
+		c.AddGroup(&cobra.Group{ID: "more", Title: "More Commands:"})
+		child := newCommandThatRuns("remote-sync", false)
+		child.GroupID = "more"
+		c.AddCommand(child)
+	}, "1.5.3")
+	if v.Subset == nil || len(v.Subset.Tripped) == 0 {
+		t.Fatalf("the tripwire did not see a grouped child: %+v", v.Subset)
+	}
+}
+
+// TestBdVouchUsedNamesThePinnedVersion: the gc_bd.vouch_used event names
+// the pinned build by its version, never by its inventory id.
+func TestBdVouchUsedNamesThePinnedVersion(t *testing.T) {
+	city := t.TempDir()
+	recordBdVouchUsed(city, "/opt/bd-vouch-used-test", strings.Repeat("d", 64), "bd-1.5.0")
+	data, err := os.ReadFile(filepath.Join(city, ".gc", "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "on the city's vouch for bd 1.5.0-rc.2") || strings.Contains(string(data), "vouch for bd-1.5.0") {
+		t.Fatalf("event = %s", data)
+	}
+}
+
+// TestBdVersionProbeScratchFailureIsASetupError: gc's own failure to
+// create the version probe's scratch directory is a setup error (never
+// remembered, never a cached unreadable-version refusal), and a walk that
+// meets it records nothing.
+func TestBdVersionProbeScratchFailureIsASetupError(t *testing.T) {
+	city := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(city, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	_, err := bdVerdictVersionProbe(context.Background(), city, "/bin/true")
+	var setup bdWalkSetupError
+	if !errors.As(err, &setup) {
+		t.Fatalf("err = %v; want a setup error", err)
+	}
+	f := newBdIdentityFixture(t, rc2(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		cmds["close"].Flags().Lookup("reason").Usage = "Why the issue was closed"
+	}, nil)
+	prev := bdVerdictVersionProbe
+	bdVerdictVersionProbe = func(context.Context, string, string) (string, error) { return "", setup }
+	t.Cleanup(func() { bdVerdictVersionProbe = prev })
+	if v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err == nil || !errors.As(err, &setup) {
+		t.Fatalf("verdict %+v, %v; want the setup error", v, err)
+	}
+	if entries := loadBdTrustCache(f.city).Entries; len(entries) != 0 {
+		t.Fatalf("a setup error was remembered: %+v", entries)
 	}
 }

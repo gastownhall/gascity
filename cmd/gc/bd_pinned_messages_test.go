@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,7 +88,7 @@ func writeFakeBdVersion(t *testing.T, bin, line string) {
 func stubBdVerdictVersion(t *testing.T, version string) {
 	t.Helper()
 	prev := bdVerdictVersionProbe
-	bdVerdictVersionProbe = func(string, string) (string, error) { return version, nil }
+	bdVerdictVersionProbe = func(context.Context, string, string) (string, error) { return version, nil }
 	t.Cleanup(func() { bdVerdictVersionProbe = prev })
 }
 
@@ -274,13 +275,16 @@ func TestBdDoctorShowsTwentyOneLineDifferences(t *testing.T) {
 	// would be admitted; TestBdDoctorWarnsAboutASubsetAdmission).
 	writeFakeBdVersion(t, bin, "bd version 1.6.1 (dev)")
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
-	if r.Status != doctor.StatusError || len(r.Details) != 1+bdDoctorDiffLimit+1 {
-		t.Fatalf("doctor = %+v; want a header, %d differences and a tail", r, bdDoctorDiffLimit)
+	if r.Status != doctor.StatusError || len(r.Details) != 2+bdDoctorDiffLimit+1 {
+		t.Fatalf("doctor = %+v; want a header, the scope gate's line, %d differences and a tail", r, bdDoctorDiffLimit)
 	}
 	if want := "bd 1.6.1 at " + bin; !strings.Contains(r.Details[0], want) || !strings.Contains(r.Details[0], "differences from bd "+newest.PinnedVersion()) {
 		t.Errorf("header %q does not name %q and the closest build", r.Details[0], want)
 	}
-	for _, d := range r.Details[1 : 1+bdDoctorDiffLimit] {
+	if want := "  (gc pins no bd build of the series it reports, so only an exact match admits it)"; r.Details[1] != want {
+		t.Errorf("gate line %q, want %q", r.Details[1], want)
+	}
+	for _, d := range r.Details[2 : 2+bdDoctorDiffLimit] {
 		if !strings.HasPrefix(d, "  ") || !strings.HasSuffix(d, ": adds --zz-new") {
 			t.Errorf("detail %q is not a one-line difference", d)
 		}
@@ -465,7 +469,7 @@ func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
 	t.Setenv("DO_NOT_TRACK", "")
 	t.Setenv("BEADS_DIR", city)
 	t.Setenv("GC_PROBE_LEAK", "1")
-	if got, err := bdVerdictVersionProbe(city, bin); got != "1.5.3" || err != nil {
+	if got, err := bdVerdictVersionProbe(context.Background(), city, bin); got != "1.5.3" || err != nil {
 		t.Fatalf("probe = %q, %v; want 1.5.3", got, err)
 	}
 	cwdData, err := os.ReadFile(dump + ".cwd")
@@ -511,7 +515,7 @@ func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
 	t.Cleanup(func() { bdWalkCommandTimeout = prev })
 	// It did not run to completion, so it is an error, not an unreadable
 	// version.
-	if got, err := bdVerdictVersionProbe(city, bin); got != "" || err == nil {
+	if got, err := bdVerdictVersionProbe(context.Background(), city, bin); got != "" || err == nil {
 		t.Fatalf("a hung probe = %q, %v; want none, and an error", got, err)
 	}
 	pidData, err := os.ReadFile(pidFile)
@@ -562,7 +566,7 @@ func TestBdBuildInfoRefusalNamesVersionsNotIDs(t *testing.T) {
 	f := newTrustFixture(t, enterprise.HelpTree())
 	bdBuildInfoCheck = func(_ string, inv *bdflags.Inventory) error {
 		return checkBdBuildInfo(&debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
-			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion},
+			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion, Sum: bdflags.VettedParsers()[0].Sum},
 			{Path: "github.com/spf13/pflag", Version: "v1.0.11"},
 		}}, inv)
 	}

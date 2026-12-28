@@ -543,13 +543,26 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// city before any guard below reads an id or runs bd
 	// (bd_qualified_operand.go). A bead id never starts with // or -, so the
 	// write-id guard below never reads one that does.
+	split := workStoreClassHolds(cfg) != nil
+	nonExact := false
 	scopeInventory := sync.OnceValues(func() (*bdflags.Inventory, error) {
 		adm, err := bdSplitInventoryResolver(cityPath, cfg, target)
+		nonExact = err == nil && adm.inv != nil && !adm.exact()
 		return adm.inv, err
 	})
-	if msg, refused := bdOtherServiceRefusal(bdArgs, workStoreClassHolds(cfg) != nil, scopeInventory); refused {
+	if msg, refused := bdOtherServiceRefusal(bdArgs, split, scopeInventory); refused {
 		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	// A non-exact admission proves the pinned tree only for what a split
+	// city's gc bd forwards and routes through, and a split city refuses
+	// every other command. Elsewhere gc bd forwards every command, so such a
+	// binary also gets the conservative scans a binary no pin matches gets.
+	if nonExact && !split {
+		if msg, refused := bdOtherServiceRefusal(bdArgs, split, nil); refused {
+			fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 	}
 	// The write guard and the close gate read argv through bdGuardArgsFor
 	// (bd_guard_verb.go): the canonical verb first, whatever alias, leading

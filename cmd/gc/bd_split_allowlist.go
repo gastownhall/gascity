@@ -589,6 +589,13 @@ func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot s
 		if !verified(path) {
 			return refuse("gc bd %s --help: refused on this split city: %s (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdUnvettedHelpRefusal, bdPinnedBuildLabel(inv))
 		}
+		// Under a non-exact admission a word after the command words may
+		// name a command this build added below the command gc resolved
+		// (under a route node, new commands are allowed), so help is
+		// forwarded only with no such word.
+		if !adm.exact() && len(res.Positionals) > 0 {
+			return refuse("gc bd %s --help: refused on this split city: on this bd build gc forwards help only as `gc bd <command> --help`, with no argument after the command (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdPinnedBuildLabel(inv))
+		}
 		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 	}
 	tokens := strings.Fields(path)

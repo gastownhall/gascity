@@ -253,28 +253,42 @@ func (v bdTrustVerdict) currentPolicy() bool {
 // Version 1 (no policy recorded) was the exact tree match alone; 2 adds the
 // identity checks (I1: every walked path and every pinned alias on a route
 // answers as itself; I2: the root's runnable state); 3 adds the
-// pinned-subset rule and its scope gate.
-const bdTrustRuleVersion = "gc-bd-trust/3 exact+identity+subset"
+// pinned-subset rule and its scope gate; 4 reads every command listing and
+// refuses a help that is not cobra's shape, checks the parser modules' path
+// and checksum, and widens the tripwire's matching (plurals, compounds,
+// camelCase).
+const bdTrustRuleVersion = "gc-bd-trust/4 exact+identity+subset"
 
 // bdTrustPolicy is the policy hash a verdict judged against inv is valid
 // under: sha256 of the rule version, the required set R and the forwarding
 // parents F (computed from inv and bdSplitAllowlist, so an allowlist change
 // re-judges), the bd reads gc's own judges run (J), the tripwire's word
-// list, and the cobra/pflag set gc's mirror parses with. inv is nil for a
-// refusal no rule judged against an inventory, which then depends on the
-// rule version, J, the word list and the parser set alone.
+// list, the pinned builds the scope gate admits later builds of
+// (bdSupportedPinnedBuilds), and the cobra/pflag set gc's mirror parses
+// with. inv is nil for a refusal no rule judged against an inventory, which
+// then depends on everything but R and F.
 func bdTrustPolicy(inv *bdflags.Inventory) string {
 	var required, parents []string
 	if inv != nil {
 		required, parents = inv.RouteSets(bdSplitAllowlistPaths())
 	}
-	return bdTrustPolicyHash(bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdflags.VettedParserSet())
+	return bdTrustPolicyHash(bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdSupportedPinNames(), bdflags.VettedParserSet())
+}
+
+// bdSupportedPinNames names the scope gate's input, bdSupportedPinnedBuilds,
+// for the policy hash.
+func bdSupportedPinNames() []string {
+	var out []string
+	for _, inv := range bdSupportedPinnedBuilds() {
+		out = append(out, inv.Name)
+	}
+	return out
 }
 
 // bdTrustPolicyHash is bdTrustPolicy's pure hash of its inputs. Each list is
 // length-prefixed under its own name, so no element can move between inputs
 // without changing the hash.
-func bdTrustPolicyHash(rule string, required, parents, judgeReads, tripwire, parsers []string) string {
+func bdTrustPolicyHash(rule string, required, parents, judgeReads, tripwire, supported, parsers []string) string {
 	h := sha256.New()
 	field := func(name string, vals []string) {
 		_, _ = fmt.Fprintf(h, "%s\x00%d\x00", name, len(vals))
@@ -287,6 +301,7 @@ func bdTrustPolicyHash(rule string, required, parents, judgeReads, tripwire, par
 	field("F", parents)
 	field("J", judgeReads)
 	field("T", tripwire)
+	field("supported", supported)
 	field("parsers", parsers)
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -470,7 +485,12 @@ var bdBuildInfoCheck = func(path string, inv *bdflags.Inventory) error {
 	return checkBdBuildInfo(bi, inv)
 }
 
-// checkBdBuildInfo is bdBuildInfoCheck's rule on decoded build info.
+// checkBdBuildInfo is bdBuildInfoCheck's rule on decoded build info: bd's
+// cmd/bd, built with the inventory's cobra and pflag, which must be the
+// vetted modules themselves: not replaced by another module (a replacement
+// with the same path and version is the module itself), and with the
+// vetted go.sum checksum (a vendored or locally modified build records
+// none, or another).
 func checkBdBuildInfo(bi *debug.BuildInfo, inv *bdflags.Inventory) error {
 	if !strings.HasSuffix(bi.Path, "/cmd/bd") {
 		return fmt.Errorf("its main package is %q, not bd's cmd/bd", bi.Path)
@@ -479,18 +499,30 @@ func checkBdBuildInfo(bi *debug.BuildInfo, inv *bdflags.Inventory) error {
 		"github.com/spf13/cobra": inv.Provenance.CobraVersion,
 		"github.com/spf13/pflag": inv.Provenance.PflagVersion,
 	}
+	sums := map[string]string{}
+	for _, p := range bdflags.VettedParsers() {
+		sums[p.Path+" "+p.Version] = p.Sum
+	}
 	for _, dep := range bi.Deps {
+		v, ok := want[dep.Path]
+		if !ok {
+			continue
+		}
+		name := dep.Path[strings.LastIndex(dep.Path, "/")+1:]
 		m := dep
 		if dep.Replace != nil {
+			if dep.Replace.Path != dep.Path || dep.Replace.Version != dep.Version {
+				return fmt.Errorf("its build replaces %s %s with %s %s; gc parses with %s %s itself; install a bd built with it or upgrade gc", name, dep.Version, dep.Replace.Path, dep.Replace.Version, name, v)
+			}
 			m = dep.Replace
 		}
-		if v, ok := want[dep.Path]; ok {
-			if m.Version != v {
-				name := dep.Path[strings.LastIndex(dep.Path, "/")+1:]
-				return fmt.Errorf("built with %s %s; gc parses with %s; install a bd built with %s or upgrade gc", name, m.Version, v, v)
-			}
-			delete(want, dep.Path)
+		if m.Version != v {
+			return fmt.Errorf("built with %s %s; gc parses with %s; install a bd built with %s or upgrade gc", name, m.Version, v, v)
 		}
+		if want := sums[dep.Path+" "+v]; m.Sum != want {
+			return fmt.Errorf("built with %s %s whose checksum is %q, not the vetted %q (a vendored or modified copy); install a bd built from the released module or upgrade gc", name, v, m.Sum, want)
+		}
+		delete(want, dep.Path)
 	}
 	for path := range want {
 		return fmt.Errorf("its build info lists no %s", path)
@@ -613,6 +645,9 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 		return bdTrustVerdict{}, fmt.Errorf("checking %s's command tree: %w", id.Path, walkErr)
 	}
 	v, err := judgeBdWalk(cityPath, id.Path, sum, walk)
+	if errors.As(err, &setup) {
+		return bdTrustVerdict{}, fmt.Errorf("preparing to check %s: %w", id.Path, err)
+	}
 	if err != nil {
 		record(bdTrustCacheEntry{WalkError: err.Error(), ErrorUntil: time.Now().Add(bdWalkErrorTTL), bdTrustVerdict: bdTrustVerdict{Policy: bdTrustPolicy(nil)}})
 		return bdTrustVerdict{}, fmt.Errorf("checking %s's command tree: %w", id.Path, err)
@@ -824,6 +859,10 @@ func bdAdmissionFromVerdict(v bdTrustVerdict) (bdSplitAdmission, bool) {
 		for _, p := range required {
 			a.verified[p] = true
 		}
+		// A subset admission today has no identity failure and passed I2,
+		// so these two only matter for an admission that records some (an
+		// operator's admission of a build the rule refused): it keeps the
+		// paths that failed identity unverified and bare gc bd refused.
 		if v.Subset != nil {
 			for _, f := range v.Subset.Failures {
 				if f.Rule == bdflags.RuleIdentity {
