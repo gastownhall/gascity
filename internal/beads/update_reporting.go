@@ -47,11 +47,14 @@ var _ UpdateReporter = (*BdStore)(nil)
 // would otherwise issue to confirm the write. Output that does not carry the
 // row (an older bd, or a shape change) falls back to Get.
 func (s *BdStore) UpdateReporting(id string, opts UpdateOpts) (UpdatedRow, error) {
+	if err := refuseNonBdIDs("updating bead", id); err != nil {
+		return UpdatedRow{}, err
+	}
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return UpdatedRow{}, err
 	}
-	args := bdUpdateArgs(id, opts)
-	if len(args) == 3 {
+	args, ok := bdUpdateArgs(id, opts)
+	if !ok {
 		// No fields to update: Update is a no-op, so report the row as it is.
 		return s.readBackUpdatedRow(id)
 	}

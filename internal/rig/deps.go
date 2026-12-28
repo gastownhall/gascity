@@ -39,6 +39,14 @@ type Deps struct {
 	// Cfg is the city config the caller loaded for edit.
 	Cfg *config.City
 
+	// BeforeMkdir, when non-nil, runs immediately before Provision creates an
+	// absent rig directory; a non-nil error aborts the add before anything is
+	// created. It is not called when the path already exists. The HTTP rig-create
+	// path wires city-root containment here so the check sits as close to the
+	// MkdirAll as the layering allows (narrowing the check-to-create window, not
+	// closing it); the local CLI leaves it nil and registers rigs anywhere.
+	BeforeMkdir func(rigPath string) error
+
 	// InitStore initializes the rig's bead store (cmd/gc initDirIfReady). It
 	// returns deferred=true when live init is punted to the controller/startup.
 	// Required.
@@ -115,6 +123,12 @@ type Deps struct {
 	StoreContract func(cityPath string) bool
 	// DoltSkip reports GC_DOLT=skip (cmd/gc gcDoltSkip). nil = false.
 	DoltSkip func() bool
+	// CheckSharedStore asks whether another live city uses the store the rig
+	// add just initialized or attached (cmd/gc checkSharedRigStore). Provision
+	// calls it after the store init and before city.toml changes, unless the
+	// init was deferred: a non-nil error refuses the add and rolls the init
+	// back like a failed one, and each warning is a warning step. nil = skip.
+	CheckSharedStore func(rigName, rigPath string) (warnings []string, err error)
 	// PostProvision runs caller-specific side effects after the core writes
 	// succeed (CLI: hooks/formulas/.env/reload; API: the mutateAndPoke config
 	// commit + reconciler Poke). nil = skip. Its error does NOT trigger rollback

@@ -4,14 +4,18 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // TestGcBdSplitMolBurnJudgesWhatItDeletes: `mol burn` deletes the molecule an
@@ -185,7 +189,7 @@ func TestGcBdSplitMolBurnJudgesWhatAPersistentBurnCascadesTo(t *testing.T) {
 // pinned build resolves it to dep list.
 func TestBdDependentsArgsListEveryDependent(t *testing.T) {
 	args := bdDependentsArgs([]string{"demo-1", "demo-1.1"})
-	if want := []string{"dep", "list", "--direction=up", "--json", "demo-1", "demo-1.1"}; !slices.Equal(args, want) {
+	if want := []string{"dep", "list", "--direction=up", "--json", "--", "demo-1", "demo-1.1"}; !slices.Equal(args, want) {
 		t.Errorf("bd %v, want bd %v", args, want)
 	}
 	for _, inv := range bdflags.Inventories() {
@@ -266,7 +270,7 @@ func TestGcBdSplitMolWispGCJudgesBdsDryRun(t *testing.T) {
 		if g.refusal != "" || len(reads) != 2 {
 			t.Errorf("gc bd %s: refused=%q after %d read(s); want it forwarded after two dry runs", strings.Join(argv, " "), g.refusal, len(reads))
 		}
-		if want := []string{"delete", "--force", "demo-w1", "demo-w2"}; !slices.Equal(g.args, want) {
+		if want := []string{"delete", "--force", "--", "demo-w1", "demo-w2"}; !slices.Equal(g.args, want) {
 			t.Errorf("gc bd %s forwards bd %v, want bd's delete of the wisps gc checked, %v", strings.Join(argv, " "), g.args, want)
 		}
 	}
@@ -345,13 +349,13 @@ func TestGcBdSplitMolWispGCDeletesOnlyTheWispsItChecked(t *testing.T) {
 	if g.refusal != "" {
 		t.Fatalf("refused: %q", g.refusal)
 	}
-	if want := []string{"delete", "--force", "--actor=deacon", "--json=true", "--quiet=true", "demo-w3", "demo-w1"}; !slices.Equal(g.args, want) {
+	if want := []string{"delete", "--force", "--actor=deacon", "--json=true", "--quiet=true", "--", "demo-w3", "demo-w1"}; !slices.Equal(g.args, want) {
 		t.Errorf("forwarded bd %v, want bd %v", g.args, want)
 	}
 	if !slices.Equal(asked, selections[0]) {
 		t.Errorf("the binding was asked about %v, want the wisps the first dry run selected %v", asked, selections[0])
 	}
-	for _, id := range g.args[5:] {
+	for _, id := range g.args[6:] {
 		if !slices.Contains(asked, id) {
 			t.Errorf("the forwarded delete names %s, which gc did not check", id)
 		}
@@ -530,5 +534,56 @@ func TestBdWispGCDefaultAgeMeetsTheFloor(t *testing.T) {
 		if !found {
 			t.Errorf("%s: mol wisp gc has no --age", inv.Name)
 		}
+	}
+}
+
+// splitJudgeNonLocalIDs are ids that bd would not read as a plain local bead
+// id if passed positionally.
+var splitJudgeNonLocalIDs = []string{"-a/b", "--a=b/c", "--a", "-ab", "a/b", "a@b"}
+
+// TestSplitJudgeReadsNeverPassANonLocalID: the judges' own bd reads put ids
+// after --, and an id that is not a plain local bead id is refused before bd
+// runs: the dependents read (bdGuardRead refuses it), the
+// burn member walk, and the wisp gc, which refuses the whole gc so nothing is
+// partly deleted.
+func TestSplitJudgeReadsNeverPassANonLocalID(t *testing.T) {
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\necho \"$*\" >> "+ran+"\n"), 0o755); err != nil { //nolint:gosec // test fixture must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	for _, id := range splitJudgeNonLocalIDs {
+		args := bdDependentsArgs([]string{"demo-1", id})
+		if sep := slices.Index(args, "--"); sep < 0 || slices.Contains(args[:sep], id) {
+			t.Errorf("bd %q: want every id after --", args)
+		}
+		if _, err := bdGuardRead(t.TempDir(), &config.City{}, execStoreTarget{ScopeRoot: t.TempDir()}, args); err == nil {
+			t.Errorf("bdGuardRead(%q) ran; want it refused", args)
+		}
+
+		reads := 0
+		in := bdClassGuardInput{bdClassGuardDeps: bdClassGuardDeps{bdRead: func(...string) ([]byte, error) {
+			reads++
+			return []byte(`[{"id":` + strconv.Quote(id) + `}]`), nil
+		}}}
+		if _, err := in.bdBurnMembers([]string{"demo-1"}); err == nil || reads != 1 {
+			t.Errorf("burn walk with child %q: err=%v after %d read(s); want a refusal before reading it", id, err, reads)
+		}
+
+		deps := splitTestDeps(nil, func(string) (beads.Bead, bdReadResult) { return beads.Bead{}, bdReadNotFound })
+		deps.bdRead = fakeBdRead(nil, nil, []string{"demo-w1", id})
+		asked := false
+		deps.bindingDependents = func([]string) (map[string][]string, error) {
+			asked = true
+			return map[string][]string{}, nil
+		}
+		g := bdClassFlipGuard(splitGuardTestCity(), t.TempDir(), []string{"mol", "wisp", "gc", "--age", "24h"}, deps)
+		if !strings.Contains(g.refusal, "not a plain local bead id") || asked || g.args != nil {
+			t.Errorf("wisp gc selecting %q: refusal=%q, binding asked=%v, args=%q; want the whole gc refused", id, g.refusal, asked, g.args)
+		}
+	}
+	if data, err := os.ReadFile(ran); err == nil {
+		t.Errorf("bd ran:\n%s", data)
 	}
 }

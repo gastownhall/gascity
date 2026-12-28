@@ -318,8 +318,8 @@ func TestReadyLimitIsAppliedAfterTheRequestedSort(t *testing.T) {
 // readyCanonicalLegStore models the production work leg: its ready read comes
 // back in canonical (priority, created_at, id) order and honors the query's own
 // LIMIT against that order, which is what a caching-wrapped bd/Dolt or SQLite
-// store does. The in-memory kit leaf answers in insertion order instead, which
-// would hide a bound pushed into the leg.
+// store does. The wrapper makes the canonical order and the bounded cut explicit,
+// whatever leaf it wraps, so a bound pushed into the leg shows.
 type readyCanonicalLegStore struct {
 	beads.Store
 }

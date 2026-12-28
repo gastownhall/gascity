@@ -16,10 +16,9 @@ if ! command -v bd >/dev/null 2>&1; then
 fi
 
 # The minimum supported bd: cmd/gc bdMinVersion and deps.env BD_PREV_VERSION
-# (scripts/bd_version_pin_test.go keeps them in step). bd 1.3.0 is the first
-# tested release with the --if-assignee/--if-status conditional-release flags
-# gc requires; bd 1.2.2 re-released the 1.1.2 code without them.
-required="1.3.0"
+# (scripts/bd_version_pin_test.go keeps them in step). bd 1.4.0 is the series
+# gc links; a bd 1.3.x cannot serve a store the 1.4 library migrated.
+required="1.4.0"
 
 version=$(bd --version 2>/dev/null || echo "unknown")
 
@@ -41,7 +40,8 @@ version_lt() {
 
 if version_lt "$ver" "$required"; then
     echo "bd $ver is too old (need >= $required) — upgrade required"
-    echo "Reason: Gas City requires bd >= $required for the --if-assignee/--if-status conditional release; older bd is unsupported."
+    echo "Reason: Gas City requires bd >= $required, the bd series it links; older bd is unsupported."
+    echo "Back up each store with the bd you have now first; after the upgrade, gc start and gc doctor list each store that needs \`bd migrate schema\` (one-way)."
     echo "Install: https://github.com/gastownhall/beads/releases"
     exit 2
 fi

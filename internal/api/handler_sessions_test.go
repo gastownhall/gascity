@@ -271,6 +271,12 @@ func (s *cachedOnlyListStoreForSessionTest) CachedList(query beads.ListQuery) ([
 	return rows, true
 }
 
+// CachedListRefreshing answers as CachedList: the stand-in cache holds no
+// dirty rows to refresh.
+func (s *cachedOnlyListStoreForSessionTest) CachedListRefreshing(_ context.Context, query beads.ListQuery) ([]beads.Bead, bool) {
+	return s.CachedList(query)
+}
+
 type apiListQueryCaptureStore struct {
 	beads.Store
 	listCalls []beads.ListQuery
@@ -687,6 +693,38 @@ func writeNamedSessionJSONL(t *testing.T, searchBase, workDir, fileName string, 
 	}
 }
 
+// writeNamedSessionJSONLAtomic writes the session transcript the way a writer
+// that finishes a file before publishing it does: a temp file in the same
+// directory, then a rename onto fileName. Use it for a first write that a live
+// stream may be looking for, so the stream sees either no file or the whole
+// file, never a created-but-empty one. Do not use it to rewrite a file a
+// stream already holds open: the rename leaves that stream reading the old
+// inode.
+func writeNamedSessionJSONLAtomic(t *testing.T, searchBase, workDir, fileName string, lines ...string) {
+	t.Helper()
+	dir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := os.CreateTemp(dir, "."+fileName+".tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		_ = tmp.Close()
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, fileName)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type syncResponseRecorder struct {
 	*httptest.ResponseRecorder
 	mu sync.Mutex
@@ -1079,7 +1117,7 @@ func TestHandleSessionListActiveBeadUsesCachedLookup(t *testing.T) {
 	resp := sessionResponse{}
 	srv.enrichSessionResponse(&resp, info, fs.Config(), sessionResponseCapabilityHandle{
 		state: worker.State{Phase: worker.PhaseReady},
-	}, false, false, false, 0)
+	}, false, newTestActiveWorkLookup(t), false, 0)
 
 	if !resp.Running {
 		t.Fatal("Running = false, want true")
@@ -1371,7 +1409,7 @@ func TestHandleSessionListActiveBeadUsesCachedListWhenAvailable(t *testing.T) {
 	resp := sessionResponse{}
 	srv.enrichSessionResponse(&resp, info, fs.Config(), sessionResponseCapabilityHandle{
 		state: worker.State{Phase: worker.PhaseReady},
-	}, false, false, false, 0)
+	}, false, newTestActiveWorkLookup(t), false, 0)
 
 	if got := resp.ActiveBead; got != work.ID {
 		t.Fatalf("active_bead = %q, want cached %q", got, work.ID)
@@ -1409,7 +1447,7 @@ func TestHandleSessionGetActiveBeadUsesLiveLookup(t *testing.T) {
 	resp := sessionResponse{}
 	srv.enrichSessionResponse(&resp, info, fs.Config(), sessionResponseCapabilityHandle{
 		state: worker.State{Phase: worker.PhaseReady},
-	}, false, true, true, 0)
+	}, false, nil, true, 0)
 
 	if !resp.Running {
 		t.Fatal("Running = false, want true")

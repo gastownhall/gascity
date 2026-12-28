@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -117,8 +118,9 @@ func (c *hookClaimEventsCity) fakeBd(t *testing.T, actor string, args []string) 
 		return json.Marshal([]beads.Bead{b})
 	}
 	switch {
-	case len(args) >= 3 && args[0] == "update" && args[2] == "--claim":
-		id := args[1]
+	case len(args) >= 5 && args[0] == "update" && args[1] == "--claim":
+		// update --claim --json -- <id>
+		id := args[len(args)-1]
 		b, err := c.mem.Get(id)
 		if err != nil {
 			return nil, err
@@ -134,15 +136,15 @@ func (c *hookClaimEventsCity) fakeBd(t *testing.T, actor string, args []string) 
 			c.afterClaimWrite()
 		}
 		return show(id)
-	case len(args) >= 7 && args[0] == "update" && args[2] == "--if-assignee" && args[4] == "--if-status":
-		// The conditional release verb: update <id> --if-assignee A --if-status S
-		// --status open --assignee "".
-		id := args[1]
+	case len(args) >= 7 && args[0] == "update" && args[1] == "--if-assignee" && args[3] == "--if-status":
+		// The conditional release verb: update --if-assignee A --if-status S
+		// --status open --assignee "" -- <id>.
+		id := args[len(args)-1]
 		b, err := c.mem.Get(id)
 		if err != nil {
 			return nil, err
 		}
-		if b.Assignee != args[3] || b.Status != args[5] {
+		if b.Assignee != args[2] || b.Status != args[4] {
 			return []byte("precondition failed"), errors.New("exit status 13")
 		}
 		status, assignee := "open", ""
@@ -150,10 +152,16 @@ func (c *hookClaimEventsCity) fakeBd(t *testing.T, actor string, args []string) 
 			return nil, err
 		}
 		return show(id)
-	case len(args) >= 3 && args[0] == "update" && args[1] == "--json":
-		id := args[2]
+	case len(args) >= 4 && args[0] == "update" && args[1] == "--json":
+		// update --json <field flags...> -- <id>
+		sep := slices.Index(args, "--")
+		if sep < 0 || sep+1 >= len(args) {
+			t.Errorf("bd update without a -- id: %q", args)
+			return nil, errors.New("unexpected bd invocation")
+		}
+		id := args[sep+1]
 		opts := beads.UpdateOpts{Metadata: map[string]string{}}
-		for i := 3; i+1 < len(args); i += 2 {
+		for i := 2; i+1 < sep; i += 2 {
 			switch args[i] {
 			case "--set-metadata":
 				k, v, _ := strings.Cut(args[i+1], "=")
@@ -604,7 +612,7 @@ func claimWithClock(t *testing.T, city *hookClaimEventsCity, window, casAge time
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		switch {
-		case len(args) >= 3 && args[0] == "update" && args[2] == "--claim":
+		case len(args) >= 2 && args[0] == "update" && args[1] == "--claim":
 			now = invokedAt.Add(casAge)
 			claimed = true
 		case claimed && args[0] == "show" && !readbackSeen:

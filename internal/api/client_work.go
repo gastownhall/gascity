@@ -19,6 +19,10 @@ import (
 // sent. ctx bounds the call: the client's own ceiling is sized for slow
 // federated control-plane reads, and a caller with a cheaper fallback should
 // stop waiting sooner.
+//
+// The stores the controller's answer read as empty instead of failing on
+// (readywork.LegNotice) are reported to the observers ctx carries, as an
+// in-process read reports its own.
 func (c *Client) ReadyWork(ctx context.Context, q readywork.Query) ([]readywork.ReadyBead, error) {
 	if err := c.requireCityScope(); err != nil {
 		return nil, err
@@ -73,6 +77,11 @@ func (c *Client) ReadyWork(ctx context.Context, q readywork.Query) ([]readywork.
 	rows := make([]readywork.ReadyBead, 0, len(*resp.JSON200.Items))
 	for _, g := range *resp.JSON200.Items {
 		rows = append(rows, readyBeadFromGen(g))
+	}
+	if resp.JSON200.Notices != nil {
+		for _, n := range *resp.JSON200.Notices {
+			readywork.ReportLegNotice(ctx, readywork.LegNotice{Leg: n.Leg, Reason: string(n.Reason)})
+		}
 	}
 	return rows, nil
 }

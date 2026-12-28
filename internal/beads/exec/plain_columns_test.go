@@ -29,7 +29,10 @@ func TestBeadWireToBeadCarriesPlainColumns(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &w); err != nil {
 		t.Fatalf("unmarshal bead wire: %v", err)
 	}
-	got := w.toBead()
+	got, err := w.toBead()
+	if err != nil {
+		t.Fatalf("beadWire.toBead: %v", err)
+	}
 	for _, tc := range []struct{ field, got, want string }{
 		{"AwaitType", got.AwaitType, "gh:pr"},
 		{"AwaitID", got.AwaitID, "4912"},

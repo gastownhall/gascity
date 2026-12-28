@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/pricing"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -28,7 +30,13 @@ type FactoryConfig struct {
 	// CityPath is the city whose runtime leases the manager's starts and
 	// stops take. A factory whose handles create, start or stop sessions
 	// needs it: without one, those refuse with session.ErrRuntimeLeaseNoCity.
-	CityPath              string
+	CityPath string
+	// CityConfig lets the underlying session.Manager derive canonical
+	// named-session ownership (configured_named_session,
+	// configured_named_identity) from the city's own named-session spec
+	// table at creation time, instead of trusting caller-supplied
+	// ExtraMeta. Nil preserves the legacy ExtraMeta-trusting behavior.
+	CityConfig            *config.City
 	SearchPaths           []string
 	Recorder              events.Recorder
 	UsageSink             usage.Sink
@@ -96,9 +104,12 @@ func NewFactory(cfg FactoryConfig) (*Factory, error) {
 		// first call: every nil check below must see it as no store.
 		cfg.Store = nil
 	}
-	opts := make([]sessionpkg.ManagerOption, 0, 5)
+	opts := make([]sessionpkg.ManagerOption, 0, 6)
 	if cfg.CityPath != "" || cfg.ResolveTransport != nil {
 		opts = append(opts, sessionpkg.WithCityPath(cfg.CityPath))
+	}
+	if cfg.CityConfig != nil {
+		opts = append(opts, sessionpkg.WithCityConfig(cfg.CityConfig))
 	}
 	if cfg.ResolveTransport != nil {
 		opts = append(opts, sessionpkg.WithTransportResolver(cfg.ResolveTransport))
@@ -321,6 +332,16 @@ func (f *Factory) HandleForTarget(target string, processNames []string) (Handle,
 // RuntimeHandle constructs a runtime-only worker handle using the factory's
 // configured provider and recorder.
 func (f *Factory) RuntimeHandle(sessionName, providerName, transport string, processNames []string) (Handle, error) {
+	return f.SessionRuntimeHandle("", sessionName, providerName, transport, processNames)
+}
+
+// SessionRuntimeHandle is RuntimeHandle for the runtime of session row
+// sessionID: its nudges wait behind a startup turn the session's queue still
+// holds, as the session manager's own sends do
+// (RuntimeHandleConfig.StartupTurnHolds, session.Manager.StartupTurnQueued).
+// An empty sessionID, or a factory without a store, has no row to read: the
+// handle is RuntimeHandle's.
+func (f *Factory) SessionRuntimeHandle(sessionID, sessionName, providerName, transport string, processNames []string) (Handle, error) {
 	if f.provider == nil {
 		return nil, sessionpkg.ErrSessionNotFound
 	}
@@ -335,6 +356,10 @@ func (f *Factory) RuntimeHandle(sessionName, providerName, transport string, pro
 	if f.manager != nil {
 		if city, err := f.manager.CityDir(); err == nil {
 			cfg.CityPath = city.Path()
+		}
+		if id := strings.TrimSpace(sessionID); id != "" && f.store != nil {
+			manager := f.manager
+			cfg.StartupTurnHolds = func(ctx context.Context) bool { return manager.StartupTurnQueued(ctx, id) }
 		}
 	}
 	return NewRuntimeHandle(cfg)

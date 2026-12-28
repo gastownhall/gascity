@@ -27,6 +27,7 @@ next to that code; read the matching file before changing it.
 | Asked to run or try Gas City, not change it | README "Get it running" (no build) |
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
+| `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
 | `internal/session/` | `internal/session/AGENTS.md` |
 | `internal/sessionlog/` | `internal/sessionlog/AGENTS.md` |
 | `internal/runtime/acp/` | `internal/runtime/acp/AGENTS.md` |
@@ -37,10 +38,10 @@ next to that code; read the matching file before changing it.
 | Anything under `docs/` | `.claude/skills/gascity-docs/SKILL.md` |
 | New SDK surface or a new primitive | `engdocs/contributors/primitive-test.md` |
 | A controller or session reconciler incident | `engdocs/contributors/reconciler-debugging.md` (use `gc trace`) |
-| Worktree isolation or worker cleanup | `engdocs/archive/backlogs/worktree-roadmap.md` (lifecycle analysis and cleanup-bug lessons) |
+| Worktree isolation or worker cleanup | `engdocs/archive/backlogs/worktree-roadmap.md` (lifecycle and cleanup-bug lessons) |
 | A `release-gates/*.md` deploy gate | `engdocs/contributors/release-gate-criteria-conventions.md` |
 | Bazel builds | `engdocs/bazel-quickstart.md` |
-| Where a package lives | `engdocs/contributors/codebase-map.md`, then the package's `go doc` |
+| Where a package lives | `engdocs/contributors/codebase-map.md`, then `go doc` |
 | What is planned | `ROADMAP.md` |
 
 ## How work flows here
@@ -225,12 +226,12 @@ becoming more useful as models improve — it becomes LESS useful instead.
 - `cobra` for CLI, `github.com/BurntSushi/toml` for config
 - Atomic file writes: temp file → `os.Rename`
 - No panics in library code — return errors
+- Windows `gc init`/`gc start` require symlinks;
+  give Developer Mode/elevation guidance, never copy.
 - Error messages include context: `fmt.Errorf("adding rig %q: %w", name, err)`
 - Don't swallow errors: no silently filled-in defaults, masked decode
   failures, or ignored timeouts.
 - Comments describe current behavior; don't narrate removed functionality.
-- Role names never appear in Go code. If you're writing `if role == "mayor"`,
-  it's a design error.
 - **Tmux safety:** Never run bare `tmux kill-server` as cleanup. Never kill the
   default tmux server. If tmux cleanup is required, target only the known
   city/test socket explicitly with `tmux -L <socket> ...`, or prefer `gc stop`

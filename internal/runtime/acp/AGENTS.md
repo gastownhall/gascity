@@ -4,13 +4,26 @@
   Seed ownership through `runtime.SplitEnvForMetaSeed` before publishing the
   sentinel, not after handshake. Child environment alone cannot satisfy
   `GetMeta`, which reads private sidecars.
-- A cancelled startup owns its reservation until its process and writes drain.
-  `Stop` cancels and waits for that completion. Releasing the name early lets
-  old socket or metadata cleanup destroy a retry's state.
+- A canceled startup owns its reservation until its process and writes drain.
+  `Stop` cancels and waits for that completion, for at most stop grace +
+  `ManagedProcessReapGrace`. Releasing the name early lets old socket or
+  metadata cleanup destroy a retry's state. Every post-SIGKILL wait in `Start`
+  is bounded by `ManagedProcessReapGrace`; if one expires, ownership of the
+  sentinel, the lifecycle lock, `startupDone` and the cleanup moves, once, to a
+  single drain goroutine (Start's deferred release is disarmed) that releases
+  them, sentinel first and lock last, only after the process is confirmed dead.
+  Meanwhile the name reads as running, a retry gets `ErrSessionExists`, and
+  `Start` and `Stop` report `runtime.ErrProcessNotConfirmedDead`. The drain
+  takes no context and lives until the process is confirmed dead or gc exits.
+  Never read `cmd.ProcessState` before `<-sc.done` on the expiry path.
 - The per-name lifecycle file is a kernel-held coordination lock, not a process
   status record. Keep its inode across starts; unlinking it splits contenders
   across different locks. It also fences different Provider instances while a
-  failed startup has no live socket but still has cleanup pending.
+  failed startup has no live socket but still has cleanup pending. `Stop` polls
+  it non-blocking up to the larger of the configured and default stop grace,
+  plus `ManagedProcessReapGrace`, rather than blocking in the kernel, because
+  another process's wedged holder would block it forever; expiry is
+  `ErrProcessNotConfirmedDead`, not `ErrSessionExists`.
 - Closing the Unix listener unlinks its socket. Do not unlink the socket again
   after Close: another provider may already have bound a replacement.
 - A dead in-memory connection can coexist with a live replacement owned by
@@ -19,6 +32,12 @@
   entry makes `IsRunning` short-circuit on it and call the live replacement
   dead, and a non-gone error on that steady state is re-logged every tick by
   callers that branch only on `IsSessionGone`.
+- A `Stop` whose process outlives SIGKILL returns
+  `runtime.ErrProcessNotConfirmedDead`, in-process or relayed from the owner's
+  socket as `runtime.StopReplyNotConfirmedDead`. It is not `IsSessionGone`, so
+  `Stop` keeps the sidecars and socket for the retry (`cleanupMeta` and
+  `cleanupOwnMeta` run only on nil or gone). The cross-process stop timeout is
+  stop grace + `ManagedProcessReapGrace` + margin; never a literal.
 - Release the lifecycle lock after committing the real connection, before the
   initial nudge. A blocked stdin write needs Stop to acquire that lock and close
   the pipe. Bind initial delivery to the committed connection, not another
@@ -30,12 +49,12 @@
   it before transferring the connection so late cancellation cannot close a
   successful session or interfere with retry cleanup.
 - Read the parent environment (`execenv.Environ`) before taking the lifecycle
-  lock or publishing the sentinel. The read waits out an in-flight native beads
-  store open and cannot be canceled, so holding either across it makes `Stop`
-  for the name wait out the open. A `Stop` during the read finds no session,
-  so `Start` checks its context again after the read
-  (`TestStartWaitingOutAProcessEnvProjectionLeavesTheProviderServing`,
-  `TestStartCanceledWhileWaitingOutAProcessEnvProjectionSpawnsNothing`).
+  lock or publishing the sentinel. The read never waits for an in-flight native
+  beads store open (it answers with the environment the open found), but it is
+  still not a read to hold the lock across. A `Stop` during the read finds no
+  session, so `Start` checks its context again after the read
+  (`TestStartDuringAProcessEnvProjectionLeavesTheProviderServing`,
+  `TestStartCanceledDuringTheParentEnvReadSpawnsNothing`).
 
 # ACP Turn Events
 

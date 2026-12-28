@@ -147,6 +147,11 @@ func parseFakeBdArgs(args []string) (map[string][]string, []string) {
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			// Like bd: every argument after "--" is positional.
+			positional = append(positional, args[i+1:]...)
+			break
+		}
 		if !strings.HasPrefix(arg, "-") {
 			positional = append(positional, arg)
 			continue
@@ -179,6 +184,9 @@ func (f *FakeBd) create(flags map[string][]string, positional []string) ([]byte,
 	if len(positional) > 0 {
 		b.Title = positional[0]
 	}
+	if v, ok := lastFlag(flags, "--title"); ok {
+		b.Title = v
+	}
 	if v, ok := lastFlag(flags, "-t", "--type"); ok {
 		b.Type = v
 	}
@@ -206,6 +214,13 @@ func (f *FakeBd) create(flags map[string][]string, positional []string) ([]byte,
 	}
 	if _, ok := flags["--ephemeral"]; ok {
 		b.Ephemeral = true
+	}
+	// Like bd, an explicit --id is taken as given: bd checks only that it
+	// holds a '-'.
+	if v, ok := lastFlag(flags, "--id"); ok && v != "" {
+		b.ID = v
+		f.store.HonorExplicitIDs = true
+		defer func() { f.store.HonorExplicitIDs = false }()
 	}
 	created, err := f.store.Create(b)
 	if err != nil {
@@ -271,9 +286,48 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 	return json.Marshal(out)
 }
 
+// splitBdQueryAnd splits a bd query expression on " AND " outside
+// double-quoted strings, honoring backslash escapes inside quotes.
+func splitBdQueryAnd(expr string) []string {
+	var parts []string
+	inQuote, escaped, start := false, false, 0
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		switch {
+		case escaped:
+			escaped = false
+		case c == '\\' && inQuote:
+			escaped = true
+		case c == '"':
+			inQuote = !inQuote
+		case !inQuote && strings.HasPrefix(expr[i:], " AND "):
+			parts = append(parts, expr[start:i])
+			i += len(" AND ") - 1
+			start = i + 1
+		}
+	}
+	return append(parts, expr[start:])
+}
+
+// unquoteBdQueryValue strips the outer double quotes of a quoted bd query
+// value and undoes its \" and \\ escapes; an unquoted value is returned as is.
+func unquoteBdQueryValue(v string) string {
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return v
+	}
+	var b strings.Builder
+	for i := 1; i < len(v)-1; i++ {
+		if v[i] == '\\' && i+1 < len(v)-1 {
+			i++
+		}
+		b.WriteByte(v[i])
+	}
+	return b.String()
+}
+
 // query answers bd's wisp-tier query: `bd query --json "ephemeral=true AND
 // k=v AND ..." [--all] [--limit N]`, ephemeral rows only, for the keys a
-// BdStore sends (id, parent, status, type, label, assignee).
+// BdStore sends (id, parent, status, type, label, assignee, metadata.<key>).
 func (f *FakeBd) query(flags map[string][]string, positional []string) ([]byte, error) {
 	if len(positional) != 1 {
 		return nil, fmt.Errorf("fake bd query: want one expression, got %v", positional)
@@ -283,12 +337,19 @@ func (f *FakeBd) query(flags map[string][]string, positional []string) ([]byte, 
 		query.IncludeClosed = true
 	}
 	ephemeral := false
-	for _, clause := range strings.Split(positional[0], " AND ") {
+	for _, clause := range splitBdQueryAnd(positional[0]) {
 		k, v, ok := strings.Cut(strings.TrimSpace(clause), "=")
 		if !ok {
 			return nil, fmt.Errorf("fake bd query: unsupported clause %q", clause)
 		}
-		v = strings.Trim(v, `"`)
+		v = unquoteBdQueryValue(v)
+		if strings.HasPrefix(k, "metadata.") {
+			if query.Metadata == nil {
+				query.Metadata = map[string]string{}
+			}
+			query.Metadata[strings.TrimPrefix(k, "metadata.")] = v
+			continue
+		}
 		switch k {
 		case "ephemeral":
 			ephemeral = v == "true"

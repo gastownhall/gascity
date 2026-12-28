@@ -20,7 +20,8 @@ import (
 // city's gc bd refuses a wrapper script; it resolves user-level state under
 // gc's isolated HOME, which is test-owned. An Env whose gc leaves that HOME
 // (WithHostHome, With("HOME")), or a test that asks (WithWrappedBD), runs bd
-// through LinkBeadsTooling's wrapper instead, re-homed under the tool home.
+// through LinkBeadsTooling's wrapper instead, re-homed under the tool home,
+// unless on a CI runner it hands gc the real bd again (WithRealBD).
 // See package toolhome for what bd resolves from HOME and the incident this
 // guards against.
 
@@ -58,10 +59,12 @@ func (e *Env) ToolList() []string {
 
 // ToolCommand is a bounded exec.Command for a bd or dolt the suite runs outside
 // any Env (a version or capability probe): the test process's environment,
-// re-homed under a fresh per-test directory.
+// re-homed under a fresh per-test directory. The command is killed at a
+// deadline: 60 s, or the longer setup deadline when args name an init
+// subcommand (bd init, a one-time setup that a loaded host runs slowly).
 func ToolCommand(t *testing.T, bin string, args ...string) *exec.Cmd {
 	t.Helper()
-	cmd, _ := toolCommand(t, acceptanceToolCommandTimeout, bin, args...)
+	cmd, _ := toolCommand(t, toolCommandTimeout(args...), bin, args...)
 	return cmd
 }
 

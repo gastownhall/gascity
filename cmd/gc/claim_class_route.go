@@ -82,13 +82,17 @@ package main
 // never reaches the binding the reader served the bead from, and the controller
 // spawns a seat for it every tick (ga-ylpbsy.30: a remote work store's wire
 // not_found). So an unrecognized write error is settled by the READ question
-// instead (legProvedAbsent) — the question the federated reader that served the
-// candidate already asked this leg. A read that answers not-found proves the leg
-// holds no row, and no write can have landed on a row that does not exist; a
-// read that finds the bead, or that fails, proves nothing, and the work store's
-// own error stands. Readiness and claimability therefore rest on the same answer
-// from the same leg, whatever shape that leg's write errors take, and the read
-// is paid only on a claim that already failed.
+// instead — the question the federated reader that served the candidate
+// already asked this leg. A read that answers not-found proves the leg holds no
+// row, and no write can have landed on a row that does not exist; a read that
+// finds the bead, or that fails, proves nothing, and the work store's own error
+// stands. Readiness and claimability therefore rest on the same answer from the
+// same leg, whatever shape that leg's write errors take, and the read is paid
+// only on a write that already failed. For a claim, hookClaimThroughStore makes
+// that read itself (settleFailedHookClaim) and returns its not-found with the
+// claim's error, so the claim reaches here already proved absent;
+// legProvedAbsent asks it for the other claim-time writes, and again for a
+// claim whose read-back found the row (a second read of that leg).
 //
 // ok=true is the same refusal for the same reason. hookClaimThroughStore returns
 // (claimed, true, err) for exactly one shape — the CAS COMMITTED and the
@@ -483,14 +487,15 @@ func (r *hookClaimClassRoute) escalates(ctx context.Context, from hookStore, id,
 // legProvedAbsent reports whether from, the leg a claim-time write for id ran
 // against, is proved not to hold the bead, given the error the write returned.
 //
-// The write's own not-found is the proof. Any other error is settled by reading
-// the same leg through the caller's read seam (the package comment says why): a
-// not-found there proves it, and a read that finds the bead or fails proves
-// nothing. Three errors skip the read because they already answer it: a named
-// wisp refusal is the leg saying it HOLDS the bead; a store that did not answer
-// (workQueryStoreUnavailable: a timeout, a refused connection, contention) would
-// only be asked again while it is struggling; and a context that is done cannot
-// carry a read that would mean anything.
+// The write's own not-found is the proof, and so is the not-found a claim's
+// read-back carries (settleFailedHookClaim already read the leg). Any other
+// error is settled by reading the same leg through the caller's read seam (the
+// package comment says why): a not-found there proves it, and a read that finds
+// the bead or fails proves nothing. Three errors skip the read because they
+// already answer it: a named wisp refusal is the leg saying it HOLDS the bead; a
+// store that did not answer (workQueryStoreUnavailable: a timeout, a refused
+// connection, contention) would only be asked again while it is struggling; and
+// a context that is done cannot carry a read that would mean anything.
 func (r *hookClaimClassRoute) legProvedAbsent(ctx context.Context, from hookStore, id, assignee string, workErr error) bool {
 	switch {
 	case workErr == nil:
@@ -637,15 +642,10 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 			return route.claim(beadID, assignee)
 		}
 		// The work-scope claim is the first leg of the escalation: a
-		// not-found here is the signal to probe the binding, so the call is
-		// marked federated.
-		var claimed beads.Bead
-		var ok bool
-		err := beads.FederatedRead(func() error {
-			var claimErr error
-			claimed, ok, claimErr = base.Claim(ctx, dir, env, beadID, assignee)
-			return claimErr
-		})
+		// not-found here is the signal to probe the binding. It is a bd
+		// subprocess, not a store read, so it declares no leg (a test double
+		// that reads a store declares its own: beadstest.FederatedLeg).
+		claimed, ok, err := base.Claim(ctx, dir, env, beadID, assignee)
 		leg := hookStore{dir: dir, env: env}
 		if ok {
 			// The work store's CAS COMMITTED. Its error, if any, is the
@@ -673,7 +673,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 			return write()
 		}
 		// First leg of the escalation; a not-found sends the write to the binding.
-		err := beads.FederatedRead(func() error { return base.StampWorkMeta(ctx, dir, env, beadID, assignee, patch) })
+		err := base.StampWorkMeta(ctx, dir, env, beadID, assignee, patch)
 		routed, probeErr := route.routes(ctx, hookStore{dir: dir, env: env}, beadID, assignee, err)
 		switch {
 		case probeErr != nil:
@@ -690,12 +690,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 			return route.graph.Get(beadID)
 		}
 		// First leg of the escalation; a not-found sends the read to the binding.
-		var bead beads.Bead
-		err := beads.FederatedRead(func() error {
-			var readErr error
-			bead, readErr = base.ReadWorkMeta(ctx, dir, env, beadID, assignee)
-			return readErr
-		})
+		bead, err := base.ReadWorkMeta(ctx, dir, env, beadID, assignee)
 		routed, probeErr := route.routesRead(ctx, hookStore{dir: dir, env: env}, beadID, assignee, err)
 		switch {
 		case probeErr != nil:
@@ -727,12 +722,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 			return route.listContinuation(rootID, group)
 		}
 		// First leg; an EMPTY answer sends the query to the binding.
-		var siblings []beads.Bead
-		err := beads.FederatedRead(func() error {
-			var listErr error
-			siblings, listErr = base.ListContinuation(ctx, dir, env, rootID, group)
-			return listErr
-		})
+		siblings, err := base.ListContinuation(ctx, dir, env, rootID, group)
 		if err != nil || len(siblings) > 0 {
 			return siblings, err
 		}
@@ -753,7 +743,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 			return write()
 		}
 		// First leg of the escalation; a not-found sends the write to the binding.
-		err := beads.FederatedRead(func() error { return base.AssignContinuation(ctx, dir, env, beadID, assignee) })
+		err := base.AssignContinuation(ctx, dir, env, beadID, assignee)
 		routed, probeErr := route.routes(ctx, hookStore{dir: dir, env: env}, beadID, assignee, err)
 		switch {
 		case probeErr != nil:

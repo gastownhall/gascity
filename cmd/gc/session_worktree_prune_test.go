@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -21,18 +23,20 @@ import (
 // can assert which directory the removal targeted. gitDir is the private
 // git directory the prune reads worktree provenance from.
 type fakeGitProbe struct {
-	isRepo           bool
-	gitDir           string
-	gitDirErr        error
-	currentBranch    string
-	currentBranchErr error
-	hasUncommitted   bool
-	hasUnpushed      bool
-	unpushedErr      error
-	worktreeRemove   func(path string, force bool) error
-	removedPath      string
-	removedForce     bool
-	removeInvoked    bool
+	isRepo             bool
+	gitDir             string
+	gitDirErr          error
+	currentBranch      string
+	currentBranchErr   error
+	hasUncommitted     bool
+	hasUnpushed        bool
+	unpushedErr        error
+	statusPorcelain    string
+	statusPorcelainErr error
+	worktreeRemove     func(path string, force bool) error
+	removedPath        string
+	removedForce       bool
+	removeInvoked      bool
 }
 
 func (f *fakeGitProbe) IsRepo() bool { return f.isRepo }
@@ -48,6 +52,10 @@ func (f *fakeGitProbe) HasUnpushedCommitsResult() (bool, error) {
 	return f.hasUnpushed, f.unpushedErr
 }
 
+func (f *fakeGitProbe) StatusPorcelain() (string, error) {
+	return f.statusPorcelain, f.statusPorcelainErr
+}
+
 func (f *fakeGitProbe) WorktreeRemove(path string, force bool) error {
 	f.removeInvoked = true
 	f.removedPath = path
@@ -59,8 +67,11 @@ func (f *fakeGitProbe) WorktreeRemove(path string, force bool) error {
 }
 
 // assertWorktreeStaleMarker fails the test unless workerDir contains a
-// .worktree-stale marker recording the given branch and reason. Shared by
-// both the raw and session.Info test forms.
+// .worktree-stale marker satisfying the marker contract: the
+// machine-readable header (branch=, worktree=, reason=, blocking=, at=)
+// followed by a blank line and self-contained WHAT HAPPENED / WHAT TO DO
+// prose, with the header preceding the prose. Shared by both the raw and
+// session.Info test forms.
 func assertWorktreeStaleMarker(t *testing.T, workerDir, wantBranch, wantReason string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(workerDir, worktreeStaleFileName))
@@ -71,8 +82,42 @@ func assertWorktreeStaleMarker(t *testing.T, workerDir, wantBranch, wantReason s
 	if !strings.Contains(content, "branch="+wantBranch) {
 		t.Errorf("marker content = %q, want to contain %q", content, "branch="+wantBranch)
 	}
+	if !strings.Contains(content, "worktree="+workerDir) {
+		t.Errorf("marker content = %q, want to contain %q", content, "worktree="+workerDir)
+	}
 	if !strings.Contains(content, "reason="+wantReason) {
 		t.Errorf("marker content = %q, want to contain %q", content, "reason="+wantReason)
+	}
+	if !strings.Contains(content, "blocking=no") {
+		t.Errorf("marker content = %q, want to contain %q", content, "blocking=no")
+	}
+	if !strings.Contains(content, "written-by=session-reconciler") {
+		t.Errorf("marker content = %q, want to contain %q", content, "written-by=session-reconciler")
+	}
+
+	var atLine string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "at=") {
+			atLine = strings.TrimPrefix(line, "at=")
+			break
+		}
+	}
+	if atLine == "" {
+		t.Errorf("marker content = %q, want an at= header line", content)
+	} else if _, err := time.Parse(time.RFC3339, atLine); err != nil {
+		t.Errorf("at= value %q is not RFC3339: %v", atLine, err)
+	}
+
+	if !strings.Contains(content, "WHAT HAPPENED") {
+		t.Errorf("marker content = %q, want a WHAT HAPPENED section", content)
+	}
+	if !strings.Contains(content, "WHAT TO DO") {
+		t.Errorf("marker content = %q, want a WHAT TO DO section", content)
+	}
+	reasonIdx := strings.Index(content, "reason=")
+	whatIdx := strings.Index(content, "WHAT HAPPENED")
+	if reasonIdx == -1 || whatIdx == -1 || reasonIdx > whatIdx {
+		t.Errorf("marker content = %q, want header (reason=) to precede WHAT HAPPENED prose", content)
 	}
 }
 
@@ -654,6 +699,345 @@ func TestPruneAgentHomeWorktreeIfSafe_NilConfig(t *testing.T) {
 	}
 }
 
+func TestWriteWorktreeStaleMarker_UncommittedWorkListsDirtyPaths(t *testing.T) {
+	fx := newPruneFixture(t)
+	fx.setProbe(fx.workerDir, &fakeGitProbe{
+		isRepo:          true,
+		hasUncommitted:  true,
+		currentBranch:   "builder/ga-abc123",
+		statusPorcelain: " M cmd/gc/foo.go\n?? cmd/gc/bar_test.go\n",
+	})
+
+	var stderr bytes.Buffer
+	if pruneAgentHomeWorktreeIfSafe(fx.sessionBead(), fx.cityPath, fx.cfg, &stderr) {
+		t.Fatal("prune returned true with uncommitted work")
+	}
+	data, err := os.ReadFile(filepath.Join(fx.workerDir, worktreeStaleFileName))
+	if err != nil {
+		t.Fatalf("reading marker: %v", err)
+	}
+	content := string(data)
+	for _, want := range []string{"Dirty paths", "cmd/gc/foo.go", "cmd/gc/bar_test.go"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("marker content = %q, want to contain %q", content, want)
+		}
+	}
+}
+
+func TestWriteWorktreeStaleMarker_UnpushedCommitsGuidanceIsReasonSpecific(t *testing.T) {
+	fx := newPruneFixture(t)
+	fx.setProbe(fx.workerDir, &fakeGitProbe{isRepo: true, hasUnpushed: true, currentBranch: "builder/ga-def456"})
+
+	var stderr bytes.Buffer
+	if pruneAgentHomeWorktreeIfSafe(fx.sessionBead(), fx.cityPath, fx.cfg, &stderr) {
+		t.Fatal("prune returned true with unpushed commits")
+	}
+	data, err := os.ReadFile(filepath.Join(fx.workerDir, worktreeStaleFileName))
+	if err != nil {
+		t.Fatalf("reading marker: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "git push origin HEAD") {
+		t.Errorf("marker content = %q, want unpushed-specific guidance (git push origin HEAD)", content)
+	}
+	// gm-shwey8: a role/session branch must never gain an upstream, and
+	// push -u sets one.
+	if strings.Contains(content, "push -u") || strings.Contains(content, "--set-upstream") {
+		t.Errorf("marker content = %q, want no upstream-setting push (role branches must never have an upstream)", content)
+	}
+	if strings.Contains(content, "git stash") {
+		t.Errorf("marker content = %q, want no stash guidance for unpushed-commits reason", content)
+	}
+}
+
+// TestWriteWorktreeStaleMarker_UnpushedGuidanceMentionsRecoveryCommand pins
+// the exact recovery command against internal/git.Git.HasUnpushedCommitsResult
+// (git log HEAD --oneline --not --remotes), not the @{u}-relative form that
+// ga-owvytd's own description proposes. These fleet worktrees have no
+// upstream tracking configured (verified directly: `git rev-parse
+// --abbrev-ref @{u}` fails with "fatal: no upstream configured" on a fresh
+// builder branch), so a reader who copy-pastes "git log --oneline
+// @{u}..HEAD" hits that same error instead of recovering. --not --remotes
+// needs no tracking branch and matches the command the codebase's own
+// unpushed-commits probe already uses.
+func TestWriteWorktreeStaleMarker_UnpushedGuidanceMentionsRecoveryCommand(t *testing.T) {
+	fx := newPruneFixture(t)
+	fx.setProbe(fx.workerDir, &fakeGitProbe{isRepo: true, hasUnpushed: true, currentBranch: "builder/ga-def456"})
+
+	var stderr bytes.Buffer
+	if pruneAgentHomeWorktreeIfSafe(fx.sessionBead(), fx.cityPath, fx.cfg, &stderr) {
+		t.Fatal("prune returned true with unpushed commits")
+	}
+	data, err := os.ReadFile(filepath.Join(fx.workerDir, worktreeStaleFileName))
+	if err != nil {
+		t.Fatalf("reading marker: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "git log HEAD --oneline --not --remotes") {
+		t.Errorf("marker content = %q, want the --not --remotes recovery command", content)
+	}
+	if strings.Contains(content, "@{u}") {
+		t.Errorf("marker content = %q, want no @{u}-relative command (no upstream tracking in these worktrees)", content)
+	}
+}
+
+// TestWorktreeStaleGuidance exercises worktreeStaleGuidance directly: every
+// known reason code must be self-contained (WHAT HAPPENED / WHAT TO DO /
+// NEVER) and reason-specific, and an unrecognized reason code must still
+// fall back to guidance rather than leaving the reader with nothing.
+func TestWorktreeStaleGuidance(t *testing.T) {
+	cases := []struct {
+		name    string
+		reason  string
+		dirty   string
+		want    []string
+		mustNot []string
+	}{
+		{
+			name:   "uncommitted work lists dirty paths",
+			reason: worktreeStaleReasonUncommittedWork,
+			dirty:  " M cmd/gc/foo.go\n?? cmd/gc/bar_test.go\n",
+			want:   []string{"WHAT HAPPENED", "WHAT TO DO", "NEVER", "cmd/gc/foo.go", "cmd/gc/bar_test.go", "git status --porcelain", "other than this marker"},
+		},
+		{
+			name:   "uncommitted work with no listing still self-describes",
+			reason: worktreeStaleReasonUncommittedWork,
+			dirty:  "",
+			want:   []string{"WHAT HAPPENED", "WHAT TO DO", "NEVER"},
+		},
+		{
+			name:    "unpushed commits",
+			reason:  worktreeStaleReasonUnpushedCommits,
+			want:    []string{"WHAT HAPPENED", "WHAT TO DO", "NEVER", "git log HEAD --oneline --not --remotes", "git push origin HEAD", "cherry-pick"},
+			mustNot: []string{"git stash", "@{u}", "push -u", "--set-upstream"},
+		},
+		{
+			name:   "unknown reason falls back rather than leaving no guidance",
+			reason: "some-future-reason",
+			want:   []string{"WHAT HAPPENED", "WHAT TO DO", "NEVER", "some-future-reason"},
+		},
+	}
+	// The prune runs exactly once, when the session bead closes
+	// (session_reconciler.go); nothing re-enters it afterwards. No reason
+	// code's guidance may therefore promise that the reconciler will retry
+	// and remove the worktree once the reader has cleaned up, and every one
+	// must tell the reader the marker is advisory (blocking=no in the header).
+	retryPromises := []string{"retries automatically", "next reconciler pass"}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := worktreeStaleGuidance(c.reason, c.dirty)
+			for _, want := range c.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("worktreeStaleGuidance(%q) = %q, want to contain %q", c.reason, got, want)
+				}
+			}
+			for _, mustNot := range c.mustNot {
+				if strings.Contains(got, mustNot) {
+					t.Errorf("worktreeStaleGuidance(%q) = %q, want NOT to contain %q", c.reason, got, mustNot)
+				}
+			}
+			for _, promise := range retryPromises {
+				if strings.Contains(got, promise) {
+					t.Errorf("worktreeStaleGuidance(%q) = %q, want no retry promise %q (the prune is attempted once, at session close)", c.reason, got, promise)
+				}
+			}
+			if !strings.Contains(got, "advisory") {
+				t.Errorf("worktreeStaleGuidance(%q) = %q, want to tell the reader the marker is advisory", c.reason, got)
+			}
+		})
+	}
+}
+
+// staleGuidanceSections splits guidance into the text before its NEVER
+// section and the NEVER section itself, failing the test when there is none.
+func staleGuidanceSections(t *testing.T, guidance string) (beforeNever, never string) {
+	t.Helper()
+	idx := strings.Index(guidance, "\nNEVER\n")
+	if idx < 0 {
+		t.Fatalf("guidance has no NEVER section: %q", guidance)
+	}
+	return guidance[:idx], guidance[idx:]
+}
+
+// TestWorktreeStaleGuidance_EveryBranchEndsWithMarkerRemoval pins the
+// marker's lifecycle (ga-c44vk1 F2): the Go writer writes once, at session
+// close, and never re-checks, so nothing but the reader clears it. Every
+// branch, the unrecognized-reason fallback included, must say to remove
+// the marker once resolved and that the reconciler will not do it.
+func TestWorktreeStaleGuidance_EveryBranchEndsWithMarkerRemoval(t *testing.T) {
+	for _, reason := range []string{
+		worktreeStaleReasonUncommittedWork,
+		worktreeStaleReasonUnpushedCommits,
+		"some-future-reason",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			got := worktreeStaleGuidance(reason, " M a.go\n")
+			beforeNever, _ := staleGuidanceSections(t, got)
+			_, whatToDo, found := strings.Cut(beforeNever, "WHAT TO DO")
+			if !found {
+				t.Fatalf("guidance for %q has no WHAT TO DO section: %q", reason, got)
+			}
+			if !strings.Contains(whatToDo, "rm .worktree-stale") {
+				t.Errorf("WHAT TO DO for %q = %q, want a final rm .worktree-stale step", reason, whatToDo)
+			}
+			if !strings.Contains(got, "does not re-check") {
+				t.Errorf("guidance for %q = %q, want it to say the reconciler does not re-check the marker", reason, got)
+			}
+		})
+	}
+}
+
+// TestWorktreeStaleGuidance_UncommittedAdviceCannotDestroyWork pins
+// ga-c44vk1 F3: the reconciler promises "nothing was discarded", and the
+// dirty paths may be an earlier session's work, so the advice must look
+// before it acts, name paths, and forbid the wholesale commands.
+func TestWorktreeStaleGuidance_UncommittedAdviceCannotDestroyWork(t *testing.T) {
+	got := worktreeStaleGuidance(worktreeStaleReasonUncommittedWork, " M cmd/gc/foo.go\n?? cmd/gc/bar_test.go\n")
+	beforeNever, never := staleGuidanceSections(t, got)
+
+	for _, forbidden := range []string{"git restore .", "git add -A", "git add .", "git reset --hard", "git clean"} {
+		if strings.Contains(beforeNever, forbidden) {
+			t.Errorf("text before NEVER = %q, want no %q as advice", beforeNever, forbidden)
+		}
+		if forbidden == "git add -A" || forbidden == "git add ." {
+			continue
+		}
+		if !strings.Contains(never, forbidden) {
+			t.Errorf("NEVER section = %q, want it to forbid %q", never, forbidden)
+		}
+	}
+	for _, want := range []string{"git diff", "git add <path>", "git restore <path>", "untracked"} {
+		if !strings.Contains(beforeNever, want) {
+			t.Errorf("text before NEVER = %q, want %q", beforeNever, want)
+		}
+	}
+	if !strings.Contains(never, "earlier session") {
+		t.Errorf("NEVER section = %q, want the reason: the changes may belong to an earlier session", never)
+	}
+	if !strings.Contains(never, "rm -rf") {
+		t.Errorf("NEVER section = %q, want the existing rm -rf warning kept", never)
+	}
+}
+
+// TestWorktreeStaleGuidance_UnpushedHasNoOriginFallback pins ga-c44vk1 F1:
+// a rig with no origin, or a branch that must not be pushed, needs a way
+// forward that is not a push.
+func TestWorktreeStaleGuidance_UnpushedHasNoOriginFallback(t *testing.T) {
+	got := worktreeStaleGuidance(worktreeStaleReasonUnpushedCommits, "")
+	beforeNever, _ := staleGuidanceSections(t, got)
+	for _, want := range []string{"no origin", "cherry-pick"} {
+		if !strings.Contains(beforeNever, want) {
+			t.Errorf("unpushed WHAT TO DO = %q, want %q", beforeNever, want)
+		}
+	}
+}
+
+// TestWorktreeStaleGuidance_KeepsStatusColumnWithLegend pins ga-c44vk1 F6:
+// TrimSpace dropped the leading space of " M path", so unstaged and staged
+// entries looked alike and nothing explained the letters.
+func TestWorktreeStaleGuidance_KeepsStatusColumnWithLegend(t *testing.T) {
+	got := worktreeStaleGuidance(worktreeStaleReasonUncommittedWork, " M cmd/gc/unstaged.go\nM  cmd/gc/staged.go\n?? cmd/gc/new.go\n")
+	for _, want := range []string{
+		"\n   M cmd/gc/unstaged.go\n",
+		"\n  M  cmd/gc/staged.go\n",
+		"\n  ?? cmd/gc/new.go\n",
+		"?? untracked",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("guidance = %q, want to contain %q", got, want)
+		}
+	}
+}
+
+// TestWorktreeStaleGuidance_CapsDirtyPathList pins ga-c44vk1 F5: agents read
+// the marker in full at session start, so thousands of dirty files must not
+// become thousands of lines.
+func TestWorktreeStaleGuidance_CapsDirtyPathList(t *testing.T) {
+	var status strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&status, " M dir/file%03d.go\n", i)
+	}
+	got := worktreeStaleGuidance(worktreeStaleReasonUncommittedWork, status.String())
+	if n := strings.Count(got, "dir/file"); n > 50 {
+		t.Errorf("guidance lists %d dirty paths, want at most 50", n)
+	}
+	for _, want := range []string{"dir/file000.go", "... and 150 more; run git status --porcelain"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("guidance = %q, want to contain %q", got, want)
+		}
+	}
+	if strings.Contains(got, "dir/file199.go") {
+		t.Errorf("guidance lists the 200th path, want it cut by the cap")
+	}
+
+	short := worktreeStaleGuidance(worktreeStaleReasonUncommittedWork, " M a.go\n M b.go\n")
+	if strings.Contains(short, "more; run") {
+		t.Errorf("guidance for a short list = %q, want no truncation line", short)
+	}
+}
+
+// TestWriteWorktreeStaleMarker_StatusErrorIsLoggedAndMarkerStillWritten
+// pins ga-c44vk1 F4: a failed StatusPorcelain is reported on stderr instead
+// of being dropped, and the marker is still written without a listing.
+func TestWriteWorktreeStaleMarker_StatusErrorIsLoggedAndMarkerStillWritten(t *testing.T) {
+	dir := t.TempDir()
+	gp := &fakeGitProbe{
+		isRepo:             true,
+		currentBranch:      "builder/ga-abc123",
+		statusPorcelainErr: errors.New("status exploded"),
+	}
+	var stderr bytes.Buffer
+	writeWorktreeStaleMarker(gp, dir, worktreeStaleReasonUncommittedWork, &stderr)
+
+	for _, want := range []string{dir, "status exploded"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %q, want to contain %q", stderr.String(), want)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, worktreeStaleFileName))
+	if err != nil {
+		t.Fatalf("marker not written after a status error: %v", err)
+	}
+	if !strings.Contains(string(data), "reason=uncommitted-work") || strings.Contains(string(data), "Dirty paths") {
+		t.Errorf("marker = %q, want the uncommitted-work marker without a dirty-path listing", data)
+	}
+}
+
+// TestWriteWorktreeStaleMarker_ReplacesPlantedSymlink pins ga-c44vk1 H1: the
+// marker is written through a temp file and renamed, so a symlink planted
+// at .worktree-stale is replaced rather than followed out of the worktree.
+func TestWriteWorktreeStaleMarker_ReplacesPlantedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(outside, []byte("precious\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(dir, worktreeStaleFileName)
+	if err := os.Symlink(outside, markerPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	writeWorktreeStaleMarker(&fakeGitProbe{isRepo: true, currentBranch: "b"}, dir, worktreeStaleReasonUnpushedCommits, &stderr)
+
+	if got, _ := os.ReadFile(outside); string(got) != "precious\n" {
+		t.Errorf("symlink target = %q, want it untouched", got)
+	}
+	info, err := os.Lstat(markerPath)
+	if err != nil {
+		t.Fatalf("marker missing: %v", err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Errorf("marker mode = %v, want a regular file replacing the symlink", info.Mode())
+	}
+	if data, _ := os.ReadFile(markerPath); !strings.Contains(string(data), "reason=unpushed-commits") {
+		t.Errorf("marker = %q, want the unpushed-commits marker", data)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("worktree entries = %v, want only the marker (no temp file left behind)", entries)
+	}
+}
+
 func TestLookupRigRootForSession(t *testing.T) {
 	cfg := &config.City{
 		Rigs: []config.Rig{
@@ -679,6 +1063,60 @@ func TestLookupRigRootForSession(t *testing.T) {
 			got := lookupRigRootForSession(bead, cfg)
 			if got != c.want {
 				t.Errorf("lookupRigRootForSession(%q) = %q, want %q", c.template, got, c.want)
+			}
+		})
+	}
+}
+
+// TestWriteWorktreeStaleMarker_HeaderIsMachineReadable pins the marker's
+// machine-readable header itself (ga-owvytd: "Emit the full header set ...
+// blocking=no is right for all three of these", then a blank line and the
+// prose). assertWorktreeStaleMarker only looks for "blocking=no" anywhere in
+// the file, and every guidance branch also says "(blocking=no)" in its prose,
+// so a header that said blocking=yes, or had no blocking= line at all, would
+// still satisfy it. This test reads the header block alone: the lines before
+// the first blank line, split into key=value fields.
+func TestWriteWorktreeStaleMarker_HeaderIsMachineReadable(t *testing.T) {
+	for _, reason := range []string{
+		worktreeStaleReasonUncommittedWork,
+		worktreeStaleReasonUnpushedCommits,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			dir := t.TempDir()
+			var stderr bytes.Buffer
+			writeWorktreeStaleMarker(&fakeGitProbe{isRepo: true, currentBranch: "builder/ga-abc123"}, dir, reason, &stderr)
+			data, err := os.ReadFile(filepath.Join(dir, worktreeStaleFileName))
+			if err != nil {
+				t.Fatalf("reading marker: %v", err)
+			}
+			header, prose, found := strings.Cut(string(data), "\n\n")
+			if !found {
+				t.Fatalf("marker = %q, want a blank line between the header and the prose", data)
+			}
+			if !strings.HasPrefix(prose, "WHAT HAPPENED\n") {
+				t.Errorf("text after the header = %q, want it to start with WHAT HAPPENED", prose)
+			}
+			fields := map[string]string{}
+			for _, line := range strings.Split(header, "\n") {
+				key, value, ok := strings.Cut(line, "=")
+				if !ok {
+					t.Fatalf("header line %q is not key=value (header = %q)", line, header)
+				}
+				fields[key] = value
+			}
+			for key, want := range map[string]string{
+				"branch":     "builder/ga-abc123",
+				"worktree":   dir,
+				"reason":     reason,
+				"blocking":   "no",
+				"written-by": "session-reconciler",
+			} {
+				if got := fields[key]; got != want {
+					t.Errorf("header %s = %q, want %q (header = %q)", key, got, want, header)
+				}
+			}
+			if _, err := time.Parse(time.RFC3339, fields["at"]); err != nil {
+				t.Errorf("header at = %q is not RFC3339: %v", fields["at"], err)
 			}
 		})
 	}

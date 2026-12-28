@@ -152,8 +152,10 @@ func TestDefaultRecoveryHooksReadFailures(t *testing.T) {
 	const (
 		deathListBead  = `[{"id":"d-list","metadata":{"gc.routed_to":"worker"}}]`
 		deathQueryBead = `[{"id":"d-query","assignee":"worker","metadata":{"gc.routed_to":"worker"}}]`
-		bootRoutedBead = `[{"id":"b-routed"}]`
-		bootRunBead    = `[{"id":"b-run","metadata":{}}]`
+		// The on_boot list rows carry the metadata their read asked for: the
+		// hook re-applies that predicate client-side (pushedReadFilter).
+		bootRoutedBead = `[{"id":"b-routed","metadata":{"gc.routed_to":"worker"}}]`
+		bootRunBead    = `[{"id":"b-run","metadata":{"gc.run_target":"worker","gc.kind":"workflow"}}]`
 		bootQueryBead  = `[{"id":"b-query","assignee":"","metadata":{"gc.routed_to":"worker"}}]`
 	)
 	death := (&Agent{Name: "worker"}).EffectiveOnDeathFor(QueryTopology{})
@@ -282,5 +284,26 @@ func TestDefaultRecoveryHooksReadFailures(t *testing.T) {
 				t.Errorf("reads run = %+v, want each exactly once: %+v (log %q)", got, c.wantReads, run.reads)
 			}
 		})
+	}
+}
+
+// TestRecoveryHooksReportWhetherTheyAreGenerated pins OnDeathIsGenerated and
+// OnBootIsGenerated to the resolver behind EffectiveOnDeath and
+// EffectiveOnBoot: generated exactly when the agent sets no override.
+func TestRecoveryHooksReportWhetherTheyAreGenerated(t *testing.T) {
+	generated := &Agent{Name: "worker"}
+	if !generated.OnDeathIsGenerated() || !generated.OnBootIsGenerated() {
+		t.Fatal("an agent with no on_death or on_boot reports an override")
+	}
+	if generated.EffectiveOnDeath() != buildOnDeath(generated, QueryTopology{}) || generated.EffectiveOnBoot() != buildOnBoot(generated, QueryTopology{}) {
+		t.Fatal("an agent with no override does not resolve to the generated hooks")
+	}
+
+	custom := &Agent{Name: "worker", OnDeath: "Write-Output death", OnBoot: "Write-Output boot"}
+	if custom.OnDeathIsGenerated() || custom.OnBootIsGenerated() {
+		t.Fatal("an agent with overrides reports generated hooks")
+	}
+	if custom.EffectiveOnDeath() != custom.OnDeath || custom.EffectiveOnBoot() != custom.OnBoot {
+		t.Fatal("overrides do not resolve verbatim")
 	}
 }

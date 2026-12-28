@@ -315,13 +315,23 @@ behavior, heartbeat suppression, and the `--seq` plain-text cursor format, see
 
 Per-city routes are available only after the supervisor marks the city
 `running=true` in `GET /v0/cities`. During startup reconciliation, a city can
-appear in the city list with `running=false` and `status=starting_agents`; in
-that window typed `/v0/city/{cityName}/...` routes return `404` with
-`not_found: city not found or not running: <cityName>`. The raw
-`/v0/city/{cityName}/svc/*` workspace-service proxy is outside the Huma-typed
-API surface and returns the static readiness detail
-`not_found: city not found or not running`. Clients should use the supervisor
-city list or lifecycle events as the readiness boundary before issuing per-city
+appear in the city list with `running=false` and a startup `status` such as
+`starting_agents`. The answer for a per-city request depends on why the city is
+not running:
+
+| City state | Response |
+|---|---|
+| Starting | `503` with `Retry-After: 5` and a `detail` that begins `city_starting:`, for example `city_starting: <cityName> is still starting (status=<status>); retry shortly`. |
+| Unknown, stopped, or failed to initialize (`init_failed`) | `404` with `code` `city-not-found` and `not_found: city not found or not running: <cityName>`. |
+
+The `503` applies to the typed `/v0/city/{cityName}/...` routes, the SSE
+streams, and the raw `/v0/city/{cityName}/svc/*` workspace-service proxy. The
+proxy sits outside the typed API surface, so its `404` carries the static detail
+`not_found: city not found or not running`. Match a starting city on the `503`
+status and the `city_starting:` prefix: other `503` responses, such as
+`supervisor unavailable`, do not mean the city is about to come up. Clients can
+retry a starting city after `Retry-After`, and should use the supervisor city
+list or lifecycle events as the readiness boundary before issuing per-city
 requests.
 
 - `GET /v0/city/{cityName}/events`
