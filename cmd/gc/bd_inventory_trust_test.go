@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -168,16 +169,17 @@ func TestBdTrustMatchesTheCommandTreeNotTheVersion(t *testing.T) {
 
 	// The binary changes (OSS main's kind of drift): the cache key misses and
 	// the new tree is refused.
-	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help2"), logPath, withoutFlag(enterprise.HelpTree(), "update", "--claim"))
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help2"), logPath, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "update", "--claim"))
 	bumpMtime(t, bin)
+	stubBdVerdictVersion(t, "1.3.2")
 	v, err = resolveScopeBdInventory(c.city, target)
 	if err != nil || v.Inventory != "" || v.Source != "walk" || len(v.Diffs) == 0 {
 		t.Fatalf("changed binary verdict = %+v, %v; want a refusal by walk", v, err)
 	}
-	if !slices.ContainsFunc(v.Diffs, func(d string) bool { return strings.Contains(d, `"update" flags differ`) }) {
+	if !slices.Contains(v.Diffs, `"update": --claim is missing`) {
 		t.Errorf("the refusal does not name the difference: %v", v.Diffs)
 	}
-	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), "matches none") {
+	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
 		t.Fatalf("bdInventoryForScope on a refused tree: %v", err)
 	}
 }
@@ -260,7 +262,7 @@ func TestBdTrustWalkIgnoresTheCallersEnvironment(t *testing.T) {
 	writeFakeTreeBd(t, bin, filepath.Join(dir, "help"), filepath.Join(dir, "log"), oss.HelpTree())
 	data, _ := os.ReadFile(bin)
 	// The colorized root: what CLICOLOR_FORCE does to bd's help.
-	script := strings.Replace(string(data), "key=\"\"\n", "if [ -n \"$CLICOLOR_FORCE$BD_NAME$BEADS_DIR\" ]; then printf '\\033[1mUsage\\033[0m\\n'; exit 0; fi\nkey=\"\"\n", 1)
+	script := strings.Replace(string(data), "key=\"\"\n", fmt.Sprintf("if [ -n \"$CLICOLOR_FORCE$BD_NAME\" ] || [ \"$BEADS_DIR\" = %q ]; then printf '\\033[1mUsage\\033[0m\\n'; exit 0; fi\nkey=\"\"\n", dir), 1)
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +509,8 @@ func TestBdVouchCommand(t *testing.T) {
 	logPath := filepath.Join(c.scratch, "walk.log")
 	target := bdCityScopeTarget(c.city, cfg)
 
-	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), logPath, withoutFlag(enterprise.HelpTree(), "close", "--reason"))
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), logPath, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "close", "--reason"))
+	stubBdVerdictVersion(t, "1.3.2")
 	check := newBdInventoryCheck(c.city, cfg)
 	if check.CanFix() {
 		t.Fatal("the check must not offer a fix: vouching is the explicit gc storage vouch-bd")
@@ -515,7 +518,7 @@ func TestBdVouchCommand(t *testing.T) {
 	if r := check.Run(&doctor.CheckContext{CityPath: c.city}); r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "matches no pinned") {
 		t.Fatalf("un-inventoried bd: %+v", r)
 	}
-	if _, err := vouchBdForScope(c.city, target); err == nil || !strings.Contains(err.Error(), "refusing to vouch") || !strings.Contains(err.Error(), `"close" flags differ`) {
+	if _, err := vouchBdForScope(c.city, target); err == nil || !strings.Contains(err.Error(), "refusing to vouch") || !strings.Contains(err.Error(), `"close": --reason is missing`) {
 		t.Fatalf("vouching a mismatched tree: %v", err)
 	}
 	if _, err := os.Stat(bdVouchPath(c.city)); !os.IsNotExist(err) {
@@ -667,7 +670,7 @@ func TestBdInventoryDoctorRewalksVouchedBinaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
-	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was vouched for as "+enterprise.Name+", but its command tree matches no pinned inventory") {
+	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was vouched for as bd 1.3.0 Enterprise, but its command tree matches no pinned inventory") {
 		t.Fatalf("a vouched binary whose tree does not match: %+v", r)
 	}
 
@@ -786,8 +789,11 @@ func TestBdTrustWalkStopsAtTheFirstMismatchedLevel(t *testing.T) {
 	if err != nil || v.Inventory != "" || len(v.Diffs) == 0 {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 	}
-	if n := bdCountLines(t, logPath); n != 1 {
-		t.Fatalf("the walk ran bd %d times; want only the root", n)
+	// The walk runs only the root's help; the refusal then reads the
+	// binary's version once.
+	calls, _ := os.ReadFile(logPath)
+	if got := strings.Split(strings.TrimSpace(string(calls)), "\n"); !slices.Equal(got, []string{"--help", "version"}) {
+		t.Fatalf("bd ran %q; want only the root's help, then version", got)
 	}
 	if !bdflags.SkipUnpinnedOrUnparsed("zz-unknown") || bdflags.SkipUnpinnedOrUnparsed("show") || !bdflags.SkipUnpinnedOrUnparsed("mail") {
 		t.Fatal("the walk's skip must refuse unknown and unparsed commands and allow pinned ones")

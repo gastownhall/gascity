@@ -124,7 +124,7 @@ func vouchBdForScope(cityPath string, target execStoreTarget) (bdVouch, error) {
 		return bdVouch{}, fmt.Errorf("refusing to vouch for %s: %w", id.Path, err)
 	}
 	if v.Inventory == "" {
-		return bdVouch{}, fmt.Errorf("refusing to vouch for %s: its command tree matches no pinned gc bd inventory:\n  %s", id.Path, strings.Join(v.Diffs, "\n  "))
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s (gc supports %s)", bdRefusalSummary(id.Path, v), bdPinnedVersionList())
 	}
 	vouch := bdVouch{BinaryPath: id.Path, SHA256: v.SHA256, Inventory: v.Inventory, InventorySet: bdflags.InventorySetFingerprint(), WrittenAt: time.Now().UTC(), WrittenBy: eventActor()}
 	if err := writeBdVouch(cityPath, vouch); err != nil {

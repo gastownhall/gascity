@@ -590,8 +590,7 @@ func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) s
 }
 
 // CanonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver,
-// after trimming surrounding space and any one leading "v". bdflags orders bd
-// versions with it too (CompareBdVersions).
+// after trimming surrounding space and any one leading "v".
 func CanonicalSemver(version string) string {
 	return "v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
