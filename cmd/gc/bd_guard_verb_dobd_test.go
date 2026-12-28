@@ -116,6 +116,8 @@ func TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns(t *testing.T) {
 	}
 	pairs := []pair{
 		{name: "done takes its last positional as the reason", variant: []string{"done", "demo-abc", "ok"}, canonical: []string{"close", "demo-abc", "--reason", "ok"}, enforce: true},
+		{name: "done with an empty trailing reason", variant: []string{"done", "demo-abc", "dv7", ""}, canonical: []string{"close", "demo-abc", "dv7"}},
+		{name: "no inventory: done with an empty trailing reason", variant: []string{"done", "demo-abc", "dv7", ""}, canonical: []string{"close", "demo-abc", "dv7"}, noInventory: true},
 		{name: "done after a command flag", variant: []string{"-f", "dv7", "done", "demo-abc"}, canonical: []string{"close", "-f", "dv7", "--reason", "demo-abc"}, singleOnly: true},
 		{name: "status flag before update", variant: []string{"--status", "closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true},
 		{name: "inline status flag before update", variant: []string{"--status=closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true},

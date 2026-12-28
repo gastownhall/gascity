@@ -193,9 +193,11 @@ func bdGuardArgvAt(args []string, i int, canonical string, flags bdRootFlagSet, 
 }
 
 // bdGuardDoneReason drops the close reason `done` takes from its last
-// positional (resolveCloseReasons): only when no reason flag is given and at
-// least two positionals are. An argv the close scan cannot read is left as
-// it is; the write guard refuses it.
+// positional (resolveCloseReasons): only when no reason flag is set to a
+// non-empty value and at least two positionals are given. The last
+// positional is the reason even when it is empty (`done A B ""` closes A and
+// B), so empty positionals count. An argv the close scan cannot read is left
+// as it is; the write guard refuses it.
 func bdGuardDoneReason(closeArgv []string) []string {
 	rest := closeArgv[1:]
 	valueFlags := bdSubcmdValueFlags("close")
@@ -204,16 +206,12 @@ func bdGuardDoneReason(closeArgv []string) []string {
 		a := rest[k]
 		if a == "--" {
 			for m := k + 1; m < len(rest); m++ {
-				if rest[m] != "" {
-					idx = append(idx, m)
-				}
+				idx = append(idx, m)
 			}
 			break
 		}
 		if !strings.HasPrefix(a, "-") {
-			if a != "" {
-				idx = append(idx, k)
-			}
+			idx = append(idx, k) // an empty positional counts: bd takes args[len(args)-1]
 			continue
 		}
 		name, value, inline := strings.Cut(a, "=")

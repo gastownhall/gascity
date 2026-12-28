@@ -154,6 +154,13 @@ func TestBdGuardArgvReadsTheShapesBdRuns(t *testing.T) {
 			{[]string{"done", "X", "Y"}, []string{"close", "X"}},
 			{[]string{"done", "X", "Y", "--reason", "r"}, []string{"close", "X", "Y", "--reason", "r"}},
 			{[]string{"done", "X", "--json"}, []string{"close", "X", "--json"}},
+			// The last positional is the reason even when it is empty.
+			{[]string{"done", "X", "Y", ""}, []string{"close", "X", "Y"}},
+			{[]string{"--force", "X", "done", "Y", ""}, []string{"close", "--force", "X", "Y"}},
+			{[]string{"done", "X", "--", "Y", ""}, []string{"close", "X", "--", "Y"}},
+			// An empty reason flag sets no reason: the last positional still is.
+			{[]string{"done", "X", "Y", "--reason", ""}, []string{"close", "X", "--reason", ""}},
+			{[]string{"done", "X", "Y", "--reason="}, []string{"close", "X", "--reason="}},
 			{[]string{"-f", "X", "done", "Y"}, []string{"close", "-f", "X"}},
 			{[]string{"--force", "X", "close", "Y"}, []string{"close", "--force", "X", "Y"}},
 			{[]string{"--status", "closed", "update", "X"}, []string{"update", "--status", "closed", "X"}},
