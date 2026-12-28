@@ -42,6 +42,17 @@ open http://127.0.0.1:8765/mail
 | `GC_MCP_MAIL_TOKEN` | (empty) | Bearer token for auth |
 | `GC_MCP_MAIL_PROJECT` | `$(pwd)` | project_key for mcp_agent_mail |
 
+### Using a server on another machine
+
+A server that is not on loopback needs more setup. Until it has it, mail
+operations fail with one of these errors:
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `HTTP 401` | The server sets `HTTP_BEARER_TOKEN` | Set `GC_MCP_MAIL_TOKEN` to the same value |
+| `HTTP 403` | The server makes every client that is not on loopback read-only, even with the right token | On the server, set `HTTP_RBAC_DEFAULT_ROLE=writer`. Set `HTTP_BEARER_TOKEN` too: without it, anyone who can reach the server can read and send mail |
+| `missing mcp_agent_mail registration token for <agent>` | The agent was first registered from another machine or pod, which holds its token | Share one `GC_CITY` directory, where the tokens are cached, and use the same `GC_MCP_MAIL_PROJECT` |
+
 ### Operation mapping
 
 | gc operation | mcp_agent_mail tool | Notes |

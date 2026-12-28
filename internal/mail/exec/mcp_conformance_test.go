@@ -5,6 +5,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bazeltest"
@@ -356,6 +357,70 @@ func TestMCPMailProjectKeyIsolation(t *testing.T) {
 	}
 }
 
+// TestMCPMailServerFailureIsAnError holds the bridge to reporting a mail server
+// that refuses a call or cannot be reached. curl exits 0 for any HTTP reply, so
+// a status the bridge does not check reads as an empty result: an agent whose
+// registration token is cached is told it has no mail, and one without is told
+// its token is missing.
+func TestMCPMailServerFailureIsAnError(t *testing.T) {
+	if _, err := osexec.LookPath("jq"); err != nil {
+		t.Skip("jq not on PATH")
+	}
+	scriptPath, err := findMCPScript()
+	if err != nil {
+		skipOrFailMissingMCPScript(t, err)
+	}
+
+	for _, tc := range []struct{ name, outage, want string }{
+		{"unauthorized", `401 {"detail":"Unauthorized"}`, "HTTP 401"},
+		{"forbidden", `403 {"detail":"Forbidden"}`, "HTTP 403"},
+		{"redirect", "307", "HTTP 307"},
+		{"bad gateway with an HTML body", "502 <html>Bad Gateway</html>", "HTTP 502"},
+		{"unreachable", "000", "not reachable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stateDir, binDir := filepath.Join(dir, "state"), filepath.Join(dir, "bin")
+			for _, sub := range []string{"state/agents", "state/messages", "state/contacts", "bin"} {
+				if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wrapperPath := filepath.Join(dir, "mail-provider")
+			for path, content := range map[string]string{
+				filepath.Join(stateDir, "next_id"): "1",
+				filepath.Join(binDir, "curl"):      mcpMockCurl(stateDir),
+				wrapperPath:                        mcpWrapperWithCity(binDir, scriptPath, stateDir, dir),
+			} {
+				if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := NewProvider(wrapperPath)
+
+			// The server works first: alice and bob register, and bob has mail.
+			if _, err := p.Send("alice", "bob", "subject", "body"); err != nil {
+				t.Fatalf("Send to a working server: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(stateDir, "outage"), []byte(tc.outage+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			for op, call := range map[string]func() error{
+				"ensure-running":      func() error { _, err := p.run(nil, "ensure-running"); return err },
+				"Inbox(registered)":   func() error { _, err := p.Inbox("bob"); return err },
+				"Count(registered)":   func() error { _, _, err := p.Count("bob"); return err },
+				"Send(registered)":    func() error { _, err := p.Send("alice", "bob", "subject", "body"); return err },
+				"Inbox(unregistered)": func() error { _, err := p.Inbox("carol"); return err },
+			} {
+				if err := call(); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s error = %v, want one that says %q", op, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // findMCPScript locates contrib/mail-scripts/gc-mail-mcp-agent-mail by
 // walking up from the working directory to find the module root.
 func findMCPScript() (string, error) {
@@ -476,18 +541,33 @@ require_contact() {
 }
 
 # Parse curl args to extract URL and data.
-url="" data=""
+url="" data="" write_out="" status=200
+trap 'printf "%b" "${write_out/"%{http_code}"/$status}"' EXIT
 while [ $# -gt 0 ]; do
   case "$1" in
-    -s) shift ;;
+    -s|-sS) shift ;;
     -X) shift 2 ;;
     -H) shift 2 ;;
     -d) data="$2"; shift 2 ;;
     -o) shift 2 ;;
-    -w) shift 2 ;;
+    -w) write_out="$2"; shift 2 ;;
     *) url="$1"; shift ;;
   esac
 done
+
+# A test writes "<status> <body>" to the outage file to make the MCP endpoint
+# refuse, or "000" to take the server down. Like curl, the mock exits 0 for any
+# HTTP reply and 7 when nothing answers.
+if [ -f "$STATE_DIR/outage" ] && read -r code body < "$STATE_DIR/outage"; then
+  if [ "$code" = 000 ]; then
+    status=000
+    exit 7
+  elif [[ "$url" == */mcp ]]; then
+    status="$code"
+    printf '%s' "$body"
+    exit 0
+  fi
+fi
 
 # Health check.
 if [[ "$url" == */health/liveness ]]; then

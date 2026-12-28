@@ -236,11 +236,23 @@ mcp_call() {
     }
   }')
 
-  local response
-  response=$(curl -s -X POST "${MCP_URL}/mcp" \
+  # curl exits 0 for any HTTP reply, so -w adds the status as a last line: a
+  # refusal left unchecked (401, 403, 5xx) would read as an empty result.
+  local response status
+  if ! response=$(curl -sS -X POST "${MCP_URL}/mcp" \
     -H "Content-Type: application/json" \
     ${auth_header[@]+"${auth_header[@]}"} \
-    -d "$body")
+    -w '\n%{http_code}' \
+    -d "$body"); then
+    echo "mcp_agent_mail not reachable at ${MCP_URL}" >&2
+    return 1
+  fi
+  status="${response##*$'\n'}"
+  response="${response%$'\n'*}"
+  if [[ "$status" != 2?? ]]; then
+    echo "mcp_agent_mail $tool: HTTP $status from ${MCP_URL}/mcp: ${response:0:200}" >&2
+    return 1
+  fi
 
   # Check for JSON-RPC error.
   local error
@@ -399,7 +411,7 @@ shift
 case "$op" in
   ensure-running)
     # Verify server is reachable.
-    local_status=$(curl -s -o /dev/null -w "%{http_code}" "${MCP_URL}/health/liveness" 2>/dev/null || echo "000")
+    local_status=$(curl -s -o /dev/null -w "%{http_code}" "${MCP_URL}/health/liveness" 2>/dev/null || true)
     if [ "$local_status" = "000" ]; then
       echo "mcp_agent_mail not reachable at ${MCP_URL}" >&2
       exit 1
@@ -407,7 +419,7 @@ case "$op" in
 
     # Ensure the project exists (human_key must be an absolute path).
     mcp_call "ensure_project" "$(jq -n --arg key "$PROJECT" \
-      '{human_key: $key}')" > /dev/null 2>&1 || true
+      '{human_key: $key}')" > /dev/null
     ;;
 
   send)
