@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // From bd 1.5.0-rc.2, a positional operand of the form //NAME/ID on bd's
@@ -406,13 +407,9 @@ func bdIDValueFlagFallbackScan(args []string) bool {
 
 // bdIDSelectorUnsafe reports whether id would not be read by bd as a plain
 // local id when passed positionally: it contains / or @ (a qualified or
-// pinned reference), or starts with - (a flag).
-//
-// beads.IsBdIDSelector states the same rule at the store layer; switch to it
-// once both are on one branch.
-func bdIDSelectorUnsafe(id string) bool {
-	return strings.HasPrefix(id, "-") || strings.ContainsAny(id, "/@")
-}
+// pinned reference), or starts with - (a flag). It is the store layer's rule
+// (beads.IsBdIDSelector), negated.
+func bdIDSelectorUnsafe(id string) bool { return !beads.IsBdIDSelector(id) }
 
 // bdIDOperands says which positional operands of a split-city allowlisted
 // command are bead ids.
