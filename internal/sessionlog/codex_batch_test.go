@@ -902,7 +902,7 @@ func TestCodexBatchPhysicalWorkDir(t *testing.T) {
 	realDir := filepath.Join(tmp, "state")
 	newDir := filepath.Join(tmp, "other")
 	for _, p := range []string{realDir, newDir} {
-		if err := os.MkdirAll(filepath.Join(p, "work"), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Join(p, "work"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
