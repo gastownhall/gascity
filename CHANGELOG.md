@@ -3255,9 +3255,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overload or startup: on a CPU-bound cell, refusals can recur in steady state,
   including from pack orders that touch the infrastructure classes (for example
   `spawn-storm-detect`). An order run refused this way fails, and the order
-  runs again on its next scheduled run. Retry, or manage sessions through the
-  supervisor API instead: `POST /v0/city/<city>/session/<id>/suspend` or
-  `.../wake`, with an `X-GC-Request` header (any non-empty value).
+  runs again on its next scheduled run. To reduce it, you can disable the
+  redundant `nudge-mail-sweep` order with `[[orders.overrides]]` (the
+  controller already runs that sweep); do not turn the containment lease off or
+  raise hook timeouts. Retry, or manage sessions through the supervisor API
+  instead: `POST /v0/city/<city>/session/<id>/suspend` or `.../wake`, with an
+  `X-GC-Request` header (any non-empty value).
 - **Pack orders that walk `gc bd list` by metadata read the whole store on
   Beads Cloud.** Today's Beads Cloud cells do not apply metadata filters, so an
   order that runs `gc bd list --status open --metadata-field ...` reads every
