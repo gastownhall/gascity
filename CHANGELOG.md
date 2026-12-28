@@ -3232,18 +3232,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Graph steps (graph.v2 formula steps) are not affected. Before a long wait,
   run `gc runtime heartbeat --duration <d>`; a foreground wait also holds a
   claude or codex seat on tmux while its busy indicator shows (#6748).
-- **A Beads Cloud project cell sustains a limited number of sessions.** On a
-  city whose work store is a Beads Cloud project, a cell on the current image
-  sustains a limited number of active sessions: in our own testing, about 40
-  active sessions already saturated today's smallest cell (a measured figure
-  follows in a later release candidate). Past that, the routed-work and ready
-  queries, each a full store read on today's API, saturate the cell: expect
-  503s, slow hooks, and some operations failing outright, such as an order
-  whose store cannot open while the cell answers 503, or a gc command refused
-  by the 45 s containment wait (next item). Cap `max_active_sessions` (in
-  `[workspace]`, a rig or an agent) near the sustainable level, and keep
+- **A Beads Cloud project's read load can saturate today's smallest cell,
+  whatever the session count.** On a city whose work store is a Beads Cloud
+  project, the read load on today's smallest cell is dominated by gc's
+  controller re-reading the open set and by pack orders' unfiltered metadata
+  walks, not by the number of sessions. With the gastownhall/workflows pack's
+  PR and bug orders enabled, expect sustained 503s and slow hooks at every
+  session count we tested (20 to 40), and some operations failing outright,
+  such as an order whose store cannot open while the cell answers 503, or a gc
+  command refused by the 45 s containment wait (next item). Pausing those
+  orders with `[orders] skip` removed most of the refusals in our test. Keep
   `[daemon] max_wakes_per_tick` at its default of 5 or lower to spread session
-  starts; do not raise it. Narrower controller reads (#10321), metadata
+  starts; do not raise it. Narrower controller reads (#10321, #10337), metadata
   filtering in the cell, and cell capacity work are planned.
 - **On Beads Cloud, a gc command or order can be refused by the 45 s
   containment wait.** On a split city, a gc CLI command that touches the
