@@ -6,18 +6,27 @@
 // stopped on suspend, the same `bd dolt stop` gc stop runs last. Measured
 // through a BD_BIN shim that records every fork with the scope it targeted,
 // over a window long enough for every periodic backstop to come round.
+//
+// A suspended city waits for its in-flight order runs before it stops its
+// pairs, so the city row's drain already covers them. A rig suspended on its
+// own is retired without that wait, and an order script reads the rig list once,
+// when it starts. So the rig row settles the runs in flight before it measures.
 package acceptance_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/events"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
@@ -123,6 +132,116 @@ func waitForQuietScope(t *testing.T, shim *scopeRecordingBD, root string, timeou
 		}
 		t.Logf("the suspended scope was touched while it settled (a late read and the convergence stop that undoes it); settling again:\n%s", strings.Join(calls, "\n"))
 	}
+}
+
+// orderSettleWait bounds how long the order runs in flight at a suspension have
+// to finish.
+const orderSettleWait = 3 * time.Minute
+
+// eventsListLimit is the most events one `gc events` list returns
+// (cityEventsPageLimit in cmd/gc), the newest ones.
+const eventsListLimit = 500
+
+// orderLifecycleEvent is one order.fired, order.completed or order.failed event.
+type orderLifecycleEvent struct {
+	Seq     uint64 `json:"seq"`
+	Type    string `json:"type"`
+	Subject string `json:"subject"`
+}
+
+// orderRunsInFlightAt returns, sorted, the orders whose last lifecycle event up
+// to head is order.fired.
+func orderRunsInFlightAt(all []orderLifecycleEvent, head uint64) []string {
+	last := make(map[string]orderLifecycleEvent)
+	for _, e := range all {
+		if e.Seq <= head && e.Seq >= last[e.Subject].Seq {
+			last[e.Subject] = e
+		}
+	}
+	var inFlight []string
+	for subject, e := range last {
+		if e.Type == events.OrderFired {
+			inFlight = append(inFlight, subject)
+		}
+	}
+	slices.Sort(inFlight)
+	return inFlight
+}
+
+// eventsHead returns the city's newest event seq.
+func eventsHead(t *testing.T, city *helpers.City) uint64 {
+	t.Helper()
+	out, err := city.GCStdout("events", "--seq")
+	if err != nil {
+		t.Fatalf("gc events --seq: %v\n%s", err, out)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	head, err := strconv.ParseUint(strings.TrimSpace(lines[len(lines)-1]), 10, 64)
+	if err != nil {
+		t.Fatalf("gc events --seq: %v\n%s", err, out)
+	}
+	return head
+}
+
+// orderLifecycleEvents lists the city's order lifecycle events, one type per
+// call. It fails the test on a full list, which may have dropped older events.
+func orderLifecycleEvents(t *testing.T, city *helpers.City) []orderLifecycleEvent {
+	t.Helper()
+	var all []orderLifecycleEvent
+	for _, eventType := range []string{events.OrderFired, events.OrderCompleted, events.OrderFailed} {
+		out, err := city.GCStdout("events", "--type", eventType)
+		if err != nil {
+			t.Fatalf("gc events --type %s: %v\n%s", eventType, err, out)
+		}
+		listed := 0
+		for _, line := range strings.Split(out, "\n") {
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var e orderLifecycleEvent
+			if err := json.Unmarshal([]byte(line), &e); err != nil {
+				t.Fatalf("gc events --type %s: %v\n%s", eventType, err, line)
+			}
+			all = append(all, e)
+			listed++
+		}
+		if listed >= eventsListLimit {
+			t.Fatalf("gc events --type %s returned %d events, a full list: older ones may be missing", eventType, listed)
+		}
+	}
+	return all
+}
+
+// settleOrderRuns waits until every order run in flight at head has completed or
+// failed. It reads only the order lifecycle events, and fails the test if one of
+// those reads forks bd.
+func settleOrderRuns(t *testing.T, city *helpers.City, shim *scopeRecordingBD, head uint64, budget time.Duration) {
+	t.Helper()
+	before := len(shim.callsUnder(t, ""))
+	start := time.Now()
+	inFlight := orderRunsInFlightAt(orderLifecycleEvents(t, city), head)
+	pending := slices.Clone(inFlight)
+	if !city.WaitForCondition(func() bool {
+		all := orderLifecycleEvents(t, city)
+		pending = slices.DeleteFunc(pending, func(subject string) bool {
+			return slices.ContainsFunc(all, func(e orderLifecycleEvent) bool {
+				return e.Subject == subject && e.Seq > head && (e.Type == events.OrderCompleted || e.Type == events.OrderFailed)
+			})
+		})
+		return len(pending) == 0
+	}, budget) {
+		t.Fatalf("order runs in flight at seq %d did not finish within %s: %s", head, budget, strings.Join(pending, ", "))
+	}
+	// The running city, and the runs being waited for, make bd calls of their
+	// own, so only the calls under the settle's own reads are held to none.
+	calls := shim.callsUnder(t, "")
+	for _, call := range calls[before:] {
+		if _, callers, _ := strings.Cut(call, " callers="); strings.Contains(callers, " events --") {
+			t.Fatalf("reading the order events forked bd:\n%s", call)
+		}
+	}
+	t.Logf("settle: %d in flight at seq %d [%s], waited %s; shim calls %d -> %d, none from the settle's reads",
+		len(inFlight), head, strings.Join(inFlight, ", "), time.Since(start).Round(time.Millisecond), before, len(calls))
 }
 
 // scopeRecordingBD is a BD_BIN shim that records, per fork, the scope it
@@ -304,12 +423,23 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	if out, err := city.GC("rig", "suspend", rigName); err != nil {
 		t.Fatalf("gc rig suspend: %v\n%s", err, out)
 	}
-	// A rig suspended on its own can still take a late read from an order run
-	// that listed the rigs before the suspension, and the controller's
-	// convergence stop then retires its pair again. The window starts once
-	// the rig has gone quiet. The drain keeps its own budget, and the settle
-	// gets three quiet periods on top of it, so late calls cannot spend the
-	// drain's.
+	head := eventsHead(t, city)
+	if leaked := waitForNoDoltProcesses(t, rigDir, suspendDrainWait); len(leaked) > 0 {
+		t.Fatalf("the suspended rig's pair is still running:\n%s", strings.Join(leaked, "\n"))
+	}
+	// An order run that listed the rigs before the suspension can still visit
+	// this one, and restart its pair. Wait out the runs in flight at head, then
+	// for the controller's convergence stop to retire the pair again.
+	settleOrderRuns(t, city, shim, head, orderSettleWait)
+	drainStart := time.Now()
+	if leaked := waitForNoDoltProcesses(t, rigDir, suspendDrainWait); len(leaked) > 0 {
+		t.Fatalf("the suspended rig's pair is still running after its order runs finished:\n%s", strings.Join(leaked, "\n"))
+	}
+	t.Logf("second drain took %s", time.Since(drainStart).Round(time.Millisecond))
+	// A late read that is not an order run can restart the pair too. The window
+	// starts once the rig has gone quiet. The drain keeps its own budget, and
+	// this wait gets three quiet periods on top of it, so late calls cannot
+	// spend the drain's.
 	waitForQuietScope(t, shim, rigDir, suspendDrainWait+3*settleQuietPeriod())
 	start := time.Now()
 	// Every city-level order once, so no order's cadence can hide a

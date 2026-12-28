@@ -189,7 +189,15 @@ periodic read would keep a suspended scope warm for good.
     `gc rig list --json`'s `suspended` and skip the rig, or skip a bead whose
     prefix belongs to it: reaper, jsonl-export, orphan-sweep, renudge,
     cascade-nudge, notify-on-human-gate-creation, cross-rig-deps and
-    mol-dog-backup.
+    mol-dog-backup. The list is read once, when the script starts, so a run in
+    flight when the rig is suspended can still visit it once. The controller's
+    next retire undoes that, and the suspended-rig acceptance row waits for
+    those runs before it asserts.
+- **An order pass starts nothing for a suspended scope.** It reads the
+  suspension again immediately before each tracking bead, and an order is
+  skipped when either its own rig or its pool's rig is suspended. The webhook
+  receiver does not check suspension: a delivery for a suspended scope still
+  starts its run.
 - **A suspended city with no running session is quiescent.**
   - Its tick runs no bead-store phase, and only workspace services are still
     supervised.
@@ -204,8 +212,9 @@ periodic read would keep a suspended scope warm for good.
     Their queued nudges wait for the resume.
 - **Retire on suspend, converging on live state.** Once a suspended scope's
   sessions have been drained, and none of the controller's off-tick store work
-  (autoclose runs, completion facts, the async session starts and drain-ack
-  stops it dispatched) has been in flight for a whole tick, the controller
+  (autoclose runs, completion facts, order passes, order runs, order gate
+  reads, the async session starts and drain-ack stops it dispatched) has been
+  in flight for a whole tick, the controller
   stops its pair with the lifecycle `stop` op (`bd dolt stop`), the same op gc
   stop runs last. A drain-ack stop empties the provider's session list before
   it releases its runtime lease in the session store, so the empty list alone
@@ -213,6 +222,11 @@ periodic read would keep a suspended scope warm for good.
   - The caches' own background reads count as that work: a reconcile cycle
     (from before it asks its gate, so the gate is asked once and the cycle's
     later reads are still seen), `PrimeActive` and `Prime` (`beads.WithStoreWork`).
+  - So do order runs, tick-fired and webhook-fired, from before each run's
+    goroutine starts until its tracking bead is closed; an order pass in
+    progress; and each open-work gate read until it returns, which can be after
+    the pass stopped waiting for it. A slow gate or a long run therefore holds a
+    suspended city's pairs until it returns.
   - So does the bead event watcher's backlog. It applies events off the tick,
     and applying one reads the stores (the session list's confirmation read of
     a closed session's bead), so the retire waits until the watcher has applied

@@ -290,6 +290,10 @@ func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string
 	if ctx.Err() != nil {
 		return
 	}
+	// Counted before the suspension read: a pass that found the city running
+	// holds its retirement until the pass returns.
+	endPass := cr.cs.beginStoreWork()
+	defer endPass()
 	// A suspended city gets no order pass at all: dispatch already skips it,
 	// and the tracking and mail watchdogs below would read every scope's
 	// store, restarting the proxies suspension retired.
@@ -310,6 +314,12 @@ func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string
 	cr.runOrderTrackingRetentionWatchdog(cfg, now)
 	cr.runNudgeMailSweepWatchdog(cfg, now)
 	if cr.od != nil {
+		// Bound here, where every controller-built dispatcher passes before it
+		// launches anything: startup builds one before the controller state
+		// exists, and reloads and rescans install others.
+		if m, ok := cr.od.(*memoryOrderDispatcher); ok {
+			m.controller = cr.cs
+		}
 		cr.od.dispatch(ctx, cityRoot, now)
 	}
 }

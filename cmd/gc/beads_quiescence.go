@@ -116,10 +116,11 @@ func (cr *CityRuntime) enterBeadsQuiescenceIfDue(ctx context.Context) bool {
 }
 
 // offTickStoreWorkInFlight reports whether the controller has store work running
-// outside its tick: dispatched store work (autoclose runs, completion facts), a
-// cache's background read (reconcile, prime), the bead event watcher still
-// applying events the log holds, or an async session start or drain-ack stop.
-// Those last two hold a runtime lease
+// outside its tick: dispatched store work (autoclose runs, completion facts),
+// an order pass, order run or order gate read, a cache's background read
+// (reconcile, prime), the bead event watcher still applying events the log
+// holds, or an async session start or drain-ack stop. Those last two hold a
+// runtime lease
 // from dispatch until they return, and a drain-ack stop confirms its runtime
 // dead, which empties the provider's session list, before its lease release
 // writes the session store; so a city can read quiescent while either still has

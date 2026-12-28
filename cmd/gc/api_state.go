@@ -77,8 +77,9 @@ type controllerState struct {
 	beadsQuiescent *atomic.Bool
 	// storeWork counts the controller's store work in flight off the tick:
 	// a committed close's completion fact and autoclose, the confirming read
-	// of every other bead.closed, and autoclose sweep passes. A quiescent city
-	// retires its bd pairs only once it is zero (enterBeadsQuiescenceIfDue):
+	// of every other bead.closed, autoclose sweep passes, order passes, order
+	// runs and order gate reads. A quiescent city retires its bd pairs only
+	// once it is zero (enterBeadsQuiescenceIfDue):
 	// work that passed its quiescence check before the city went quiescent is
 	// still reading, and its next read would restart a pair retired under it.
 	storeWork atomic.Int64
@@ -661,8 +662,12 @@ func sameSuspendedRigs(a, b map[string]bool) bool {
 }
 
 // beginStoreWork counts one piece of store work as in flight (see storeWork)
-// and returns the func that ends it.
+// and returns the func that ends it. With no controller state nothing is
+// counted.
 func (cs *controllerState) beginStoreWork() (end func()) {
+	if cs == nil {
+		return func() {}
+	}
 	cs.storeWork.Add(1)
 	var once sync.Once
 	return func() { once.Do(func() { cs.storeWork.Add(-1) }) }
@@ -4138,6 +4143,7 @@ func (d controllerWebhookDispatcher) dispatcher() *memoryOrderDispatcher {
 	}
 	md := newMemoryOrderDispatcher(routes, nil, cs.cityPath, cfg, rec, os.Stderr)
 	md.inapplicableReported = &cs.webhookInapplicableReports
+	md.controller = cs
 	return md
 }
 

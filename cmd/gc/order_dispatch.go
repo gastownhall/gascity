@@ -398,6 +398,10 @@ type memoryOrderDispatcher struct {
 	// carryInapplicableReportsFrom hands it across dispatcher rebuilds, and the
 	// controller's webhook adapter hands every per-delivery dispatcher the same set.
 	inapplicableReported *inapplicableReportSet
+	// controller counts this dispatcher's runs and gate reads as the
+	// controller's store work, which a suspended city waits for before it stops
+	// its pairs. Nil, as outside a controller, counts nothing.
+	controller *controllerState
 	// poursWork memoizes, per scoped order, whether its formula compiles to a
 	// WORK-class molecule (a v1 poured recipe), whose run evidence then lives
 	// in the order's target work store rather than the graph binding. Guarded
@@ -709,11 +713,8 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	// Skip all order dispatch when the city is suspended. Use the
 	// dispatcher's in-scope city path so suspension state resolves
 	// against the controlled city rather than the process cwd.
-	if m.cfg != nil {
-		st, _ := loadSuspensionState(fsys.OSFS{}, m.cityPath)
-		if citySuspendedWithState(m.cfg, st) {
-			return
-		}
+	if m.citySuspended() {
+		return
 	}
 
 	stores := make(map[string]beads.Store)
@@ -825,9 +826,9 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			if m.gateBackoffActive(scoped, now) {
 				continue
 			}
-			hasOpenTracking, err := gateOpenWorkBounded(ctx, orderGateTimeout, scoped, func() (bool, error) {
+			hasOpenTracking, err := gateOpenWorkBounded(ctx, orderGateTimeout, scoped, m.countedGate(func() (bool, error) {
 				return trackingIndex.hasOpenTracking(storesForGate, storeKeysForGate, scoped)
-			})
+			}))
 			if err != nil {
 				if m.gateFailClosed(ctx, a, scoped, err) {
 					if isGateContentionTimeout(err) {
@@ -1005,9 +1006,9 @@ func (m *memoryOrderDispatcher) openWorkGateShut(ctx context.Context, cand *orde
 	if a.NoWorkGate {
 		return false
 	}
-	hasOpenWork, err := gateOpenWorkBounded(ctx, orderGateTimeout, scoped, func() (bool, error) {
+	hasOpenWork, err := gateOpenWorkBounded(ctx, orderGateTimeout, scoped, m.countedGate(func() (bool, error) {
 		return trackingIndex.hasOpenWork(cand.gateStores, cand.gateStoreKeys, scoped, m.wispRootHasOpenWork, m.hasOpenWorkStrict)
-	})
+	}))
 	if err != nil {
 		if m.gateFailClosed(ctx, a, scoped, err) {
 			if isGateContentionTimeout(err) {
@@ -1098,25 +1099,8 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 		}
 	}
 	triggerOpts := cand.triggerOpts
-	if err := cand.triggerErr; err != nil {
-		redacted := redactOrderEnvError(err, os.Environ())
-		msg := fmt.Sprintf("building trigger env: %s", redacted)
-		logDispatchError(m.stderr, "gc: order dispatch: building trigger env for %s: %s", a.ScopedName(), redacted)
-		// Leave this open so the existing open-work gate suppresses repeat
-		// ticks until the normal stale tracking sweep gives the order another try.
-		trackingBead, createErr := m.orderFrontDoorFor(store).CreateRun(scoped, orders.RunOpts{Outcome: orders.RunOutcomeTriggerEnvFailed})
-		if createErr != nil {
-			logDispatchError(m.stderr, "gc: order dispatch: creating trigger env failure tracking bead for %s: %v", scoped, createErr)
-		} else {
-			m.rememberLastRun(scoped, storeKeysForGate, trackingBead.CreatedAt)
-		}
-		m.rec.Record(events.Event{
-			Type:    events.OrderFailed,
-			Actor:   "controller",
-			Subject: a.ScopedName(),
-			Message: msg,
-		})
-		return true
+	if cand.triggerErr != nil {
+		return m.recordTriggerEnvFailure(cand)
 	}
 	// A condition order's verdict was already computed by the parallel pass;
 	// re-running it here would fork the check a second time.
@@ -1182,7 +1166,9 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 		}
 	}
 
-	if m.openWorkGateShut(ctx, cand, trackingIndex, now) {
+	// Suspension is read again here, after the gate and immediately before the
+	// tracking bead: the pass's own checks can be many reads old.
+	if m.openWorkGateShut(ctx, cand, trackingIndex, now) || m.orderSuspendedNow(a) {
 		return false
 	}
 
@@ -1206,6 +1192,35 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	return true
 }
 
+// recordTriggerEnvFailure writes the tracking bead and the order.failed event
+// that stand in for a dispatch whose trigger env could not be built. It reports
+// false, writing nothing, when the order's scope is suspended by now.
+func (m *memoryOrderDispatcher) recordTriggerEnvFailure(cand *orderDispatchCandidate) bool {
+	a := cand.order
+	if m.orderSuspendedNow(a) {
+		return false
+	}
+	scoped := cand.scoped
+	redacted := redactOrderEnvError(cand.triggerErr, os.Environ())
+	msg := fmt.Sprintf("building trigger env: %s", redacted)
+	logDispatchError(m.stderr, "gc: order dispatch: building trigger env for %s: %s", a.ScopedName(), redacted)
+	// Leave this open so the existing open-work gate suppresses repeat
+	// ticks until the normal stale tracking sweep gives the order another try.
+	trackingBead, createErr := m.orderFrontDoorFor(cand.store).CreateRun(scoped, orders.RunOpts{Outcome: orders.RunOutcomeTriggerEnvFailed})
+	if createErr != nil {
+		logDispatchError(m.stderr, "gc: order dispatch: creating trigger env failure tracking bead for %s: %v", scoped, createErr)
+	} else {
+		m.rememberLastRun(scoped, cand.gateStoreKeys, trackingBead.CreatedAt)
+	}
+	m.rec.Record(events.Event{
+		Type:    events.OrderFailed,
+		Actor:   "controller",
+		Subject: a.ScopedName(),
+		Message: msg,
+	})
+	return true
+}
+
 // launchDispatchOne spawns dispatchOne with a context that cancels when
 // EITHER the caller's tick ctx OR m.dispatchCtx is done — required so
 // cancel() reaches goroutines whose tick ctx was context.Background().
@@ -1218,16 +1233,18 @@ func (m *memoryOrderDispatcher) launchDispatchOne(ctx context.Context, store bea
 	if onDone == nil {
 		onDone = func() {}
 	}
+	// Each run counts as controller store work from here, before its goroutine
+	// starts, until that goroutine returns.
 	if m.dispatchCtx == nil {
-		go func() {
+		go m.controller.trackStoreWork(func() {
 			defer onDone()
 			m.runDispatchGuarded(ctx, store, target, a, cityPath, trackingID, vars, execEnv)
-		}()
+		})()
 		return
 	}
 	mergedCtx, cancelMerged := context.WithCancel(ctx)
 	stopAfter := context.AfterFunc(m.dispatchCtx, cancelMerged)
-	go func() {
+	go m.controller.trackStoreWork(func() {
 		// onDone runs last (registered first → LIFO), after dispatchOne has
 		// returned, so the per-tick store-close barrier only fires once this
 		// goroutine has made its final store call (gascity#3157).
@@ -1235,7 +1252,7 @@ func (m *memoryOrderDispatcher) launchDispatchOne(ctx context.Context, store bea
 		defer stopAfter()
 		defer cancelMerged()
 		m.runDispatchGuarded(mergedCtx, store, target, a, cityPath, trackingID, vars, execEnv)
-	}()
+	})()
 }
 
 // runDispatchGuarded runs dispatchOne with a panic boundary. A dispatch goroutine
@@ -3038,22 +3055,35 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 	m.orderFrontDoorFor(store).SetOutcome(trackingID, orders.RunOutcomeWisp) //nolint:errcheck // best-effort
 }
 
-// orderRigSuspended reports whether the order targets a suspended rig.
-// It derives the effective target rig from the qualified pool (after
-// rig-prefix resolution) using the canonical ParseQualifiedName parser,
-// then checks whether that rig is suspended.
+// citySuspended reports whether the dispatcher's city is suspended now.
+func (m *memoryOrderDispatcher) citySuspended() bool {
+	if m.cfg == nil {
+		return false
+	}
+	st, _ := loadSuspensionState(fsys.OSFS{}, m.cityPath)
+	return citySuspendedWithState(m.cfg, st)
+}
+
+// orderSuspendedNow reports whether the order's city or one of its rigs is
+// suspended now.
+func (m *memoryOrderDispatcher) orderSuspendedNow(a orders.Order) bool {
+	return m.citySuspended() || m.orderRigSuspended(a)
+}
+
+// orderRigSuspended reports whether the order's own rig or its pool's rig is
+// suspended.
 func (m *memoryOrderDispatcher) orderRigSuspended(a orders.Order) bool {
 	if m.cfg == nil {
 		return false
 	}
+	if m.rigSuspendedByName(a.Rig) {
+		return true
+	}
 	qualified, err := qualifyOrderPool(a, m.cfg)
 	if err != nil {
-		return m.rigSuspendedByName(a.Rig)
+		return false
 	}
 	rigName, _ := config.ParseQualifiedName(qualified)
-	if rigName == "" {
-		rigName = a.Rig
-	}
 	return m.rigSuspendedByName(rigName)
 }
 
@@ -3478,6 +3508,16 @@ func gateOpenWorkBounded(ctx context.Context, timeout time.Duration, scoped stri
 		return false, fmt.Errorf("open-work gate for %s timed out after %s; skipping this order so later orders still dispatch (see #2893): %w", scoped, timeout, errGateTimeout)
 	case <-ctx.Done():
 		return false, fmt.Errorf("open-work gate for %s aborted: %w", scoped, ctx.Err())
+	}
+}
+
+// countedGate counts gate as controller store work from now until it returns,
+// which can be after gateOpenWorkBounded has stopped waiting for it.
+func (m *memoryOrderDispatcher) countedGate(gate func() (bool, error)) func() (bool, error) {
+	end := m.controller.beginStoreWork()
+	return func() (bool, error) {
+		defer end()
+		return gate()
 	}
 }
 
