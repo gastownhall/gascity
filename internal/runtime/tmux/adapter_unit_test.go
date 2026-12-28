@@ -116,6 +116,9 @@ func TestProviderListRunningReportsPartialOnNoServer(t *testing.T) {
 		// return nil) — see server_socket_probe.go.
 		return nil
 	}
+	// Stub the real unix-socket lookup so this test does not depend on
+	// lsof being on PATH (macOS keeps it in /usr/sbin).
+	p.unixListening = func(string) (bool, error) { return false, nil }
 
 	names, err := p.ListRunning("")
 	if names != nil {
