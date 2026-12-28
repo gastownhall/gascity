@@ -85,6 +85,7 @@ go_test(
         "cross_rig_deps_script_test.go",
         "escalate_script_test.go",
         "human_gate_script_test.go",
+        "id_argv_script_test.go",
         "notify_claims_stall_script_test.go",
         "nudge_on_route_script_test.go",
         "pack_assets_test.go",
@@ -94,7 +95,6 @@ go_test(
         "pack_prompt_bead_ids_test.go",
         "pack_scripts_unix_test.go",
         "scope_bd_script_test.go",
-        "stored_id_argv_script_test.go",
         "testenv_import_test.go",
     ],
     data = glob(

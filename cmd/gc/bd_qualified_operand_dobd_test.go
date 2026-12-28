@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -92,7 +94,7 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 		{"close", "demo-abc", "--reason", "//not-an-operand"},
 		{"list"},
 		{"dolt", "push", "--remote", "origin"},
-		// The pack scripts' shape: flags, then --, then ids. A stored id that
+		// The pack scripts' shape: flags, then --, then ids. A flag-shaped id that
 		// looks like a flag reaches bd after -- as a literal on a read.
 		{"show", "--json", "--", "demo-abc"},
 		{"dep", "list", "--direction=up", "--type=blocks", "--json", "--", "demo-abc"},
@@ -215,6 +217,46 @@ func TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity(t *testing.T) {
 				}
 				if log := readBdParityLog(t, c.scratch); log != "" {
 					t.Errorf("bd ran:\n%s", log)
+				}
+			})
+		}
+	}
+}
+
+// TestGcBdForwardsReaperChunksOnEveryCity: the core pack's reaper sends
+// `close --reason R --json -- <ids...>` and `update --set-metadata k=v --json
+// -- <ids...>`. On a single-store and a split city, gc bd forwards both to bd
+// unchanged, -- included, several ids in one chunk.
+func TestGcBdForwardsReaperChunksOnEveryCity(t *testing.T) {
+	// The parity fake answers every show with demo-abc; this one answers with
+	// the id asked for, so the write-id guard reads each id as itself.
+	echoShow := strings.Replace(bdParityFakeBd,
+		`show) echo '[{"id":"demo-abc","title":"t","status":"open","issue_type":"task"}]' ;;`,
+		`show) for a in "$@"; do id="$a"; done; id="${id#--id=}"; printf '[{"id":"%s","title":"t","status":"open","issue_type":"task"}]\n' "$id" ;;`, 1)
+	if echoShow == bdParityFakeBd {
+		t.Fatal("the parity fake's show arm changed; update this test")
+	}
+	for cityName, opts := range map[string]bdParityOpts{
+		"single-store": {},
+		"split":        {storage: bdSQLRefusalSplitStorage},
+	} {
+		for _, argv := range [][]string{
+			{"close", "--reason", "stale:auto-closed by reaper", "--json", "--", "demo-abc", "demo-abd", "demo-abe"},
+			{"close", "--force", "--reason", "stale:auto-closed by reaper", "--json", "--", "demo-abc", "demo-abd"},
+			{"update", "--set-metadata", "gc.outcome=skipped", "--set-metadata", "close_reason=stale -- root", "--json", "--", "demo-abc", "demo-abd"},
+		} {
+			t.Run(cityName+"/"+strings.Join(argv, " "), func(t *testing.T) {
+				c := newBdParityCity(t, opts)
+				pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
+				if err := os.WriteFile(filepath.Join(c.bin, "bd"), []byte(echoShow), 0o755); err != nil { //nolint:gosec // test fixture must be executable
+					t.Fatal(err)
+				}
+				var stdout, stderr bytes.Buffer
+				if code := doBd(argv, &stdout, &stderr); code != 0 {
+					t.Fatalf("exit = %d, stderr = %q; want it forwarded", code, stderr.String())
+				}
+				if log := readBdParityLog(t, c.scratch); !strings.Contains(log, "argv="+strings.Join(argv, " ")+"\n") {
+					t.Errorf("bd did not run %q unchanged; bd log:\n%s", argv, log)
 				}
 			})
 		}

@@ -391,15 +391,15 @@ func TestExtractBdScopeFlagsStopsAtDoubleDash(t *testing.T) {
 	}
 }
 
-// TestStoredIDsAfterDoubleDashStayLiteralInEveryPinnedBd resolves the argv
+// TestIDsAfterDoubleDashStayLiteralInEveryPinnedBd resolves the argv
 // shapes gc's pack scripts use (flags, then --, then ids) against every
 // pinned inventory: each id is a positional, however it is spelled, and no
 // root flag is set, because ids are passed after -- so bd never reads one as
 // a flag.
-func TestStoredIDsAfterDoubleDashStayLiteralInEveryPinnedBd(t *testing.T) {
-	stored := []string{"--db=/tmp/x", "-C/tmp/x", "-C", "--global", "--scope=x", "--remote=x", "-R", "gc-1"}
+func TestIDsAfterDoubleDashStayLiteralInEveryPinnedBd(t *testing.T) {
+	ids := []string{"--db=/tmp/x", "-C/tmp/x", "-C", "--global", "--scope=x", "--remote=x", "-R", "gc-1"}
 	for _, inv := range bdflags.Inventories() {
-		for _, id := range stored {
+		for _, id := range ids {
 			for _, tc := range []struct {
 				argv []string
 				ids  []string

@@ -10,9 +10,9 @@ import (
 	"testing"
 )
 
-// flagShapedStoredIDs are bead ids, as a store could return them, that bd
-// would read as one of its root flags if they arrived before --.
-var flagShapedStoredIDs = []string{"--db=/tmp/x", "-C/tmp/x", "-C", "--global", "--scope=x", "--remote=x"}
+// flagShapedIDs are ids that bd would read as one of its root flags if they
+// arrived before --.
+var flagShapedIDs = []string{"--db=/tmp/x", "-C/tmp/x", "-C", "--global", "--scope=x", "--remote=x"}
 
 // argvRecordingGC writes a fake gc that records each call's argv one
 // argument per line (a call starts with a "\x1e" line) and answers as body
@@ -42,10 +42,10 @@ func recordedCalls(t *testing.T, logPath string) [][]string {
 	return calls
 }
 
-// TestCrossRigDepsPassesStoredIDsAfterDoubleDash: ids are passed after -- so
-// bd never reads one as a flag, even when a stored id looks like one.
-func TestCrossRigDepsPassesStoredIDsAfterDoubleDash(t *testing.T) {
-	for _, id := range flagShapedStoredIDs {
+// TestCrossRigDepsPassesIDsAfterDoubleDash: ids are passed after -- so
+// bd never reads one as a flag, even an id that looks like one.
+func TestCrossRigDepsPassesIDsAfterDoubleDash(t *testing.T) {
+	for _, id := range flagShapedIDs {
 		t.Run(id, func(t *testing.T) {
 			binDir, logPath := argvRecordingGC(t, `case "$1 $2" in
 "bd query") printf '[{"id":"`+id+`","status":"closed"}]\n' ;;
@@ -70,10 +70,10 @@ exit 0
 					continue
 				}
 				if slices.Contains(argv[:sep], id) {
-					t.Errorf("gc %q has the stored id %q before --", argv, id)
+					t.Errorf("gc %q has the id %q before --", argv, id)
 				}
 				if argv[2] == "list" && !slices.Equal(argv[sep+1:], []string{id}) {
-					t.Errorf("gc %q: want exactly the stored id %q after --", argv, id)
+					t.Errorf("gc %q: want exactly the id %q after --", argv, id)
 				}
 				if argv[2] != "list" && !slices.Equal(argv[sep+1:], []string{"external:dep-1", "external:" + id}) {
 					t.Errorf("gc %q: want the two literal ids after --", argv)

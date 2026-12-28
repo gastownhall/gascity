@@ -537,23 +537,23 @@ func TestBdWispGCDefaultAgeMeetsTheFloor(t *testing.T) {
 	}
 }
 
-// splitJudgeStoredIDs are ids a store could return that bd would not read as
-// a plain local bead id if passed positionally.
-var splitJudgeStoredIDs = []string{"-C/tmp/x", "--db=/tmp/x", "--global", "a/b", "x@y"}
+// splitJudgeNonLocalIDs are ids that bd would not read as a plain local bead
+// id if passed positionally.
+var splitJudgeNonLocalIDs = []string{"-C/tmp/x", "--db=/tmp/x", "--global", "a/b", "x@y"}
 
-// TestSplitJudgeReadsNeverPassANonLocalStoredID: the judges' own bd reads
-// put ids after --, and a stored id that is not a plain local bead id is
-// refused before bd runs: the dependents read (bdGuardRead refuses it), the
+// TestSplitJudgeReadsNeverPassANonLocalID: the judges' own bd reads put ids
+// after --, and an id that is not a plain local bead id is refused before bd
+// runs: the dependents read (bdGuardRead refuses it), the
 // burn member walk, and the wisp gc, which refuses the whole gc so nothing is
 // partly deleted.
-func TestSplitJudgeReadsNeverPassANonLocalStoredID(t *testing.T) {
+func TestSplitJudgeReadsNeverPassANonLocalID(t *testing.T) {
 	bin := t.TempDir()
 	ran := filepath.Join(bin, "ran")
 	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\necho \"$*\" >> "+ran+"\n"), 0o755); err != nil { //nolint:gosec // test fixture must be executable
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	for _, id := range splitJudgeStoredIDs {
+	for _, id := range splitJudgeNonLocalIDs {
 		args := bdDependentsArgs([]string{"demo-1", id})
 		if sep := slices.Index(args, "--"); sep < 0 || slices.Contains(args[:sep], id) {
 			t.Errorf("bd %q: want every id after --", args)

@@ -14881,13 +14881,12 @@ func readOrphanSweepArgvLog(t *testing.T, path string) [][]string {
 	return calls
 }
 
-// TestOrphanSweepPassesStoredIDsAfterDoubleDash: ids are passed after `--` so
-// bd never reads one as a flag. A bead id comes from the store and can be any
-// text, including text shaped like a bd flag. The sweep's revalidation read
-// (`bd show`) and its reset-cause stamp (`bd update`) put every flag, a --rig
-// pair included, before `--`, and the stored id after it as one literal
-// argument.
-func TestOrphanSweepPassesStoredIDsAfterDoubleDash(t *testing.T) {
+// TestOrphanSweepPassesIDsAfterDoubleDash: ids are passed after `--` so
+// bd always reads an id as an id, even a flag-shaped one. The sweep's
+// revalidation read (`bd show`) and its reset-cause stamp (`bd update`) put
+// every flag, a --rig pair included, before `--`, and the id after it as one
+// literal argument.
+func TestOrphanSweepPassesIDsAfterDoubleDash(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		id   string
@@ -14924,12 +14923,12 @@ func TestOrphanSweepPassesStoredIDsAfterDoubleDash(t *testing.T) {
 				dashes := slices.Index(argv, "--")
 				for i, arg := range argv {
 					if arg == tc.id && (dashes < 0 || i < dashes) {
-						t.Errorf("stored id %q reached gc before `--` (argument %d) in %q", tc.id, i, argv)
+						t.Errorf("id %q reached gc before `--` (argument %d) in %q", tc.id, i, argv)
 					}
 				}
 				if dashes >= 0 && slices.Contains(argv[dashes+1:], tc.id) {
 					if !slices.Equal(argv[dashes+1:], []string{tc.id}) {
-						t.Errorf("stored id %q is not the one argument after `--` in %q", tc.id, argv)
+						t.Errorf("id %q is not the one argument after `--` in %q", tc.id, argv)
 					}
 					seen[argv[1]]++
 				}
