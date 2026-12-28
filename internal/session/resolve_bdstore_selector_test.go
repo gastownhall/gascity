@@ -78,6 +78,7 @@ func TestResolveSessionIDOverBdStoreFallsBackForNonIDSelectors(t *testing.T) {
 			{name: "session_name", metaKey: "session_name", selector: "rig/agent.name"},
 			{name: "alias", metaKey: "alias", selector: "rig/agent.alias"},
 			{name: "revision-shaped alias", metaKey: "alias", selector: "x@y"},
+			{name: "flag-shaped alias", metaKey: "alias", selector: "-Ralias"},
 		} {
 			t.Run(release.name+"/"+tc.name, func(t *testing.T) {
 				fake := beadstest.NewFakeBd()
@@ -102,7 +103,7 @@ func TestResolveSessionIDOverBdStoreFallsBackForNonIDSelectors(t *testing.T) {
 				}
 				for _, shown := range mimic.shownSelectors() {
 					if shown == tc.selector {
-						t.Fatalf("bd show was handed %q, which cannot be a bead id", tc.selector)
+						t.Fatalf("bd show was handed %q, which the store never addresses as a bead id", tc.selector)
 					}
 				}
 
@@ -123,7 +124,7 @@ func TestResolveSessionIDByExactIDOverBdStoreNonIDSelector(t *testing.T) {
 	for _, bd15 := range []bool{false, true} {
 		mimic := &selectorMimicBd{fake: beadstest.NewFakeBd(), bd15: bd15}
 		store := beads.NewBdStore("/fake-bd", mimic.run)
-		for _, selector := range []string{"rig/agent.name", "a/b", "x@y"} {
+		for _, selector := range []string{"rig/agent.name", "a/b", "x@y", "--remote=evil", "-Revil"} {
 			_, err := session.ResolveSessionIDByExactID(beadstest.Sessions(store), selector)
 			if !errors.Is(err, session.ErrSessionNotFound) {
 				t.Fatalf("bd15=%v: ResolveSessionIDByExactID(%q) = %v, want ErrSessionNotFound", bd15, selector, err)

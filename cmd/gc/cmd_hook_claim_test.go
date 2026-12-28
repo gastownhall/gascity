@@ -26,9 +26,9 @@ func TestHookClaimWithBdStoreReloadsCanonicalBeadAfterPartialMutation(t *testing
 			}
 			calls = append(calls, append([]string(nil), args...))
 			switch {
-			case reflect.DeepEqual(args, []string{"update", "work-1", "--claim", "--json"}):
+			case reflect.DeepEqual(args, []string{"update", "--claim", "--json", "--", "work-1"}):
 				return []byte(`[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"rig/worker"}}]`), nil
-			case reflect.DeepEqual(args, []string{"show", "--json", "work-1"}):
+			case reflect.DeepEqual(args, []string{"show", "--json", "--", "work-1"}):
 				return []byte(`[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"rig/worker","gc.root_bead_id":"root-1","gc.continuation_group":"review"}}]`), nil
 			default:
 				t.Fatalf("unexpected bd args: %#v", args)
@@ -605,9 +605,9 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 					return func(_ string, name string, args ...string) ([]byte, error) {
 						ran = append(ran, name+" "+strings.Join(args, " "))
 						switch {
-						case name == "bd" && reflect.DeepEqual(args, []string{"update", "work-1", "--claim", "--json"}):
+						case name == "bd" && reflect.DeepEqual(args, []string{"update", "--claim", "--json", "--", "work-1"}):
 							return nil, errors.New(refusal.err)
-						case name == "bd" && reflect.DeepEqual(args, []string{"show", "--json", "work-1"}):
+						case name == "bd" && reflect.DeepEqual(args, []string{"show", "--json", "--", "work-1"}):
 							return []byte(`[{"id":"work-1","title":"work","status":"` + refusal.status + `","issue_type":"task","assignee":"` + tc.assignee + `","created_at":"2026-10-31T00:00:00Z","metadata":{"gc.routed_to":"worker"}}]`), nil
 						default:
 							t.Fatalf("unexpected command: %s %q", name, args)
@@ -654,7 +654,7 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 				if strings.Contains(stderr.String(), "skipping") {
 					t.Fatalf("stderr reports a skipped claim for a lost one: %s", stderr.String())
 				}
-				if want := []string{"bd update work-1 --claim --json", "bd show --json work-1"}; !reflect.DeepEqual(ran, want) {
+				if want := []string{"bd update --claim --json -- work-1", "bd show --json -- work-1"}; !reflect.DeepEqual(ran, want) {
 					t.Fatalf("bd ran %q, want the refused claim, then one read naming the holder %q", ran, want)
 				}
 			})

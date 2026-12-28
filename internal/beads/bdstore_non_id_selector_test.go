@@ -12,16 +12,24 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
 
-// nonIDSelectors are strings that cannot be bead ids: a rig-qualified session
-// name, slash-qualified names (one with a leading "/"), and a revision-shaped
-// one. bd 1.5 reads "/" as a BDP path id and "@" as a revision pin.
-var nonIDSelectors = []string{"rig/agent.name", "a/b", "/x/y", "x@y"}
+// pathOrPinnedSelectors are strings BdStore never addresses as bead ids
+// because bd 1.5 reads them as something else even after "--": rig-qualified
+// and slash-qualified names (bd 1.5 reads "/" as a BDP path id, "//work/x"
+// included) and a revision-shaped one (it reads "@" as a revision pin).
+var pathOrPinnedSelectors = []string{"rig/agent.name", "a/b", "/x/y", "//work/x", "//x", "x@y"}
+
+// flagShapedSelectors start with "-", which bd reads as a flag where no "--"
+// precedes it: "--remote=evil" and "-Revil" reach bd as its --remote flag.
+var flagShapedSelectors = []string{"--remote=evil", "-Revil", "-R=evil"}
+
+// nonIDSelectors is every string BdStore never addresses as a bead id.
+var nonIDSelectors = append(slices.Clone(pathOrPinnedSelectors), flagShapedSelectors...)
 
 // noBdExecStore returns a BdStore whose runner fails the test on any bd exec.
 func noBdExecStore(t *testing.T) *beads.BdStore {
 	t.Helper()
 	return beads.NewBdStore(t.TempDir(), func(_, name string, args ...string) ([]byte, error) {
-		t.Errorf("ran %s %s, want no bd exec for a selector that cannot be a bead id", name, strings.Join(args, " "))
+		t.Errorf("ran %s %s, want no bd exec for a selector BdStore never addresses as a bead id", name, strings.Join(args, " "))
 		return nil, errors.New("unexpected bd exec")
 	})
 }
@@ -46,14 +54,54 @@ func TestBdStoreReadsAnswerNonIDSelectorsAsAbsentWithoutBd(t *testing.T) {
 			if deps, err := s.DepListBatch([]string{sel}); err != nil || len(deps) != 0 {
 				t.Errorf("DepListBatch([%q]) = %v, %v; want no deps", sel, deps, err)
 			}
-			if kids, err := s.ChildrenOfAny([]string{sel}); err != nil || len(kids) != 0 {
-				t.Errorf("ChildrenOfAny([%q]) = %v, %v; want no children", sel, kids, err)
+		})
+	}
+}
+
+// ChildrenOfAny must answer completely, so a parent it cannot read by id is an
+// error that does not read as the parent's absence.
+func TestBdStoreChildrenOfAnyRefusesANonIDParentWithoutBd(t *testing.T) {
+	for _, sel := range nonIDSelectors {
+		t.Run(sel, func(t *testing.T) {
+			kids, err := noBdExecStore(t).ChildrenOfAny([]string{"tst-1", sel})
+			if err == nil || errors.Is(err, beads.ErrNotFound) || len(kids) != 0 {
+				t.Fatalf("ChildrenOfAny([tst-1 %q]) = %v, %v; want an error that is not ErrNotFound", sel, kids, err)
 			}
 		})
 	}
 }
 
-// writeVerbs is every BdStore write that hands bd a bead id positionally.
+// A dep list row naming a child BdStore cannot read by id fails the whole
+// read: skipping it would report a child that exists as gone.
+func TestBdStoreChildrenOfAnyRefusesANonIDChildRow(t *testing.T) {
+	for _, sel := range nonIDSelectors {
+		t.Run(sel, func(t *testing.T) {
+			fb := beadstest.NewFakeBd()
+			s := beads.NewBdStore("/fake-bd", fb.Run)
+			parent, err := s.Create(beads.Bead{Title: "parent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Create(beads.Bead{Title: "real child", ParentID: parent.ID}); err != nil {
+				t.Fatal(err)
+			}
+			// bd takes an explicit id as given when it holds a '-'.
+			childID := "tst-" + sel
+			if strings.HasPrefix(sel, "-") {
+				childID = sel + "-1"
+			}
+			if _, err := s.Create(beads.Bead{ID: childID, Title: "child", ParentID: parent.ID}); err != nil {
+				t.Fatalf("seeding child %s: %v", childID, err)
+			}
+			kids, err := s.ChildrenOfAny([]string{parent.ID})
+			if err == nil || errors.Is(err, beads.ErrNotFound) || len(kids) != 0 {
+				t.Fatalf("ChildrenOfAny = %v, %v; want an error that is not ErrNotFound", kids, err)
+			}
+		})
+	}
+}
+
+// writeVerbs is every BdStore write that hands bd one bead id positionally.
 var writeVerbs = []struct {
 	name string
 	run  func(s *beads.BdStore, id string) error
@@ -68,32 +116,14 @@ var writeVerbs = []struct {
 		return err
 	}},
 	{"Claim", func(s *beads.BdStore, id string) error { _, _, err := s.Claim(id); return err }},
-	{"UpdateAll", func(s *beads.BdStore, id string) error {
-		title := "t"
-		_, err := s.UpdateAll([]string{"tst-1", id}, beads.UpdateOpts{Title: &title})
-		return err
-	}},
 	{"SetMetadata", func(s *beads.BdStore, id string) error { return s.SetMetadata(id, "k", "v") }},
 	{"SetMetadataBatch", func(s *beads.BdStore, id string) error {
 		return s.SetMetadataBatch(id, map[string]string{"k": "v"})
-	}},
-	{"CloseAll", func(s *beads.BdStore, id string) error {
-		_, err := s.CloseAll([]string{"tst-1", id}, map[string]string{"close_reason": "done"})
-		return err
-	}},
-	{"CloseAll without metadata", func(s *beads.BdStore, id string) error {
-		_, err := s.CloseAll([]string{id, "tst-1"}, nil)
-		return err
-	}},
-	{"CloseAllWithReason", func(s *beads.BdStore, id string) error {
-		_, err := s.CloseAllWithReason([]string{id}, "done")
-		return err
 	}},
 	{"Close", func(s *beads.BdStore, id string) error { return s.Close(id) }},
 	{"CloseWithReason", func(s *beads.BdStore, id string) error { return s.CloseWithReason(id, "done") }},
 	{"Reopen", func(s *beads.BdStore, id string) error { return s.Reopen(id) }},
 	{"Delete", func(s *beads.BdStore, id string) error { return s.Delete(id) }},
-	{"DeleteBatch", func(s *beads.BdStore, id string) error { return s.DeleteBatch([]string{"tst-1", id}) }},
 	{"DepAdd issue", func(s *beads.BdStore, id string) error { return s.DepAdd(id, "tst-1", "blocks") }},
 	{"DepAdd target", func(s *beads.BdStore, id string) error { return s.DepAdd("tst-1", id, "blocks") }},
 	{"DepRemove issue", func(s *beads.BdStore, id string) error { return s.DepRemove(id, "tst-1") }},
@@ -130,6 +160,25 @@ var writeVerbs = []struct {
 	{"Tx Close", func(s *beads.BdStore, id string) error {
 		return s.Tx("test", func(tx beads.Tx) error { return tx.Close(id) })
 	}},
+	// A batch of only such ids runs no bd at all.
+	{"UpdateAll", func(s *beads.BdStore, id string) error {
+		title := "t"
+		_, err := s.UpdateAll([]string{id}, beads.UpdateOpts{Title: &title})
+		return err
+	}},
+	{"CloseAll", func(s *beads.BdStore, id string) error {
+		_, err := s.CloseAll([]string{id}, map[string]string{"close_reason": "done"})
+		return err
+	}},
+	{"CloseAll without metadata", func(s *beads.BdStore, id string) error {
+		_, err := s.CloseAll([]string{id}, nil)
+		return err
+	}},
+	{"CloseAllWithReason", func(s *beads.BdStore, id string) error {
+		_, err := s.CloseAllWithReason([]string{id}, "done")
+		return err
+	}},
+	{"DeleteBatch", func(s *beads.BdStore, id string) error { return s.DeleteBatch([]string{id}) }},
 }
 
 func TestBdStoreWritesRefuseNonIDSelectorsWithoutBd(t *testing.T) {
@@ -140,7 +189,7 @@ func TestBdStoreWritesRefuseNonIDSelectorsWithoutBd(t *testing.T) {
 				if !errors.Is(err, beads.ErrNotBeadID) || !errors.Is(err, beads.ErrNotFound) {
 					t.Fatalf("%s(%q) = %v, want ErrNotBeadID wrapping ErrNotFound", verb.name, sel, err)
 				}
-				if want := `"` + sel + `" is not a bead id`; !strings.Contains(err.Error(), want) {
+				if want := fmt.Sprintf("%q is not a bead id", sel); !strings.Contains(err.Error(), want) {
 					t.Fatalf("%s(%q) error %q does not say %s", verb.name, sel, err, want)
 				}
 			})
@@ -155,6 +204,10 @@ type recordingFakeBd struct {
 	argv [][]string
 }
 
+func newRecordingFakeBd() *recordingFakeBd {
+	return &recordingFakeBd{fake: beadstest.NewFakeBd()}
+}
+
 func (r *recordingFakeBd) run(dir, name string, args ...string) ([]byte, error) {
 	r.mu.Lock()
 	r.argv = append(r.argv, append([]string(nil), args...))
@@ -162,21 +215,45 @@ func (r *recordingFakeBd) run(dir, name string, args ...string) ([]byte, error) 
 	return r.fake.Run(dir, name, args...)
 }
 
-func (r *recordingFakeBd) handed(sel string) bool {
+// assertNoNonIDOperands fails t when any recorded argv carries one of
+// nonIDSelectors, or carries an id-shaped operand before "--".
+func (r *recordingFakeBd) assertNoNonIDOperands(t *testing.T) {
+	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, argv := range r.argv {
-		if slices.Contains(argv, sel) {
-			return true
+		for _, sel := range nonIDSelectors {
+			if slices.Contains(argv, sel) {
+				t.Errorf("bd ran %q, which carries %q", argv, sel)
+			}
 		}
 	}
-	return false
+}
+
+// assertIDsFollowDoubleDash fails t when a recorded argv for a verb that
+// takes bead ids positionally carries one of ids anywhere but after "--".
+func (r *recordingFakeBd) assertIDsFollowDoubleDash(t *testing.T, ids ...string) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, argv := range r.argv {
+		if len(argv) == 0 || argv[0] == "create" || argv[0] == "query" || argv[0] == "list" {
+			continue
+		}
+		dash := slices.Index(argv, "--")
+		for i, a := range argv {
+			if slices.Contains(ids, a) && (dash < 0 || i < dash) {
+				t.Errorf("bd ran %q with bead id %q before \"--\"", argv, a)
+			}
+		}
+	}
 }
 
 // TestBdStoreRealIDsStillReachBd checks that real ids, plain and child, still
-// run through bd, and that a batch read asks bd only about its real ids.
+// run through bd, after "--", and that a batch read asks bd only about its
+// real ids.
 func TestBdStoreRealIDsStillReachBd(t *testing.T) {
-	rec := &recordingFakeBd{fake: beadstest.NewFakeBd()}
+	rec := newRecordingFakeBd()
 	s := beads.NewBdStore("/fake-bd", rec.run)
 	parent, err := s.Create(beads.Bead{Title: "parent"})
 	if err != nil {
@@ -185,6 +262,10 @@ func TestBdStoreRealIDsStillReachBd(t *testing.T) {
 	child, err := s.Create(beads.Bead{Title: "child", ParentID: parent.ID})
 	if err != nil {
 		t.Fatalf("Create child: %v", err)
+	}
+	other, err := s.Create(beads.Bead{Title: "other"})
+	if err != nil {
+		t.Fatalf("Create other: %v", err)
 	}
 	for _, id := range []string{parent.ID, child.ID} {
 		got, err := s.Get(id)
@@ -198,28 +279,30 @@ func TestBdStoreRealIDsStillReachBd(t *testing.T) {
 	if got, err := s.Get(parent.ID); err != nil || got.Metadata["k"] != "v" {
 		t.Fatalf("Get after SetMetadata = %+v, %v", got, err)
 	}
+	title := "renamed"
+	if err := s.Update(other.ID, beads.UpdateOpts{Title: &title}); err != nil {
+		t.Fatalf("Update(%q): %v", other.ID, err)
+	}
 
-	found, unresolved, err := s.GetExactBatch([]string{parent.ID, "rig/agent.name", child.ID, "x@y"})
+	batch := append([]string{parent.ID}, nonIDSelectors...)
+	batch = append(batch, child.ID)
+	found, unresolved, err := s.GetExactBatch(batch)
 	if err != nil {
 		t.Fatalf("GetExactBatch: %v", err)
 	}
 	if len(found) != 2 || found[parent.ID].ID != parent.ID || found[child.ID].ID != child.ID {
 		t.Fatalf("GetExactBatch found = %v, want %s and %s", found, parent.ID, child.ID)
 	}
-	if !slices.Equal(unresolved, []string{"rig/agent.name", "x@y"}) {
-		t.Fatalf("GetExactBatch unresolved = %v, want [rig/agent.name x@y]", unresolved)
+	if !slices.Equal(unresolved, nonIDSelectors) {
+		t.Fatalf("GetExactBatch unresolved = %v, want %v", unresolved, nonIDSelectors)
 	}
-	kids, err := s.ChildrenOfAny([]string{parent.ID, "a/b"})
+	kids, err := s.ChildrenOfAny([]string{parent.ID})
 	if err != nil || len(kids) != 1 || kids[0].ID != child.ID {
 		t.Fatalf("ChildrenOfAny = %v, %v; want [%s]", kids, err, child.ID)
 	}
-	if deps, err := s.DepListBatch([]string{child.ID, "a/b"}); err != nil || len(deps[child.ID]) != 1 {
+	deps, err := s.DepListBatch(append([]string{child.ID}, nonIDSelectors...))
+	if err != nil || len(deps[child.ID]) != 1 {
 		t.Fatalf("DepListBatch = %v, %v; want the parent edge of %s", deps, err, child.ID)
-	}
-	for _, sel := range nonIDSelectors {
-		if rec.handed(sel) {
-			t.Fatalf("bd was handed %q, which cannot be a bead id", sel)
-		}
 	}
 
 	if err := s.Close(child.ID); err != nil {
@@ -228,33 +311,104 @@ func TestBdStoreRealIDsStillReachBd(t *testing.T) {
 	if got, err := s.Get(child.ID); err != nil || got.Status != "closed" {
 		t.Fatalf("Get after Close = %+v, %v", got, err)
 	}
+	rec.assertNoNonIDOperands(t)
+	rec.assertIDsFollowDoubleDash(t, parent.ID, child.ID, other.ID)
 }
 
-// TestBdStoreReadyNeverLooksUpANonIDBlocker: a ready row whose blocks edges
-// include targets that cannot be bead ids, next to a real blocker. Such a
-// target is never handed to bd show (bd 1.5 refuses a "/" selector mixed with
-// bd IDs, and a revision-pinned one), so it cannot fail the work-outcome
-// lookup, and Ready still answers; the real blocker is still read.
-func TestBdStoreReadyNeverLooksUpANonIDBlocker(t *testing.T) {
-	var looked []string
+// The batch writes refuse an id BdStore never addresses as a bead id alone,
+// with an ErrNotBeadID error naming it, and write the rest; the refused id
+// never reaches bd.
+func TestBdStoreBatchWritesRefuseEachNonIDAndWriteTheRest(t *testing.T) {
+	for _, sel := range nonIDSelectors {
+		t.Run(sel, func(t *testing.T) {
+			rec := newRecordingFakeBd()
+			s := beads.NewBdStore("/fake-bd", rec.run)
+			mk := func() string {
+				t.Helper()
+				b, err := s.Create(beads.Bead{Title: "t"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b.ID
+			}
+			wantRefused := func(op string, err error) {
+				t.Helper()
+				if !errors.Is(err, beads.ErrNotBeadID) || !strings.Contains(err.Error(), fmt.Sprintf("%q is not a bead id", sel)) {
+					t.Fatalf("%s = %v, want ErrNotBeadID naming %q", op, err, sel)
+				}
+			}
+			status := func(id string) string {
+				t.Helper()
+				b, err := rec.fake.Bead(id)
+				if err != nil {
+					return "gone"
+				}
+				return b.Status
+			}
+
+			a, b := mk(), mk()
+			title := "x"
+			n, err := s.UpdateAll([]string{a, sel, b}, beads.UpdateOpts{Title: &title})
+			wantRefused("UpdateAll", err)
+			if n != 2 {
+				t.Fatalf("UpdateAll updated %d, want 2", n)
+			}
+
+			n, err = s.CloseAll([]string{a, sel}, map[string]string{"close_reason": "done"})
+			wantRefused("CloseAll", err)
+			if n != 1 || status(a) != "closed" {
+				t.Fatalf("CloseAll closed %d (%s is %s), want 1 and closed", n, a, status(a))
+			}
+			if got, _ := rec.fake.Bead(a); got.Metadata["close_reason"] != "done" {
+				t.Fatalf("CloseAll metadata pre-write on %s = %v, want close_reason=done", a, got.Metadata)
+			}
+
+			n, err = s.CloseAllWithReason([]string{sel, b}, "done")
+			wantRefused("CloseAllWithReason", err)
+			if n != 1 || status(b) != "closed" {
+				t.Fatalf("CloseAllWithReason closed %d (%s is %s), want 1 and closed", n, b, status(b))
+			}
+
+			c, d := mk(), mk()
+			err = s.DeleteBatch([]string{c, sel, d})
+			wantRefused("DeleteBatch", err)
+			var partial *beads.BatchDeleteError
+			if !errors.As(err, &partial) || !slices.Equal(partial.Committed, []string{c, d}) {
+				t.Fatalf("DeleteBatch = %#v, want a *BatchDeleteError committing [%s %s]", err, c, d)
+			}
+			if status(c) != "gone" || status(d) != "gone" {
+				t.Fatalf("DeleteBatch left %s %s, %s %s; want both gone", c, status(c), d, status(d))
+			}
+			rec.assertNoNonIDOperands(t)
+		})
+	}
+}
+
+// TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker: a ready row whose blocks
+// edges include targets holding '/' or '@', next to a real blocker. bd 1.5
+// reads such a target as a BDP path id or a revision pin even after "--", so it
+// is never handed to bd show and cannot fail the work-outcome lookup; Ready
+// still answers and the real blocker is still read. A blocker id starting with
+// '-' is looked up: after "--" bd reads it literally.
+func TestBdStoreReadyNeverLooksUpAPathOrPinnedBlocker(t *testing.T) {
+	var looked [][]string
+	deps := []string{
+		`{"issue_id":"bd-dependent","depends_on_id":"bd-blocker","type":"blocks"}`,
+		`{"issue_id":"bd-dependent","depends_on_id":"-bd-dash","type":"blocks"}`,
+	}
+	for _, sel := range pathOrPinnedSelectors {
+		deps = append(deps, fmt.Sprintf(`{"issue_id":"bd-dependent","depends_on_id":%q,"type":"blocks"}`, sel))
+	}
+	readyRows := fmt.Sprintf(`[{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","dependency_count":%d,"dependencies":[%s]}]`,
+		len(deps), strings.Join(deps, ","))
 	runner := func(_, name string, args ...string) ([]byte, error) {
-		call := name + " " + strings.Join(args, " ")
-		looked = append(looked, call)
+		looked = append(looked, append([]string(nil), args...))
 		if len(args) == 0 {
-			return nil, fmt.Errorf("unexpected command: %s", call)
+			return nil, fmt.Errorf("unexpected command: %s", name)
 		}
 		switch args[0] {
 		case "ready":
-			return []byte(`[
-				{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
-				 "dependency_count":5,
-				 "dependencies":[
-					{"issue_id":"bd-dependent","depends_on_id":"bd-blocker","type":"blocks"},
-					{"issue_id":"bd-dependent","depends_on_id":"rig/agent.name","type":"blocks"},
-					{"issue_id":"bd-dependent","depends_on_id":"a/b","type":"blocks"},
-					{"issue_id":"bd-dependent","depends_on_id":"/x/y","type":"blocks"},
-					{"issue_id":"bd-dependent","depends_on_id":"x@y","type":"blocks"}]}
-			]`), nil
+			return []byte(readyRows), nil
 		case "show":
 			for _, a := range args[1:] {
 				if strings.Contains(a, "/") {
@@ -268,61 +422,34 @@ func TestBdStoreReadyNeverLooksUpANonIDBlocker(t *testing.T) {
 		case "query":
 			return []byte(`[]`), nil
 		}
-		return nil, fmt.Errorf("unexpected command: %s", call)
+		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	}
 	got, err := beads.NewBdStore("/city", runner).Ready()
 	if err != nil {
-		t.Fatalf("Ready() = %v; a blocks target that cannot be a bead id must not fail the lookup", err)
+		t.Fatalf("Ready() = %v; a blocks target holding '/' or '@' must not fail the lookup", err)
 	}
 	if len(got) != 1 || got[0].ID != "bd-dependent" {
 		t.Fatalf("Ready() = %+v, want [bd-dependent]", got)
 	}
-	sawBlocker := false
-	for _, call := range looked {
-		if strings.HasPrefix(call, "bd ready") {
+	var shows [][]string
+	for _, argv := range looked {
+		if argv[0] == "ready" {
 			continue
 		}
-		for _, sel := range nonIDSelectors {
-			if strings.Contains(call, sel) {
-				t.Errorf("Ready() ran %q: %q cannot be a bead id and is never read", call, sel)
+		for _, sel := range pathOrPinnedSelectors {
+			if slices.Contains(argv, sel) {
+				t.Errorf("Ready() ran %q: %q is never read", argv, sel)
 			}
 		}
-		sawBlocker = sawBlocker || strings.Contains(call, "bd-blocker")
-	}
-	if !sawBlocker {
-		t.Errorf("Ready() ran %q, never reading the real blocker bd-blocker", looked)
-	}
-}
-
-// TestBdStoreCloseAllRefusesABatchHoldingANonIDWithoutBd: a close batch that
-// holds one id that cannot be a bead id is refused whole before any bd runs,
-// so neither the metadata pre-write, the batch close nor the per-id fallback
-// is handed it, and nothing in the batch is written.
-func TestBdStoreCloseAllRefusesABatchHoldingANonIDWithoutBd(t *testing.T) {
-	rec := &recordingFakeBd{fake: beadstest.NewFakeBd()}
-	s := beads.NewBdStore("/fake-bd", rec.run)
-	kept, err := s.Create(beads.Bead{Title: "real"})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	before := len(rec.argv)
-	for _, sel := range nonIDSelectors {
-		n, err := s.CloseAll([]string{kept.ID, sel}, map[string]string{"close_reason": "done"})
-		if !errors.Is(err, beads.ErrNotBeadID) || n != 0 {
-			t.Fatalf("CloseAll([%s %s]) = %d, %v; want 0, ErrNotBeadID", kept.ID, sel, n, err)
-		}
-		n, err = s.CloseAllWithReason([]string{kept.ID, sel}, "done")
-		if !errors.Is(err, beads.ErrNotBeadID) || n != 0 {
-			t.Fatalf("CloseAllWithReason([%s %s]) = %d, %v; want 0, ErrNotBeadID", kept.ID, sel, n, err)
+		if argv[0] == "show" {
+			shows = append(shows, argv)
 		}
 	}
-	if len(rec.argv) != before {
-		t.Fatalf("CloseAll ran bd %v for a refused batch", rec.argv[before:])
+	if len(shows) != 1 {
+		t.Fatalf("bd show argv = %q, want exactly one", shows)
 	}
-	if got, err := s.Get(kept.ID); err != nil || got.Status == "closed" {
-		t.Fatalf("Get(%s) = %+v, %v; a refused batch closes nothing", kept.ID, got, err)
-	}
-	if n, err := s.CloseAll([]string{kept.ID}, map[string]string{"close_reason": "done"}); err != nil || n != 1 {
-		t.Fatalf("CloseAll([%s]) = %d, %v; want 1, nil", kept.ID, n, err)
+	dash := slices.Index(shows[0], "--")
+	if dash < 0 || !slices.Contains(shows[0][dash+1:], "bd-blocker") || !slices.Contains(shows[0][dash+1:], "-bd-dash") {
+		t.Fatalf("bd show argv = %q, want bd-blocker and -bd-dash after \"--\"", shows[0])
 	}
 }

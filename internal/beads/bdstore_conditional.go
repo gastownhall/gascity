@@ -473,14 +473,15 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return err
 	}
-	args := bdUpdateArgs(id, opts)
-	if len(args) == 3 {
+	var guard []string
+	if opts.Assignee != nil && (opts.Status == nil || *opts.Status != "closed") {
+		guard = append(guard, "--force")
+	}
+	guard = append(guard, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
+	args, ok := bdUpdateArgs(id, opts, guard...)
+	if !ok {
 		return nil
 	}
-	if opts.Assignee != nil && (opts.Status == nil || *opts.Status != "closed") {
-		args = append(args, "--force")
-	}
-	args = append(args, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -495,7 +496,7 @@ func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
 	if capable, _ := s.conditionalWritesCapable(); !capable {
 		return s.conditionalWriteUnsupported()
 	}
-	args := append(bdCloseArgs("", id), conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
+	args := bdCloseArgs("", []string{id}, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -507,7 +508,7 @@ func (s *BdStore) DeleteIfMatch(id string, expectedRevision int64) error {
 	if capable, _ := s.conditionalWritesCapable(); !capable {
 		return s.conditionalWriteUnsupported()
 	}
-	args := []string{"delete", "--force", "--json", id, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}
+	args := withBdIDs([]string{"delete", "--force", "--json", conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}, id)
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -644,7 +645,7 @@ func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool
 		// the same --json envelope (and future flag handling) as the *IfMatch
 		// verbs; the classifier is body-based and a plain-text error body would
 		// misclassify a precondition into the surface-as-is default.
-		args := append(bdUpdateArgs(id, UpdateOpts{Metadata: map[string]string{key: next}}),
+		args, _ := bdUpdateArgs(id, UpdateOpts{Metadata: map[string]string{key: next}},
 			conditionalWriteFlag, strconv.FormatInt(b.Revision, 10))
 		err = s.runConditionalWrite(id, b.Revision, args...)
 		switch {

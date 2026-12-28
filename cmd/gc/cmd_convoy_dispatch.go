@@ -2295,8 +2295,15 @@ func deleteWorkflowMatches(matches []workflowStoreMatch) (int, error) {
 		if m.runner == nil {
 			return deleted, refusePartialSweep("deleting beads in", m.label, errors.New("delete runner missing"))
 		}
-		args := append([]string{"delete"}, ids...)
-		args = append(args, "--cascade", "--force")
+		// bd reads its operands after "--", so an id cannot pass for a flag.
+		// An id bd would still not read back as a bead id (one holding '/' or
+		// '@', or starting with '-') is refused before bd runs.
+		for _, id := range ids {
+			if !beads.IsBdIDSelector(id) {
+				return deleted, refusePartialSweep("deleting beads in", m.label, fmt.Errorf("%q is %w", id, beads.ErrNotBeadID))
+			}
+		}
+		args := append([]string{"delete", "--cascade", "--force", "--"}, ids...)
 		if _, err := m.runner(m.path, "bd", args...); err != nil {
 			return deleted, refusePartialSweep("deleting beads in", m.label, err)
 		}

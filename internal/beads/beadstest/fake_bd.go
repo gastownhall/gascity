@@ -147,6 +147,11 @@ func parseFakeBdArgs(args []string) (map[string][]string, []string) {
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			// Like bd: every argument after "--" is positional.
+			positional = append(positional, args[i+1:]...)
+			break
+		}
 		if !strings.HasPrefix(arg, "-") {
 			positional = append(positional, arg)
 			continue
@@ -206,6 +211,13 @@ func (f *FakeBd) create(flags map[string][]string, positional []string) ([]byte,
 	}
 	if _, ok := flags["--ephemeral"]; ok {
 		b.Ephemeral = true
+	}
+	// Like bd, an explicit --id is taken as given: bd checks only that it
+	// holds a '-'.
+	if v, ok := lastFlag(flags, "--id"); ok && v != "" {
+		b.ID = v
+		f.store.HonorExplicitIDs = true
+		defer func() { f.store.HonorExplicitIDs = false }()
 	}
 	created, err := f.store.Create(b)
 	if err != nil {

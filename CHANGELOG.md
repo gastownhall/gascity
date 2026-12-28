@@ -1778,14 +1778,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holding `/` as a BDP path id, refused on a workspace not connected over BDP,
   and `ID@REV` as a revision pin, refused for a bd ID, instead of answering
   not found, so looking up a session by a name such as `rig/agent.name` failed
-  instead of falling back to its session name and alias (#10354). A string
-  holding `/` or `@` is never a bead id, and the subprocess-backed store no
-  longer hands one to bd as one: a read answers it not found, as bd 1.4 did,
+  instead of falling back to its session name and alias (#10354). bd and gc
+  never mint an id holding `/` or `@`, or one starting with `-`, which bd
+  reads as a flag, and the subprocess-backed store no longer addresses such a
+  string as a bead id: a read answers it not found, as bd 1.4 did for a name,
   without running bd, and a write (update, close, delete, dependency, metadata
   and the conditional writes) refuses it as not a bead id, an error that also
-  reads as not found, as bd 1.4's answer did. A blocks edge to such a target
-  no longer fails the work-outcome check of the store's ready read. Cities on
-  gc's in-process store were unaffected.
+  reads as not found. A batch write refuses only that id and writes the rest.
+  A children read that meets such an id fails rather than leaving it out, so
+  wisp garbage collection keeps a closure it cannot read in full. The store
+  now passes bead ids to bd after `--`, and the workflow delete sweep refuses
+  such an id the same way. A blocks edge to a target holding `/` or `@` no longer
+  fails the work-outcome check of the store's ready read. Cities on gc's
+  in-process store were unaffected.
 
 - **`gc ready` reads a store as empty, with a warning, when it refuses a
   metadata-filtered read.** A Beads Cloud gateway in front of a cell that drops

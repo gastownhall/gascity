@@ -357,7 +357,7 @@ func TestBdStoreGet(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json bd-abc-123`: {
+		`bd show --json -- bd-abc-123`: {
 			out: []byte(`[{"id":"bd-abc-123","title":"Build a widget","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","assignee":"alice"}]`),
 		},
 	})
@@ -383,7 +383,7 @@ func TestBdStoreGetFallsBackToEphemeralForWisps(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gc-wisp-abc`: {
+		`bd show --json -- gc-wisp-abc`: {
 			err: fmt.Errorf("issue gc-wisp-abc not found"),
 		},
 		`bd query --json ephemeral=true AND id=gc-wisp-abc --all --limit 1`: {
@@ -408,7 +408,7 @@ func TestBdStoreGetEphemeralFallbackReturnsErrNotFoundWhenMissing(t *testing.T) 
 		out []byte
 		err error
 	}{
-		`bd show --json gc-wisp-missing`: {
+		`bd show --json -- gc-wisp-missing`: {
 			err: fmt.Errorf("issue gc-wisp-missing not found"),
 		},
 		`bd query --json ephemeral=true AND id=gc-wisp-missing --all --limit 1`: {
@@ -431,7 +431,7 @@ func TestBdStoreGetEphemeralFallbackErrorIsNotErrNotFound(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gc-wisp-live`: {
+		`bd show --json -- gc-wisp-live`: {
 			err: fmt.Errorf("issue gc-wisp-live not found"),
 		},
 		`bd query --json ephemeral=true AND id=gc-wisp-live --all --limit 1`: {
@@ -457,7 +457,7 @@ func TestBdStoreGetEphemeralFallbackNotFoundErrorIsErrNotFound(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gc-wisp-gone`: {
+		`bd show --json -- gc-wisp-gone`: {
 			err: fmt.Errorf("issue gc-wisp-gone not found"),
 		},
 		`bd query --json ephemeral=true AND id=gc-wisp-gone --all --limit 1`: {
@@ -532,7 +532,7 @@ func TestBdIssueToBeadFallsBackToMetadataFrom(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json bd-msg-1`: {
+		`bd show --json -- bd-msg-1`: {
 			out: []byte(`[{"id":"bd-msg-1","title":"Update reminder","status":"open","issue_type":"message","created_at":"2025-01-15T10:30:00Z","assignee":"corp/lawrence","metadata":{"from":"priya"}}]`),
 		},
 	})
@@ -731,7 +731,7 @@ func TestBdStoreGetExactIDGuard(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gcy-dv7`: {
+		`bd show --json -- gcy-dv7`: {
 			out: []byte(`[{"id":"gcy-wisp-dv78","title":"Wrong bead","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
 	})
@@ -791,7 +791,7 @@ func TestBdStoreClose(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd close --force --json bd-abc-123`: {
+		`bd close --force --json -- bd-abc-123`: {
 			out: []byte(`[{"id":"bd-abc-123","title":"test","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
 	})
@@ -810,13 +810,13 @@ func TestBdStoreCloseForwardsStampedCloseReason(t *testing.T) {
 			return nil, fmt.Errorf("unexpected command name: %s", name)
 		}
 		switch strings.Join(args, " ") {
-		case "show --json bd-abc-123":
+		case "show --json -- bd-abc-123":
 			status := "open"
 			if closed {
 				status = "closed"
 			}
 			return []byte(`[{"id":"bd-abc-123","title":"test","status":"` + status + `","issue_type":"task","created_at":"2025-01-15T10:30:00Z","metadata":{"close_reason":"` + reason + `"}}]`), nil
-		case "close --force --json --reason " + reason + " bd-abc-123":
+		case "close --force --json --reason " + reason + " -- bd-abc-123":
 			closeArgs = append([]string(nil), args...)
 			closed = true
 			return []byte(`[{"id":"bd-abc-123","title":"test","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
@@ -830,7 +830,7 @@ func TestBdStoreCloseForwardsStampedCloseReason(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"close", "--force", "--json", "--reason", reason, "bd-abc-123"}
+	want := []string{"close", "--force", "--json", "--reason", reason, "--", "bd-abc-123"}
 	if got := fmt.Sprint(closeArgs); got != fmt.Sprint(want) {
 		t.Fatalf("close args = %v, want %v", closeArgs, want)
 	}
@@ -847,7 +847,7 @@ func TestBdStoreCloseWithReasonUsesExplicitReasonWithoutShow(t *testing.T) {
 			return nil, fmt.Errorf("unexpected bd show before explicit-reason close")
 		}
 		switch strings.Join(args, " ") {
-		case "close --force --json --reason " + reason + " bd-x":
+		case "close --force --json --reason " + reason + " -- bd-x":
 			closeArgs = append([]string(nil), args...)
 			return []byte(`[{"id":"bd-x","title":"t","status":"closed","issue_type":"convoy","created_at":"2025-01-15T10:30:00Z"}]`), nil
 		default:
@@ -860,7 +860,7 @@ func TestBdStoreCloseWithReasonUsesExplicitReasonWithoutShow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"close", "--force", "--json", "--reason", reason, "bd-x"}
+	want := []string{"close", "--force", "--json", "--reason", reason, "--", "bd-x"}
 	if got := fmt.Sprint(closeArgs); got != fmt.Sprint(want) {
 		t.Fatalf("close args = %v, want %v", closeArgs, want)
 	}
@@ -871,7 +871,7 @@ func TestBdStoreReopenUsesReopenCommand(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd reopen --json bd-abc-123`: {
+		`bd reopen --json -- bd-abc-123`: {
 			out: []byte(`{"id":"bd-abc-123","status":"open"}`),
 		},
 	})
@@ -893,11 +893,11 @@ func TestBdStoreReopenClearsStaleCloseReasonFirst(t *testing.T) {
 		call := strings.Join(args, " ")
 		calls = append(calls, call)
 		switch call {
-		case "show --json bd-abc-123":
+		case "show --json -- bd-abc-123":
 			return []byte(`[{"id":"bd-abc-123","title":"test","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z","close_reason":"duplicate of bd-1","metadata":{"close_reason":"duplicate of bd-1"}}]`), nil
-		case "update --json bd-abc-123 --set-metadata close_reason=":
+		case "update --json --set-metadata close_reason= -- bd-abc-123":
 			return []byte(`[{"id":"bd-abc-123","status":"closed"}]`), nil
-		case "reopen --json bd-abc-123":
+		case "reopen --json -- bd-abc-123":
 			return []byte(`{"id":"bd-abc-123","status":"open"}`), nil
 		default:
 			return nil, fmt.Errorf("unexpected command: bd %s", call)
@@ -907,7 +907,7 @@ func TestBdStoreReopenClearsStaleCloseReasonFirst(t *testing.T) {
 	if err := s.Reopen("bd-abc-123"); err != nil {
 		t.Fatalf("Reopen() error = %v", err)
 	}
-	want := []string{"show --json bd-abc-123", "update --json bd-abc-123 --set-metadata close_reason=", "reopen --json bd-abc-123"}
+	want := []string{"show --json -- bd-abc-123", "update --json --set-metadata close_reason= -- bd-abc-123", "reopen --json -- bd-abc-123"}
 	if fmt.Sprint(calls) != fmt.Sprint(want) {
 		t.Fatalf("bd calls = %q, want %q", calls, want)
 	}
@@ -975,7 +975,7 @@ func TestBdStoreCloseForwardsMetadataReason(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"close", "--force", "--json", "--reason", reason, "bd-x"}
+	want := []string{"close", "--force", "--json", "--reason", reason, "--", "bd-x"}
 	if !reflect.DeepEqual(closeArgs, want) {
 		t.Errorf("close args = %v, want %v", closeArgs, want)
 	}
@@ -1008,7 +1008,7 @@ func TestBdStoreCloseOmitsReasonWhenMetadataAbsent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"close", "--force", "--json", "bd-x"}
+	want := []string{"close", "--force", "--json", "--", "bd-x"}
 	if !reflect.DeepEqual(closeArgs, want) {
 		t.Errorf("close args = %v, want %v (no --reason when metadata absent)", closeArgs, want)
 	}
@@ -1198,7 +1198,7 @@ func TestBdStoreClaimReturnsClaimedBead(t *testing.T) {
 	if claimed.ID != "bd-42" || claimed.Status != "in_progress" || claimed.Assignee != "worker-1" {
 		t.Fatalf("claimed bead = %+v, want claimed bd-42 assigned to worker-1", claimed)
 	}
-	if got := strings.Join(gotArgs, " "); got != "update bd-42 --claim --json" {
+	if got := strings.Join(gotArgs, " "); got != "update --claim --json -- bd-42" {
 		t.Fatalf("args = %q, want bd claim update args", got)
 	}
 }
@@ -1256,7 +1256,7 @@ func TestBdStoreTxRunsBeforeTxHookFirst(t *testing.T) {
 	if !errors.Is(err, errAbort) {
 		t.Fatalf("Tx = %v, want the callback's error", err)
 	}
-	if got, want := strings.Join(events, " | "), "before-tx | show --json bd-42"; got != want {
+	if got, want := strings.Join(events, " | "), "before-tx | show --json -- bd-42"; got != want {
 		t.Fatalf("events = %q, want %q", got, want)
 	}
 }
@@ -1269,7 +1269,7 @@ func TestBdStoreTxCombinesWritesForSameBead(t *testing.T) {
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		commands = append(commands, name+" "+strings.Join(args, " "))
 		switch strings.Join(args, " ") {
-		case "show --json bd-42":
+		case "show --json -- bd-42":
 			status := "open"
 			if closed {
 				status = "closed"
@@ -1281,18 +1281,18 @@ func TestBdStoreTxCombinesWritesForSameBead(t *testing.T) {
 				mustJSON(t, metadata),
 			)
 			return []byte(payload), nil
-		case "close --force --json --reason completed during transaction bd-42":
+		case "close --force --json --reason completed during transaction -- bd-42":
 			closed = true
 			description = ""
 			metadata = map[string]string{}
 			return []byte(`[{"id":"bd-42","title":"before","status":"closed","issue_type":"task","priority":2,"created_at":"2025-01-15T10:30:00Z","description":"","metadata":{}}]`), nil
-		case "update --json bd-42 --title before --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied":
+		case "update --json --title before --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied -- bd-42":
 			description = "after"
 			metadata["close_reason"] = "completed during transaction"
 			metadata["existing"] = "kept"
 			metadata["tx"] = "applied"
 			return []byte(`[{"id":"bd-42","title":"before","status":"open","issue_type":"task","priority":2,"created_at":"2025-01-15T10:30:00Z","description":"after","metadata":{"close_reason":"completed during transaction","existing":"kept","tx":"applied"}}]`), nil
-		case "update --json bd-42 --title before --status closed --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied":
+		case "update --json --title before --status closed --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied -- bd-42":
 			closed = true
 			description = "after"
 			metadata["close_reason"] = "completed during transaction"
@@ -1339,14 +1339,14 @@ func TestBdStoreTxCombinesWritesForSameBead(t *testing.T) {
 	}
 
 	want := []string{
-		"bd show --json bd-42", // Tx initial Get
-		"bd update --json bd-42 --title before --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied",
-		"bd show --json bd-42", // honesty re-read after update (close's honesty guard)
-		"bd close --force --json --reason completed during transaction bd-42",
-		"bd show --json bd-42", // honesty re-read after close (close's honesty guard)
-		"bd update --json bd-42 --title before --status closed --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied",
-		"bd show --json bd-42", // Tx final Get
-		"bd show --json bd-42", // final Get after Tx
+		"bd show --json -- bd-42", // Tx initial Get
+		"bd update --json --title before --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied -- bd-42",
+		"bd show --json -- bd-42", // honesty re-read after update (close's honesty guard)
+		"bd close --force --json --reason completed during transaction -- bd-42",
+		"bd show --json -- bd-42", // honesty re-read after close (close's honesty guard)
+		"bd update --json --title before --status closed --type task --priority 2 --description after --set-metadata close_reason=completed during transaction --set-metadata existing=kept --set-metadata tx=applied -- bd-42",
+		"bd show --json -- bd-42", // Tx final Get
+		"bd show --json -- bd-42", // final Get after Tx
 	}
 	if !reflect.DeepEqual(commands, want) {
 		t.Fatalf("commands = %#v, want %#v", commands, want)
@@ -1359,13 +1359,13 @@ func TestBdStoreTxCloseOnlyUsesCloseCommand(t *testing.T) {
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		commands = append(commands, name+" "+strings.Join(args, " "))
 		switch strings.Join(args, " ") {
-		case "show --json bd-42":
+		case "show --json -- bd-42":
 			status := "open"
 			if closed {
 				status = "closed"
 			}
 			return []byte(`[{"id":"bd-42","title":"before","status":"` + status + `","issue_type":"task","created_at":"2025-01-15T10:30:00Z","metadata":{"close_reason":"completed during transaction"}}]`), nil
-		case "close --force --json --reason completed during transaction bd-42":
+		case "close --force --json --reason completed during transaction -- bd-42":
 			closed = true
 			return []byte(`[{"id":"bd-42","title":"before","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
 		default:
@@ -1381,9 +1381,9 @@ func TestBdStoreTxCloseOnlyUsesCloseCommand(t *testing.T) {
 	}
 
 	want := []string{
-		"bd show --json bd-42", // Tx initial Get
-		"bd close --force --json --reason completed during transaction bd-42",
-		"bd show --json bd-42", // honesty re-read after close
+		"bd show --json -- bd-42", // Tx initial Get
+		"bd close --force --json --reason completed during transaction -- bd-42",
+		"bd show --json -- bd-42", // honesty re-read after close
 	}
 	if !reflect.DeepEqual(commands, want) {
 		t.Fatalf("commands = %#v, want %#v", commands, want)
@@ -1394,9 +1394,9 @@ func TestBdStoreTxRetriesTransientUpdateApply(t *testing.T) {
 	updateCalls := 0
 	runner := func(_, _ string, args ...string) ([]byte, error) {
 		switch strings.Join(args, " ") {
-		case "show --json bd-42":
+		case "show --json -- bd-42":
 			return []byte(`[{"id":"bd-42","title":"before","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
-		case "update --json bd-42 --title before --status open --type task --set-metadata tx=applied":
+		case "update --json --title before --status open --type task --set-metadata tx=applied -- bd-42":
 			updateCalls++
 			if updateCalls == 1 {
 				return nil, fmt.Errorf("exit status 1: Error updating bd-42: dolt commit: Error 1213 (40001): serialization failure: this transaction conflicts with a committed transaction from another client, try restarting transaction")
@@ -1424,9 +1424,9 @@ func TestBdStoreTxPreservesAddsAndRemovesLabels(t *testing.T) {
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		commands = append(commands, name+" "+strings.Join(args, " "))
 		switch strings.Join(args, " ") {
-		case "show --json bd-42":
+		case "show --json -- bd-42":
 			return []byte(`[{"id":"bd-42","title":"before","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","labels":["a","b"]}]`), nil
-		case "update --json bd-42 --title before --status open --type task --add-label b --add-label c --remove-label a":
+		case "update --json --title before --status open --type task --add-label b --add-label c --remove-label a -- bd-42":
 			return []byte(`[{"id":"bd-42","title":"before","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","labels":["b","c"]}]`), nil
 		default:
 			return nil, fmt.Errorf("unexpected command: bd %s", strings.Join(args, " "))
@@ -1444,8 +1444,8 @@ func TestBdStoreTxPreservesAddsAndRemovesLabels(t *testing.T) {
 	}
 
 	want := []string{
-		"bd show --json bd-42", // Tx initial Get
-		"bd update --json bd-42 --title before --status open --type task --add-label b --add-label c --remove-label a",
+		"bd show --json -- bd-42", // Tx initial Get
+		"bd update --json --title before --status open --type task --add-label b --add-label c --remove-label a -- bd-42",
 	}
 	if !reflect.DeepEqual(commands, want) {
 		t.Fatalf("commands = %#v, want %#v", commands, want)
@@ -1480,10 +1480,11 @@ func TestBdStoreUpdateAllBatchesIDsAndRetriesTransientWrite(t *testing.T) {
 		t.Fatalf("updated = %d, want 2", updated)
 	}
 	want := []string{
-		"update", "--json", "bd-1", "bd-2",
+		"update", "--json",
 		"--status", "closed",
 		"--set-metadata", "gc.outcome=skipped",
 		"--set-metadata", "phase=abort",
+		"--", "bd-1", "bd-2",
 	}
 	if len(calls) != 2 {
 		t.Fatalf("calls = %d, want 2 transient retry attempts", len(calls))
@@ -1507,7 +1508,7 @@ func TestBdStoreWaitForParentProjection(t *testing.T) {
 		defer mu.Unlock()
 
 		switch cmd {
-		case "show --json bd-child":
+		case "show --json -- bd-child":
 			showCalls++
 			if showCalls == 1 {
 				return []byte(`[{"id":"bd-child","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
@@ -1545,7 +1546,7 @@ func TestBdStoreWaitForParentRemovalProjection(t *testing.T) {
 		defer mu.Unlock()
 
 		switch cmd {
-		case "show --json bd-child":
+		case "show --json -- bd-child":
 			showCalls++
 			if showCalls == 1 {
 				return []byte(`[{"id":"bd-child","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","parent":"bd-parent"}]`), nil
@@ -1579,7 +1580,7 @@ func TestBdStoreWaitForParentProjectionDetectsSupersededParent(t *testing.T) {
 			return []byte(`[]`), nil
 		case "list --json --all --include-infra --include-gates --limit 0 --parent bd-old":
 			return []byte(`[]`), nil
-		case "show --json bd-child":
+		case "show --json -- bd-child":
 			return []byte(`[{"id":"bd-child","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","parent":"bd-other"}]`), nil
 		default:
 			return nil, fmt.Errorf("unexpected command: bd %s", cmd)
@@ -1605,7 +1606,7 @@ func TestBdStoreWaitForParentProjectionGetsBeforeListing(t *testing.T) {
 		defer mu.Unlock()
 
 		switch cmd {
-		case "show --json bd-child":
+		case "show --json -- bd-child":
 			showCalls++
 			if showCalls == 1 {
 				return []byte(`[{"id":"bd-child","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","parent":"bd-old"}]`), nil
@@ -1659,10 +1660,10 @@ func TestBdStoreCloseAllReturnsMetadataWriteFailure(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd update --json bd-abc-123 --set-metadata source=wave1`: {
+		`bd update --json --set-metadata source=wave1 -- bd-abc-123`: {
 			err: metadataErr,
 		},
-		`bd close --force --json bd-abc-123`: {
+		`bd close --force --json -- bd-abc-123`: {
 			out: []byte(`[{"id":"bd-abc-123","title":"test","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
 	})
@@ -1688,10 +1689,10 @@ func TestBdStoreCloseAllWritesSharedMetadataInSingleBatch(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd update --json bd-1 bd-2 --set-metadata source=wave1`: {
+		`bd update --json --set-metadata source=wave1 -- bd-1 bd-2`: {
 			out: []byte(`[]`),
 		},
-		`bd close --force --json bd-1 bd-2`: {
+		`bd close --force --json -- bd-1 bd-2`: {
 			out: []byte(`[
 				{"id":"bd-1","title":"one","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"},
 				{"id":"bd-2","title":"two","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}
@@ -1716,16 +1717,16 @@ func TestBdStoreCloseAllReturnsPartialCountAndErrorOnFallbackFailure(t *testing.
 		out []byte
 		err error
 	}{
-		`bd close --force --json bd-1 bd-2`: {
+		`bd close --force --json -- bd-1 bd-2`: {
 			err: batchErr,
 		},
-		`bd close --force --json bd-1`: {
+		`bd close --force --json -- bd-1`: {
 			out: []byte(`[{"id":"bd-1","title":"one","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
-		`bd close --force --json bd-2`: {
+		`bd close --force --json -- bd-2`: {
 			err: individualErr,
 		},
-		`bd show --json bd-2`: {
+		`bd show --json -- bd-2`: {
 			out: []byte(`[{"id":"bd-2","title":"two","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
 	})
@@ -1755,13 +1756,13 @@ func TestBdStoreCloseAllFallbackSuccessReturnsNil(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd close --force --json bd-1 bd-2`: {
+		`bd close --force --json -- bd-1 bd-2`: {
 			err: batchErr,
 		},
-		`bd close --force --json bd-1`: {
+		`bd close --force --json -- bd-1`: {
 			out: []byte(`[{"id":"bd-1","title":"one","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
-		`bd close --force --json bd-2`: {
+		`bd close --force --json -- bd-2`: {
 			out: []byte(`[{"id":"bd-2","title":"two","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`),
 		},
 	})
@@ -1790,12 +1791,12 @@ func TestBdStoreCloseAllFallbackForwardsCloseReason(t *testing.T) {
 			closeCalls = append(closeCalls, call)
 			key := strings.Join(args, " ")
 			switch key {
-			case "close --force --json --reason " + reason + " bd-1 bd-2":
+			case "close --force --json --reason " + reason + " -- bd-1 bd-2":
 				return nil, batchErr
-			case "close --force --json --reason " + reason + " bd-1":
+			case "close --force --json --reason " + reason + " -- bd-1":
 				closedIDs["bd-1"] = true
 				return []byte(`[{"id":"bd-1","title":"one","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
-			case "close --force --json --reason " + reason + " bd-2":
+			case "close --force --json --reason " + reason + " -- bd-2":
 				closedIDs["bd-2"] = true
 				return []byte(`[{"id":"bd-2","title":"two","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
 			default:
@@ -1825,9 +1826,9 @@ func TestBdStoreCloseAllFallbackForwardsCloseReason(t *testing.T) {
 	}
 
 	want := [][]string{
-		{"close", "--force", "--json", "--reason", reason, "bd-1", "bd-2"},
-		{"close", "--force", "--json", "--reason", reason, "bd-1"},
-		{"close", "--force", "--json", "--reason", reason, "bd-2"},
+		{"close", "--force", "--json", "--reason", reason, "--", "bd-1", "bd-2"},
+		{"close", "--force", "--json", "--reason", reason, "--", "bd-1"},
+		{"close", "--force", "--json", "--reason", reason, "--", "bd-2"},
 	}
 	if got := fmt.Sprint(closeCalls); got != fmt.Sprint(want) {
 		t.Fatalf("close calls = %v, want %v", closeCalls, want)
@@ -1888,8 +1889,8 @@ func TestBdStoreCloseAllForwardsCloseReason(t *testing.T) {
 		t.Fatalf("closed = %d, want 2", n)
 	}
 
-	// Expected argv: close --force --json --reason "<phrase>" bd-1 bd-2
-	want := []string{"close", "--force", "--json", "--reason", reason, "bd-1", "bd-2"}
+	// Expected argv: close --force --json --reason "<phrase>" -- bd-1 bd-2
+	want := []string{"close", "--force", "--json", "--reason", reason, "--", "bd-1", "bd-2"}
 	if len(closeArgs) != len(want) {
 		t.Fatalf("close args length = %d, want %d\ngot:  %v\nwant: %v", len(closeArgs), len(want), closeArgs, want)
 	}
@@ -1909,7 +1910,7 @@ func TestBdStoreCloseAllWithReasonSkipsMetadataWrites(t *testing.T) {
 		if strings.HasPrefix(cmd, "bd update ") {
 			t.Fatalf("CloseAllWithReason must not pre-write metadata: %s", cmd)
 		}
-		if cmd != "bd close --force --json --reason "+reason+" bd-1 bd-2" {
+		if cmd != "bd close --force --json --reason "+reason+" -- bd-1 bd-2" {
 			return nil, fmt.Errorf("unexpected command: %s", cmd)
 		}
 		return []byte(`[
@@ -3590,7 +3591,7 @@ func TestBdStoreStatusMapping(t *testing.T) {
 				out []byte
 				err error
 			}{
-				`bd show --json bd-x`: {
+				`bd show --json -- bd-x`: {
 					out: []byte(row),
 				},
 			})
@@ -3922,7 +3923,7 @@ func TestBdStoreDepAddParentChildAlreadyParentedIsNoop(t *testing.T) {
 		call := name + " " + strings.Join(args, " ")
 		calls = append(calls, call)
 		switch call {
-		case "bd show --json bd-child":
+		case "bd show --json -- bd-child":
 			return []byte(`[{"id":"bd-child","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","parent":"bd-parent"}]`), nil
 		default:
 			return nil, fmt.Errorf("unexpected command: %s", call)
@@ -3943,7 +3944,7 @@ func TestBdStoreGetNormalizesShowStyleDependencies(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json bd-child`: {
+		`bd show --json -- bd-child`: {
 			out: []byte(`[
 				{
 					"id":"bd-child",
@@ -4366,7 +4367,7 @@ func TestBdStoreSetMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantArgs := "update --json bd-42 --set-metadata merge_strategy=mr"
+	wantArgs := "update --json --set-metadata merge_strategy=mr -- bd-42"
 	if strings.Join(gotArgs, " ") != wantArgs {
 		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), wantArgs)
 	}
@@ -4389,7 +4390,7 @@ func TestBdStoreSetMetadataDisablesAutoCommitForDoltlite(t *testing.T) {
 	if err := s.SetMetadata("bd-42", "merge_strategy", "mr"); err != nil {
 		t.Fatal(err)
 	}
-	wantArgs := "--dolt-auto-commit off update --json bd-42 --set-metadata merge_strategy=mr"
+	wantArgs := "--dolt-auto-commit off update --json --set-metadata merge_strategy=mr -- bd-42"
 	if strings.Join(gotArgs, " ") != wantArgs {
 		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), wantArgs)
 	}
@@ -4869,7 +4870,7 @@ func TestBdStoreDepAdd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantArgs := "dep add bd-42 bd-41 --type blocks"
+	wantArgs := "dep add --type blocks -- bd-42 bd-41"
 	if strings.Join(gotArgs, " ") != wantArgs {
 		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), wantArgs)
 	}
@@ -4969,7 +4970,7 @@ func TestBdStoreDepAddSameStoreStillSucceeds(t *testing.T) {
 	if err := s.DepAdd("ga-111111", "ga-222222", "blocks"); err != nil {
 		t.Fatalf("DepAdd: %v", err)
 	}
-	wantArgs := "dep add ga-111111 ga-222222 --type blocks"
+	wantArgs := "dep add --type blocks -- ga-111111 ga-222222"
 	if strings.Join(gotArgs, " ") != wantArgs {
 		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), wantArgs)
 	}
@@ -4989,7 +4990,7 @@ func TestBdStoreDepAddExternalTargetIsNotCrossStore(t *testing.T) {
 	if err := s.DepAdd("ga-111111", "external:some-ticket", "blocks"); err != nil {
 		t.Fatalf("DepAdd: %v", err)
 	}
-	wantArgs := "dep add ga-111111 external:some-ticket --type blocks"
+	wantArgs := "dep add --type blocks -- ga-111111 external:some-ticket"
 	if strings.Join(gotArgs, " ") != wantArgs {
 		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), wantArgs)
 	}
@@ -5008,7 +5009,7 @@ func TestBdStoreDepAddCrossStoreParentChildShortCircuits(t *testing.T) {
 		call := name + " " + strings.Join(args, " ")
 		calls = append(calls, call)
 		switch call {
-		case "bd show --json ga-111111":
+		case "bd show --json -- ga-111111":
 			return []byte(`[{"id":"ga-111111","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","parent":"gm-222222"}]`), nil
 		default:
 			return nil, fmt.Errorf("unexpected command: %s", call)
@@ -5034,7 +5035,7 @@ func TestBdStoreDepAddCrossStoreParentChildWithoutMatchingParentErrors(t *testin
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		call := name + " " + strings.Join(args, " ")
 		switch call {
-		case "bd show --json ga-111111":
+		case "bd show --json -- ga-111111":
 			return []byte(`[{"id":"ga-111111","title":"child","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z","parent":"ga-999999"}]`), nil
 		default:
 			wrote = true
@@ -5070,7 +5071,7 @@ func TestBdStoreDepRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantArgs := "dep remove bd-42 bd-41"
+	wantArgs := "dep remove -- bd-42 bd-41"
 	if strings.Join(gotArgs, " ") != wantArgs {
 		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), wantArgs)
 	}
@@ -5083,7 +5084,7 @@ func TestBdStoreDepListDown(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd dep list bd-42 --json`: {
+		`bd dep list --json -- bd-42`: {
 			out: []byte(`[{"id":"bd-41","title":"blocker","status":"open","issue_type":"task","created_at":"2026-03-06T10:00:00Z","dependency_type":"blocks"}]`),
 		},
 	})
@@ -5111,7 +5112,7 @@ func TestBdStoreDepListUp(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd dep list bd-41 --json --direction=up`: {
+		`bd dep list --json --direction=up -- bd-41`: {
 			out: []byte(`[{"id":"bd-42","title":"dependent","status":"open","issue_type":"task","created_at":"2026-03-06T10:00:00Z","dependency_type":"blocks"}]`),
 		},
 	})
@@ -5137,7 +5138,7 @@ func TestBdStoreDepListEmpty(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd dep list bd-42 --json`: {out: []byte(`[]`)},
+		`bd dep list --json -- bd-42`: {out: []byte(`[]`)},
 	})
 	s := beads.NewBdStore("/city", runner)
 	deps, err := s.DepList("bd-42", "down")
@@ -6639,7 +6640,7 @@ func TestBdStoreGetReadsCloseReason(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json bd-closed`: {
+		`bd show --json -- bd-closed`: {
 			out: []byte(`[{"id":"bd-closed","title":"done","status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z","close_reason":"fixed in commit abc123; tests pass"}]`),
 		},
 	})

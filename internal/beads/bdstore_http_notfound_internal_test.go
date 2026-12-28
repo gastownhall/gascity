@@ -25,7 +25,7 @@ func bdShowFailedSearch(id string) string {
 	return "exit status 1: Error fetching " + id + ": failed to search issues: dial tcp 127.0.0.1:3307: connect: connection refused"
 }
 
-func bdShowCmd(id string) string { return "show --json " + id }
+func bdShowCmd(id string) string { return "show --json -- " + id }
 
 func bdWispQueryCmd(id string) string {
 	return "query --json ephemeral=true AND id=" + id + " --all --limit 1"
@@ -90,7 +90,7 @@ func TestBdStoreGetTreatsHTTPNotFoundEnvelopeAsNotFound(t *testing.T) {
 		{name: "child bead id", id: "ga-abc.9"},
 		{name: "runtime session name", id: "gascity--gc__worker-1"},
 		// A slash session name ("gascity/worker-1") never reaches bd show:
-		// it cannot be a bead id (isBdIDSelector).
+		// BdStore never addresses it as a bead id (IsBdIDSelector).
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := cannedBdRunner(t, map[string]bdCanned{

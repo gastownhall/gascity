@@ -73,7 +73,7 @@ func TestGetManyReadsACachedBdLegWithOneShow(t *testing.T) {
 		if len(found) != 2 || found["gc-1"].Status != "open" || found["gc-2"].Status != "closed" {
 			t.Errorf("%s: GetMany = %+v, want gc-1 open and gc-2 closed, gc-3 absent", leg.name, found)
 		}
-		if got, want := runner.took(), []string{"bd show --json gc-1 gc-2 gc-3"}; !slices.Equal(got, want) {
+		if got, want := runner.took(), []string{"bd show --json -- gc-1 gc-2 gc-3"}; !slices.Equal(got, want) {
 			t.Errorf("%s: GetMany ran %q, want only %q: a by-id read is keyed", leg.name, got, want)
 		}
 	}
@@ -263,7 +263,7 @@ func TestGetManyReadsAnIDHoldingAColon(t *testing.T) {
 		if len(found) != 2 || found["gc-1"].Status != "open" || found["gc-ctl:1"].Status != "open" {
 			t.Errorf("%s: GetMany = %+v, want gc-1 and gc-ctl:1, both open, and gc-a:b absent", leg.name, found)
 		}
-		if got, want := runner.took(), []string{"bd show --json gc-1 gc-ctl:1 gc-a:b"}; !slices.Equal(got, want) {
+		if got, want := runner.took(), []string{"bd show --json -- gc-1 gc-ctl:1 gc-a:b"}; !slices.Equal(got, want) {
 			t.Errorf("%s: GetMany ran %q, want %q: every id is read", leg.name, got, want)
 		}
 	}

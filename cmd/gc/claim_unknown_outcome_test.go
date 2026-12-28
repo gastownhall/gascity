@@ -120,8 +120,8 @@ func (f *fakeClaimBd) install() {
 			defer f.mu.Unlock()
 			f.calls = append(f.calls, name+" "+strings.Join(args, " "))
 			switch {
-			case name == "bd" && len(args) == 4 && args[0] == "update" && args[2] == "--claim":
-				id := args[1]
+			case name == "bd" && len(args) == 5 && args[0] == "update" && args[1] == "--claim" && args[3] == "--":
+				id := args[4]
 				row := f.rows[id]
 				if !f.noLand[id] {
 					row.Status, row.Assignee = "in_progress", actor
@@ -131,11 +131,11 @@ func (f *fakeClaimBd) install() {
 					return []byte(`{"error":"1 of 1 issues failed to update","schema_version":1}`), errors.New("exit status 1: " + strings.ReplaceAll(lostAnswer502, "work-1", id))
 				}
 				return json.Marshal([]map[string]any{bdIssueJSON(row)})
-			case name == "bd" && len(args) == 3 && args[0] == "show" && args[1] == "--json":
+			case name == "bd" && len(args) == 4 && args[0] == "show" && args[1] == "--json" && args[2] == "--":
 				if f.showErr != nil {
 					return nil, f.showErr
 				}
-				return json.Marshal([]map[string]any{bdIssueJSON(f.rows[args[2]])})
+				return json.Marshal([]map[string]any{bdIssueJSON(f.rows[args[3]])})
 			default:
 				// Stamping and the other best-effort writes after a claim.
 				return nil, errors.New("fake bd: not modeled")
@@ -190,7 +190,7 @@ func TestHookClaimWithBdStoreAdoptsAClaimThatLandedButAnswered502(t *testing.T) 
 	if claimed.Status != "in_progress" || claimed.Assignee != "worker-1" {
 		t.Fatalf("claimed = %+v, want the row read back: in_progress for worker-1", claimed)
 	}
-	if want := []string{"bd update work-1 --claim --json", "bd show --json work-1"}; !reflect.DeepEqual(bd.calls, want) {
+	if want := []string{"bd update --claim --json -- work-1", "bd show --json -- work-1"}; !reflect.DeepEqual(bd.calls, want) {
 		t.Fatalf("bd calls = %q, want one claim (never replayed) and one read %q", bd.calls, want)
 	}
 }
@@ -227,7 +227,7 @@ func TestDoHookClaimAdoptsARoutedClaimThatLandedButAnswered502(t *testing.T) {
 	if result.Action != "work" || result.BeadID != "work-1" {
 		t.Fatalf("result = %+v, want work on work-1, the bead the lost answer claimed", result)
 	}
-	if got := bd.claimCalls(); !reflect.DeepEqual(got, []string{"bd update work-1 --claim --json"}) {
+	if got := bd.claimCalls(); !reflect.DeepEqual(got, []string{"bd update --claim --json -- work-1"}) {
 		t.Fatalf("claims = %q, want work-1 only: the session holds it, so it must not claim work-2 as well", got)
 	}
 	if drained || len(claimFailed) != 0 || strings.Contains(stderr.String(), "skipping") {
@@ -292,7 +292,7 @@ func TestDoHookClaimStopsWhenAFailedClaimCannotBeReadBack(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("doHookClaim = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
-	if got := bd.claimCalls(); !reflect.DeepEqual(got, []string{"bd update work-1 --claim --json"}) {
+	if got := bd.claimCalls(); !reflect.DeepEqual(got, []string{"bd update --claim --json -- work-1"}) {
 		t.Fatalf("claims = %q, want work-1 only: work-1 may be this session's now", got)
 	}
 	if drained || stdout.Len() != 0 {
@@ -358,19 +358,19 @@ func TestDoHookClaimSkipsABeadTheReadBackProvesAbsent(t *testing.T) {
 		return func(_ string, name string, args ...string) ([]byte, error) {
 			cmd := strings.Join(args, " ")
 			switch {
-			case name == "bd" && cmd == "update work-1 --claim --json":
+			case name == "bd" && cmd == "update --claim --json -- work-1":
 				claims = append(claims, cmd)
 				return nil, errors.New(wireMiss)
-			case name == "bd" && cmd == "update work-2 --claim --json":
+			case name == "bd" && cmd == "update --claim --json -- work-2":
 				claims = append(claims, cmd)
 				row := openRouted("work-2", "")
 				row.Status, row.Assignee = "in_progress", env["BEADS_ACTOR"]
 				return json.Marshal([]map[string]any{bdIssueJSON(row)})
-			case name == "bd" && cmd == "show --json work-1":
+			case name == "bd" && cmd == "show --json -- work-1":
 				return []byte(`{"error": "no issues found matching the provided IDs", "schema_version": 1}`), errors.New("exit status 1: Issue work-1 not found")
 			case name == "bd" && strings.HasPrefix(cmd, "query --json ephemeral=true AND id=work-1"):
 				return []byte("[]"), nil
-			case name == "bd" && cmd == "show --json work-2":
+			case name == "bd" && cmd == "show --json -- work-2":
 				row := openRouted("work-2", "")
 				row.Status, row.Assignee = "in_progress", "worker-1"
 				return json.Marshal([]map[string]any{bdIssueJSON(row)})
@@ -404,7 +404,7 @@ func TestDoHookClaimSkipsABeadTheReadBackProvesAbsent(t *testing.T) {
 	if result.Action != "work" || result.BeadID != "work-2" {
 		t.Fatalf("result = %+v, want work-2 after work-1 was proved absent", result)
 	}
-	if want := []string{"update work-1 --claim --json", "update work-2 --claim --json"}; !reflect.DeepEqual(claims, want) {
+	if want := []string{"update --claim --json -- work-1", "update --claim --json -- work-2"}; !reflect.DeepEqual(claims, want) {
 		t.Fatalf("claims = %q, want %q", claims, want)
 	}
 	if strings.Contains(stderr.String(), "claim outcome unknown") || !reflect.DeepEqual(claimFailed, []string{"work-1"}) {

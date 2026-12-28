@@ -112,7 +112,7 @@ func (l *bdGuardLedger) update(args []string) ([]byte, error) {
 	var ifStatus, ifAssignee *string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--json", l.bead.ID:
+		case "--json", "--", l.bead.ID:
 		case "--if-status", "--if-assignee":
 			if l.noGuards {
 				return []byte("Error: unknown flag: " + args[i]), bdGuardExit{code: 1}

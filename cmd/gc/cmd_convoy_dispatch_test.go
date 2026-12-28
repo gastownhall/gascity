@@ -2276,7 +2276,7 @@ func TestDeleteWorkflowMatchesUsesCascadeWithoutPreClose(t *testing.T) {
 	if gotDir != "/city" || gotName != "bd" {
 		t.Fatalf("runner target = (%q, %q), want (/city, bd)", gotDir, gotName)
 	}
-	wantArgs := []string{"delete", root.ID, child.ID, "--cascade", "--force"}
+	wantArgs := []string{"delete", "--cascade", "--force", "--", root.ID, child.ID}
 	if !slices.Equal(gotArgs, wantArgs) {
 		t.Fatalf("delete args = %#v, want %#v", gotArgs, wantArgs)
 	}
@@ -2288,6 +2288,33 @@ func TestDeleteWorkflowMatchesUsesCascadeWithoutPreClose(t *testing.T) {
 		if after.Status != "open" || after.Metadata["gc.outcome"] == "skipped" {
 			t.Fatalf("bead %s mutated before delete: status=%q metadata=%#v", id, after.Status, after.Metadata)
 		}
+	}
+}
+
+// A workflow member whose id bd would not read back as a bead id (one holding
+// '/' or '@', or starting with '-', which bd reads as a flag) is refused before
+// bd runs: no delete argv carries it, and nothing is deleted.
+func TestDeleteWorkflowMatchesRefusesNonBeadIDsWithoutRunningBd(t *testing.T) {
+	for _, id := range []string{"rig/agent.name", "a/b", "/x/y", "x@y", "--remote=evil", "-Revil", "-R=evil"} {
+		t.Run(id, func(t *testing.T) {
+			ran := 0
+			deleted, err := deleteWorkflowMatches([]workflowStoreMatch{{
+				store: beads.NewMemStore(),
+				beads: []beads.Bead{{ID: "gc-1"}, {ID: id}},
+				label: "city",
+				path:  "/city",
+				runner: func(string, string, ...string) ([]byte, error) {
+					ran++
+					return nil, nil
+				},
+			}})
+			if !errors.Is(err, beads.ErrNotBeadID) {
+				t.Fatalf("deleteWorkflowMatches = %v, want ErrNotBeadID", err)
+			}
+			if ran != 0 || deleted != 0 {
+				t.Fatalf("ran bd %d time(s), deleted %d; want neither", ran, deleted)
+			}
+		})
 	}
 }
 

@@ -1874,8 +1874,13 @@ func (f *danglingEdgeBd) run(dir, name string, args ...string) ([]byte, error) {
 
 func (f *danglingEdgeBd) depList(args []string) ([]byte, error) {
 	var ids []string
+	positional := false // BdStore passes its ids after "--"
 	for _, arg := range args {
 		switch {
+		case positional:
+			ids = append(ids, arg)
+		case arg == "--":
+			positional = true
 		case arg == "--json":
 		case strings.HasPrefix(arg, "-"):
 			return nil, fmt.Errorf("danglingEdgeBd: dep list %s is not modeled", arg)
@@ -1914,8 +1919,13 @@ func (f *danglingEdgeBd) depList(args []string) ([]byte, error) {
 // edgeArgs splits `bd dep add|remove` arguments into the two ids and --type.
 func edgeArgs(args []string) (issue, target, depType string, err error) {
 	var ids []string
+	positional := false // BdStore passes its ids after "--"
 	for i := 0; i < len(args); i++ {
 		switch {
+		case positional:
+			ids = append(ids, args[i])
+		case args[i] == "--":
+			positional = true
 		case args[i] == "--type" && i+1 < len(args):
 			depType = args[i+1]
 			i++

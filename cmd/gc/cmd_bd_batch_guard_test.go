@@ -31,7 +31,7 @@ func writeBatchGuardBdStub(t *testing.T, showArms string) string {
 func TestGcBdBulkCloseVerifiesIDsWithOneShow(t *testing.T) {
 	_, cityDir := bdSQLRefusalCityDir(t, "")
 	setCwd(t, cityDir)
-	calls := writeBatchGuardBdStub(t, `    "show --json demo-a demo-wisp-b demo-c")
+	calls := writeBatchGuardBdStub(t, `    "show --json -- demo-a demo-wisp-b demo-c")
       printf '[{"id":"demo-a","status":"open"},{"id":"demo-wisp-b","status":"open"},{"id":"demo-c","status":"open"}]\n' ;;`)
 
 	var stdout, stderr bytes.Buffer
@@ -63,9 +63,9 @@ func TestGcBdBulkCloseVerifiesIDsWithOneShow(t *testing.T) {
 func TestGcBdBulkCloseStillRefusesASubstringCollision(t *testing.T) {
 	_, cityDir := bdSQLRefusalCityDir(t, "")
 	setCwd(t, cityDir)
-	calls := writeBatchGuardBdStub(t, `    "show --json demo-a demo-dv7")
+	calls := writeBatchGuardBdStub(t, `    "show --json -- demo-a demo-dv7")
       printf '[{"id":"demo-a","status":"open"},{"id":"demo-wisp-dv78","status":"open"}]\n' ;;
-    "show --json demo-dv7")
+    "show --json -- demo-dv7")
       printf '[{"id":"demo-wisp-dv78","status":"open"}]\n' ;;`)
 
 	var stdout, stderr bytes.Buffer
