@@ -1210,8 +1210,9 @@ func contractPIDAlive(pid int) bool {
 // contractDialTimeouts is the dial budget of each contractPortReachable
 // attempt. A healthy server answers within the first one, so it costs what a
 // single dial did; the later ones run only after a dial that timed out. The
-// last one is long enough to cover a kernel SYN retransmit (1s).
-var contractDialTimeouts = []time.Duration{250 * time.Millisecond, time.Second, 2 * time.Second}
+// third is long enough to cover a kernel SYN retransmit (1s). The last one sends
+// a fresh SYN near the end, for a server that recovers after that retransmit.
+var contractDialTimeouts = []time.Duration{250 * time.Millisecond, time.Second, 1750 * time.Millisecond, 250 * time.Millisecond}
 
 // contractDial is the dial contractPortReachable uses. Tests replace it to
 // produce dial errors a real socket cannot produce on demand.

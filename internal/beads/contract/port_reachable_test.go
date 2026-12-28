@@ -41,8 +41,19 @@ func TestContractPortReachableRetriesLocalDialTimeout(t *testing.T) {
 	}
 }
 
+func TestContractPortReachableAcceptsAnswerOnLastAttempt(t *testing.T) {
+	budgets := scriptDials(t, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, nil)
+
+	if !contractPortReachable("127.0.0.1", "3307") {
+		t.Fatal("a server that answers on the last attempt was reported unreachable")
+	}
+	if len(*budgets) != 4 {
+		t.Fatalf("dial attempts = %d, want 4", len(*budgets))
+	}
+}
+
 func TestContractPortReachableGivesUpAfterEveryAttemptTimesOut(t *testing.T) {
-	budgets := scriptDials(t, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded)
+	budgets := scriptDials(t, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded)
 
 	if contractPortReachable("127.0.0.1", "3307") {
 		t.Fatal("a port that never answered was reported reachable")
