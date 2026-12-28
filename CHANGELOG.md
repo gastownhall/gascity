@@ -3106,9 +3106,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dolt server; once the rig's sessions have stopped, the controller stops them
   again on its next tick. The controller also stops a suspended rig's proxy
   and Dolt that you started yourself, within one tick (30 s by default). The
-  supervisor API's by-id convoy routes (`GET` and `DELETE /v0/convoy/{id}`,
-  and its `add`, `remove` and `close` actions) can still read a suspended
-  rig's store while they look for the convoy (#9206). Suspension is not a
+  supervisor API's by-id convoy routes (`GET` and
+  `DELETE /v0/city/<city>/convoy/<id>`, and its `add`, `remove` and `close`
+  actions) can still read a suspended rig's store while they look for the
+  convoy (#9206). Suspension is not a
   maintenance fence: for a backup, restore, `bd migrate schema` or moving a
   rig's Dolt data, run `gc stop` first, as the runbooks say. If the city must
   keep running, wait until every order that fired before the suspension has
