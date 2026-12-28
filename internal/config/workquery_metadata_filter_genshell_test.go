@@ -3,7 +3,6 @@ package config
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,9 +36,8 @@ func TestGeneratedRecheckRunsInTheEmbeddedInterpreter(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(mfFakeBd), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			writeFakeBin(t, filepath.Join(dir, "bd"), mfFakeBd)
+			writeFakeBin(t, filepath.Join(dir, "gc"), mfFakeBd)
 			prog, err := genshell.Parse(tc.command)
 			if err != nil {
 				t.Fatalf("genshell.Parse: %v", err)
@@ -66,14 +64,14 @@ func TestGeneratedRecheckRunsInTheEmbeddedInterpreter(t *testing.T) {
 	}
 }
 
-// runGenshellWithFakeBd runs command in the embedded interpreter with bdScript
-// as the only program on PATH and env added, failing on a non-zero exit.
+// runGenshellWithFakeBd runs command in the embedded interpreter with bdScript,
+// staged as both `bd` and `gc`, as the only programs on PATH and env added,
+// failing on a non-zero exit.
 func runGenshellWithFakeBd(t *testing.T, command, bdScript string, env []string) (stdout, stderr string) {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(bdScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeBin(t, filepath.Join(dir, "bd"), bdScript)
+	writeFakeBin(t, filepath.Join(dir, "gc"), bdScript)
 	prog, err := genshell.Parse(command)
 	if err != nil {
 		t.Fatalf("genshell.Parse: %v", err)

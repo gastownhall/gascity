@@ -177,7 +177,7 @@ func TestEffectiveWorkQueryRoutedTierFailsLoudOnUnparseableRows(t *testing.T) {
 		"GC_SESSION_ORIGIN": "ephemeral",
 		"GC_ALIAS":          excludeQueryReviewer,
 	}, excludeQueryFakeBD(garbage, garbage))
-	if exit == 0 || !strings.Contains(stderr, "bd ready output is not valid JSON") {
+	if exit == 0 || !strings.Contains(stderr, "gc ready output is not valid JSON") {
 		t.Fatalf("EffectiveWorkQuery() exit %d stdout %q stderr %q, want a loud parse failure", exit, stdout, stderr)
 	}
 }

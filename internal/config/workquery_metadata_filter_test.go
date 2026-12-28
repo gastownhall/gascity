@@ -64,13 +64,14 @@ esac
 `
 
 // runShellWithFakeBdCapture is runShellWithFakeBd reporting stdout, stderr and
-// the exit status instead of failing on a non-zero exit.
+// the exit status instead of failing on a non-zero exit. Like it, it stages the
+// same script as `bd` and as `gc`, because every generated ready read asks
+// `gc ready`.
 func runShellWithFakeBdCapture(t *testing.T, shellCmd string, env map[string]string, bdScript string) (stdout, stderr string, exit int) {
 	t.Helper()
 	tmp := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tmp, "bd"), []byte(bdScript), 0o755); err != nil {
-		t.Fatalf("write fake bd: %v", err)
-	}
+	writeFakeBin(t, filepath.Join(tmp, "bd"), bdScript)
+	writeFakeBin(t, filepath.Join(tmp, "gc"), bdScript)
 	commandEnv := []string{"PATH=" + tmp + string(os.PathListSeparator) + os.Getenv("PATH")}
 	for k, v := range env {
 		commandEnv = append(commandEnv, k+"="+v)
@@ -240,7 +241,7 @@ func TestGeneratedReadRecheckFailsLoudOnUnparseableOutput(t *testing.T) {
 				if exit == 0 {
 					t.Fatalf("exit 0 with stdout %q; an unparseable read must fail the query", stdout)
 				}
-				if !strings.Contains(stderr, "gc work query: bd ready output is not valid JSON") {
+				if !strings.Contains(stderr, "gc work query: gc ready output is not valid JSON") {
 					t.Fatalf("stderr = %q, want the parse-failure line", stderr)
 				}
 			})

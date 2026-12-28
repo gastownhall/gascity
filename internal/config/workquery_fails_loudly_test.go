@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// This file executes the generated single-store queries against a broken `bd`
-// and pins the one property the rest of the system depends on: an empty queue
+// This file executes the generated single-store queries against a broken store
+// reader and pins the one property the rest of the system depends on: an empty queue
 // and a failed query are different answers.
 //
 // The failure that motivated it was live. A worker's tool shell was a login
@@ -54,9 +54,16 @@ func workerSessionEnv() map[string]string {
 	}
 }
 
+// readsReadyFirst reports whether kind's first store read is a ready read, which
+// asks `gc ready` on every topology. The other kinds open with the
+// crash-recovery `bd list`.
+func readsReadyFirst(kind string) bool {
+	return kind == "assigned_ready_query" || kind == "routed_pool_query"
+}
+
 // pathWithoutBD returns a PATH that resolves sh, jq and the coreutils the
-// generated query needs but no `bd`: the current PATH minus every directory
-// holding a `bd`, plus a directory holding only a link to jq, since jq and bd
+// generated query needs but neither `bd` nor `gc`: the current PATH minus every
+// directory holding either, plus a directory holding only a link to jq, since jq and bd
 // commonly share an install directory.
 func pathWithoutBD(t *testing.T) string {
 	t.Helper()
@@ -76,11 +83,16 @@ func pathWithoutBD(t *testing.T) string {
 		if _, err := os.Stat(filepath.Join(dir, "bd")); err == nil {
 			continue
 		}
+		if _, err := os.Stat(filepath.Join(dir, "gc")); err == nil {
+			continue
+		}
 		dirs = append(dirs, dir)
 	}
 	path := strings.Join(dirs, string(os.PathListSeparator))
-	if found, err := lookPathIn("bd", path); err == nil {
-		t.Fatalf("pathWithoutBD still resolves bd at %s", found)
+	for _, reader := range []string{"bd", "gc"} {
+		if found, err := lookPathIn(reader, path); err == nil {
+			t.Fatalf("pathWithoutBD still resolves %s at %s", reader, found)
+		}
 	}
 	return path
 }
@@ -95,7 +107,7 @@ func lookPathIn(file, path string) (string, error) {
 	return "", exec.ErrNotFound
 }
 
-// runGeneratedQueryWithoutBD runs command with no `bd` anywhere on PATH.
+// runGeneratedQueryWithoutBD runs command with no `bd` or `gc` anywhere on PATH.
 func runGeneratedQueryWithoutBD(t *testing.T, command string, env map[string]string) generatedQueryResult {
 	t.Helper()
 	commandEnv := []string{"PATH=" + pathWithoutBD(t)}
@@ -121,30 +133,40 @@ func assertQueryFailedLoudly(t *testing.T, res generatedQueryResult, wantStderr 
 	}
 }
 
-// TestSingleStoreWorkQueriesFailWhenBDIsMissing is the live failure: `bd` is
-// not on the tool shell's PATH at all.
+// TestSingleStoreWorkQueriesFailWhenBDIsMissing is the live failure: the store
+// reader is not on the tool shell's PATH at all. The failure names whichever
+// reader the query asked first.
 func TestSingleStoreWorkQueriesFailWhenBDIsMissing(t *testing.T) {
 	a := &Agent{Name: "worker"}
 	for topoName, topo := range singleStoreTopologies() {
 		for kind, command := range workQueryKinds(a, topo) {
 			t.Run(topoName+"/"+kind, func(t *testing.T) {
 				res := runGeneratedQueryWithoutBD(t, command, workerSessionEnv())
-				assertQueryFailedLoudly(t, res, "bd not found in PATH")
+				want := "bd not found in PATH"
+				if readsReadyFirst(kind) {
+					want = "gc not found in PATH"
+				}
+				assertQueryFailedLoudly(t, res, want)
 			})
 		}
 	}
 }
 
-// TestSingleStoreWorkQueriesFailWhenBDExitsNonZero covers a `bd` that is
+// TestSingleStoreWorkQueriesFailWhenBDExitsNonZero covers a reader that is
 // present but cannot answer: an unreadable store, a refused connection. The
-// query's stderr must carry bd's own diagnostic as well as which read failed.
+// query's stderr must carry the reader's own diagnostic as well as which read
+// failed.
 func TestSingleStoreWorkQueriesFailWhenBDExitsNonZero(t *testing.T) {
 	a := &Agent{Name: "worker"}
 	for topoName, topo := range singleStoreTopologies() {
 		for kind, command := range workQueryKinds(a, topo) {
 			t.Run(topoName+"/"+kind, func(t *testing.T) {
-				res := runGeneratedQueryWithBD(t, command, workerSessionEnv(), fakeGCReadyFails, fakeBDFails)
-				assertQueryFailedLoudly(t, res, "gc work query: bd ")
+				res := runGeneratedQueryWithBD(t, command, workerSessionEnv(), fakeBDFails, fakeBDFails)
+				want := "gc work query: bd "
+				if readsReadyFirst(kind) {
+					want = "gc work query: gc ready failed"
+				}
+				assertQueryFailedLoudly(t, res, want)
 				if !strings.Contains(res.stderr, "bd: store unreadable") {
 					t.Errorf("query stderr = %q, want bd's own diagnostic passed through", res.stderr)
 				}
@@ -161,7 +183,7 @@ func TestSingleStoreWorkQueriesStillAnswerAnEmptyQueue(t *testing.T) {
 	for topoName, topo := range singleStoreTopologies() {
 		for kind, command := range workQueryKinds(a, topo) {
 			t.Run(topoName+"/"+kind, func(t *testing.T) {
-				res := runGeneratedQueryWithBD(t, command, workerSessionEnv(), fakeGCReadyFails, fakeBDEmpty)
+				res := runGeneratedQueryWithBD(t, command, workerSessionEnv(), fakeBDEmpty, fakeBDEmpty)
 				if res.exit != 0 {
 					t.Fatalf("query over an empty healthy store exited %d (stderr=%q)", res.exit, res.stderr)
 				}
@@ -196,7 +218,7 @@ func TestSingleStoreWorkQueryFailsWhenOneTierFails(t *testing.T) {
 	a := &Agent{Name: "worker"}
 	for topoName, topo := range singleStoreTopologies() {
 		t.Run(topoName, func(t *testing.T) {
-			res := runGeneratedQueryWithBD(t, a.EffectiveWorkQueryFor(topo), workerSessionEnv(), fakeGCReadyFails, fakeBDListFailsReadyServes)
+			res := runGeneratedQueryWithBD(t, a.EffectiveWorkQueryFor(topo), workerSessionEnv(), fakeBDListFailsReadyServes, fakeBDListFailsReadyServes)
 			if res.exit == 0 {
 				t.Fatalf("work_query exited 0 and printed %q although its crash-recovery read failed; a partial answer must not stand in for the store", res.stdout)
 			}
@@ -224,7 +246,7 @@ esac
 // filter over it come back empty, so the ephemeral tier silently read as empty.
 func TestSingleStoreWorkQueryFailsOnUnparseableEphemeralScan(t *testing.T) {
 	a := &Agent{Name: "worker"}
-	res := runGeneratedQueryWithBD(t, a.EffectiveWorkQueryFor(QueryTopology{}), workerSessionEnv(), fakeGCReadyFails, fakeBDQueryUnparseable)
+	res := runGeneratedQueryWithBD(t, a.EffectiveWorkQueryFor(QueryTopology{}), workerSessionEnv(), fakeBDQueryUnparseable, fakeBDQueryUnparseable)
 	assertQueryFailedLoudly(t, res, "bd query output is not valid JSON")
 }
 
@@ -243,7 +265,7 @@ esac
 // demand and the pool never spawned for routed wisps.
 func TestPoolDemandCountFailsWhenTheEphemeralScanFails(t *testing.T) {
 	a := &Agent{Name: "worker"}
-	res := runGeneratedQueryWithBD(t, a.EffectivePoolDemandQueryFor(QueryTopology{}), nil, fakeGCReadyFails, fakeBDQueryFailsReadyEmpty)
+	res := runGeneratedQueryWithBD(t, a.EffectivePoolDemandQueryFor(QueryTopology{}), nil, fakeBDQueryFailsReadyEmpty, fakeBDQueryFailsReadyEmpty)
 	if res.exit == 0 {
 		t.Fatalf("scale_check exited 0 and printed %q over a failed ephemeral scan; a count of 0 is what stops a pool from spawning", res.stdout)
 	}

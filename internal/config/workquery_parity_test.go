@@ -151,13 +151,16 @@ func oldEffectiveOnBoot(a *Agent, topo QueryTopology) string {
 // parityVariant binds an exported query kind's accessors to its frozen oracle.
 type parityVariant struct {
 	name string
-	// federates reports whether this kind's script contains a read the
-	// federation swap covers. Four are the `bd ready` call sites; the fifth is
-	// the crash-recovery tier's `bd list --status in_progress`, which the
-	// residency fix moved onto `gc ready --status in_progress` so a session can
-	// see its OWN claim when that claim lives in a relocated class binding. The
-	// rest are `bd query`/`bd update` and stay topology-blind
-	// (TestQueryKindsWithoutAReadyReadAreTopologyBlind).
+	// federates reports whether this kind's script differs across topology. Work,
+	// RoutedPool and PoolDemand differ by the client-side re-check a
+	// single-store city runs on its ready reads (readClientFilterScript); Work
+	// and AssignedInProgress also by the crash-recovery tier's `bd list --status
+	// in_progress` becoming `gc ready --status in_progress`, so a session can see
+	// its OWN claim when that claim lives in a relocated class binding.
+	// AssignedReady pushes no metadata predicate, and every topology asks
+	// `gc ready` so the Go-side gc.work_outcome veto applies, so it renders the
+	// same bytes on both. The rest are `bd query`/`bd update` and stay
+	// topology-blind (TestQueryKindsWithoutAReadyReadAreTopologyBlind).
 	federates bool
 	plain     func(*Agent) string
 	forTopo   func(*Agent, QueryTopology) string
@@ -176,7 +179,7 @@ func parityVariants() []parityVariant {
 	return []parityVariant{
 		{"Work", true, (*Agent).EffectiveWorkQuery, (*Agent).EffectiveWorkQueryFor, oldEffectiveWorkQuery, workQueryOverride},
 		{"AssignedInProgress", true, (*Agent).EffectiveAssignedInProgressQuery, (*Agent).EffectiveAssignedInProgressQueryFor, oldEffectiveAssignedInProgressQuery, workQueryOverride},
-		{"AssignedReady", true, (*Agent).EffectiveAssignedReadyQuery, (*Agent).EffectiveAssignedReadyQueryFor, oldEffectiveAssignedReadyQuery, workQueryOverride},
+		{"AssignedReady", false, (*Agent).EffectiveAssignedReadyQuery, (*Agent).EffectiveAssignedReadyQueryFor, oldEffectiveAssignedReadyQuery, workQueryOverride},
 		{"RoutedPool", true, (*Agent).EffectiveRoutedPoolQuery, (*Agent).EffectiveRoutedPoolQueryFor, oldEffectiveRoutedPoolQuery, workQueryOverride},
 		{"PoolDemand", true, (*Agent).EffectivePoolDemandQuery, (*Agent).EffectivePoolDemandQueryFor, oldEffectivePoolDemandQuery, scaleCheckOverride},
 		{"OnDeath", false, (*Agent).EffectiveOnDeath, (*Agent).EffectiveOnDeathFor, oldEffectiveOnDeath, onDeathOverride},
@@ -280,13 +283,14 @@ func TestOnDeathOnBootFlagBlind(t *testing.T) {
 // rather than as prose, exactly which generated commands the federation swap
 // does NOT reach — and therefore what a split city still runs single-store.
 //
-// The swap covers the four ready call sites, which differ across topology only
-// by the single-store client-side re-check. It does not cover
-// AssignedInProgress (`bd list`, the crash-recovery tier), OnDeath (`bd list` +
-// `bd update`) or OnBoot (the same): there is no federated form of a status list
-// or a write, and building one is the claim-routing slice, ga-601v2. If a later
-// change federates one of them, this test fails and the gap is re-decided
-// deliberately instead of drifting shut.
+// The swap covers Work, RoutedPool and PoolDemand, whose ready reads differ
+// across topology only by the single-store client-side re-check. AssignedReady
+// pushes no predicate to re-check, so it is blind. It also covers
+// AssignedInProgress, whose crash-recovery `bd list` becomes `gc ready`. It
+// does not cover OnDeath (`bd list` + `bd update`) or OnBoot (the same): there
+// is no federated form of those writes, and building one is the claim-routing
+// slice, ga-601v2. If a later change federates one of them, this test fails and
+// the gap is re-decided deliberately instead of drifting shut.
 func TestQueryKindsWithoutAReadyReadAreTopologyBlind(t *testing.T) {
 	bd105 := BeadsConfig{BDCompatibility: BeadsBDCompatibility105}
 	single := QueryTopology{Beads: bd105}

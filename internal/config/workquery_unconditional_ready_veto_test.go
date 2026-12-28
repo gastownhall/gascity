@@ -19,13 +19,17 @@ import (
 // minutes later, consistent with bd ready's ordinary closed-therefore-ready
 // computation and not with a Go-side veto having run.
 
+// Every served row is routed to "worker": the routed tier re-checks the route on
+// a single-store city, so an unrouted row would be dropped whichever reader
+// served it.
+
 // fakeBDNaivelyServesBlocked is a `bd` stand-in for the single-store tiers:
 // it answers `ready` the way bd's own native readiness computation does
 // today — blind to gc.work_outcome — by serving a bead whose real blocker
 // closed work_outcome=blocked, which a Go-side veto would have excluded.
 const fakeBDNaivelyServesBlocked = `#!/bin/sh
 case "$1" in
-  ready) printf '[{"id":"ga-8noaen","status":"open","issue_type":"task"}]' ;;
+  ready) printf '[{"id":"ga-8noaen","status":"open","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `
@@ -47,14 +51,14 @@ esac
 // and either reader must still report the dependent ready (AC#3).
 const fakeBDServesOrdinary = `#!/bin/sh
 case "$1" in
-  ready) printf '[{"id":"ga-ordinary-1","status":"open","issue_type":"task"}]' ;;
+  ready) printf '[{"id":"ga-ordinary-1","status":"open","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `
 
 const fakeGCServesOrdinary = `#!/bin/sh
 case "$1" in
-  ready) printf '[{"id":"ga-ordinary-1","status":"open","issue_type":"task"}]' ;;
+  ready) printf '[{"id":"ga-ordinary-1","status":"open","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `
