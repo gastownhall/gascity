@@ -81,6 +81,7 @@ func TestHookClaimOverMetadataIgnoringStoreClaimsOnlyItsOwnRoutedBead(t *testing
 			if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(metadataIgnoringBd), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			installFakeGCReadyDelegate(t, dir)
 			full := tc.full
 			if full == nil {
 				full = tc.window

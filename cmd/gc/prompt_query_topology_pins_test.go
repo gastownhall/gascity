@@ -157,9 +157,10 @@ func TestPromptQueriesUserWorkQueryOverridesVerbatim(t *testing.T) {
 // TestHookQueryStaysSingleStorePerStoreForCityScopedAgents pins AC-6 of issue
 // #1689: the prompt-side federation does not leak into `gc hook`. The query
 // the hook builds (hookWorkQuery) comes from the city topology — still the
-// single-store `bd` form on a city that relocates nothing — and its fan-out runs
+// single-store form on a city that relocates nothing — and its fan-out runs
 // that one query once per store: the agent's own first, then one leg per
-// serving rig.
+// serving rig. The ready tiers use the city-wide `gc ready` on every topology,
+// so the single-store form is told by its crash-recovery tier.
 func TestHookQueryStaysSingleStorePerStoreForCityScopedAgents(t *testing.T) {
 	cityPath := t.TempDir()
 	rigs := []config.Rig{
@@ -173,14 +174,14 @@ func TestHookQueryStaysSingleStorePerStoreForCityScopedAgents(t *testing.T) {
 	if topo.FederatedReady {
 		t.Fatalf("gc hook reads with a federated topology on a city that relocates no coordination class")
 	}
-	if !strings.Contains(query, "bd ready") {
-		t.Errorf("the hook's work query left the single-store form: %q", query)
+	if !strings.Contains(query, "gc ready ") {
+		t.Errorf("the hook's ready tiers do not use gc ready: %q", query)
 	}
 	if !strings.Contains(query, "bd list --status in_progress") {
 		t.Errorf("the hook's crash-recovery tier left the single-store form: %q", query)
 	}
-	if strings.Contains(query, "gc ready") {
-		t.Errorf("the hook's work query federated; its fan-out already covers every store: %q", query)
+	if strings.Contains(query, "gc ready --status in_progress") {
+		t.Errorf("the hook's work query took the federated form: %q", query)
 	}
 	if hookStoresScopeToPrimary(query, singleStoreHookWorkQuery(cityPath, "bright-lights", cfg, agent, topo, io.Discard)) {
 		t.Fatal("gc hook pins a city-scoped agent's read to its primary store; it must fan out over every store")

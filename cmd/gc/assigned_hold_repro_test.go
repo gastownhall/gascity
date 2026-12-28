@@ -188,15 +188,14 @@ func assertAssignedHoldRoutedStepClaimed(t *testing.T, out string, res hookClaim
 
 // TestAssignedHoldHeldOpenAliasAssignmentStillServesRoutedStep is the #8010
 // regression: a held OPEN assignment on any of the seat's identities, on either
-// assigned reader, must not short-circuit the query ahead of the routed tier.
+// topology, must not short-circuit the query ahead of the routed tier.
 func TestAssignedHoldHeldOpenAliasAssignmentStillServesRoutedStep(t *testing.T) {
 	readers := []struct {
 		name      string
 		federated bool
-		binary    string
 	}{
-		{name: "bd ready", federated: false, binary: "bd"},
-		{name: "federated gc ready", federated: true, binary: "gc"},
+		{name: "single-store", federated: false},
+		{name: "federated", federated: true},
 	}
 	identities := map[string]string{
 		"GC_SESSION_ID":   assignedHoldSession,
@@ -211,7 +210,7 @@ func TestAssignedHoldHeldOpenAliasAssignmentStillServesRoutedStep(t *testing.T) 
 						assignedHoldDecoy("open", identity, hold),
 						assignedHoldRoutedStep(),
 					})
-					assignedRead := reader.binary + " ready --include-ephemeral --assignee=" + identity + " "
+					assignedRead := "gc ready --include-ephemeral --assignee=" + identity + " "
 					var sawAssignedRead bool
 					for _, line := range strings.Split(log, "\n") {
 						if !strings.HasPrefix(line, assignedRead) {
