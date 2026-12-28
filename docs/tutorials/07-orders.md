@@ -213,7 +213,9 @@ slow passes stretch it further. Orders that are not due spend no budget, so
 quieter neighbours let it fire sooner. `gc doctor`'s `order-dispatch-floor`
 check flags any order whose interval sits below that worst-case estimate; raise
 `orders.max_dispatches_per_tick`, lengthen the interval, or suspend orders to
-clear it.
+clear it. Orders that set `reserved_dispatch = true` do not share this budget
+(see [Reserved capacity](#reserved-capacity)), although the check still counts
+them in its estimate.
 
 ![Cooldown vs cron timing on two timelines: cooldown fires a fixed interval after each run ends, so its wall-clock times drift later as runs take longer; cron fires at fixed clock times no matter how long runs take.](/diagrams/excalidraw-rendered/cooldown-vs-cron.svg)
 
@@ -453,20 +455,38 @@ it. Use `no_work_gate` only when the order genuinely tracks no beads — it
 disables single-flight protection, so the order must be self-idempotent or
 interval-bounded to guard against overlapping re-runs.
 
-A separate flag governs *capacity* rather than duplicates. Each tick dispatches
-only `max_dispatches_per_tick` orders, so ordinary work can crowd out the core
-fleet-health orders. An order that sets `reserved_dispatch = true`, as the
-bundled health orders do, fires in a reserved lane instead:
+## Reserved capacity
 
-| Lane | Dispatches per tick | Orders in it |
+Ordinary work can fill the dispatch budget and crowd out the probes that keep a
+city healthy. An order that sets `reserved_dispatch = true` under `[order]`
+starts from a separate, reserved lane instead. The default is `false`. Three
+bundled health probes set it: `beads-health`, `gate-sweep`, and `dolt-health`.
+
+| Lane | Starts per pass | Cooldown, cron, and event orders in it |
 |---|---|---|
-| Ordinary | up to `max_dispatches_per_tick` | every other order |
-| Reserved | up to 3, on top of the ordinary ones | `reserved_dispatch = true` |
+| Ordinary | up to `max_dispatches_per_tick` | those without the flag |
+| Reserved | up to 3, on top of the ordinary ones | those with `reserved_dispatch = true` |
 
-When more than three reserved orders are due, they take turns across ticks.
-Unused reserved slots are not given to ordinary orders. The flag changes only
-the capacity limit: a reserved order is still skipped when its city or rig is
-suspended, still subject to the open-work gate, and still single-flighted.
+The two limits are independent: a reserved order spends none of the ordinary
+budget, and unused reserved slots are not given to ordinary orders. When more
+than three reserved orders are due, they take turns across passes. A condition
+order whose check has passed starts outside both limits, with or without the
+flag.
+
+Reservation changes only which capacity limit applies. A reserved order still
+waits for its trigger, is still skipped while its city or rig is suspended, and
+keeps the same open-work gate, single-flight tracking, timeouts, and failure
+handling.
+
+Use it only for foundational liveness and recovery work, the probes and sweeps a
+city needs to notice and repair its own stalls. It is not a priority tier: the
+three bundled probes can fill the lane by themselves, so each order you add can
+make them wait their turn.
+
+An order file that replaces a bundled probe (see
+[Order layering](#order-layering)) replaces the whole definition, so repeat
+`reserved_dispatch = true` in it to stay reserved. `[[orders.overrides]]` has no
+field for the flag; overriding other fields leaves it as declared.
 
 ## Backend-specific orders
 
