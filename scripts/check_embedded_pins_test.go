@@ -210,7 +210,8 @@ func TestCheckEmbeddedPins(t *testing.T) {
 	t.Run("bd pin ahead of or not comparable to the latest release fails", func(t *testing.T) {
 		for _, tc := range []struct{ bd, latest string }{
 			{"v1.4.0", "v1.3.4"},
-			{"v1.4.0-rc.1", "v1.3.4"},
+			{"main", "v1.3.4"},
+			{"v1.4.0-beta.1", "v1.3.4"},
 		} {
 			f := newEmbeddedPinsFixture(t)
 			f.write("deps.env", "DOLT_VERSION=2.2.0\nBD_VERSION="+tc.bd+"\n")
@@ -218,6 +219,47 @@ func TestCheckEmbeddedPins(t *testing.T) {
 			out, err := f.run("--skip-bundled", "--latest-bd", tc.latest)
 			if err == nil || !strings.Contains(out, "BD_VERSION="+tc.bd+", latest beads release is "+tc.latest) {
 				t.Fatalf("bd %s latest %s: err = %v, want a bd pin failure:\n%s", tc.bd, tc.latest, err, out)
+			}
+		}
+	})
+
+	// main pins a beads prerelease while a gc minor is prepared against the next
+	// beads series. No released version exists to move to, so the default mode
+	// warns, and Dolt is checked against the pinned prerelease.
+	t.Run("bd prerelease ahead of every release is advisory, Dolt checked against it", func(t *testing.T) {
+		f := newEmbeddedPinsFixture(t)
+		f.write("deps.env", "DOLT_VERSION=2.2.0\nBD_VERSION=v1.4.0-rc.1\n")
+		f.commit("prerelease bd pin")
+		out, err := f.run("--skip-bundled", "--latest-bd", "v1.3.4")
+		if err != nil || !strings.Contains(out, "::warning title=bd pin is a beads prerelease::deps.env BD_VERSION=v1.4.0-rc.1") {
+			t.Fatalf("err = %v, want a passing run with a prerelease warning:\n%s", err, out)
+		}
+		f.write("deps.env", "DOLT_VERSION=2.1.7\nBD_VERSION=v1.4.0-rc.1\n")
+		f.commit("old dolt")
+		out, err = f.run("--skip-bundled", "--latest-bd", "v1.3.4")
+		if err == nil || !strings.Contains(out, "DOLT_VERSION=2.1.7 is older than Dolt 2.2.0, which beads v1.4.0-rc.1 qualifies") {
+			t.Fatalf("err = %v, want a Dolt failure against the pinned prerelease:\n%s", err, out)
+		}
+	})
+
+	t.Run("bd prerelease fails once its version or a later one is released", func(t *testing.T) {
+		for _, tc := range []struct{ latest, inSeries, want string }{
+			{"v1.4.0", "", "BD_VERSION=v1.4.0-rc.1, latest beads release is v1.4.0"},
+			{"v1.4.1", "", "BD_VERSION=v1.4.0-rc.1, latest beads release is v1.4.1"},
+			{"v1.5.0", "", "BD_VERSION=v1.4.0-rc.1, latest beads release is v1.5.0"},
+			// A patch on an older series can be the latest release after v1.4.0 shipped.
+			{"v1.3.5", "v1.4.0", "BD_VERSION=v1.4.0-rc.1 is a prerelease, and beads v1.4.0 is released"},
+		} {
+			f := newEmbeddedPinsFixture(t)
+			f.write("deps.env", "DOLT_VERSION=2.2.0\nBD_VERSION=v1.4.0-rc.1\n")
+			f.commit("prerelease bd pin")
+			args := []string{"--skip-bundled", "--latest-bd", tc.latest}
+			if tc.inSeries != "" {
+				args = append(args, "--latest-bd-in-series", tc.inSeries)
+			}
+			out, err := f.run(args...)
+			if err == nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("latest %s, in series %q: err = %v, want %q:\n%s", tc.latest, tc.inSeries, err, tc.want, out)
 			}
 		}
 	})
