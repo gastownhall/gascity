@@ -15,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -393,6 +394,59 @@ name = "test-city"
 	for _, o := range snapshot.Orders {
 		if o.Name == wantResult.Name {
 			t.Fatalf("Orders contains %+v for check %q, want no entry; gc doctor reports %v via order-run history, so gc status must too, not surface it as unhealthy; stderr = %s", o, wantResult.Name, wantResult.Status, stderr.String())
+		}
+	}
+}
+
+// TestCityStatusOrdersHonorsRequiresBackend pins that an order whose
+// requires_backend rules out the city's backend produces no Orders row. The
+// dispatcher never runs such an order, so it never fires, and gc doctor reports
+// it as inapplicable rather than never-fired. The oracle is the check wired as
+// buildDoctorChecks wires it.
+func TestCityStatusOrdersHonorsRequiresBackend(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_BACKEND", "http")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+
+	cityPath, cfg := cityStatusOrderTestCity(t)
+	t.Chdir(cityPath)
+	mustWriteDoctorOrderFiringTestFile(t, filepath.Join(cityPath, "city.toml"), "[workspace]\nname = \"test-city\"\n")
+	writeCityStatusOrderTOML(t, cityPath, "dolt-only-order", "cooldown", "15m")
+	appendToFile(t, filepath.Join(cityPath, "orders", "dolt-only-order.toml"), "requires_backend = [\"dolt\", \"doltlite\", \"postgres\"]\n")
+
+	if err := ensureScopedFileStoreLayout(cityPath); err != nil {
+		t.Fatalf("ensureScopedFileStoreLayout: %v", err)
+	}
+	if err := ensurePersistedScopeLocalFileStore(cityPath); err != nil {
+		t.Fatalf("ensurePersistedScopeLocalFileStore: %v", err)
+	}
+	store, err := openStoreAtForCity(cityPath, cityPath)
+	if err != nil {
+		t.Fatalf("openStoreAtForCity: %v", err)
+	}
+	// The controller has been up long enough that an applicable order which
+	// never fired would be reported.
+	writeCityStatusOrderEvents(t, cityPath,
+		events.Event{Type: events.ControllerStarted, Ts: time.Now().UTC().Add(-24 * time.Hour)},
+	)
+
+	var doctorStderr bytes.Buffer
+	wantResult := doctor.NewOrderFiringCurrentCheck(cfg, cityPath,
+		doctor.WithOrderFiringCurrentLastRunFunc(doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, &doctorStderr)),
+		doctor.WithOrderFiringCurrentInapplicableFunc(func(a orders.Order) (string, bool) {
+			return orderInapplicableBackend(cityPath, cfg, a)
+		}),
+	).Run(&doctor.CheckContext{CityPath: cityPath})
+	if wantResult.Status != doctor.StatusOK {
+		t.Fatalf("fixture sanity: doctor order-firing-current status = %v, want StatusOK (the order is inapplicable); msg = %s; stderr = %s", wantResult.Status, wantResult.Message, doctorStderr.String())
+	}
+
+	var stderr bytes.Buffer
+	snapshot := collectCityStatusSnapshotWithOrders(runtime.NewFake(), cfg, cityPath, store, &stderr)
+
+	for _, o := range snapshot.Orders {
+		if o.Name == wantResult.Name {
+			t.Fatalf("Orders contains %+v, want no %s row: gc doctor reports the order inapplicable; stderr = %s", o, wantResult.Name, stderr.String())
 		}
 	}
 }

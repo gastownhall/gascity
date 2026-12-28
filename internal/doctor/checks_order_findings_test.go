@@ -2,12 +2,16 @@ package doctor
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/orders"
@@ -202,12 +206,53 @@ func TestOrderChecksOKLevelLinesAreNeverFindings(t *testing.T) {
 
 func TestOrderChecksPayloadNilOnEarlyReturn(t *testing.T) {
 	cityPath, cfg := orderFiringTestCity(t)
-	for name, result := range map[string]*CheckResult{
+
+	// An order file that does not parse fails the order scan.
+	badOrderPath, badOrderCfg := orderFiringTestCity(t)
+	if err := os.WriteFile(filepath.Join(badOrderPath, "orders", "broken.toml"), []byte("[order\n"), 0o644); err != nil {
+		t.Fatalf("writing broken order: %v", err)
+	}
+
+	// A directory where the event log belongs fails the event read.
+	badLogPath, badLogCfg := orderFiringTestCity(t)
+	if err := os.MkdirAll(filepath.Join(badLogPath, citylayout.RuntimeRoot, "events.jsonl"), 0o755); err != nil {
+		t.Fatalf("creating unreadable event log: %v", err)
+	}
+
+	// The firing check reads the log twice; this fails only the second read.
+	noStartRead := NewOrderFiringCurrentCheck(cfg, cityPath)
+	noStartRead.readEvents = func(_ string, filter events.Filter, _ int) ([]events.Event, error) {
+		if filter.Type == events.ControllerStarted {
+			return nil, errors.New("controller start read failed")
+		}
+		return nil, nil
+	}
+
+	results := map[string]*CheckResult{
 		"firing/no config":  NewOrderFiringCurrentCheck(nil, cityPath).Run(&CheckContext{}),
 		"firing/no city":    NewOrderFiringCurrentCheck(cfg, "").Run(&CheckContext{}),
 		"outcome/no config": NewOrderOutcomeHealthyCheck(nil, cityPath).Run(&CheckContext{}),
 		"outcome/no city":   NewOrderOutcomeHealthyCheck(cfg, "").Run(&CheckContext{}),
+	}
+	// The error returns are matched by message, so a fixture that stops
+	// failing where it should cannot pass as a different early return.
+	for name, tc := range map[string]struct {
+		check   Check
+		message string
+	}{
+		"firing/scan error":       {NewOrderFiringCurrentCheck(badOrderCfg, badOrderPath), "scan orders:"},
+		"firing/read error":       {NewOrderFiringCurrentCheck(badLogCfg, badLogPath), "read order firing events:"},
+		"firing/start read error": {noStartRead, "read controller start events:"},
+		"outcome/scan error":      {NewOrderOutcomeHealthyCheck(badOrderCfg, badOrderPath), "scan orders:"},
+		"outcome/read error":      {NewOrderOutcomeHealthyCheck(badLogCfg, badLogPath), "read order outcome events:"},
 	} {
+		result := tc.check.Run(&CheckContext{})
+		if !strings.HasPrefix(result.Message, tc.message) {
+			t.Errorf("%s: Message = %q, want prefix %q", name, result.Message, tc.message)
+		}
+		results[name] = result
+	}
+	for name, result := range results {
 		if result.Payload != nil {
 			t.Errorf("%s: Payload = %#v, want nil on an early return", name, result.Payload)
 		}

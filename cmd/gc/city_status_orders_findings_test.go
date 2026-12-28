@@ -222,7 +222,8 @@ func TestGCStatusOrdersTimeoutBecomesUnmeasuredRow(t *testing.T) {
 	snapshot := collectCityStatusTextSnapshot(sp, cfg, cityPath, beads.NewMemStore(), nil, &stderr)
 	elapsed := time.Since(start)
 
-	// One budget, not two: the checks run concurrently.
+	// The budget bounds the leg. TestGCStatusOrderChecksRunConcurrently pins
+	// that the checks share one budget.
 	if elapsed > statusOrderHealthTimeout+1500*time.Millisecond {
 		t.Fatalf("collect took %s with a %s order budget", elapsed, statusOrderHealthTimeout)
 	}
@@ -243,6 +244,43 @@ func TestGCStatusOrdersTimeoutBecomesUnmeasuredRow(t *testing.T) {
 	}
 	if len(snapshot.Agents) != 1 || snapshot.Summary.TotalAgents != 1 {
 		t.Fatalf("Agents = %+v, want the agent block unchanged", snapshot.Agents)
+	}
+}
+
+// TestGCStatusOrderChecksRunConcurrently pins that the Orders leg costs one
+// budget however many checks it runs: each check returns OK only after the
+// other has started, so running them one after another reports a row.
+func TestGCStatusOrderChecksRunConcurrently(t *testing.T) {
+	old := statusOrderHealthTimeout
+	statusOrderHealthTimeout = time.Minute
+	t.Cleanup(func() { statusOrderHealthTimeout = old })
+
+	const peerWait = 10 * time.Second
+	firingStarted, outcomeStarted := make(chan struct{}), make(chan struct{})
+	rendezvous := func(name string, self, peer chan struct{}) doctor.Check {
+		return fakeStatusOrderCheck{name: name, run: func(*doctor.CheckContext) *doctor.CheckResult {
+			close(self)
+			select {
+			case <-peer:
+				return &doctor.CheckResult{Name: name, Status: doctor.StatusOK}
+			case <-time.After(peerWait):
+				return &doctor.CheckResult{Name: name, Status: doctor.StatusError, Message: "ran without its peer"}
+			}
+		}}
+	}
+	stubStatusOrderChecks(t, func() []doctor.Check {
+		return []doctor.Check{
+			rendezvous("order-firing-current", firingStarted, outcomeStarted),
+			rendezvous("order-outcome-healthy", outcomeStarted, firingStarted),
+		}
+	})
+	cityPath, cfg := cityStatusOrderTestCity(t)
+	var stderr bytes.Buffer
+
+	snapshot := collectCityStatusTextSnapshot(runtime.NewFake(), cfg, cityPath, beads.NewMemStore(), nil, &stderr)
+
+	if len(snapshot.Orders) != 0 {
+		t.Fatalf("Orders = %+v, want none: both checks were not running at once", snapshot.Orders)
 	}
 }
 
