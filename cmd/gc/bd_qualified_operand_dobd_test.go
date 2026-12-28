@@ -83,6 +83,13 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 		{"close", "demo-abc", "--reason", "//not-an-operand"},
 		{"list"},
 		{"dolt", "push", "--remote", "origin"},
+		// The pack scripts' shape: flags, then --, then ids. A stored id that
+		// looks like a flag reaches bd after -- as a literal on a read.
+		{"show", "--json", "--", "demo-abc"},
+		{"dep", "list", "--direction=up", "--type=blocks", "--json", "--", "demo-abc"},
+		{"update", "--set-metadata", "a=b -- c", "--", "demo-abc"},
+		{"show", "--json", "--", "--db=/tmp/x"},
+		{"show", "--json", "--", "-C"},
 	} {
 		t.Run("single-store/bd-1.5.0/forwarded/"+strings.Join(argv, " "), func(t *testing.T) {
 			c := newBdParityCity(t, bdParityOpts{})
@@ -128,6 +135,8 @@ func TestGcBdRefusesOtherServiceSelectorsOnEveryCity(t *testing.T) {
 			{"reopen", "//work/x"},
 			{"heartbeat", "//work/x"},
 			{"close", "--", "-x"},
+			{"update", "--set-metadata", "a=b", "--", "--db=/tmp/x"},
+			{"update", "--set-metadata", "a=b", "--", "-C/tmp/x"},
 			{"release-if-current", "//work/x", "someone"},
 			{"release-if-current", "-x", "someone"},
 			{"bdp", "--output-mode", "json", "get", "//work/x"},

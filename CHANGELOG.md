@@ -1558,9 +1558,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value of `--id`, `--of`, `--with`, `--parent` or `--blocks`, or an id of a
   write or of `release-if-current`, that starts with `//` or `-`. On a split
   city it also refuses an operand that starts with // wherever an
-  allowlisted command reads a bead id. The core pack's maintenance scripts
-  pass bead ids to `gc bd` after `--`, and `gc bd` reads no `--city` or
-  `--rig` after `--`.
+  allowlisted command reads a bead id. The core pack's scripts pass bead ids
+  to `gc bd` after `--`, so bd never reads one as a flag, and `gc bd` reads
+  no `--city` or `--rig` after `--`.
 - **API: list responses read each work store once for active beads, and
   back off a store whose read fails.** `GET /sessions`, `GET /v0/sessions`
   and `GET /agents` read each work store's in_progress work once per

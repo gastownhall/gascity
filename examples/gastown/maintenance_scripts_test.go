@@ -147,7 +147,7 @@ EOF
 	      esac
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-orphan","status":"in_progress","assignee":"project/gastown.missing"}
@@ -244,7 +244,7 @@ EOF
     fi
     ;;
   bd)
-    if [ "$2" = "show" ] && [ "$3" = "ga-bare" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-bare" ]; then
       cat <<'EOF'
 [
   {"id":"ga-bare","status":"in_progress","assignee":"backend_dev"}
@@ -386,7 +386,7 @@ EOF
     fi
     ;;
   bd)
-    if [ "$2" = "show" ] && [ "$3" = "ga-op" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-op" ]; then
       cat <<'EOF'
 [
   {"id":"ga-op","status":"in_progress","assignee":"`+assignee+`"}
@@ -548,7 +548,7 @@ EOF
 	      esac
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-orphan","status":"in_progress","assignee":"gastown.missing"}
@@ -687,7 +687,7 @@ exit 1
 	if got := strings.Count(log, "session list --json"); got != 2 {
 		t.Fatalf("session list count = %d, want 2 post-bd refresh:\n%s", got, log)
 	}
-	if strings.Contains(log, "bd update ga-live-race ") {
+	if loggedBdUpdateOf(log, "ga-live-race") {
 		t.Fatalf("live session claimed between liveness and bead list was reset:\n%s", log)
 	}
 }
@@ -792,7 +792,7 @@ exit 1
 	if got := strings.Count(log, "session list --json"); got != 4 {
 		t.Fatalf("session list count = %d, want 4 including rig post-bd refresh:\n%s", got, log)
 	}
-	if strings.Contains(log, "bd update ga-rig-live-race ") {
+	if loggedBdUpdateOf(log, "ga-rig-live-race") {
 		t.Fatalf("rig live session claimed between liveness and bead list was reset:\n%s", log)
 	}
 }
@@ -835,7 +835,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-raced-closed" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-raced-closed" ]; then
       cat <<'EOF'
 [
   {"id":"ga-raced-closed","status":"closed","assignee":"project__worker-gc-mc-wisp-raced","metadata":{"gc.outcome":"pass"}}
@@ -874,10 +874,10 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show ga-raced-closed --json") {
+	if !strings.Contains(log, "bd show --json -- ga-raced-closed\n") {
 		t.Fatalf("work bead was not revalidated before reset:\n%s", log)
 	}
-	if strings.Contains(log, "bd update ga-raced-closed ") {
+	if loggedBdUpdateOf(log, "ga-raced-closed") {
 		t.Fatalf("closed work bead was reopened by orphan-sweep:\n%s", log)
 	}
 }
@@ -920,7 +920,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-raced-after-show" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-raced-after-show" ]; then
       cat <<'EOF'
 [
   {"id":"ga-raced-after-show","status":"in_progress","assignee":"project__worker-gc-mc-wisp-raced","metadata":{}}
@@ -928,7 +928,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "mc-wisp-raced" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "mc-wisp-raced" ]; then
       cat <<'EOF'
 [
   {"id":"mc-wisp-raced","status":"closed","issue_type":"session","metadata":{"state":"closed"}}
@@ -971,13 +971,13 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show ga-raced-after-show --json") {
+	if !strings.Contains(log, "bd show --json -- ga-raced-after-show\n") {
 		t.Fatalf("work bead was not revalidated before reset:\n%s", log)
 	}
 	if !strings.Contains(log, "bd release-if-current ga-raced-after-show project__worker-gc-mc-wisp-raced") {
 		t.Fatalf("work bead reset did not use conditional helper:\n%s", log)
 	}
-	if strings.Contains(log, "bd update ga-raced-after-show ") {
+	if loggedBdUpdateOf(log, "ga-raced-after-show") {
 		t.Fatalf("stale bead was reset with unconditional update:\n%s", log)
 	}
 }
@@ -1020,7 +1020,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-session-lag" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-session-lag" ]; then
       cat <<'EOF'
 [
   {"id":"ga-session-lag","status":"in_progress","assignee":"project__worker-gc-mc-wisp-live123","metadata":{"gc.session_name":"project__worker-gc-mc-wisp-live123"}}
@@ -1028,7 +1028,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "mc-wisp-live123" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "mc-wisp-live123" ]; then
       cat <<'EOF'
 [
   {"id":"mc-wisp-live123","status":"open","issue_type":"session","metadata":{"state":"start-pending","session_name":"project__worker-gc-mc-wisp-live123"}}
@@ -1068,14 +1068,14 @@ exit 1
 	}
 	log := string(logData)
 	for _, want := range []string{
-		"bd show ga-session-lag --json",
-		"bd show mc-wisp-live123 --json",
+		"bd show --json -- ga-session-lag\n",
+		"bd show --json -- mc-wisp-live123\n",
 	} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("missing required gc call %q:\n%s", want, log)
 		}
 	}
-	if strings.Contains(log, "bd update ga-session-lag ") {
+	if loggedBdUpdateOf(log, "ga-session-lag") {
 		t.Fatalf("session-list lag caused live assigned work to reset:\n%s", log)
 	}
 }
@@ -1118,7 +1118,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-session-probe-error" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-session-probe-error" ]; then
       cat <<'EOF'
 [
   {"id":"ga-session-probe-error","status":"in_progress","assignee":"project__worker-gc-mc-wisp-live123","metadata":{"gc.session_name":"project__worker-gc-mc-wisp-live123"}}
@@ -1126,7 +1126,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "mc-wisp-live123" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "mc-wisp-live123" ]; then
       printf 'transient read failure\n' >&2
       exit 2
     fi
@@ -1162,7 +1162,7 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show mc-wisp-live123 --json") {
+	if !strings.Contains(log, "bd show --json -- mc-wisp-live123\n") {
 		t.Fatalf("session bead candidate was not probed:\n%s", log)
 	}
 	if strings.Contains(log, "bd release-if-current ga-session-probe-error ") {
@@ -1260,7 +1260,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"in_progress","assignee":%q}
@@ -1303,7 +1303,7 @@ exit 1
 				t.Fatalf("ReadFile(gc log): %v", err)
 			}
 			log := string(logData)
-			if !strings.Contains(log, "bd show "+tt.assignee+" --json") {
+			if !strings.Contains(log, "bd show --json -- "+tt.assignee+"\n") {
 				t.Fatalf("session-name self-probe was never attempted:\n%s", log)
 			}
 			if strings.Contains(log, "bd release-if-current "+tt.workID+" ") {
@@ -1373,7 +1373,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"in_progress","assignee":%q}
@@ -1381,7 +1381,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"open","issue_type":"session","metadata":{"state":"active","session_name":%q}}
@@ -1421,14 +1421,14 @@ exit 1
 			}
 			log := string(logData)
 			for _, want := range []string{
-				"bd show " + tt.workID + " --json",
-				"bd show " + tt.sessionID + " --json",
+				"bd show --json -- " + tt.workID + "\n",
+				"bd show --json -- " + tt.sessionID + "\n",
 			} {
 				if !strings.Contains(log, want) {
 					t.Fatalf("missing required gc call %q:\n%s", want, log)
 				}
 			}
-			if strings.Contains(log, "bd update "+tt.workID+" ") {
+			if loggedBdUpdateOf(log, tt.workID) {
 				t.Fatalf("session-list lag caused live assigned work to reset:\n%s", log)
 			}
 		})
@@ -1498,7 +1498,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-rig-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-rig-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-rig-orphan","status":"in_progress","assignee":"missing-rig-session"}
@@ -1506,7 +1506,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-rig-closed-default-filtered" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-rig-closed-default-filtered" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-rig-closed-default-filtered","status":"in_progress","assignee":"project__worker-gc-closed"}
@@ -1627,7 +1627,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-closed-session" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-closed-session" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-closed-session","status":"in_progress","assignee":"vgc-closed"}
@@ -1635,7 +1635,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-missing-session" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-missing-session" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-missing-session","status":"in_progress","assignee":"missing-session"}
@@ -1754,7 +1754,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-hq-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-hq-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-hq-orphan","status":"in_progress","assignee":"missing-hq-session"}
@@ -1762,7 +1762,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-healthy-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-healthy-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-healthy-orphan","status":"in_progress","assignee":"missing-healthy-session"}
@@ -1980,7 +1980,7 @@ func TestOrphanSweepPreservesProtectedInProgressEphemeralMoleculeWisp(t *testing
 				"rig list --json",
 				"bd list --rig project-alpha --status=in_progress --json --limit=0",
 				"config explain",
-				"bd show " + tt.orphanID + " --json",
+				"bd show --json -- " + tt.orphanID,
 				orphanUpdate,
 			} {
 				if countExactLine(lines, want) == 0 {
@@ -2102,18 +2102,27 @@ case "$*" in
     exit 0
     ;;
 esac
-if [ "$*" = "bd show $ORPHAN_SWEEP_ORPHAN_ID --json" ]; then
+if [ "$*" = "bd show --json -- $ORPHAN_SWEEP_ORPHAN_ID" ]; then
   printf '[{"id":"%s","status":"in_progress","assignee":"%s","metadata":{}}]\n' "$ORPHAN_SWEEP_ORPHAN_ID" "$ORPHAN_SWEEP_ORPHAN_ASSIGNEE"
   exit 0
 fi
-if [ "$*" = "bd show $ORPHAN_SWEEP_ORPHAN_ASSIGNEE --json" ]; then
+if [ "$*" = "bd show --json -- $ORPHAN_SWEEP_ORPHAN_ASSIGNEE" ]; then
   exit 1
 fi
-case "$*" in
-  "bd update $ORPHAN_SWEEP_ORPHAN_ID --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched"|"bd update $ORPHAN_SWEEP_ORPHAN_ID --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched --rig "*)
+# The metadata value holds " -- " itself, so match by argument, not on "$*":
+# the value is one argument, any --rig pair follows it, and the id is the one
+# argument after a whole "--".
+if [ "$1" = "bd" ] && [ "$2" = "update" ] && [ "$3" = "--set-metadata" ] &&
+  [ "$4" = "gc.orphan_sweep_reason=orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched" ]; then
+  update_tail_rig=''
+  if [ "$5" = "--rig" ] && [ $# -eq 8 ]; then update_tail_rig=1; fi
+  if [ -n "$update_tail_rig" ] && [ "$7" = "--" ] && [ "$8" = "$ORPHAN_SWEEP_ORPHAN_ID" ]; then
     exit 0
-    ;;
-esac
+  fi
+  if [ $# -eq 6 ] && [ "$5" = "--" ] && [ "$6" = "$ORPHAN_SWEEP_ORPHAN_ID" ]; then
+    exit 0
+  fi
+fi
 case "$*" in
   "mail send human "*) exit 0 ;;
 esac
@@ -2282,6 +2291,18 @@ func nonEmptyLogLines(log string) []string {
 	return strings.Split(log, "\n")
 }
 
+// loggedBdUpdateOf reports whether the gc call log records a `bd update` of
+// id. Every flag, a --rig pair included, comes before `--`, and the id is the
+// one argument after it, so the id ends the logged line.
+func loggedBdUpdateOf(log, id string) bool {
+	for _, line := range nonEmptyLogLines(log) {
+		if strings.Contains(line, "bd update ") && strings.HasSuffix(line, " -- "+id) {
+			return true
+		}
+	}
+	return false
+}
+
 func countExactLine(lines []string, want string) int {
 	count := 0
 	for _, line := range lines {
@@ -2360,7 +2381,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-hq-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-hq-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-hq-orphan","status":"in_progress","assignee":"missing-hq-session"}
@@ -2368,7 +2389,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-healthy-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-healthy-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-healthy-orphan","status":"in_progress","assignee":"missing-healthy-session"}
@@ -2468,7 +2489,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-pool-seat-orphan" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-pool-seat-orphan" ]; then
       cat <<'EOF'
 [
   {"id":"ga-pool-seat-orphan","status":"in_progress","assignee":"deployer-pool-3","metadata":{"gc.session_name":"beads--deployer-pool"}}
@@ -2476,7 +2497,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "beads--deployer-pool" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "beads--deployer-pool" ]; then
       cat <<'EOF'
 [
   {"id":"beads--deployer-pool","status":"open","issue_type":"session","metadata":{"state":"active","session_name":"beads--deployer-pool"}}
@@ -2516,7 +2537,7 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show beads--deployer-pool --json") {
+	if !strings.Contains(log, "bd show --json -- beads--deployer-pool\n") {
 		t.Fatalf("gc.session_name metadata candidate was never probed:\n%s", log)
 	}
 	if strings.Contains(log, "bd release-if-current ga-pool-seat-orphan ") {
@@ -2569,7 +2590,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-unresolvable-orphan" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-unresolvable-orphan" ]; then
       cat <<'EOF'
 [
   {"id":"ga-unresolvable-orphan","status":"in_progress","assignee":"rig--polecat"}
@@ -2729,7 +2750,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"in_progress","assignee":%q}
@@ -2769,7 +2790,7 @@ exit 1
 				t.Fatalf("ReadFile(gc log): %v", err)
 			}
 			log := string(logData)
-			if !strings.Contains(log, "bd show "+tt.assignee+" --json") {
+			if !strings.Contains(log, "bd show --json -- "+tt.assignee+"\n") {
 				t.Fatalf("session-name self-probe was never attempted:\n%s", log)
 			}
 			released := strings.Contains(log, "bd release-if-current "+tt.workID+" ")
@@ -2841,7 +2862,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-genuinely-dead" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-genuinely-dead" ]; then
       cat <<'EOF'
 [
   {"id":"ga-genuinely-dead","status":"in_progress","assignee":"gastown.longgone"}
@@ -2887,7 +2908,7 @@ exit 1
 	if !strings.Contains(log, "bd release-if-current ga-genuinely-dead gastown.longgone") {
 		t.Fatalf("dead-assigned bead was not reset:\n%s", log)
 	}
-	wantStamp := "bd update ga-genuinely-dead --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gastown.longgone -- no live session matched"
+	wantStamp := "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gastown.longgone -- no live session matched -- ga-genuinely-dead"
 	if got := countExactLine(nonEmptyLogLines(log), wantStamp); got != 1 {
 		t.Fatalf("cause stamp count = %d, want 1 (%q):\n%s", got, wantStamp, log)
 	}
@@ -6675,7 +6696,13 @@ func TestSpawnStormDetectPersistsNewLedgerCounts(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -6732,6 +6759,12 @@ func TestSpawnStormDetectPersistsCountWhenTitleLookupFails(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
     printf 'temporary backend failure\n' >&2
     exit 1
     ;;
@@ -6791,7 +6824,13 @@ func TestSpawnStormDetectFailsOnMalformedOpenBeadJSON(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -6839,16 +6878,22 @@ func TestSpawnStormDetectPrunesClosedAndDeletedLedgerEntries(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
     # gc writes diagnostics to stderr on a read (scope disclosure, doctor
     # warnings). The prune loop must not fold them into the JSON it parses,
     # or every bead reads as "unknown" and nothing is ever pruned.
     printf 'gc bd: answering from the city store\n' >&2
-    case "$2" in
+    case "$id" in
       ga-closed)
         printf '[{"id":"ga-closed","status":"closed","title":"Closed bead"}]\n'
         ;;
       ga-open|ga-loop)
-        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$id"
         ;;
       ga-deleted)
         printf 'issue not found\n' >&2
@@ -6911,7 +6956,13 @@ func TestSpawnStormDetectPreservesLedgerOnTransientShowFailure(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    case "$2" in
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    case "$id" in
       ga-transient)
         printf '{"error":"temporary backend failure"}\n'
         exit 1
@@ -6971,7 +7022,13 @@ func TestSpawnStormDetectRollsBackLedgerWhenAlertUndeliverable(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7063,7 +7120,13 @@ func TestSpawnStormDetectAlertsOnceAtThresholdCrossing(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7121,7 +7184,13 @@ func TestSpawnStormDetectIgnoresEmptyRejectionReason(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7180,7 +7249,13 @@ func TestSpawnStormDetectListsOnlyUnassignedBeads(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7245,7 +7320,13 @@ case "$1" in
     printf '[]\n'
     ;;
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7331,7 +7412,13 @@ case "$1" in
     printf '[{"id":"ga-loop","status":"open","metadata":{"recovered":"true"}}]\n'
     ;;
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7432,16 +7519,22 @@ func TestSpawnStormDetectLeavesSuspendedRigBeadsUnread(t *testing.T) {
 			writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    case "$2" in
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    case "$id" in
       "$SPAWN_STORM_COLD")
         printf 'issue not found\n' >&2
         exit 1
         ;;
       "$SPAWN_STORM_CLOSED")
-        printf '[{"id":"%s","status":"closed","title":"Closed bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"closed","title":"Closed bead"}]\n' "$id"
         ;;
       *)
-        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$id"
         ;;
     esac
     ;;
@@ -7479,10 +7572,10 @@ exit 0
 			if err != nil {
 				t.Fatalf("ReadFile(gc log): %v", err)
 			}
-			if strings.Contains(string(gcData), "show "+tc.cold+" ") {
+			if strings.Contains(string(gcData), "show --json -- "+tc.cold+"\n") {
 				t.Fatalf("read %s, a bead of a suspended rig\ngc log:\n%s", tc.cold, gcData)
 			}
-			if strings.Contains(string(gcData), "show ga-loop ") {
+			if strings.Contains(string(gcData), "show --json -- ga-loop\n") {
 				t.Fatalf("read ga-loop, which this sweep found in the pool\ngc log:\n%s", gcData)
 			}
 		})
@@ -7535,7 +7628,13 @@ func TestSpawnStormDetectLeavesTheLedgerUnprunedWhenTheRigListFails(t *testing.T
 			writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    case "$2" in
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    case "$id" in
       cold-abc)
         printf 'issue not found\n' >&2
         exit 1
@@ -7544,7 +7643,7 @@ case "$1" in
         printf '[{"id":"ga-closed","status":"closed","title":"Closed bead"}]\n'
         ;;
       *)
-        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$id"
         ;;
     esac
     ;;
@@ -7619,7 +7718,13 @@ func TestSpawnStormDetectReadsOnlyClaimableBeads(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7703,7 +7808,13 @@ func TestSpawnStormDetectCountsComebacksNotSweeps(t *testing.T) {
 			writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7777,7 +7888,13 @@ func newSpawnStormFixture(t *testing.T) *spawnStormFixture {
 	writeExecutable(t, filepath.Join(fx.binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"%s","title":"Looping bead"}]\n' "$2" "$(cat "$SPAWN_STORM_STATUS")"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"%s","title":"Looping bead"}]\n' "$id" "$(cat "$SPAWN_STORM_STATUS")"
     ;;
 esac
 exit 0
@@ -13838,7 +13955,7 @@ func TestPruneBranchesNoOpWhenNoGcBranches(t *testing.T) {
 
 // crossRigDepsEnv installs a `bd` stub that handles three subcommand shapes:
 //   - `bd query 'status=closed AND closed>"..."' --json --limit 0` → returns closedJSON
-//   - `bd dep list <id> --direction=up --type=blocks --json` → returns depsJSON
+//   - `bd dep list --direction=up --type=blocks --json -- <id>` → returns depsJSON
 //   - `bd dep remove ...` and `bd dep add ...` → appended to BD_LOG
 //
 // BD_LOG is pre-created empty so skip-path tests can still read it.
@@ -13876,7 +13993,7 @@ EOF
     case "$2" in
       list)
         case "$*" in
-          *"--direction=up"*"--type=blocks"*"--json"*)
+          *"--direction=up"*"--type=blocks"*"--json -- "*)
             cat <<'EOF'
 %s
 EOF
@@ -13927,10 +14044,10 @@ func TestCrossRigDepsConvertsExternalBlocksToRelated(t *testing.T) {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	s := string(log)
-	if !strings.Contains(s, "dep remove external:other-rig:rig-dep-1 external:ga-blocker") {
+	if !strings.Contains(s, "dep remove -- external:other-rig:rig-dep-1 external:ga-blocker") {
 		t.Fatalf("missing `bd dep remove` for external dep; bd log:\n%s", s)
 	}
-	if !strings.Contains(s, "dep add external:other-rig:rig-dep-1 external:ga-blocker --type=related") {
+	if !strings.Contains(s, "dep add --type=related -- external:other-rig:rig-dep-1 external:ga-blocker") {
 		t.Fatalf("missing `bd dep add ... --type=related` for external dep; bd log:\n%s", s)
 	}
 }
@@ -14063,7 +14180,14 @@ JSON
     exit 0
     ;;
   dep)
-    case "$2 $3" in
+    # The id is the one argument after a whole "--".
+    dep_id=''
+    dep_seen=''
+    for a; do
+      if [ -n "$dep_seen" ]; then dep_id="$a"; break; fi
+      [ "$a" = "--" ] && dep_seen=1
+    done
+    case "$2 $dep_id" in
       "list ga-closed-1")
         cat <<'JSON'
 %s
@@ -14112,9 +14236,9 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	for _, want := range []string{
-		"dep list ga-closed-1",
-		"dep list ga-closed-2",
-		"dep list ga-closed-internal",
+		"dep list --direction=up --type=blocks --json -- ga-closed-1\n",
+		"dep list --direction=up --type=blocks --json -- ga-closed-2\n",
+		"dep list --direction=up --type=blocks --json -- ga-closed-internal\n",
 	} {
 		if !strings.Contains(string(logData), want) {
 			t.Fatalf("bd dep list call %q not observed:\n%s", want, logData)
@@ -14188,9 +14312,16 @@ fi
 // exits 0. `bd show` fails for every id listed in ORPHAN_SWEEP_SHOW_FAIL_IDS,
 // listed work beads included, and `bd release-if-current` prints
 // ORPHAN_SWEEP_RELEASE_OUTPUT (default "released") and exits
-// ORPHAN_SWEEP_RELEASE_EXIT (default 0).
+// ORPHAN_SWEEP_RELEASE_EXIT (default 0). When ORPHAN_SWEEP_ARGV_LOG names a
+// file, each call's argv is also appended to it one argument per line
+// ("arg <value>"; a multi-line value runs on over the following lines), closed
+// by an "end" line, so a test can read argument boundaries the space-joined
+// GC_CALL_LOG line loses.
 const orphanSweepSharedRigFakeGC = `#!/bin/sh
 printf '%s\n' "$*" >> "$GC_CALL_LOG"
+if [ -n "${ORPHAN_SWEEP_ARGV_LOG:-}" ]; then
+  { for a; do printf 'arg %s\n' "$a"; done; printf 'end\n'; } >> "$ORPHAN_SWEEP_ARGV_LOG"
+fi
 if [ "$1" = "agent" ] && [ -n "${ORPHAN_SWEEP_GATE_ABSENT:-}" ]; then
   echo "gc agent: unknown subcommand \"$2\"" >&2
   exit 1
@@ -14238,11 +14369,11 @@ EOF
       fi
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$4" = "--json" ]; then
-      if [ -n "${ORPHAN_SWEEP_SHOW_FAIL_IDS:-}" ] && printf '%s\n' "$ORPHAN_SWEEP_SHOW_FAIL_IDS" | grep -Fxq -- "$3"; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ $# -eq 5 ]; then
+      if [ -n "${ORPHAN_SWEEP_SHOW_FAIL_IDS:-}" ] && printf '%s\n' "$ORPHAN_SWEEP_SHOW_FAIL_IDS" | grep -Fxq -- "$5"; then
         exit 1
       fi
-      row=$(printf '%s\n%s\n%s\n%s\n' "${ORPHAN_SWEEP_HQ_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SHARED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_FEDERATED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SESSION_BEADS_JSON:-[]}" | jq -c --arg id "$3" '.[] | select(.id == $id)' | head -n 1)
+      row=$(printf '%s\n%s\n%s\n%s\n' "${ORPHAN_SWEEP_HQ_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SHARED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_FEDERATED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SESSION_BEADS_JSON:-[]}" | jq -c --arg id "$5" '.[] | select(.id == $id)' | head -n 1)
       if [ -n "$row" ]; then
         printf '[%s]\n' "$row"
         exit 0
@@ -14254,11 +14385,18 @@ EOF
       exit "${ORPHAN_SWEEP_RELEASE_EXIT:-0}"
     fi
     if [ "$2" = "update" ]; then
-      if [ -n "${ORPHAN_SWEEP_CLASS_OWNED_IDS:-}" ] && echo "$ORPHAN_SWEEP_CLASS_OWNED_IDS" | grep -Fxq -- "$3"; then
+      # The id is the one argument after a whole "--".
+      update_id=''
+      update_seen=''
+      for arg; do
+        if [ -n "$update_seen" ]; then update_id="$arg"; break; fi
+        [ "$arg" = "--" ] && update_seen=1
+      done
+      if [ -n "${ORPHAN_SWEEP_CLASS_OWNED_IDS:-}" ] && echo "$ORPHAN_SWEEP_CLASS_OWNED_IDS" | grep -Fxq -- "$update_id"; then
         for arg; do
           case "$arg" in
             --notes | --notes=* | --append-notes | --append-notes=*)
-              echo "gc bd: $3 is owned by binding infra, and gc bd update is not served in process (${arg%%=*} has no representation in the class store contract); refusing rather than running it against the work store, which does not hold the authoritative copy" >&2
+              echo "gc bd: $update_id is owned by binding infra, and gc bd update is not served in process (${arg%%=*} has no representation in the class store contract); refusing rather than running it against the work store, which does not hold the authoritative copy" >&2
               exit 1
               ;;
           esac
@@ -14392,7 +14530,7 @@ func TestOrphanSweepKeepsForeignClaimsOnSharedRigAndReleasesDeadLocal(t *testing
 	// Like the Go sweep, the gate runs before revalidation and liveness
 	// probes, so a protected claim costs no per-bead reads.
 	for _, f := range foreign {
-		if strings.Contains(log, "bd show "+f.beadID+" --json") {
+		if strings.Contains(log, "bd show --json -- "+f.beadID+"\n") {
 			t.Errorf("protected claim %s was revalidated/probed before the gate\n%s", f.beadID, orphanSweepFailureContext(out, gcLog))
 		}
 	}
@@ -14633,7 +14771,7 @@ func TestOrphanSweepJudgesAClaimBothReadersReturnOnce(t *testing.T) {
 	if got := countExactLine(lines, "bd release-if-current hq-local-dead gc-d34d2"); got != 1 {
 		t.Fatalf("release-if-current count = %d, want 1\n%s", got, run.context())
 	}
-	if got := countExactLine(lines, "bd show hq-local-dead --json"); got != 1 {
+	if got := countExactLine(lines, "bd show --json -- hq-local-dead"); got != 1 {
 		t.Fatalf("revalidation count = %d, want 1\n%s", got, run.context())
 	}
 }
@@ -14707,9 +14845,102 @@ func TestOrphanSweepRecordsTheResetCauseOnAClassOwnedStep(t *testing.T) {
 	if strings.Contains(run.out, "failed to record") {
 		t.Fatalf("the reset cause was not recorded on the class-owned step:\n%s", run.context())
 	}
-	want := "bd update gcg-1027 --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-d34d3 -- no live session matched"
+	want := "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-d34d3 -- no live session matched -- gcg-1027"
 	if got := countExactLine(nonEmptyLogLines(run.log), want); got != 1 {
 		t.Fatalf("cause stamp count = %d, want 1 (%q)\n%s", got, want, run.context())
+	}
+}
+
+// readOrphanSweepArgvLog reads the ORPHAN_SWEEP_ARGV_LOG the shared-rig fake
+// gc writes: one argv per call, in call order.
+func readOrphanSweepArgvLog(t *testing.T, path string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(argv log): %v", err)
+	}
+	var calls [][]string
+	argv := []string{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line == "end" {
+			calls = append(calls, argv)
+			argv = []string{}
+			continue
+		}
+		value, ok := strings.CutPrefix(line, "arg ")
+		if !ok {
+			// A multi-line argument (a mail body) continues the last one.
+			if len(argv) == 0 {
+				t.Fatalf("argv log line %q continues no argument", line)
+			}
+			argv[len(argv)-1] += "\n" + line
+			continue
+		}
+		argv = append(argv, value)
+	}
+	return calls
+}
+
+// TestOrphanSweepPassesStoredIDsAfterDoubleDash: ids are passed after `--` so
+// bd never reads one as a flag. A bead id comes from the store and can be any
+// text, including text shaped like a bd flag. The sweep's revalidation read
+// (`bd show`) and its reset-cause stamp (`bd update`) put every flag, a --rig
+// pair included, before `--`, and the stored id after it as one literal
+// argument.
+func TestOrphanSweepPassesStoredIDsAfterDoubleDash(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"long flag with a path value", "--db=/tmp/x"},
+		{"short flag joined to a path", "-C/tmp/x"},
+		{"bare short flag", "-C"},
+		{"bare long flag", "--global"},
+		{"long scope flag with a value", "--scope=x"},
+		{"long remote flag with a value", "--remote=x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argvLog := filepath.Join(t.TempDir(), "argv.log")
+			run := runOrphanSweepGateFixture(t,
+				[]orphanSweepGateRow{inProgress(tc.id, "gc-d34d2")},
+				nil,
+				[]orphanSweepGateRow{{ID: "gc-d34d2", Status: "closed", IssueType: "session"}},
+				nil,
+				map[string]string{"ORPHAN_SWEEP_ARGV_LOG": argvLog})
+			if run.err != nil {
+				t.Fatalf("orphan-sweep failed: %v\n%s", run.err, run.context())
+			}
+			if !run.released(tc.id) {
+				t.Fatalf("dead local claim on %q was not released, so the stamp was never written\n%s", tc.id, run.context())
+			}
+			seen := map[string]int{}
+			for _, argv := range readOrphanSweepArgvLog(t, argvLog) {
+				if len(argv) >= 2 && argv[0] == "--rig" {
+					argv = argv[2:]
+				}
+				if len(argv) < 2 || argv[0] != "bd" || (argv[1] != "show" && argv[1] != "update") {
+					continue
+				}
+				dashes := slices.Index(argv, "--")
+				for i, arg := range argv {
+					if arg == tc.id && (dashes < 0 || i < dashes) {
+						t.Errorf("stored id %q reached gc before `--` (argument %d) in %q", tc.id, i, argv)
+					}
+				}
+				if dashes >= 0 && slices.Contains(argv[dashes+1:], tc.id) {
+					if !slices.Equal(argv[dashes+1:], []string{tc.id}) {
+						t.Errorf("stored id %q is not the one argument after `--` in %q", tc.id, argv)
+					}
+					seen[argv[1]]++
+				}
+			}
+			if seen["show"] == 0 {
+				t.Errorf("no `bd show` read %q after `--`\n%s", tc.id, run.context())
+			}
+			if seen["update"] != 1 {
+				t.Errorf("`bd update` of %q after `--` ran %d times, want 1\n%s", tc.id, seen["update"], run.context())
+			}
+		})
 	}
 }
 
@@ -14743,7 +14974,7 @@ func TestOrphanSweepProtectsEveryUnvouchedClaimWhenTheGateCannotAnswer(t *testin
 				if run.released(bead) {
 					t.Fatalf("%s was released while the gate could not answer\n%s", bead, run.context())
 				}
-				if strings.Contains(run.log, "bd show "+bead+" --json") {
+				if strings.Contains(run.log, "bd show --json -- "+bead+"\n") {
 					t.Fatalf("%s was probed while the gate could not answer\n%s", bead, run.context())
 				}
 			}
@@ -14962,7 +15193,7 @@ func TestOrphanSweepProtectsUngatedClaimsWhenTheGateBudgetIsExhausted(t *testing
 		if run.released(bead) {
 			t.Fatalf("%s was released without a gate answer\n%s", bead, run.context())
 		}
-		if strings.Contains(run.log, "bd show "+bead+" --json") {
+		if strings.Contains(run.log, "bd show --json -- "+bead+"\n") {
 			t.Fatalf("%s was probed without a gate answer\n%s", bead, run.context())
 		}
 	}
@@ -15078,7 +15309,7 @@ func TestOrphanSweepAbandonsAGateAskThatOutlivesTheBudget(t *testing.T) {
 			if run.released("sh-local-dead") {
 				t.Fatalf("claim released on an ask abandoned at the budget\n%s", run.context())
 			}
-			if strings.Contains(run.log, "bd show sh-local-dead --json") {
+			if strings.Contains(run.log, "bd show --json -- sh-local-dead\n") {
 				t.Fatalf("claim probed without a gate answer\n%s", run.context())
 			}
 			if want := `"` + deadLocal + `" (1: sh-local-dead)`; !strings.Contains(run.out, want) {
@@ -15242,7 +15473,7 @@ func TestOrphanSweepReleasesHookClaimOfClosedPoolSession(t *testing.T) {
 			if strings.Contains(run.out, "unverifiable") {
 				t.Fatalf("hook claim counted as unverifiable:\n%s", run.context())
 			}
-			if strings.Contains(run.log, "bd show "+sessionName+" --json") {
+			if strings.Contains(run.log, "bd show --json -- "+sessionName+"\n") {
 				t.Fatalf("stamped runtime name %q was probed as a bead id\n%s", sessionName, run.context())
 			}
 			if !tc.wantReleased {
@@ -15279,7 +15510,7 @@ func TestOrphanSweepKeepsUnresolvableStampedSessionNameUnverifiable(t *testing.T
 	if run.err != nil {
 		t.Fatalf("orphan-sweep failed: %v\n%s", run.err, run.context())
 	}
-	if !strings.Contains(run.log, "bd show "+stampedName+" --json") {
+	if !strings.Contains(run.log, "bd show --json -- "+stampedName+"\n") {
 		t.Fatalf("unresolvable stamped name %q was never probed\n%s", stampedName, run.context())
 	}
 	if run.released("ga-hook-named") {
@@ -15638,7 +15869,7 @@ func TestOrphanSweepReleasesARigClaimInItsRig(t *testing.T) {
 	if got := countExactLine(lines, "bd release-if-current sh-dead gc-session-d34d2 --rig shared"); got != 1 {
 		t.Fatalf("rig release with --rig shared count = %d, want 1\n%s", got, run.context())
 	}
-	if got := countExactLine(lines, "bd update sh-dead --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-session-d34d2 -- no live session matched --rig shared"); got != 1 {
+	if got := countExactLine(lines, "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-session-d34d2 -- no live session matched --rig shared -- sh-dead"); got != 1 {
 		t.Fatalf("rig reset cause with --rig shared count = %d, want 1\n%s", got, run.context())
 	}
 	if got := countExactLine(lines, "bd release-if-current hq-dead gc-d34d3"); got != 1 {

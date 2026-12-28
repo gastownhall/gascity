@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -382,5 +383,43 @@ func TestExtractBdScopeFlagsStopsAtDoubleDash(t *testing.T) {
 	want := []string{"close", "--reason", "r", "--json", "--", "gc-1", "--city=/other", "--rig=be", "--rig", "x"}
 	if strings.Join(rest, " ") != strings.Join(want, " ") {
 		t.Errorf("rest = %q, want %q", rest, want)
+	}
+}
+
+// TestStoredIDsAfterDoubleDashStayLiteralInEveryPinnedBd resolves the argv
+// shapes gc's pack scripts use (flags, then --, then ids) against every
+// pinned inventory: each id is a positional, however it is spelled, and no
+// root flag is set, because ids are passed after -- so bd never reads one as
+// a flag.
+func TestStoredIDsAfterDoubleDashStayLiteralInEveryPinnedBd(t *testing.T) {
+	stored := []string{"--db=/tmp/x", "-C/tmp/x", "-C", "--global", "--scope=x", "--remote=x", "-R", "gc-1"}
+	for _, inv := range bdflags.Inventories() {
+		for _, id := range stored {
+			for _, tc := range []struct {
+				argv []string
+				ids  []string
+			}{
+				{[]string{"show", "--json", "--", id}, []string{id}},
+				{[]string{"update", "--set-metadata", "k=v -- x", "--", id}, []string{id}},
+				{[]string{"close", "--force", "--reason", "r", "--json", "--", id, "gc-2"}, []string{id, "gc-2"}},
+				{[]string{"dep", "list", "--direction=up", "--type=blocks", "--json", "--", id}, []string{id}},
+				{[]string{"dep", "remove", "--", "external:dep-1", id}, []string{"external:dep-1", id}},
+				{[]string{"dep", "add", "--type=related", "--", "external:dep-1", id}, []string{"external:dep-1", id}},
+			} {
+				res, err := inv.Resolve(tc.argv)
+				if err != nil {
+					t.Errorf("%s: %q: %v", inv.Name, tc.argv, err)
+					continue
+				}
+				if !slices.Equal(res.Positionals, tc.ids) {
+					t.Errorf("%s: %q: positionals = %q, want %q", inv.Name, tc.argv, res.Positionals, tc.ids)
+				}
+				for _, root := range []string{"--db", "--directory", "--global", "--scope", "--remote", "--database"} {
+					if _, set := res.Flags[root]; set {
+						t.Errorf("%s: %q set %s", inv.Name, tc.argv, root)
+					}
+				}
+			}
+		}
 	}
 }
