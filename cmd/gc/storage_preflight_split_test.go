@@ -1087,7 +1087,7 @@ func TestSplitBdVouchStatus(t *testing.T) {
 	}
 	inv := bdflags.Inventories()[0].Name
 	set := bdflags.InventorySetFingerprint()
-	vouch, _ := json.Marshal(bdVouchFile{Vouches: []bdVouch{{BinaryPath: id.Path, SHA256: sum, Inventory: inv, InventorySet: set}}})
+	vouch, _ := json.Marshal(bdVouchFile{Vouches: []bdVouch{{BinaryPath: id.Path, SHA256: sum, Inventory: inv, InventorySet: set, Policy: bdTrustPolicy(bdflags.Inventories()[0])}}})
 	if err := os.WriteFile(bdVouchPath(city), vouch, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1107,7 +1107,11 @@ func TestSplitBdVouchStatus(t *testing.T) {
 		// N11: a verdict judged against another inventory set says nothing.
 		{inv, "another-set", false, "not checked"},
 	} {
-		saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: tc.set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: bdTrustVerdict{Inventory: tc.inventory, Diffs: []string{"a diff"}}}}})
+		v := newBdRefusedVerdict(sum, []string{"a diff"})
+		if tc.inventory != "" {
+			v = newBdExactVerdict(sum, bdflags.InventoryByName(tc.inventory))
+		}
+		saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: tc.set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: v}}})
 		if got, ok := splitBdVouchStatus(city); ok != tc.ok || !strings.Contains(got, tc.want) {
 			t.Errorf("cached %q: %q, %t", tc.inventory, got, ok)
 		}

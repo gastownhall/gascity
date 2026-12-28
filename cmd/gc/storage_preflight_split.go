@@ -590,7 +590,7 @@ func splitBdVouchStatus(cityPath string) (string, bool) {
 	}
 	set := bdflags.InventorySetFingerprint()
 	for _, e := range loadBdTrustCache(cityPath).Entries {
-		if e.bdBinaryID != id || e.InventorySet != set || e.WalkError != "" || !e.usable() {
+		if !bdTrustCacheEntrySame(e, id, set) || e.WalkError != "" {
 			continue
 		}
 		if inv := bdflags.InventoryByName(e.Inventory); e.Inventory != "" && inv != nil {

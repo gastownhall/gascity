@@ -37,6 +37,18 @@ type HelpView struct {
 	Subcommands []string `json:"subcommands,omitempty"`
 	Flags       string   `json:"flags,omitempty"`
 	GlobalFlags string   `json:"global_flags,omitempty"`
+	// Usage is every Usage section's lines, trimmed, one slice per section
+	// ("bd close [id...] [flags]"; "bd mol [command]"): the command that
+	// answered, as bd's router names it. It is identity evidence
+	// (CheckIdentity), not tree structure: it is left out of Fingerprint
+	// and of the exact comparison, because the inventory does not record a
+	// command's Use text, so gc cannot render the args part ("[id...]") of a
+	// pinned usage line.
+	Usage [][]string `json:"-"`
+	// Name is the first name on the Aliases line: the answering command's
+	// own name (cobra's NameAndAliases), "" when the help lists no aliases.
+	// Identity evidence too, out of the fingerprint and the comparison.
+	Name string `json:"-"`
 }
 
 // HelpTree is a bd binary's visible command tree, by command path ("" is
@@ -96,6 +108,7 @@ func (inv *Inventory) HelpTree() HelpTree {
 		if len(v.Aliases) == 0 {
 			v.Aliases = nil
 		}
+		v.Usage = [][]string{usageLines(c)}
 		tree[p] = v
 		for _, sub := range subs {
 			walk(sub)
@@ -104,6 +117,20 @@ func (inv *Inventory) HelpTree() HelpTree {
 	walk(root)
 	helpTreeOnce.Store(inv, tree)
 	return tree
+}
+
+// usageLines is what cobra's default usage template prints under Usage:
+// the use line when the command is runnable, and "<path> [command]" when it
+// has available subcommands.
+func usageLines(c *cobra.Command) []string {
+	var out []string
+	if c.Runnable() {
+		out = append(out, c.UseLine())
+	}
+	if c.HasAvailableSubCommands() {
+		out = append(out, c.CommandPath()+" [command]")
+	}
+	return out
 }
 
 // helpSectionRE matches a help section header: an unindented line ending in
@@ -116,17 +143,45 @@ var helpCommandLineRE = regexp.MustCompile(`^  ([A-Za-z0-9_][A-Za-z0-9_-]*)(\s|$
 // ParseHelp reads one `bd <path> --help` output into its visible structure.
 // At the root, every section other than the known non-command ones lists
 // commands (bd groups its root commands under titled sections).
+//
+// A Flags or Global Flags block ends at a blank line only when the next
+// non-blank line is not indented. pflag indents every continuation line of a
+// flag's usage to the text column, and a usage holding an empty line renders
+// as a whitespace-only line inside the entry; what follows a block (the next
+// section header, `Use "bd [command] --help"...`) is never indented. The
+// blank line stays in the block, as normalizeHelpBlock(FlagUsages()) keeps it
+// in the pinned projection and ParseFlagEntries reads it as a continuation.
+//
+// Every Usage section's lines are kept (HelpView.Usage), each section from
+// its "Usage:" header to the next blank line or header. A command's Long text
+// can hold a "Usage:" header of its own; CheckIdentity requires every
+// section to name the command, so such text can only fail the check.
 func ParseHelp(out string, root bool) HelpView {
 	var v HelpView
 	section := ""
 	var flags, global []string
-	for _, line := range strings.Split(out, "\n") {
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
 		if helpSectionRE.MatchString(line) {
 			section = strings.TrimSuffix(line, ":")
+			if section == "Usage" {
+				v.Usage = append(v.Usage, []string{})
+			}
 			continue
 		}
 		if strings.TrimSpace(line) == "" {
-			if section == "Flags" || section == "Global Flags" || section == "Aliases" {
+			switch section {
+			case "Flags", "Global Flags":
+				if !continuesFlagBlock(lines[i+1:]) {
+					section = ""
+					continue
+				}
+				if section == "Flags" {
+					flags = append(flags, line)
+				} else {
+					global = append(global, line)
+				}
+			case "Aliases", "Usage":
 				section = ""
 			}
 			continue
@@ -134,17 +189,21 @@ func ParseHelp(out string, root bool) HelpView {
 		switch section {
 		case "Aliases":
 			names := strings.Split(strings.TrimSpace(line), ",")
+			v.Name = strings.TrimSpace(names[0])
 			for _, n := range names[1:] {
 				if n = strings.TrimSpace(n); n != "" {
 					v.Aliases = append(v.Aliases, n)
 				}
 			}
 			section = ""
+		case "Usage":
+			last := len(v.Usage) - 1
+			v.Usage[last] = append(v.Usage[last], strings.TrimSpace(line))
 		case "Flags":
 			flags = append(flags, line)
 		case "Global Flags":
 			global = append(global, line)
-		case "Usage", "Examples", "Additional help topics", "":
+		case "Examples", "Additional help topics", "":
 		default:
 			if section == "Available Commands" || root {
 				if m := helpCommandLineRE.FindStringSubmatch(line); m != nil {
@@ -158,6 +217,19 @@ func ParseHelp(out string, root bool) HelpView {
 	v.Flags = normalizeHelpBlock(strings.Join(flags, "\n"))
 	v.GlobalFlags = normalizeHelpBlock(strings.Join(global, "\n"))
 	return v
+}
+
+// continuesFlagBlock reports whether a blank line inside a flag block, with
+// rest after it, is inside a flag entry: the next non-blank line is
+// indented (pflag's continuation, or the next flag's head).
+func continuesFlagBlock(rest []string) bool {
+	for _, l := range rest {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		return strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t")
+	}
+	return false
 }
 
 // WalkHelp derives a bd binary's visible command tree from its --help output:
