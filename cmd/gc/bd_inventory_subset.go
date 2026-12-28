@@ -40,6 +40,16 @@ type bdWalkResult struct {
 	// (gate.Inv's) identity set and probes, when they were run.
 	subsetIdentity []string
 	subsetProbes   []bdflags.AliasProbe
+	// full reports a walk that never stopped early: every pinned path was
+	// read, so the subset rule's failures are complete. A walk is full when
+	// an override record names the binary (or `gc storage vouch-bd
+	// --override` asks), because an override's quarantine is computed from
+	// that list.
+	full bool
+	// override is the override record for exactly this binary (path and
+	// sha256), when there is one; judgeBdSubset admits on it a build the
+	// rule refused but an override may admit.
+	override *bdOverride
 }
 
 // bdWalkRunnerFor makes the walk's runner; tests replace it with an
@@ -80,6 +90,13 @@ func bdSubsetInput(inv *bdflags.Inventory, w bdWalkResult, probes []bdflags.Alia
 // subset candidate's, unless the walk already ended because a subset check
 // failed.
 func walkBdHelpTree(cityPath, bdPath string) (bdWalkResult, error) {
+	return walkBdHelpTreeFor(cityPath, bdPath, false)
+}
+
+// walkBdHelpTreeFor is walkBdHelpTree; with full, the walk never stops
+// early: it reads every pinned path, so the pinned-subset rule's failure
+// list is complete (an override's quarantine is computed from it).
+func walkBdHelpTreeFor(cityPath, bdPath string, full bool) (bdWalkResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bdWalkDeadline)
 	defer cancel()
 	home, err := bdWalkScratchDir(cityPath)
@@ -88,7 +105,7 @@ func walkBdHelpTree(cityPath, bdPath string) (bdWalkResult, error) {
 	}
 	defer os.RemoveAll(home) //nolint:errcheck // best-effort cleanup
 	help := bdWalkRunnerFor(bdPath, home)
-	var w bdWalkResult
+	w := bdWalkResult{full: full}
 	var versionErr error
 	readVersion := func() error {
 		if !w.versionRead {
@@ -104,6 +121,9 @@ func walkBdHelpTree(cityPath, bdPath string) (bdWalkResult, error) {
 		}
 		return help(ctx, path)
 	}, bdflags.SkipUnpinnedOrUnparsed, 8, func(tree bdflags.HelpTree, depth int) bool {
+		if full {
+			return false
+		}
 		if inv, _ := bdflags.MatchHelpTreeToDepth(tree, depth); inv != nil {
 			return false
 		}
@@ -313,6 +333,8 @@ func judgeBdSubset(bdPath, sum string, w bdWalkResult) bdTrustVerdict {
 		for _, f := range res.Failures {
 			diffs = append(diffs, f.String())
 		}
+		record.NoOverride = bdOverrideBlocker(bdPath, cand)
+		record.Overridable = record.NoOverride == ""
 		v := newBdRefusedVerdict(sum, cand, bdCapVerdictDiffs(diffs))
 		v.DiffCount = len(diffs)
 		v.Version = w.version
@@ -322,9 +344,13 @@ func judgeBdSubset(bdPath, sum string, w bdWalkResult) bdTrustVerdict {
 		if !w.stopped {
 			v.Identity = bdIdentityRecordOf(idRes, nil)
 		}
+		if record.Overridable && w.override != nil && w.full && !w.stopped {
+			return bdOverrideVerdictOf(v, cand)
+		}
 		return v
 	}
 	if err := bdBuildInfoCheck(bdPath, cand); err != nil {
+		record.NoOverride = "build info: " + err.Error()
 		v := newBdRefusedVerdict(sum, cand, []string{bdTruncateUTF8("build info: "+err.Error(), bdDiffDetailCap)})
 		v.DiffCount = 1
 		v.Version = w.version

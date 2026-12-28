@@ -618,6 +618,12 @@ func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot s
 	if err != nil {
 		return refuse("gc bd %s: refused on this split city: %v. Nothing was written.", label, err)
 	}
+	// Under an override, nothing the build changed is forwarded: not the
+	// command or a parent of it, and no flag of it in any spelling pflag
+	// reads (--name, --name=value, -x alone, in a run, -xVALUE, -x=value).
+	if quarantined, why, hit := adm.quarantine.hit(inv, path, parsed); hit {
+		return refuse("%s", bdQuarantineRefusal(quarantined, why))
+	}
 	if len(parsed.Positionals) < len(tokens) {
 		return refuse("gc bd %s: refused on this split city: bd's command lookup and its flag parser disagree about which arguments name the command. Nothing was written.", label)
 	}
@@ -663,6 +669,13 @@ func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot s
 	for _, long := range slices.Sorted(maps.Keys(res.Flags)) {
 		if ok, why := bdSplitVetted(cmd, local, long); !ok {
 			return refuse("gc bd %s: refused on this split city: %s is not allowed here (%s). gc forwards only vetted flags for %s (%s). Nothing was written.", label, long, why, label, bdSplitAltRequest)
+		}
+	}
+	// A judged verb is refused when a bd read its judge runs (J) would
+	// carry something quarantined: gc cannot trust that read's answer.
+	for _, read := range bdSplitJudgeNeeds(path) {
+		if quarantined, why, hit := adm.quarantine.hitArgv(inv, read); hit {
+			return refuse("gc bd %s: refused on this split city: gc judges it by reading `%s`, and `%s` is quarantined for this bd build (%s); run `gc doctor` for the list. Nothing was written.", label, strings.Join(read, " "), quarantined, why)
 		}
 	}
 	if bdSplitQualifiedIDOperand(path, res.Positionals) {
@@ -796,6 +809,9 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	if res.cmd.judge == nil {
 		return bdClassGuard{args: args}
 	}
+	if q := adm.quarantine; !q.empty() && deps.bdRead != nil {
+		deps.bdRead = bdQuarantinedReads(q, inv, deps.bdRead)
+	}
 	judged := &bdJudgedFiles{}
 	g := res.cmd.judge(bdClassGuardInput{
 		path: res.path, args: res.args, bdArgs: args, gcFlag: gcFlag, holds: holds, scopeRoot: scopeRoot,
@@ -803,6 +819,13 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	})
 	if g.refusal == "" {
 		g = judged.pin(inv, res.path, g)
+	}
+	// A judge that forwards another argv (mol wisp gc becomes a delete)
+	// forwards nothing quarantined either.
+	if q := adm.quarantine; g.refusal == "" && !q.empty() && !slices.Equal(g.args, args) {
+		if quarantined, why, hit := q.hitArgv(inv, g.args); hit {
+			g = bdClassGuard{refusal: fmt.Sprintf("gc bd %s: refused on this split city: gc would forward `%s` in its place, and `%s` is quarantined for this bd build (%s); run `gc doctor` for the list. Nothing was written.", res.path, strings.Join(g.args, " "), quarantined, why)}
+		}
 	}
 	if g.refusal != "" {
 		g.kind, g.path = bdRefusalJudge, res.path

@@ -821,6 +821,9 @@ func TestBdTrustNewRecordsRefusedByLegacyGc(t *testing.T) {
 	if _, ok := findBdVouch(city, id.Path, sum, set); ok {
 		t.Fatal("this gc read an override file as a vouch")
 	}
+	// A real override, written by gc storage vouch-bd --override, with the
+	// override verdict its admission cached.
+	t.Run("a real override record and verdict", assertRealOverrideRefusedByLegacyGc)
 }
 
 // TestBdTrustNeverCachesAKilledProbe: an identity probe that

@@ -548,7 +548,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	scopeInventory := sync.OnceValues(func() (*bdflags.Inventory, error) {
 		adm, err := bdSplitInventoryResolver(cityPath, cfg, target)
 		nonExact = err == nil && adm.inv != nil && !adm.exact()
-		return adm.inv, err
+		return bdGuardInventory(adm, err, bdArgs)
 	})
 	if msg, refused := bdOtherServiceRefusal(bdArgs, split, scopeInventory); refused {
 		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr

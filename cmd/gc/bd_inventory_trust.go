@@ -111,8 +111,9 @@ type bdTrustVerdict struct {
 	// admitted the binary. The doctor re-walks vouched binaries.
 	Vouched bool `json:"vouched,omitempty"`
 	// Match is how the binary was admitted: bdMatchExact, bdMatchSubset or
-	// bdMatchOverride; "" when it was refused. This gc produces exact and
-	// subset.
+	// bdMatchOverride; "" when it was refused. An override verdict admits
+	// only while the override record for this path and digest exists
+	// (bdOverrideAdmission).
 	Match string `json:"match,omitempty"`
 	// AdmittedInventory is the inventory argv resolves against when the
 	// binary is admitted, however it was admitted.
@@ -202,6 +203,13 @@ type bdSubsetRecord struct {
 	// all. For an admission, every one is outside what gc bd forwards.
 	Differences     []string `json:"differences,omitempty"`
 	DifferenceCount int      `json:"difference_count,omitempty"`
+	// Overridable reports a refusal (or an override admission) an operator
+	// override may admit: the rule judged the binary (a supported OSS
+	// series, at or above its pin) and refused it, and the binary is a Go
+	// build of bd's cmd/bd with gc's own cobra and pflag that is not an
+	// Enterprise build. NoOverride says why not, when the rule judged it.
+	Overridable bool   `json:"overridable,omitempty"`
+	NoOverride  string `json:"no_override,omitempty"`
 }
 
 // bdSubsetDifferenceKeep bounds the differences a subset verdict keeps:
@@ -463,6 +471,11 @@ type bdTrustOpts struct {
 	// binary; a binary with no cached verdict is errBdVerdictPending. gc
 	// start's warm-up uses it.
 	cacheOnly bool
+	// fullWalk walks every pinned path with no early stop, so a refusal
+	// lists every failure: `gc storage vouch-bd --override` computes the
+	// quarantine from it. A binary an override record names is always walked
+	// in full.
+	fullWalk bool
 }
 
 // errBdVerdictPending is a cache-only resolution of a binary gc has not
@@ -572,6 +585,11 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 			if !bdTrustCacheEntrySame(e, id, set) {
 				continue
 			}
+			if bdRefusalAnOverrideNames(cityPath, id.Path, e.bdTrustVerdict) {
+				// An override was recorded for this build after the refusal
+				// was cached: judge it again, in full, with the record.
+				continue
+			}
 			if e.WalkError != "" {
 				if now.Before(e.ErrorUntil) {
 					return bdTrustVerdict{}, fmt.Errorf("checking %s's command tree failed %s ago: %s", id.Path, now.Sub(e.CheckedAt).Round(time.Second), e.WalkError)
@@ -608,6 +626,7 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 	if err != nil {
 		return bdTrustVerdict{}, err
 	}
+	override, overridden := findBdOverride(cityPath, id.Path, sum)
 	if !opts.forceWalk {
 		if vouch, ok := findBdVouch(cityPath, id.Path, sum, set); ok {
 			inv := bdflags.InventoryByName(vouch.Inventory)
@@ -624,7 +643,7 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 			return v, nil
 		}
 		for _, e := range cache.Entries {
-			if bdTrustCacheEntryReusable(e, set, sum) {
+			if bdTrustCacheEntryReusable(e, set, sum) && (!overridden || e.Match != "") {
 				record(bdTrustCacheEntry{bdTrustVerdict: e.bdTrustVerdict})
 				v := e.bdTrustVerdict
 				v.Source = "cache"
@@ -632,7 +651,10 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 			}
 		}
 	}
-	walk, walkErr := walkBdHelpTree(cityPath, id.Path)
+	walk, walkErr := walkBdHelpTreeFor(cityPath, id.Path, overridden || opts.fullWalk)
+	if overridden {
+		walk.override = &override
+	}
 	var setup bdWalkSetupError
 	if errors.As(walkErr, &setup) {
 		return bdTrustVerdict{}, fmt.Errorf("preparing to check %s: %w", id.Path, walkErr)
@@ -821,12 +843,17 @@ var bdSplitInventoryResolver = bdAdmissionForScope
 // inventory argv resolves against, and how much of it the binary proved.
 type bdSplitAdmission struct {
 	inv *bdflags.Inventory
-	// match is bdMatchExact or bdMatchSubset.
+	// match is bdMatchExact, bdMatchSubset or bdMatchOverride.
 	match string
 	// verified, for a non-exact admission, is the forwarded and routing
-	// paths (R) whose identity the walk proved; help is forwarded only to
-	// them.
+	// paths (R) whose identity the walk proved, less any the quarantine
+	// covers; help is forwarded only to them.
 	verified map[string]bool
+	// quarantine, for an override admission, is what gc bd refuses on top of
+	// the pinned allowlist: the commands and flags the binary changed,
+	// computed from its current verdict at this admission
+	// (newBdQuarantine). nil refuses nothing.
+	quarantine *bdQuarantine
 	// rootRunnable is I2: the root's runnable state is the pinned root's,
 	// so bare `gc bd` may run bd's root.
 	rootRunnable bool
@@ -889,23 +916,16 @@ func bdAdmissionForScope(cityPath string, _ *config.City, target execStoreTarget
 		return bdSplitAdmission{}, err
 	}
 	a, ok := bdAdmissionFromVerdict(v)
+	revoked := false
 	if v.Match == bdMatchOverride {
-		a, ok = bdOverrideAdmission(cityPath, bdPath, v)
+		if a, ok = bdOverrideAdmission(cityPath, bdPath, v); !ok {
+			v, revoked = bdOverrideVerdictAsRefusal(v), true
+		}
 	}
 	if !ok {
-		return bdSplitAdmission{}, newBdUninventoriedError(bdPath, v)
+		return bdSplitAdmission{}, newBdUninventoriedErrorForScope(cityPath, bdPath, target.RigName, v, revoked)
 	}
 	return a, nil
-}
-
-// bdOverrideAdmission is where an override verdict (served from the cache
-// on its own path) becomes an admission. It must re-check that the
-// override record for exactly this path and digest still exists, so that
-// removing the record revokes the admission at once, and recompute what
-// the override leaves out from the current verdict. This gc admits no
-// override.
-func bdOverrideAdmission(_, _ string, _ bdTrustVerdict) (bdSplitAdmission, bool) {
-	return bdSplitAdmission{}, false
 }
 
 // bdVouchUsedEvent is recorded the first time a gc process admits a binary

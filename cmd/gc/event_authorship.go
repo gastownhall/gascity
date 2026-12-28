@@ -13,6 +13,9 @@ func init() {
 	events.RegisterAuthorship(bdSplitRefusalEvent, events.AuthorWorker)
 	// So is the vouch-used event: any gc bd call may consult the vouch.
 	events.RegisterAuthorship(bdVouchUsedEvent, events.AuthorWorker)
+	// The override-written event is recorded by the operator's own gc
+	// storage vouch-bd --override, at a terminal.
+	events.RegisterAuthorship(bdOverrideWrittenEvent, events.AuthorWorker)
 	// The un-inventoried-bd finding is recorded by a starting controller.
 	events.RegisterAuthorship(bdUninventoriedEvent, events.AuthorController)
 }
