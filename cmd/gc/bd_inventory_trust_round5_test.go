@@ -144,8 +144,9 @@ func TestBdVouchBdNeverReusesACachedOrForgedVerdict(t *testing.T) {
 		t.Fatalf("vouch-bd over a forged cache row: %v", err)
 	}
 	saveBdTrustCache(c.city, forged)
+	stubBdVerdictVersion(t, oss.PinnedVersion())
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
-	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was cached as bd "+oss.PinnedVersion()+", but its command tree matches no pinned inventory") {
+	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was cached as bd "+oss.PinnedVersion()+", but its command tree matches no pinned inventory; differences from bd "+oss.PinnedVersion()+":") {
 		t.Fatalf("gc doctor over a forged cache row: %+v", r)
 	}
 }
