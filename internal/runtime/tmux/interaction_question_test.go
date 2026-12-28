@@ -286,7 +286,7 @@ func TestParseQuestionDialog_Fixtures(t *testing.T) {
 			wantFocused:  "Small",
 		},
 		{
-			// A pane too narrow for the footer drops hints, it does not wrap it.
+			// A narrow pane drops hints from this footer; it stays one row.
 			fixture:      "question-single-2.1.357-44x40.txt",
 			wantQuestion: "Which scope should the change cover?",
 			wantChoices:  []string{"Small", "Large", "Type something else"},
@@ -326,6 +326,20 @@ func TestParseQuestionDialog_Fixtures(t *testing.T) {
 			wantQuestion: "Which scope should the change cover?",
 			wantChoices:  []string{"Option 1", "Option 2", "Option 3", "Option 4", "Type something else"},
 			wantFocused:  "Option 1",
+		},
+		{
+			// The free-text row's footer wraps, here inside "VS Code".
+			fixture:      "question-other-focused-2.1.357-44x24.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Type something else",
+		},
+		{
+			// Four footer rows, two of them starting with the "·" separator.
+			fixture:      "question-multiselect-other-2.1.357-20x24.txt",
+			wantQuestion: "Which parts should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type som…"},
+			wantFocused:  "Type som…",
 		},
 		{
 			// The review page, which now carries the question page's footer

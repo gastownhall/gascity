@@ -577,6 +577,26 @@ func readApprovalFixture(t *testing.T, name string) string {
 	return string(data)
 }
 
+// A pane narrower than the footer wraps it. The prompt is still an approval,
+// with its options, not only a dialog gc cannot read.
+func TestParseApprovalPrompt_WrappedFooter(t *testing.T) {
+	for _, fixture := range []string{
+		"bash-manual-2.1.357-20x24.txt",
+		"bash-manual-2.1.357-28x24.txt",
+		"bash-unattended-2.1.357-28x24.txt",
+	} {
+		t.Run(fixture, func(t *testing.T) {
+			got := parseApprovalPrompt(readApprovalFixture(t, fixture))
+			if got == nil || len(got.Options) < 2 {
+				t.Fatalf("parseApprovalPrompt = %+v, want a prompt with its options", got)
+			}
+			if first, last := got.Options[0].Label, got.Options[len(got.Options)-1].Label; first != "Yes" || last != "No" {
+				t.Errorf("options run from %q to %q, want Yes to No", first, last)
+			}
+		})
+	}
+}
+
 func TestParseApprovalPrompt_ClaudeCodeFixtures(t *testing.T) {
 	cases := []struct {
 		fixture   string
