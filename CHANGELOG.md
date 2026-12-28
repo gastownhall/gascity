@@ -1775,6 +1775,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc bd` on a split city reads a leading `-h` or `--help` as bd's command
+  lookup does.** bd adds its help flag only to the command its lookup found,
+  so during the lookup a leading `-h` or `--help` takes the next word:
+  `bd -h dep list` prints `list`'s help. gc now resolves the argv the same
+  way, so it forwards and refuses the same command bd runs. `gc bd help`
+  takes command names only on a split city: any flag on it other than a bare
+  `-h` or `--help` is refused. Single-store cities are unchanged.
+
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
   (the default for a new city) and scopes bd owns in direct mode. A proxy

@@ -67,6 +67,12 @@ resource = "net_listen"
 calls = 1
 
 [[count]]
+path = "cmd/gc/bd_help_flag_lookup_realbd_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "cmd/gc/bd_schema_gap_proxied_test.go"
 resource = "net_listen"
 calls = 1

@@ -41,36 +41,49 @@ func inProcessBd(inv *bdflags.Inventory, mutate bdMirrorMutation, post func(path
 			if calls != nil {
 				calls.Add(1)
 			}
-			root, byCmd := inv.BuildMirror()
-			cmds := map[string]*cobra.Command{}
-			for c, p := range byCmd {
-				cmds[p] = c
-				if c.Runnable() {
-					p := p
-					c.Run = func(c *cobra.Command, args []string) { _, _ = fmt.Fprintf(c.OutOrStdout(), "ran %q %q\n", p, args) }
-				}
-			}
-			// bd's help child is the root's help command, as cobra's
-			// InitDefaultHelpCmd makes it in bd; without this ExecuteC adds a
-			// second "help".
-			if h := cmds["help"]; h != nil {
-				root.SetHelpCommand(h)
-			}
-			if mutate != nil {
-				mutate(root, cmds)
-			}
-			var b bytes.Buffer
-			root.SetOut(&b)
-			root.SetErr(&b)
-			root.SetArgs(append(append([]string(nil), path...), "--help"))
-			_, err := root.ExecuteC()
-			out := b.String()
+			_, out, err := inProcessBdExec(inv, mutate, append(append([]string(nil), path...), "--help"))
 			if post != nil {
 				out = post(path, out)
 			}
 			return out, err
 		}
 	}
+}
+
+// inProcessBdExec runs cobra's ExecuteC on a fresh mirror of inv, mutated,
+// with argv, and returns the path of the command that answered (ran, or
+// printed its help), its output and ExecuteC's error. The mirror has no
+// default help flags, as bd's tree has none before it runs: ExecuteC adds
+// one to the command its lookup found.
+func inProcessBdExec(inv *bdflags.Inventory, mutate bdMirrorMutation, argv []string) (string, string, error) {
+	root, byCmd := inv.BuildMirror()
+	cmds := map[string]*cobra.Command{}
+	for c, p := range byCmd {
+		cmds[p] = c
+		if c.Runnable() {
+			p := p
+			c.Run = func(c *cobra.Command, args []string) { _, _ = fmt.Fprintf(c.OutOrStdout(), "ran %q %q\n", p, args) }
+		}
+	}
+	// bd's help child is the root's help command, as cobra's
+	// InitDefaultHelpCmd makes it in bd; without this ExecuteC adds a
+	// second "help".
+	if h := cmds["help"]; h != nil {
+		root.SetHelpCommand(h)
+	}
+	if mutate != nil {
+		mutate(root, cmds)
+	}
+	var b bytes.Buffer
+	root.SetOut(&b)
+	root.SetErr(&b)
+	root.SetArgs(argv)
+	answered, err := root.ExecuteC()
+	path := ""
+	if answered != nil {
+		path = byCmd[answered]
+	}
+	return path, b.String(), err
 }
 
 // registerFirst adds c under parent ahead of every existing child: cobra's

@@ -54,6 +54,9 @@ type bdSplitCommand struct {
 	// vets every flag bd declares for the command except those in exclude.
 	only    []string
 	exclude []string
+	// wordsOnly forwards the command with words only: every flag, its own
+	// and bd's global ones, is refused, except a bare -h or --help.
+	wordsOnly bool
 	// judge, when set, decides the command; nil means it writes no field
 	// coordclass.Classify reads and no edge.
 	judge bdSplitJudge
@@ -87,7 +90,7 @@ var bdSplitAllowlist = map[string]bdSplitCommand{
 	"info":           {why: "read"},
 	"context":        {why: "read"},
 	"version":        {why: "read"},
-	"help":           {why: "help text"},
+	"help":           {wordsOnly: true, why: "help text for the commands its words name"},
 	"human":          {why: "help text"},
 	"prime":          {why: "prints workflow context"},
 	"history":        {why: "read"},
@@ -476,6 +479,9 @@ func bdSplitVetted(cmd bdSplitCommand, local map[string]bool, long string) (bool
 	if why, refused := bdSplitRedirectFlags[long]; refused {
 		return false, why
 	}
+	if cmd.wordsOnly {
+		return false, "the command takes command names only"
+	}
 	if !local[long] {
 		return true, "" // a global flag, not a redirect
 	}
@@ -513,6 +519,10 @@ func (a bdSplitArgs) Bool(long string) bool {
 	return ok && v == "true"
 }
 
+// bdSplitHelpWordsOnlyMsg refuses a flag on bd's help command on a split
+// city.
+const bdSplitHelpWordsOnlyMsg = "gc bd: `help` takes command names only on a split city. Nothing was written."
+
 // bdSplitResolution is a gc bd argv resolved against the allowlist.
 type bdSplitResolution struct {
 	path    string
@@ -539,6 +549,23 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 	if res.DisableFlagParsing {
 		r, _ := bdSplitRefusalFor(path)
 		return refuse("gc bd %s: refused on this split city: bd does not parse this command's flags, so gc cannot judge them; %s. Instead: %s. Nothing was written.", label, r.why, r.alt)
+	}
+	if bdSplitAllowlist[path].wordsOnly {
+		// bd's help command prints help for the command its words name;
+		// its own flags do other work. Only the words, and a bare -h or
+		// --help (help for help), are forwarded.
+		for _, tok := range bdArgs {
+			if strings.HasPrefix(tok, "-") && tok != "-h" && tok != "--help" {
+				return refuse("%s", bdSplitHelpWordsOnlyMsg)
+			}
+		}
+	}
+	if res.Help {
+		// bd prints the found command's help and runs nothing. Resolve
+		// looked the command up as bd does (a leading -h or --help takes
+		// the next word during the lookup), so pflag's reading of the
+		// command words need not match here.
+		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 	}
 	tokens := strings.Fields(path)
 	// The words that name the command, as pflag reads the argv (flag values
@@ -571,9 +598,6 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 		if !slices.Contains(inv.Command(cmdPath).Aliases, word) {
 			return refuse("gc bd %s: refused on this split city: bd's command lookup and its flag parser disagree about which arguments name the command (%q is read as the command by one and as an argument by the other). Nothing was written.", label, word)
 		}
-		if res.Help {
-			continue
-		}
 		alias := strings.TrimSpace(strings.Join(tokens[:i], " ") + " " + word)
 		if mapped, ok := bdSplitAllowedAliases[alias]; ok && mapped == cmdPath {
 			continue
@@ -583,10 +607,6 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 			why = "an alias gc has not vetted"
 		}
 		return refuse("gc bd %s: refused on this split city: %q is %s. gc forwards only explicitly vetted aliases here. Nothing was written.", alias, word, why)
-	}
-	if res.Help {
-		// bd prints the command's help and runs nothing.
-		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 	}
 	cmd, allowed := bdSplitAllowlist[path]
 	if path == "" {

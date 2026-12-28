@@ -341,11 +341,13 @@ func pinnedRootUsage(runnable, subcommands bool) []string {
 }
 
 // BuildMirror returns a fresh mirror of the inventory's cobra tree, as
-// Resolve uses, with each command's path: for in-process fakes of bd (a
-// test can mutate the tree and run cobra's ExecuteC on it, which gives
-// bd's real routing, help and usage).
+// Resolve looks commands up in, with each command's path: for in-process
+// fakes of bd (a test can mutate the tree and run cobra's ExecuteC on it,
+// which gives bd's real routing, help and usage). Like bd's own tree before
+// it runs, it has no default help flags: ExecuteC adds one to the command it
+// found.
 func (inv *Inventory) BuildMirror() (*cobra.Command, map[*cobra.Command]string) {
-	return inv.buildCobra()
+	return inv.buildCobraLookup()
 }
 
 // VettedParserSet is the cobra and pflag gc's mirror resolves argv and
