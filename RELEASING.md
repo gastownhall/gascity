@@ -153,9 +153,10 @@ runs, in order:
 
 1. **Reject `replace` directives in `go.mod`** — they break `go install ...@latest` and bottle builds in homebrew-core.
 2. **`make check-version-tag`** — asserts the tag is a clean `vMAJOR.MINOR.PATCH` with no pre-release suffix. RC/beta tags are handled by `rc-release.yml` instead.
-3. **GoReleaser** — builds binaries for linux/darwin × amd64/arm64 (tar.gz) and windows × amd64/arm64 (zip; gc.exe and gc-write-mint.exe only) and creates the GitHub Release with grouped changelog (`feat:` → Features, `fix:` → Bug Fixes, others → Others).
-4. **Release attestations** — downloads the published checksum manifest, uploads an SPDX SBOM asset, and creates GitHub artifact attestations for the release archives.
-5. **Homebrew tap update** — downloads the published checksums and writes an asset-based formula to `gastownhall/homebrew-gascity`.
+3. **`make check-release-beads-pin`** — refuses the release unless the beads version `go.mod` requires and `deps.env` `BD_VERSION` are both exact releases (`vX.Y.Z`); a final release cannot ship on a beads release candidate.
+4. **GoReleaser** — builds binaries for linux/darwin × amd64/arm64 (tar.gz) and windows × amd64/arm64 (zip; gc.exe and gc-write-mint.exe only) and creates the GitHub Release with grouped changelog (`feat:` → Features, `fix:` → Bug Fixes, others → Others).
+5. **Release attestations** — downloads the published checksum manifest, uploads an SPDX SBOM asset, and creates GitHub artifact attestations for the release archives.
+6. **Homebrew tap update** — downloads the published checksums and writes an asset-based formula to `gastownhall/homebrew-gascity`.
 
 Forks skip publish/announce steps automatically via the `--skip=publish --skip=announce` flag (the workflow checks `github.repository != 'gastownhall/gascity'`).
 
