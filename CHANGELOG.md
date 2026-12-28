@@ -170,7 +170,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gc doctor` warns about the additions. A build whose new flags or commands
   look like store or remote selectors, or whose cobra or pflag version
   differs, needs a gc update. An Enterprise build, and any bd 1.3.x, is
-  admitted on an exact match only.
+  admitted on an exact match only. Every split city now also requires the
+  bd binary's cobra and pflag to be the released modules with their go.sum
+  checksums: a bd built with vendored or replaced cobra or pflag (which
+  some packaged builds are) is refused.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's

@@ -496,8 +496,8 @@ func TestSubsetIdentityFailuresCarryKindAndWord(t *testing.T) {
 // TestSubsetRefusesANewChildOfAForwardedCommand: gc bd forwards `bd P
 // <word> ...` for every allowlisted P, so a subcommand the pin lacks under
 // one with no pinned children (show) fails as it does under a forwarding
-// parent: bd would run it for the word. A new child of a route node gc
-// does not forward (dep) is still allowed.
+// parent. A new child of a route node gc does not forward (dep) is still
+// allowed.
 func TestSubsetRefusesANewChildOfAForwardedCommand(t *testing.T) {
 	live := mutatedInventory(t, "bd-1.5.0", func(_ map[string]*InventoryCommand, inv *Inventory) {
 		inv.Commands = append(inv.Commands, InventoryCommand{Path: "show zz", Runnable: true})
@@ -585,5 +585,26 @@ func TestSubsetFlagFailuresCarryChange(t *testing.T) {
 		return f.Rule == RulePinnedFlags && f.Path == "show" && f.Block == "local" && f.Change == FlagChangeUnreadable
 	}) {
 		t.Errorf("an unreadable block:\n%s", failureLines(r.Failures))
+	}
+}
+
+// TestTripwirePolicyCoversEveryList: the policy list holds every word,
+// prefix word and suffix word, so changing any re-judges.
+func TestTripwirePolicyCoversEveryList(t *testing.T) {
+	got := TripwirePolicy()
+	for _, w := range tripwireWords {
+		if !slices.Contains(got, w) {
+			t.Errorf("lacks %q", w)
+		}
+	}
+	for _, w := range tripwirePrefixWords {
+		if !slices.Contains(got, "prefix:"+w) {
+			t.Errorf("lacks prefix %q", w)
+		}
+	}
+	for _, w := range tripwireSuffixWords {
+		if !slices.Contains(got, "suffix:"+w) {
+			t.Errorf("lacks suffix %q", w)
+		}
 	}
 }

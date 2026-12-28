@@ -58,7 +58,9 @@ func renderBdHelp(path string, v bdflags.HelpView) string {
 	if v.GlobalFlags != "" {
 		fmt.Fprintf(&b, "\nGlobal Flags:\n%s\n", v.GlobalFlags)
 	}
-	b.WriteString("\nUse \"bd [command] --help\" for more information about a command.\n")
+	if len(v.Subcommands) > 0 {
+		fmt.Fprintf(&b, "\nUse \"%s [command] --help\" for more information about a command.\n", strings.TrimSpace("bd "+path))
+	}
 	return b.String()
 }
 

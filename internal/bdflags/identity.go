@@ -414,6 +414,15 @@ func (inv *Inventory) helpShapeFailure(spelling, canonical string, view HelpView
 	if uses != wantUses || subs != wantSubLines {
 		return fmt.Sprintf("%q printed %q, not the pinned usage shape of %q (runnable %v, subcommands %v)", spelling, view.Usage[0], want, c.Runnable, wantSubs)
 	}
+	// cobra's footer: once, naming the command's own path, exactly when it
+	// has visible subcommands.
+	footer := `Use "` + want + ` [command] --help" for more information about a command.`
+	switch {
+	case wantSubs && (len(view.Footers) != 1 || view.Footers[0] != footer):
+		return fmt.Sprintf("%q printed the footers %q, not cobra's %q", spelling, view.Footers, footer)
+	case !wantSubs && len(view.Footers) > 0:
+		return fmt.Sprintf("%q printed a footer %q, which cobra prints only for a command with subcommands", spelling, view.Footers[0])
+	}
 	return ""
 }
 

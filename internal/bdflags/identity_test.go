@@ -288,8 +288,12 @@ func TestParseHelpReadsEveryListingAndFlagsItsShape(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s %q: %v", inv.Name, p, err)
 			}
-			if v := ParseHelp(out, p == ""); len(v.Problems) != 0 {
+			v := ParseHelp(out, p == "")
+			if len(v.Problems) != 0 {
 				t.Errorf("%s %q: %q", inv.Name, p, v.Problems)
+			}
+			if detail := inv.helpShapeFailure(p, p, v); detail != "" {
+				t.Errorf("%s %q: %s", inv.Name, p, detail)
 			}
 		}
 	}
@@ -302,14 +306,18 @@ func TestParseHelpReadsEveryListingAndFlagsItsShape(t *testing.T) {
 func TestHelpShapeFailure(t *testing.T) {
 	inv := InventoryByName("bd-1.5.0")
 	view := func(lines ...string) HelpView { return HelpView{Usage: [][]string{lines}} }
+	withFooter := func(v HelpView, path string) HelpView {
+		v.Footers = []string{`Use "` + path + ` [command] --help" for more information about a command.`}
+		return v
+	}
 	for name, tc := range map[string]struct {
 		path string
 		v    HelpView
 		ok   bool
 	}{
 		"a leaf":                          {"close", view("bd close [id...] [flags]"), true},
-		"a route node":                    {"mol", view("bd mol [command]"), true},
-		"the root":                        {"", view("bd [flags]", "bd [command]"), true},
+		"a route node":                    {"mol", withFooter(view("bd mol [command]"), "bd mol"), true},
+		"the root":                        {"", withFooter(view("bd [flags]", "bd [command]"), "bd"), true},
 		"a leaf with subcommands":         {"close", view("bd close [id...] [flags]", "bd close [command]"), false},
 		"a Use holding a newline":         {"list", view("bd list", "x [flags]"), false},
 		"a usage naming another command":  {"close", view("bd close [flags]", "bd aa [flags]"), false},
@@ -320,5 +328,86 @@ func TestHelpShapeFailure(t *testing.T) {
 		if got := inv.helpShapeFailure(tc.path, tc.path, tc.v); (got == "") != tc.ok {
 			t.Errorf("%s: %q", name, got)
 		}
+	}
+}
+
+// TestParseHelpReadsEveryGroupTitle: cobra prints a command group's title
+// verbatim. After Usage, an unindented line that is neither a header gc
+// reads nor cobra's footer is a problem, and the lines under it are still
+// read as that group's listing; an Examples section, help topics before the
+// flag blocks, and an Aliases section that is not one comma-separated line
+// are problems too.
+func TestParseHelpReadsEveryGroupTitle(t *testing.T) {
+	head := "Usage:\n  bd comments [command]\n\n"
+	tail := "\nFlags:\n  -h, --help   help for comments\n\nUse \"bd comments [command] --help\" for more information about a command.\n"
+	for _, title := range []string{"More", "1. More:", "Admin: tools", "Examples:", "Additional help topics:"} {
+		v := ParseHelp(head+title+"\n  zz          New\n"+tail, false)
+		if len(v.Problems) == 0 {
+			t.Errorf("a group titled %q: no problem", title)
+		}
+		if title != "Examples:" && title != "Additional help topics:" && !slices.Contains(v.Subcommands, "zz") {
+			t.Errorf("a group titled %q: its child is not read: %+v", title, v)
+		}
+	}
+	for name, out := range map[string]string{
+		"a group titled Flags":           head + "Flags:\n  zz          New\n" + tail,
+		"a group titled Aliases":         head + "Aliases:\n  zz          New\n  yy          New\n" + tail,
+		"an Aliases line not a list":     "Usage:\n  bd close [flags]\n\nAliases:\n  close       Close\n\nFlags:\n  -h, --help   help\n",
+		"two Aliases lines":              "Usage:\n  bd close [flags]\n\nAliases:\n  close, done\n  zz, yy\n\nFlags:\n  -h, --help   help\n",
+		"help topics before the flags":   head + "Additional help topics:\n  bd zz       New\n" + tail,
+		"an Examples section":            "Usage:\n  bd close [flags]\n\nExamples:\n  bd close gc-1\n\nFlags:\n  -h, --help   help\n",
+		"Aliases printed from Example":   "Usage:\n  bd aa [flags]\n\nExamples:\nAliases:\n  status, stats\n\nFlags:\n  -h, --help   help\n",
+		"an indented line in no section": "Usage:\n  bd close [flags]\n\n  stray\n\nFlags:\n  -h, --help   help\n",
+	} {
+		if v := ParseHelp(out, false); len(v.Problems) == 0 {
+			t.Errorf("%s: no problem in %+v", name, v)
+		}
+	}
+	// cobra's own shapes have none: groups, Additional Commands, footer,
+	// help topics after the flags.
+	ok := "Long text.\n\nUsage:\n  bd mol [command]\n\nAliases:\n  mol, protomolecule\n\nWork Commands:\n  pour        Pour\n\nAdditional Commands:\n  show        Show\n\nFlags:\n  -h, --help   help for mol\n\nGlobal Flags:\n      --json   JSON\n\nAdditional help topics:\n  bd mol topic   A topic\n\nUse \"bd mol [command] --help\" for more information about a command.\n"
+	if v := ParseHelp(ok, false); len(v.Problems) != 0 || !slices.Equal(v.Subcommands, []string{"pour", "show"}) {
+		t.Fatalf("cobra's shape = %+v", v)
+	}
+}
+
+// TestHelpFooterIsCobrasOwn: cobra's footer is read only in its own shape,
+// naming the command's own path, once, and only for a command with visible
+// subcommands; a deprecation notice cobra prints before the help body is
+// not a problem.
+func TestHelpFooterIsCobrasOwn(t *testing.T) {
+	inv := InventoryByName("bd-1.5.0")
+	body := func(path, footer string) HelpView {
+		usage := "  bd " + path + " [command]\n"
+		if path == "close" {
+			usage = "  bd close [id...] [flags]\n"
+		}
+		out := "Usage:\n" + usage + "\nFlags:\n  -h, --help   help\n"
+		if footer != "" {
+			out += "\n" + footer + "\n"
+		}
+		return ParseHelp(out, false)
+	}
+	for name, tc := range map[string]struct {
+		path, footer string
+		ok           bool
+	}{
+		"a parent with its footer":           {"mol", `Use "bd mol [command] --help" for more information about a command.`, true},
+		"a parent without a footer":          {"mol", "", false},
+		"a parent with another path's":       {"mol", `Use "bd dep [command] --help" for more information about a command.`, false},
+		"a leaf with a footer":               {"close", `Use "bd close [command] --help" for more information about a command.`, false},
+		"a leaf without one":                 {"close", "", true},
+		"a loose Use line is no footer":      {"mol", `Use "bd mol [command] --help" for more.`, false},
+		"a parent with the footer printed 2": {"mol", "Use \"bd mol [command] --help\" for more information about a command.\n\nUse \"bd mol [command] --help\" for more information about a command.", false},
+	} {
+		v := body(tc.path, tc.footer)
+		got := len(v.Problems) == 0 && inv.helpShapeFailure(tc.path, tc.path, v) == ""
+		if got != tc.ok {
+			t.Errorf("%s: ok %v (problems %q, shape %q)", name, got, v.Problems, inv.helpShapeFailure(tc.path, tc.path, v))
+		}
+	}
+	deprecated := "Command \"old\" is deprecated, use new instead\nUsage:\n  bd old [flags]\n\nFlags:\n  -h, --help   help\n"
+	if v := ParseHelp(deprecated, false); len(v.Problems) != 0 {
+		t.Errorf("a deprecation notice: %q", v.Problems)
 	}
 }

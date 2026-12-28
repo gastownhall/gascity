@@ -263,16 +263,16 @@ const bdTrustRuleVersion = "gc-bd-trust/4 exact+identity+subset"
 // under: sha256 of the rule version, the required set R and the forwarding
 // parents F (computed from inv and bdSplitAllowlist, so an allowlist change
 // re-judges), the bd reads gc's own judges run (J), the tripwire's word
-// list, the pinned builds the scope gate admits later builds of
-// (bdSupportedPinnedBuilds), and the cobra/pflag set gc's mirror parses
-// with. inv is nil for a refusal no rule judged against an inventory, which
+// lists (bdflags.TripwirePolicy), the pinned builds the scope gate admits
+// later builds of (bdSupportedPinnedBuilds), and the cobra/pflag set gc's
+// mirror parses with. inv is nil for a refusal no rule judged against an inventory, which
 // then depends on everything but R and F.
 func bdTrustPolicy(inv *bdflags.Inventory) string {
 	var required, parents []string
 	if inv != nil {
 		required, parents = inv.RouteSets(bdSplitAllowlistPaths())
 	}
-	return bdTrustPolicyHash(bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdSupportedPinNames(), bdflags.VettedParserSet())
+	return bdTrustPolicyHash(bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwirePolicy(), bdSupportedPinNames(), bdflags.VettedParserSet())
 }
 
 // bdSupportedPinNames names the scope gate's input, bdSupportedPinnedBuilds,

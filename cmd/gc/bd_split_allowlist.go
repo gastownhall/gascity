@@ -390,7 +390,7 @@ var bdSplitRedirectFlags = map[string]string{
 // A qualified //NAME/ID operand (bd 1.5.0-rc.2, beads cmd/bd/qualified.go
 // planQualified) sends the command to the named remote NAME, as the global
 // -R/--remote does. doBd refuses one on every city before this gate runs
-// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommand also
+// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommandFor also
 // refuses a //-prefixed operand in any bead-id position of an allowlisted
 // command (bdSplitIDOperandPaths), after -- and under an alias too: a bead id
 // never starts with //. The bdp verbs planQualified also reads are refused outright
@@ -589,10 +589,10 @@ func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot s
 		if !verified(path) {
 			return refuse("gc bd %s --help: refused on this split city: %s (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdUnvettedHelpRefusal, bdPinnedBuildLabel(inv))
 		}
-		// Under a non-exact admission a word after the command words may
-		// name a command this build added below the command gc resolved
-		// (under a route node, new commands are allowed), so help is
-		// forwarded only with no such word.
+		// Under a non-exact admission gc vouches only for the pinned
+		// commands, and the build may list others below the command gc
+		// resolved (under a route node, new commands are allowed), so help
+		// is forwarded only with no word after the command.
 		if !adm.exact() && len(res.Positionals) > 0 {
 			return refuse("gc bd %s --help: refused on this split city: on this bd build gc forwards help only as `gc bd <command> --help`, with no argument after the command (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdPinnedBuildLabel(inv))
 		}

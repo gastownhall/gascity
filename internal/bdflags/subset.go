@@ -37,9 +37,10 @@ import (
 //   - Forwarded-path words (CheckParentWords): a path gc bd forwards lists
 //     only pinned children (none, for a command the pin gives none), and each
 //     pinned child lists exactly its pinned aliases. gc forwards `bd P <word>
-//     ...`, so a new word there could take over an argument. New commands and
-//     aliases anywhere else are allowed: an argv naming one resolves, in the
-//     pinned tree, to a command gc does not forward.
+//     ...` with the word as an argument of P, so every subcommand listed
+//     there must be a pinned one. New commands and aliases anywhere else
+//     are allowed: an argv naming one resolves, in the pinned tree, to a
+//     command gc does not forward.
 //   - Pinned flags (CheckPinnedFlags): on every path in R, every pinned
 //     visible flag is in the same block (local or inherited) with the same
 //     head and the same default, read by the pinned flag's type. Usage prose
@@ -773,9 +774,24 @@ var tripwireWords = []string{
 	"federation", "mirror",
 }
 
-// TripwireWords returns the tripwire's word list, which the trust policy
-// hash covers.
+// TripwireWords returns the tripwire's word list, the words TripwireMatch
+// is given.
 func TripwireWords() []string { return slices.Clone(tripwireWords) }
+
+// TripwirePolicy is everything the tripwire matches with, for the trust
+// policy hash: every word, then each word matched at the start of a longer
+// word ("prefix:" lines) and at its end ("suffix:" lines), so a change to
+// any of these lists re-judges every binary.
+func TripwirePolicy() []string {
+	out := slices.Clone(tripwireWords)
+	for _, w := range tripwirePrefixWords {
+		out = append(out, "prefix:"+w)
+	}
+	for _, w := range tripwireSuffixWords {
+		out = append(out, "suffix:"+w)
+	}
+	return out
+}
 
 // tripwirePrefixWords and tripwireSuffixWords are the words the tripwire
 // also finds at the start or the end of a longer token, where that rarely

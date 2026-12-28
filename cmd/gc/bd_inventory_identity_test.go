@@ -868,7 +868,7 @@ func TestBdTrustNeverCachesAKilledProbe(t *testing.T) {
 func TestBdTrustPolicyHashCoversEveryInput(t *testing.T) {
 	inv := rc2(t)
 	required, parents := inv.RouteSets(bdSplitAllowlistPaths())
-	base := []any{bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdSupportedPinNames(), bdflags.VettedParserSet()}
+	base := []any{bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwirePolicy(), bdSupportedPinNames(), bdflags.VettedParserSet()}
 	hash := func(in []any) string {
 		return bdTrustPolicyHash(in[0].(string), in[1].([]string), in[2].([]string), in[3].([]string), in[4].([]string), in[5].([]string), in[6].([]string))
 	}
@@ -876,7 +876,7 @@ func TestBdTrustPolicyHashCoversEveryInput(t *testing.T) {
 	if got := bdTrustPolicy(inv); got != want {
 		t.Fatalf("bdTrustPolicy = %s, its pure hash %s", got, want)
 	}
-	if got := bdTrustPolicy(nil); got != bdTrustPolicyHash(bdTrustRuleVersion, nil, nil, bdSplitJudgeReads(), bdflags.TripwireWords(), bdSupportedPinNames(), bdflags.VettedParserSet()) {
+	if got := bdTrustPolicy(nil); got != bdTrustPolicyHash(bdTrustRuleVersion, nil, nil, bdSplitJudgeReads(), bdflags.TripwirePolicy(), bdSupportedPinNames(), bdflags.VettedParserSet()) {
 		t.Fatalf("a refusal's policy = %s", got)
 	}
 	extra := func(s []string) []string { return append(slices.Clone(s), "x") }
@@ -960,9 +960,9 @@ func TestBdTrustHiddenChildOfForwardingParentFailsIdentity(t *testing.T) {
 
 // TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine: a hidden
 // root command registered first, with alias done and a newline in its Use
-// that makes its usage section also print "bd close [flags]", passes the
-// usage check and leaves the visible tree exact. Its Aliases line still
-// starts with its own name, so identity refuses it.
+// that makes its usage section also print "bd close [flags]", leaves the
+// visible tree exact. The help reader records the unindented line, and its
+// Aliases line still starts with its own name, so identity refuses it.
 func TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine(t *testing.T) {
 	inv := rc2(t)
 	namesClose := func(root *cobra.Command, cmds map[string]*cobra.Command) {
@@ -975,16 +975,19 @@ func TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view := bdflags.ParseHelp(out, false); !view.AnswersAs("close") {
-		t.Fatalf("the fixture's usage section does not name bd close, so it tests nothing: %q", view.Usage)
+	// The newline prints "bd close [flags]" unindented: the help reader
+	// records it as a line outside cobra's sections, and the Aliases line
+	// still starts with the command's own name. Both refuse it.
+	if view := bdflags.ParseHelp(out, false); len(view.Problems) == 0 || view.Name != "aa" {
+		t.Fatalf("the fixture reaches neither check, so it tests nothing: %+v", view)
 	}
 	f := newBdIdentityFixture(t, inv, namesClose, nil)
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil || v.Inventory != "" {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 	}
-	if want := `identity: "done" answers as "aa" by its Aliases line, not "bd close"`; !slices.Contains(v.Diffs, want) {
-		t.Fatalf("diffs = %q, want %q", v.Diffs, want)
+	if !slices.ContainsFunc(v.Diffs, func(d string) bool { return strings.HasPrefix(d, `identity: "done" `) }) {
+		t.Fatalf("diffs = %q, want an identity failure for done", v.Diffs)
 	}
 }
 

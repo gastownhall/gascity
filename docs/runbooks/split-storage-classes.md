@@ -780,14 +780,14 @@ How a command gets through:
     rewording a usage or re-padding a block changes nothing). A flag that is
     removed, deprecated, or shadowed by a new local flag fails;
   - a command `gc bd` forwards lists no subcommand its pin lacks, under any
-    listing section (so `gc bd show <word>` can never reach a command added
-    under `show`), and the pinned subcommands of one list exactly their
-    pinned aliases;
+    listing section (gc forwards `gc bd show <word>` with `<word>` as an
+    argument of `show`, so a subcommand there must be a pinned one), and
+    the pinned subcommands of one list exactly their pinned aliases;
   - on a command on the way to a forwarded one, no flag uses a name or
     shorthand that a forwarded command below it uses, unless it is that same
     pinned flag, unchanged (bd's lookup skips a flag's value only for a flag
-    it knows there that takes none, so such a flag could make bd run another
-    command than `gc bd` judged);
+    it knows there that takes none, so gc requires those flags to be the
+    ones it resolved the argv with);
   - a flag on a forwarded command is new only when neither its name nor its
     shorthand belongs to any pinned flag of that command, hidden ones
     included; a pinned hidden flag shown now must render as gc renders it;
@@ -805,9 +805,9 @@ How a command gets through:
   allowed: `gc bd` still resolves every argv against the pinned inventory,
   so it refuses them as it refuses them on the pinned build. On such a
   binary `gc bd <command> --help` is forwarded only for a command the walk
-  proved, and only with no word after the command (one could name a command
-  the build added there), and bare `gc bd` only when the root still runs as
-  the pinned root's does. `gc doctor` reports every such binary as a warning, never OK,
+  proved, and only with no word after the command (gc vouches only for the
+  pinned commands, and the build may list others), and bare `gc bd` only
+  when the root still runs as the pinned root's does. `gc doctor` reports every such binary as a warning, never OK,
   with what differs from the pin (20 lines; `--verbose` shows more). A
   binary whose Go build info carries the `enterprise` build tag, and any
   bd 1.3.x, is admitted on an exact match only; a later 1.3.x is told to
@@ -824,9 +824,16 @@ How a command gets through:
     (any type can render without a value name through an empty backticked
     value name);
   - a flag whose name holds a space (a bool named `reason string` renders
-    as the string flag `--reason`).
-  bd's 1.5.x release contract rules these out (flag names are lower-case
-  letters, digits and `-`).
+    as the string flag `--reason`);
+  - help text that copies cobra's own output where gc reads it, such as a
+    command whose real flags are hidden while its description prints their
+    pinned rendering (gc refuses such text in the places it can tell apart:
+    a section before Usage, an Examples section, a repeated section, a
+    command-group title it cannot read).
+  bd's 1.5.x release contract rules these out: flag names are lower-case
+  letters, digits and `-`; no section headers or flag-entry-shaped lines in
+  a command's Long or Example text; cobra's default help flag is never
+  hidden or redefined; and no visible allowlisted flag becomes hidden.
 - **Every command must answer as itself.** gc credits a `--help` output to
   a command only when it has cobra's shape for the pinned command: one
   Usage section, every line of it starting `bd `, holding a use line naming
@@ -834,8 +841,12 @@ How a command gets through:
   when it has visible subcommands, and nothing else; no structural section
   (Usage, Aliases, Flags, Global Flags, Available Commands, Additional
   Commands) twice or before Usage (so text in a command's description is
-  never read as its flags or aliases); every line of a command listing,
-  grouped or not, a command line; and, when it lists aliases, an
+  never read as its flags or aliases); after Usage, no Examples section,
+  no "Additional help topics" before the flag blocks, and no line outside
+  cobra's sections other than cobra's footer naming the command's own path
+  (a command group's title gc cannot read as a header is refused, and the
+  commands under it are still read); every line of a command listing,
+  grouped or not, a command line; and, when it lists aliases, one
   `Aliases:` line that starts with that command's name. The help answering
   an alias must also list that alias.
   This covers every walked command, every child of a
@@ -936,8 +947,11 @@ How a command gets through:
   command the walk proved ("help for a bd command gc has not vetted for
   this build"), and only with no word after the command.
 
-Single-store cities are unaffected: there `gc bd` forwards everything
-unchanged.
+Single-store cities are unaffected, with one exception: there `gc bd`
+forwards everything unchanged, except that a later bd build admitted by
+the pinned-subset rule also gets the conservative `//NAME/ID` and
+store-flag refusals a bd no pin matches gets, since the rule proves its
+tree only for what a split city forwards.
 
 **Reads:** `show`, `list`, `ready`, `search`, `query`, `count`, `children`,
 `blocked`, `stale`, `status`, `statuses`, `types`, `where`, `info`, `context`,

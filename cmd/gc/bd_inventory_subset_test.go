@@ -991,9 +991,9 @@ func subsetFailureAt(v bdTrustVerdict, rule bdflags.SubsetRule, path, flag strin
 }
 
 // TestBdSubsetRefusesANewSubcommandOfAForwardedCommand: gc bd forwards
-// `bd show <word>`, so a later build that adds a subcommand under show (or
-// under any forwarded command with no pinned children) is refused: bd would
-// run it for that word, while gc judged show.
+// `bd show <word>` with the word as an argument of show, so a later build
+// that adds a subcommand under show (or under any forwarded command with no
+// pinned children) is refused.
 func TestBdSubsetRefusesANewSubcommandOfAForwardedCommand(t *testing.T) {
 	for _, path := range []string{"show", "close", "list", "comments add"} {
 		t.Run(path, func(t *testing.T) {
@@ -1213,9 +1213,8 @@ func TestBdExactRuleKeepsIdentityOnEveryWalkedPath(t *testing.T) {
 }
 
 // TestBdSubsetHelpIsForwardedOnlyWithNoWordAfterTheCommand: under a subset
-// admission --help is forwarded only as `gc bd <command> --help`: a word
-// after the command could name a command the build added there. The exact
-// rule is unchanged.
+// admission --help is forwarded only as `gc bd <command> --help`, with no
+// word after the command. The exact rule is unchanged.
 func TestBdSubsetHelpIsForwardedOnlyWithNoWordAfterTheCommand(t *testing.T) {
 	inv := rc2(t)
 	v, _ := subsetVerdict(t, func(root *cobra.Command, cmds map[string]*cobra.Command) {
@@ -1324,6 +1323,61 @@ func TestBdHelpShapeAndListingsAreRead(t *testing.T) {
 			f := c.Flags().Lookup("limit")
 			f.NoOptDefVal, f.Hidden = "50", true
 			c.Long = "List issues.\n\nFlags:\n" + line
+		},
+		"a forwarding parent's new child under a group titled More": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["comments"]
+			c.AddGroup(&cobra.Group{ID: "more", Title: "More"})
+			child := newCommandThatRuns("zz", false)
+			child.GroupID = "more"
+			c.AddCommand(child)
+		},
+		"a forwarding parent's new child under a group titled Examples": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["comments"]
+			c.AddGroup(&cobra.Group{ID: "ex", Title: "Examples:"})
+			child := newCommandThatRuns("zz", false)
+			child.GroupID = "ex"
+			c.AddCommand(child)
+		},
+		"a forwarding parent's new child under a group titled Flags": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["comments"]
+			c.AddGroup(&cobra.Group{ID: "fl", Title: "Flags:"})
+			child := newCommandThatRuns("zz", false)
+			child.GroupID = "fl"
+			c.AddCommand(child)
+		},
+		"a second show registered first, listed under an odd title": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			root.AddGroup(&cobra.Group{ID: "odd", Title: "1. More:"})
+			dup := cloneFlagsOf(cmds["show"], "show", false)
+			dup.GroupID = "odd"
+			registerFirst(root, dup)
+		},
+		"a forwarded command with no alias gains a child gc cannot read": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			cmds["list"].AddCommand(newCommandThatRuns("all.open", false))
+		},
+		"a flag block in the Example text, every flag hidden": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["close"]
+			c.Flags().Lookup("reason").NoOptDefVal = "Closed"
+			c.Flags().VisitAll(func(f *pflag.Flag) { f.Hidden = true })
+			c.Example = "Flags:\n" + closeFlags
+		},
+		"an Aliases section from the Example text of a command answering an alias probe": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			x := &cobra.Command{
+				Use: "aa", Hidden: true, Run: func(*cobra.Command, []string) {},
+				Annotations: map[string]string{cobra.CommandDisplayNameAnnotation: "status"},
+				Example:     "Aliases:\n  status, stats",
+			}
+			x.Flags().AddFlagSet(cmds["status"].LocalNonPersistentFlags())
+			x.Aliases = []string{"stats"}
+			registerFirst(root, x)
+		},
+		"a command named like a pinned alias, with no aliases, printing Aliases from its Example text": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			x := &cobra.Command{
+				Use: "stats", Hidden: true, Run: func(*cobra.Command, []string) {},
+				Annotations: map[string]string{cobra.CommandDisplayNameAnnotation: "status"},
+				Example:     "Aliases:\n  status, stats",
+			}
+			x.Flags().AddFlagSet(cmds["status"].LocalNonPersistentFlags())
+			registerFirst(root, x)
 		},
 		"a hidden command whose Use holds a newline": func(root *cobra.Command, cmds map[string]*cobra.Command) {
 			x := &cobra.Command{Use: "list\nx", Aliases: []string{"list"}, Hidden: true, Run: func(*cobra.Command, []string) {}}
@@ -1445,5 +1499,100 @@ func TestBdSubsetHelpAsBdLooksItUp(t *testing.T) {
 		if got := resolveBdSplitCommandFor(exact, argv, "/scope"); got.refusal != "" {
 			t.Errorf("exact: %q refused: %s", argv, got.refusal)
 		}
+	}
+}
+
+// TestBdGroupedChildrenAreReadUnderEveryTitle: a new child listed under a
+// command group of any title, under each forwarding parent, and a second
+// show listed only under such a title, are read, and the build is refused,
+// for a build reporting the pinned version and for a later one.
+func TestBdGroupedChildrenAreReadUnderEveryTitle(t *testing.T) {
+	inv := rc2(t)
+	for _, title := range []string{"More", "1. More:", "Admin: tools", "Examples:", "Additional help topics:", "Flags:", "Aliases:"} {
+		for _, parent := range []string{"comments", "mol wisp", "state"} {
+			for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
+				t.Run(title+"/"+parent+"/"+version, func(t *testing.T) {
+					v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+						c := cmds[parent]
+						c.AddGroup(&cobra.Group{ID: "g", Title: title})
+						child := newCommandThatRuns("zz", false)
+						child.GroupID = "g"
+						c.AddCommand(child)
+					}, version)
+					if _, ok := bdAdmissionFromVerdict(v); ok {
+						t.Fatalf("admitted as %q", v.Match)
+					}
+				})
+			}
+		}
+		t.Run(title+"/a second show", func(t *testing.T) {
+			v, _ := subsetVerdict(t, func(root *cobra.Command, cmds map[string]*cobra.Command) {
+				root.AddGroup(&cobra.Group{ID: "g", Title: title})
+				dup := cloneFlagsOf(cmds["show"], "show", false)
+				dup.GroupID = "g"
+				registerFirst(root, dup)
+			}, inv.PinnedVersion())
+			if _, ok := bdAdmissionFromVerdict(v); ok {
+				t.Fatalf("admitted as %q", v.Match)
+			}
+		})
+	}
+}
+
+// TestBdExampleTextIsNeverReadAsStructure: a command's Example text is
+// printed after its Usage section, where gc reads structure, so a help
+// with an Examples section there is refused, whatever it holds: a flag
+// block standing in for hidden flags, an Aliases section, or plain
+// examples.
+func TestBdExampleTextIsNeverReadAsStructure(t *testing.T) {
+	inv := rc2(t)
+	block := inv.HelpTree()["close"].Flags
+	for name, mutate := range map[string]bdMirrorMutation{
+		"a flag block for hidden flags": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			c := cmds["close"]
+			c.Flags().Lookup("reason").NoOptDefVal = "Closed"
+			c.Flags().VisitAll(func(f *pflag.Flag) { f.Hidden = true })
+			c.Example = "Flags:\n" + block
+		},
+		"an Aliases section": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			x := &cobra.Command{
+				Use: "stats", Hidden: true, Run: func(*cobra.Command, []string) {},
+				Annotations: map[string]string{cobra.CommandDisplayNameAnnotation: "status"},
+				Example:     "Aliases:\n  status, stats",
+			}
+			x.Flags().AddFlagSet(cmds["status"].LocalNonPersistentFlags())
+			registerFirst(root, x)
+		},
+		"plain examples on a forwarded command": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			cmds["close"].Example = "  bd close gc-1"
+		},
+	} {
+		for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
+			t.Run(name+"/"+version, func(t *testing.T) {
+				v, _ := subsetVerdict(t, mutate, version)
+				if _, ok := bdAdmissionFromVerdict(v); ok {
+					t.Fatalf("admitted as %q", v.Match)
+				}
+			})
+		}
+	}
+}
+
+// TestBdSubsetShapeOfAForwardedCommandWithoutAnAlias: a forwarded command
+// with no pinned alias (list, update, ready) that gains a child whose
+// listing line gc cannot read is refused by the walked path's own shape
+// check, the only check that sees it.
+func TestBdSubsetShapeOfAForwardedCommandWithoutAnAlias(t *testing.T) {
+	for _, path := range []string{"list", "update", "ready"} {
+		t.Run(path, func(t *testing.T) {
+			v, _ := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+				cmds[path].AddCommand(newCommandThatRuns("all.open", false))
+			}, "1.5.3")
+			if _, ok := bdAdmissionFromVerdict(v); ok || v.Subset == nil || !slices.ContainsFunc(v.Subset.Failures, func(f bdflags.SubsetFailure) bool {
+				return f.Rule == bdflags.RuleIdentity && f.Kind == bdflags.IdentityShape && f.Path == path
+			}) {
+				t.Fatalf("verdict %q, subset %+v; want a shape refusal at %q", v.Match, v.Subset, path)
+			}
+		})
 	}
 }
