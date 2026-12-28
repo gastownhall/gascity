@@ -757,9 +757,9 @@ SQL
 }
 
 # close_workflow_roots <wisp|issue> <ids> closes one census page's stale
-# workflow roots. Wisp roots are stamped with the skipped outcome first: a
-# crash between the two verbs leaves an open root that a later census selects
-# again.
+# workflow roots. Wisp roots are stamped with the skipped outcome first, and
+# only the stamped ones are closed: a failed stamp, or a crash between the two
+# verbs, leaves an open root that a later census selects again.
 close_workflow_roots() {
     local kind="$1"
     local ids="$2"
@@ -783,6 +783,7 @@ close_workflow_roots() {
             scope_anomaly "stamping stale workflow wisp roots failed for $SCOPE_CHUNK_FAILED bead(s) in $SCOPE_DB: $(sanitize_output "$SCOPE_CHUNK_ERRORS")"
         fi
         [ "$SCOPE_CHUNK_OK" -gt 0 ] || return 0
+        ids=$(printf '%s\n' "$SCOPE_CHUNK_OK_IDS" | tr ' ' '\n')
     fi
     close_ids "closing stale inactive workflow $kind roots" "$ids" "$WORKFLOW_ROOT_CLOSE_REASON"
     TOTAL_WORKFLOW_ROOTS_CLOSED=$((TOTAL_WORKFLOW_ROOTS_CLOSED + CLOSE_IDS_OK))
