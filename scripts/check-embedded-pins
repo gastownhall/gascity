@@ -17,7 +17,11 @@ Checks:
             BD_VERSION is a warning, and Dolt is checked against the pinned bd:
             gc moves bd series in a minor release (bridge policy), so a new
             beads minor must not turn main's nightly red. A newer patch on the
-            pinned series stays an error, also after a newer series ships. --bd-advisory (RC Gate) turns any
+            pinned series stays an error, also after a newer series ships.
+            A BD_VERSION that is a release candidate (-rc.N) of a version beads
+            has not released is a warning too, with Dolt checked against it: there is
+            no release to move to. It is an error once that version or a later
+            one is released. --bd-advisory (RC Gate) turns any
             newer beads release into a warning and checks Dolt against the
             pinned bd.
             beads measures each Dolt release before raising its pin (Dolt
@@ -236,6 +240,12 @@ def release_version(value: str) -> tuple[int, ...] | None:
     return parts + (0,) * (3 - len(parts))
 
 
+def prerelease_base(value: str) -> tuple[int, ...] | None:
+    """(1, 5, 0) for "v1.5.0-rc.2"; None for anything that is not a release candidate of a full version."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)-rc\.?\d+", value)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
 def check_releases(
     root: Path,
     latest_bd: str | None,
@@ -254,8 +264,22 @@ def check_releases(
     if bd != latest_bd:
         message = f"deps.env BD_VERSION={bd}, latest beads release is {latest_bd}"
         pinned, latest = release_version(bd), release_version(latest_bd)
+        prerelease = prerelease_base(bd)
         if bd_advisory:
             print(f"::warning title=bd pin behind latest beads release::{message}")
+            qualifying_bd = bd
+        elif prerelease is not None and latest is not None and prerelease > latest:
+            if latest_in_series is None and not offline_series:
+                latest_in_series = latest_series_release_tag(BEADS_REPO, prerelease)
+            newest = release_version(latest_in_series) if latest_in_series else None
+            if newest is not None and newest >= prerelease:
+                errors.append(f"deps.env BD_VERSION={bd} is a prerelease, and beads {latest_in_series} is released")
+            else:
+                print(
+                    f"::warning title=bd pin is a beads prerelease::deps.env BD_VERSION={bd} is a prerelease of a "
+                    f"version beads has not released; latest beads release is {latest_bd}. Dolt is checked against "
+                    f"the pinned {bd}"
+                )
             qualifying_bd = bd
         elif pinned is not None and latest is not None and pinned[:2] < latest[:2]:
             series = f"{pinned[0]}.{pinned[1]}"
