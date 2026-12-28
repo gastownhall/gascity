@@ -586,3 +586,63 @@ func TestBdOtherServiceRefusesConnectionVerbs(t *testing.T) {
 		}
 	}
 }
+
+// bdIDFlagValueRefused are argvs whose id-valued flag (MF8) holds a value, or
+// a --deps entry, that is not a bead id.
+var bdIDFlagValueRefused = [][]string{
+	{"dep", "add", "demo-abc", "--blocked-by", "-Rwork"},
+	{"dep", "add", "demo-abc", "--depends-on", "-Rwork"},
+	{"dep", "add", "demo-abc", "--blocked-by", "//work/x"},
+	{"create", "--title", "t", "--deps", "blocks:-Rwork"},
+	{"create", "--title", "t", "--deps", "blocks://work/x"},
+	{"create", "--title", "t", "--waits-for", "-Rwork"},
+	{"create", "--title", "t", "--deps", "demo-1,blocks:--db=/tmp/x"},
+	{"create", "--title", "t", "--deps=//work/x"},
+	{"create", "--title", "t", "--event-target", "//work/x"},
+	{"list", "--filter-parent=-C/tmp/x"},
+	{"ready", "--mol", "//work/x"},
+}
+
+// TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag (MF8): every flag whose
+// value names a bead is checked, --deps entry by entry, with or without an
+// inventory, on single-store and split cities.
+func TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag(t *testing.T) {
+	for name, inv := range map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	} {
+		for _, split := range []bool{false, true} {
+			for _, argv := range bdIDFlagValueRefused {
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); !refused {
+					t.Errorf("%s split=%v: gc bd %s was forwarded: %q; want it refused", name, split, strings.Join(argv, " "), msg)
+				} else if name == "bd-1.5.0" && msg != bdQualifiedOperandRefusalMsg {
+					t.Errorf("%s split=%v: gc bd %s refusal = %q; want the qualified-operand refusal", name, split, strings.Join(argv, " "), msg)
+				}
+			}
+			for _, argv := range [][]string{
+				{"dep", "add", "demo-abc", "--blocked-by", "demo-2"},
+				{"create", "--title", "t", "--deps", "blocks:demo-2,demo-3"},
+				{"create", "--title", "t", "--deps", "discovered-from:external:proj:cap"},
+				{"create", "--title", "t", "--waits-for=demo-2"},
+			} {
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); refused {
+					t.Errorf("%s split=%v: gc bd %s was refused: %q; want it forwarded", name, split, strings.Join(argv, " "), msg)
+				}
+			}
+		}
+	}
+	// Every listed flag exists in some pinned inventory.
+	declared := map[string]bool{}
+	for _, inv := range bdflags.Inventories() {
+		for _, c := range inv.Commands {
+			for _, f := range append(slices.Clone(c.Local), c.Persistent...) {
+				declared["--"+f.Name] = true
+			}
+		}
+	}
+	for _, f := range bdIDValueFlags {
+		if !declared[f] {
+			t.Errorf("bdIDValueFlags names %s, which no pinned bd declares", f)
+		}
+	}
+}

@@ -196,3 +196,27 @@ func TestGcBdRefusesOtherServiceSelectorsOnEveryCity(t *testing.T) {
 		}
 	}
 }
+
+// TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity (MF8): an id-valued flag
+// whose value or --deps entry is not a bead id is refused on a single-store
+// and a split city with no bd exec, before a judge reads it.
+func TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity(t *testing.T) {
+	for cityName, opts := range map[string]bdParityOpts{
+		"single-store": {},
+		"split":        {storage: bdSQLRefusalSplitStorage},
+	} {
+		for _, argv := range bdIDFlagValueRefused[:6] {
+			t.Run(cityName+"/"+strings.Join(argv, " "), func(t *testing.T) {
+				c := newBdParityCity(t, opts)
+				pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
+				var stdout, stderr bytes.Buffer
+				if code := doBd(argv, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
+					t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())
+				}
+				if log := readBdParityLog(t, c.scratch); log != "" {
+					t.Errorf("bd ran:\n%s", log)
+				}
+			})
+		}
+	}
+}

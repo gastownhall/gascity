@@ -73,8 +73,9 @@ const bdRemoteFlagRefusalMsg = "gc bd: refused: -R/--remote names another bd ser
 // passed on.
 //
 // The id-valued flags (bdIDValueFlags) name a bead too, and gc's judges
-// read their values as ids, so a value that starts with // or - is refused,
-// in either the separate or the =value form.
+// read their values as ids, so a value (or, for a list such as --deps, an
+// entry) that starts with // or - is refused, in either the separate or the
+// =value form.
 //
 // On a split city (split true), an operand that starts with // or - in any
 // bead-id position of an allowlisted command is refused here too
@@ -115,8 +116,10 @@ func bdOtherServiceRefusal(bdArgs []string, split bool, inventory func() (*bdfla
 		return bdConnectionVerbRefusalMsg(verb), true
 	}
 	for _, long := range bdIDValueFlags {
-		if slices.ContainsFunc(res.Flags[long], bdNotABeadID) {
-			return bdQualifiedOperandRefusalMsg, true
+		for _, v := range res.Flags[long] {
+			if bdIDValueRefused(long, v) {
+				return bdQualifiedOperandRefusalMsg, true
+			}
 		}
 	}
 	for _, f := range bdStoreFlags {
@@ -339,10 +342,43 @@ func isQualifiedOperand(arg string) bool { return strings.HasPrefix(arg, "//") }
 // a bead id never starts with // or -.
 func bdNotABeadID(s string) bool { return isQualifiedOperand(s) || strings.HasPrefix(s, "-") }
 
-// bdIDValueFlags are the flags whose value is a bead id that gc's guards and
-// judges read (show --id, duplicate --of, supersede --with, create and update
-// --parent, create --blocks).
-var bdIDValueFlags = []string{"--id", "--of", "--with", "--parent", "--blocks"}
+// bdIDValueFlags are every flag, in any pinned bd, whose value names a bead
+// (a list of them, comma-separated, counts entry by entry): show --id,
+// duplicate --of, supersede --with, --parent and its list alias
+// --filter-parent, --blocks, dep add --blocked-by and --depends-on, create
+// --waits-for and --event-target, ready --mol, mol pour --attach,
+// provenance record --issue, audit record --issue-id, and the tracker syncs'
+// --issues. create --deps is bdDepsFlag.
+var bdIDValueFlags = []string{
+	"--id", "--of", "--with", "--parent", "--filter-parent", "--blocks",
+	"--blocked-by", "--depends-on", "--waits-for", "--event-target", "--mol",
+	"--attach", "--issue", "--issue-id", "--issues", bdDepsFlag,
+}
+
+// bdDepsFlag is create's --deps: comma-separated `type:id` or bare `id`
+// entries.
+const bdDepsFlag = "--deps"
+
+// bdIDValueRefused reports whether the value given to the id-valued flag
+// name holds an entry that is not a bead id: the whole value, each
+// comma-separated entry, and for --deps each entry's id after `type:`.
+func bdIDValueRefused(name, value string) bool {
+	if bdNotABeadID(value) {
+		return true
+	}
+	for _, entry := range strings.Split(value, ",") {
+		entry = strings.TrimSpace(entry)
+		if bdNotABeadID(entry) {
+			return true
+		}
+		if name == bdDepsFlag {
+			if _, id, typed := strings.Cut(entry, ":"); typed && bdNotABeadID(strings.TrimSpace(id)) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // bdIDValueFlagFallbackScan refuses, without a parse, an id-valued flag
 // before -- whose value (=value, or the next argument) is not a bead id.
@@ -361,7 +397,7 @@ func bdIDValueFlagFallbackScan(args []string) bool {
 			}
 			value = args[i+1]
 		}
-		if bdNotABeadID(value) {
+		if bdIDValueRefused(name, value) {
 			return true
 		}
 	}
