@@ -832,9 +832,13 @@ func TestInitSplitFloorAppliesToOSSPinnedInventoriesOnly(t *testing.T) {
 	sawEnterpriseBelowFloor := false
 	for _, inv := range bdflags.Inventories() {
 		t.Run(inv.Name, func(t *testing.T) {
-			stubInitBDVersion(t, "bd version "+inv.Version)
+			stubInitBDVersion(t, "bd version "+inv.PinnedVersion())
 			stubInitSplitBDJudge(t, inv.Name, nil)
-			belowFloor := compareVersions(inv.Version, initSplitBDMinVersion) < 0
+			cmp, err := bdflags.CompareBdVersions(inv.PinnedVersion(), initSplitBDMinVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			belowFloor := cmp < 0
 			enterprise := inventoryIsEnterprise(inv)
 			if belowFloor && enterprise {
 				sawEnterpriseBelowFloor = true
@@ -842,12 +846,12 @@ func TestInitSplitFloorAppliesToOSSPinnedInventoriesOnly(t *testing.T) {
 			notice := splitBDFloorHold().notice()
 			if wantAdmit := enterprise || !belowFloor; wantAdmit {
 				if notice != "" {
-					t.Errorf("bd v%s matching %s (enterprise=%t) held single-store: %s", inv.Version, inv.Name, enterprise, notice)
+					t.Errorf("bd v%s matching %s (enterprise=%t) held single-store: %s", inv.PinnedVersion(), inv.Name, enterprise, notice)
 				}
 				return
 			}
 			if notice == "" {
-				t.Fatalf("OSS bd v%s matching pinned %s admitted to split; the v%s floor holds OSS releases below it single-store", inv.Version, inv.Name, initSplitBDMinVersion)
+				t.Fatalf("OSS bd v%s matching pinned %s admitted to split; the v%s floor holds OSS releases below it single-store", inv.PinnedVersion(), inv.Name, initSplitBDMinVersion)
 			}
 			for _, want := range []string{"single-store", "upgrade bd", initSplitBDMinVersion} {
 				if !strings.Contains(notice, want) {
@@ -874,6 +878,12 @@ func TestResolveInitStorageSplitAdmissionRuling(t *testing.T) {
 		{name: "OSS 1.3.0", version: "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)"},
 		{name: "OSS 1.3.1", version: "bd version 1.3.1 (c1c4b642a: HEAD@c1c4b642ac1c)", inventory: "bd-1.3.2"},
 		{name: "OSS 1.3.2", version: "bd version 1.3.2 (9b65b9e19: HEAD@9b65b9e198ac)", inventory: "bd-1.3.2", wantSplit: true},
+		// A prerelease of the floor orders below it by semver precedence
+		// (compareVersions read 1.3.2-rc.1 as 1.3.2.1, above the floor).
+		{name: "OSS 1.3.2-rc.1, a prerelease of the floor", version: "bd version 1.3.2-rc.1 (dev)", inventory: "bd-1.3.2"},
+		{name: "OSS 1.3.3-rc.1, a prerelease above the floor", version: "bd version 1.3.3-rc.1 (dev)", inventory: "bd-1.3.2", wantSplit: true},
+		// A version gc cannot order is held, never guessed above the floor.
+		{name: "unorderable version", version: "bd version 1.3.x (dev)", inventory: "bd-1.3.2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GC_BEADS", "bd")
