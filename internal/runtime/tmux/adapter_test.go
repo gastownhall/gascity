@@ -393,6 +393,90 @@ func TestProvider_RelaunchInWarmSession(t *testing.T) {
 	}
 }
 
+// Relaunch keeps the box's process env and does not deliver cfg.Env. That is
+// why every fingerprint field the agent receives only as process env is
+// provision-half (runtime.ProvisionFingerprint): making Relaunch deliver env
+// means revisiting that classification along with this test.
+func TestProvider_RelaunchKeepsProvisionTimeEnv(t *testing.T) {
+	if !hasTmux() {
+		t.Skip("tmux not installed")
+	}
+	cfg := DefaultConfig()
+	cfg.SocketName = privateSocketName("re")
+	p := NewProviderWithConfig(cfg)
+	name := "gc-test-relaunch-env-kept"
+	_ = p.Stop(name)
+	defer func() { _ = p.Stop(name) }()
+
+	workDir := t.TempDir()
+	marker := filepath.Join(workDir, "marker")
+	agentCmd := func(tag string) string {
+		return fmt.Sprintf(`sh -c 'printf %%s "%s delta=[${GC_ENV_DELTA-ABSENT}] added=[${GC_ENV_ADDED-ABSENT}]" > %s; sleep 300'`, tag, marker)
+	}
+	if err := p.Start(context.Background(), name, runtime.Config{
+		Command: agentCmd("created"),
+		WorkDir: workDir,
+		Env:     map[string]string{"GC_ENV_DELTA": "old"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitForMarker(t, marker, "created delta=[old] added=[ABSENT]")
+
+	if err := p.Relaunch(context.Background(), name, runtime.Config{
+		Command: agentCmd("respawned"),
+		WorkDir: workDir,
+		Env:     map[string]string{"GC_ENV_DELTA": "new", "GC_ENV_ADDED": "added"},
+	}); err != nil {
+		t.Fatalf("Relaunch: %v", err)
+	}
+	waitForMarker(t, marker, "respawned delta=[old] added=[ABSENT]")
+}
+
+// A full restart, unlike Relaunch, delivers the desired env, a removed key
+// included. A second session keeps the tmux server up across the restart, as
+// other agents' sessions do in a city.
+func TestProvider_RestartDropsRemovedEnv(t *testing.T) {
+	if !hasTmux() {
+		t.Skip("tmux not installed")
+	}
+	cfg := DefaultConfig()
+	cfg.SocketName = privateSocketName("rm")
+	p := NewProviderWithConfig(cfg)
+	keeper, name := "gc-test-env-removal-keeper", "gc-test-env-removal"
+	_ = p.Stop(name)
+	_ = p.Stop(keeper)
+	defer func() { _ = p.Stop(name); _ = p.Stop(keeper) }()
+
+	workDir := t.TempDir()
+	marker := filepath.Join(workDir, "marker")
+	agentCmd := func(tag string) string {
+		return fmt.Sprintf(`sh -c 'printf %%s "%s kept=[${GC_ENV_KEPT-ABSENT}] removed=[${GC_ENV_REMOVED-ABSENT}]" > %s; sleep 300'`, tag, marker)
+	}
+	if err := p.Start(context.Background(), keeper, runtime.Config{Command: "sleep 300", WorkDir: workDir}); err != nil {
+		t.Fatalf("Start keeper: %v", err)
+	}
+	if err := p.Start(context.Background(), name, runtime.Config{
+		Command: agentCmd("created"),
+		WorkDir: workDir,
+		Env:     map[string]string{"GC_ENV_KEPT": "kept", "GC_ENV_REMOVED": "removed"},
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitForMarker(t, marker, "created kept=[kept] removed=[removed]")
+
+	if err := p.Stop(name); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := p.Start(context.Background(), name, runtime.Config{
+		Command: agentCmd("restarted"),
+		WorkDir: workDir,
+		Env:     map[string]string{"GC_ENV_KEPT": "kept"},
+	}); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	waitForMarker(t, marker, "restarted kept=[kept] removed=[ABSENT]")
+}
+
 // MouseOn is a launch-half fingerprint field, so a mouse_mode edit on a live
 // session is relaunched in the warm box (ga-1rin4uzs). Start applies
 // MouseOn=false as session-level "mouse off" plus window-level

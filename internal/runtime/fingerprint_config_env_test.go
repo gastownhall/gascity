@@ -32,10 +32,11 @@ func configWithOperatorAuthoredEnv(t *testing.T, cfg Config, env map[string]stri
 	return cfg
 }
 
-// TestOperatorAuthoredEnvFingerprintIsDeterministicAndLaunchOnly defines the
-// Option A' runtime contract: operator-authored environment is core identity,
-// but it belongs exclusively to the cheap Launch half.
-func TestOperatorAuthoredEnvFingerprintIsDeterministicAndLaunchOnly(t *testing.T) {
+// TestOperatorAuthoredEnvFingerprintIsDeterministicAndProvisionOnly defines the
+// runtime contract: operator-authored environment is core identity, and it
+// belongs exclusively to the Provision half, because only a rebuilt box
+// delivers it to the agent.
+func TestOperatorAuthoredEnvFingerprintIsDeterministicAndProvisionOnly(t *testing.T) {
 	base := Config{Command: "agent"}
 	authored := map[string]string{
 		"ALPHA": "one",
@@ -56,23 +57,23 @@ func TestOperatorAuthoredEnvFingerprintIsDeterministicAndLaunchOnly(t *testing.T
 	if got, want := CoreFingerprint(one), CoreFingerprint(two); got != want {
 		t.Errorf("CoreFingerprint depends on config-authored env insertion order: got %q want %q", got, want)
 	}
-	if got, want := LaunchFingerprint(one), LaunchFingerprint(two); got != want {
-		t.Errorf("LaunchFingerprint depends on config-authored env insertion order: got %q want %q", got, want)
+	if got, want := ProvisionFingerprint(one), ProvisionFingerprint(two); got != want {
+		t.Errorf("ProvisionFingerprint depends on config-authored env insertion order: got %q want %q", got, want)
 	}
 	if CoreFingerprint(one) == CoreFingerprint(changed) {
 		t.Error("config-authored-env-only mutation did not change CoreFingerprint")
 	}
-	if LaunchFingerprint(one) == LaunchFingerprint(changed) {
-		t.Error("config-authored-env-only mutation did not change LaunchFingerprint")
+	if ProvisionFingerprint(one) == ProvisionFingerprint(changed) {
+		t.Error("config-authored-env-only mutation did not change ProvisionFingerprint")
 	}
-	if ProvisionFingerprint(one) != ProvisionFingerprint(changed) {
-		t.Error("config-authored-env-only mutation changed ProvisionFingerprint; operator env is Launch-tier")
+	if LaunchFingerprint(one) != LaunchFingerprint(changed) {
+		t.Error("config-authored-env-only mutation changed LaunchFingerprint; operator env is Provision-tier")
 	}
 	if !reflect.DeepEqual(authored, map[string]string{"ALPHA": "one", "BETA": "two"}) {
 		t.Errorf("fingerprinting mutated the caller-owned config-authored env map: %#v", authored)
 	}
 
-	// The dedicated Launch-tier map needs its own framing. Reusing the same
+	// The dedicated config-authored map needs its own framing. Reusing the same
 	// key/value in FingerprintExtra must describe a distinct Core identity.
 	extra := Config{Command: "agent", FingerprintExtra: map[string]string{"ALPHA": "one", "BETA": "two"}}
 	if CoreFingerprint(one) == CoreFingerprint(extra) {
@@ -81,7 +82,7 @@ func TestOperatorAuthoredEnvFingerprintIsDeterministicAndLaunchOnly(t *testing.T
 }
 
 // TestOperatorAuthoredEnvFingerprintTreatsNilAndEmptyAsEquivalent prevents an
-// empty authored-env table from causing a relaunch relative to an omitted one.
+// empty authored-env table from causing a restart relative to an omitted one.
 func TestOperatorAuthoredEnvFingerprintTreatsNilAndEmptyAsEquivalent(t *testing.T) {
 	nilEnv := configWithOperatorAuthoredEnv(t, Config{}, nil)
 	emptyEnv := configWithOperatorAuthoredEnv(t, Config{}, map[string]string{})

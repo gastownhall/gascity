@@ -18,8 +18,6 @@ var partitionHalfCases = []struct {
 	// LAUNCH (agent) half.
 	{"Command", "launch", func(c *Config) { c.Command += " --changed" }},
 	{"Lifecycle", "launch", func(c *Config) { c.Lifecycle = Lifecycle("persistent") }},
-	{"Upstream", "launch", func(c *Config) { c.Upstream = "bedrock" }},
-	{"OperatorEnv", "launch", func(c *Config) { c.OperatorEnv = envWith(c.OperatorEnv, "OPERATOR_KEY", "different") }},
 	{"MCPServers", "launch", func(c *Config) {
 		c.MCPServers = []MCPServerConfig{{Name: "mail", Transport: MCPTransport("stdio"), Command: "different-mcp"}}
 	}},
@@ -31,6 +29,9 @@ var partitionHalfCases = []struct {
 	{"SessionSetupScript", "launch", func(c *Config) { c.SessionSetupScript = "/different-setup.sh" }},
 
 	// PROVISION (box) half.
+	// Upstream and OperatorEnv reach the agent only as process env.
+	{"Upstream", "provision", func(c *Config) { c.Upstream = "bedrock" }},
+	{"OperatorEnv", "provision", func(c *Config) { c.OperatorEnv = envWith(c.OperatorEnv, "OPERATOR_KEY", "different") }},
 	{"Env", "provision", func(c *Config) { c.Env = envWith(c.Env, "GC_CITY", "different-city") }},
 	{"FingerprintExtra", "provision", func(c *Config) { c.FingerprintExtra = map[string]string{"pool": "different"} }},
 	{"PreStart", "provision", func(c *Config) { c.PreStart = []string{"echo different-prestart"} }},
@@ -95,14 +96,14 @@ var coreFieldHalf = map[string]string{
 	// LAUNCH (agent) half.
 	"Command":              "launch",
 	"Lifecycle":            "launch",
-	"Upstream":             "launch",
-	"OperatorEnv":          "launch",
 	"MCPServers":           "launch",
 	"AcceptStartupDialogs": "launch",
 	"MouseOn":              "launch",
 	"SessionSetup":         "launch",
 	"SessionSetupScript":   "launch",
 	// PROVISION (box) half.
+	"Upstream":            "provision",
+	"OperatorEnv":         "provision",
 	"Env":                 "provision",
 	"FingerprintExtra":    "provision",
 	"PreStart":            "provision",
@@ -243,5 +244,38 @@ func TestFreshOnlyExcludedFromCoreFingerprint(t *testing.T) {
 		if got, want := CoreFingerprintBreakdown(fresh), CoreFingerprintBreakdown(base); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s/CoreFingerprintBreakdown moved with FreshOnly", name)
 		}
+	}
+}
+
+// An operator-authored env edit and an upstream switch reach the agent only
+// through its process environment: template resolution writes the values into
+// Env (unhashed, not allow-listed) and hashes OperatorEnv or the upstream name.
+// No Relaunch carrier delivers process env, so each must move the Provision
+// half and leave the Launch half alone (#8072).
+func TestFingerprintPartitionEnvDeliveredFieldsAreProvision(t *testing.T) {
+	base := goldenFixtures()["comprehensive"]
+	for _, tc := range []struct {
+		name   string
+		mutate func(c *Config)
+	}{
+		{"OperatorEnv", func(c *Config) {
+			c.Env = envWith(c.Env, "GC_GATE_DELTA", "shadow")
+			c.OperatorEnv = envWith(c.OperatorEnv, "GC_GATE_DELTA", "shadow")
+		}},
+		{"Upstream", func(c *Config) {
+			c.Env = envWith(c.Env, "ANTHROPIC_BASE_URL", "https://bedrock.example")
+			c.Upstream = "bedrock"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := base
+			tc.mutate(&mutated)
+			if ProvisionFingerprint(base) == ProvisionFingerprint(mutated) {
+				t.Errorf("%s edit did not move the Provision half: a warm-box relaunch would drop the new env", tc.name)
+			}
+			if LaunchFingerprint(base) != LaunchFingerprint(mutated) {
+				t.Errorf("%s edit moved the Launch half", tc.name)
+			}
+		})
 	}
 }

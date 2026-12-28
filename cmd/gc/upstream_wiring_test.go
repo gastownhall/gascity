@@ -65,11 +65,15 @@ func TestResolveTemplateInjectsUpstreamServingEnv(t *testing.T) {
 	if cfg.Env["ANTHROPIC_API_KEY"] != "sk-ant-secret" {
 		t.Errorf("serving secret lost from cfg.Env")
 	}
-	// Switching the upstream NAME moves LaunchFingerprint (→ relaunch).
+	// Switching the upstream NAME moves ProvisionFingerprint (→ restart), so the
+	// new serving env reaches the agent.
 	switched := cfg
 	switched.Upstream = "anthropic"
-	if runtime.LaunchFingerprint(cfg) == runtime.LaunchFingerprint(switched) {
-		t.Error("switching upstream name must move LaunchFingerprint (so the reconciler relaunches)")
+	if runtime.ProvisionFingerprint(cfg) == runtime.ProvisionFingerprint(switched) {
+		t.Error("switching upstream name must move ProvisionFingerprint (so the reconciler restarts)")
+	}
+	if runtime.LaunchFingerprint(cfg) != runtime.LaunchFingerprint(switched) {
+		t.Error("switching upstream name must not move LaunchFingerprint")
 	}
 }
 

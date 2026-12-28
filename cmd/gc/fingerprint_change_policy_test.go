@@ -55,7 +55,10 @@ func v6Row(core, provision, launch, live string) []string {
 }
 
 // Kills a pool-size, skill, prompt or wake_mode edit that drains a running
-// session; a command, operator-env or MCP edit that no longer restarts it; a
+// session; a command, operator-env, upstream or MCP edit that no longer
+// restarts it; an operator-env or upstream edit relaunched in the warm box,
+// which never delivers it; a stored sub-hash of another field classification
+// that drains or relaunches a row whose core hash is current; a
 // deploy (or a rollback) that drains a v6 row's unchanged config instead of
 // A8's silent rebaseline, or whose rebaseline swallows a real drift, rewrites
 // the live pair, or drains a pending launch-only change instead of
@@ -73,6 +76,16 @@ func TestDecideRowFingerprintChangePolicy(t *testing.T) {
 		return tp
 	}
 	other := func(h string) string { return h[:len(h)-4] + "beef" }
+	// A row started by a binary that hashed operator env and upstream into the
+	// launch half: its core hash is current, its two sub-hashes are not.
+	envTP := mutate(func(tp *TemplateParams) {
+		tp.OperatorEnv = map[string]string{"GC_GATE_DELTA": "shadow"}
+		tp.Upstream = "bedrock"
+	})
+	envCfg := sessionCoreConfigForHashInfo(envTP, base)
+	cleared := envCfg
+	cleared.OperatorEnv, cleared.Upstream = nil, ""
+	otherPartition := v6Row(runtime.CoreFingerprint(envCfg), runtime.ProvisionFingerprint(cleared), runtime.FingerprintVersion+":other-launch", runtime.LiveFingerprint(envCfg))
 	relaunch, drain := []string{intentDriftRelaunch, decideDriftRelaunch}, []string{intentDrainBegin, decideDrainBegin + drainConfigDrift}
 	for _, tc := range []struct {
 		name       string
@@ -89,12 +102,15 @@ func TestDecideRowFingerprintChangePolicy(t *testing.T) {
 		{name: "wake_mode changed", tp: mutate(func(tp *TemplateParams) { delete(tp.FPExtra, "wake_mode") }), stored: current},
 		{name: "command changed relaunches", tp: mutate(func(tp *TemplateParams) { tp.Command = "run --other" }), stored: current, want: relaunch},
 		{name: "command changed drains where no relaunch", tp: mutate(func(tp *TemplateParams) { tp.Command = "run --other" }), stored: current, noRelaunch: true, want: drain},
+		{name: "operator env changed drains", tp: mutate(func(tp *TemplateParams) { tp.OperatorEnv = map[string]string{"GC_GATE_DELTA": "shadow"} }), stored: current, want: drain},
+		{name: "upstream changed drains", tp: mutate(func(tp *TemplateParams) { tp.Upstream = "bedrock" }), stored: current, want: drain},
+		{name: "sub-hashes of another partition under a current core hash are left alone", tp: envTP, stored: otherPartition},
 		{name: "mcp projection changed drains", tp: mutate(func(tp *TemplateParams) { tp.FPExtra["mcp:claude"] = "m2" }), stored: current, want: drain},
 		{name: "a v6 row with unchanged config rebaselines", tp: policyTP(), stored: prePolicy, want: []string{intentBaseline, decideBaselinePrePolicy}},
 		{name: "a v6 row whose pool size changed since drains once", tp: mutate(func(tp *TemplateParams) { tp.FPExtra["pool.max"] = "5" }), stored: prePolicy, want: drain},
 		{name: "a v6 row whose skill changed since drains once", tp: mutate(func(tp *TemplateParams) { tp.FPExtra["skills:plan"] = "h2" }), stored: prePolicy, want: drain},
 		{name: "a v6 row whose command changed since relaunches", tp: mutate(func(tp *TemplateParams) { tp.Command = "run --other" }), stored: prePolicy, want: relaunch},
-		{name: "a v6 row whose operator env changed since relaunches", tp: mutate(func(tp *TemplateParams) { tp.OperatorEnv = map[string]string{"PATH": "/opt/new-pin:/usr/bin"} }), stored: prePolicy, want: relaunch},
+		{name: "a v6 row whose operator env changed since drains once", tp: mutate(func(tp *TemplateParams) { tp.OperatorEnv = map[string]string{"PATH": "/opt/new-pin:/usr/bin"} }), stored: prePolicy, want: drain},
 		// The partition puts every core field in one half: a core drift whose
 		// stored halves both still match is no launch-only drift.
 		{name: "a v6 core drift whose stored halves match is no relaunch", tp: policyTP(), stored: v6Row(other(v6PolicyCore), v6PolicyProvision, v6PolicyLaunch, v6PolicyLive), want: drain},

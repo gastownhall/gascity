@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -418,4 +419,122 @@ func TestLaunchDriftRelaunchKeepsTheRecordedPermissions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// envDeliveredTP is a "worker" template whose agent got an operator-authored
+// env value and a serving upstream, as resolveTemplate projects them.
+func envDeliveredTP() TemplateParams {
+	return TemplateParams{
+		Command:          "claude",
+		SessionName:      "worker",
+		TemplateName:     "worker",
+		InstanceName:     "worker",
+		Alias:            "worker",
+		Prompt:           "do the work",
+		ResolvedProvider: forkClaude(),
+		Env:              map[string]string{"GC_GATE_REMOTE_ENABLED": "1", "GC_GATE_DELTA": "shadow"},
+		OperatorEnv:      map[string]string{"GC_GATE_REMOTE_ENABLED": "1", "GC_GATE_DELTA": "shadow"},
+		Upstream:         "bedrock",
+	}
+}
+
+// seedEnvDeliveredSession seeds env with an alive "worker" session on
+// envDeliveredTP and returns it with the config the reconciler desires for it.
+func seedEnvDeliveredSession(t *testing.T, env *reconcilerTestEnv) (runtime.Config, beads.Bead) {
+	t.Helper()
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	tp := envDeliveredTP()
+	env.desiredState["worker"] = tp
+	if err := env.sp.Start(context.Background(), "worker", runtime.Config{Command: "claude"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	session := env.createSessionBead("worker", "worker")
+	env.markSessionActive(&session)
+	env.setSessionMetadata(&session, map[string]string{"session_key": "warm-conversation"})
+	return sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID)), session
+}
+
+// An operator env edit on an alive session restarts it: no Relaunch carrier
+// delivers process env, so a relaunch would drop the edit and record it
+// applied (#8072).
+func TestReconcileSessionBeads_OperatorEnvDriftRestartsInsteadOfRelaunching(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	agentCfg, session := seedEnvDeliveredSession(t, env)
+	oldCfg := agentCfg
+	oldCfg.Env = maps.Clone(agentCfg.Env)
+	delete(oldCfg.Env, "GC_GATE_DELTA")
+	oldCfg.OperatorEnv = map[string]string{"GC_GATE_REMOTE_ENABLED": "1"}
+	oldCore := runtime.CoreFingerprint(oldCfg)
+	env.setSessionMetadata(&session, map[string]string{
+		"started_config_hash":    oldCore,
+		"started_provision_hash": runtime.ProvisionFingerprint(oldCfg),
+		"started_launch_hash":    runtime.LaunchFingerprint(oldCfg),
+		"started_live_hash":      runtime.LiveFingerprint(agentCfg),
+	})
+
+	env.reconcile([]beads.Bead{session})
+
+	if n := env.sp.CountCalls("Relaunch", "worker"); n != 0 {
+		t.Fatalf("operator env drift took the warm-box relaunch (%d call(s)), which never delivers env", n)
+	}
+	if ds := env.dt.get(session.ID); ds == nil || ds.reason != "config-drift" {
+		t.Fatalf("drain = %+v, want a config-drift drain; stderr=%s", ds, env.stderr.String())
+	}
+	if got := env.sessionInfo(session.ID).StartedConfigHash; got != oldCore {
+		t.Fatalf("started_config_hash = %q, want %q kept until the restart", got, oldCore)
+	}
+}
+
+// A session whose stored sub-hashes hash operator env and upstream into the
+// launch half is left alone while its core hash is current: nothing restarts
+// when a binary that classifies them as provision takes over.
+func TestReconcileSessionBeads_OtherPartitionSubHashesWithCurrentCoreDoNothing(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	agentCfg, session := seedEnvDeliveredSession(t, env)
+	cleared := agentCfg
+	cleared.OperatorEnv, cleared.Upstream = nil, ""
+	env.setSessionMetadata(&session, map[string]string{
+		"started_config_hash":    runtime.CoreFingerprint(agentCfg),
+		"started_provision_hash": runtime.ProvisionFingerprint(cleared),
+		"started_launch_hash":    runtime.FingerprintVersion + ":other-launch",
+		"started_live_hash":      runtime.LiveFingerprint(agentCfg),
+		"live_hash":              runtime.LiveFingerprint(agentCfg),
+	})
+	before, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	stops := env.sp.CountCalls("Stop", "worker")
+
+	env.reconcile([]beads.Bead{session})
+
+	if n := env.sp.CountCalls("Relaunch", "worker"); n != 0 {
+		t.Fatalf("Relaunch calls = %d, want 0", n)
+	}
+	if n := env.sp.CountCalls("Stop", "worker"); n != stops {
+		t.Fatalf("Stop calls = %d, want %d", n, stops)
+	}
+	if ds := env.dt.get(session.ID); ds != nil {
+		t.Fatalf("drain = %+v, want none; stderr=%s", ds, env.stderr.String())
+	}
+	after, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if was, is := driftMetadata(before.Metadata), driftMetadata(after.Metadata); !maps.Equal(was, is) {
+		t.Fatalf("drift metadata written:\nbefore %v\nafter  %v", was, is)
+	}
+}
+
+// driftMetadata is the part of a session row a config-drift decision writes:
+// the baselines, the deferral stamps and the conversation identity.
+func driftMetadata(meta map[string]string) map[string]string {
+	out := map[string]string{}
+	for key, value := range meta {
+		if strings.HasPrefix(key, "started_") || strings.Contains(key, "drift") ||
+			slices.Contains([]string{"live_hash", "core_hash_breakdown", "session_key", "continuation_reset_pending"}, key) {
+			out[key] = value
+		}
+	}
+	return out
 }
