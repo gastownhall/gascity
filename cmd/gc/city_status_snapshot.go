@@ -363,7 +363,7 @@ func collectCityStatusSnapshotFromStoreSnapshot(
 }
 
 const (
-	// orderSuppressionEventTailLimit bounds how far back collectCityStatusOrders
+	// orderSuppressionEventTailLimit bounds how far back cityStatusSuppressedOrders
 	// scans events.jsonl for events.OrderSuppressed. Mirrors internal/doctor's
 	// own orderFiringEventTailLimit (unexported, so not reusable directly): far
 	// enough back to catch an active suppression streak without scanning the
@@ -399,18 +399,10 @@ const (
 
 // newStatusOrderChecks builds the checks the text route's Orders leg runs:
 // the firing- and outcome-health checks doctor already runs.
-//
-// The firing-current check is wired with the same
-// doctor.WithOrderFiringCurrentLastRunFunc(doctorOrderFiringCurrentLastRunFunc(...))
-// option cmd_doctor.go's buildDoctorChecks uses (mirrored, not shared,
-// because the two live in different construction paths). Without it, an
-// order whose last firing falls outside the check's bounded events.jsonl
-// tail read has no fallback and gc status silently disagrees with gc
-// doctor, which does have the authoritative order-run-history lookup.
 // Indirected through a var so tests swap the check set.
 var newStatusOrderChecks = func(cfg *config.City, cityPath string, stderr io.Writer) []doctor.Check {
 	return []doctor.Check{
-		doctor.NewOrderFiringCurrentCheck(cfg, cityPath, doctor.WithOrderFiringCurrentLastRunFunc(doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, stderr))),
+		newOrderFiringCurrentCheck(cfg, cityPath, doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, stderr)),
 		doctor.NewOrderOutcomeHealthyCheck(cfg, cityPath),
 	}
 }

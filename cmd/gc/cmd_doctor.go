@@ -206,6 +206,18 @@ type buildDoctorChecksOpts struct {
 	RolloutResolveErr error
 }
 
+// newOrderFiringCurrentCheck builds the order-firing-current check for gc
+// doctor and for the Orders leg of gc status, so both judge an order by the
+// same rules: lastRun supplies order-run history the event log tail misses, and
+// an order the city's backend does not support is not expected to fire.
+func newOrderFiringCurrentCheck(cfg *config.City, cityPath string, lastRun doctor.OrderFiringCurrentLastRunFunc) *doctor.OrderFiringCurrentCheck {
+	return doctor.NewOrderFiringCurrentCheck(cfg, cityPath,
+		doctor.WithOrderFiringCurrentLastRunFunc(lastRun),
+		doctor.WithOrderFiringCurrentInapplicableFunc(func(a orders.Order) (string, bool) {
+			return orderInapplicableBackend(cityPath, cfg, a)
+		}))
+}
+
 // doctorOrderFiringCurrentLastRunFunc answers "when did this order last run"
 // for the order-firing check.
 //
@@ -368,12 +380,8 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		register(doctor.NewSkillCollisionCheck(cfg, cityPath))
 		register(doctor.NewSkillDanglingSinkCheck(doctorSkillStaticSinks(cityPath, cfg), materialize.LegacyOwnedRootsFor(cityPath), liveSessionSinks))
 		registerCityStoreCheck(doctor.NewSkillMissingSinkCheck(doctorSkillMissingSinkCandidates(cityPath, cfg)))
-		registerCityStoreCheck(doctor.NewOrderFiringCurrentCheck(cfg, cityPath,
-			doctor.WithOrderFiringCurrentLastRunFunc(
-				storeGate.OrderLastRun(cityPath, cfg, doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, opts.Stderr))),
-			doctor.WithOrderFiringCurrentInapplicableFunc(func(a orders.Order) (string, bool) {
-				return orderInapplicableBackend(cityPath, cfg, a)
-			})))
+		registerCityStoreCheck(newOrderFiringCurrentCheck(cfg, cityPath,
+			storeGate.OrderLastRun(cityPath, cfg, doctorOrderFiringCurrentLastRunFunc(cityPath, cfg, opts.Stderr))))
 		register(doctor.NewOrderOutcomeHealthyCheck(cfg, cityPath))
 		register(doctor.NewOrderDispatchFloorCheck(cfg, cityPath,
 			doctor.WithOrderDispatchFloorInapplicableFunc(func(a orders.Order) (string, bool) {

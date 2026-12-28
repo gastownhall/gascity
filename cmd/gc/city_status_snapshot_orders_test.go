@@ -287,14 +287,14 @@ func TestCityStatusOrdersSurfacesGateSuppression(t *testing.T) {
 }
 
 // TestCityStatusOrdersFallsBackToOrderRunHistoryOutsideEventTail is the
-// round-1 request-changes fix for ga-eua7hl: collectCityStatusOrders must
-// wire doctor.WithOrderFiringCurrentLastRunFunc the same way cmd_doctor.go's
-// buildDoctorChecks does (see TestBuildDoctorChecksOrderFiringCurrentUsesOrderRunHistory
+// round-1 request-changes fix for ga-eua7hl: the Orders leg must give the
+// firing check the order-run-history lookup that gc doctor's check has (see
+// TestBuildDoctorChecksOrderFiringCurrentUsesOrderRunHistory
 // in cmd_doctor_order_firing_test.go, whose fixture this mirrors). Without
 // that option, an order whose only event.jsonl evidence is stale (or,
 // on a busy city, has scrolled entirely outside the bounded
 // orderFiringEventTailLimit-line tail read) has no fallback, and
-// collectCityStatusOrders silently disagrees with gc doctor -- which does
+// the Orders leg silently disagrees with gc doctor -- which does
 // have the authoritative order-run-history lookup -- by reporting a false
 // stale/error for an order that is actually fine.
 //
@@ -377,13 +377,12 @@ name = "test-city"
 	var stderr bytes.Buffer
 	snapshot := collectCityStatusSnapshotWithOrders(sp, cfg, cityPath, store, &stderr)
 
-	// collectCityStatusOrders drops StatusOK results entirely (see the
-	// "continue" above), so the healthy-per-doctor check must produce no
-	// Orders entry at all. cityStatusOrder.Name is the *check's* name
-	// (doctor.CheckResult.Name, e.g. "order-firing-current") for rows from
-	// this loop -- not the order's own name -- matching how
-	// TestCityStatusOrdersSurfacesStaleFiring/RepeatedFailures look rows up
-	// via findCityStatusOrder(t, snapshot.Orders, wantResult.Name).
+	// cityStatusOrdersFromResults drops StatusOK results entirely, so the
+	// healthy-per-doctor check must produce no Orders entry at all.
+	// cityStatusOrder.Name is the *check's* name (doctor.CheckResult.Name, e.g.
+	// "order-firing-current") for check rows -- not the order's own name --
+	// matching how TestCityStatusOrdersSurfacesStaleFiring/RepeatedFailures look
+	// rows up via findCityStatusOrder(t, snapshot.Orders, wantResult.Name).
 	//
 	// Without the LastRunFunc wired, lastRun is nil, eventEvidenceSuffices
 	// still rejects the 13h-old event against the 4h interval, and
