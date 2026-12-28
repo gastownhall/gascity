@@ -550,20 +550,11 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	// guardArgs is bdArgs as the write guard and the close gate read it: the
-	// canonical verb first, whatever alias or leading global flags bdArgs uses
-	// (bd_guard_verb.go). bd itself still runs bdArgs.
-	// The inventory is consulted only when bdArgs is not already in that
-	// form and the known-flag scan finds a guarded verb or cannot decide.
-	guardArgs := bdArgs
-	if len(bdArgs) > 0 && !bdGuardVerbs[bdArgs[0]] {
-		fallback := bdGuardArgv(bdArgs, nil)
-		_, _, decided := bdRelocatedClassVerb(bdArgs)
-		if (len(fallback) > 0 && bdGuardVerbs[fallback[0]]) || !decided {
-			inv, _ := scopeInventory()
-			guardArgs = bdGuardArgv(bdArgs, inv)
-		}
-	}
+	// The write guard and the close gate read argv through bdGuardArgsFor
+	// (bd_guard_verb.go): the canonical verb first, whatever alias, leading
+	// global flags or command flags before the verb argv uses. bd itself
+	// still runs bdArgs.
+	guardArgs := bdGuardArgsFor(bdArgs, scopeInventory)
 	if ids, ok, _ := bdMutationWriteIDs(guardArgs); ok && slices.ContainsFunc(ids, bdNotABeadID) {
 		fmt.Fprintln(stderr, bdQualifiedOperandRefusalMsg) //nolint:errcheck // best-effort stderr
 		return 1
@@ -721,6 +712,9 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, classGuard.notice) //nolint:errcheck // best-effort stderr
 	}
 	bdArgs = classGuard.args
+	// The class guard consumes gc's own flags (--gc-allow-dangling-edges) and
+	// may rewrite the argv: the guard and the gate read the argv bd runs.
+	guardArgs = bdGuardArgsFor(bdArgs, scopeInventory)
 
 	// Disclose which store answers a read-only passthrough, so a zero-row
 	// result is distinguishable from a true empty (gastownhall/gascity#5170).

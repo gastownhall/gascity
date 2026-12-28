@@ -100,3 +100,129 @@ func TestGcBdWriteGuardAndCloseGateReadAliasesAsTheCanonicalVerb(t *testing.T) {
 		}
 	}
 }
+
+// TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns: argvs real bd (1.4.0,
+// 1.4.2, 1.5.0-rc.2) runs as a guarded command reach the write guard and the
+// close gate exactly as the argv bd treats them as does: done's reason
+// positional, command flags before the verb, empty arguments, and, without
+// an inventory, flags gc reads both ways.
+func TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns(t *testing.T) {
+	type pair struct {
+		name               string
+		variant, canonical []string
+		enforce            bool
+		noInventory        bool // only without an inventory
+		singleOnly         bool // the split gate refuses the variant first
+	}
+	pairs := []pair{
+		{name: "done takes its last positional as the reason", variant: []string{"done", "demo-abc", "ok"}, canonical: []string{"close", "demo-abc", "--reason", "ok"}, enforce: true},
+		{name: "done after a command flag", variant: []string{"-f", "dv7", "done", "demo-abc"}, canonical: []string{"close", "-f", "dv7", "--reason", "demo-abc"}, singleOnly: true},
+		{name: "status flag before update", variant: []string{"--status", "closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true},
+		{name: "inline status flag before update", variant: []string{"--status=closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true},
+		{name: "inline short status flag after a global flag", variant: []string{"--json", "-s=closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true},
+		{name: "command flag before the verb leaves an operand", variant: []string{"--force", "dv7", "close", "demo-abc"}, canonical: []string{"close", "--force", "dv7", "demo-abc"}, singleOnly: true},
+		{name: "empty argument before the verb", variant: []string{"", "close", "dv7"}, canonical: []string{"close", "dv7"}, singleOnly: true},
+		{name: "empty argument before update", variant: []string{"", "update", "dv7", "--status", "closed"}, canonical: []string{"update", "dv7", "--status", "closed"}, singleOnly: true},
+		{name: "no inventory: bool cluster", variant: []string{"-qv", "close", "dv7"}, canonical: []string{"close", "dv7"}, noInventory: true},
+		{name: "no inventory: reason flag before close", variant: []string{"--reason", "r", "close", "dv7"}, canonical: []string{"close", "dv7", "--reason", "r"}, noInventory: true},
+		{name: "no inventory: short reason before done", variant: []string{"-r", "r", "done", "dv7"}, canonical: []string{"close", "dv7", "--reason", "r"}, noInventory: true},
+		{name: "no inventory: short status before update", variant: []string{"-s", "closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true, noInventory: true},
+		{name: "no inventory: inline status before update", variant: []string{"--status=closed", "update", "demo-abc"}, canonical: []string{"update", "demo-abc", "--status", "closed"}, enforce: true, noInventory: true},
+	}
+	for cityName, opts := range map[string]bdParityOpts{
+		"single-store": {},
+		"split":        {storage: bdSQLRefusalSplitStorage},
+	} {
+		for _, p := range pairs {
+			if cityName == "split" && (p.singleOnly || p.noInventory) {
+				continue // the split gate refuses these first, or needs an inventory
+			}
+			inv := bdflags.InventoryByName("bd-1.5.0")
+			if p.noInventory {
+				inv = nil
+			}
+			t.Run(cityName+"/"+p.name, func(t *testing.T) {
+				want := runBdGuardCase(t, opts, inv, p.enforce, p.canonical)
+				got := runBdGuardCase(t, opts, inv, p.enforce, p.variant)
+				if got.code != want.code || got.ran != want.ran || strings.Join(got.reads, "\n") != strings.Join(want.reads, "\n") {
+					t.Errorf("gc bd %q = exit %d, ran %v, reads %q; bd's equivalent %q = exit %d, ran %v, reads %q\nstderr: %q\nequivalent's stderr: %q",
+						p.variant, got.code, got.ran, got.reads, p.canonical, want.code, want.ran, want.reads, got.stderr, want.stderr)
+				}
+				if want.code == 0 {
+					t.Errorf("bd's equivalent %q was not refused (stderr %q); the case proves nothing", p.canonical, want.stderr)
+				}
+			})
+		}
+	}
+	// done's reason is not a bead: `done demo-abc ok` passes the guard, as
+	// `close demo-abc --reason ok` does, though the parity fake would read
+	// "ok" as a colliding id.
+	for cityName, opts := range map[string]bdParityOpts{"single-store": {}, "split": {storage: bdSQLRefusalSplitStorage}} {
+		t.Run(cityName+"/done reason is not an id", func(t *testing.T) {
+			got := runBdGuardCase(t, opts, bdflags.InventoryByName("bd-1.5.0"), false, []string{"done", "demo-abc", "ok"})
+			if got.code != 0 || !got.ran {
+				t.Errorf("gc bd done demo-abc ok = exit %d, ran %v; stderr %q", got.code, got.ran, got.stderr)
+			}
+		})
+	}
+}
+
+// TestGcBdWriteGuardReadsTheArgvAfterGcConsumesItsOwnFlag: the class guard
+// consumes gc's own --gc-allow-dangling-edges, and the write guard reads the
+// argv bd then runs, so the delete is not refused for a flag bd never sees.
+func TestGcBdWriteGuardReadsTheArgvAfterGcConsumesItsOwnFlag(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts bdParityOpts
+		inv  *bdflags.Inventory
+	}{
+		"single-store/bd-1.5.0":     {bdParityOpts{}, bdflags.InventoryByName("bd-1.5.0")},
+		"single-store/no inventory": {bdParityOpts{}, nil},
+		"split/bd-1.5.0":            {bdParityOpts{storage: bdSQLRefusalSplitStorage}, bdflags.InventoryByName("bd-1.5.0")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newBdParityCity(t, tc.opts)
+			pinBdGuardInventory(t, tc.inv)
+			var stdout, stderr bytes.Buffer
+			if code := doBd([]string{"delete", "demo-abc", "--gc-allow-dangling-edges"}, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+			}
+			if log := readBdParityLog(t, c.scratch); !strings.Contains(log, "argv=delete demo-abc\n") {
+				t.Errorf("bd did not run delete demo-abc; bd log:\n%s", log)
+			}
+		})
+	}
+}
+
+// TestGcBdGuardReadsEachInvocationsOwnInventory: each gc bd invocation reads
+// its argv with the inventory of the bd it runs, and that inventory's verdict
+// decides: --extra-bool is a root bool in one inventory and unknown without
+// it, so the same argv is a collision refusal (after the guard's read) with
+// the inventory and an ambiguity refusal (no read) without one.
+func TestGcBdGuardReadsEachInvocationsOwnInventory(t *testing.T) {
+	inv := bdInventoryWithRootBool(t)
+	argv := []string{"--extra-bool", "close", "dv7"}
+	with := runBdGuardCase(t, bdParityOpts{}, inv, false, argv)
+	without := runBdGuardCase(t, bdParityOpts{}, nil, false, argv)
+	again := runBdGuardCase(t, bdParityOpts{}, inv, false, argv)
+	for name, run := range map[string]bdGuardRun{"with": with, "again": again} {
+		if run.code != 1 || !strings.Contains(run.stderr, "substring collision") || len(run.reads) == 0 {
+			t.Errorf("%s the inventory: exit %d, reads %q, stderr %q; want the write guard's collision refusal after its read", name, run.code, run.reads, run.stderr)
+		}
+	}
+	if without.code != 1 || !strings.Contains(without.stderr, "cannot safely verify") || len(without.reads) != 0 {
+		t.Errorf("without the inventory: exit %d, reads %q, stderr %q; want the ambiguity refusal with no read", without.code, without.reads, without.stderr)
+	}
+}
+
+// pinBdGuardInventory makes doBd resolve against inv (nil: none matches).
+func pinBdGuardInventory(t *testing.T, inv *bdflags.Inventory) {
+	t.Helper()
+	prev := bdSplitInventoryResolver
+	t.Cleanup(func() { bdSplitInventoryResolver = prev })
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+		if inv == nil {
+			return nil, errBdUninventoried
+		}
+		return inv, nil
+	}
+}
