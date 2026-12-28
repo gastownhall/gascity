@@ -482,7 +482,7 @@ func TestRunBdShowWatchResolvesCurrentOnce(t *testing.T) {
 			case polled <- struct{}{}:
 			case <-ctx.Done():
 			}
-		case "--db /p show mp-7":
+		case "--db /p show --id=mp-7":
 			_, _ = io.WriteString(stdout, "mp-7 [OPEN]\n")
 		default:
 			t.Errorf("unexpected bd call %q", joined)
