@@ -4102,7 +4102,7 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdLogText := string(bdData)
-	if !strings.Contains(bdLogText, "close ga-old --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --reason stale:auto-closed by reaper --json -- ga-old\n") {
 		t.Fatalf("reaper did not act on row-query stdout when Dolt emitted stderr warning:\n%s", bdLogText)
 	}
 	if strings.Contains(bdLogText, "non-fatal warning") {
@@ -4277,7 +4277,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if !strings.Contains(string(gcData), " close bd-wisp-owned --reason ") {
+	if !slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-owned") {
 		t.Fatalf("reaper did not close schema-safe stale wisp candidates through bd close:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "stale_wisps:2") || !strings.Contains(string(gcData), "closed_wisps:1") {
@@ -4300,7 +4300,7 @@ func TestReaperClosesGraphWorkflowWispTrackedToClosedRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if !strings.Contains(string(gcData), " close bd-wisp-fixture --reason ") {
+	if !slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-fixture") {
 		t.Fatalf("reaper did not close stale graph workflow wisp tracked to a closed root:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "stale_wisps:1") || !strings.Contains(string(gcData), "closed_wisps:1") {
@@ -4324,7 +4324,7 @@ func TestReaperDoesNotCloseStaleWispWithClosedBlocksPredecessor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if strings.Contains(string(gcData), " close bd-wisp-fixture") {
+	if slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-fixture") {
 		t.Fatalf("reaper closed a stale wisp through an ordinary closed blocks predecessor:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "stale_wisps:1") || !strings.Contains(string(gcData), "closed_wisps:0") {
@@ -4471,13 +4471,13 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdText := string(bdData)
-	if !strings.Contains(bdText, "update wisp-root-close --set-metadata gc.outcome=skipped --set-metadata close_reason=stale inactive workflow root auto-closed by reaper") {
+	if !strings.Contains(bdText, "update --set-metadata gc.outcome=skipped --set-metadata close_reason=stale inactive workflow root auto-closed by reaper --json -- wisp-root-close\n") {
 		t.Fatalf("reaper did not stamp the stale workflow wisp root's skipped outcome through bd update:\n%s", bdText)
 	}
-	if !strings.Contains(bdText, "close wisp-root-close --reason stale inactive workflow root auto-closed by reaper") {
+	if !strings.Contains(bdText, "close --reason stale inactive workflow root auto-closed by reaper --json -- wisp-root-close\n") {
 		t.Fatalf("reaper did not close the stale workflow wisp root through bd close:\n%s", bdText)
 	}
-	if !strings.Contains(bdText, "close issue-close --reason stale inactive workflow root auto-closed by reaper") {
+	if !strings.Contains(bdText, "close --reason stale inactive workflow root auto-closed by reaper --json -- issue-close\n") {
 		t.Fatalf("reaper did not close city workflow issue root through bd close:\n%s", bdData)
 	}
 
@@ -4512,7 +4512,7 @@ if [ -z "${GC_FAKE_SCOPE:-}" ]; then
 fi
 printf '%s|%s\n' "$GC_FAKE_SCOPE" "$*" >> "$DOLT_ARGS_LOG"
 census_open() {
-  closed=$(sed -n 's/.* args=close \(.*\) --reason .*/\1/p' "$BD_CALL_LOG" 2>/dev/null | tr '\n' ' ')
+  closed=$(sed -n 's/.* args=close .* -- \(.*\)$/\1/p' "$BD_CALL_LOG" 2>/dev/null | tr '\n' ' ')
   printf '%s\n' $CENSUS_ROOTS | LC_ALL=C sort -t: -k1,1 | LC_ALL=C awk -F: -v closed="$closed" '
     BEGIN { n = split(closed, c, " "); for (i = 1; i <= n; i++) gone[c[i]] = 1 }
     NF && !($1 in gone) { print $1 "," $2 }'
@@ -4577,6 +4577,12 @@ exit 0
 // root.
 const workflowRootReasonFlag = "--reason stale inactive workflow root auto-closed by reaper"
 
+// workflowRootCloseStep is the bd call log entry for one chunk of stale
+// workflow roots closed together: the flags come first and the ids follow --.
+func workflowRootCloseStep(ids string) string {
+	return " args=close " + workflowRootReasonFlag + " --json -- " + ids + "\n"
+}
+
 // newWorkflowRootCensusFixture is a scope fixture whose store serves the given
 // workflow roots of one kind (see workflowRootCensusStore). Its censuses start
 // at the first root unless a test overrides or deletes
@@ -4607,7 +4613,7 @@ func jumpRunClockAfterFirstRootClose(t *testing.T, binDir string) {
 		t.Fatalf("LookPath(date): %v", err)
 	}
 	writeExecutable(t, filepath.Join(binDir, "date"), `#!/bin/sh
-if [ "$1" = "+%s" ] && [ -n "${CENSUS_CLOCK_JUMP:-}" ] && grep -q ' args=close root-' "$BD_CALL_LOG" 2>/dev/null; then
+if [ "$1" = "+%s" ] && [ -n "${CENSUS_CLOCK_JUMP:-}" ] && grep -q ' args=close .* -- root-' "$BD_CALL_LOG" 2>/dev/null; then
   echo 4102444800
   exit 0
 fi
@@ -4633,8 +4639,63 @@ exec '`+realDate+`' "$@"
 `)
 }
 
+// loggedVerbCall is one chunked bd <verb> call read back from a bd or gc call
+// log: the flags before the final " -- " and the ids after it.
+type loggedVerbCall struct {
+	flags string
+	ids   []string
+}
+
+// loggedVerbCalls lists, in log order, the bd <verb> calls in a bd call log
+// ("... args=<verb> ...") or gc call log ("bd [--city C] [--rig R] <verb>
+// ..."). scope_bd_each_chunk passes the ids after --, behind the flags, so a
+// line without " -- " carries no ids and is skipped.
+func loggedVerbCalls(log, verb string) []loggedVerbCall {
+	var calls []loggedVerbCall
+	for _, line := range strings.Split(log, "\n") {
+		var rest string
+		if _, after, ok := strings.Cut(line, "args="+verb+" "); ok {
+			rest = after
+		} else if _, after, ok := strings.Cut(line, " "+verb+" "); ok {
+			rest = after
+		} else if after, ok := strings.CutPrefix(line, verb+" "); ok {
+			rest = after
+		} else {
+			continue
+		}
+		sep := strings.LastIndex(rest, " -- ")
+		if sep < 0 {
+			continue
+		}
+		calls = append(calls, loggedVerbCall{flags: rest[:sep], ids: strings.Fields(rest[sep+len(" -- "):])})
+	}
+	return calls
+}
+
+// loggedCloseIDs lists, in log order, the ids of every bd close call in a bd
+// or gc call log (see loggedVerbCalls).
+func loggedCloseIDs(log string) []string {
+	var ids []string
+	for _, call := range loggedVerbCalls(log, "close") {
+		ids = append(ids, call.ids...)
+	}
+	return ids
+}
+
+// loggedVerbForced reports whether a bd <verb> call in the log passed --force
+// with id among its operands.
+func loggedVerbForced(log, verb, id string) bool {
+	for _, call := range loggedVerbCalls(log, verb) {
+		if slices.Contains(strings.Fields(call.flags), "--force") && slices.Contains(call.ids, id) {
+			return true
+		}
+	}
+	return false
+}
+
 // workflowRootVerbIDs lists, space-separated in call order, the ids of every
-// bd <verb> call in a bd call log.
+// bd <verb> call in a bd call log. The ids are the operands after " -- ",
+// where scope_bd_each_chunk puts them behind the verb's flags.
 func workflowRootVerbIDs(log, verb string) string {
 	var ids []string
 	for _, line := range strings.Split(log, "\n") {
@@ -4642,8 +4703,11 @@ func workflowRootVerbIDs(log, verb string) string {
 		if !ok {
 			continue
 		}
-		args, _, _ = strings.Cut(args, " --")
-		ids = append(ids, strings.Fields(args)...)
+		_, operands, ok := strings.Cut(args, " -- ")
+		if !ok {
+			continue
+		}
+		ids = append(ids, strings.Fields(operands)...)
 	}
 	return strings.Join(ids, " ")
 }
@@ -4662,13 +4726,13 @@ func TestReaperWorkflowRootCensusClosesEachPageBeforeReadingTheNext(t *testing.T
 				if kind != "wisp" {
 					return nil
 				}
-				return []string{" args=update " + ids + " --set-metadata gc.outcome=skipped"}
+				return []string{" args=update --set-metadata gc.outcome=skipped --set-metadata close_reason=stale inactive workflow root auto-closed by reaper --json -- " + ids + "\n"}
 			}
 			steps := []string{"dolt census page after= limit=2\n"}
 			steps = append(steps, stamp("root-a")...)
-			steps = append(steps, " args=close root-a "+workflowRootReasonFlag, "dolt census page after=root-b limit=2\n")
+			steps = append(steps, workflowRootCloseStep("root-a"), "dolt census page after=root-b limit=2\n")
 			steps = append(steps, stamp("root-c root-d")...)
-			steps = append(steps, " args=close root-c root-d "+workflowRootReasonFlag)
+			steps = append(steps, workflowRootCloseStep("root-c root-d"))
 			assertContainsInOrder(t, bdText, steps...)
 			if got := strings.Count(bdText, "dolt census page "); got != 2 {
 				t.Fatalf("census read %d pages, want 2", got)
@@ -4737,7 +4801,7 @@ func TestReaperWorkflowRootCensusChecksTheCandidatesItFinds(t *testing.T) {
 			bdText := f.read(t, f.bdLog)
 			assertContainsInOrder(t, bdText,
 				"dolt census page after= limit=2\n",
-				" args=close root-a "+workflowRootReasonFlag,
+				workflowRootCloseStep("root-a"),
 				"dolt census page after=root-b limit=2\n",
 			)
 			if got := strings.Count(bdText, "dolt census page "); got != 2 {
@@ -4923,9 +4987,9 @@ func TestReaperWorkflowRootCensusFallsBackToOneRootPerPage(t *testing.T) {
 			bdText := f.read(t, f.bdLog)
 			assertContainsInOrder(t, bdText,
 				"dolt census page after= limit=1\n",
-				" args=close root-a "+workflowRootReasonFlag,
+				workflowRootCloseStep("root-a"),
 				"dolt census page after=root-a limit=1\n",
-				" args=close root-b "+workflowRootReasonFlag,
+				workflowRootCloseStep("root-b"),
 			)
 			if got := strings.Count(bdText, "dolt census page "); got != 2 {
 				t.Fatalf("census read %d pages, want one per root", got)
@@ -4989,9 +5053,9 @@ func TestReaperWorkflowRootCensusStartsAtItsStartAndWrapsAround(t *testing.T) {
 				steps: []string{
 					"dolt census start offset=1\n",
 					"dolt census page after=root-b limit=2\n",
-					" args=close root-c root-d " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-c root-d"),
 					"dolt census page after= until=root-b limit=2\n",
-					" args=close root-a " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-a"),
 				},
 				pages:  2,
 				closed: "root-c root-d root-a",
@@ -5007,9 +5071,9 @@ func TestReaperWorkflowRootCensusStartsAtItsStartAndWrapsAround(t *testing.T) {
 				steps: []string{
 					"dolt census start offset=0\n",
 					"dolt census page after=root-a limit=1\n",
-					" args=close root-b " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-b"),
 					"dolt census page after=root-b limit=1\n",
-					" args=close root-c " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-c"),
 					"dolt census page after= until=root-a limit=1\n",
 				},
 				pages:  3,
@@ -5575,7 +5639,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if !strings.Contains(string(gcData), " close bd-wisp-owned --reason ") || !strings.Contains(string(gcData), "closed_wisps:1") {
+	if !slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-owned") || !strings.Contains(string(gcData), "closed_wisps:1") {
 		t.Fatalf("reaper did not keep the successful close after a failed purge:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "purged:0") || strings.Contains(string(gcData), "purged:1") {
@@ -5716,7 +5780,7 @@ exit 0
 	// ga-city is unassigned, so its stale close is bare. The assigned/unassigned
 	// force split itself is covered by
 	// TestReaperStaleAutoCloseForcesAssignedIssueButKeepsUnassignedBare.
-	if !strings.Contains(bdLogText, "close ga-city --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --reason stale:auto-closed by reaper --json -- ga-city\n") {
 		t.Fatalf("reaper did not close city-scoped stale issue:\n%s", bdLogText)
 	}
 	if strings.Contains(bdLogText, "rig-old") {
@@ -5812,13 +5876,13 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdLogText := string(bdData)
-	if !strings.Contains(bdLogText, "close ga-assigned --force --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --force --reason stale:auto-closed by reaper --json -- ga-assigned\n") {
 		t.Fatalf("reaper did not force-close the assigned stale issue:\n%s", bdLogText)
 	}
-	if !strings.Contains(bdLogText, "close ga-open --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --reason stale:auto-closed by reaper --json -- ga-open\n") {
 		t.Fatalf("reaper did not close the unassigned stale issue bare:\n%s", bdLogText)
 	}
-	if strings.Contains(bdLogText, "close ga-open --force") {
+	if loggedVerbForced(bdLogText, "close", "ga-open") {
 		t.Fatalf("reaper force-closed an open/unassigned stale issue; it must stay bare:\n%s", bdLogText)
 	}
 
@@ -6061,17 +6125,10 @@ printf '%s\n' "$*" >> "$BD_CALL_LOG"
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if !strings.Contains(string(data), "close "+ordinaryID+" --reason stale:auto-closed by reaper") {
+	if !strings.Contains(string(data), "close --reason stale:auto-closed by reaper --json -- "+ordinaryID+"\n") {
 		t.Fatalf("reaper did not close ordinary stale task with the generic stale reason:\n%s", data)
 	}
-	var closed []string
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "close" {
-			closed = append(closed, fields[1])
-		}
-	}
-	return closed
+	return loggedCloseIDs(string(data))
 }
 
 func TestReaperDoesNotStaleCloseIssueWithFutureExpiresAt(t *testing.T) {
@@ -6138,7 +6195,7 @@ exit 0
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if strings.Contains(string(bdData), "close ga-future") {
+	if slices.Contains(loggedCloseIDs(string(bdData)), "ga-future") {
 		t.Fatalf("reaper stale-closed issue with explicit future expires_at:\n%s", bdData)
 	}
 
@@ -6221,10 +6278,10 @@ exit 0
 	// The expired nudge bead is unassigned, so the reaper must close it bare; an
 	// inserted --force would defeat bd's cross-actor guard. Pin the full argv and
 	// assert --force is absent so a regression toward forcing is caught.
-	if !strings.Contains(bdLogText, "close ga-expired --reason ttl:expired by reaper") {
+	if !strings.Contains(bdLogText, "close --reason ttl:expired by reaper --json -- ga-expired\n") {
 		t.Fatalf("reaper did not close elapsed nudge bead with the expected bare argv:\n%s", bdLogText)
 	}
-	if strings.Contains(bdLogText, "close ga-expired --force") {
+	if loggedVerbForced(bdLogText, "close", "ga-expired") {
 		t.Fatalf("reaper force-closed an unassigned expired nudge bead; the bare close must be preserved:\n%s", bdLogText)
 	}
 
@@ -6393,7 +6450,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if !strings.Contains(string(bdData), "close ga-city --reason stale:auto-closed by reaper") {
+	if !strings.Contains(string(bdData), "close --reason stale:auto-closed by reaper --json -- ga-city\n") {
 		t.Fatalf("reaper did not resolve city metadata through GC_CITY_PATH:\n%s", bdData)
 	}
 
@@ -6481,7 +6538,7 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdLogText := string(bdData)
-	if !strings.Contains(bdLogText, "args=close ga-city --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "args=close --reason stale:auto-closed by reaper --json -- ga-city\n") {
 		t.Fatalf("reaper did not close city issue:\n%s", bdLogText)
 	}
 	if !strings.Contains(bdLogText, "pwd="+canonicalCityDir) {
@@ -6497,7 +6554,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	wantRoute := "bd --city " + canonicalCityDir + " close ga-city --reason stale:auto-closed by reaper"
+	wantRoute := "bd --city " + canonicalCityDir + " close --reason stale:auto-closed by reaper --json -- ga-city"
 	if !strings.Contains(string(gcData), wantRoute) {
 		t.Fatalf("reaper did not route issue close through the explicit city scope %q:\n%s", wantRoute, gcData)
 	}
@@ -8594,6 +8651,16 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
     shift
     sep=""
     printf '['
+    # Chunked verbs pass their ids after --, behind the flags
+    # (scope_bd_each_chunk); single-id calls still lead with the id.
+    has_sep=""
+    for arg in "$@"; do
+      if [ "$arg" = "--" ]; then has_sep=1; fi
+    done
+    if [ -n "$has_sep" ]; then
+      while [ "$1" != "--" ]; do shift; done
+      shift
+    fi
     for arg in "$@"; do
       case "$arg" in
         -*) break ;;

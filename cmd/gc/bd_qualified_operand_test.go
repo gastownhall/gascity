@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // bdQualifiedRefused are argvs gc bd refuses on every city: a //NAME/ID
@@ -27,6 +28,45 @@ var bdQualifiedRefused = [][]string{
 	{"bdp", "update", "//work/x"},
 	{"bdp", "patch", "//work/x"},
 	{"bdp", "delete", "//work/x"},
+	// argvs the inventory cannot parse: the conservative scan decides them,
+	// because gc's own guards would read //work/x as an id first.
+	{"close", "//work/x", "--reason"},
+	{"close", "//work/x", "--force=maybe"},
+	{"update", "//work/x", "--title"},
+	{"delete", "//work/x", "--from-file"},
+	{"delete", "//work/x", "--force=maybe"},
+	{"show", "//work/x", "--bogus-flag"},
+	{"--bogus", "show", "//work/x"},
+	{"show", "--titel", "x", "//work/x"},
+	{"nosuch", "show", "//work/x"},
+	{"update", "gc-1", "--reason", "//not-an-operand"},
+	{"bdp", "--output-mode", "json", "get", "//work/x"},
+}
+
+// bdRemoteFlagRefused are argvs that name another bd service with bd's root
+// -R/--remote, in every spelling and position.
+var bdRemoteFlagRefused = [][]string{
+	{"-R", "prod", "list"},
+	{"-Rprod", "list"},
+	{"-R=prod", "list"},
+	{"--remote", "prod", "list"},
+	{"--remote=prod", "list"},
+	{"-qR", "prod", "list"},
+	{"-qRprod", "list"},
+	{"-vR=prod", "list"},
+	{"--actor", "bob", "-R", "prod", "list"},
+	{"list", "-R", "prod"},
+	{"list", "--remote=prod"},
+	{"show", "gc-1", "-Rprod"},
+	{"update", "gc-1", "--status", "open", "--remote", "prod"},
+}
+
+// bdRemoteFlagForwarded keep a command's own --remote, and -R after --.
+var bdRemoteFlagForwarded = [][]string{
+	{"dolt", "push", "--remote", "origin"},
+	{"dolt", "pull", "--remote=origin"},
+	{"list"},
+	{"comments", "add", "gc-1", "--", "-R"},
 }
 
 func inventoryOf(t *testing.T, name string) func() (*bdflags.Inventory, error) {
@@ -44,7 +84,7 @@ func inventoryOf(t *testing.T, name string) func() (*bdflags.Inventory, error) {
 func TestBdQualifiedOperandRefusalWithInventory(t *testing.T) {
 	inv := inventoryOf(t, "bd-1.5.0")
 	for _, argv := range bdQualifiedRefused {
-		msg, refused := bdQualifiedOperandRefusal(argv, false, inv)
+		msg, refused := bdOtherServiceRefusal(argv, false, inv)
 		if !refused {
 			t.Errorf("gc bd %s was not refused; want the qualified-operand refusal", strings.Join(argv, " "))
 			continue
@@ -57,9 +97,6 @@ func TestBdQualifiedOperandRefusalWithInventory(t *testing.T) {
 		{"show", "gc-1"},
 		{"list"},
 		{"list", "--title", "//x"},
-		// bd's update has no --reason: bd rejects the argv while parsing
-		// flags, before planQualified reads any operand.
-		{"update", "gc-1", "--reason", "//not-an-operand"},
 		{"update", "gc-1", "--title", "//not-an-operand"},
 		{"update", "gc-1", "--title=//not-an-operand"},
 		{"close", "gc-1", "--reason", "//not-an-operand"},
@@ -69,7 +106,7 @@ func TestBdQualifiedOperandRefusalWithInventory(t *testing.T) {
 		{"create", "--title", "//x"},
 		{"bdp", "list", "//x"},
 	} {
-		if msg, refused := bdQualifiedOperandRefusal(argv, false, inv); refused {
+		if msg, refused := bdOtherServiceRefusal(argv, false, inv); refused {
 			t.Errorf("gc bd %s was refused: %q; want it forwarded", strings.Join(argv, " "), msg)
 		}
 	}
@@ -84,10 +121,10 @@ func TestBdQualifiedOperandRefusalConsultsInventoryOnlyForSlashSlash(t *testing.
 		calls++
 		return bdflags.InventoryByName("bd-1.5.0"), nil
 	}
-	if _, refused := bdQualifiedOperandRefusal([]string{"show", "gc-1"}, false, inv); refused || calls != 0 {
+	if _, refused := bdOtherServiceRefusal([]string{"show", "gc-1"}, false, inv); refused || calls != 0 {
 		t.Fatalf("show gc-1: refused=%v, inventory calls=%d; want forwarded with no lookup", refused, calls)
 	}
-	if _, refused := bdQualifiedOperandRefusal([]string{"show", "//work/x"}, false, inv); !refused || calls != 1 {
+	if _, refused := bdOtherServiceRefusal([]string{"show", "//work/x"}, false, inv); !refused || calls != 1 {
 		t.Fatalf("show //work/x: refused=%v, inventory calls=%d; want refused after one lookup", refused, calls)
 	}
 }
@@ -106,7 +143,7 @@ func TestBdQualifiedOperandRefusalFallback(t *testing.T) {
 			[]string{"close", "gc-1", "--reason", "//conservatively-refused"},
 			[]string{"update", "gc-1", "--title", "//conservatively-refused"},
 		) {
-			msg, refused := bdQualifiedOperandRefusal(argv, false, inv)
+			msg, refused := bdOtherServiceRefusal(argv, false, inv)
 			if !refused || msg != bdQualifiedOperandRefusalMsg {
 				t.Errorf("%s: gc bd %s = (%q, %v); want the qualified-operand refusal", name, strings.Join(argv, " "), msg, refused)
 			}
@@ -120,7 +157,7 @@ func TestBdQualifiedOperandRefusalFallback(t *testing.T) {
 			{"bdp", "list", "//x"},
 			{"show", "gc//1"},
 		} {
-			if msg, refused := bdQualifiedOperandRefusal(argv, false, inv); refused {
+			if msg, refused := bdOtherServiceRefusal(argv, false, inv); refused {
 				t.Errorf("%s: gc bd %s was refused: %q; want it forwarded", name, strings.Join(argv, " "), msg)
 			}
 		}
@@ -189,14 +226,14 @@ func TestBdSplitRefusesQualifiedIDOperands(t *testing.T) {
 	inv := inventoryOf(t, "bd-1.5.0")
 	pinned, _ := inv()
 	for _, argv := range bdSplitIDOperandRefused {
-		if msg, refused := bdQualifiedOperandRefusal(argv, true, inv); !refused || msg != bdQualifiedOperandRefusalMsg {
+		if msg, refused := bdOtherServiceRefusal(argv, true, inv); !refused || msg != bdQualifiedOperandRefusalMsg {
 			t.Errorf("split: gc bd %s = (%q, %v); want the qualified-operand refusal", strings.Join(argv, " "), msg, refused)
 		}
 		if res := resolveBdSplitCommand(pinned, argv, "/scope"); res.refusal != bdQualifiedOperandRefusalMsg {
 			t.Errorf("split gate: gc bd %s refusal = %q; want the qualified-operand refusal", strings.Join(argv, " "), res.refusal)
 		}
 		// Single-store cities refuse only bd's qualified verbs.
-		if _, refused := bdQualifiedOperandRefusal(argv, false, inv); refused {
+		if _, refused := bdOtherServiceRefusal(argv, false, inv); refused {
 			t.Errorf("single-store: gc bd %s was refused; only bd's qualified verbs are", strings.Join(argv, " "))
 		}
 	}
@@ -215,11 +252,123 @@ func TestBdSplitRefusesQualifiedIDOperands(t *testing.T) {
 		{"close", "tst-1", "--reason", "//x"},
 		{"dep", "add", "tst-1", "tst-2"},
 	} {
-		if msg, refused := bdQualifiedOperandRefusal(argv, true, inv); refused {
+		if msg, refused := bdOtherServiceRefusal(argv, true, inv); refused {
 			t.Errorf("split: gc bd %s was refused: %q; want it forwarded", strings.Join(argv, " "), msg)
 		}
 		if res := resolveBdSplitCommand(pinned, argv, "/scope"); res.refusal == bdQualifiedOperandRefusalMsg {
 			t.Errorf("split gate: gc bd %s got the qualified-operand refusal; want it forwarded to its judge", strings.Join(argv, " "))
 		}
+	}
+}
+
+// TestBdOtherServiceRefusesTheRemoteFlag covers -R/--remote with the bd
+// 1.5.0 inventory (the root persistent flag), with an older inventory that
+// has no -R, and with no inventory at all.
+func TestBdOtherServiceRefusesTheRemoteFlag(t *testing.T) {
+	invs := map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.3.2":     inventoryOf(t, "bd-1.3.2"),
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	}
+	for name, inv := range invs {
+		for _, split := range []bool{false, true} {
+			for _, argv := range bdRemoteFlagRefused {
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); !refused || msg != bdRemoteFlagRefusalMsg {
+					t.Errorf("%s split=%v: gc bd %s = (%q, %v); want the -R/--remote refusal", name, split, strings.Join(argv, " "), msg, refused)
+				}
+			}
+			for _, argv := range bdRemoteFlagForwarded {
+				if msg, refused := bdOtherServiceRefusal(argv, split, inv); refused {
+					t.Errorf("%s split=%v: gc bd %s was refused: %q; want it forwarded", name, split, strings.Join(argv, " "), msg)
+				}
+			}
+		}
+	}
+	for _, argv := range [][]string{{"init", "--remote", "x"}, {"sync", "--remote=x"}} {
+		for name, inv := range invs {
+			if msg, refused := bdOtherServiceRefusal(argv, false, inv); refused {
+				t.Errorf("%s: gc bd %s was refused: %q; it is the command's own --remote", name, strings.Join(argv, " "), msg)
+			}
+		}
+	}
+}
+
+// TestBdOtherServiceRefusesNonIDValuesOfIDFlags: a value of an id-valued
+// flag that starts with // or - is refused, with or without an inventory;
+// an ordinary id, and a // value of any other flag, are not.
+func TestBdOtherServiceRefusesNonIDValuesOfIDFlags(t *testing.T) {
+	for name, inv := range map[string]func() (*bdflags.Inventory, error){
+		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
+	} {
+		for _, argv := range [][]string{
+			{"duplicate", "gc-1", "--of", "//work/x"},
+			{"duplicate", "gc-1", "--of=//work/x"},
+			{"supersede", "gc-1", "--with", "//work/x"},
+			{"supersede", "gc-1", "--with=-x"},
+			{"create", "--title", "t", "--parent", "//work/x"},
+			{"update", "gc-1", "--parent=//work/x"},
+			{"create", "--title", "t", "--blocks", "//work/x"},
+			{"show", "--id", "//work/x"},
+			{"show", "--id=//work/x"},
+			{"show", "--id", "-x"},
+		} {
+			if msg, refused := bdOtherServiceRefusal(argv, false, inv); !refused || msg != bdQualifiedOperandRefusalMsg {
+				t.Errorf("%s: gc bd %s = (%q, %v); want the qualified-operand refusal", name, strings.Join(argv, " "), msg, refused)
+			}
+		}
+		for _, argv := range [][]string{
+			{"duplicate", "gc-1", "--of", "gc-2"},
+			{"create", "--title", "t", "--parent=gc-2"},
+			{"show", "--id", "gc-1"},
+			{"create", "--title", "//t", "--description", "-x"},
+		} {
+			if msg, refused := bdOtherServiceRefusal(argv, false, inv); refused {
+				t.Errorf("%s: gc bd %s was refused: %q; want it forwarded", name, strings.Join(argv, " "), msg)
+			}
+		}
+	}
+}
+
+// TestBdGuardReadNeverPassesANonLocalID: a judge read refuses, before running
+// anything, a positional that bd would not read as a plain local id.
+func TestBdGuardReadNeverPassesANonLocalID(t *testing.T) {
+	for _, args := range [][]string{
+		{"dep", "list", "--direction=up", "--json", "//work/x"},
+		{"dep", "list", "--json", "gc-1", "rig/x"},
+		{"dep", "list", "--json", "gc-1@rev"},
+		{"dep", "list", "--json", "--", "-x"},
+	} {
+		if _, bad := bdGuardReadArgsProblem(args); !bad {
+			t.Errorf("bdGuardReadArgsProblem(%q) passed; want it refused", args)
+		}
+		_, err := bdGuardRead(t.TempDir(), &config.City{}, execStoreTarget{ScopeRoot: t.TempDir()}, args)
+		if err == nil || !strings.Contains(err.Error(), "not a plain local id") {
+			t.Errorf("bdGuardRead(%q) = %v; want the refusal before any run", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"dep", "list", "--direction=up", "--json", "gc-1", "gc-2"},
+		{"list", "--parent=gc-1", "--limit", "0", "--json"},
+	} {
+		if arg, bad := bdGuardReadArgsProblem(args); bad {
+			t.Errorf("bdGuardReadArgsProblem(%q) refused %q; want it passed", args, arg)
+		}
+	}
+}
+
+// TestExtractBdScopeFlagsStopsAtDoubleDash: after --, --city and --rig are
+// bd operands, never gc's scope flags.
+func TestExtractBdScopeFlagsStopsAtDoubleDash(t *testing.T) {
+	prevCity, prevRig := cityFlag, rigFlag
+	t.Cleanup(func() { cityFlag, rigFlag = prevCity, prevRig })
+	cityFlag, rigFlag = "", ""
+	city, rig, rest := extractBdScopeFlags([]string{"--city", "/c", "--rig", "fe", "close", "--reason", "r", "--json", "--", "gc-1", "--city=/other", "--rig=be", "--rig", "x"})
+	if city != "/c" || rig != "fe" {
+		t.Errorf("city, rig = %q, %q; want /c, fe", city, rig)
+	}
+	want := []string{"close", "--reason", "r", "--json", "--", "gc-1", "--city=/other", "--rig=be", "--rig", "x"}
+	if strings.Join(rest, " ") != strings.Join(want, " ") {
+		t.Errorf("rest = %q, want %q", rest, want)
 	}
 }

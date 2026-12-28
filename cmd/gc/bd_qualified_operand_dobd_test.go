@@ -59,9 +59,6 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 			}
 		}
 	}
-	// update has no --reason, so gc's write-id guard refuses that argv on its
-	// own ground (an unrecognized flag); the qualified check passes it.
-	unknownFlag := strings.Join([]string{"update", "demo-abc", "--reason", "//not-an-operand"}, " ")
 	// On a split city a // operand in any bead-id position is refused too.
 	for _, argv := range [][]string{
 		{"dep", "add", "demo-abc", "//work/x"},
@@ -82,21 +79,18 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 	}
 	for _, argv := range [][]string{
 		{"show", "demo-abc"},
-		{"update", "demo-abc", "--reason", "//not-an-operand"},
 		{"update", "demo-abc", "--title", "//not-an-operand"},
 		{"close", "demo-abc", "--reason", "//not-an-operand"},
 		{"list"},
+		{"dolt", "push", "--remote", "origin"},
 	} {
 		t.Run("single-store/bd-1.5.0/forwarded/"+strings.Join(argv, " "), func(t *testing.T) {
 			c := newBdParityCity(t, bdParityOpts{})
 			pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
 			var stdout, stderr bytes.Buffer
 			code := doBd(argv, &stdout, &stderr)
-			if strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
-				t.Fatalf("stderr = %q; want no qualified-operand refusal", stderr.String())
-			}
-			if strings.Join(argv, " ") == unknownFlag {
-				return
+			if strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) || strings.Contains(stderr.String(), bdRemoteFlagRefusalMsg) {
+				t.Fatalf("stderr = %q; want no refusal", stderr.String())
 			}
 			if code != 0 {
 				t.Errorf("exit = %d, stderr = %q; want it forwarded", code, stderr.String())
@@ -105,5 +99,61 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 				t.Errorf("bd did not run %v; bd log:\n%s", argv, log)
 			}
 		})
+	}
+}
+
+// TestGcBdRefusesOtherServiceSelectorsOnEveryCity runs doBd on a
+// single-store and a split city, with the bd 1.5.0 inventory and with none:
+// -R/--remote in every form, a //- or --prefixed value of an id-valued flag,
+// and a write whose id starts with // or - are all refused with no bd exec.
+func TestGcBdRefusesOtherServiceSelectorsOnEveryCity(t *testing.T) {
+	cases := map[string][][]string{
+		bdRemoteFlagRefusalMsg: {
+			{"-R", "prod", "list"},
+			{"-Rprod", "show", "demo-abc"},
+			{"-R=prod", "list"},
+			{"--remote=prod", "list"},
+			{"-qR", "prod", "list"},
+			{"list", "--remote", "prod"},
+		},
+		bdQualifiedOperandRefusalMsg: {
+			{"duplicate", "demo-abc", "--of", "//work/x"},
+			{"supersede", "demo-abc", "--with=//work/x"},
+			{"create", "--title", "t", "--parent", "//work/x"},
+			{"update", "demo-abc", "--parent=//work/x"},
+			{"create", "--title", "t", "--blocks", "//work/x"},
+			{"show", "--id", "//work/x"},
+			{"show", "--id=-x"},
+			{"show", "--json", "demo-abc", "//work/x"},
+			{"reopen", "//work/x"},
+			{"heartbeat", "//work/x"},
+			{"close", "--", "-x"},
+			{"release-if-current", "//work/x", "someone"},
+			{"release-if-current", "-x", "someone"},
+			{"bdp", "--output-mode", "json", "get", "//work/x"},
+		},
+	}
+	cities := map[string]bdParityOpts{
+		"single-store": {},
+		"split":        {storage: bdSQLRefusalSplitStorage},
+	}
+	for msg, argvs := range cases {
+		for cityName, opts := range cities {
+			for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+				for _, argv := range argvs {
+					t.Run(cityName+"/"+invName+"/"+strings.Join(argv, " "), func(t *testing.T) {
+						c := newBdParityCity(t, opts)
+						pinBdQualifiedInventory(t, inv)
+						var stdout, stderr bytes.Buffer
+						if code := doBd(argv, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), msg) {
+							t.Errorf("exit = %d, stderr = %q; want %q", code, stderr.String(), msg)
+						}
+						if log := readBdParityLog(t, c.scratch); log != "" {
+							t.Errorf("bd ran:\n%s", log)
+						}
+					})
+				}
+			}
+		}
 	}
 }

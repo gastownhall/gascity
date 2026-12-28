@@ -1553,8 +1553,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - gc bd refuses a qualified //NAME/ID operand on every city; it acts on the
-  city's own store only. On a split city it also refuses an operand that
-  starts with // wherever an allowlisted command reads a bead id.
+  city's own store only. It also refuses bd's root `-R`/`--remote` in every
+  form (a command's own `--remote`, as on `dolt push`, still works), and a
+  value of `--id`, `--of`, `--with`, `--parent` or `--blocks`, or an id of a
+  write or of `release-if-current`, that starts with `//` or `-`. On a split
+  city it also refuses an operand that starts with // wherever an
+  allowlisted command reads a bead id. The core pack's maintenance scripts
+  pass bead ids to `gc bd` after `--`, and `gc bd` reads no `--city` or
+  `--rig` after `--`.
 - **API: list responses read each work store once for active beads, and
   back off a store whose read fails.** `GET /sessions`, `GET /v0/sessions`
   and `GET /agents` read each work store's in_progress work once per
