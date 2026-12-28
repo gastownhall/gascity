@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/productmetrics"
+	beadsbackend "github.com/steveyegge/beads/backend"
 )
 
 const productMetricsPrivateUploaderSentinelFixture = "__gc-product-metrics-uploader-v1"
@@ -21,6 +22,11 @@ func TestMainExitCodeConsumesEveryPrivateUploaderSentinelShapeBeforeRun(t *testi
 			"6ba7b810-9dad-41d1-80b4-00c04fd430c8",
 			"version",
 		},
+	}
+	// mainExitCode registers the real "http" backend in-process; drop it
+	// afterwards so later tests in this binary do not inherit it.
+	if !beadsbackend.Registered("http") {
+		t.Cleanup(func() { beadsbackend.Deregister("http") })
 	}
 	for name, args := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -42,6 +48,11 @@ func TestMainExitCodePrivateUploaderRequiresRecursionMarker(t *testing.T) {
 	args := []string{
 		productMetricsPrivateUploaderSentinelFixture,
 		"6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+	}
+	// mainExitCode registers the real "http" backend in-process; drop it
+	// afterwards so later tests in this binary do not inherit it.
+	if !beadsbackend.Registered("http") {
+		t.Cleanup(func() { beadsbackend.Deregister("http") })
 	}
 	var stdout, stderr bytes.Buffer
 	if code := mainExitCode(args, &stdout, &stderr); code == 0 {

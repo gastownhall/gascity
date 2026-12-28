@@ -147,7 +147,7 @@ EOF
 	      esac
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-orphan","status":"in_progress","assignee":"project/gastown.missing"}
@@ -244,7 +244,7 @@ EOF
     fi
     ;;
   bd)
-    if [ "$2" = "show" ] && [ "$3" = "ga-bare" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-bare" ]; then
       cat <<'EOF'
 [
   {"id":"ga-bare","status":"in_progress","assignee":"backend_dev"}
@@ -386,7 +386,7 @@ EOF
     fi
     ;;
   bd)
-    if [ "$2" = "show" ] && [ "$3" = "ga-op" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-op" ]; then
       cat <<'EOF'
 [
   {"id":"ga-op","status":"in_progress","assignee":"`+assignee+`"}
@@ -548,7 +548,7 @@ EOF
 	      esac
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-orphan","status":"in_progress","assignee":"gastown.missing"}
@@ -687,7 +687,7 @@ exit 1
 	if got := strings.Count(log, "session list --json"); got != 2 {
 		t.Fatalf("session list count = %d, want 2 post-bd refresh:\n%s", got, log)
 	}
-	if strings.Contains(log, "bd update ga-live-race ") {
+	if loggedBdUpdateOf(log, "ga-live-race") {
 		t.Fatalf("live session claimed between liveness and bead list was reset:\n%s", log)
 	}
 }
@@ -792,7 +792,7 @@ exit 1
 	if got := strings.Count(log, "session list --json"); got != 4 {
 		t.Fatalf("session list count = %d, want 4 including rig post-bd refresh:\n%s", got, log)
 	}
-	if strings.Contains(log, "bd update ga-rig-live-race ") {
+	if loggedBdUpdateOf(log, "ga-rig-live-race") {
 		t.Fatalf("rig live session claimed between liveness and bead list was reset:\n%s", log)
 	}
 }
@@ -835,7 +835,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-raced-closed" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-raced-closed" ]; then
       cat <<'EOF'
 [
   {"id":"ga-raced-closed","status":"closed","assignee":"project__worker-gc-mc-wisp-raced","metadata":{"gc.outcome":"pass"}}
@@ -874,10 +874,10 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show ga-raced-closed --json") {
+	if !strings.Contains(log, "bd show --json -- ga-raced-closed\n") {
 		t.Fatalf("work bead was not revalidated before reset:\n%s", log)
 	}
-	if strings.Contains(log, "bd update ga-raced-closed ") {
+	if loggedBdUpdateOf(log, "ga-raced-closed") {
 		t.Fatalf("closed work bead was reopened by orphan-sweep:\n%s", log)
 	}
 }
@@ -920,7 +920,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-raced-after-show" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-raced-after-show" ]; then
       cat <<'EOF'
 [
   {"id":"ga-raced-after-show","status":"in_progress","assignee":"project__worker-gc-mc-wisp-raced","metadata":{}}
@@ -928,7 +928,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "mc-wisp-raced" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "mc-wisp-raced" ]; then
       cat <<'EOF'
 [
   {"id":"mc-wisp-raced","status":"closed","issue_type":"session","metadata":{"state":"closed"}}
@@ -971,13 +971,13 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show ga-raced-after-show --json") {
+	if !strings.Contains(log, "bd show --json -- ga-raced-after-show\n") {
 		t.Fatalf("work bead was not revalidated before reset:\n%s", log)
 	}
 	if !strings.Contains(log, "bd release-if-current ga-raced-after-show project__worker-gc-mc-wisp-raced") {
 		t.Fatalf("work bead reset did not use conditional helper:\n%s", log)
 	}
-	if strings.Contains(log, "bd update ga-raced-after-show ") {
+	if loggedBdUpdateOf(log, "ga-raced-after-show") {
 		t.Fatalf("stale bead was reset with unconditional update:\n%s", log)
 	}
 }
@@ -1020,7 +1020,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-session-lag" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-session-lag" ]; then
       cat <<'EOF'
 [
   {"id":"ga-session-lag","status":"in_progress","assignee":"project__worker-gc-mc-wisp-live123","metadata":{"gc.session_name":"project__worker-gc-mc-wisp-live123"}}
@@ -1028,7 +1028,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "mc-wisp-live123" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "mc-wisp-live123" ]; then
       cat <<'EOF'
 [
   {"id":"mc-wisp-live123","status":"open","issue_type":"session","metadata":{"state":"start-pending","session_name":"project__worker-gc-mc-wisp-live123"}}
@@ -1068,14 +1068,14 @@ exit 1
 	}
 	log := string(logData)
 	for _, want := range []string{
-		"bd show ga-session-lag --json",
-		"bd show mc-wisp-live123 --json",
+		"bd show --json -- ga-session-lag\n",
+		"bd show --json -- mc-wisp-live123\n",
 	} {
 		if !strings.Contains(log, want) {
 			t.Fatalf("missing required gc call %q:\n%s", want, log)
 		}
 	}
-	if strings.Contains(log, "bd update ga-session-lag ") {
+	if loggedBdUpdateOf(log, "ga-session-lag") {
 		t.Fatalf("session-list lag caused live assigned work to reset:\n%s", log)
 	}
 }
@@ -1118,7 +1118,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-session-probe-error" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-session-probe-error" ]; then
       cat <<'EOF'
 [
   {"id":"ga-session-probe-error","status":"in_progress","assignee":"project__worker-gc-mc-wisp-live123","metadata":{"gc.session_name":"project__worker-gc-mc-wisp-live123"}}
@@ -1126,7 +1126,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "mc-wisp-live123" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "mc-wisp-live123" ]; then
       printf 'transient read failure\n' >&2
       exit 2
     fi
@@ -1162,7 +1162,7 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show mc-wisp-live123 --json") {
+	if !strings.Contains(log, "bd show --json -- mc-wisp-live123\n") {
 		t.Fatalf("session bead candidate was not probed:\n%s", log)
 	}
 	if strings.Contains(log, "bd release-if-current ga-session-probe-error ") {
@@ -1260,7 +1260,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"in_progress","assignee":%q}
@@ -1303,7 +1303,7 @@ exit 1
 				t.Fatalf("ReadFile(gc log): %v", err)
 			}
 			log := string(logData)
-			if !strings.Contains(log, "bd show "+tt.assignee+" --json") {
+			if !strings.Contains(log, "bd show --json -- "+tt.assignee+"\n") {
 				t.Fatalf("session-name self-probe was never attempted:\n%s", log)
 			}
 			if strings.Contains(log, "bd release-if-current "+tt.workID+" ") {
@@ -1373,7 +1373,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"in_progress","assignee":%q}
@@ -1381,7 +1381,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"open","issue_type":"session","metadata":{"state":"active","session_name":%q}}
@@ -1421,14 +1421,14 @@ exit 1
 			}
 			log := string(logData)
 			for _, want := range []string{
-				"bd show " + tt.workID + " --json",
-				"bd show " + tt.sessionID + " --json",
+				"bd show --json -- " + tt.workID + "\n",
+				"bd show --json -- " + tt.sessionID + "\n",
 			} {
 				if !strings.Contains(log, want) {
 					t.Fatalf("missing required gc call %q:\n%s", want, log)
 				}
 			}
-			if strings.Contains(log, "bd update "+tt.workID+" ") {
+			if loggedBdUpdateOf(log, tt.workID) {
 				t.Fatalf("session-list lag caused live assigned work to reset:\n%s", log)
 			}
 		})
@@ -1498,7 +1498,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-rig-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-rig-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-rig-orphan","status":"in_progress","assignee":"missing-rig-session"}
@@ -1506,7 +1506,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-rig-closed-default-filtered" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-rig-closed-default-filtered" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-rig-closed-default-filtered","status":"in_progress","assignee":"project__worker-gc-closed"}
@@ -1627,7 +1627,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-closed-session" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-closed-session" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-closed-session","status":"in_progress","assignee":"vgc-closed"}
@@ -1635,7 +1635,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-missing-session" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-missing-session" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-missing-session","status":"in_progress","assignee":"missing-session"}
@@ -1754,7 +1754,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-hq-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-hq-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-hq-orphan","status":"in_progress","assignee":"missing-hq-session"}
@@ -1762,7 +1762,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-healthy-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-healthy-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-healthy-orphan","status":"in_progress","assignee":"missing-healthy-session"}
@@ -1980,7 +1980,7 @@ func TestOrphanSweepPreservesProtectedInProgressEphemeralMoleculeWisp(t *testing
 				"rig list --json",
 				"bd list --rig project-alpha --status=in_progress --json --limit=0",
 				"config explain",
-				"bd show " + tt.orphanID + " --json",
+				"bd show --json -- " + tt.orphanID,
 				orphanUpdate,
 			} {
 				if countExactLine(lines, want) == 0 {
@@ -2102,18 +2102,27 @@ case "$*" in
     exit 0
     ;;
 esac
-if [ "$*" = "bd show $ORPHAN_SWEEP_ORPHAN_ID --json" ]; then
+if [ "$*" = "bd show --json -- $ORPHAN_SWEEP_ORPHAN_ID" ]; then
   printf '[{"id":"%s","status":"in_progress","assignee":"%s","metadata":{}}]\n' "$ORPHAN_SWEEP_ORPHAN_ID" "$ORPHAN_SWEEP_ORPHAN_ASSIGNEE"
   exit 0
 fi
-if [ "$*" = "bd show $ORPHAN_SWEEP_ORPHAN_ASSIGNEE --json" ]; then
+if [ "$*" = "bd show --json -- $ORPHAN_SWEEP_ORPHAN_ASSIGNEE" ]; then
   exit 1
 fi
-case "$*" in
-  "bd update $ORPHAN_SWEEP_ORPHAN_ID --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched"|"bd update $ORPHAN_SWEEP_ORPHAN_ID --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched --rig "*)
+# The metadata value holds " -- " itself, so match by argument, not on "$*":
+# the value is one argument, any --rig pair follows it, and the id is the one
+# argument after a whole "--".
+if [ "$1" = "bd" ] && [ "$2" = "update" ] && [ "$3" = "--set-metadata" ] &&
+  [ "$4" = "gc.orphan_sweep_reason=orphan-sweep: reset from assignee $ORPHAN_SWEEP_ORPHAN_ASSIGNEE -- no live session matched" ]; then
+  update_tail_rig=''
+  if [ "$5" = "--rig" ] && [ $# -eq 8 ]; then update_tail_rig=1; fi
+  if [ -n "$update_tail_rig" ] && [ "$7" = "--" ] && [ "$8" = "$ORPHAN_SWEEP_ORPHAN_ID" ]; then
     exit 0
-    ;;
-esac
+  fi
+  if [ $# -eq 6 ] && [ "$5" = "--" ] && [ "$6" = "$ORPHAN_SWEEP_ORPHAN_ID" ]; then
+    exit 0
+  fi
+fi
 case "$*" in
   "mail send human "*) exit 0 ;;
 esac
@@ -2282,6 +2291,18 @@ func nonEmptyLogLines(log string) []string {
 	return strings.Split(log, "\n")
 }
 
+// loggedBdUpdateOf reports whether the gc call log records a `bd update` of
+// id. Every flag, a --rig pair included, comes before `--`, and the id is the
+// one argument after it, so the id ends the logged line.
+func loggedBdUpdateOf(log, id string) bool {
+	for _, line := range nonEmptyLogLines(log) {
+		if strings.Contains(line, "bd update ") && strings.HasSuffix(line, " -- "+id) {
+			return true
+		}
+	}
+	return false
+}
+
 func countExactLine(lines []string, want string) int {
 	count := 0
 	for _, line := range lines {
@@ -2360,7 +2381,7 @@ EOF
 	      fi
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-hq-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-hq-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-hq-orphan","status":"in_progress","assignee":"missing-hq-session"}
@@ -2368,7 +2389,7 @@ EOF
 EOF
 	      exit 0
 	    fi
-	    if [ "$2" = "show" ] && [ "$3" = "ga-healthy-orphan" ] && [ "$4" = "--json" ]; then
+	    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-healthy-orphan" ]; then
 	      cat <<'EOF'
 [
   {"id":"ga-healthy-orphan","status":"in_progress","assignee":"missing-healthy-session"}
@@ -2468,7 +2489,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-pool-seat-orphan" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-pool-seat-orphan" ]; then
       cat <<'EOF'
 [
   {"id":"ga-pool-seat-orphan","status":"in_progress","assignee":"deployer-pool-3","metadata":{"gc.session_name":"beads--deployer-pool"}}
@@ -2476,7 +2497,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "beads--deployer-pool" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "beads--deployer-pool" ]; then
       cat <<'EOF'
 [
   {"id":"beads--deployer-pool","status":"open","issue_type":"session","metadata":{"state":"active","session_name":"beads--deployer-pool"}}
@@ -2516,7 +2537,7 @@ exit 1
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
 	log := string(logData)
-	if !strings.Contains(log, "bd show beads--deployer-pool --json") {
+	if !strings.Contains(log, "bd show --json -- beads--deployer-pool\n") {
 		t.Fatalf("gc.session_name metadata candidate was never probed:\n%s", log)
 	}
 	if strings.Contains(log, "bd release-if-current ga-pool-seat-orphan ") {
@@ -2569,7 +2590,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-unresolvable-orphan" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-unresolvable-orphan" ]; then
       cat <<'EOF'
 [
   {"id":"ga-unresolvable-orphan","status":"in_progress","assignee":"rig--polecat"}
@@ -2729,7 +2750,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = %q ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = %q ]; then
       cat <<'EOF'
 [
   {"id":%q,"status":"in_progress","assignee":%q}
@@ -2769,7 +2790,7 @@ exit 1
 				t.Fatalf("ReadFile(gc log): %v", err)
 			}
 			log := string(logData)
-			if !strings.Contains(log, "bd show "+tt.assignee+" --json") {
+			if !strings.Contains(log, "bd show --json -- "+tt.assignee+"\n") {
 				t.Fatalf("session-name self-probe was never attempted:\n%s", log)
 			}
 			released := strings.Contains(log, "bd release-if-current "+tt.workID+" ")
@@ -2841,7 +2862,7 @@ EOF
 EOF
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$3" = "ga-genuinely-dead" ] && [ "$4" = "--json" ]; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ "$5" = "ga-genuinely-dead" ]; then
       cat <<'EOF'
 [
   {"id":"ga-genuinely-dead","status":"in_progress","assignee":"gastown.longgone"}
@@ -2887,7 +2908,7 @@ exit 1
 	if !strings.Contains(log, "bd release-if-current ga-genuinely-dead gastown.longgone") {
 		t.Fatalf("dead-assigned bead was not reset:\n%s", log)
 	}
-	wantStamp := "bd update ga-genuinely-dead --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gastown.longgone -- no live session matched"
+	wantStamp := "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gastown.longgone -- no live session matched -- ga-genuinely-dead"
 	if got := countExactLine(nonEmptyLogLines(log), wantStamp); got != 1 {
 		t.Fatalf("cause stamp count = %d, want 1 (%q):\n%s", got, wantStamp, log)
 	}
@@ -4102,7 +4123,7 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdLogText := string(bdData)
-	if !strings.Contains(bdLogText, "close ga-old --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --reason stale:auto-closed by reaper --json -- ga-old\n") {
 		t.Fatalf("reaper did not act on row-query stdout when Dolt emitted stderr warning:\n%s", bdLogText)
 	}
 	if strings.Contains(bdLogText, "non-fatal warning") {
@@ -4277,7 +4298,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if !strings.Contains(string(gcData), " close bd-wisp-owned --reason ") {
+	if !slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-owned") {
 		t.Fatalf("reaper did not close schema-safe stale wisp candidates through bd close:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "stale_wisps:2") || !strings.Contains(string(gcData), "closed_wisps:1") {
@@ -4300,7 +4321,7 @@ func TestReaperClosesGraphWorkflowWispTrackedToClosedRoot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if !strings.Contains(string(gcData), " close bd-wisp-fixture --reason ") {
+	if !slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-fixture") {
 		t.Fatalf("reaper did not close stale graph workflow wisp tracked to a closed root:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "stale_wisps:1") || !strings.Contains(string(gcData), "closed_wisps:1") {
@@ -4324,7 +4345,7 @@ func TestReaperDoesNotCloseStaleWispWithClosedBlocksPredecessor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if strings.Contains(string(gcData), " close bd-wisp-fixture") {
+	if slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-fixture") {
 		t.Fatalf("reaper closed a stale wisp through an ordinary closed blocks predecessor:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "stale_wisps:1") || !strings.Contains(string(gcData), "closed_wisps:0") {
@@ -4471,13 +4492,13 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdText := string(bdData)
-	if !strings.Contains(bdText, "update wisp-root-close --set-metadata gc.outcome=skipped --set-metadata close_reason=stale inactive workflow root auto-closed by reaper") {
+	if !strings.Contains(bdText, "update --set-metadata gc.outcome=skipped --set-metadata close_reason=stale inactive workflow root auto-closed by reaper --json -- wisp-root-close\n") {
 		t.Fatalf("reaper did not stamp the stale workflow wisp root's skipped outcome through bd update:\n%s", bdText)
 	}
-	if !strings.Contains(bdText, "close wisp-root-close --reason stale inactive workflow root auto-closed by reaper") {
+	if !strings.Contains(bdText, "close --reason stale inactive workflow root auto-closed by reaper --json -- wisp-root-close\n") {
 		t.Fatalf("reaper did not close the stale workflow wisp root through bd close:\n%s", bdText)
 	}
-	if !strings.Contains(bdText, "close issue-close --reason stale inactive workflow root auto-closed by reaper") {
+	if !strings.Contains(bdText, "close --reason stale inactive workflow root auto-closed by reaper --json -- issue-close\n") {
 		t.Fatalf("reaper did not close city workflow issue root through bd close:\n%s", bdData)
 	}
 
@@ -4512,7 +4533,7 @@ if [ -z "${GC_FAKE_SCOPE:-}" ]; then
 fi
 printf '%s|%s\n' "$GC_FAKE_SCOPE" "$*" >> "$DOLT_ARGS_LOG"
 census_open() {
-  closed=$(sed -n 's/.* args=close \(.*\) --reason .*/\1/p' "$BD_CALL_LOG" 2>/dev/null | tr '\n' ' ')
+  closed=$(sed -n 's/.* args=close .* -- \(.*\)$/\1/p' "$BD_CALL_LOG" 2>/dev/null | tr '\n' ' ')
   printf '%s\n' $CENSUS_ROOTS | LC_ALL=C sort -t: -k1,1 | LC_ALL=C awk -F: -v closed="$closed" '
     BEGIN { n = split(closed, c, " "); for (i = 1; i <= n; i++) gone[c[i]] = 1 }
     NF && !($1 in gone) { print $1 "," $2 }'
@@ -4577,6 +4598,12 @@ exit 0
 // root.
 const workflowRootReasonFlag = "--reason stale inactive workflow root auto-closed by reaper"
 
+// workflowRootCloseStep is the bd call log entry for one chunk of stale
+// workflow roots closed together: the flags come first and the ids follow --.
+func workflowRootCloseStep(ids string) string {
+	return " args=close " + workflowRootReasonFlag + " --json -- " + ids + "\n"
+}
+
 // newWorkflowRootCensusFixture is a scope fixture whose store serves the given
 // workflow roots of one kind (see workflowRootCensusStore). Its censuses start
 // at the first root unless a test overrides or deletes
@@ -4607,7 +4634,7 @@ func jumpRunClockAfterFirstRootClose(t *testing.T, binDir string) {
 		t.Fatalf("LookPath(date): %v", err)
 	}
 	writeExecutable(t, filepath.Join(binDir, "date"), `#!/bin/sh
-if [ "$1" = "+%s" ] && [ -n "${CENSUS_CLOCK_JUMP:-}" ] && grep -q ' args=close root-' "$BD_CALL_LOG" 2>/dev/null; then
+if [ "$1" = "+%s" ] && [ -n "${CENSUS_CLOCK_JUMP:-}" ] && grep -q ' args=close .* -- root-' "$BD_CALL_LOG" 2>/dev/null; then
   echo 4102444800
   exit 0
 fi
@@ -4633,8 +4660,116 @@ exec '`+realDate+`' "$@"
 `)
 }
 
+// loggedVerbCall is one chunked bd <verb> call read back from a bd or gc call
+// log: the flags before the final " -- " and the ids after it.
+type loggedVerbCall struct {
+	flags string
+	ids   []string
+}
+
+// loggedVerbCalls lists, in log order, the bd <verb> calls in a bd or gc call
+// log. A line is a call only in one of the forms the doubles write: a bd call
+// log's "<verb> ..." ("$*") or "[key=value ...] args=<verb> ...", or a gc call
+// log's "bd [--city C] [--rig R] <verb> ...". Any other line (an escalation,
+// a mail send) is not a call, even when it mentions the verb.
+// scope_bd_each_chunk passes the ids after --, behind the flags, so a call
+// without " -- " carries no ids and is skipped.
+func loggedVerbCalls(log, verb string) []loggedVerbCall {
+	var calls []loggedVerbCall
+	for _, line := range strings.Split(log, "\n") {
+		rest, ok := strings.CutPrefix(loggedCallArgs(line), verb+" ")
+		if !ok {
+			continue
+		}
+		sep := strings.LastIndex(rest, " -- ")
+		if sep < 0 {
+			continue
+		}
+		calls = append(calls, loggedVerbCall{
+			flags: rest[:sep],
+			ids:   strings.Fields(rest[sep+len(" -- "):]),
+		})
+	}
+	return calls
+}
+
+// loggedCallArgs returns the bd argv, from its verb on, of a call log line in
+// the forms loggedVerbCalls reads: after "bd [--city C] [--rig R] ", after
+// "args=" when only key=value fields precede it, and otherwise the whole line
+// (a bd call log's "$*"), so the verb must lead it.
+func loggedCallArgs(line string) string {
+	if gc, ok := strings.CutPrefix(line, "bd "); ok {
+		for _, flag := range []string{"--city ", "--rig "} {
+			if after, ok := strings.CutPrefix(gc, flag); ok {
+				_, gc, _ = strings.Cut(after, " ")
+			}
+		}
+		return gc
+	}
+	prefix, args, ok := strings.Cut(" "+line, " args=")
+	if !ok {
+		return line
+	}
+	for _, f := range strings.Fields(prefix) {
+		if !strings.Contains(f, "=") {
+			return line
+		}
+	}
+	return args
+}
+
+// TestLoggedVerbCallsReadsOnlyCallLines: loggedVerbCalls reads a call in each
+// form the doubles log, and not a line that only mentions the verb.
+func TestLoggedVerbCallsReadsOnlyCallLines(t *testing.T) {
+	log := strings.Join([]string{
+		"close --reason r --json -- a-1",
+		"pwd=/c beads=/c/.beads args=close --force --json -- a-2 a-3",
+		"scope=rig:fe args=close --json -- a-4",
+		"bd --city /c --rig fe close --reason r --json -- a-5",
+		"bd --city /c close --json -- a-6",
+		"ESCALATION reaper: close failed --json -- x-1",
+		"mail send mayor close stale -- x-2",
+		"bd --city /c update --set-metadata a=close --json -- x-3",
+		"pwd=/c args=update --reason close --json -- x-4",
+		"note args=close --json -- x-5",
+	}, "\n")
+	got := loggedCloseIDs(log)
+	want := []string{"a-1", "a-2", "a-3", "a-4", "a-5", "a-6"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("loggedCloseIDs = %q, want %q", got, want)
+	}
+	if !loggedVerbForced(log, "close", "a-3") || loggedVerbForced(log, "close", "a-1") {
+		t.Fatalf("loggedVerbForced: want a-3 forced and a-1 not")
+	}
+	if loggedVerbForced(log, "update", "x-3") || len(loggedVerbCalls(log, "update")) != 2 {
+		t.Fatalf("update calls = %v; want two, neither forced", loggedVerbCalls(log, "update"))
+	}
+}
+
+// loggedCloseIDs lists, in log order, the ids of every bd close call in a bd
+// or gc call log (see loggedVerbCalls).
+func loggedCloseIDs(log string) []string {
+	var ids []string
+	for _, call := range loggedVerbCalls(log, "close") {
+		ids = append(ids, call.ids...)
+	}
+	return ids
+}
+
+// loggedVerbForced reports whether a bd <verb> call in the log passed --force
+// with id among its operands.
+func loggedVerbForced(log, verb, id string) bool {
+	for _, call := range loggedVerbCalls(log, verb) {
+		if slices.Contains(strings.Fields(call.flags), "--force") && slices.Contains(call.ids, id) {
+			return true
+		}
+	}
+	return false
+}
+
 // workflowRootVerbIDs lists, space-separated in call order, the ids of every
-// bd <verb> call in a bd call log.
+// bd <verb> call in a bd call log. The ids are the operands after " -- ",
+// where scope_bd_each_chunk puts them behind the verb's flags.
 func workflowRootVerbIDs(log, verb string) string {
 	var ids []string
 	for _, line := range strings.Split(log, "\n") {
@@ -4642,8 +4777,11 @@ func workflowRootVerbIDs(log, verb string) string {
 		if !ok {
 			continue
 		}
-		args, _, _ = strings.Cut(args, " --")
-		ids = append(ids, strings.Fields(args)...)
+		_, operands, ok := strings.Cut(args, " -- ")
+		if !ok {
+			continue
+		}
+		ids = append(ids, strings.Fields(operands)...)
 	}
 	return strings.Join(ids, " ")
 }
@@ -4662,13 +4800,13 @@ func TestReaperWorkflowRootCensusClosesEachPageBeforeReadingTheNext(t *testing.T
 				if kind != "wisp" {
 					return nil
 				}
-				return []string{" args=update " + ids + " --set-metadata gc.outcome=skipped"}
+				return []string{" args=update --set-metadata gc.outcome=skipped --set-metadata close_reason=stale inactive workflow root auto-closed by reaper --json -- " + ids + "\n"}
 			}
 			steps := []string{"dolt census page after= limit=2\n"}
 			steps = append(steps, stamp("root-a")...)
-			steps = append(steps, " args=close root-a "+workflowRootReasonFlag, "dolt census page after=root-b limit=2\n")
+			steps = append(steps, workflowRootCloseStep("root-a"), "dolt census page after=root-b limit=2\n")
 			steps = append(steps, stamp("root-c root-d")...)
-			steps = append(steps, " args=close root-c root-d "+workflowRootReasonFlag)
+			steps = append(steps, workflowRootCloseStep("root-c root-d"))
 			assertContainsInOrder(t, bdText, steps...)
 			if got := strings.Count(bdText, "dolt census page "); got != 2 {
 				t.Fatalf("census read %d pages, want 2", got)
@@ -4737,7 +4875,7 @@ func TestReaperWorkflowRootCensusChecksTheCandidatesItFinds(t *testing.T) {
 			bdText := f.read(t, f.bdLog)
 			assertContainsInOrder(t, bdText,
 				"dolt census page after= limit=2\n",
-				" args=close root-a "+workflowRootReasonFlag,
+				workflowRootCloseStep("root-a"),
 				"dolt census page after=root-b limit=2\n",
 			)
 			if got := strings.Count(bdText, "dolt census page "); got != 2 {
@@ -4923,9 +5061,9 @@ func TestReaperWorkflowRootCensusFallsBackToOneRootPerPage(t *testing.T) {
 			bdText := f.read(t, f.bdLog)
 			assertContainsInOrder(t, bdText,
 				"dolt census page after= limit=1\n",
-				" args=close root-a "+workflowRootReasonFlag,
+				workflowRootCloseStep("root-a"),
 				"dolt census page after=root-a limit=1\n",
-				" args=close root-b "+workflowRootReasonFlag,
+				workflowRootCloseStep("root-b"),
 			)
 			if got := strings.Count(bdText, "dolt census page "); got != 2 {
 				t.Fatalf("census read %d pages, want one per root", got)
@@ -4989,9 +5127,9 @@ func TestReaperWorkflowRootCensusStartsAtItsStartAndWrapsAround(t *testing.T) {
 				steps: []string{
 					"dolt census start offset=1\n",
 					"dolt census page after=root-b limit=2\n",
-					" args=close root-c root-d " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-c root-d"),
 					"dolt census page after= until=root-b limit=2\n",
-					" args=close root-a " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-a"),
 				},
 				pages:  2,
 				closed: "root-c root-d root-a",
@@ -5007,9 +5145,9 @@ func TestReaperWorkflowRootCensusStartsAtItsStartAndWrapsAround(t *testing.T) {
 				steps: []string{
 					"dolt census start offset=0\n",
 					"dolt census page after=root-a limit=1\n",
-					" args=close root-b " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-b"),
 					"dolt census page after=root-b limit=1\n",
-					" args=close root-c " + workflowRootReasonFlag,
+					workflowRootCloseStep("root-c"),
 					"dolt census page after= until=root-a limit=1\n",
 				},
 				pages:  3,
@@ -5575,7 +5713,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	if !strings.Contains(string(gcData), " close bd-wisp-owned --reason ") || !strings.Contains(string(gcData), "closed_wisps:1") {
+	if !slices.Contains(loggedCloseIDs(string(gcData)), "bd-wisp-owned") || !strings.Contains(string(gcData), "closed_wisps:1") {
 		t.Fatalf("reaper did not keep the successful close after a failed purge:\n%s", gcData)
 	}
 	if !strings.Contains(string(gcData), "purged:0") || strings.Contains(string(gcData), "purged:1") {
@@ -5716,7 +5854,7 @@ exit 0
 	// ga-city is unassigned, so its stale close is bare. The assigned/unassigned
 	// force split itself is covered by
 	// TestReaperStaleAutoCloseForcesAssignedIssueButKeepsUnassignedBare.
-	if !strings.Contains(bdLogText, "close ga-city --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --reason stale:auto-closed by reaper --json -- ga-city\n") {
 		t.Fatalf("reaper did not close city-scoped stale issue:\n%s", bdLogText)
 	}
 	if strings.Contains(bdLogText, "rig-old") {
@@ -5812,13 +5950,13 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdLogText := string(bdData)
-	if !strings.Contains(bdLogText, "close ga-assigned --force --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --force --reason stale:auto-closed by reaper --json -- ga-assigned\n") {
 		t.Fatalf("reaper did not force-close the assigned stale issue:\n%s", bdLogText)
 	}
-	if !strings.Contains(bdLogText, "close ga-open --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "close --reason stale:auto-closed by reaper --json -- ga-open\n") {
 		t.Fatalf("reaper did not close the unassigned stale issue bare:\n%s", bdLogText)
 	}
-	if strings.Contains(bdLogText, "close ga-open --force") {
+	if loggedVerbForced(bdLogText, "close", "ga-open") {
 		t.Fatalf("reaper force-closed an open/unassigned stale issue; it must stay bare:\n%s", bdLogText)
 	}
 
@@ -6061,17 +6199,10 @@ printf '%s\n' "$*" >> "$BD_CALL_LOG"
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if !strings.Contains(string(data), "close "+ordinaryID+" --reason stale:auto-closed by reaper") {
+	if !strings.Contains(string(data), "close --reason stale:auto-closed by reaper --json -- "+ordinaryID+"\n") {
 		t.Fatalf("reaper did not close ordinary stale task with the generic stale reason:\n%s", data)
 	}
-	var closed []string
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "close" {
-			closed = append(closed, fields[1])
-		}
-	}
-	return closed
+	return loggedCloseIDs(string(data))
 }
 
 func TestReaperDoesNotStaleCloseIssueWithFutureExpiresAt(t *testing.T) {
@@ -6138,7 +6269,7 @@ exit 0
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if strings.Contains(string(bdData), "close ga-future") {
+	if slices.Contains(loggedCloseIDs(string(bdData)), "ga-future") {
 		t.Fatalf("reaper stale-closed issue with explicit future expires_at:\n%s", bdData)
 	}
 
@@ -6221,10 +6352,10 @@ exit 0
 	// The expired nudge bead is unassigned, so the reaper must close it bare; an
 	// inserted --force would defeat bd's cross-actor guard. Pin the full argv and
 	// assert --force is absent so a regression toward forcing is caught.
-	if !strings.Contains(bdLogText, "close ga-expired --reason ttl:expired by reaper") {
+	if !strings.Contains(bdLogText, "close --reason ttl:expired by reaper --json -- ga-expired\n") {
 		t.Fatalf("reaper did not close elapsed nudge bead with the expected bare argv:\n%s", bdLogText)
 	}
-	if strings.Contains(bdLogText, "close ga-expired --force") {
+	if loggedVerbForced(bdLogText, "close", "ga-expired") {
 		t.Fatalf("reaper force-closed an unassigned expired nudge bead; the bare close must be preserved:\n%s", bdLogText)
 	}
 
@@ -6393,7 +6524,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if !strings.Contains(string(bdData), "close ga-city --reason stale:auto-closed by reaper") {
+	if !strings.Contains(string(bdData), "close --reason stale:auto-closed by reaper --json -- ga-city\n") {
 		t.Fatalf("reaper did not resolve city metadata through GC_CITY_PATH:\n%s", bdData)
 	}
 
@@ -6481,7 +6612,7 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	bdLogText := string(bdData)
-	if !strings.Contains(bdLogText, "args=close ga-city --reason stale:auto-closed by reaper") {
+	if !strings.Contains(bdLogText, "args=close --reason stale:auto-closed by reaper --json -- ga-city\n") {
 		t.Fatalf("reaper did not close city issue:\n%s", bdLogText)
 	}
 	if !strings.Contains(bdLogText, "pwd="+canonicalCityDir) {
@@ -6497,7 +6628,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(gc log): %v", err)
 	}
-	wantRoute := "bd --city " + canonicalCityDir + " close ga-city --reason stale:auto-closed by reaper"
+	wantRoute := "bd --city " + canonicalCityDir + " close --reason stale:auto-closed by reaper --json -- ga-city"
 	if !strings.Contains(string(gcData), wantRoute) {
 		t.Fatalf("reaper did not route issue close through the explicit city scope %q:\n%s", wantRoute, gcData)
 	}
@@ -6618,7 +6749,13 @@ func TestSpawnStormDetectPersistsNewLedgerCounts(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -6675,6 +6812,12 @@ func TestSpawnStormDetectPersistsCountWhenTitleLookupFails(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
     printf 'temporary backend failure\n' >&2
     exit 1
     ;;
@@ -6734,7 +6877,13 @@ func TestSpawnStormDetectFailsOnMalformedOpenBeadJSON(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -6782,16 +6931,22 @@ func TestSpawnStormDetectPrunesClosedAndDeletedLedgerEntries(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
     # gc writes diagnostics to stderr on a read (scope disclosure, doctor
     # warnings). The prune loop must not fold them into the JSON it parses,
     # or every bead reads as "unknown" and nothing is ever pruned.
     printf 'gc bd: answering from the city store\n' >&2
-    case "$2" in
+    case "$id" in
       ga-closed)
         printf '[{"id":"ga-closed","status":"closed","title":"Closed bead"}]\n'
         ;;
       ga-open|ga-loop)
-        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$id"
         ;;
       ga-deleted)
         printf 'issue not found\n' >&2
@@ -6854,7 +7009,13 @@ func TestSpawnStormDetectPreservesLedgerOnTransientShowFailure(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    case "$2" in
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    case "$id" in
       ga-transient)
         printf '{"error":"temporary backend failure"}\n'
         exit 1
@@ -6914,7 +7075,13 @@ func TestSpawnStormDetectRollsBackLedgerWhenAlertUndeliverable(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7006,7 +7173,13 @@ func TestSpawnStormDetectAlertsOnceAtThresholdCrossing(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7064,7 +7237,13 @@ func TestSpawnStormDetectIgnoresEmptyRejectionReason(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7123,7 +7302,13 @@ func TestSpawnStormDetectListsOnlyUnassignedBeads(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7188,7 +7373,13 @@ case "$1" in
     printf '[]\n'
     ;;
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7274,7 +7465,13 @@ case "$1" in
     printf '[{"id":"ga-loop","status":"open","metadata":{"recovered":"true"}}]\n'
     ;;
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7375,16 +7572,22 @@ func TestSpawnStormDetectLeavesSuspendedRigBeadsUnread(t *testing.T) {
 			writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    case "$2" in
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    case "$id" in
       "$SPAWN_STORM_COLD")
         printf 'issue not found\n' >&2
         exit 1
         ;;
       "$SPAWN_STORM_CLOSED")
-        printf '[{"id":"%s","status":"closed","title":"Closed bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"closed","title":"Closed bead"}]\n' "$id"
         ;;
       *)
-        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$id"
         ;;
     esac
     ;;
@@ -7422,10 +7625,10 @@ exit 0
 			if err != nil {
 				t.Fatalf("ReadFile(gc log): %v", err)
 			}
-			if strings.Contains(string(gcData), "show "+tc.cold+" ") {
+			if strings.Contains(string(gcData), "show --json -- "+tc.cold+"\n") {
 				t.Fatalf("read %s, a bead of a suspended rig\ngc log:\n%s", tc.cold, gcData)
 			}
-			if strings.Contains(string(gcData), "show ga-loop ") {
+			if strings.Contains(string(gcData), "show --json -- ga-loop\n") {
 				t.Fatalf("read ga-loop, which this sweep found in the pool\ngc log:\n%s", gcData)
 			}
 		})
@@ -7478,7 +7681,13 @@ func TestSpawnStormDetectLeavesTheLedgerUnprunedWhenTheRigListFails(t *testing.T
 			writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    case "$2" in
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    case "$id" in
       cold-abc)
         printf 'issue not found\n' >&2
         exit 1
@@ -7487,7 +7696,7 @@ case "$1" in
         printf '[{"id":"ga-closed","status":"closed","title":"Closed bead"}]\n'
         ;;
       *)
-        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$2"
+        printf '[{"id":"%s","status":"open","title":"Open bead"}]\n' "$id"
         ;;
     esac
     ;;
@@ -7562,7 +7771,13 @@ func TestSpawnStormDetectReadsOnlyClaimableBeads(t *testing.T) {
 	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Some bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7646,7 +7861,13 @@ func TestSpawnStormDetectCountsComebacksNotSweeps(t *testing.T) {
 			writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
 case "$1" in
   show)
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$2"
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
     ;;
 esac
 exit 0
@@ -7684,6 +7905,509 @@ exit 0
 				t.Fatalf("storm mailed = %v, want %v at count %d with threshold 2\ngc log:\n%s", mailed, tc.want == 2, tc.want, gcData)
 			}
 		})
+	}
+}
+
+// spawnStormFixture drives spawn-storm-detect.sh across several sweeps against
+// one state directory. Each sweep answers `gc ready` with the beads in pool,
+// every one carrying recovery metadata and an updated_at that differs from the
+// last sweep's (unless held), so a bead in pool is a fresh comeback each time.
+// The stub bd reports every shown bead with the status in statusFile, so a test
+// can move a bead from open to closed between sweeps.
+type spawnStormFixture struct {
+	t          *testing.T
+	cityDir    string
+	binDir     string
+	stateDir   string
+	gcLog      string
+	statusFile string
+	pool       []string
+	sweeps     int
+	holdStamp  bool
+}
+
+func newSpawnStormFixture(t *testing.T) *spawnStormFixture {
+	t.Helper()
+	fx := &spawnStormFixture{
+		t:        t,
+		cityDir:  t.TempDir(),
+		binDir:   t.TempDir(),
+		stateDir: t.TempDir(),
+		gcLog:    filepath.Join(t.TempDir(), "gc.log"),
+		pool:     []string{"ga-loop"},
+	}
+	fx.statusFile = filepath.Join(fx.binDir, "status")
+	fx.setStatus("open")
+	writeExecutable(t, filepath.Join(fx.binDir, "bd"), `#!/bin/sh
+case "$1" in
+  show)
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a; do
+      if [ -n "$seen" ]; then id="$a"; break; fi
+      [ "$a" = "--" ] && seen=1
+    done
+    printf '[{"id":"%s","status":"%s","title":"Looping bead"}]\n' "$id" "$(cat "$SPAWN_STORM_STATUS")"
+    ;;
+esac
+exit 0
+`)
+	writeSpawnStormGCStub(t, filepath.Join(fx.binDir, "gc"), `#!/bin/sh
+printf '%s\n' "$*" >> "$GC_CALL_LOG"
+if [ "${1:-}" = "mail" ] && [ -n "${SPAWN_STORM_MAIL_FAIL:-}" ]; then
+  printf 'mail backend unavailable\n' >&2
+  exit 1
+fi
+exit 0
+`)
+	return fx
+}
+
+func (fx *spawnStormFixture) write(path, body string) {
+	fx.t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		fx.t.Fatal(err)
+	}
+}
+
+func (fx *spawnStormFixture) setStatus(body string) { fx.t.Helper(); fx.write(fx.statusFile, body) }
+
+// seed writes the ledger and, when state is non-empty, the sidecar state file.
+func (fx *spawnStormFixture) seed(ledger, state string) {
+	fx.t.Helper()
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-counts.json"), ledger)
+	if state != "" {
+		fx.write(filepath.Join(fx.stateDir, "spawn-storm-state.json"), state)
+	}
+}
+
+// readyJSON is what `gc ready --unassigned --json` answers this sweep.
+func (fx *spawnStormFixture) readyJSON() string {
+	rows := make([]string, 0, len(fx.pool))
+	for _, id := range fx.pool {
+		rows = append(rows, fmt.Sprintf(`{"id":%q,"status":"open","updated_at":"2026-11-03T07:%02d:00Z","metadata":{"recovered":"true"}}`, id, fx.sweeps))
+	}
+	return "[" + strings.Join(rows, ",") + "]"
+}
+
+// sweep runs the script once at the given threshold.
+func (fx *spawnStormFixture) sweep(threshold string, mailFails bool) ([]byte, error) {
+	fx.t.Helper()
+	if !fx.holdStamp {
+		fx.sweeps++
+	}
+	env := map[string]string{
+		"GC_CITY":                fx.cityDir,
+		"GC_CITY_PATH":           fx.cityDir,
+		"GC_PACK_STATE_DIR":      fx.stateDir,
+		"GC_CALL_LOG":            fx.gcLog,
+		"SPAWN_STORM_STATUS":     fx.statusFile,
+		"SPAWN_STORM_THRESHOLD":  threshold,
+		"SPAWN_STORM_READY_JSON": fx.readyJSON(),
+		"PATH":                   fx.binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+	}
+	if mailFails {
+		env["SPAWN_STORM_MAIL_FAIL"] = "1"
+	}
+	return runScriptResult(fx.t, coreScriptPath("spawn-storm-detect.sh"), env)
+}
+
+// mustSweep is a sweep that has to exit 0.
+func (fx *spawnStormFixture) mustSweep(threshold string) {
+	fx.t.Helper()
+	if out, err := fx.sweep(threshold, false); err != nil {
+		fx.t.Fatalf("spawn-storm-detect failed: %v\n%s", err, out)
+	}
+}
+
+// dedupKeys returns the --dedup key of every alert attempted so far, in order.
+func (fx *spawnStormFixture) dedupKeys() []string {
+	fx.t.Helper()
+	data, err := os.ReadFile(fx.gcLog)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		fx.t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	var keys []string
+	for _, m := range regexp.MustCompile(`--dedup (\S+)`).FindAllStringSubmatch(string(data), -1) {
+		keys = append(keys, m[1])
+	}
+	return keys
+}
+
+func (fx *spawnStormFixture) ledger() map[string]int {
+	fx.t.Helper()
+	return readSpawnStormLedger(fx.t, filepath.Join(fx.stateDir, "spawn-storm-counts.json"))
+}
+
+// state returns the sidecar state the detector remembers across sweeps: the
+// threshold it last evaluated against and, per tracked bead, when the current
+// storm began (unix seconds).
+func (fx *spawnStormFixture) state() (threshold int, starts map[string]int64) {
+	fx.t.Helper()
+	data, err := os.ReadFile(filepath.Join(fx.stateDir, "spawn-storm-state.json"))
+	if err != nil {
+		fx.t.Fatalf("ReadFile(state): %v", err)
+	}
+	var st struct {
+		Threshold int              `json:"threshold"`
+		Starts    map[string]int64 `json:"starts"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		fx.t.Fatalf("Unmarshal(state): %v\n%s", err, data)
+	}
+	return st.Threshold, st.Starts
+}
+
+// evaluated returns, per tracked bead, the threshold the detector last
+// evaluated that bead against (the sidecar's "evaluated" map).
+func (fx *spawnStormFixture) evaluated() map[string]int {
+	fx.t.Helper()
+	data, err := os.ReadFile(filepath.Join(fx.stateDir, "spawn-storm-state.json"))
+	if err != nil {
+		fx.t.Fatalf("ReadFile(state): %v", err)
+	}
+	var st struct {
+		Evaluated map[string]int `json:"evaluated"`
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		fx.t.Fatalf("Unmarshal(state): %v\n%s", err, data)
+	}
+	return st.Evaluated
+}
+
+// seen reads the file that keeps the updated_at each bead had when a sweep
+// last found it in the pool.
+func (fx *spawnStormFixture) seen() map[string]string {
+	fx.t.Helper()
+	data, err := os.ReadFile(filepath.Join(fx.stateDir, "spawn-storm-seen.json"))
+	if err != nil {
+		fx.t.Fatalf("ReadFile(seen): %v", err)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil {
+		fx.t.Fatalf("Unmarshal(seen): %v\n%s", err, data)
+	}
+	return m
+}
+
+// TestSpawnStormDetectAlertsOnceWhenThresholdChangesMidStorm pins item 1 of
+// the #6306 follow-up. The count moves by exactly one per sweep, so a bead
+// already past a changed threshold can never -eq it: the change itself has to
+// be an edge. It fires whichever way the threshold moved, once per change.
+func TestSpawnStormDetectAlertsOnceWhenThresholdChangesMidStorm(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after string
+	}{
+		{"lowered below the count", "10", "3"},
+		{"raised but still under the count", "2", "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newSpawnStormFixture(t)
+			// Count 4 -> 5 on the sweep below; both thresholds were already passed.
+			fx.seed(`{"ga-loop":4}`, `{"threshold":`+tc.before+`,"starts":{"ga-loop":1700000000}}`)
+
+			fx.mustSweep(tc.after)
+			if got := len(fx.dedupKeys()); got != 1 {
+				t.Fatalf("alerts after threshold %s -> %s with count 5 = %d, want 1", tc.before, tc.after, got)
+			}
+			if got := fx.ledger()["ga-loop"]; got != 5 {
+				t.Fatalf("ledger count = %d, want 5", got)
+			}
+
+			// Same threshold, count still climbing: the change was one edge, not a level.
+			fx.mustSweep(tc.after)
+			if got := len(fx.dedupKeys()); got != 1 {
+				t.Fatalf("alerts after a second sweep at the unchanged threshold = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeAlertsABeadWaitingInThePool: a bead that
+// sits in the pool unwritten is not counted again, so it is not among the
+// sweep's comebacks, but it is still a storm the change has to reach.
+func TestSpawnStormDetectThresholdChangeAlertsABeadWaitingInThePool(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.holdStamp = true
+	fx.sweeps = 1
+	fx.seed(`{"ga-loop":5}`, `{"threshold":10,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"2026-11-03T07:01:00Z"}`)
+
+	fx.mustSweep("3")
+
+	if got := len(fx.dedupKeys()); got != 1 {
+		t.Fatalf("alerts for a bead waiting in the pool after threshold 10 -> 3 = %d, want 1", got)
+	}
+	if got := fx.ledger()["ga-loop"]; got != 5 {
+		t.Fatalf("ledger count = %d, want 5: a bead that did not come back is not counted", got)
+	}
+	fx.mustSweep("3")
+	if got := len(fx.dedupKeys()); got != 1 {
+		t.Fatalf("alerts after a second sweep at the unchanged threshold = %d, want 1", got)
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeStaysQuietBelowCount: a change the count
+// has not reached is not a storm, and the new value is still remembered.
+func TestSpawnStormDetectThresholdChangeStaysQuietBelowCount(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":4}`, `{"threshold":2,"starts":{"ga-loop":1700000000}}`)
+
+	fx.mustSweep("9")
+
+	if keys := fx.dedupKeys(); len(keys) != 0 {
+		t.Fatalf("alerted at count 5 under threshold 9: %v", keys)
+	}
+	if got, _ := fx.state(); got != 9 {
+		t.Fatalf("remembered threshold = %d, want 9", got)
+	}
+}
+
+// TestSpawnStormDetectNoRememberedThresholdIsNotAChange: the first sweep after
+// an upgrade has nothing to compare against, so it must not read as a change
+// and re-alert every storm already in the ledger.
+func TestSpawnStormDetectNoRememberedThresholdIsNotAChange(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":4}`, "")
+
+	fx.mustSweep("2")
+
+	if keys := fx.dedupKeys(); len(keys) != 0 {
+		t.Fatalf("alerted on a sweep with no remembered threshold: %v", keys)
+	}
+	threshold, starts := fx.state()
+	if threshold != 2 {
+		t.Fatalf("remembered threshold = %d, want 2", threshold)
+	}
+	if starts["ga-loop"] <= 0 {
+		t.Fatalf("no storm start recorded for ga-loop: %v", starts)
+	}
+}
+
+// TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable: a bead's
+// change edge stays pending until its alert is delivered. The threshold the
+// bead was last evaluated against must not advance on a failed send, and the
+// retry must use the same dedup key so a mail that did land is suppressed
+// instead of duplicated.
+func TestSpawnStormDetectRetriesThresholdChangeAlertWhenUndeliverable(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":4}`, `{"threshold":2,"starts":{"ga-loop":1700000000}}`)
+
+	if out, err := fx.sweep("3", true); err == nil {
+		t.Fatalf("exited 0 with an undeliverable alert; want non-zero\n%s", out)
+	}
+	if got := fx.evaluated()["ga-loop"]; got != 2 {
+		t.Fatalf("ga-loop evaluated against threshold %d after a failed send, want 2 so the change stays pending", got)
+	}
+
+	fx.mustSweep("3")
+	keys := fx.dedupKeys()
+	if len(keys) != 2 {
+		t.Fatalf("alert attempts = %v, want the failed send and one retry", keys)
+	}
+	if keys[0] != keys[1] {
+		t.Fatalf("retry used a different dedup key: %q then %q", keys[0], keys[1])
+	}
+	if got := fx.evaluated()["ga-loop"]; got != 3 {
+		t.Fatalf("ga-loop evaluated against threshold %d after delivery, want 3", got)
+	}
+
+	fx.mustSweep("3")
+	if got := len(fx.dedupKeys()); got != 2 {
+		t.Fatalf("alert attempts after a delivered change = %d, want still 2", got)
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeFailedSendKeepsAWaitingBeadsRecords: a
+// bead waiting in the pool is not counted, so a failed change alert has no
+// count to roll back and must leave its ledger count and its seen stamp alone.
+// Forgetting the stamp would count the bead again on the retry, on a bead that
+// never came back.
+func TestSpawnStormDetectThresholdChangeFailedSendKeepsAWaitingBeadsRecords(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.holdStamp = true
+	fx.sweeps = 1
+	const stamp = "2026-11-03T07:01:00Z"
+	fx.seed(`{"ga-loop":5}`, `{"threshold":10,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"`+stamp+`"}`)
+
+	if out, err := fx.sweep("3", true); err == nil {
+		t.Fatalf("exited 0 with an undeliverable alert; want non-zero\n%s", out)
+	}
+	if got := fx.ledger()["ga-loop"]; got != 5 {
+		t.Fatalf("ledger count = %d after a failed send, want 5", got)
+	}
+	if got := fx.seen()["ga-loop"]; got != stamp {
+		t.Fatalf("seen stamp = %q after a failed send, want %q kept", got, stamp)
+	}
+
+	fx.mustSweep("3")
+	keys := fx.dedupKeys()
+	if len(keys) != 2 || keys[0] != keys[1] {
+		t.Fatalf("alert attempts = %v, want the failed send and a retry on the same key", keys)
+	}
+	if got := fx.ledger()["ga-loop"]; got != 5 {
+		t.Fatalf("ledger count = %d after the retry, want 5: the bead never came back", got)
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeReachesABeadClaimedAtTheChange: the change
+// is pending per bead, not for one sweep. A bead that is claimed (out of the
+// pool) when the threshold changes still gets its alert the first time a sweep
+// sees it back in the pool, and only once.
+func TestSpawnStormDetectThresholdChangeReachesABeadClaimedAtTheChange(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":3}`, `{"threshold":5,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"2026-11-03T06:59:00Z"}`)
+
+	// The threshold drops to 2 while ga-loop is claimed.
+	fx.pool = nil
+	fx.setStatus("in_progress")
+	fx.mustSweep("2")
+	if keys := fx.dedupKeys(); len(keys) != 0 {
+		t.Fatalf("alerted for a bead that is out of the pool: %v", keys)
+	}
+
+	// It comes back: count 4, past the new threshold of 2.
+	fx.pool = []string{"ga-loop"}
+	fx.setStatus("open")
+	fx.mustSweep("2")
+	keys := fx.dedupKeys()
+	if len(keys) != 1 {
+		t.Fatalf("alerts after the bead came back past the new threshold = %v, want exactly 1", keys)
+	}
+	if !strings.HasPrefix(keys[0], "spawn-storm:ga-loop:1700000000:") || !strings.HasSuffix(keys[0], ":2") {
+		t.Fatalf("dedup key = %q, want one naming the storm and threshold 2", keys[0])
+	}
+
+	fx.mustSweep("2")
+	if got := len(fx.dedupKeys()); got != 1 {
+		t.Fatalf("alerts after a later sweep at the unchanged threshold = %d, want still 1", got)
+	}
+}
+
+// TestSpawnStormDetectThresholdChangeSurvivesAClaimThatSpansSweeps: a claim
+// usually outlasts a sweep. A bead out of the pool keeps the threshold it was
+// last evaluated against however many sweeps pass, because only a sweep that
+// finds it in the pool advances that value; so the change is still pending
+// when the bead comes back, and it alerts then, once.
+func TestSpawnStormDetectThresholdChangeSurvivesAClaimThatSpansSweeps(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":4}`, `{"threshold":5,"starts":{"ga-loop":1700000000}}`)
+	fx.write(filepath.Join(fx.stateDir, "spawn-storm-seen.json"), `{"ga-loop":"2026-11-03T06:59:00Z"}`)
+
+	// The threshold drops to 2 while ga-loop is claimed, and it stays claimed
+	// through three sweeps.
+	fx.pool = nil
+	fx.setStatus("in_progress")
+	for sweep := 1; sweep <= 3; sweep++ {
+		fx.mustSweep("2")
+		if keys := fx.dedupKeys(); len(keys) != 0 {
+			t.Fatalf("claimed sweep %d alerted for a bead that is out of the pool: %v", sweep, keys)
+		}
+		if got := fx.evaluated()["ga-loop"]; got != 5 {
+			t.Fatalf("stored threshold after claimed sweep %d = %d, want 5 kept: only a sweep that finds the bead in the pool advances it", sweep, got)
+		}
+	}
+
+	// It comes back with count 4, past the new threshold of 2.
+	fx.pool = []string{"ga-loop"}
+	fx.setStatus("open")
+	fx.mustSweep("2")
+	keys := fx.dedupKeys()
+	if len(keys) != 1 {
+		t.Fatalf("alerts after the bead came back from a three-sweep claim = %v, want exactly 1", keys)
+	}
+	if !strings.HasPrefix(keys[0], "spawn-storm:ga-loop:1700000000:") || !strings.HasSuffix(keys[0], ":2") {
+		t.Fatalf("dedup key = %q, want one naming the storm and threshold 2", keys[0])
+	}
+	if got := fx.evaluated()["ga-loop"]; got != 2 {
+		t.Fatalf("stored threshold after the alert = %d, want 2", got)
+	}
+
+	fx.mustSweep("2")
+	if got := len(fx.dedupKeys()); got != 1 {
+		t.Fatalf("alerts after a later sweep at the unchanged threshold = %d, want still 1", got)
+	}
+}
+
+// TestSpawnStormDetectChangeAlertKeyDiffersFromTheEarlierAlert: the threshold
+// is part of the dedup key. A storm alerted at one threshold and again after a
+// change must not share a key, or --dedup would swallow the second alert while
+// the first mail is still live.
+func TestSpawnStormDetectChangeAlertKeyDiffersFromTheEarlierAlert(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":1}`, `{"threshold":2,"starts":{"ga-loop":1700000000}}`)
+
+	fx.mustSweep("2") // count 2 crosses threshold 2
+	fx.mustSweep("3") // count 3 crosses the new threshold 3
+
+	keys := fx.dedupKeys()
+	if len(keys) != 2 {
+		t.Fatalf("alerts = %v, want one at threshold 2 and one after the change to 3", keys)
+	}
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "spawn-storm:ga-loop:1700000000:") {
+			t.Fatalf("dedup key %q does not name the same storm", k)
+		}
+	}
+	if keys[0] == keys[1] {
+		t.Fatalf("both alerts used dedup key %q: the threshold is missing from it", keys[0])
+	}
+}
+
+// TestSpawnStormDetectDedupKeyNamesTheStorm pins item 2: the key carries the
+// storm's recorded start, so it names one storm and not just one bead.
+func TestSpawnStormDetectDedupKeyNamesTheStorm(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":1}`, `{"threshold":2,"starts":{"ga-loop":1700000000}}`)
+
+	fx.mustSweep("2")
+
+	keys := fx.dedupKeys()
+	if len(keys) != 1 || !strings.HasPrefix(keys[0], "spawn-storm:ga-loop:1700000000") {
+		t.Fatalf("dedup keys = %v, want one starting spawn-storm:ga-loop:1700000000", keys)
+	}
+}
+
+// TestSpawnStormDetectNewStormAfterCloseGetsDistinctKey: a read-but-unarchived
+// alert stays live after its bead closes, so the next storm on the same bead
+// must not share its dedup key. The close also has to forget the old start.
+func TestSpawnStormDetectNewStormAfterCloseGetsDistinctKey(t *testing.T) {
+	fx := newSpawnStormFixture(t)
+	fx.seed(`{"ga-loop":2}`, `{"threshold":1,"starts":{"ga-loop":1700000000}}`)
+
+	// The first storm ends: ga-loop leaves the pool and closes.
+	fx.pool = nil
+	fx.setStatus("closed")
+	fx.mustSweep("1")
+	if _, ok := fx.ledger()["ga-loop"]; ok {
+		t.Fatalf("closed bead still in the ledger")
+	}
+	if _, starts := fx.state(); starts != nil {
+		if _, ok := starts["ga-loop"]; ok {
+			t.Fatalf("closed bead's storm start was not forgotten: %v", starts)
+		}
+	}
+
+	// A second storm on the same bead.
+	fx.pool = []string{"ga-loop"}
+	fx.setStatus("open")
+	fx.mustSweep("1")
+
+	keys := fx.dedupKeys()
+	if len(keys) != 1 {
+		t.Fatalf("alerts for the second storm = %v, want 1", keys)
+	}
+	if !strings.HasPrefix(keys[0], "spawn-storm:ga-loop:") || strings.HasPrefix(keys[0], "spawn-storm:ga-loop:1700000000") {
+		t.Fatalf("second storm reused the first storm's dedup key: %q", keys[0])
+	}
+	if _, starts := fx.state(); starts["ga-loop"] <= 1700000000 {
+		t.Fatalf("second storm's start not recorded: %v", starts)
 	}
 }
 
@@ -8097,6 +8821,16 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
     shift
     sep=""
     printf '['
+    # Chunked verbs pass their ids after --, behind the flags
+    # (scope_bd_each_chunk); single-id calls still lead with the id.
+    has_sep=""
+    for arg in "$@"; do
+      if [ "$arg" = "--" ]; then has_sep=1; fi
+    done
+    if [ -n "$has_sep" ]; then
+      while [ "$1" != "--" ]; do shift; done
+      shift
+    fi
     for arg in "$@"; do
       case "$arg" in
         -*) break ;;
@@ -13274,7 +14008,7 @@ func TestPruneBranchesNoOpWhenNoGcBranches(t *testing.T) {
 
 // crossRigDepsEnv installs a `bd` stub that handles three subcommand shapes:
 //   - `bd query 'status=closed AND closed>"..."' --json --limit 0` → returns closedJSON
-//   - `bd dep list <id> --direction=up --type=blocks --json` → returns depsJSON
+//   - `bd dep list --direction=up --type=blocks --json -- <id>` → returns depsJSON
 //   - `bd dep remove ...` and `bd dep add ...` → appended to BD_LOG
 //
 // BD_LOG is pre-created empty so skip-path tests can still read it.
@@ -13312,7 +14046,7 @@ EOF
     case "$2" in
       list)
         case "$*" in
-          *"--direction=up"*"--type=blocks"*"--json"*)
+          *"--direction=up"*"--type=blocks"*"--json -- "*)
             cat <<'EOF'
 %s
 EOF
@@ -13363,10 +14097,10 @@ func TestCrossRigDepsConvertsExternalBlocksToRelated(t *testing.T) {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	s := string(log)
-	if !strings.Contains(s, "dep remove external:other-rig:rig-dep-1 external:ga-blocker") {
+	if !strings.Contains(s, "dep remove -- external:other-rig:rig-dep-1 external:ga-blocker") {
 		t.Fatalf("missing `bd dep remove` for external dep; bd log:\n%s", s)
 	}
-	if !strings.Contains(s, "dep add external:other-rig:rig-dep-1 external:ga-blocker --type=related") {
+	if !strings.Contains(s, "dep add --type=related -- external:other-rig:rig-dep-1 external:ga-blocker") {
 		t.Fatalf("missing `bd dep add ... --type=related` for external dep; bd log:\n%s", s)
 	}
 }
@@ -13499,7 +14233,14 @@ JSON
     exit 0
     ;;
   dep)
-    case "$2 $3" in
+    # The id is the one argument after a whole "--".
+    dep_id=''
+    dep_seen=''
+    for a; do
+      if [ -n "$dep_seen" ]; then dep_id="$a"; break; fi
+      [ "$a" = "--" ] && dep_seen=1
+    done
+    case "$2 $dep_id" in
       "list ga-closed-1")
         cat <<'JSON'
 %s
@@ -13548,9 +14289,9 @@ exit 0
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
 	for _, want := range []string{
-		"dep list ga-closed-1",
-		"dep list ga-closed-2",
-		"dep list ga-closed-internal",
+		"dep list --direction=up --type=blocks --json -- ga-closed-1\n",
+		"dep list --direction=up --type=blocks --json -- ga-closed-2\n",
+		"dep list --direction=up --type=blocks --json -- ga-closed-internal\n",
 	} {
 		if !strings.Contains(string(logData), want) {
 			t.Fatalf("bd dep list call %q not observed:\n%s", want, logData)
@@ -13624,9 +14365,16 @@ fi
 // exits 0. `bd show` fails for every id listed in ORPHAN_SWEEP_SHOW_FAIL_IDS,
 // listed work beads included, and `bd release-if-current` prints
 // ORPHAN_SWEEP_RELEASE_OUTPUT (default "released") and exits
-// ORPHAN_SWEEP_RELEASE_EXIT (default 0).
+// ORPHAN_SWEEP_RELEASE_EXIT (default 0). When ORPHAN_SWEEP_ARGV_LOG names a
+// file, each call's argv is also appended to it one argument per line
+// ("arg <value>"; a multi-line value runs on over the following lines), closed
+// by an "end" line, so a test can read argument boundaries the space-joined
+// GC_CALL_LOG line loses.
 const orphanSweepSharedRigFakeGC = `#!/bin/sh
 printf '%s\n' "$*" >> "$GC_CALL_LOG"
+if [ -n "${ORPHAN_SWEEP_ARGV_LOG:-}" ]; then
+  { for a; do printf 'arg %s\n' "$a"; done; printf 'end\n'; } >> "$ORPHAN_SWEEP_ARGV_LOG"
+fi
 if [ "$1" = "agent" ] && [ -n "${ORPHAN_SWEEP_GATE_ABSENT:-}" ]; then
   echo "gc agent: unknown subcommand \"$2\"" >&2
   exit 1
@@ -13674,11 +14422,11 @@ EOF
       fi
       exit 0
     fi
-    if [ "$2" = "show" ] && [ "$4" = "--json" ]; then
-      if [ -n "${ORPHAN_SWEEP_SHOW_FAIL_IDS:-}" ] && printf '%s\n' "$ORPHAN_SWEEP_SHOW_FAIL_IDS" | grep -Fxq -- "$3"; then
+    if [ "$2" = "show" ] && [ "$3" = "--json" ] && [ "$4" = "--" ] && [ $# -eq 5 ]; then
+      if [ -n "${ORPHAN_SWEEP_SHOW_FAIL_IDS:-}" ] && printf '%s\n' "$ORPHAN_SWEEP_SHOW_FAIL_IDS" | grep -Fxq -- "$5"; then
         exit 1
       fi
-      row=$(printf '%s\n%s\n%s\n%s\n' "${ORPHAN_SWEEP_HQ_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SHARED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_FEDERATED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SESSION_BEADS_JSON:-[]}" | jq -c --arg id "$3" '.[] | select(.id == $id)' | head -n 1)
+      row=$(printf '%s\n%s\n%s\n%s\n' "${ORPHAN_SWEEP_HQ_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SHARED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_FEDERATED_BEADS_JSON:-[]}" "${ORPHAN_SWEEP_SESSION_BEADS_JSON:-[]}" | jq -c --arg id "$5" '.[] | select(.id == $id)' | head -n 1)
       if [ -n "$row" ]; then
         printf '[%s]\n' "$row"
         exit 0
@@ -13690,11 +14438,18 @@ EOF
       exit "${ORPHAN_SWEEP_RELEASE_EXIT:-0}"
     fi
     if [ "$2" = "update" ]; then
-      if [ -n "${ORPHAN_SWEEP_CLASS_OWNED_IDS:-}" ] && echo "$ORPHAN_SWEEP_CLASS_OWNED_IDS" | grep -Fxq -- "$3"; then
+      # The id is the one argument after a whole "--".
+      update_id=''
+      update_seen=''
+      for arg; do
+        if [ -n "$update_seen" ]; then update_id="$arg"; break; fi
+        [ "$arg" = "--" ] && update_seen=1
+      done
+      if [ -n "${ORPHAN_SWEEP_CLASS_OWNED_IDS:-}" ] && echo "$ORPHAN_SWEEP_CLASS_OWNED_IDS" | grep -Fxq -- "$update_id"; then
         for arg; do
           case "$arg" in
             --notes | --notes=* | --append-notes | --append-notes=*)
-              echo "gc bd: $3 is owned by binding infra, and gc bd update is not served in process (${arg%%=*} has no representation in the class store contract); refusing rather than running it against the work store, which does not hold the authoritative copy" >&2
+              echo "gc bd: $update_id is owned by binding infra, and gc bd update is not served in process (${arg%%=*} has no representation in the class store contract); refusing rather than running it against the work store, which does not hold the authoritative copy" >&2
               exit 1
               ;;
           esac
@@ -13828,7 +14583,7 @@ func TestOrphanSweepKeepsForeignClaimsOnSharedRigAndReleasesDeadLocal(t *testing
 	// Like the Go sweep, the gate runs before revalidation and liveness
 	// probes, so a protected claim costs no per-bead reads.
 	for _, f := range foreign {
-		if strings.Contains(log, "bd show "+f.beadID+" --json") {
+		if strings.Contains(log, "bd show --json -- "+f.beadID+"\n") {
 			t.Errorf("protected claim %s was revalidated/probed before the gate\n%s", f.beadID, orphanSweepFailureContext(out, gcLog))
 		}
 	}
@@ -14069,7 +14824,7 @@ func TestOrphanSweepJudgesAClaimBothReadersReturnOnce(t *testing.T) {
 	if got := countExactLine(lines, "bd release-if-current hq-local-dead gc-d34d2"); got != 1 {
 		t.Fatalf("release-if-current count = %d, want 1\n%s", got, run.context())
 	}
-	if got := countExactLine(lines, "bd show hq-local-dead --json"); got != 1 {
+	if got := countExactLine(lines, "bd show --json -- hq-local-dead"); got != 1 {
 		t.Fatalf("revalidation count = %d, want 1\n%s", got, run.context())
 	}
 }
@@ -14143,9 +14898,101 @@ func TestOrphanSweepRecordsTheResetCauseOnAClassOwnedStep(t *testing.T) {
 	if strings.Contains(run.out, "failed to record") {
 		t.Fatalf("the reset cause was not recorded on the class-owned step:\n%s", run.context())
 	}
-	want := "bd update gcg-1027 --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-d34d3 -- no live session matched"
+	want := "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-d34d3 -- no live session matched -- gcg-1027"
 	if got := countExactLine(nonEmptyLogLines(run.log), want); got != 1 {
 		t.Fatalf("cause stamp count = %d, want 1 (%q)\n%s", got, want, run.context())
+	}
+}
+
+// readOrphanSweepArgvLog reads the ORPHAN_SWEEP_ARGV_LOG the shared-rig fake
+// gc writes: one argv per call, in call order.
+func readOrphanSweepArgvLog(t *testing.T, path string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(argv log): %v", err)
+	}
+	var calls [][]string
+	argv := []string{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line == "end" {
+			calls = append(calls, argv)
+			argv = []string{}
+			continue
+		}
+		value, ok := strings.CutPrefix(line, "arg ")
+		if !ok {
+			// A multi-line argument (a mail body) continues the last one.
+			if len(argv) == 0 {
+				t.Fatalf("argv log line %q continues no argument", line)
+			}
+			argv[len(argv)-1] += "\n" + line
+			continue
+		}
+		argv = append(argv, value)
+	}
+	return calls
+}
+
+// TestOrphanSweepPassesIDsAfterDoubleDash: ids are passed after `--` so
+// bd always reads an id as an id, even a flag-shaped one. The sweep's
+// revalidation read (`bd show`) and its reset-cause stamp (`bd update`) put
+// every flag, a --rig pair included, before `--`, and the id after it as one
+// literal argument.
+func TestOrphanSweepPassesIDsAfterDoubleDash(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"long flag with a path value", "--a=b/c"},
+		{"short flag joined to a path", "-a/b"},
+		{"bare short flag", "-a"},
+		{"short flag cluster", "-ab"},
+		{"bare long flag", "--a"},
+		{"long flag with a value", "--a=b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argvLog := filepath.Join(t.TempDir(), "argv.log")
+			run := runOrphanSweepGateFixture(t,
+				[]orphanSweepGateRow{inProgress(tc.id, "gc-d34d2")},
+				nil,
+				[]orphanSweepGateRow{{ID: "gc-d34d2", Status: "closed", IssueType: "session"}},
+				nil,
+				map[string]string{"ORPHAN_SWEEP_ARGV_LOG": argvLog})
+			if run.err != nil {
+				t.Fatalf("orphan-sweep failed: %v\n%s", run.err, run.context())
+			}
+			if !run.released(tc.id) {
+				t.Fatalf("dead local claim on %q was not released, so the stamp was never written\n%s", tc.id, run.context())
+			}
+			seen := map[string]int{}
+			for _, argv := range readOrphanSweepArgvLog(t, argvLog) {
+				if len(argv) >= 2 && argv[0] == "--rig" {
+					argv = argv[2:]
+				}
+				if len(argv) < 2 || argv[0] != "bd" || (argv[1] != "show" && argv[1] != "update") {
+					continue
+				}
+				dashes := slices.Index(argv, "--")
+				for i, arg := range argv {
+					if arg == tc.id && (dashes < 0 || i < dashes) {
+						t.Errorf("id %q reached gc before `--` (argument %d) in %q", tc.id, i, argv)
+					}
+				}
+				if dashes >= 0 && slices.Contains(argv[dashes+1:], tc.id) {
+					if !slices.Equal(argv[dashes+1:], []string{tc.id}) {
+						t.Errorf("id %q is not the one argument after `--` in %q", tc.id, argv)
+					}
+					seen[argv[1]]++
+				}
+			}
+			if seen["show"] == 0 {
+				t.Errorf("no `bd show` read %q after `--`\n%s", tc.id, run.context())
+			}
+			if seen["update"] != 1 {
+				t.Errorf("`bd update` of %q after `--` ran %d times, want 1\n%s", tc.id, seen["update"], run.context())
+			}
+		})
 	}
 }
 
@@ -14179,7 +15026,7 @@ func TestOrphanSweepProtectsEveryUnvouchedClaimWhenTheGateCannotAnswer(t *testin
 				if run.released(bead) {
 					t.Fatalf("%s was released while the gate could not answer\n%s", bead, run.context())
 				}
-				if strings.Contains(run.log, "bd show "+bead+" --json") {
+				if strings.Contains(run.log, "bd show --json -- "+bead+"\n") {
 					t.Fatalf("%s was probed while the gate could not answer\n%s", bead, run.context())
 				}
 			}
@@ -14398,7 +15245,7 @@ func TestOrphanSweepProtectsUngatedClaimsWhenTheGateBudgetIsExhausted(t *testing
 		if run.released(bead) {
 			t.Fatalf("%s was released without a gate answer\n%s", bead, run.context())
 		}
-		if strings.Contains(run.log, "bd show "+bead+" --json") {
+		if strings.Contains(run.log, "bd show --json -- "+bead+"\n") {
 			t.Fatalf("%s was probed without a gate answer\n%s", bead, run.context())
 		}
 	}
@@ -14514,7 +15361,7 @@ func TestOrphanSweepAbandonsAGateAskThatOutlivesTheBudget(t *testing.T) {
 			if run.released("sh-local-dead") {
 				t.Fatalf("claim released on an ask abandoned at the budget\n%s", run.context())
 			}
-			if strings.Contains(run.log, "bd show sh-local-dead --json") {
+			if strings.Contains(run.log, "bd show --json -- sh-local-dead\n") {
 				t.Fatalf("claim probed without a gate answer\n%s", run.context())
 			}
 			if want := `"` + deadLocal + `" (1: sh-local-dead)`; !strings.Contains(run.out, want) {
@@ -14678,7 +15525,7 @@ func TestOrphanSweepReleasesHookClaimOfClosedPoolSession(t *testing.T) {
 			if strings.Contains(run.out, "unverifiable") {
 				t.Fatalf("hook claim counted as unverifiable:\n%s", run.context())
 			}
-			if strings.Contains(run.log, "bd show "+sessionName+" --json") {
+			if strings.Contains(run.log, "bd show --json -- "+sessionName+"\n") {
 				t.Fatalf("stamped runtime name %q was probed as a bead id\n%s", sessionName, run.context())
 			}
 			if !tc.wantReleased {
@@ -14715,7 +15562,7 @@ func TestOrphanSweepKeepsUnresolvableStampedSessionNameUnverifiable(t *testing.T
 	if run.err != nil {
 		t.Fatalf("orphan-sweep failed: %v\n%s", run.err, run.context())
 	}
-	if !strings.Contains(run.log, "bd show "+stampedName+" --json") {
+	if !strings.Contains(run.log, "bd show --json -- "+stampedName+"\n") {
 		t.Fatalf("unresolvable stamped name %q was never probed\n%s", stampedName, run.context())
 	}
 	if run.released("ga-hook-named") {
@@ -15074,7 +15921,7 @@ func TestOrphanSweepReleasesARigClaimInItsRig(t *testing.T) {
 	if got := countExactLine(lines, "bd release-if-current sh-dead gc-session-d34d2 --rig shared"); got != 1 {
 		t.Fatalf("rig release with --rig shared count = %d, want 1\n%s", got, run.context())
 	}
-	if got := countExactLine(lines, "bd update sh-dead --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-session-d34d2 -- no live session matched --rig shared"); got != 1 {
+	if got := countExactLine(lines, "bd update --set-metadata gc.orphan_sweep_reason=orphan-sweep: reset from assignee gc-session-d34d2 -- no live session matched --rig shared -- sh-dead"); got != 1 {
 		t.Fatalf("rig reset cause with --rig shared count = %d, want 1\n%s", got, run.context())
 	}
 	if got := countExactLine(lines, "bd release-if-current hq-dead gc-d34d3"); got != 1 {

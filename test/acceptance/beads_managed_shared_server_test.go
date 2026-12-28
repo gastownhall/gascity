@@ -20,13 +20,6 @@ func TestBeadsManagedServerIgnoresUserLevelSharedServerGate(t *testing.T) {
 	bdPath, doltPath := requireProxiedTooling(t)
 	base := helpers.TempDir(t)
 	sharedDir := filepath.Join(base, "shared-server")
-	xdgConfig := filepath.Join(base, "xdg-config")
-	if err := os.MkdirAll(filepath.Join(xdgConfig, "bd"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(xdgConfig, "bd", "config.yaml"), []byte("dolt:\n  shared-server: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	// Build the legacy managed-server topology without the polluted layer so
 	// fixture setup cannot consume the same gate this test later holds.
@@ -59,9 +52,34 @@ func TestBeadsManagedServerIgnoresUserLevelSharedServerGate(t *testing.T) {
 		t.Fatalf("stop fixture supervisor: %v\n%s", err, out)
 	}
 
-	polluted := env.Clone().With("XDG_CONFIG_HOME", xdgConfig).
+	polluted := env.Clone().
 		With("BEADS_SHARED_SERVER_DIR", sharedDir).
 		With("BD_DOLT_SHARED_SERVER", "")
+	// The polluted layer is bd's user config at HOME/.config/bd/config.yaml,
+	// the one user-level path bd reads on every OS: XDG_CONFIG_HOME reaches
+	// bd only through os.UserConfigDir, which ignores it on macOS (it answers
+	// HOME/Library/Application Support there). HOME is the isolated home
+	// every test in the package shares, so the file is written only now,
+	// after the fixture, never over an existing one, and removed in cleanup.
+	// Every other Env pins BD_DOLT_SHARED_SERVER=false, which outranks a
+	// config file; this Env's "" leaves the decision to the file.
+	userConfig := filepath.Join(polluted.Get("HOME"), ".config", "bd", "config.yaml")
+	if _, err := os.Stat(userConfig); err == nil {
+		t.Fatalf("user-level bd config %s already exists; refusing to replace it", userConfig)
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(userConfig); err != nil && !os.IsNotExist(err) {
+			t.Errorf("remove user-level bd config: %v", err)
+		}
+	})
+	if err := os.MkdirAll(filepath.Dir(userConfig), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userConfig, []byte("dolt:\n  shared-server: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := helpers.RunGC(polluted, city.Dir, "start", city.Dir); err != nil {
 		t.Fatalf("restart managed city under user-level shared-server config: %v\n%s", err, out)
 	}

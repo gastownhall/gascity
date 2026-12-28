@@ -55,6 +55,7 @@ const (
 	capRetire                         // the retired-session cleanup after a close (an around's)
 	capRelease                        // the close's raw work legs, for its release Call and its around's cascade
 	capProviderStop                   // the stop's composite provider and clock (a Call's)
+	capParkRefused                    // takes a refused start's work bead out of dispatch (a Call's)
 )
 
 // txCaps is what a body, Probe or Call holds: the handles its spec grants,
@@ -76,6 +77,9 @@ type txCaps struct {
 	// stop) is handed it, carrying the effect's lease (callWatched).
 	by      session.Actor
 	release *closeReleases // capRelease
+	// parkRefused writes one work bead, through the pass's raw work legs
+	// (WorkLegs.parkRefusedWork); capParkRefused.
+	parkRefused func(*startRefusal) error
 }
 
 // stopCaps are what the stop verb's Call holds: the composite provider,
@@ -132,6 +136,9 @@ func (p *effectPass) capsFor(it intent, grant caps, latch *writeLatch) txCaps {
 	}
 	if grant&capProviderStop != 0 {
 		c.stop = stopCaps{sp: p.Runtime, clock: p.Clock}
+	}
+	if grant&capParkRefused != 0 {
+		c.parkRefused = p.held.parkRefused
 	}
 	return c
 }

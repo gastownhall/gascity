@@ -132,10 +132,16 @@ func finalizeInit(cityPath string, stdout, stderr io.Writer, opts initFinalizeOp
 		}
 	}
 	prefix := config.EffectiveHQPrefix(cfg)
-	if _, err := initDirIfReady(cityPath, cityPath, prefix); err != nil {
+	deferred, err := initDirIfReady(cityPath, cityPath, prefix)
+	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", opts.commandName, err)        //nolint:errcheck // best-effort stderr
 		fmt.Fprintln(stderr, `hint: run "gc doctor" for diagnostics`) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	// A city store init attached may already be another live city's. Init
+	// only warns: the supervisor's start of this city refuses it.
+	if !deferred {
+		warnSharedCityStore(cityPath, loadedCityName(cfg, cityPath), cfg, stderr, opts.commandName)
 	}
 	if opts.noStart {
 		if opts.showProgress {
@@ -681,9 +687,13 @@ const (
 	// bdMinVersion is the bottom of the supported bd range
 	// (bd_version_range.go, bdSupportedMin) for every scope, and the
 	// minimum-supported bd deps.env BD_PREV_VERSION pins. It is 1.4.0, the
-	// series gc links (go.mod's beads): a bd 1.3.x cannot read a store the
-	// linked library migrated, and bd 1.4 refuses a store bd 1.3 left behind
-	// until `bd migrate schema`. It may not drop below
+	// series before the 1.5 series gc links (go.mod's beads): a bd 1.3.x
+	// cannot read a store a 1.4 bd migrated, and bd 1.4 refuses a store bd
+	// 1.3 left behind until `bd migrate schema`. Linking 1.5 does not raise
+	// it: gc never migrates a store across a beads series, its native store
+	// declines a v74/31 store and serves it through the city's bd, and only
+	// an operator's `bd migrate schema` with bd 1.5 moves a store to v75/32,
+	// past what a bd 1.4.x opens. It may not drop below
 	// beads.BdConditionalReleaseMinVersion (1.3.0, the first tested release
 	// with --if-assignee/--if-status). The range's ceiling is
 	// bdSupportedMaxExclusive.
@@ -764,12 +774,19 @@ func checkHardDependencies(cityPath string) []missingDep {
 		{
 			// Judged against the supported range (bd_version_range.go): one
 			// read per bd binary, a GC_BD_VERSION_GUARD=warn override and an
-			// unreadable or unparsed version allowed with a warning.
-			name:         "bd",
-			executable:   bdBinary,
-			installHint:  "https://github.com/gastownhall/beads/releases",
-			versionCheck: func() *missingDep { return bdRangeDependency(bdBinary) },
-			condition:    func() bool { return needsBd },
+			// unreadable or unparsed version allowed with a warning. A bd in
+			// the range must also read any credentials-file method a Beads
+			// Cloud scope selects (bd_credential_method_range.go).
+			name:        "bd",
+			executable:  bdBinary,
+			installHint: "https://github.com/gastownhall/beads/releases",
+			versionCheck: func() *missingDep {
+				if refusal := bdRangeDependency(bdBinary); refusal != nil {
+					return refusal
+				}
+				return bdCredentialMethodDependency(cityPath, selectionCfg, bdBinary)
+			},
+			condition: func() bool { return needsBd },
 		},
 		{
 			// Having the binary is not the same as being able to run a server
@@ -853,7 +870,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 
 // bdRangeDependency judges the bd executable binary ("bd" from PATH, or the
 // city's absolute pin) against the supported bd range and returns its
-// refusal, "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)"
+// refusal, "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)"
 // with the remedy for that side of the range, or nil when bd may run.
 func bdRangeDependency(binary string) *missingDep {
 	var refusal *bdOutOfRangeError

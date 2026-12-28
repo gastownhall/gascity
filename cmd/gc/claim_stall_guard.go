@@ -27,7 +27,9 @@ package main
 //     or before it: they leave the streak, and one counted later (an overdue
 //     seat's is dated at its deadline) never enters it.
 //     Which work waits is the template's default routed demand at the last
-//     pass, less every bead the journal has since shown leave the open state.
+//     pass, less every bead the journal has since shown leave the open state
+//     or wait for a person, as one does whose options refused its seat's start
+//     (parkRefusedWork).
 //   - Scope: a template, on the provider its seats run on now. A config change
 //     that moves the template to another provider starts a new epoch: seats
 //     created before it count for nothing, and a stall it ends is recorded as
@@ -167,13 +169,13 @@ type claimStallGuard struct {
 	// waitedBy is the routed demand's reverse index: a waiting bead → the
 	// templates whose demand lists it.
 	waitedBy map[string]map[string]struct{}
-	// left is the beads the journal showed leave the open state, and when:
+	// left is the beads the journal showed leave the waiting work, and when:
 	// a demand pass that still lists one read a snapshot from before, and
 	// it does not wait again until claimStallLeftMemory has passed.
 	left map[string]time.Time
 }
 
-// claimStallLeftMemory is how long a bead seen leaving the open state is kept
+// claimStallLeftMemory is how long a bead seen leaving the waiting work is kept
 // out of a template's waiting work: longer than any demand snapshot is reused.
 const claimStallLeftMemory = 10 * time.Minute
 
@@ -371,8 +373,9 @@ func (g *claimStallGuard) observeSeat(b beads.Bead, closed bool, at time.Time) [
 
 // observeWork folds a notification about a bead some template's demand waits
 // on: one that left the open state no longer waits (a seat took it, or it was
-// closed), and one that moved to in_progress under a seat's session id is that
-// seat's claim. Only waiting beads are decoded.
+// closed), nor does one labeled for a person, which no worker is served; and one
+// that moved to in_progress under a seat's session id is that seat's claim. Only
+// waiting beads are decoded.
 func (g *claimStallGuard) observeWork(evt events.Event) []events.Event {
 	id := strings.TrimSpace(evt.Subject)
 	if id == "" {
@@ -385,7 +388,7 @@ func (g *claimStallGuard) observeWork(evt events.Event) []events.Event {
 		return nil
 	}
 	b, ok := beads.DecodeBeadEventPayload(evt.Payload)
-	if !ok || (evt.Type != events.BeadClosed && b.Status == "open") {
+	if !ok || (evt.Type != events.BeadClosed && b.Status == "open" && !beadmeta.HasHumanLabel(b.Labels)) {
 		return nil
 	}
 	for name := range templates {

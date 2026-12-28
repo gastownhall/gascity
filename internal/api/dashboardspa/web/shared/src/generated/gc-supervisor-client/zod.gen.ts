@@ -1036,6 +1036,11 @@ export const zInboundEventPayload = z.object({
     target_session: z.string()
 });
 
+export const zLegNotice = z.object({
+    leg: z.string(),
+    reason: z.enum(['metadata_filter_unsupported'])
+});
+
 export const zListBodyBead = z.object({
     items: z.array(zBead).nullable(),
     next_cursor: z.string().optional(),
@@ -4125,7 +4130,8 @@ export const zWorkRateLimitedPayload = z.object({
 });
 
 export const zWorkReadyBody = z.object({
-    items: z.array(zReadyBead).nullable()
+    items: z.array(zReadyBead).nullable(),
+    notices: z.array(zLegNotice).nullish()
 });
 
 export const zWorkerOperationEventPayload = z.object({

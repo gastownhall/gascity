@@ -842,7 +842,7 @@ func TestPrimeFailureThenReconcileConverges(t *testing.T) {
 // The controller feeds every bead event on the bus — including the cache's own
 // cache-reconcile emissions — straight back into ApplyEvent on the same store.
 func TestUnchangedStatusEventDoesNotReopenTheReconcileLoop(t *testing.T) {
-	mem := NewMemStore()
+	mem := unprojectedMemStore{NewMemStore()}
 	blocker, err := mem.Create(Bead{Title: "blocker"})
 	if err != nil {
 		t.Fatalf("Create blocker: %v", err)

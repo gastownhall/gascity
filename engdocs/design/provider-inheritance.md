@@ -276,15 +276,12 @@ normalizes to `suggest`, because both groups belong to `permission_mode`.
 Otherwise the agent args are kept as written: a flag that selects nothing on
 its own, such as a lone `--ask-for-approval never` or
 `--sandbox workspace-write` (one group of codex's grouped `auto-edit`
-choice), would be dropped and leave its option at the default. Two paths
-still drop such a flag and fall back to the default (ga-kg2mqb):
-provider-layer normalization, and `BuildProviderLaunchCommand`
-(`gc session new`, API-created sessions, runtime command rebuilds), which
-strips every schema-managed group from the command, kept agent args
-included, before it appends the effective option values. For a single layer,
-explicit `args` / `args_append` choices override that same layer's
-`option_defaults`. Across inheritance, child `option_defaults` still beat
-parent defaults inferred from parent args. Effective precedence is:
+choice), would be dropped and leave its option at the default. For a single
+layer, explicit `args` / `args_append` choices override that same layer's
+`option_defaults`, except where one of them is the unrestricted mode and the
+other is not (see "Permission settings"). Across inheritance, child
+`option_defaults` still beat parent defaults inferred from parent args.
+Effective precedence is:
 
 ```
 agent args >
@@ -301,6 +298,85 @@ where `option_defaults` and schema-managed `args` set different values for
 the same key. The `args` value now wins inside that layer, so operators
 should remove the stale duplicate or update `option_defaults` before relying
 on the new precedence.
+
+#### Permission settings
+
+A permission flag follows a stricter rule than other schema-managed flags: a
+written one that restricts anything is never dropped, and a built-in default never
+launches the unrestricted mode beside it, because the CLIs let that mode win. One
+that restricts nothing (`PermissionSetting.Open`, such as codex's approval policy
+`never`) leaves the default in force and the command as it was, except that a flag
+the CLI refuses beside the bypass goes (`NotBesideBypass`).
+
+- The built-in profile lists how its CLI spells its permission settings
+  (`PermissionFlags` in `internal/worker/builtin/profiles.go`). The resolver
+  names no flag.
+- A flag in `command`, `args`, `args_append`, `acp_command` or `acp_args` that
+  normalization cannot read into an option value is kept as written, under the
+  option it sets and with the layer that wrote it
+  (`ResolvedProvider.OptionFlags`).
+- A command line is shell text, and gc reads no shell but a closed list of forms, the
+  *plain* lines (`readLine` in `command_line.go`): bare words, `'...'` and `"..."`
+  with `$NAME` at most, one command or several joined by `;` or `&&` of which only the
+  last names the provider's program. A launch takes the permission flags out of that
+  last command and adds those that hold, in front of the program's own `--` or at the
+  end. Every other word keeps its text.
+- Any other line is *opaque*: it runs as written, with what a launch adds behind it. A
+  permission flag spelled anywhere in it, in quotes and comments too, only ever holds
+  the default back, and nothing takes its place. It never proves that the program gets
+  the flag. So gc adds no permission flag to such a line, refuses it beside a
+  restriction written elsewhere (`checkLine`), and refuses a `resume_command` or
+  `acp_command` that leaves out a restriction the `command` spells (`checkLines`). One
+  written in `command` itself, in an inherited one too, is not elsewhere. A script that
+  a shell runs with `-c` is read like a line, but nothing gc adds reaches the program
+  in it: the script has to carry a restriction itself.
+- A permission flag that is somebody else's in a line, in front of the program or
+  behind its `--`, holds the default back too and does nothing else.
+- Another option, such as `model`, leaves a line of plain words only when gc adds
+  another value of the same option (`withoutOptions`), and never leaves a line of
+  anything else.
+- `decideOptions` (`internal/config/permission_settings.go`) gives the one
+  answer that launch, resume, session overrides, the API and
+  `gc config explain` read. A default gives way to a written setting and is
+  recorded in `DefaultsNotApplied`. For one option the more specific layer
+  wins. Two written settings that cannot both hold are
+  `ErrContradictoryPermissions`, when the config loads and when a session asks
+  for one of them.
+- A permission default that a config declares in its own `options_schema` counts
+  as written, with the lowest rank: above the built-in's `option_defaults`,
+  below every other written setting. One that restricts nothing, such as the
+  built-in default restated, stays a default.
+- A work bead's `opt_*` is no layer of this order. Agents write work beads, so
+  one may set a permission only where the config leaves it open, stricter or
+  not (`CheckWorkOptions`). The controller takes a bead whose options refuse the
+  launch out of dispatch (`WorkLegs.parkRefusedWork`). It records the permission
+  options a launch takes from work beads on the session
+  (`session.WorkPermissionsMetadataKey`), and a start through a worker handle,
+  which reads no bead, passes them again (`session.WithWorkPermissions`).
+- A permission option without effect, because it does not take the value or the
+  provider does not have it, is refused instead of leaving the default in force:
+  in the `option_defaults` of a provider or an agent when the config loads, on a
+  work bead or in a session's stored overrides when the session launches. The
+  keys that set permissions are the union over the built-in profiles
+  (`permissionOptions`). An agent's passes, with the warning a launch prints for
+  any option it leaves out, when its value restricts nothing where a built-in
+  provider takes it, or when each of the agent's own command lines carries it
+  (`checkAgentOptions`).
+- A start through a worker handle is checked again on its final command
+  (`session.PermittedCommand`, `session.PermittedResumeCommand`), so one stored
+  before the config changed does not bring a dropped default back. Nor does the
+  retry of a start that died: it runs the launch command of that start
+  (`runtime.Config.FreshCommand`), not the one stored on the session.
+- A provider's `resume_command` is completed with what it lacks. Where it names a
+  permission setting that somebody wrote, in any layer, it has to say the same, the
+  whole of it (`fitResumeCommand`): a session resumes with the permissions it
+  started with. Only an override of the session replaces a flag there.
+- `start_command` and an agent's `resume_command` run as written. One that leaves
+  out a restriction written for the agent, gives it another value or contradicts
+  itself refuses the config (`checkOwnCommand`). The provider's settings count for
+  it too, unless the agent has that provider by default and its `start_command`
+  runs another program: the agent's own settings are then read for that program,
+  where a built-in provider has it.
 
 #### `args` + `args_append` interaction
 
@@ -413,7 +489,8 @@ If a wrapper's explicit `resume_command` omits a schema-managed default that
 startup inferred from `args`, the resolver inserts the missing default into the
 subcommand resume invocation before `{{.SessionKey}}`. An explicit
 schema-managed flag already present in `resume_command` wins, so wrappers can
-intentionally use a different resume-time value.
+intentionally use a different resume-time value, except for a permission (see
+"Permission settings").
 
 `resume_command` supports only the `{{.SessionKey}}` template variable. When
 the resolver inserts missing schema-managed defaults, it tokenizes and re-emits

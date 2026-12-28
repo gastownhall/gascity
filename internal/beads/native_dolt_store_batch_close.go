@@ -201,6 +201,9 @@ func (s *NativeDoltStore) applyCloseChunk(applier issueops.BatchApplier, items [
 		})
 		return attemptErr
 	})
+	if err == nil {
+		s.noteBatchApplyServed()
+	}
 	return result, err
 }
 
