@@ -421,9 +421,23 @@ func TestGcBdShowWatchNeverPassesTheIDPositionally(t *testing.T) {
 			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
 				return bdflags.InventoryByName("bd-1.5.0"), nil
 			}
-			var stdout, stderr bytes.Buffer
-			if code := doBd(argv, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
-				t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())
+			// Were the argv not refused, gc would serve the watch until
+			// canceled: bound it so a regression fails instead of hanging.
+			origCtx := bdShowWatchContext
+			t.Cleanup(func() { bdShowWatchContext = origCtx })
+			bdShowWatchContext = func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 2*time.Second)
+			}
+			stdout, stderr := newSyncBuffer(), newSyncBuffer()
+			done := make(chan int, 1)
+			go func() { done <- doBd(argv, stdout, stderr) }()
+			select {
+			case code := <-done:
+				if code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
+					t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("gc bd served the watch instead of refusing it")
 			}
 			if log, _ := os.ReadFile(logPath); len(log) != 0 {
 				t.Errorf("bd ran:\n%s", log)

@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -333,6 +335,13 @@ func TestBdOtherServiceRefusesNonIDValuesOfIDFlags(t *testing.T) {
 // TestBdGuardReadNeverPassesANonLocalID: a judge read refuses, before running
 // anything, a positional that bd would not read as a plain local id.
 func TestBdGuardReadNeverPassesANonLocalID(t *testing.T) {
+	// Only a recording fake bd is on PATH, so a regression fails fast.
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\necho \"$*\" >> "+ran+"\n"), 0o755); err != nil { //nolint:gosec // test fixture must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 	for _, args := range [][]string{
 		{"dep", "list", "--direction=up", "--json", "//work/x"},
 		{"dep", "list", "--json", "gc-1", "rig/x"},
@@ -346,6 +355,9 @@ func TestBdGuardReadNeverPassesANonLocalID(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "not a plain local id") {
 			t.Errorf("bdGuardRead(%q) = %v; want the refusal before any run", args, err)
 		}
+	}
+	if data, err := os.ReadFile(ran); err == nil {
+		t.Errorf("bd ran:\n%s", data)
 	}
 	for _, args := range [][]string{
 		{"dep", "list", "--direction=up", "--json", "gc-1", "gc-2"},
