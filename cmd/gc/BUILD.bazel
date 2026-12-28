@@ -2765,6 +2765,7 @@ go_test(
         "tmux_leak_guard_mntns_test.go",
         "tmux_leak_guard_other_test.go",
         "tmux_leak_guard_test.go",
+        "transcript_probe_rapid_crash_test.go",
         "transcript_probe_test.go",
         "transcriptmeta_reconcile_test.go",
         "transport_axis_test.go",
