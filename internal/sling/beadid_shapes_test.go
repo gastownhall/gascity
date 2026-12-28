@@ -1,8 +1,9 @@
 package sling
 
 // bdNonIDSlingBeadIDs are bead IDs a sling_query must never receive on any OS:
-// bd reads each as a flag, a path or a revision rather than a bead ID, or it
-// is empty. bd and gc never mint an ID of these shapes.
+// each is empty, starts with '-', which bd reads as a flag, or holds '/' or
+// '@', which bd show reads as a path or a revision, so gc's bd store never
+// addresses it as a bead ID. bd and gc never mint an ID of these shapes.
 var bdNonIDSlingBeadIDs = []string{
 	"", "-", "-x", "--x=y", "-BL-1",
 	"a/b", "/a", "a/", "BL-1/2",

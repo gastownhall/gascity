@@ -78,8 +78,8 @@ func TestSlingBatchRefusesAChildIDCmdExeWouldRead(t *testing.T) {
 }
 
 // TestWindowsSlingQueryRuleRefusesEveryBdNonIDShape pins that the Windows rule
-// is a superset of the rule every other OS applies: it refuses each ID bd
-// would read as a flag, a path or a revision, and the empty ID, and still
+// is a superset of the rule every other OS applies: it refuses each ID that
+// rule refuses (bdNonIDSlingBeadIDs), the empty ID among them, and still
 // passes the ID shapes bd and gc mint.
 func TestWindowsSlingQueryRuleRefusesEveryBdNonIDShape(t *testing.T) {
 	for _, id := range bdNonIDSlingBeadIDs {

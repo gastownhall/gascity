@@ -11,8 +11,8 @@ import (
 )
 
 // TestSlingForceRefusesABeadIDBdWouldNotRead pins that a forced API sling,
-// whose bead_id the store never checks, does not reach a custom sling_query
-// with a bead ID bd would read as a flag, a path or a revision.
+// whose bead the store never checks, does not reach a custom sling_query with
+// a bead ID that starts with '-' or holds '/' or '@'.
 func TestSlingForceRefusesABeadIDBdWouldNotRead(t *testing.T) {
 	for _, id := range []string{"-x", "--x=y", "a/b", "/a", "a@b"} {
 		state := newFakeMutatorState(t)

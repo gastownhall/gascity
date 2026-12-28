@@ -12,7 +12,7 @@ import (
 
 // TestDoSlingForceRefusesABeadIDBdWouldNotRead pins that a forced CLI sling,
 // which skips the store lookup, never substitutes into a custom sling_query a
-// bead ID bd would read as a flag, a path or a revision.
+// bead ID that starts with '-' or holds '/' or '@'.
 func TestDoSlingForceRefusesABeadIDBdWouldNotRead(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1), SlingQuery: "custom-dispatch {}"}
 	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{a}}

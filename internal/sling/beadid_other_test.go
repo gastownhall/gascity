@@ -16,10 +16,11 @@ import (
 const slingQueryBeadIDRefusal = "sling_query: refusing bead ID"
 
 // TestSlingQueryRefusesABeadIDBdWouldNotRead pins that off Windows a bead ID
-// is substituted into a sling_query only when bd would read it as a bead ID:
-// not empty, not starting with '-' and holding no '/' or '@'. A forced sling
-// skips the store lookup, so the ID is caller text, and runtime.ShellQuote
-// keeps it one sh word without changing how bd reads that word.
+// is substituted into a sling_query only when gc's bd store would address it
+// as a bead ID: not empty, not starting with '-' and holding no '/' or '@'.
+// A forced sling skips the store lookup, so the ID is caller text, and
+// runtime.ShellQuote keeps it one sh word without changing how bd reads that
+// word.
 func TestSlingQueryRefusesABeadIDBdWouldNotRead(t *testing.T) {
 	a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), SlingQuery: "custom-dispatch {}"}
 	cfg := &config.City{Workspace: config.Workspace{Name: "test"}, Agents: []config.Agent{a}}
@@ -62,8 +63,8 @@ func TestCheckSlingQueryBeadIDOffWindows(t *testing.T) {
 }
 
 // TestSlingBatchRefusesAChildIDBdWouldNotRead pins the same rule for the
-// children of a convoy: a child whose ID bd would not read as a bead ID fails
-// on its own, and its siblings, before and after it, still run.
+// children of a convoy: a child whose ID gc's bd store would not address as a
+// bead ID fails on its own, and its siblings, before and after it, still run.
 func TestSlingBatchRefusesAChildIDBdWouldNotRead(t *testing.T) {
 	a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), SlingQuery: "custom-dispatch {}"}
 	cfg := &config.City{Workspace: config.Workspace{Name: "test"}, Agents: []config.Agent{a}}
