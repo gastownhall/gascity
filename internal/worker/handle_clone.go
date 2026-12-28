@@ -6,6 +6,8 @@ func profileFamily(profile Profile) string {
 	switch profile {
 	case ProfileCodexTmuxCLI:
 		return "codex"
+	case ProfileCursorTmuxCLI:
+		return "cursor"
 	case ProfileGeminiTmuxCLI:
 		return "gemini"
 	case ProfileKimiTmuxCLI:
@@ -14,6 +16,8 @@ func profileFamily(profile Profile) string {
 		return "opencode"
 	case ProfileMimoCodeTmuxCLI:
 		return "mimocode"
+	case ProfileZCodeTmuxCLI:
+		return "zcode"
 	case ProfilePiTmuxCLI:
 		return "pi"
 	case ProfileClaudeTmuxCLI:
@@ -54,8 +58,10 @@ func mergeStringMaps(base, extra map[string]string) map[string]string {
 
 func cloneRuntimeConfig(cfg runtime.Config) runtime.Config {
 	cfg.Env = cloneStringMap(cfg.Env)
+	cfg.OperatorEnv = cloneStringMap(cfg.OperatorEnv)
 	cfg.MCPServers = runtime.NormalizeMCPServerConfigs(cfg.MCPServers)
 	cfg.ProcessNames = append([]string(nil), cfg.ProcessNames...)
+	cfg.NotReadyMarkers = append([]string(nil), cfg.NotReadyMarkers...)
 	cfg.PreStart = append([]string(nil), cfg.PreStart...)
 	cfg.SessionSetup = append([]string(nil), cfg.SessionSetup...)
 	cfg.SessionLive = append([]string(nil), cfg.SessionLive...)

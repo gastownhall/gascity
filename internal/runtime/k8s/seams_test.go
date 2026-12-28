@@ -293,3 +293,86 @@ func TestSeamsK8sStopSurfacesTransportFailure(t *testing.T) {
 		}
 	})
 }
+
+// Kills: a listing attestation lost behind the seam-backed provider. Per
+// CAPABILITIES A.0 a seam-backed provider has only the optional interfaces its
+// cut-over forwards, and production constructs k8s through NewSeamBacked.
+func TestCutoverForwardsListingAttestation(t *testing.T) {
+	raw := newProviderWithOps(newFakeK8sOps())
+	if !runtime.ListRunningAttested(raw) {
+		t.Fatal("raw k8s provider does not attest its listing")
+	}
+	var sp runtime.Provider = &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+	if !runtime.ListRunningAttested(sp) {
+		t.Fatal("seam-backed k8s provider does not forward its listing attestation")
+	}
+
+	// The attestation promises complete-or-err, so a failed pod list must
+	// surface as an error on both the raw and the seam-backed listing.
+	fake := newFakeK8sOps()
+	fake.listErr = errors.New("apiserver unavailable")
+	raw = newProviderWithOps(fake)
+	sp = &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+	for label, lister := range map[string]runtime.Provider{"raw": raw, "seam-backed": sp} {
+		names, err := lister.ListRunning("")
+		if !errors.Is(err, fake.listErr) {
+			t.Errorf("%s ListRunning on a failed pod list = (%q, %v), want the list error", label, names, err)
+		}
+	}
+}
+
+func TestCutoverForwardsErrorBearingLiveness(t *testing.T) {
+	t.Run("transient first tmux exec retries to live", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		raw := newProviderWithOps(fake)
+		addRunningPod(fake, "worker", "worker")
+		var probes int
+		fake.execFunc = func(_ string, cmd []string) (string, error) {
+			if len(cmd) == 4 && cmd[0] == "tmux" && cmd[1] == "has-session" {
+				probes++
+				if probes == 1 {
+					return "", errors.New("transient exec transport failure")
+				}
+			}
+			return "", nil
+		}
+		sp := &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+
+		got, err := runtime.ObserveLivenessWithError(sp, "worker", nil)
+		if err != nil || !got.Running || !got.Alive {
+			t.Fatalf("seam liveness = (%+v, %v), want live after retry", got, err)
+		}
+		if probes != 2 {
+			t.Fatalf("tmux probes = %d, want 2", probes)
+		}
+	})
+
+	t.Run("transient pgrep stays unknown through the seam", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		raw := newProviderWithOps(fake)
+		addRunningPod(fake, "worker", "worker")
+		fake.execFunc = func(_ string, cmd []string) (string, error) {
+			if len(cmd) == 4 && cmd[0] == "tmux" && cmd[1] == "has-session" {
+				return "", nil
+			}
+			if len(cmd) == 3 && cmd[0] == "pgrep" {
+				return "", errors.New("transient pgrep transport failure")
+			}
+			return "", nil
+		}
+		sp := &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+
+		got, err := runtime.ObserveLivenessWithError(sp, "worker", []string{"codex"})
+		if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+			t.Fatalf("seam liveness error = %v, want ErrRuntimeUnavailable", err)
+		}
+		if got.Alive {
+			t.Fatalf("seam liveness = %+v, want the failed process probe preserved", got)
+		}
+		for _, call := range fake.calls {
+			if call.method == "deletePod" {
+				t.Fatal("liveness observation deleted the pod after a transient pgrep failure")
+			}
+		}
+	})
+}

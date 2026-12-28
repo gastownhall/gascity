@@ -1,9 +1,11 @@
 package beads
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -187,6 +189,9 @@ func TestCachingStoreReconciliationPreservesConcurrentEvent(t *testing.T) {
 	payload, err := json.Marshal(eventBead)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
+	}
+	if err := mem.Update(original.ID, UpdateOpts{Title: &eventBead.Title}); err != nil {
+		t.Fatalf("Update: %v", err)
 	}
 	cs.ApplyEvent("bead.updated", payload)
 	close(backing.release)
@@ -465,6 +470,34 @@ func TestRunReconciliationLogsSuccess(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing field %q in log; out=%q", want, out)
 		}
+	}
+}
+
+// TestWithLoggerTakesTheCacheLog asserts WithLogger routes the cache's log
+// lines, its reconcile heartbeat and its problems alike, to the injected
+// logger and none to the standard logger.
+func TestWithLoggerTakesTheCacheLog(t *testing.T) {
+	std := captureLog(t)
+	var own bytes.Buffer
+
+	mem := NewMemStore()
+	if _, err := mem.Create(Bead{Title: "heartbeat target"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	cs := NewCachingStoreForTest(mem, nil, WithLogger(log.New(&own, "", 0)))
+	if err := cs.Prime(t.Context()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	cs.runReconciliation()
+	cs.recordProblem("test op", errors.New("boom"))
+
+	for _, want := range []string{"beads cache: reconciled", "beads cache: test op: boom"} {
+		if !strings.Contains(own.String(), want) {
+			t.Errorf("injected logger missing %q; got:\n%s", want, own.String())
+		}
+	}
+	if std.Len() != 0 {
+		t.Errorf("standard logger got cache lines despite WithLogger:\n%s", std.String())
 	}
 }
 
@@ -803,5 +836,75 @@ func TestPrimeFailureThenReconcileConverges(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("cachedReadyOnly = %#v, want to include %s", got, missed.ID)
+	}
+}
+
+// The controller feeds every bead event on the bus — including the cache's own
+// cache-reconcile emissions — straight back into ApplyEvent on the same store.
+func TestUnchangedStatusEventDoesNotReopenTheReconcileLoop(t *testing.T) {
+	mem := unprojectedMemStore{NewMemStore()}
+	blocker, err := mem.Create(Bead{Title: "blocker"})
+	if err != nil {
+		t.Fatalf("Create blocker: %v", err)
+	}
+	blocked := true
+	dependent, err := mem.Create(Bead{Title: "dependent", IsBlocked: &blocked})
+	if err != nil {
+		t.Fatalf("Create dependent: %v", err)
+	}
+	if err := mem.DepAdd(dependent.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatalf("DepAdd: %v", err)
+	}
+
+	var emitted []string
+	cs := NewCachingStoreForTest(mem, func(eventType, beadID string, _ json.RawMessage) {
+		emitted = append(emitted, eventType+":"+beadID)
+	})
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	cs.runReconciliation()
+	emitted = nil
+
+	// The reconcile emitter always carries status, whether or not it changed.
+	payload, err := json.Marshal(blocker)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	cs.ApplyEvent("bead.updated", payload)
+
+	cs.mu.RLock()
+	cachedDependent, ok := cs.beads[dependent.ID]
+	cs.mu.RUnlock()
+	if !ok {
+		t.Fatalf("dependent %s dropped from cache", dependent.ID)
+	}
+	if cachedDependent.IsBlocked == nil {
+		t.Fatalf("an event that changed nothing invalidated %s's ready projection", dependent.ID)
+	}
+
+	cs.runReconciliation()
+	if len(emitted) != 0 {
+		t.Fatalf("reconcile re-emitted after a no-op event: %v", emitted)
+	}
+
+	// The other half: a real transition must still invalidate the dependent, or
+	// the guard above would silently pin a stale ready projection.
+	inProgress := "in_progress"
+	if err := mem.Update(blocker.ID, UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("Update blocker: %v", err)
+	}
+	moved := cloneBead(blocker)
+	moved.Status = inProgress
+	if payload, err = json.Marshal(moved); err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	cs.ApplyEvent("bead.updated", payload)
+
+	cs.mu.RLock()
+	cachedDependent = cs.beads[dependent.ID]
+	cs.mu.RUnlock()
+	if cachedDependent.IsBlocked != nil {
+		t.Fatalf("a real status change left %s's ready projection stale", dependent.ID)
 	}
 }

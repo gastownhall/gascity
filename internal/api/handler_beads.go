@@ -19,8 +19,11 @@ import (
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
-func appendMetadataAttachedChildren(store beads.Store, parent beads.Bead, children []beads.Bead) []beads.Bead {
-	if store == nil {
+// appendMetadataAttachedChildren appends the molecules parent's metadata
+// names to children, read through store, the owner resolveBeadOwner found
+// parent in.
+func appendMetadataAttachedChildren(store beads.ResidentStore, parent beads.Bead, children []beads.Bead) []beads.Bead {
+	if beads.IsNilStore(store) {
 		return children
 	}
 	seen := make(map[string]struct{}, len(children))
@@ -48,7 +51,9 @@ func appendMetadataAttachedChildren(store beads.Store, parent beads.Bead, childr
 	return children
 }
 
-func (s *Server) beadListAssigneeTerms(ctx context.Context, assignee string) []string {
+// beadListAssigneeTerms is the assignee spellings GET /v0/beads matches for
+// assignee, resolved against the sessions store of the request's epoch st.
+func (s *Server) beadListAssigneeTerms(ctx context.Context, st storeref.Stores, assignee string) []string {
 	assignee = strings.TrimSpace(assignee)
 	if assignee == "" {
 		return []string{""}
@@ -57,8 +62,8 @@ func (s *Server) beadListAssigneeTerms(ctx context.Context, assignee string) []s
 	// is resolved against SESSION beads, and the identity expansion below reads
 	// one — so this store is the sessions class even though the caller is a work
 	// query. Identity to the work store on a city that relocates nothing.
-	store := s.state.SessionsBeadStore().Store
-	if store == nil {
+	store := st.Sessions()
+	if store == (beads.SessionStore{}) {
 		return []string{assignee}
 	}
 	id, err := s.resolveSessionTargetIDWithContext(ctx, store, assignee, apiSessionResolveOptions{})
@@ -87,7 +92,7 @@ func (s *Server) beadListAssigneeTerms(ctx context.Context, assignee string) []s
 	// front door. A non-session or absent id (the front door rejects it) simply
 	// contributes no extra identity terms — the base assignee/id terms above still
 	// drive the ?assignee filter.
-	if info, getErr := session.NewStore(beads.SessionStore{Store: store}).Get(id); getErr == nil {
+	if info, getErr := session.NewStore(store).Get(id); getErr == nil {
 		for _, identity := range session.AssigneeIdentities(info) {
 			add(identity)
 		}
@@ -105,8 +110,8 @@ func (s *Server) normalizeRawBeadAssignee(ctx context.Context, assignee string) 
 	// RepairTypeBestEffort heal writes to it. Through the work store on a
 	// relocated city that create is a stranded infrastructure bead — the class
 	// binding never sees it and the boot containment re-check names it.
-	store := s.state.SessionsBeadStore().Store
-	if store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return assignee, nil
 	}
 	id, err := s.resolveSessionTargetIDWithContext(ctx, store, assignee, apiSessionResolveOptions{})
@@ -119,7 +124,7 @@ func (s *Server) normalizeRawBeadAssignee(ctx context.Context, assignee string) 
 		}
 		return "", fmt.Errorf("resolving assignee %q: %w", assignee, err)
 	}
-	sessFront := session.NewStore(beads.SessionStore{Store: store})
+	sessFront := session.NewStore(store)
 	info, err := sessFront.Get(id)
 	if err != nil {
 		// The front door rejects a present-but-non-session bead with
@@ -144,212 +149,49 @@ func (s *Server) normalizeRawBeadAssignee(ctx context.Context, assignee string) 
 	return session.AssigneeIdentifier(info), nil
 }
 
-// findStore returns the bead store for the given rig. If rig is empty, returns
-// the sole store when exactly one exists (after deduplication), or nil when
-// multiple distinct stores exist (caller should require explicit rig).
-func (s *Server) findStore(rig string) beads.Store {
+// findWorkStore is the work handle a rig-addressed request reads or writes:
+// rig's store when rig is named, else the city's work store, else the sole
+// store left after deduplication. ok is false when no store answers (an unknown rig, or several
+// distinct stores and no rig).
+func findWorkStore(st storeref.Stores, cityName, rig string) (beads.WorkStore, bool) {
 	if rig != "" {
-		return s.state.BeadStore(rig)
+		return st.Rig(rig)
 	}
-	if cityStore := s.state.CityBeadStore(); cityStore != nil {
-		return cityStore
+	if work := st.Work(); work != (beads.WorkStore{}) {
+		return work, true
 	}
-	stores := s.state.BeadStores()
-	names := sortedRigNames(stores)
+	stores := workStoresByName(st, cityName)
+	names := sortedWorkStoreNames(stores)
 	if len(names) == 1 {
-		return stores[names[0]]
+		return stores[names[0]], true
 	}
-	return nil
+	return beads.WorkStore{}, false
 }
 
-// beadStoresForID resolves the authoritative store for a bead ID using its
-// prefix/routes mapping when possible. If there is no routed match, it falls
-// back to the legacy store scan order.
-//
-// The result is the per-class by-id candidate set: a successful prefix/route
-// match returns the single store that owns the ID's namespace (which is already
-// the bead's class+rig store), and the unrouted fallback leads with the
-// city/HQ store ahead of the per-rig work stores. A graph-relocated city is
-// resolved by the class-prefix arm, which runs first so a reserved class prefix
-// can never be captured by a rig/HQ prefix or a routes.jsonl entry — but that
-// arm returns a probe LIST, not a route, so a work store configured with the
-// reserved prefix keeps its own ids reachable behind the class store and the
-// city store.
-//
-// The handlers probe this list in order and stop at the first store that
-// answers, and they surface a non-ErrNotFound read as a 500 rather than
-// continuing — an unreachable store must not be reported as a missing bead, and
-// on a city where two stores claim one namespace it must not be silently
-// replaced by the other store's row of the same id. The class arm's list is
-// ordered so that the legs it ADDS sit behind the ones this resolver already
-// returned, which is what keeps that fail-fast rule from costing availability:
-// an added store can only be probed after the previously-answering ones have
-// already missed.
-func (s *Server) beadStoresForID(id string) []beads.Store {
-	id = strings.TrimSpace(id)
-	// Built once and shared by both prefix resolvers below: they answer
-	// different questions about the same set of configured work prefixes.
-	configured := s.configuredPrefixStores()
-
-	// Class-prefix arm: a graph-relocated city keeps graph-class beads (reserved
-	// id-prefix "gcg") in a dedicated graph store, which is the only store that
-	// MINTS that prefix. The arm runs FIRST — ahead of the configured prefix and
-	// routes.jsonl resolvers — because both of those can name the reserved prefix
-	// and would otherwise hand a class id to a work store: a routed prefix wins
-	// unconditionally, and a shadowing rig/HQ prefix is warned-but-allowed
-	// (config.ReservedPrefixWarnings), which documents the class store as the
-	// owner once relocation is active. Skipped for a default (non-relocated)
-	// city, where GraphBeadStore() == CityBeadStore(): the arm never fires and
-	// this path stays byte-identical.
-	if candidates := s.classStoresForID(id, configured); len(candidates) > 0 {
-		return candidates
-	}
-
-	if store := resolveStoreByConfiguredIDPrefix(id, configured); store != nil {
-		return []beads.Store{store}
-	}
-	if prefix := beadPrefix(id); prefix != "" {
-		if store := s.resolveStoreByPrefix(prefix); store != nil {
-			return []beads.Store{store}
-		}
-	}
-
-	stores := s.state.BeadStores()
-	rigNames := sortedRigNames(stores)
-	candidates := make([]beads.Store, 0, len(rigNames)+1)
-	if cityStore := s.state.CityBeadStore(); cityStore != nil {
-		candidates = append(candidates, cityStore)
-	}
-	for _, rigName := range rigNames {
-		candidates = append(candidates, stores[rigName])
-	}
-	return candidates
-}
-
-// classStoresForID returns the by-id candidate probe list for a relocated
-// coordination class, or nil when id is not a relocated class id.
-//
-// It delegates to storeref.ClassCandidates, the shared resolver: the same
-// question is asked by cmd/gc's one-shot commands, and answering it twice is
-// exactly how the split-store bug class reproduces. The routing is keyed on
-// STORE IDENTITY (GraphBeadStore() != CityBeadStore()) rather than a marker
-// file or a migration flag, and it returns a probe list rather than a route, so
-// a work store that legitimately holds an id inside the class namespace stays
-// reachable behind the class store.
-//
-// NOT covered here: a bead `gc storage migrate` relocated with its id PRESERVED
-// (infra_class_migrate.go). That id keeps its HQ/rig-era prefix, so it is
-// outside the class namespace, the arm never fires, and the configured-prefix
-// resolver below answers it from the work store — which still holds the
-// migration's retained source copy, frozen at migration time. Covering it needs
-// a residence probe that asks the class store about every id; that is what
-// cmd/gc/cmd_bd_by_id.go's bdByIDClassDoor.resolve does, and this path has no
-// equivalent yet.
-//
-// GRAPH ONLY. Sessions, orders and nudges have relocated-store accessors on
-// State, but adding them here would change which stores answer for gcs-/gco-/
-// gcn- ids, which is a production routing change and not part of lifting this
-// arm. Messaging has no State accessor at all (mail routes through
-// mail.Provider). The shared resolver takes the prefix as data, so adding a
-// class is a call-site change here, not a change to the resolver.
-func (s *Server) classStoresForID(id string, configured []storeref.PrefixedStore) []beads.Store {
-	prefix, ok := config.ReservedClassPrefix(config.BeadClassGraph)
-	if !ok {
-		return nil
-	}
-	return storeref.ClassCandidates(id, storeref.ClassRouting{
-		Prefix:  prefix,
-		Class:   s.state.GraphBeadStore().Store,
-		Work:    s.state.CityBeadStore(),
-		Shadows: configured,
-	})
-}
-
-// configuredPrefixStores returns the loaded work stores paired with the id
-// prefixes they were CONFIGURED with — the city/HQ prefix first, then each rig
-// in config order.
-//
-// Only stores that are actually loaded are listed: a configured prefix whose
-// store is missing must not win a slot, so a shorter loaded prefix can still own
-// an id (and otherwise the id is left to the legacy scan).
-//
-// This walks every rig, which the pre-seam resolver did not: it looked the store
-// up only for a rig whose prefix already covered the id and beat the best match
-// so far. The set is built here because two resolvers now consume it and they
-// select different subsets of it. State.BeadStore is a map read under an RLock,
-// so the widened walk costs a lookup per rig and no I/O.
-func (s *Server) configuredPrefixStores() []storeref.PrefixedStore {
-	cfg := s.state.Config()
-	if cfg == nil {
-		return nil
-	}
-	prefixed := make([]storeref.PrefixedStore, 0, len(cfg.Rigs)+1)
-	if cityStore := s.state.CityBeadStore(); cityStore != nil {
-		prefixed = append(prefixed, storeref.PrefixedStore{
-			Prefix: strings.TrimSpace(config.EffectiveHQPrefix(cfg)),
-			Store:  cityStore,
-		})
-	}
-	for _, rig := range cfg.Rigs {
-		store := s.state.BeadStore(rig.Name)
-		if store == nil {
-			continue
-		}
-		prefixed = append(prefixed, storeref.PrefixedStore{
-			Prefix: strings.TrimSpace(rig.EffectivePrefix()),
-			Store:  store,
-		})
-	}
-	return prefixed
-}
-
-// resolveStoreByConfiguredIDPrefix routes an id on the configured (rig/HQ)
-// prefixes with a longest-prefix, exact-or-hyphen match
-// (storeref.IDInNamespace). It resolves against the configured prefixes, not
-// each store's own IDPrefix, and requires the longest configured prefix to win
-// — so it is not the namespace-only, first-match storeref.PrefixOwner. Ties keep
-// config order (HQ first), which cannot arise between distinct prefixes: two
-// prefixes of equal length never cover the same id.
-func resolveStoreByConfiguredIDPrefix(id string, configured []storeref.PrefixedStore) beads.Store {
-	if id == "" {
-		return nil
-	}
-	var bestStore beads.Store
-	bestLen := -1
-	for _, candidate := range configured {
-		if !storeref.IDInNamespace(id, candidate.Prefix) || len(candidate.Prefix) <= bestLen {
-			continue
-		}
-		bestStore = candidate.Store
-		bestLen = len(candidate.Prefix)
-	}
-	return bestStore
-}
-
-// resolveStoreByPrefix finds the store that owns a bead prefix by checking
+// resolveRefByPrefix finds the work leg that owns a bead prefix by checking
 // routes.jsonl files in the city and each rig's .beads/ directory, then
-// mapping the resolved store path back to the correct store.
-func (s *Server) resolveStoreByPrefix(prefix string) beads.Store {
+// mapping the resolved store path back to the leg's ref. loaded is the legs
+// the epoch holds a store for (loadedWorkLegs): a route to any other answers
+// nothing.
+func (s *Server) resolveRefByPrefix(prefix string, loaded map[storeref.StoreRef]bool) (storeref.StoreRef, bool) {
 	cfg := s.state.Config()
 	if cfg == nil {
-		return nil
+		return "", false
 	}
-	stores := s.state.BeadStores()
 	cityPath := strings.TrimSpace(s.state.CityPath())
+	rigLeg := func(name string) (storeref.StoreRef, bool) {
+		ref := storeref.RigRef(name)
+		return ref, loaded[ref]
+	}
 
-	if prefix == config.EffectiveHQPrefix(cfg) {
-		if cityStore := s.state.CityBeadStore(); cityStore != nil {
-			return cityStore
-		}
+	if prefix == config.EffectiveHQPrefix(cfg) && loaded[storeref.WorkRef] {
+		return storeref.WorkRef, true
 	}
 	for _, rig := range cfg.Rigs {
 		if prefix != rig.EffectivePrefix() {
 			continue
 		}
-		if store, exists := stores[rig.Name]; exists {
-			return store
-		}
-		return nil
+		return rigLeg(rig.Name)
 	}
 
 	// Build rig path → name map for reverse lookup (used by both city
@@ -372,15 +214,13 @@ func (s *Server) resolveStoreByPrefix(prefix string) beads.Store {
 			cleanPath := filepath.Clean(storePath)
 			// Route may point to a rig directory — resolve to the rig store.
 			if rigName, found := rigPathToName[cleanPath]; found {
-				if store, exists := stores[rigName]; exists {
-					return store
+				if ref, ok := rigLeg(rigName); ok {
+					return ref, true
 				}
 			}
 			// Route points to the city itself (e.g. prefix "mc" → ".").
-			if cleanPath == filepath.Clean(cityPath) {
-				if cityStore := s.state.CityBeadStore(); cityStore != nil {
-					return cityStore
-				}
+			if cleanPath == filepath.Clean(cityPath) && loaded[storeref.WorkRef] {
+				return storeref.WorkRef, true
 			}
 		}
 	}
@@ -402,8 +242,8 @@ func (s *Server) resolveStoreByPrefix(prefix string) beads.Store {
 		// (e.g., prefix "gb" in alpha's routes maps to ../beta).
 		cleanPath := filepath.Clean(storePath)
 		if rigName, found := rigPathToName[cleanPath]; found {
-			if store, exists := stores[rigName]; exists {
-				return store
+			if ref, ok := rigLeg(rigName); ok {
+				return ref, true
 			}
 		}
 		// Fallback: the route pointed back at this rig itself (a self-route).
@@ -412,33 +252,49 @@ func (s *Server) resolveStoreByPrefix(prefix string) beads.Store {
 		// directory — says the prefix does NOT live here, so it must fall
 		// through to the caller's candidate scan rather than pin the wrong store.
 		if cleanPath == filepath.Clean(rigPath) {
-			if store, exists := stores[rig.Name]; exists {
-				return store
+			if ref, ok := rigLeg(rig.Name); ok {
+				return ref, true
 			}
 		}
 	}
-	return nil
+	return "", false
 }
 
-// sortedRigNames returns rig names from the store map in deterministic sorted order,
-// deduplicating rigs that share the same underlying store (e.g. file provider mode).
-func sortedRigNames(stores map[string]beads.Store) []string {
+// workStoresByName is State.BeadStores() as work handles from st: the city's
+// work store under cityName, then every rig's under its name, so a rig named
+// like the city replaces it. A city with no work store has no entry. Ranged
+// in sortedWorkStoreNames order, it reads the stores in exactly the order
+// BeadStores() was read in, sorted by name and deduped by store, which
+// first-match lookups depend on.
+func workStoresByName(st storeref.Stores, cityName string) map[string]beads.WorkStore {
+	rigs := st.Rigs()
+	out := make(map[string]beads.WorkStore, len(rigs)+1)
+	if work := st.Work(); work != (beads.WorkStore{}) {
+		out[cityName] = work
+	}
+	for _, r := range rigs {
+		out[r.Name] = r.Work
+	}
+	return out
+}
+
+// sortedWorkStoreNames is the names of stores in sorted order, keeping only
+// the first of names whose handles share one physical store
+// (beads.PhysicalStoreKey), as in legacy shared-file mode.
+func sortedWorkStoreNames(stores map[string]beads.WorkStore) []string {
 	names := make([]string, 0, len(stores))
 	for name := range stores {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	// Deduplicate by store identity — when multiple rigs share the same
-	// store instance (file provider), only keep the first rig name to
-	// prevent duplicate results in aggregate queries.
-	seen := make(map[beads.Store]bool, len(names))
+	seen := make(map[string]bool, len(names))
 	deduped := names[:0]
 	for _, name := range names {
-		s := stores[name]
-		if seen[s] {
+		key := beads.PhysicalStoreKey(stores[name])
+		if seen[key] {
 			continue
 		}
-		seen[s] = true
+		seen[key] = true
 		deduped = append(deduped, name)
 	}
 	return deduped
@@ -460,7 +316,8 @@ type BeadGraphResponse struct {
 }
 
 // collectBeadGraph resolves the member set of the graph rooted at root and the
-// parent-child edges within it. The membership rule it applied is returned
+// parent-child edges within it, reading store, the owner resolveBeadOwner
+// found root in. The membership rule it applied is returned
 // alongside, so the handler reports it on the wire instead of the caller
 // inferring it: beads.MembershipRootIDAndParentClosure, widened to
 // beads.MembershipRootIDParentClosureAndConvoy when the root is a convoy.
@@ -488,7 +345,7 @@ type BeadGraphResponse struct {
 // the closure covers the convoy members too and a convoy member brings its own
 // subtree. That is what the "+parent-closure" half of both spellings means; it
 // is not the closure of the root alone.
-func collectBeadGraph(store beads.Store, root beads.Bead) ([]beads.Bead, []workflowDepResponse, beads.Membership, error) {
+func collectBeadGraph(store beads.ResidentStore, root beads.Bead) ([]beads.Bead, []workflowDepResponse, beads.Membership, error) {
 	graphBeads := make([]beads.Bead, 0, 1)
 	beadIndex := make(map[string]beads.Bead)
 
@@ -530,7 +387,9 @@ func collectBeadGraph(store beads.Store, root beads.Bead) ([]beads.Bead, []workf
 
 	if root.Type == "convoy" {
 		membership = beads.MembershipRootIDParentClosureAndConvoy
-		members, err := convoycore.Members(store, root.ID, true)
+		// A convoy root is work class; its owner is relabeled a work handle
+		// until storeref names a class for a by-id owner (T7b.2's MoleculeAt).
+		members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: beads.WorkStore{Store: store}}, root.ID, true)
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("listing convoy members for bead %q: %w", root.ID, err)
 		}

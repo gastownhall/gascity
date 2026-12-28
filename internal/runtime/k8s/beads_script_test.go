@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/bazeltest"
 )
 
 func TestBeadsScriptEnsureReadyDoesNotAutoInitSharedWorkspace(t *testing.T) {
@@ -32,6 +34,29 @@ func TestBeadsScriptEnsureReadyDoesNotAutoInitSharedWorkspace(t *testing.T) {
 	}
 	assertCallNotContains(t, result.callLog, "bd init")
 	assertCallNotContains(t, result.callLog, "config set issue_prefix")
+}
+
+// TestBeadsScriptEnsureReadyRunsAsBakedGcagentUID pins the beads-runner pod to
+// the uid the agent image actually bakes. contrib/k8s/Dockerfile.base:138 runs
+// `useradd -m -s /bin/bash gcagent` with no `-u` on `ubuntu:24.04`, which
+// already ships a default `ubuntu` user at 1000 — so `gcagent` lands at 1001.
+// A pod pinned to 1000 runs as that unrelated `ubuntu` user, and /workspace
+// (owned by gcagent) becomes unwritable.
+func TestBeadsScriptEnsureReadyRunsAsBakedGcagentUID(t *testing.T) {
+	result := runBeadsScript(t, beadsScriptOptions{
+		Op: "ensure-ready",
+		Env: map[string]string{
+			"GC_K8S_IMAGE": "gc-beads:latest",
+		},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-beads-k8s ensure-ready error = %v\noutput:\n%s", result.err, result.output)
+	}
+	const wantUID = 1001
+	got := result.podSecurityContext
+	if got.RunAsUser != wantUID || got.RunAsGroup != wantUID || got.FSGroup != wantUID {
+		t.Fatalf("pod securityContext = %+v, want runAsUser/runAsGroup/fsGroup all %d", got, wantUID)
+	}
 }
 
 func TestBeadsScriptInitUsesScopeRootAndCanonicalDoltTarget(t *testing.T) {
@@ -80,6 +105,52 @@ func TestBeadsScriptInitSetsBEADSDIR(t *testing.T) {
 	assertCallContains(t, result.callLog, `export BEADS_DIR="$workdir/.beads"`)
 	assertCallContains(t, result.callLog, `git config --global beads.role`)
 	assertCallContains(t, result.callLog, "init --server")
+}
+
+// TestBeadsScriptInitAloneOptsOutOfOriginAdoption verifies the runner pod's
+// bd init runs with BD_NO_REMOTE_ADOPT=1 and no other bd call does. Given no
+// remote, bd 1.5 derives one from git origin and refuses a non-interactive
+// init whose origin already has Dolt history, and a gc store never adopts a
+// remote; bd dolt push and bd sync read the variable too, so only init gets
+// it.
+func TestBeadsScriptInitAloneOptsOutOfOriginAdoption(t *testing.T) {
+	env := map[string]string{
+		"GC_CITY_PATH":    "/city",
+		"GC_STORE_ROOT":   "/city/frontend",
+		"GC_BEADS_PREFIX": "fe",
+		"GC_DOLT_HOST":    "canonical-dolt.example.com",
+		"GC_DOLT_PORT":    "4406",
+	}
+	result := runBeadsScript(t, beadsScriptOptions{Op: "init", Args: []string{"/city/frontend", "fe"}, Env: env})
+	if result.err != nil {
+		t.Fatalf("gc-beads-k8s init error = %v\noutput:\n%s", result.err, result.output)
+	}
+	inits, others := 0, 0
+	for _, call := range strings.Split(strings.TrimSpace(result.callLog), "\n") {
+		if !strings.Contains(call, " exec gc-beads-runner -- sh -c ") {
+			continue
+		}
+		if strings.Contains(call, " -- /workspace/frontend init ") {
+			inits++
+			if !strings.Contains(call, "export BD_NO_REMOTE_ADOPT=1 && ") {
+				t.Errorf("bd init in the runner pod does not opt out of origin adoption: %s", call)
+			}
+			continue
+		}
+		others++
+		if strings.Contains(call, "BD_NO_REMOTE_ADOPT") {
+			t.Errorf("a bd call other than init carries BD_NO_REMOTE_ADOPT: %s", call)
+		}
+	}
+	if inits != 1 || others == 0 {
+		t.Fatalf("init ran %d bd init and %d other bd calls, want 1 and at least 1:\n%s", inits, others, result.callLog)
+	}
+
+	list := runBeadsScript(t, beadsScriptOptions{Op: "list", Env: env})
+	if list.err != nil {
+		t.Fatalf("gc-beads-k8s list error = %v\noutput:\n%s", list.err, list.output)
+	}
+	assertCallNotContains(t, list.callLog, "BD_NO_REMOTE_ADOPT")
 }
 
 func TestBeadsScriptInitDoesNotPreseedIssuePrefixBeforeBdInit(t *testing.T) {
@@ -277,11 +348,20 @@ type beadsScriptOptions struct {
 	Stdin       string
 }
 
+// podSecurityContext is the subset of a pod's `spec.securityContext` the
+// script tests assert on.
+type podSecurityContext struct {
+	RunAsUser  int `json:"runAsUser"`
+	RunAsGroup int `json:"runAsGroup"`
+	FSGroup    int `json:"fsGroup"`
+}
+
 type beadsScriptResult struct {
-	manifestEnv map[string]string
-	callLog     string
-	output      string
-	err         error
+	manifestEnv        map[string]string
+	podSecurityContext podSecurityContext
+	callLog            string
+	output             string
+	err                error
 }
 
 func runBeadsScript(t *testing.T, opts beadsScriptOptions) beadsScriptResult {
@@ -366,11 +446,13 @@ exit 1
 		t.Fatalf("read call log: %v", readCallErr)
 	}
 	manifestEnv := map[string]string{}
+	var podSecCtx podSecurityContext
 	manifestBytes, readManifestErr := os.ReadFile(manifestPath)
 	if readManifestErr == nil && len(manifestBytes) > 0 {
 		var manifest struct {
 			Spec struct {
-				Containers []struct {
+				SecurityContext podSecurityContext `json:"securityContext"`
+				Containers      []struct {
 					Env []struct {
 						Name  string `json:"name"`
 						Value string `json:"value"`
@@ -381,6 +463,7 @@ exit 1
 		if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 			t.Fatalf("parse manifest json: %v\n%s", err, string(manifestBytes))
 		}
+		podSecCtx = manifest.Spec.SecurityContext
 		if len(manifest.Spec.Containers) > 0 {
 			for _, item := range manifest.Spec.Containers[0].Env {
 				manifestEnv[item.Name] = item.Value
@@ -391,15 +474,19 @@ exit 1
 	}
 
 	return beadsScriptResult{
-		manifestEnv: manifestEnv,
-		callLog:     string(callLogBytes),
-		output:      string(out),
-		err:         err,
+		manifestEnv:        manifestEnv,
+		podSecurityContext: podSecCtx,
+		callLog:            string(callLogBytes),
+		output:             string(out),
+		err:                err,
 	}
 }
 
 func beadsScriptPath(t *testing.T) string {
 	t.Helper()
+	if root := bazeltest.OverrideRoot(); root != "" {
+		return filepath.Join(root, "contrib", "beads-scripts", "gc-beads-k8s")
+	}
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")

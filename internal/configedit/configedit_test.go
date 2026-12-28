@@ -463,6 +463,38 @@ func TestAddOrUpdateAgentPatch_Existing(t *testing.T) {
 	}
 }
 
+// TestAddOrUpdateAgentPatch_ExistingRigKeyed verifies an existing patch
+// authored with the new rig= key is updated in place when addressed by its
+// qualified identity, rather than shadowed by a new dir-keyed duplicate. The
+// pre-fix match keyed on Dir only, so a rig-keyed patch (Dir empty) never
+// matched "my-rig/polecat" and a second, conflicting block was appended.
+func TestAddOrUpdateAgentPatch_ExistingRigKeyed(t *testing.T) {
+	suspended := false
+	cfg := &config.City{
+		Patches: config.Patches{
+			Agents: []config.AgentPatch{
+				{Rig: "my-rig", Name: "polecat", Suspended: &suspended},
+			},
+		},
+	}
+	err := configedit.AddOrUpdateAgentPatch(cfg, "my-rig/polecat", func(p *config.AgentPatch) {
+		s := true
+		p.Suspended = &s
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Patches.Agents) != 1 {
+		t.Fatalf("expected 1 patch (updated in place), got %d: %#v", len(cfg.Patches.Agents), cfg.Patches.Agents)
+	}
+	if cfg.Patches.Agents[0].Rig != "my-rig" || cfg.Patches.Agents[0].Dir != "" {
+		t.Errorf("patch identity = {Dir:%q Rig:%q}, want the rig-keyed patch updated in place, not a dir-keyed duplicate", cfg.Patches.Agents[0].Dir, cfg.Patches.Agents[0].Rig)
+	}
+	if cfg.Patches.Agents[0].Suspended == nil || !*cfg.Patches.Agents[0].Suspended {
+		t.Error("expected suspended=true after update")
+	}
+}
+
 func TestAddOrUpdateRigPatch(t *testing.T) {
 	cfg := &config.City{}
 	err := configedit.AddOrUpdateRigPatch(cfg, "my-rig", func(p *config.RigPatch) {
@@ -2550,6 +2582,122 @@ func TestDeleteAgentPatch_NotFound(t *testing.T) {
 	}
 }
 
+// TestSetAndDeleteAgentPatch_Rig verifies the editor stores, upserts, and
+// deletes rig-targeted patches (including the "*" wildcard) by their resolved
+// qualified identity rather than by Dir alone — which is empty for rig-keyed
+// patches. Two distinct rig-only patches sharing a name must not collide on
+// their empty Dir, and each must be deletable by its rig-qualified name.
+func TestSetAndDeleteAgentPatch_Rig(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTOML(t, dir, minimalCity())
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	suspended := true
+	if err := ed.SetAgentPatch(config.AgentPatch{Rig: "rigA", Name: "worker", Suspended: &suspended}); err != nil {
+		t.Fatalf("SetAgentPatch rigA: %v", err)
+	}
+	if err := ed.SetAgentPatch(config.AgentPatch{Rig: "*", Name: "worker", Suspended: &suspended}); err != nil {
+		t.Fatalf("SetAgentPatch wildcard: %v", err)
+	}
+	cfg := readTOML(t, path)
+	if len(cfg.Patches.Agents) != 2 {
+		t.Fatalf("patches.agent count = %d, want 2 (rig-only patches must not collide on empty Dir)", len(cfg.Patches.Agents))
+	}
+
+	// Upsert on the same identity replaces in place; it must not append a
+	// third block nor disturb the other rig's patch.
+	suspended = false
+	if err := ed.SetAgentPatch(config.AgentPatch{Rig: "rigA", Name: "worker", Suspended: &suspended}); err != nil {
+		t.Fatalf("SetAgentPatch rigA replace: %v", err)
+	}
+	cfg = readTOML(t, path)
+	if len(cfg.Patches.Agents) != 2 {
+		t.Fatalf("patches.agent count after upsert = %d, want 2 (should replace, not append)", len(cfg.Patches.Agents))
+	}
+
+	// Each patch deletes by its rig-qualified identity.
+	if err := ed.DeleteAgentPatch("rigA/worker"); err != nil {
+		t.Fatalf("DeleteAgentPatch rigA/worker: %v", err)
+	}
+	if err := ed.DeleteAgentPatch("*/worker"); err != nil {
+		t.Fatalf("DeleteAgentPatch */worker: %v", err)
+	}
+	cfg = readTOML(t, path)
+	if len(cfg.Patches.Agents) != 0 {
+		t.Errorf("patches.agent count after deletes = %d, want 0", len(cfg.Patches.Agents))
+	}
+}
+
+// TestSetAgentPatch_RejectsDirPlusRig verifies the editor write boundary
+// rejects a patch that sets both the legacy dir key and the new rig key
+// (including the "*" wildcard) — a mutually-exclusive combination that would
+// hard-fail the next config load. Rejection happens inside Edit before the
+// write step, so city.toml is left untouched and carries no invalid patch.
+func TestSetAgentPatch_RejectsDirPlusRig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rig  string
+	}{
+		{name: "dir and specific rig", rig: "rigB"},
+		{name: "dir and wildcard rig", rig: "*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeTOML(t, dir, minimalCity())
+			ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+			err := ed.SetAgentPatch(config.AgentPatch{Dir: "rigA", Rig: tc.rig, Name: "worker"})
+			if err == nil {
+				t.Fatal("SetAgentPatch(dir+rig) = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "use only one of dir or rig") {
+				t.Fatalf("error = %q, want 'use only one of dir or rig'", err)
+			}
+			cfg := readTOML(t, path)
+			if len(cfg.Patches.Agents) != 0 {
+				t.Errorf("patches.agent count = %d, want 0 (invalid patch must not be written)", len(cfg.Patches.Agents))
+			}
+		})
+	}
+}
+
+// TestStripAgentPatchSuspended_RigKeyedIdentity verifies the suspend-strip
+// cleanup keys on the canonical patch identity for rig= and rig="*" patches,
+// not on Dir alone. A patch authored with the new rig key must be reachable by
+// its rig-qualified identity ("rigA/worker", "*/worker") so a durable
+// agent.toml write can clear a stale suspend override without leaving a
+// shadowing [[patches.agent]] block behind.
+func TestStripAgentPatchSuspended_RigKeyedIdentity(t *testing.T) {
+	cfg := &config.City{
+		Patches: config.Patches{
+			Agents: []config.AgentPatch{
+				{Rig: "rigA", Name: "worker", Suspended: boolPtrTest(true)},
+				{Rig: "*", Name: "worker", Suspended: boolPtrTest(true)},
+				{Dir: "", Name: "worker", Suspended: boolPtrTest(true)},
+			},
+		},
+	}
+	// Strip the rig="*" wildcard patch by its "*/worker" identity only.
+	if !configedit.StripAgentPatchSuspended(cfg, "*/worker") {
+		t.Fatal("StripAgentPatchSuspended should report a change for */worker")
+	}
+	if got := len(cfg.Patches.Agents); got != 2 {
+		t.Fatalf("Patches.Agents len = %d, want 2; got %#v", got, cfg.Patches.Agents)
+	}
+	for _, p := range cfg.Patches.Agents {
+		if p.Rig == "*" {
+			t.Errorf("wildcard patch should be removed; remaining: %#v", p)
+		}
+	}
+	// Strip the rig="rigA" patch by its "rigA/worker" identity.
+	if !configedit.StripAgentPatchSuspended(cfg, "rigA/worker") {
+		t.Fatal("StripAgentPatchSuspended should report a change for rigA/worker")
+	}
+	if got := len(cfg.Patches.Agents); got != 1 || cfg.Patches.Agents[0].Dir != "" || cfg.Patches.Agents[0].Rig != "" {
+		t.Fatalf("after stripping rigA, expected only the city-scoped patch, got %#v", cfg.Patches.Agents)
+	}
+}
+
 func TestSetRigPatch(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTOML(t, dir, minimalCity())
@@ -2885,5 +3033,159 @@ gate = "cooldown"
 	}
 	if !strings.Contains(got, `trigger = "cooldown"`) {
 		t.Fatalf("city.toml missing canonical trigger after enabled-only update:\n%s", got)
+	}
+}
+
+// Split-default R10, at the point a reserved prefix is INTRODUCED: an edit
+// that gives a split city's rig a prefix in a reserved namespace is refused
+// before the write, including when [storage] lives in an include fragment.
+func TestUpdateRigRefusesAReservedPrefixOnASplitCity(t *testing.T) {
+	for _, fragment := range []bool{false, true} {
+		dir := t.TempDir()
+		storage := `
+[storage.classes]
+work = "work"
+graph = "infra"
+sessions = "infra"
+messaging = "infra"
+orders = "infra"
+nudges = "infra"
+
+[storage.bindings.infra]
+provider = "sqlite-beads"
+`
+		body := "[workspace]\nname = \"my-city\"\n"
+		if fragment {
+			body = "include = [\"storage.toml\"]\n" + body
+			if err := os.WriteFile(filepath.Join(dir, "storage.toml"), []byte(storage), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			body += storage
+		}
+		body += "\n[[rigs]]\nname = \"alpha\"\npath = \"/tmp/alpha\"\nprefix = \"al\"\n"
+		path := writeTOML(t, dir, body)
+		ed := configedit.NewEditor(fsys.OSFS{}, path)
+		before, _ := os.ReadFile(path)
+		err := ed.UpdateRig("alpha", configedit.RigUpdate{Prefix: "gcg-alpha"})
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("fragment=%v: UpdateRig to gcg-alpha = %v, want the reserved-prefix refusal", fragment, err)
+		}
+		if after, _ := os.ReadFile(path); string(after) != string(before) {
+			t.Errorf("fragment=%v: the refused edit rewrote city.toml", fragment)
+		}
+		if err := ed.UpdateRig("alpha", configedit.RigUpdate{Prefix: "alp"}); err != nil {
+			t.Errorf("fragment=%v: a non-reserved prefix was refused: %v", fragment, err)
+		}
+	}
+}
+
+// An edit is refused when the composed city would no longer load with it over
+// settings no launch accepts, wherever the agent is defined. A city that is
+// refused already can be edited, to get out of it.
+func TestEditRefusesSettingsNoLaunchAccepts(t *testing.T) {
+	const providers = `
+[providers.codex]
+path_check = "true"
+command = "codex"
+
+[providers.readonly]
+base = "builtin:codex"
+path_check = "true"
+option_defaults = { sandbox = "read-only" }
+`
+	useProvider := func(agent, provider string) func(ed *configedit.Editor) error {
+		return func(ed *configedit.Editor) error {
+			return ed.UpdateAgent(agent, configedit.AgentUpdate{Provider: provider})
+		}
+	}
+	for _, tt := range []struct {
+		name    string
+		builder string // the provider of the unrestricted agent before the edit
+		edit    func(ed *configedit.Editor) error
+		refused bool
+		broken  bool // the city is refused before the edit and after it
+	}{
+		{name: "a sandbox on the provider of an unrestricted agent", builder: "codex", refused: true, edit: func(ed *configedit.Editor) error {
+			return ed.UpdateProvider("codex", configedit.ProviderUpdate{OptionDefaults: map[string]string{"sandbox": "read-only"}})
+		}},
+		{name: "a sandboxed provider for an unrestricted agent", builder: "codex", refused: true, edit: useProvider("builder", "readonly")},
+		{name: "a sandboxed provider for another agent", builder: "codex", edit: useProvider("reviewer", "readonly")},
+		{name: "the edit that corrects a refused agent", builder: "readonly", edit: useProvider("builder", "codex")},
+		{name: "an edit of another agent than the refused one", builder: "readonly", edit: useProvider("reviewer", "readonly"), broken: true},
+	} {
+		agents := map[string]string{
+			"builder":  "provider = \"" + tt.builder + "\"\noption_defaults = { permission_mode = \"unrestricted\" }\n",
+			"reviewer": "provider = \"codex\"\n",
+		}
+		city := "[workspace]\nname = \"test-city\"\n"
+		inline, directories := map[string]string{}, map[string]string{"pack.toml": "[pack]\nname = \"test-city\"\nschema = 2\n", "city.toml": city + providers}
+		for name, agent := range agents {
+			city += "\n[[agent]]\nname = \"" + name + "\"\n" + agent
+			directories["agents/"+name+"/agent.toml"], directories["agents/"+name+"/prompt.template.md"] = agent, "You work.\n"
+		}
+		inline["city.toml"] = city + providers
+		for layout, files := range map[string]map[string]string{"in city.toml": inline, "in agent directories": directories} {
+			t.Run(tt.name+", agents "+layout, func(t *testing.T) {
+				dir := t.TempDir()
+				for name, content := range files {
+					path := filepath.Join(dir, name)
+					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				path := filepath.Join(dir, "city.toml")
+				err := tt.edit(configedit.NewEditor(fsys.OSFS{}, path))
+				if tt.refused != errors.Is(err, configedit.ErrValidation) || !tt.refused && err != nil {
+					t.Errorf("the edit: %v, want it refused: %v", err, tt.refused)
+				}
+				if tt.refused && err != nil && !strings.Contains(err.Error(), `sandbox = "read-only"`) {
+					t.Errorf("the refusal %q does not name the sandbox", err)
+				}
+				if _, _, err := config.LoadWithIncludes(fsys.OSFS{}, path); (err != nil) != tt.broken {
+					t.Errorf("the city loads with %v, want it refused: %v", err, tt.broken)
+				}
+			})
+		}
+	}
+}
+
+// What restricts the city's default provider is nothing to an agent whose
+// start_command runs another program, in an edit of the agent as at load.
+func TestEditOfAnAgentThatRunsItsOwnProgram(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"pack.toml": "[pack]\nname = \"test-city\"\nschema = 2\n",
+		"city.toml": `[workspace]
+name = "test-city"
+
+[agent_defaults]
+provider = "readonly"
+
+[providers.readonly]
+base = "builtin:codex"
+path_check = "true"
+option_defaults = { sandbox = "read-only" }
+`,
+		"agents/server/agent.toml":         "start_command = \"gc serve\"\n",
+		"agents/server/prompt.template.md": "You serve.\n",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path, suspended := filepath.Join(dir, "city.toml"), true
+	if err := configedit.NewEditor(fsys.OSFS{}, path).UpdateAgent("server", configedit.AgentUpdate{Suspended: &suspended}); err != nil {
+		t.Errorf("the edit: %v", err)
+	}
+	if _, _, err := config.LoadWithIncludes(fsys.OSFS{}, path); err != nil {
+		t.Errorf("the city no longer loads: %v", err)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/packman"
@@ -21,7 +20,7 @@ func TestEnsureBundledLockedRemoteImportsCachedHydratesBundledLockEntry(t *testi
 	commit := strings.TrimPrefix(config.PublicGastownPackVersion, "sha:")
 	writePreflightImportLock(t, cityPath, commit)
 
-	if err := ensureBundledLockedRemoteImportsCached(cityPath); err != nil {
+	if err := ensureBundledLockedRemoteImportsCached(cityPath, newSyntheticCacheVerifier()); err != nil {
 		t.Fatalf("ensureBundledLockedRemoteImportsCached returned error: %v", err)
 	}
 
@@ -42,7 +41,7 @@ func TestEnsureBundledLockedRemoteImportsCachedValidatesWarmCacheWithoutWriteLoc
 	commit := strings.TrimPrefix(config.PublicGastownPackVersion, "sha:")
 	writePreflightImportLock(t, cityPath, commit)
 
-	if err := ensureBundledLockedRemoteImportsCached(cityPath); err != nil {
+	if err := ensureBundledLockedRemoteImportsCached(cityPath, newSyntheticCacheVerifier()); err != nil {
 		t.Fatalf("cold hydration returned error: %v", err)
 	}
 
@@ -70,14 +69,18 @@ func TestEnsureBundledLockedRemoteImportsCachedValidatesWarmCacheWithoutWriteLoc
 	}()
 
 	warm := make(chan error, 1)
-	go func() { warm <- ensureBundledLockedRemoteImportsCached(cityPath) }()
-	select {
-	case err := <-warm:
-		if err != nil {
-			t.Fatalf("warm hydration returned error: %v", err)
+	go func() { warm <- ensureBundledLockedRemoteImportsCached(cityPath, newSyntheticCacheVerifier()) }()
+	var err error
+	awaitCond(t, func() bool {
+		select {
+		case err = <-warm:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("warm hydration blocked on the repo-cache write lock; want lock-free validation when the cache already validates")
+	}, "warm hydration completing without blocking on the repo-cache write lock")
+	if err != nil {
+		t.Fatalf("warm hydration returned error: %v", err)
 	}
 }
 
@@ -87,7 +90,7 @@ func TestEnsureBundledLockedRemoteImportsCachedRejectsBundledLockEntryWithoutCom
 	source := config.PublicGastownPackSource
 	writePreflightImportLock(t, cityPath, "")
 
-	err := ensureBundledLockedRemoteImportsCached(cityPath)
+	err := ensureBundledLockedRemoteImportsCached(cityPath, newSyntheticCacheVerifier())
 	if err == nil {
 		t.Fatal("ensureBundledLockedRemoteImportsCached succeeded, want missing commit error")
 	}
@@ -112,7 +115,7 @@ fetched = "2026-01-01T00:00:00Z"
 		t.Fatal(err)
 	}
 
-	if err := ensureBundledLockedRemoteImportsCached(cityPath); err != nil {
+	if err := ensureBundledLockedRemoteImportsCached(cityPath, newSyntheticCacheVerifier()); err != nil {
 		t.Fatalf("ensureBundledLockedRemoteImportsCached returned error: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".gc", "cache", "repos")); !os.IsNotExist(err) {
@@ -122,9 +125,11 @@ fetched = "2026-01-01T00:00:00Z"
 
 // writePreflightImportLock pins the public gastown source at commit in a
 // fresh packs.lock (every preflight scenario uses that bundled source).
-func writePreflightImportLock(t *testing.T, cityPath, commit string) {
+// It takes a testing.TB so the readiness benchmarks can build the same
+// locked-city shape the preflight tests assert on.
+func writePreflightImportLock(tb testing.TB, cityPath, commit string) {
 	source := config.PublicGastownPackSource
-	t.Helper()
+	tb.Helper()
 	lockToml := fmt.Sprintf(`schema = 1
 
 [packs.%q]
@@ -133,7 +138,7 @@ commit = %q
 fetched = "2026-01-01T00:00:00Z"
 `, source, commit)
 	if err := os.WriteFile(filepath.Join(cityPath, packman.LockfileName), []byte(lockToml), 0o644); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 }
 
@@ -149,7 +154,7 @@ func TestEnsureBundledLockedRemoteImportsCachedSkipsNonCanonicalBundledPin(t *te
 	cityPath := t.TempDir()
 	writePreflightImportLock(t, cityPath, "0123456789abcdef0123456789abcdef01234567")
 
-	if err := ensureBundledLockedRemoteImportsCached(cityPath); err != nil {
+	if err := ensureBundledLockedRemoteImportsCached(cityPath, newSyntheticCacheVerifier()); err != nil {
 		t.Fatalf("ensureBundledLockedRemoteImportsCached returned error: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".gc", "cache", "repos")); !os.IsNotExist(err) {

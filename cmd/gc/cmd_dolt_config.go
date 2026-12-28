@@ -179,6 +179,12 @@ func writeManagedDoltConfigFile(path, host, port, dataDir, logLevel string, dolt
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
+	// Fail closed: no config, and so no server start, without a verified
+	// private directory to confine SQL file access to.
+	secureFileDir, err := prepareManagedDoltSecureFileDir(path, dataDir)
+	if err != nil {
+		return err
+	}
 	waitTimeout := managedDoltWaitTimeoutForConfig(doltConfig, os.Getenv)
 	waitTimeoutLine := ""
 	if waitTimeout > 0 {
@@ -194,13 +200,16 @@ log_level: %s
 listener:
   port: %s
   host: %s
-  # Managed multi-agent cities open a short-lived bd/dolt-sql client connection
-  # per operation. When the client process exits without a clean COM_QUIT, the
-  # server holds the socket in Sleep until read_timeout fires. A 5-minute
-  # read_timeout let these dead per-call connections pile to the hundreds
-  # (200-460 idle Sleep conns observed), burning Dolt CPU managing the swarm.
-  # The managed default reaps idle sockets promptly; city.toml [dolt]
-  # overrides can raise it for cities with slower live operations.
+  # read_timeout is dolt's ONLY idle-connection reaper on this dolt version --
+  # wait_timeout below is accepted but reaps nothing (measured for #5383).
+  # Nominally it bounds the inter-row produce gap, but queries that produce no
+  # rows until they finish (aggregates, large UPDATEs) are cut at this bound
+  # as a wall-clock cap on the whole result phase. Only a config change plus
+  # restart takes effect -- SET SESSION/GLOBAL cannot override it at runtime.
+  # Raised to leave headroom for legitimate long-running maintenance queries
+  # (#5383) while staying under half of write_timeout_millis so #3101's outer
+  # deadline still catches a genuine pile-up first (#3626). city.toml [dolt]
+  # overrides can raise it further for cities with slower live operations.
   max_connections: %d
   back_log: 50
   max_connections_timeout_millis: 5000
@@ -213,9 +222,15 @@ data_dir: %q
 # shrinking both the unclean-stop corruption window and the recovery blast
 # radius (#3176). Historically OFF to work around dolt#10944 (load-avg gating
 # that never fired); fixed upstream in dolt 2.0.3 and the managed floor is
-# 2.1.0+. Scheduled compaction (gc dolt compact) still handles history
+# 2.6.0+. Scheduled compaction (gc dolt compact) still handles history
 # flattening — see #1918, #1200 for that lineage. Override via city.toml
 # [dolt] auto_gc_enabled or GC_DOLT_AUTO_GC_ENABLED.
+#
+# Hazard: Dolt's generational GC makes a separate pass over dolt_ignore'd
+# tables and the working set that no table-level retention policy protects, so
+# auto-GC can destroy dolt_ignore'd data (ga-vrq5pu: mail and wisps). A city
+# that keeps state in dolt_ignore'd tables should override auto_gc_enabled to
+# false.
 behavior:
   auto_gc_behavior:
     enable: %t
@@ -232,7 +247,12 @@ system_variables:
   dolt_stats_gc_enabled: "OFF"
   dolt_stats_memory_only: "ON"
   dolt_stats_paused: "ON"
-%s`, logLevel, port, host, maxConnections, readTimeoutMillis, writeTimeoutMillis, dataDir, autoGCEnabled, archiveLevel, autoGCSysVar, waitTimeoutLine)
+  # Confines LOAD_FILE, LOAD DATA INFILE and SELECT ... INTO OUTFILE/DUMPFILE
+  # to this private directory (Dolt's default "" allows any path the server
+  # can reach). gc never reads or writes files through SQL. Read-only from
+  # SQL, so a config change plus restart is the only way to change it.
+  secure_file_priv: %s
+%s`, logLevel, port, host, maxConnections, readTimeoutMillis, writeTimeoutMillis, dataDir, autoGCEnabled, archiveLevel, autoGCSysVar, managedDoltYAMLString(secureFileDir), waitTimeoutLine)
 	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}

@@ -110,8 +110,9 @@ type runtimeFacts struct {
 	// live is true when a matching runtime session is present and alive.
 	live bool
 	// primedEnv is true when the live runtime env carries
-	// GC_STARTUP_PROMPT_DELIVERED — the prompt was delivered this runtime but may
-	// not yet be durably recorded.
+	// GC_STARTUP_PROMPT_DELIVERED — a startup delivery was configured or
+	// attempted this runtime. That is not confirmed receipt, and it is not yet
+	// durably recorded as primed_at.
 	primedEnv bool
 }
 
@@ -132,8 +133,9 @@ const (
 	actionStampCanonicalIdentity
 	// actionStampPrimedFromRuntime persists primed_at from an observed-live
 	// runtime that already carries GC_STARTUP_PROMPT_DELIVERED but lacks the
-	// durable confirmation. It heals the durable world with NO nudge — the prompt
-	// already landed this incarnation.
+	// durable confirmation. It heals the durable world with NO nudge — a startup
+	// delivery was already attempted this incarnation, so a repeat nudge is
+	// withheld and primed_at is stamped from the flag alone.
 	actionStampPrimedFromRuntime
 	// actionAttemptPrime is the two-phase delivery: stamp the write-ahead attempt
 	// marker, deliver via worker.Handle.Nudge, then stamp the confirmation. It is
@@ -153,15 +155,25 @@ const (
 // behavior-preserving until they opt in to probing the transcript. The TrimSpace
 // variant is adopted deliberately at Stage 4 with its own test.
 //
-// S19 intent: firstStart is "no durable hash AND/OR no runtime transcript". A
-// present hash whose transcript is known-absent is the #3849 crash-loop shape —
-// the bead claims a prior start but the conversation a resume would target is
-// gone, so --resume hard-fails and the pane dies every tick. Classifying it as a
-// first start makes the launch use --session-id and breaks the loop by
-// construction. That branch is inert until a real probe is passed (Stage 4).
+// S19 intent: firstStart is "no durable hash AND no runtime transcript". Each
+// signal alone is unreliable, and the two failure shapes are mirror images:
+//
+//   - present hash, known-absent transcript (#3849): the bead claims a prior
+//     start but the conversation a resume would target is gone, so --resume
+//     hard-fails and the pane dies every tick. Treat it as a first start.
+//   - absent hash, known-present transcript: the crash window between launching
+//     the provider with --session-id X and committing started_config_hash. The
+//     conversation X already exists, so re-launching with --session-id X is
+//     rejected by the provider (claude 2.1.233 exits 1 with "Session ID <uuid>
+//     is already in use") and the session crash-loops. Treat it as a resume.
+//
+// Both branches are inert for callers that pass sessTranscriptUnknown, which
+// still reproduces the durable-only legacy signal byte-for-byte.
 func deriveFirstStart(startedConfigHash string, transcript sessTranscriptState) bool {
 	if startedConfigHash == "" {
-		return true
+		// A keyed transcript proves the conversation was already created under
+		// this session key, whatever the durable hash says.
+		return transcript != sessTranscriptPresent
 	}
 	if transcript == sessTranscriptAbsent {
 		return true
@@ -234,8 +246,8 @@ func deriveConvergeActions(d durableFacts, r runtimeFacts) []sessConvergeAction 
 	if r.observed && r.live && d.promptConfigured && d.primedAt == "" {
 		switch {
 		case r.primedEnv:
-			// The runtime already got the prompt this incarnation; persist the
-			// confirmation without re-nudging.
+			// A startup delivery was already attempted this incarnation (not
+			// confirmed receipt); stamp primed_at from the flag without re-nudging.
 			actions = append(actions, actionStampPrimedFromRuntime)
 		case attemptEligible(d):
 			actions = append(actions, actionAttemptPrime)

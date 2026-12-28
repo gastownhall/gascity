@@ -2,14 +2,13 @@ package sqlite
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
-func TestParseSQLiteSequenceFloorRequiresCanonicalNonnegativeInteger(t *testing.T) {
+func TestParseSQLiteSequenceFloorRequiresCanonicalInteger(t *testing.T) {
 	for _, scenario := range []struct {
 		name     string
 		contents string
@@ -19,7 +18,16 @@ func TestParseSQLiteSequenceFloorRequiresCanonicalNonnegativeInteger(t *testing.
 		{name: "zero", contents: "0\n", want: 0},
 		{name: "positive", contents: "42\n", want: 42},
 		{name: "empty", contents: "", wantErr: true},
-		{name: "negative", contents: "-1\n", wantErr: true},
+		// A negative floor is the operator-set continuation point for a store
+		// an older build wrapped past MaxInt64 (beads.RaiseSQLiteSequenceFloor).
+		{name: "negative", contents: "-1\n", want: -1},
+		{name: "min int64", contents: "-9223372036854775808\n", want: -9223372036854775808},
+		// The exact floor the deployed hotfix (562924baa4) wrote to a live graph store.
+		{name: "hotfix floor", contents: "-9223372036850990241\n", want: -9223372036850990241},
+		{name: "negative zero", contents: "-0\n", wantErr: true},
+		{name: "negative leading zero", contents: "-01\n", wantErr: true},
+		{name: "plus sign", contents: "+1\n", wantErr: true},
+		{name: "overflow", contents: "9223372036854775808\n", wantErr: true},
 		{name: "missing newline", contents: "42", wantErr: true},
 		{name: "leading zero", contents: "042\n", wantErr: true},
 		{name: "space", contents: " 42\n", wantErr: true},
@@ -40,40 +48,6 @@ func TestParseSQLiteSequenceFloorRequiresCanonicalNonnegativeInteger(t *testing.
 				t.Fatalf("parseSQLiteSequenceFloor(%q) = %d, want %d", scenario.contents, got, scenario.want)
 			}
 		})
-	}
-}
-
-func TestCaptureSQLiteSequenceFloorCensusUsesPinnedDescriptorForValueAndHash(t *testing.T) {
-	directory := t.TempDir()
-	path := filepath.Join(directory, graphSequenceFloorFilename)
-	const censused = "7\n"
-	if err := os.WriteFile(path, []byte(censused), 0o600); err != nil {
-		t.Fatalf("writing censused floor: %v", err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("opening censused floor: %v", err)
-	}
-	t.Cleanup(func() { _ = file.Close() })
-
-	replacement := filepath.Join(directory, "replacement")
-	if err := os.WriteFile(replacement, []byte("8\n"), 0o600); err != nil {
-		t.Fatalf("writing replacement floor: %v", err)
-	}
-	if err := os.Rename(replacement, path); err != nil {
-		t.Fatalf("replacing floor path: %v", err)
-	}
-
-	state, hash, err := captureSQLiteSequenceFloorCensusFromFile(context.Background(), file)
-	if err != nil {
-		t.Fatalf("capturing pinned sequence floor census: %v", err)
-	}
-	if !state.present || state.value != 7 {
-		t.Fatalf("pinned sequence floor state = %#v, want present value 7", state)
-	}
-	wantHash := sha256.Sum256([]byte(censused))
-	if hash != hex.EncodeToString(wantHash[:]) {
-		t.Fatalf("pinned sequence floor hash = %q, want %x", hash, wantHash)
 	}
 }
 
@@ -172,6 +146,9 @@ func TestCaptureSQLiteSequenceFloorRejectsMalformedOrHardLinkedSource(t *testing
 			name: "hard linked",
 			setup: func(t *testing.T, directory string) {
 				t.Helper()
+				if runtime.GOOS == "windows" {
+					skipUnavailableSpelling(t, sourceSpelling{name: "hard-linked sequence floor", unavailable: hardLinkAliasesUnavailable})
+				}
 				floor := filepath.Join(directory, graphSequenceFloorFilename)
 				if err := os.WriteFile(floor, []byte("7\n"), 0o600); err != nil {
 					t.Fatalf("writing floor: %v", err)

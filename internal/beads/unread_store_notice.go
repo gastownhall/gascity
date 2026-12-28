@@ -310,6 +310,20 @@ func (s *BdStore) noteServerRows(rows int) {
 	g.sawRows.Store(true)
 }
 
+// SawRows implements RowWitness from the same per-scope latch the notice
+// consults, so a caller acting on the witness and an operator reading the
+// notice can never be told different things about the same scope.
+//
+// It reads the latch and nothing else: no filesystem, no subprocess, one
+// atomic load. The per-scope memoization is what makes the answer useful to
+// the API server, where cmd/gc rebuilds a throwaway BdStore for every
+// context-bound read — a store built a moment ago inherits the verdict the
+// process already reached against the same directory.
+func (s *BdStore) SawRows() bool {
+	g := s.unreadGuard()
+	return g != nil && g.sawRows.Load()
+}
+
 // noticeIfStoreCannotSeeItsLedger prints the unread-store notice at most once
 // per scope, when an UNFILTERED whole-ledger read came back empty and the
 // evidence supports it.
@@ -389,4 +403,15 @@ func readyReadIsWholeFrontier(q ReadyQuery) bool {
 // add`, which is why this guard must never turn it into an error.
 func listReadIsWholeLedger(q ListQuery) bool {
 	return q.AllowScan && !q.HasFilter()
+}
+
+// noteServerFilterDrops records that a read dropped rows outside the
+// --metadata-field filter it sent bd. The first drop on this store's scope
+// writes one notice to noticeWriter (serverFilterGuardForScope); a read that
+// dropped nothing is silent.
+func (s *BdStore) noteServerFilterDrops(dropped int, metadata map[string]string, unassigned bool) {
+	if dropped == 0 || !serverFilterGuardForScope(s.dir).claim() {
+		return
+	}
+	_, _ = io.WriteString(s.noticeWriter(), serverFilterWarning(s.dir, dropped, metadata, unassigned)+"\n")
 }

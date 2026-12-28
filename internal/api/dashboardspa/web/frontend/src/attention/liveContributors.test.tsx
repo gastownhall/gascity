@@ -86,6 +86,11 @@ vi.mock('../supervisor/client', async (importOriginal) => {
 
 const CITY_NOT_FOUND_DETAIL = 'not_found: city not found or not running: captured-city';
 const CITY_NOT_FOUND_CODE = 'city-not-found';
+// The supervisor's 503 for a city it knows is still starting (internal/api
+// city_scope.go CityStartingDetail): the prefix is the stable part.
+const CITY_STARTING_DETAIL =
+  'city_starting: captured-city is still starting (status=adopting_sessions); retry shortly';
+const SERVICE_UNAVAILABLE_CODE = 'service-unavailable';
 
 describe('useLiveAttentionContributors', () => {
   beforeEach(() => {
@@ -349,6 +354,7 @@ describe('useLiveAttentionContributors', () => {
       'captured-city',
       'captured-city',
       'captured-city',
+      'captured-city',
     ]);
   });
 
@@ -357,7 +363,9 @@ describe('useLiveAttentionContributors', () => {
     let calls = 0;
     mockSupervisorApi.listBeads.mockImplementation(() => {
       calls += 1;
-      if (calls <= 6) {
+      // Two full cohorts fail (4 listBeads reads each: window + in-progress
+      // leg + decisions + escalations), then the city recovers.
+      if (calls <= 8) {
         return Promise.reject(
           new SupervisorApiError(
             404,
@@ -372,7 +380,7 @@ describe('useLiveAttentionContributors', () => {
 
     const pending = fetchBeadsAttention('captured-city', testOperator.decisionLabel);
     await vi.advanceTimersByTimeAsync(749);
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(6);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(8);
     await vi.advanceTimersByTimeAsync(1);
     const facts = await pending;
 
@@ -380,7 +388,7 @@ describe('useLiveAttentionContributors', () => {
     expect(facts.error).toBeUndefined();
     expect(facts.decisionsError).toBeUndefined();
     expect(facts.escalationsError).toBeUndefined();
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(9);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(12);
   });
 
   it('bounds city-unavailable retries and marks the whole cohort for revalidation', async () => {
@@ -399,7 +407,96 @@ describe('useLiveAttentionContributors', () => {
       decisionsError: CITY_NOT_FOUND_DETAIL,
       escalationsError: CITY_NOT_FOUND_DETAIL,
     });
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(15);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(20);
+  });
+
+  it('treats a 503 city_starting detail as city-unavailable: bounded retries, whole cohort marked', async () => {
+    vi.useFakeTimers();
+    mockSupervisorApi.listBeads.mockRejectedValue(
+      new SupervisorApiError(503, CITY_STARTING_DETAIL, undefined, SERVICE_UNAVAILABLE_CODE),
+    );
+
+    const pending = fetchBeadsAttention('captured-city', testOperator.decisionLabel);
+    await vi.runAllTimersAsync();
+    const facts = await pending;
+
+    expect(facts).toMatchObject({
+      cityUnavailable: true,
+      error: CITY_STARTING_DETAIL,
+      decisionsError: CITY_STARTING_DETAIL,
+      escalationsError: CITY_STARTING_DETAIL,
+    });
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(20);
+  });
+
+  it('recovers after a starting-city 503 gap longer than 250ms', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    mockSupervisorApi.listBeads.mockImplementation(() => {
+      calls += 1;
+      if (calls <= 8) {
+        return Promise.reject(
+          new SupervisorApiError(503, CITY_STARTING_DETAIL, undefined, SERVICE_UNAVAILABLE_CODE),
+        );
+      }
+      return Promise.resolve({ total: 0, items: [] });
+    });
+
+    const pending = fetchBeadsAttention('captured-city', testOperator.decisionLabel);
+    await vi.advanceTimersByTimeAsync(749);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(8);
+    await vi.advanceTimersByTimeAsync(1);
+    const facts = await pending;
+
+    expect(facts).toMatchObject({ items: [], decisions: [], escalations: [] });
+    expect(facts.cityUnavailable).toBeUndefined();
+    expect(facts.error).toBeUndefined();
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(12);
+  });
+
+  it('does not retry a 503 whose detail is not city_starting even with the same problem code', async () => {
+    mockSupervisorApi.listBeads.mockRejectedValue(
+      new SupervisorApiError(
+        503,
+        'external messaging not enabled',
+        undefined,
+        SERVICE_UNAVAILABLE_CODE,
+      ),
+    );
+
+    const facts = await fetchBeadsAttention('captured-city', testOperator.decisionLabel);
+
+    expect(facts.cityUnavailable).toBeUndefined();
+    expect(facts.error).toBe('external messaging not enabled');
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4);
+  });
+
+  it('revalidates an exhausted starting-city 503 gap until the city recovers', async () => {
+    vi.useFakeTimers();
+    setActiveCity('captured-city');
+    let cityAvailable = false;
+    mockSupervisorApi.listBeads.mockImplementation(() =>
+      cityAvailable
+        ? Promise.resolve({ total: 0, items: [] })
+        : Promise.reject(
+            new SupervisorApiError(503, CITY_STARTING_DETAIL, undefined, SERVICE_UNAVAILABLE_CODE),
+          ),
+    );
+
+    const { result } = renderHook(() => useLiveAttentionContributors(testOperator, undefined));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_750);
+    });
+    expect(composeAttention(result.current).byDomain.beads.items).toHaveLength(3);
+
+    cityAvailable = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(composeAttention(result.current).byDomain.beads.items).toEqual([]);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(24);
   });
 
   it('uses the typed problem code instead of matching legacy-looking prose', async () => {
@@ -410,7 +507,7 @@ describe('useLiveAttentionContributors', () => {
     const facts = await fetchBeadsAttention('captured-city', testOperator.decisionLabel);
 
     expect(facts.cityUnavailable).toBeUndefined();
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(3);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4);
   });
 
   it('does not retry a non-city-unavailable error', async () => {
@@ -425,7 +522,47 @@ describe('useLiveAttentionContributors', () => {
       decisionsError: 'supervisor unavailable',
       escalationsError: 'supervisor unavailable',
     });
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(3);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4);
+  });
+
+  // The sessions leg is best-effort: it feeds the stall check only. A failure
+  // must degrade silently — no `sessions` on the facts (so the selector skips
+  // session-dependent stall checks rather than painting the board stalled),
+  // and no fourth error identity, because "sessions unavailable" is not an
+  // operator-facing bead alert.
+  it('degrades silently when only the sessions leg fails, leaving the other three intact', async () => {
+    mockSupervisorApi.listSessions.mockRejectedValue(
+      new SupervisorApiError(503, 'sessions unavailable', undefined),
+    );
+
+    const facts = await fetchBeadsAttention('captured-city', testOperator.decisionLabel);
+
+    expect(facts.sessions).toBeUndefined();
+    expect(facts.error).toBeUndefined();
+    expect(facts.decisionsError).toBeUndefined();
+    expect(facts.escalationsError).toBeUndefined();
+    expect(facts.cityUnavailable).toBeUndefined();
+    // The three sibling reads still ran and still landed.
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4);
+    expect(facts.items).toBeDefined();
+  });
+
+  // Regression guard for the shape that broke CI: a supervisor client with no
+  // `listSessions` at all must still produce a rejected leg, not a synchronous
+  // TypeError that abandons the three siblings before allSettled sees them.
+  it('survives a supervisor client that is missing listSessions entirely', async () => {
+    const withoutSessions = mockSupervisorApi.listSessions;
+    // @ts-expect-error -- deliberately modelling a partial client double.
+    mockSupervisorApi.listSessions = undefined;
+    try {
+      const facts = await fetchBeadsAttention('captured-city', testOperator.decisionLabel);
+
+      expect(facts.sessions).toBeUndefined();
+      expect(facts.error).toBeUndefined();
+      expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4);
+    } finally {
+      mockSupervisorApi.listSessions = withoutSessions;
+    }
   });
 
   it('propagates cancellation to every in-flight bead-attention read', async () => {
@@ -446,11 +583,11 @@ describe('useLiveAttentionContributors', () => {
       testOperator.decisionLabel,
       controller.signal,
     );
-    await waitFor(() => expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(4));
 
     controller.abort(new DOMException('obsolete attention read', 'AbortError'));
     const everyReadWasAborted =
-      seenSignals.length === 3 && seenSignals.every((signal) => signal?.aborted === true);
+      seenSignals.length === 4 && seenSignals.every((signal) => signal?.aborted === true);
     if (!everyReadWasAborted) {
       for (const resolve of fallbackResolvers) resolve({ total: 0, items: [] });
     }
@@ -484,7 +621,7 @@ describe('useLiveAttentionContributors', () => {
     });
 
     expect(composeAttention(result.current).byDomain.beads.items).toEqual([]);
-    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(18);
+    expect(mockSupervisorApi.listBeads).toHaveBeenCalledTimes(24);
   });
 
   it('suppresses an obsolete retry when the active city changes', async () => {
@@ -504,7 +641,7 @@ describe('useLiveAttentionContributors', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(callsForCity('captured-city')).toHaveLength(3);
+    expect(callsForCity('captured-city')).toHaveLength(4);
 
     setActiveCity('later-city');
     rerender();
@@ -512,8 +649,8 @@ describe('useLiveAttentionContributors', () => {
       await vi.runAllTimersAsync();
     });
 
-    expect(callsForCity('captured-city')).toHaveLength(3);
-    expect(callsForCity('later-city')).toHaveLength(3);
+    expect(callsForCity('captured-city')).toHaveLength(4);
+    expect(callsForCity('later-city')).toHaveLength(4);
     expect(composeAttention(result.current).byDomain.beads.items).toEqual([]);
   });
 
@@ -558,7 +695,7 @@ describe('useLiveAttentionContributors', () => {
     );
 
     const view = render(<LiveBeadAttentionPanel key="old-city" />);
-    await waitFor(() => expect(requests).toHaveLength(3));
+    await waitFor(() => expect(requests).toHaveLength(4));
 
     setActiveCity('new-city');
     view.rerender(<LiveBeadAttentionPanel key="new-city" />);
@@ -608,10 +745,14 @@ describe('useLiveAttentionContributors', () => {
       await Promise.all([oldAll.promise, oldDecisions.promise, oldEscalations.promise]);
     });
 
+    // The 'all' queue appears twice per cohort: the windowed read plus the
+    // dedicated in-progress leg (gp-6xd F1).
     expect(requests).toEqual([
+      { path: '/v0/city/old-city/beads', queue: 'all' },
       { path: '/v0/city/old-city/beads', queue: 'all' },
       { path: '/v0/city/old-city/beads', queue: 'decisions' },
       { path: '/v0/city/old-city/beads', queue: 'escalations' },
+      { path: '/v0/city/new-city/beads', queue: 'all' },
       { path: '/v0/city/new-city/beads', queue: 'all' },
       { path: '/v0/city/new-city/beads', queue: 'decisions' },
       { path: '/v0/city/new-city/beads', queue: 'escalations' },
@@ -634,12 +775,12 @@ describe('useLiveAttentionContributors', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(callsForCity('captured-city')).toHaveLength(3);
+    expect(callsForCity('captured-city')).toHaveLength(4);
 
     unmount();
     await vi.runAllTimersAsync();
 
-    expect(callsForCity('captured-city')).toHaveLength(3);
+    expect(callsForCity('captured-city')).toHaveLength(4);
   });
 
   it('projects the shared run-summary source onto the Runs badge facts (gascity-dashboard-2j8e.7)', () => {

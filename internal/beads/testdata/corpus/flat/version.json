@@ -1,6 +1,8 @@
 {
-  "branch": "master",
-  "build": "dev",
+  "branch": "<BRANCH>",
+  "build": "<BUILD>",
+  "latest_ignored_schema_migration": 1,
+  "latest_schema_migration": 1,
   "schema_version": 1,
-  "version": "1.0.5"
+  "version": "<VERSION>"
 }

@@ -3,11 +3,17 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 func TestRecoverManagedDoltExistingObserveTimeout(t *testing.T) {
@@ -28,6 +34,170 @@ func TestRecoverManagedDoltExistingObserveTimeout(t *testing.T) {
 				t.Errorf("recoverManagedDoltExistingObserveTimeout(%v) = %v, want %v", tt.timeout, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestRecoverManagedDoltRefusesProviderOwnedScopesBeforeLifecycleOps keeps
+// the legacy managed-Dolt recovery path out of scopes whose lifecycle is
+// already assigned to bd. The injected operations make any probe, health,
+// stop, cleanup, start, or runtime publication observable.
+func TestRecoverManagedDoltRefusesProviderOwnedScopesBeforeLifecycleOps(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		setup       func(t *testing.T, city string)
+		wantBlocked bool
+	}{
+		{
+			name: "initializing provider ownership",
+			setup: func(t *testing.T, city string) {
+				t.Helper()
+				if err := persistProviderScopeOwnership(city, city, providerScopeIntent{Transport: "direct", Target: "local"}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "ready provider ownership",
+			setup: func(t *testing.T, city string) {
+				t.Helper()
+				if err := persistProviderScopeOwnership(city, city, providerScopeIntent{Transport: "proxied", Target: "local"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := markProviderScopeOwnershipReady(city, city); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "corrupt provider ownership journal",
+			setup: func(t *testing.T, city string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(city, ".gc"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(providerScopeOwnershipPath(city), []byte("not json"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "legacy absent journal remains admitted",
+			setup: func(t *testing.T, city string) {
+				t.Helper()
+				writeMinimalCityToml(t, city)
+			},
+			wantBlocked: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := t.TempDir()
+			tc.setup(t, city)
+			var calls []string
+			ops := managedDoltRecoveryOps{
+				queryProbe: func(string, string, string) error { calls = append(calls, "query"); return errors.New("unavailable") },
+				healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
+					calls = append(calls, "health")
+					return managedDoltSQLHealthReport{}, nil
+				},
+				stop: func(string, string) (managedDoltStopReport, error) {
+					calls = append(calls, "stop")
+					return managedDoltStopReport{}, nil
+				},
+				preflightCleanup: func(string) error { calls = append(calls, "preflight"); return errors.New("stop after admission") },
+				start: func(string, string, string, string, string, time.Duration) (managedDoltStartReport, error) {
+					calls = append(calls, "start")
+					return managedDoltStartReport{}, nil
+				},
+				publish: func(string) error { calls = append(calls, "publish"); return nil },
+				failedCleanup: func(_ string, _ managedDoltCleanupTarget, _ int, cause error) error {
+					calls = append(calls, "failed-cleanup")
+					return cause
+				},
+			}
+			_, err := recoverManagedDoltProcessWithOps(city, "127.0.0.1", "3307", "root", "warning", time.Second, ops)
+			if tc.wantBlocked {
+				if err == nil || !strings.Contains(err.Error(), "provider scope ownership") {
+					t.Fatalf("recover error = %v, want provider ownership refusal", err)
+				}
+				if len(calls) != 0 {
+					t.Fatalf("provider-owned recovery invoked lifecycle operations: %v", calls)
+				}
+				return
+			}
+			if err == nil || strings.Contains(err.Error(), "provider scope ownership") {
+				t.Fatalf("legacy recovery error = %v, want later recovery failure rather than ownership admission", err)
+			}
+			if len(calls) == 0 {
+				t.Fatal("legacy recovery performed no lifecycle operation")
+			}
+		})
+	}
+}
+
+func TestManagedDoltLifecycleOwnedDefersToProviderScopeOwnership(t *testing.T) {
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"owned\"\n\n[beads]\nprovider = \"bd\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistProviderScopeOwnership(city, city, providerScopeIntent{Transport: "direct", Target: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	owned, err := managedDoltLifecycleOwned(city)
+	if err != nil || owned {
+		t.Fatalf("managed lifecycle ownership with generic provider journal = (%t, %v), want (false, nil)", owned, err)
+	}
+	if err := os.WriteFile(providerScopeOwnershipPath(city), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := managedDoltLifecycleOwned(city); err == nil || !strings.Contains(err.Error(), "provider scope ownership") {
+		t.Fatalf("corrupt provider ownership journal error = %v, want fail-closed ownership error", err)
+	}
+}
+
+// TestManagedDoltLifecycleOwnedDefersToAnUnjournaledProxiedBinding covers the
+// shape `gc beads city migrate-proxied` leaves behind: bd's proxied binding and
+// no journal record, because the migration deliberately journals nothing. Asking
+// the journal alone called that city gc-managed, so the controller forked a
+// provider health op for the city and every rig on every reconcile tick while a
+// freshly journaled proxied city — the default topology — got none.
+func TestManagedDoltLifecycleOwnedDefersToAnUnjournaledProxiedBinding(t *testing.T) {
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"migrated\"\n\n[beads]\nprovider = \"bd\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := contract.EnsureCanonicalMetadata(fsys.OSFS{}, filepath.Join(city, ".beads", "metadata.json"), contract.MetadataState{
+		Database:     "dolt",
+		Backend:      "dolt",
+		DoltMode:     "proxied-server",
+		DoltDatabase: "hq",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(providerScopeOwnershipPath(city)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture journaled ownership: %v", err)
+	}
+	if owned, err := cityScopeProviderOwned(city); err != nil || !owned {
+		t.Fatalf("cityScopeProviderOwned = (%t, %v), want the binding classified as provider-owned", owned, err)
+	}
+	if owned, err := managedDoltLifecycleOwned(city); err != nil || owned {
+		t.Fatalf("managedDoltLifecycleOwned = (%t, %v), want (false, nil)", owned, err)
+	}
+
+	// The tick consequence: no provider health fan-out for a city gc does not
+	// own the Dolt runtime of.
+	var health int
+	ensureManagedDoltPublishedForRuntime(city, io.Discard, "test", func(string) error {
+		health++
+		return nil
+	}, managedDoltLifecycleOwned, func(string) string { return "" })
+	if health != 0 {
+		t.Fatalf("controller ran %d provider health ops for a bd-owned proxied city, want 0", health)
 	}
 }
 
@@ -72,6 +242,7 @@ func TestManagedDoltRecoverFields(t *testing.T) {
 		"had_pid\ttrue",
 		"forced\tfalse",
 		"ready\ttrue",
+		"ready_inconclusive\tfalse",
 		"pid\t9876",
 		"port\t3311",
 		"healthy\ttrue",
@@ -250,6 +421,7 @@ func TestRecoverManagedDoltProcessWithOps(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cityPath := t.TempDir()
+			writeMinimalCityToml(t, cityPath)
 			var gotOps []string
 			ops := managedDoltRecoveryOps{
 				queryProbe: func(host, port, user string) error {
@@ -276,8 +448,8 @@ func TestRecoverManagedDoltProcessWithOps(t *testing.T) {
 					gotOps = append(gotOps, "publish city="+cityPath)
 					return tt.publishErr
 				},
-				failedCleanup: func(cityPath string, pid, port int, cause error) error {
-					gotOps = append(gotOps, fmt.Sprintf("cleanup city=%s pid=%d port=%d cause=%v", cityPath, pid, port, cause))
+				failedCleanup: func(cityPath string, target managedDoltCleanupTarget, port int, cause error) error {
+					gotOps = append(gotOps, fmt.Sprintf("cleanup city=%s pid=%d port=%d cause=%v", cityPath, target.PID, port, cause))
 					if tt.cleanupErr != nil {
 						return tt.cleanupErr
 					}
@@ -312,7 +484,7 @@ func TestRecoverManagedDoltProcessWithOps(t *testing.T) {
 }
 
 func TestCleanupFailedManagedDoltRecovery_NilCause(t *testing.T) {
-	if err := cleanupFailedManagedDoltRecovery("/nonexistent", 0, 0, nil); err != nil {
+	if err := cleanupFailedManagedDoltRecovery("/nonexistent", managedDoltCleanupTarget{}, 0, nil); err != nil {
 		t.Errorf("cleanupFailedManagedDoltRecovery(nil cause) = %v, want nil", err)
 	}
 }
@@ -368,7 +540,7 @@ backend = "dolt"
 	}
 
 	cause := errors.New("preflight cleanup failed")
-	err = cleanupFailedManagedDoltRecovery(cityPath, 0, port, cause)
+	err = cleanupFailedManagedDoltRecovery(cityPath, managedDoltCleanupTarget{}, port, cause)
 	if !errors.Is(err, cause) {
 		t.Fatalf("cleanupFailedManagedDoltRecovery error = %v, want sentinel cause", err)
 	}
@@ -432,9 +604,33 @@ func TestRecoverManagedDoltObservedRebindPossible(t *testing.T) {
 	})
 }
 
+func TestRecoverManagedDoltObservedPortUsesAlternatePublishedState(t *testing.T) {
+	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
+	if err := writeDoltRuntimeStateFile(providerManagedDoltStatePath(cityPath), doltRuntimeState{
+		Running: true,
+		PID:     1234,
+		Port:    36267,
+	}); err != nil {
+		t.Fatalf("write provider state: %v", err)
+	}
+	if err := writeDoltRuntimeStateFile(managedDoltStatePath(cityPath), doltRuntimeState{
+		Running: true,
+		PID:     5678,
+		Port:    36266,
+	}); err != nil {
+		t.Fatalf("write published state: %v", err)
+	}
+
+	if got := recoverManagedDoltObservedPort(cityPath, "36267"); got != "36266" {
+		t.Fatalf("recoverManagedDoltObservedPort() = %q, want alternate published port 36266", got)
+	}
+}
+
 func setupRecoveryTestCity(t *testing.T) string {
 	t.Helper()
 	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
 	packStateDir := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt")
 	if err := os.MkdirAll(packStateDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
@@ -475,7 +671,7 @@ func TestRecoverManagedDolt_SkipsRestartWhenProbeHealthy(t *testing.T) {
 	})
 
 	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
-	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) { return "false", nil }
+	managedDoltReadOnlyStateDirectFn = func(_, _, _, _ string) (string, error) { return "false", nil }
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "5", nil }
 
 	report, err := recoverManagedDoltProcess(cityPath, "127.0.0.1", "3306", "root", "warning", 10*time.Second)
@@ -520,7 +716,7 @@ func TestRecoverManagedDolt_ProceedsWhenReadOnly(t *testing.T) {
 	})
 
 	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
-	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) { return "true", nil }
+	managedDoltReadOnlyStateDirectFn = func(_, _, _, _ string) (string, error) { return "true", nil }
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "5", nil }
 	managedDoltPreflightCleanupFn = func(_ string) error {
 		return fmt.Errorf("stop: expected — no real dolt process")
@@ -580,7 +776,7 @@ func TestRecoverManagedDolt_ProceedsWhenReadOnlyUnknown(t *testing.T) {
 	})
 
 	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
-	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) {
+	managedDoltReadOnlyStateDirectFn = func(_, _, _, _ string) (string, error) {
 		return "unknown", errManagedDoltNoUserDatabase
 	}
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "5", nil }
@@ -613,7 +809,7 @@ func TestRecoverManagedDolt_ProceedsWhenHealthCheckErrors(t *testing.T) {
 	})
 
 	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
-	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) {
+	managedDoltReadOnlyStateDirectFn = func(_, _, _, _ string) (string, error) {
 		return "", fmt.Errorf("broken pipe")
 	}
 	managedDoltPreflightCleanupFn = func(_ string) error {
@@ -626,5 +822,142 @@ func TestRecoverManagedDolt_ProceedsWhenHealthCheckErrors(t *testing.T) {
 	}
 	if report.Ready {
 		t.Error("expected Ready=false when health check errors")
+	}
+}
+
+// TestRecoverManagedDoltProcessWithOps_CleanupCarriesProcessIdentity pins that
+// every failedCleanup call receives the start identity of the process whose PID
+// it carries, so the recovery-cleanup SIGKILL route can refuse a reused PID.
+// The pre-start failure cleans the OLD process (stop report identity); every
+// post-start failure cleans the replacement (start report identity); a start
+// that reports no PID leaves the old process and its identity in place.
+func TestRecoverManagedDoltProcessWithOps_CleanupCarriesProcessIdentity(t *testing.T) {
+	oldTarget := managedDoltCleanupTarget{PID: 111, StartTimeTicks: 1001, StartIdentity: "old-ident"}
+	newTarget := managedDoltCleanupTarget{PID: 222, StartTimeTicks: 2002, StartIdentity: "new-ident"}
+	stopReport := managedDoltStopReport{HadPID: true, PID: oldTarget.PID, StartTimeTicks: oldTarget.StartTimeTicks, StartIdentity: oldTarget.StartIdentity}
+	startReport := managedDoltStartReport{Ready: true, PID: newTarget.PID, Port: 4407, StartTimeTicks: newTarget.StartTimeTicks, StartIdentity: newTarget.StartIdentity}
+
+	tests := []struct {
+		name         string
+		preflightErr error
+		startReport  managedDoltStartReport
+		health       managedDoltSQLHealthReport
+		healthErr    error
+		publishErr   error
+		want         managedDoltCleanupTarget
+	}{
+		{name: "preflight failure cleans the old process", preflightErr: errors.New("preflight failed"), startReport: startReport, want: oldTarget},
+		{name: "health failure cleans the replacement", startReport: startReport, healthErr: errors.New("health failed"), want: newTarget},
+		{name: "read-only cleans the replacement", startReport: startReport, health: managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "true"}, want: newTarget},
+		{name: "not query-ready cleans the replacement", startReport: startReport, health: managedDoltSQLHealthReport{ReadOnly: "false"}, want: newTarget},
+		{name: "publish failure cleans the replacement", startReport: startReport, health: managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "false"}, publishErr: errors.New("publish failed"), want: newTarget},
+		{name: "start without a pid keeps the old identity", startReport: managedDoltStartReport{Ready: true, Port: 4407}, healthErr: errors.New("health failed"), want: oldTarget},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []managedDoltCleanupTarget
+			ops := managedDoltRecoveryOps{
+				queryProbe:       func(string, string, string) error { return errors.New("query unavailable") },
+				healthCheck:      func(string, string, string) (managedDoltSQLHealthReport, error) { return tt.health, tt.healthErr },
+				stop:             func(string, string) (managedDoltStopReport, error) { return stopReport, nil },
+				preflightCleanup: func(string) error { return tt.preflightErr },
+				start: func(string, string, string, string, string, time.Duration) (managedDoltStartReport, error) {
+					return tt.startReport, nil
+				},
+				publish: func(string) error { return tt.publishErr },
+				failedCleanup: func(_ string, target managedDoltCleanupTarget, _ int, cause error) error {
+					got = append(got, target)
+					return cause
+				},
+			}
+			cityPath := t.TempDir()
+			writeMinimalCityToml(t, cityPath)
+			if _, err := recoverManagedDoltProcessWithOps(cityPath, "127.0.0.1", "3306", "root", "warning", 2*time.Second, ops); err == nil {
+				t.Fatal("recover error = nil, want the injected failure")
+			}
+			if len(got) != 1 || got[0] != tt.want {
+				t.Fatalf("failedCleanup targets = %+v, want exactly [%+v]", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCleanupFailedManagedDoltRecoverySkipsReusedPID is the ga-4tsarc
+// regression: the recovery-cleanup route used to terminate by bare PID, so a
+// replacement that died and had its PID reused would have the stranger
+// SIGTERMed (and SIGKILLed). With the captured identity in hand the guarded
+// termination must be skipped and logged.
+func TestCleanupFailedManagedDoltRecoverySkipsReusedPID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signal semantics required")
+	}
+	victim := exec.Command("sleep", "60")
+	if err := victim.Start(); err != nil {
+		t.Fatalf("start victim: %v", err)
+	}
+	victimPID := victim.Process.Pid
+	t.Cleanup(func() {
+		_ = victim.Process.Kill()
+		_ = victim.Wait()
+	})
+
+	// Captured at start: ticks=1111. The live PID now re-reads as 2222, a
+	// different process incarnation.
+	oldTicks := managedDoltTestReadStartTimeTicks
+	managedDoltTestReadStartTimeTicks = func(int) uint64 { return 2222 }
+	t.Cleanup(func() { managedDoltTestReadStartTimeTicks = oldTicks })
+
+	oldLog := managedDoltCleanupLogf
+	var logged []string
+	managedDoltCleanupLogf = func(format string, args ...any) {
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() { managedDoltCleanupLogf = oldLog })
+
+	cause := errors.New("replacement failed")
+	err := cleanupFailedManagedDoltRecovery(t.TempDir(), managedDoltCleanupTarget{PID: victimPID, StartTimeTicks: 1111}, 33124, cause)
+	if !errors.Is(err, cause) {
+		t.Fatalf("cleanup error = %v, want the original cause", err)
+	}
+
+	// terminateManagedDoltPIDGuarded is synchronous: an erroneous SIGTERM would
+	// already have landed (it waits until the PID is dead), so assert at once.
+	if !pidAlive(victimPID) {
+		t.Fatalf("recovery cleanup signaled reused PID %d; identity guard not enforced", victimPID)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "start identity changed (PID reused)") || !strings.Contains(logged[0], fmt.Sprint(victimPID)) {
+		t.Fatalf("expected one 'start identity changed (PID reused)' log naming pid %d, got %v", victimPID, logged)
+	}
+}
+
+// TestCleanupFailedManagedDoltRecoveryTerminatesMatchingProcess is the
+// happy-path companion: when the start identity still matches, the failed
+// replacement is terminated exactly as before.
+func TestCleanupFailedManagedDoltRecoveryTerminatesMatchingProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signal semantics required")
+	}
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	childPID := child.Process.Pid
+	go func() { _ = child.Wait() }()
+	t.Cleanup(func() { _ = child.Process.Kill() })
+
+	oldTicks := managedDoltTestReadStartTimeTicks
+	managedDoltTestReadStartTimeTicks = func(int) uint64 { return 5555 }
+	t.Cleanup(func() { managedDoltTestReadStartTimeTicks = oldTicks })
+
+	cause := errors.New("replacement failed")
+	err := cleanupFailedManagedDoltRecovery(t.TempDir(), managedDoltCleanupTarget{PID: childPID, StartTimeTicks: 5555}, 33125, cause)
+	if !errors.Is(err, cause) {
+		t.Fatalf("cleanup error = %v, want the original cause", err)
+	}
+	// The guarded termination returns only once the PID is dead (the goroutine
+	// above reaps the child, and pidAlive counts a zombie as dead), so one
+	// assertion after the call is enough.
+	if pidAlive(childPID) {
+		t.Fatalf("recovery cleanup did not terminate matching PID %d; identity guard wrongly skipped it", childPID)
 	}
 }

@@ -35,6 +35,11 @@ const HEALTH_ATTENTION_SUPERVISOR_TIMEOUT_MS = 2_500;
 const BEADS_ATTENTION_CITY_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000] as const;
 const BEADS_ATTENTION_CITY_REVALIDATE_DELAY_MS = 5_000;
 const CITY_NOT_FOUND_CODE = 'city-not-found';
+// Detail prefix of the supervisor's 503 for a city it knows is still starting
+// (internal/api/city_scope.go cityStartingDetailPrefix; keep the two in step).
+// Select on status AND prefix: other 503s (supervisor unavailable, external
+// messaging not enabled) share the service-unavailable code and must not retry.
+const CITY_STARTING_DETAIL_PREFIX = 'city_starting: ';
 
 export function useLiveAttentionContributors(
   operator: OperatorConfig,
@@ -144,9 +149,10 @@ export async function fetchBeadsAttention(
   signal?: AbortSignal,
 ): Promise<BeadsAttentionFacts> {
   if (cityName === null) return { decisionLabel };
-  // Three independent reads: the general bead list (capped) and two dedicated
+  // Four independent reads: the general bead list (capped), two dedicated
   // label+status-filtered queues — the mayor-decision queue and the escalation
-  // queue. Both queues bypass the general list's gc:-label filter and are always
+  // queue — and the session list for the stalled-in-progress check (gp-6xd).
+  // The queues bypass the general list's gc:-label filter and are always
   // complete. Settled separately so one failing does not blank the others — the
   // decision queue, the escalation queue, and generic bead alerts are distinct
   // signals (gascity-dashboard-2j8e.3).
@@ -159,6 +165,7 @@ export async function fetchBeadsAttention(
       }),
       listDecisionBeads(cityName, decisionLabel, signal),
       listEscalationBeads(cityName, signal),
+      listCitySessions(cityName),
     ] as const);
   throwIfAborted(signal);
   let reads = await read();
@@ -170,7 +177,7 @@ export async function fetchBeadsAttention(
     reads = await read();
     throwIfAborted(signal);
   }
-  const [list, decisions, escalations] = reads;
+  const [list, decisions, escalations, sessions] = reads;
   const facts: BeadsAttentionFacts = { nowMs: Date.now(), decisionLabel };
   const cityUnavailable = reads.find(isCityUnavailableRead);
   if (cityUnavailable !== undefined && cityUnavailable.status === 'rejected') {
@@ -199,15 +206,22 @@ export async function fetchBeadsAttention(
   } else {
     facts.escalationsError = formatApiError(escalations.reason, 'escalation queue unavailable');
   }
+  // Session-read failure — including a partial list, where a missing shard's
+  // workers would read as sessionless — degrades silently: the selector then
+  // skips the session-dependent stall checks (waiting-human still works)
+  // rather than raising false stalled alerts or a fourth error identity.
+  if (sessions.status === 'fulfilled' && sessions.value.partial !== true) {
+    facts.sessions = sessions.value.items ?? [];
+  }
   return facts;
 }
 
 function isCityUnavailableRead(result: PromiseSettledResult<unknown>): boolean {
+  if (result.status !== 'rejected' || !(result.reason instanceof SupervisorApiError)) return false;
+  const { status, code, message } = result.reason;
   return (
-    result.status === 'rejected' &&
-    result.reason instanceof SupervisorApiError &&
-    result.reason.status === 404 &&
-    result.reason.code === CITY_NOT_FOUND_CODE
+    (status === 404 && code === CITY_NOT_FOUND_CODE) ||
+    (status === 503 && message.trimStart().startsWith(CITY_STARTING_DETAIL_PREFIX))
   );
 }
 
@@ -235,11 +249,7 @@ function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
 
-async function listDecisionBeads(
-  cityName: string,
-  decisionLabel: string,
-  signal?: AbortSignal,
-) {
+async function listDecisionBeads(cityName: string, decisionLabel: string, signal?: AbortSignal) {
   return supervisorApi().listBeads(
     cityName,
     {
@@ -259,6 +269,14 @@ async function listEscalationBeads(cityName: string, signal?: AbortSignal) {
     },
     signal,
   );
+}
+
+// Async so a client that is missing `listSessions` entirely (a partial test
+// double, an older generated client) becomes a REJECTED leg rather than a
+// synchronous throw out of the `Promise.allSettled` argument list — which
+// would abandon the three sibling reads before allSettled ever saw them.
+async function listCitySessions(cityName: string) {
+  return supervisorApi().listSessions(cityName);
 }
 
 async function fetchMailAttention(

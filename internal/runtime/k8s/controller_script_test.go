@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/bazeltest"
 )
 
 func TestControllerScriptDeployProjectsOnlyExplicitCanonicalDoltTarget(t *testing.T) {
@@ -34,6 +36,20 @@ func TestControllerScriptDeployProjectsOnlyExplicitCanonicalDoltTarget(t *testin
 	}
 	assertCallContains(t, result.callLog, "gc bd init -p 'gc' --skip-hooks")
 	assertCallContains(t, result.callLog, "gc bd --rig 'frontend' init -p 'fe' --skip-hooks")
+}
+
+// TestControllerScriptBootstrapInitsOptOutOfOriginAdoption pins
+// BD_NO_REMOTE_ADOPT=1 onto each bootstrap `gc bd ... init`, which gc bd hands
+// on to bd: given no remote, bd 1.5 derives one from git origin and refuses a
+// non-interactive init whose origin already has Dolt history.
+func TestControllerScriptBootstrapInitsOptOutOfOriginAdoption(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	assertCallContains(t, result.callLog, "cd /city && BD_NO_REMOTE_ADOPT=1 gc bd init -p 'gc' --skip-hooks")
+	assertCallContains(t, result.callLog, "cd /city && BD_NO_REMOTE_ADOPT=1 gc bd --rig 'frontend' init -p 'fe' --skip-hooks")
 }
 
 func TestControllerScriptDeployDoesNotProjectDeprecatedK8sDoltTarget(t *testing.T) {
@@ -149,7 +165,7 @@ func TestControllerScriptDeployBootstrapsAfterStartSignalAndLogProbe(t *testing.
 	}
 	startIdx := lineIndexContaining(result.callLog, "exec gc-controller -- touch /city/.gc-start")
 	logIdx := lineIndexContaining(result.callLog, "logs gc-controller --tail=50")
-	initIdx := lineIndexContaining(result.callLog, "exec gc-controller -- sh -c cd /city && gc bd init -p 'gc' --skip-hooks")
+	initIdx := lineIndexContaining(result.callLog, "exec gc-controller -- sh -c cd /city && BD_NO_REMOTE_ADOPT=1 gc bd init -p 'gc' --skip-hooks")
 	if startIdx == -1 || logIdx == -1 || initIdx == -1 {
 		t.Fatalf("missing expected startup calls in log:\n%s", result.callLog)
 	}
@@ -200,6 +216,84 @@ func TestControllerScriptDeployRejectsPartialCanonicalDoltTarget(t *testing.T) {
 	}
 }
 
+// TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome pins the
+// three settings that have to agree for the controller pod to start at all.
+//
+// The uid must match the one the agent image bakes:
+// contrib/k8s/Dockerfile.base:138 runs `useradd -m -s /bin/bash gcagent` with
+// no `-u` on `ubuntu:24.04`, which already ships a default `ubuntu` user at
+// 1000 — so `gcagent` lands at 1001, and `ENV HOME=/home/gcagent` belongs to
+// that uid.
+//
+// The root filesystem stays read-only, which means $HOME is only writable
+// because a `home` emptyDir is mounted over it (fsGroup 1001 makes the kubelet
+// chown it). Dropping either the mount or its volume leaves the pod with an
+// unwritable $HOME — a failure that surfaces at runtime, not at apply time,
+// so the mount↔volume pairing is asserted here rather than left to the
+// cluster to discover.
+func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+
+	const wantUID = 1001
+	got := result.podSecurityContext
+	if got.RunAsUser != wantUID || got.RunAsGroup != wantUID || got.FSGroup != wantUID {
+		t.Fatalf("pod securityContext = %+v, want runAsUser/runAsGroup/fsGroup all %d", got, wantUID)
+	}
+
+	if !result.readOnlyRootFilesystem {
+		t.Fatal("container securityContext.readOnlyRootFilesystem = false, want true")
+	}
+
+	foundHome := false
+	for _, mount := range result.containerVolumeMounts {
+		if mount.Name == "home" && mount.MountPath == "/home/gcagent" {
+			foundHome = true
+			break
+		}
+	}
+	if !foundHome {
+		t.Fatalf("container volumeMounts = %+v, want a {name: home, mountPath: /home/gcagent} entry", result.containerVolumeMounts)
+	}
+
+	volumes := make(map[string]bool, len(result.podVolumeNames))
+	for _, name := range result.podVolumeNames {
+		volumes[name] = true
+	}
+	for _, mount := range result.containerVolumeMounts {
+		if !volumes[mount.Name] {
+			t.Fatalf("volumeMount %q (at %q) has no matching entry in spec.volumes %v",
+				mount.Name, mount.MountPath, result.podVolumeNames)
+		}
+	}
+}
+
+func TestControllerScriptDeployPassesOptionalAgentPodIdentity(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+		Env: map[string]string{
+			"GC_K8S_RUN_AS_USER":  "23456",
+			"GC_K8S_RUN_AS_GROUP": "0",
+			"GC_K8S_FS_GROUP":     "34567",
+		},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	for name, want := range map[string]string{
+		"GC_K8S_RUN_AS_USER":  "23456",
+		"GC_K8S_RUN_AS_GROUP": "0",
+		"GC_K8S_FS_GROUP":     "34567",
+	} {
+		if got := result.manifestEnv[name]; got != want {
+			t.Errorf("controller env %s = %q, want %q", name, got, want)
+		}
+	}
+}
+
 type controllerScriptDeployOptions struct {
 	Env               map[string]string
 	CityToml          string
@@ -209,11 +303,21 @@ type controllerScriptDeployOptions struct {
 	FailExecCount     int
 }
 
+// controllerVolumeMount is a rendered `containers[].volumeMounts` entry.
+type controllerVolumeMount struct {
+	Name      string `json:"name"`
+	MountPath string `json:"mountPath"`
+}
+
 type controllerScriptDeployResult struct {
-	manifestEnv map[string]string
-	callLog     string
-	output      string
-	err         error
+	manifestEnv            map[string]string
+	podSecurityContext     podSecurityContext
+	readOnlyRootFilesystem bool
+	containerVolumeMounts  []controllerVolumeMount
+	podVolumeNames         []string
+	callLog                string
+	output                 string
+	err                    error
 }
 
 func runControllerScriptDeploy(t *testing.T, opts controllerScriptDeployOptions) controllerScriptDeployResult {
@@ -380,16 +484,28 @@ exit 1
 		t.Fatalf("read call log: %v", readCallErr)
 	}
 	manifestEnv := map[string]string{}
+	var podSecCtx podSecurityContext
+	var readOnlyRootFS bool
+	var volumeMounts []controllerVolumeMount
+	var volumeNames []string
 	manifestBytes, readManifestErr := os.ReadFile(manifestPath)
 	if readManifestErr == nil && len(manifestBytes) > 0 {
 		var manifest struct {
 			Spec struct {
-				Containers []struct {
+				SecurityContext podSecurityContext `json:"securityContext"`
+				Containers      []struct {
 					Env []struct {
 						Name  string `json:"name"`
 						Value string `json:"value"`
 					} `json:"env"`
+					SecurityContext struct {
+						ReadOnlyRootFilesystem bool `json:"readOnlyRootFilesystem"`
+					} `json:"securityContext"`
+					VolumeMounts []controllerVolumeMount `json:"volumeMounts"`
 				} `json:"containers"`
+				Volumes []struct {
+					Name string `json:"name"`
+				} `json:"volumes"`
 			} `json:"spec"`
 		}
 		if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
@@ -401,6 +517,12 @@ exit 1
 		for _, item := range manifest.Spec.Containers[0].Env {
 			manifestEnv[item.Name] = item.Value
 		}
+		podSecCtx = manifest.Spec.SecurityContext
+		readOnlyRootFS = manifest.Spec.Containers[0].SecurityContext.ReadOnlyRootFilesystem
+		volumeMounts = manifest.Spec.Containers[0].VolumeMounts
+		for _, volume := range manifest.Spec.Volumes {
+			volumeNames = append(volumeNames, volume.Name)
+		}
 	} else if readManifestErr != nil && !os.IsNotExist(readManifestErr) {
 		t.Fatalf("read manifest: %v", readManifestErr)
 	}
@@ -411,10 +533,14 @@ exit 1
 	callLog := strings.ReplaceAll(string(callLogBytes), tmpDir, "<TMPDIR>")
 
 	return controllerScriptDeployResult{
-		manifestEnv: manifestEnv,
-		callLog:     callLog,
-		output:      string(out),
-		err:         err,
+		manifestEnv:            manifestEnv,
+		podSecurityContext:     podSecCtx,
+		readOnlyRootFilesystem: readOnlyRootFS,
+		containerVolumeMounts:  volumeMounts,
+		podVolumeNames:         volumeNames,
+		callLog:                callLog,
+		output:                 string(out),
+		err:                    err,
 	}
 }
 
@@ -443,6 +569,9 @@ func lineIndexContaining(log, substring string) int {
 
 func controllerScriptPath(t *testing.T) string {
 	t.Helper()
+	if root := bazeltest.OverrideRoot(); root != "" {
+		return filepath.Join(root, "contrib", "session-scripts", "gc-controller-k8s")
+	}
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
