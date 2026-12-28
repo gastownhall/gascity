@@ -432,3 +432,16 @@ func TestBdOSS130GetsAnOSSPin(t *testing.T) {
 		})
 	}
 }
+
+// TestBdVerdictClosestNeverNamesTheEnterpriseBuild: a verdict that names
+// the pinned Enterprise build (written before this gc stopped recommending
+// it) is answered with the closest OSS pin.
+func TestBdVerdictClosestNeverNamesTheEnterpriseBuild(t *testing.T) {
+	v := bdTrustVerdict{Closest: "bd-1.3.0-enterprise-77612097cec0", Version: "1.3.0", Diffs: []string{"build info: built with pflag v9"}, DiffCount: 1}
+	if got := bdVerdictClosest(v); got.Enterprise() || got.PinnedVersion() != "1.3.4" {
+		t.Errorf("bdVerdictClosest = %s, want OSS 1.3.4", got.Name)
+	}
+	if msg := bdUninventoriedRefusal(newBdUninventoriedError("/opt/bd", v)); strings.Contains(msg, " Enterprise") {
+		t.Errorf("refusal names the Enterprise build: %s", msg)
+	}
+}
