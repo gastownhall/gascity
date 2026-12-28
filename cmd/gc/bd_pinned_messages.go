@@ -53,10 +53,12 @@ func bdPinnedBuilds() []*bdflags.Inventory {
 	return out
 }
 
-// bdPinnedVersionList names every pinned build, newest first: "bd
-// 1.5.0-rc.2, 1.4.2, 1.4.0, 1.3.4, 1.3.2 or 1.3.0 Enterprise".
+// bdPinnedVersionList names the pinned OSS builds, newest first: "bd
+// 1.5.0-rc.2, 1.4.2, 1.4.0, 1.3.4 or 1.3.2". Messages never recommend the
+// pinned Enterprise build (bd-enterprise is deprecated); it is still
+// admitted on an exact tree match.
 func bdPinnedVersionList() string {
-	builds := bdPinnedBuilds()
+	builds := bdOSSPinnedBuilds()
 	labels := make([]string, 0, len(builds))
 	for _, inv := range builds {
 		labels = append(labels, bdPinnedBuildLabel(inv))
@@ -83,21 +85,20 @@ func bdOSSPinnedBuilds() []*bdflags.Inventory {
 }
 
 // bdClosestPinned is the pinned build a refused binary is compared with and
-// a remedy names, by the version the binary reports: the pinned build
-// reporting exactly that version (an OSS build first, so the pinned
-// Enterprise inventory is chosen only for a binary reporting its 1.3.0,
-// which no OSS pin reports), else the newest OSS pinned build of its series,
-// else, for a series gc pins no build of or a version it cannot read, the
-// newest OSS pinned build.
+// a remedy names, by the version the binary reports. Only OSS pins are
+// considered, never the pinned Enterprise build, whatever the version
+// string says: the OSS pin reporting exactly that version, else the newest
+// OSS pin of its series, else (a series gc pins no build of, or a version
+// it cannot read) the newest OSS pin.
 func bdClosestPinned(version string) *bdflags.Inventory {
+	oss := bdOSSPinnedBuilds()
 	if _, err := bdflags.CompareBdVersions(version, version); err == nil {
-		for _, inv := range bdPinnedBuilds() {
+		for _, inv := range oss {
 			if c, err := bdflags.CompareBdVersions(version, inv.PinnedVersion()); err == nil && c == 0 {
 				return inv
 			}
 		}
 	}
-	oss := bdOSSPinnedBuilds()
 	if len(oss) == 0 {
 		return bdPinnedBuilds()[0]
 	}
@@ -139,9 +140,10 @@ func bdBinaryLabel(version, path, sum string) string {
 }
 
 // bdVerdictClosest returns the pinned build a refusal verdict was compared
-// with, or the closest build for its version when it names none gc embeds.
+// with, or the closest OSS build for its version when it names none gc
+// embeds or names the Enterprise build, which messages never recommend.
 func bdVerdictClosest(v bdTrustVerdict) *bdflags.Inventory {
-	if inv := bdflags.InventoryByName(v.Closest); inv != nil {
+	if inv := bdflags.InventoryByName(v.Closest); inv != nil && !inv.Enterprise() {
 		return inv
 	}
 	return bdClosestPinned(v.Version)

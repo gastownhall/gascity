@@ -445,14 +445,20 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 
 // bdBuildInfoRefusal is the verdict for a binary whose tree matched inv but
 // whose build info failed bdBuildInfoCheck: refused, with that one
-// difference, against inv.
+// difference, against inv (or, when inv is the Enterprise build, the closest
+// OSS pin).
 func bdBuildInfoRefusal(cityPath, bdPath, sum string, inv *bdflags.Inventory, err error) bdTrustVerdict {
+	version := bdVerdictVersionProbe(cityPath, bdPath)
+	if inv.Enterprise() {
+		// Messages never recommend the Enterprise build.
+		inv = bdClosestPinned(version)
+	}
 	return bdTrustVerdict{
 		SHA256:    sum,
 		Diffs:     []string{bdTruncateUTF8("build info: "+err.Error(), bdDiffDetailCap)},
 		DiffCount: 1,
 		Closest:   inv.Name,
-		Version:   bdVerdictVersionProbe(cityPath, bdPath),
+		Version:   version,
 	}
 }
 

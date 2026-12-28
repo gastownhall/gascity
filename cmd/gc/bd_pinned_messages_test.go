@@ -118,7 +118,7 @@ func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 		t.Fatalf("list = %q", list)
 	}
 	last := -1
-	for _, inv := range bdPinnedBuilds() {
+	for _, inv := range bdOSSPinnedBuilds() {
 		label := bdPinnedBuildLabel(inv)
 		at := strings.Index(list, label)
 		if at < 0 {
@@ -132,8 +132,8 @@ func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 	if want := "bd " + bdOSSPinnedBuilds()[0].PinnedVersion() + ", "; !strings.HasPrefix(list, want) {
 		t.Errorf("list %q does not start with the newest build %q", list, want)
 	}
-	if !strings.HasSuffix(list, " or 1.3.0 Enterprise") {
-		t.Errorf("list %q does not end with the Enterprise build", list)
+	if strings.Contains(list, "Enterprise") {
+		t.Errorf("list %q recommends the Enterprise build", list)
 	}
 }
 
@@ -148,9 +148,9 @@ func TestBdClosestPinned(t *testing.T) {
 		{"1.2.0", newest.PinnedVersion()},
 		{"", newest.PinnedVersion()},
 		{"1.x", newest.PinnedVersion()},
-		// The pinned Enterprise inventory reports 1.3.0, and gc pins no OSS
-		// 1.3.0; a later Enterprise build reporting 1.3.4 gets OSS 1.3.4.
-		{"1.3.0", "1.3.0 Enterprise"},
+		// The pinned Enterprise inventory also reports 1.3.0; an OSS 1.3.0
+		// still gets the newest OSS pin of its series.
+		{"1.3.0", "1.3.4"},
 		{"1.3.4", "1.3.4"},
 	} {
 		if got := bdPinnedBuildLabel(bdClosestPinned(tc.version)); got != tc.want {
@@ -364,4 +364,71 @@ func TestInitSplitHoldNamesPinnedVersions(t *testing.T) {
 		}
 	}
 	assertNamesNoInventoryID(t, "notice", notice)
+}
+
+// TestBdOSS130GetsAnOSSPin: an OSS bd reporting 1.3.0 (the
+// version the pinned Enterprise inventory reports) is compared with, and
+// told to install, an OSS pin in the refusal, doctor and init messages;
+// none of them names the Enterprise build.
+func TestBdOSS130GetsAnOSSPin(t *testing.T) {
+	enterprise := bdflags.InventoryByName("bd-1.3.0-enterprise-77612097cec0")
+	if enterprise == nil || enterprise.PinnedVersion() != "1.3.0" {
+		t.Fatal("the pinned Enterprise inventory no longer reports 1.3.0; this test needs a coinciding version")
+	}
+	oss := bdflags.InventoryByName("bd-1.3.2")
+	tree := withoutFlag(oss.HelpTree(), "update", "--claim")
+
+	// gc bd's refusal.
+	f := newTrustFixture(t, tree)
+	writeFakeBdVersion(t, f.bin, "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)")
+	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil || v.Inventory != "" || v.Version != "1.3.0" || v.Closest == enterprise.Name {
+		t.Fatalf("verdict = %+v, %v; want a refusal against an OSS pin", v, err)
+	}
+	refusal := bdUninventoriedRefusal(newBdUninventoriedError(f.bin, v))
+	if !strings.Contains(refusal, "Install bd 1.3.4,") || strings.Contains(refusal, "Enterprise") {
+		t.Errorf("refusal for OSS 1.3.0 = %s; want install bd 1.3.4 and no Enterprise build", refusal)
+	}
+
+	// A build-info failure on the Enterprise tree is not answered with the
+	// Enterprise build either.
+	bi := bdBuildInfoRefusal(f.city, f.bin, v.SHA256, enterprise, errors.New("built with pflag v9"))
+	if bi.Closest == enterprise.Name || strings.Contains(bdUninventoriedRefusal(newBdUninventoriedError(f.bin, bi)), "Enterprise") {
+		t.Errorf("build-info refusal names the Enterprise build: %+v", bi)
+	}
+
+	// gc doctor.
+	c := newBdParityCity(t, bdParityOpts{storage: bdSQLRefusalSplitStorage})
+	pinBdBuildInfoForTest(t)
+	cfg, err := loadBdPassthroughConfig(c.city, os.Stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(c.bin, "bd")
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help"), filepath.Join(c.scratch, "log"), tree)
+	writeFakeBdVersion(t, bin, "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)")
+	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
+	if r.Status != doctor.StatusError || !strings.Contains(r.Details[0], "differences from bd 1.3.4:") {
+		t.Errorf("doctor = %+v; want differences from OSS 1.3.4", r)
+	}
+	for _, d := range append(r.Details, r.FixHint) {
+		if strings.Contains(d, "Enterprise") {
+			t.Errorf("doctor names the Enterprise build: %q", d)
+		}
+	}
+
+	// gc init.
+	for _, judged := range []string{"", oss.Name} {
+		t.Run("init judged "+judged, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "bd")
+			t.Setenv("GC_SESSION", "")
+			initStorageFakeBD(t)
+			stubInitBDVersion(t, "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)")
+			stubInitSplitBDJudge(t, judged, nil)
+			notice := splitBDFloorHold().notice()
+			if notice == "" || strings.Contains(notice, "Enterprise") {
+				t.Errorf("init notice for OSS 1.3.0 = %q; want a hold naming no Enterprise build", notice)
+			}
+		})
+	}
 }

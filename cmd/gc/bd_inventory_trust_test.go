@@ -169,9 +169,9 @@ func TestBdTrustMatchesTheCommandTreeNotTheVersion(t *testing.T) {
 
 	// The binary changes (OSS main's kind of drift): the cache key misses and
 	// the new tree is refused.
-	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help2"), logPath, withoutFlag(enterprise.HelpTree(), "update", "--claim"))
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help2"), logPath, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "update", "--claim"))
 	bumpMtime(t, bin)
-	stubBdVerdictVersion(t, enterprise.PinnedVersion())
+	stubBdVerdictVersion(t, "1.3.2")
 	v, err = resolveScopeBdInventory(c.city, target)
 	if err != nil || v.Inventory != "" || v.Source != "walk" || len(v.Diffs) == 0 {
 		t.Fatalf("changed binary verdict = %+v, %v; want a refusal by walk", v, err)
@@ -509,8 +509,8 @@ func TestBdVouchCommand(t *testing.T) {
 	logPath := filepath.Join(c.scratch, "walk.log")
 	target := bdCityScopeTarget(c.city, cfg)
 
-	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), logPath, withoutFlag(enterprise.HelpTree(), "close", "--reason"))
-	stubBdVerdictVersion(t, enterprise.PinnedVersion())
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), logPath, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "close", "--reason"))
+	stubBdVerdictVersion(t, "1.3.2")
 	check := newBdInventoryCheck(c.city, cfg)
 	if check.CanFix() {
 		t.Fatal("the check must not offer a fix: vouching is the explicit gc storage vouch-bd")
