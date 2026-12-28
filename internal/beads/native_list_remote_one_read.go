@@ -32,7 +32,10 @@ import (
 // So on such a store the raw-open request is sent with
 // nativeListRemoteOneReadLimit: one gateway request and one open-set read.
 // A server that does not advertise the capability answers the bounded request
-// with the same walk as before, so it costs what today's request costs.
+// with the same walk as before, so it costs what today's request costs. Above
+// 4,000 open rows such a walk returns a full page, which counts as an
+// overflow, so the store walks twice (the bounded walk, then the unlimited
+// one) once per cool-down, and once per read in between.
 //
 // SAME ROWS, SAME ORDER. Both client legs end in the same sortListRows over
 // the rows they fetched, and the comparator is a total order (priority,
@@ -82,7 +85,12 @@ import (
 //
 // Two more failures start nothing. A dial failure (a
 // *net.OpError whose Op is "dial") sent nothing and says nothing about the
-// response's size; it stays retryable, as before. An attempt that ends because
+// response's size; it stays retryable, as before, and is the one failure of a
+// bounded request gc's read retry may re-send. Only Op "dial" is excluded: a
+// reset mid-body (Op "read", "connection reset by peer") is the response
+// failing and starts the cool-down. A TLS handshake failure also sent nothing
+// but is not a dial error, so it starts the cool-down; that only costs
+// walking for the window, which is always correct. An attempt that ends because
 // its own context expired or was canceled (the read budget, the caller) says
 // nothing about the request either.
 //

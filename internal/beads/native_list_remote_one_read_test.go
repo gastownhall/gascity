@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -743,6 +744,7 @@ func TestNativeDoltStoreListRemoteOneReadCoolsDownAfterAFailureThatIsNotARefusal
 	for name, failure := range map[string]error{
 		"transport error":     &url.Error{Op: "Get", URL: "https://beads.example.test/v0/beads/issues", Err: errors.New("connection reset by peer")},
 		"body cut mid-stream": fmt.Errorf("listIssues: reading response body: %w", io.ErrUnexpectedEOF),
+		"mid-body tcp reset":  fmt.Errorf("listIssues: reading response body: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}),
 		"client size refusal": errors.New("listIssues: response body exceeds 33554432 bytes"),
 		"timeout":             fmt.Errorf("listIssues: %w", context.DeadlineExceeded),
 	} {
@@ -754,8 +756,8 @@ func TestNativeDoltStoreListRemoteOneReadCoolsDownAfterAFailureThatIsNotARefusal
 			if err == nil {
 				t.Fatal("a failed bounded read returned no error")
 			}
-			if !errors.Is(err, failure) && err.Error() != failure.Error() {
-				t.Fatalf("List error = %v, want the request's own failure %v", err, failure)
+			if !errors.Is(err, failure) || err.Error() != failure.Error() {
+				t.Fatalf("List error = %q, want the request's own failure %q, unchanged in text and chain", err, failure)
 			}
 			// Exactly one send: no walk in the call, and no re-send by gc's
 			// read retry (the beads client makes its own; this reader is

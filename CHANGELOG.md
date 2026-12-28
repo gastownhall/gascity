@@ -1573,9 +1573,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows and their order are unchanged. The bound keeps one response well under
   the 32 MiB response cap. A store with more than 4,000 open beads is read in
   pages as before, and for the next 10 minutes reads in pages without asking
-  for the large page first. A large-page read that fails is not retried by gc
-  and is not followed by a paged read in the same pass: the read fails, and
-  the controller backs off from it like any failed demand read. If the
+  for the large page first. A large-page read that fails is not followed by a
+  paged read in the same pass, and gc does not retry it unless it failed to
+  connect at all: the read fails, and the controller backs off from it like
+  any failed demand read. If the
   failure was the request's own (a dropped connection, a response cut off, a
   timeout) or the server refused the request's shape (400, 422, 501), the
   store reads in pages for the next 10 minutes; a 429 or other 5xx, a failure
