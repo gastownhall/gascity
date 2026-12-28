@@ -1230,11 +1230,18 @@ func TestHandleSessionListIncludesKeyedCodexTelemetryWithoutPerSessionGets(t *te
 	cachedInputTokens := []int{5_840, 29_200}
 	now := time.Now()
 	for i := range wants {
+		launchDir := workDir
+		if i == 1 {
+			launchDir = filepath.Join(t.TempDir(), "release")
+			if err := os.Symlink(workDir, launchDir); err != nil {
+				t.Fatal(err)
+			}
+		}
 		info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
 			Template: "myrig/worker",
 			Title:    fmt.Sprintf("Codex Chat %d", i+1),
 			Command:  "codex",
-			WorkDir:  workDir,
+			WorkDir:  launchDir,
 			// The concrete configured name need not contain "codex"; the
 			// persisted provider_kind is the canonical transcript family.
 			Provider: "remote-openai",
@@ -1253,7 +1260,14 @@ func TestHandleSessionListIncludesKeyedCodexTelemetryWithoutPerSessionGets(t *te
 			t.Fatalf("PersistSessionKey(%s): %v", info.ID, err)
 		}
 		wants[i].info = info
-		writeCanonicalCodexTelemetryRollout(t, searchBase, now, wants[i].sessionKey, workDir, wants[i].model, inputTokens[i], cachedInputTokens[i])
+		recorded, err := filepath.EvalSymlinks(launchDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			recorded = workDir
+		}
+		writeCanonicalCodexTelemetryRollout(t, searchBase, now, wants[i].sessionKey, recorded, wants[i].model, inputTokens[i], cachedInputTokens[i])
 	}
 
 	// Wrap only after all session setup so any Get call below belongs to the
