@@ -19,7 +19,7 @@ func TestIsBdIDSelector(t *testing.T) {
 	for _, id := range []string{
 		"rig/agent.name", "a/b", "/x/y", "//work/x", "issues/team-a/bd-42",
 		"x@y", "bd-a3f8e9@3", "bd-a3f8e9@current",
-		"--remote=evil", "-Revil", "-R=evil", "-bd-42", "--remote=evil-1",
+		"--remote=x", "-Rx", "-R=x", "-bd-42", "--remote=x-1",
 	} {
 		if IsBdIDSelector(id) {
 			t.Errorf("IsBdIDSelector(%q) = true, want false", id)
@@ -71,7 +71,7 @@ func TestSetMetadataBatchAllRefusesANonIDWithoutBd(t *testing.T) {
 		t.Errorf("unexpected bd %s", strings.Join(args, " "))
 		return nil, errors.New("unexpected")
 	})
-	for _, id := range []string{"a/b", "x@y", "-Revil"} {
+	for _, id := range []string{"a/b", "x@y", "-Rx"} {
 		if err := s.setMetadataBatchAll([]string{"tst-1", id}, map[string]string{"k": "v"}); !errors.Is(err, ErrNotBeadID) {
 			t.Errorf("setMetadataBatchAll([tst-1 %q]) = %v, want ErrNotBeadID", id, err)
 		}

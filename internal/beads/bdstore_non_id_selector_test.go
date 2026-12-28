@@ -18,9 +18,9 @@ import (
 // included) and a revision-shaped one (it reads "@" as a revision pin).
 var pathOrPinnedSelectors = []string{"rig/agent.name", "a/b", "/x/y", "//work/x", "//x", "x@y"}
 
-// flagShapedSelectors start with "-", which bd reads as a flag where no "--"
-// precedes it: "--remote=evil" and "-Revil" reach bd as its --remote flag.
-var flagShapedSelectors = []string{"--remote=evil", "-Revil", "-R=evil"}
+// flagShapedSelectors start with "-": a dash-led id not preceded by "--"
+// reaches bd as a flag, not as an id.
+var flagShapedSelectors = []string{"--remote=x", "-Rx", "-R=x"}
 
 // nonIDSelectors is every string BdStore never addresses as a bead id.
 var nonIDSelectors = append(slices.Clone(pathOrPinnedSelectors), flagShapedSelectors...)

@@ -2295,7 +2295,7 @@ func TestDeleteWorkflowMatchesUsesCascadeWithoutPreClose(t *testing.T) {
 // '/' or '@', or starting with '-', which bd reads as a flag) is refused before
 // bd runs: no delete argv carries it, and nothing is deleted.
 func TestDeleteWorkflowMatchesRefusesNonBeadIDsWithoutRunningBd(t *testing.T) {
-	for _, id := range []string{"rig/agent.name", "a/b", "/x/y", "x@y", "--remote=evil", "-Revil", "-R=evil"} {
+	for _, id := range []string{"rig/agent.name", "a/b", "/x/y", "x@y", "--remote=x", "-Rx", "-R=x"} {
 		t.Run(id, func(t *testing.T) {
 			ran := 0
 			deleted, err := deleteWorkflowMatches([]workflowStoreMatch{{

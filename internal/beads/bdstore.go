@@ -1600,10 +1600,9 @@ var ErrNotBeadID = errors.New("not a bead id")
 //     never as a bd ID, and refuses it on a workspace not connected over BDP.
 //     It reads "ID@REV" as a revision pin and refuses a pinned read of a bd
 //     ID. bd 1.4 answered "not found" for a name of either shape.
-//   - Where no "--" precedes it, bd reads an id starting with '-' as a flag:
-//     "--remote=evil-1" reaches bd as its --remote flag. BdStore puts "--"
-//     before its ids (withBdIDs), but an id it answered for would travel on
-//     to argv it does not build.
+//   - A dash-led id not preceded by "--" reaches bd as a flag, not as an
+//     id. BdStore puts "--" before its ids (withBdIDs), but an id it
+//     answered for would travel on to argv it does not build.
 //
 // The strings gc does ask about in these shapes are names: rig-qualified
 // session names and aliases ("rig/agent.name"). So such a string never

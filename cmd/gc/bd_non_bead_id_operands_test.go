@@ -9,7 +9,7 @@ import (
 // nonBeadIDOperands are id-valued arguments the store layer never hands bd as
 // a bead id: bd 1.5 reads "//work/x" and "//x" as BDP path ids, "x@y" as a
 // revision pin, and an argument starting with '-' as a flag.
-var nonBeadIDOperands = []string{"//work/x", "//x", "x@y", "--remote=evil", "-Revil", "-R=evil"}
+var nonBeadIDOperands = []string{"//work/x", "//x", "x@y", "--remote=x", "-Rx", "-R=x"}
 
 // storeReadsOf returns the lines of a bd call log the store layer issued as
 // reads by id (bd show and bd dep list), the reads gc's guards make through

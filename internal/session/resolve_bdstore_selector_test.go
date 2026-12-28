@@ -124,7 +124,7 @@ func TestResolveSessionIDByExactIDOverBdStoreNonIDSelector(t *testing.T) {
 	for _, bd15 := range []bool{false, true} {
 		mimic := &selectorMimicBd{fake: beadstest.NewFakeBd(), bd15: bd15}
 		store := beads.NewBdStore("/fake-bd", mimic.run)
-		for _, selector := range []string{"rig/agent.name", "a/b", "x@y", "--remote=evil", "-Revil"} {
+		for _, selector := range []string{"rig/agent.name", "a/b", "x@y", "--remote=x", "-Rx"} {
 			_, err := session.ResolveSessionIDByExactID(beadstest.Sessions(store), selector)
 			if !errors.Is(err, session.ErrSessionNotFound) {
 				t.Fatalf("bd15=%v: ResolveSessionIDByExactID(%q) = %v, want ErrSessionNotFound", bd15, selector, err)
