@@ -34,12 +34,12 @@ import (
 //     forwarding parent and on every pinned alias probe; no duplicate word in
 //     the listing of a required path; I2. A command outside that scope may
 //     answer as anything: gc refuses it, and refuses help for it.
-//   - Forwarding-parent words (CheckParentWords): a forwarding parent lists
-//     only pinned children, and each pinned child lists exactly its pinned
-//     aliases. gc forwards `bd P <word> ...`, so a new word there could take
-//     over an argument. New commands and aliases anywhere else are allowed:
-//     an argv naming one resolves, in the pinned tree, to a command gc does
-//     not forward.
+//   - Forwarded-path words (CheckParentWords): a path gc bd forwards lists
+//     only pinned children (none, for a command the pin gives none), and each
+//     pinned child lists exactly its pinned aliases. gc forwards `bd P <word>
+//     ...`, so a new word there could take over an argument. New commands and
+//     aliases anywhere else are allowed: an argv naming one resolves, in the
+//     pinned tree, to a command gc does not forward.
 //   - Pinned flags (CheckPinnedFlags): on every path in R, every pinned
 //     visible flag is in the same block (local or inherited) with the same
 //     head and the same default, read by the pinned flag's type. Usage prose
@@ -67,8 +67,8 @@ type SubsetRule string
 const (
 	// RuleIdentity: an identity check on the subset's scope.
 	RuleIdentity SubsetRule = "identity"
-	// RuleParentWords: a forwarding parent's listing, or a pinned child's
-	// aliases, differ from the pin. The whole forwarding parent is affected.
+	// RuleParentWords: the listing of a path gc bd forwards, or a pinned
+	// child's aliases, differ from the pin. The whole path is affected.
 	RuleParentWords SubsetRule = "parent-words"
 	// RulePinnedFlags: a pinned visible flag of a required path is missing
 	// from its block or renders another head or default, or the block
@@ -108,6 +108,10 @@ type SubsetFailure struct {
 	// can tell the root's runnable state (IdentityRoot) from the rest
 	// without reading Detail.
 	Kind IdentityKind `json:"kind,omitempty"`
+	// Change is, for a pinned-flags or flag-reuse failure, what changed
+	// (FlagChange: head, default, removed, deprecated, ambiguous,
+	// shorthand-reuse, unreadable), so a reader need not parse Detail.
+	Change FlagChange `json:"change,omitempty"`
 	// Word is, for a duplicate (IdentityDuplicate), the word listed twice
 	// under Path's parent: the pinned path it names there is
 	// pinnedWordPath(parent, Word), even when Path is a new command.
@@ -126,6 +130,30 @@ func (f SubsetFailure) String() string {
 	}
 	return helpPathLabel(f.Path) + ": " + f.Detail
 }
+
+// FlagChange names what a pinned-flags or flag-reuse failure found.
+type FlagChange string
+
+// The flag changes.
+const (
+	// FlagChangeHead: the shorthand, value name or no-value default differs.
+	FlagChangeHead FlagChange = "head"
+	// FlagChangeDefault: the default, read by the flag's type, differs.
+	FlagChangeDefault FlagChange = "default"
+	// FlagChangeRemoved: a pinned visible flag is missing from its block
+	// (removed, moved to the other block, shadowed, or deprecated, which
+	// hides it).
+	FlagChangeRemoved FlagChange = "removed"
+	// FlagChangeDeprecated: the flag renders a new deprecation suffix.
+	FlagChangeDeprecated FlagChange = "deprecated"
+	// FlagChangeAmbiguous: the rendering cannot say what the default is.
+	FlagChangeAmbiguous FlagChange = "ambiguous"
+	// FlagChangeShorthandReuse: a flag reuses a pinned flag's shorthand.
+	FlagChangeShorthandReuse FlagChange = "shorthand-reuse"
+	// FlagChangeUnreadable: gc cannot read the flag block, or the flag's
+	// rendering.
+	FlagChangeUnreadable FlagChange = "unreadable"
+)
 
 // SubsetInput is what the pinned-subset rule judges: a walked live tree
 // against one pinned inventory, for the paths gc bd forwards.
@@ -146,8 +174,11 @@ type SubsetInput struct {
 // subsetSets are the rule's sets for one input.
 type subsetSets struct {
 	required, parents []string
-	inR               map[string]bool
-	routeNodes        []string
+	// forwarded are the allowlisted paths the inventory has: gc bd forwards
+	// `bd P <word> ...` for each.
+	forwarded  []string
+	inR        map[string]bool
+	routeNodes []string
 }
 
 func (in SubsetInput) sets() subsetSets {
@@ -162,6 +193,7 @@ func (in SubsetInput) sets() subsetSets {
 		if in.Inv.Command(a) == nil || a == "" {
 			continue
 		}
+		s.forwarded = append(s.forwarded, a)
 		for cur := a; cur != ""; {
 			cur, _ = splitParent(cur)
 			nodes[cur] = true
@@ -171,6 +203,8 @@ func (in SubsetInput) sets() subsetSets {
 		s.routeNodes = append(s.routeNodes, p)
 	}
 	sort.Strings(s.routeNodes)
+	sort.Strings(s.forwarded)
+	s.forwarded = slices.Compact(s.forwarded)
 	return s
 }
 
@@ -259,7 +293,7 @@ func SubsetIdentityFailures(in SubsetInput, id IdentityResult) []SubsetFailure {
 	for _, f := range id.Failures {
 		keep := false
 		switch f.Kind {
-		case IdentityUsage, IdentityUnproven:
+		case IdentityUsage, IdentityUnproven, IdentityShape:
 			keep = scope[f.Path]
 		case IdentityDuplicate:
 			parent, _ := splitParent(f.Path)
@@ -291,25 +325,35 @@ func (inv *Inventory) pinnedWordPath(parent, word string) string {
 	return ""
 }
 
-// CheckParentWords checks every forwarding parent P: its listing names only
-// pinned children (hidden ones included), and each pinned child lists
-// exactly its pinned aliases. A child whose help gc did not read (one bd
-// does not parse flags for, which lists no aliases) fails: its aliases are
-// unseen.
+// CheckParentWords checks every path P gc bd forwards: gc forwards `bd P
+// <word> ...`, so P's listing names only pinned children (hidden ones
+// included), none at all for a command with no pinned children, and each
+// pinned child lists exactly its pinned aliases. A child whose help gc did
+// not read (one bd does not parse flags for, which lists no aliases) fails:
+// its aliases are unseen. A new command's own aliases are never seen (new
+// commands are never walked), so only an unchanged listing proves that no
+// word of an argv gc forwards to P names another command.
 func CheckParentWords(in SubsetInput) []SubsetFailure {
 	var out []SubsetFailure
-	for _, p := range in.sets().parents {
+	for _, p := range in.sets().forwarded {
+		if in.Inv.Command(p).DisableFlagParsing {
+			continue // bd does not parse its flags: gc refuses it (and the identity check its children)
+		}
 		fail := func(unseen bool, format string, a ...any) {
 			out = append(out, SubsetFailure{Rule: RuleParentWords, Path: p, Detail: fmt.Sprintf(format, a...), unseen: unseen})
 		}
 		v, ok := in.view(p)
 		if !ok {
-			fail(true, "gc read no help for this forwarding parent, so its words are unseen")
+			fail(true, "gc read no help for this command, so the words under it are unseen")
 			continue
 		}
 		pinned := in.Inv.Subcommands(p)
 		for _, sub := range v.Subcommands {
-			if !slices.Contains(pinned, sub) {
+			switch {
+			case slices.Contains(pinned, sub):
+			case len(pinned) == 0:
+				fail(false, "adds subcommand %q under a command gc bd forwards, which the pinned build gives none", sub)
+			default:
 				fail(false, "adds subcommand %q under a command whose subcommands gc bd forwards", sub)
 			}
 		}
@@ -362,7 +406,7 @@ func (inv *Inventory) inventoryFlagOf(path, long string) (InventoryFlag, bool) {
 // CheckPinnedFlags checks every path in R gc read help for: block by block
 // (local against local, inherited against inherited), every pinned visible
 // flag is present with the same head and the same default, read by its
-// pinned type (entriesAgree). A block gc cannot parse fails whole.
+// pinned type (flagChange). A block gc cannot parse fails whole.
 func CheckPinnedFlags(in SubsetInput) []SubsetFailure {
 	var out []SubsetFailure
 	full := in.Inv.fullHelpTree()
@@ -377,8 +421,8 @@ func CheckPinnedFlags(in SubsetInput) []SubsetFailure {
 			continue
 		}
 		for _, b := range blocksOf(pv, lv) {
-			fail := func(flag, format string, a ...any) {
-				out = append(out, SubsetFailure{Rule: RulePinnedFlags, Path: p, Flag: flag, Block: b.name, Detail: fmt.Sprintf(format, a...)})
+			fail := func(flag string, change FlagChange, format string, a ...any) {
+				out = append(out, SubsetFailure{Rule: RulePinnedFlags, Path: p, Flag: flag, Block: b.name, Change: change, Detail: fmt.Sprintf(format, a...)})
 			}
 			// Named as DiffHelpTrees names them: a local flag bare, an
 			// inherited one "global".
@@ -390,10 +434,10 @@ func CheckPinnedFlags(in SubsetInput) []SubsetFailure {
 			le, lerr := ParseFlagEntries(b.live)
 			switch {
 			case perr != nil:
-				fail("", "gc cannot read the pinned %sflag block", kind)
+				fail("", FlagChangeUnreadable, "gc cannot read the pinned %sflag block", kind)
 				continue
 			case lerr != nil:
-				fail("", "gc cannot read the binary's %sflag block", kind)
+				fail("", FlagChangeUnreadable, "gc cannot read the binary's %sflag block", kind)
 				continue
 			}
 			live := map[string]FlagEntry{}
@@ -404,12 +448,12 @@ func CheckPinnedFlags(in SubsetInput) []SubsetFailure {
 				flag := "--" + pinned.Long
 				l, ok := live[pinned.Long]
 				if !ok {
-					fail(flag, "%s%s is missing (removed, moved to the other block, shadowed, or deprecated, which hides it)", kind, oneLine(flag))
+					fail(flag, FlagChangeRemoved, "%s%s is missing (removed, moved to the other block, shadowed, or deprecated, which hides it)", kind, oneLine(flag))
 					continue
 				}
 				f, _ := in.Inv.inventoryFlagOf(p, pinned.Long)
-				if problem := entriesAgree(pinned, l, f, true); problem != "" {
-					fail(flag, "%s%s %s", kind, oneLine(flag), problem)
+				if change, problem := flagChange(pinned, l, f, true); problem != "" {
+					fail(flag, change, "%s%s %s", kind, oneLine(flag), problem)
 				}
 			}
 		}
@@ -417,35 +461,35 @@ func CheckPinnedFlags(in SubsetInput) []SubsetFailure {
 	return out
 }
 
-// entriesAgree compares a pinned entry with a live one for the pinned flag
+// flagChange compares a pinned entry with a live one for the pinned flag
 // f: the head, then the default read by f's type (FlagDefault), then a new
-// deprecation. It returns "" when they agree, else what differs. With
-// strictPinned, a pinned bool whose rendering disagrees with its inventory
+// deprecation. It returns what changed and what differs, "" and "" when
+// they agree. With strictPinned, a pinned bool whose rendering disagrees with its inventory
 // default, or whose usage itself ends in " (default true)", is ambiguous.
-func entriesAgree(pinned, live FlagEntry, f InventoryFlag, strictPinned bool) string {
+func flagChange(pinned, live FlagEntry, f InventoryFlag, strictPinned bool) (FlagChange, string) {
 	if pinned.Head != live.Head {
-		return fmt.Sprintf("shorthand or value changed: %q → %q", pinned.Head, live.Head)
+		return FlagChangeHead, fmt.Sprintf("shorthand or value changed: %q → %q", pinned.Head, live.Head)
 	}
 	pd, pamb, perr := FlagDefault(pinned.Text, f.Type)
 	ld, lamb, lerr := FlagDefault(live.Text, f.Type)
 	switch {
 	case perr != nil || pamb:
-		return "has a pinned rendering whose default gc cannot read"
+		return FlagChangeUnreadable, "has a pinned rendering whose default gc cannot read"
 	case lerr != nil:
-		return "has a deprecation suffix gc cannot read"
+		return FlagChangeUnreadable, "has a deprecation suffix gc cannot read"
 	case lamb:
-		return fmt.Sprintf("renders a default gc cannot read (%s): its usage ends in a default-like suffix", oneLine(lastDefaultText(live.Text)))
+		return FlagChangeAmbiguous, fmt.Sprintf("renders a default gc cannot read (%s): its usage ends in a default-like suffix", oneLine(lastDefaultText(live.Text)))
 	case strictPinned && f.Type == "bool" && pd != boolDefault(f.Default):
-		return "has a pinned rendering that disagrees with its pinned default, so a change cannot be seen"
+		return FlagChangeAmbiguous, "has a pinned rendering that disagrees with its pinned default, so a change cannot be seen"
 	case pd != ld:
-		return fmt.Sprintf("default %s → %s", defaultLabel(pd), defaultLabel(ld))
+		return FlagChangeDefault, fmt.Sprintf("default %s → %s", defaultLabel(pd), defaultLabel(ld))
 	}
 	if _, dep, _ := splitDeprecation(live.Text); dep != "" {
 		if _, pdep, _ := splitDeprecation(pinned.Text); pdep == "" {
-			return "is now deprecated: " + oneLine(dep)
+			return FlagChangeDeprecated, "is now deprecated: " + oneLine(dep)
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func boolDefault(d string) string {
@@ -691,8 +735,8 @@ func CheckFlagReuse(in SubsetInput) []SubsetFailure {
 				continue // CheckPinnedFlags fails the block
 			}
 			for _, e := range entries {
-				fail := func(flag, format string, a ...any) {
-					out = append(out, SubsetFailure{Rule: RuleFlagReuse, Path: p, Flag: flag, Block: b.name, Detail: fmt.Sprintf(format, a...)})
+				fail := func(flag string, change FlagChange, format string, a ...any) {
+					out = append(out, SubsetFailure{Rule: RuleFlagReuse, Path: p, Flag: flag, Block: b.name, Change: change, Detail: fmt.Sprintf(format, a...)})
 				}
 				if pf, ok := byLong[e.Long]; ok {
 					if !pf.Hidden {
@@ -700,16 +744,16 @@ func CheckFlagReuse(in SubsetInput) []SubsetFailure {
 					}
 					want, err := unhiddenEntry(pf)
 					if err != nil {
-						fail("--"+e.Long, "--%s reuses a pinned hidden flag gc cannot render", oneLine(e.Long))
+						fail("--"+e.Long, FlagChangeUnreadable, "--%s reuses a pinned hidden flag gc cannot render", oneLine(e.Long))
 						continue
 					}
-					if problem := entriesAgree(want, e, pf, false); problem != "" {
-						fail("--"+e.Long, "--%s, a pinned hidden flag now shown, %s", oneLine(e.Long), problem)
+					if change, problem := flagChange(want, e, pf, false); problem != "" {
+						fail("--"+e.Long, change, "--%s, a pinned hidden flag now shown, %s", oneLine(e.Long), problem)
 					}
 					continue
 				}
 				if pf, ok := byShort[e.Shorthand]; ok && e.Shorthand != "" {
-					fail("-"+e.Shorthand, "new flag --%s reuses -%s, the shorthand of pinned --%s", oneLine(e.Long), oneLine(e.Shorthand), oneLine(pf.Name))
+					fail("-"+e.Shorthand, FlagChangeShorthandReuse, "new flag --%s reuses -%s, the shorthand of pinned --%s", oneLine(e.Long), oneLine(e.Shorthand), oneLine(pf.Name))
 				}
 			}
 		}
@@ -733,13 +777,91 @@ var tripwireWords = []string{
 // hash covers.
 func TripwireWords() []string { return slices.Clone(tripwireWords) }
 
-// TripwireMatch returns the first word of words that is a whole word of
-// name, split on '-' and '_' (case-insensitive), or "": "remote-url" trips
-// on remote, while "report", "direction" and "ghost" trip on nothing.
+// tripwirePrefixWords and tripwireSuffixWords are the words the tripwire
+// also finds at the start or the end of a longer token, where that rarely
+// names anything else: "hostname", "dbpath", "remoteurl"; "baseurl",
+// "localhost", "workdir". A word is left out where common words start or
+// end with it: port (export, import, report, support, transport), repo and
+// dir as prefixes (report, direction, dirty), path as a prefix
+// (pathfinder), store as a suffix (restore), org (organize, reorg), uri,
+// team (steam), origin (original), global, shared.
+var (
+	tripwirePrefixWords = []string{
+		"remote", "server", "url", "host", "socket", "db", "database", "dsn", "backend",
+		"profile", "connect", "login", "account", "token", "service", "workspace", "store",
+		"endpoint", "addr", "peer", "upstream", "namespace", "tenant", "proxy", "bdp",
+		"federation", "mirror",
+	}
+	tripwireSuffixWords = []string{
+		"remote", "server", "url", "host", "socket", "db", "database", "dsn", "backend",
+		"repo", "path", "dir", "profile", "connect", "login", "account", "token", "service",
+		"workspace", "endpoint", "addr", "address", "peer", "upstream", "namespace", "tenant",
+		"proxy", "bdp", "federation", "mirror",
+	}
+)
+
+// tripwireTokens splits a name into lower-case tokens: at '-', '_', '.',
+// '/' and other non-alphanumerics, and at a camelCase boundary (a lower
+// case letter or digit followed by an upper case one, or an upper case run
+// followed by an upper and a lower case letter): "remoteURL" is remote and
+// url, "dbPath" db and path, "x.server" x and server.
+func tripwireTokens(name string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	rs := []rune(name)
+	for i, r := range rs {
+		isUpper := r >= 'A' && r <= 'Z'
+		isLower := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		if !isUpper && !isLower && !isDigit {
+			flush()
+			continue
+		}
+		if isUpper && len(cur) > 0 {
+			prev := cur[len(cur)-1]
+			prevUpper := prev >= 'A' && prev <= 'Z'
+			nextLower := i+1 < len(rs) && rs[i+1] >= 'a' && rs[i+1] <= 'z'
+			if !prevUpper || nextLower {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return out
+}
+
+// TripwireMatch returns the word of words that name holds, or "". name is
+// split into tokens (tripwireTokens: at separators and camelCase
+// boundaries, case-insensitive), and a token matches a word when it is the
+// word, the word with a plural "s" or "es" ("hosts", "addresses"), or, for
+// a word listed in tripwirePrefixWords or tripwireSuffixWords, a longer
+// token that starts or ends with it, the rest at least two letters long
+// ("hostname", "baseurl"). "remote-url" trips on remote; "report",
+// "direction", "ghost", "dbg" and "pathfinder" trip on nothing.
 func TripwireMatch(name string, words []string) string {
-	for _, part := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool { return r == '-' || r == '_' }) {
-		if slices.Contains(words, part) {
-			return part
+	toks := tripwireTokens(name)
+	for _, tok := range toks {
+		for _, w := range words {
+			if tok == w || tok == w+"s" || tok == w+"es" {
+				return w
+			}
+		}
+	}
+	for _, tok := range toks {
+		for _, w := range words {
+			switch {
+			case len(tok) >= len(w)+2 && strings.HasPrefix(tok, w) && slices.Contains(tripwirePrefixWords, w):
+				return w
+			case len(tok) >= len(w)+2 && strings.HasSuffix(tok, w) && slices.Contains(tripwireSuffixWords, w):
+				return w
+			}
 		}
 	}
 	return ""

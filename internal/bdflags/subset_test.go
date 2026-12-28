@@ -134,12 +134,12 @@ func TestEntriesAgreeRefusesAnAmbiguousPinnedBool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if problem := entriesAgree(e, e, f, true); !strings.Contains(problem, "disagrees with its pinned default") {
-		t.Fatalf("entriesAgree = %q", problem)
+	if _, problem := flagChange(e, e, f, true); !strings.Contains(problem, "disagrees with its pinned default") {
+		t.Fatalf("flagChange = %q", problem)
 	}
 	f.Usage = "Tree view"
 	e, _ = unhiddenEntry(f)
-	if problem := entriesAgree(e, e, f, true); problem != "" {
+	if _, problem := flagChange(e, e, f, true); problem != "" {
 		t.Fatalf("an unambiguous pinned bool: %q", problem)
 	}
 }
@@ -162,6 +162,33 @@ func TestTripwireMatchesWholeWords(t *testing.T) {
 		"--dbg":         "",
 		"--zz-new":      "",
 		"pathfinder":    "",
+		"--remotes":     "remote",
+		"--hosts":       "host",
+		"--servers":     "server",
+		"--urls":        "url",
+		"--tokens":      "token",
+		"--endpoints":   "endpoint",
+		"--addresses":   "address",
+		"--hostname":    "host",
+		"--dbpath":      "db",
+		"--baseurl":     "url",
+		"--localhost":   "host",
+		"--workdir":     "dir",
+		"remoteURL":     "remote",
+		"dbPath":        "db",
+		"x.server":      "server",
+		"HTTPProxy":     "proxy",
+		"orgName":       "org",
+		"--teamID":      "team",
+		"--export":      "",
+		"--import":      "",
+		"--transport":   "",
+		"--support":     "",
+		"--restore":     "",
+		"--organize":    "",
+		"--original":    "",
+		"--directory":   "",
+		"--steam":       "",
 	} {
 		if got := TripwireMatch(name, words); got != want {
 			t.Errorf("TripwireMatch(%q) = %q, want %q", name, got, want)
@@ -431,10 +458,10 @@ func TestEntriesAgreeRefusesANewDeprecation(t *testing.T) {
 		return es[0]
 	}
 	f := InventoryFlag{Name: "limit", Type: "int", Default: "50"}
-	if problem := entriesAgree(render(""), render(""), f, true); problem != "" {
+	if _, problem := flagChange(render(""), render(""), f, true); problem != "" {
 		t.Fatalf("unchanged: %q", problem)
 	}
-	if problem := entriesAgree(render(""), render("use --max"), f, true); !strings.Contains(problem, "is now deprecated: use --max") {
+	if _, problem := flagChange(render(""), render("use --max"), f, true); !strings.Contains(problem, "is now deprecated: use --max") {
 		t.Fatalf("a new deprecation: %q", problem)
 	}
 }
@@ -463,5 +490,100 @@ func TestSubsetIdentityFailuresCarryKindAndWord(t *testing.T) {
 	}
 	if got[2].Kind != IdentityUsage || got[2].Word != "" {
 		t.Errorf("usage failure = %+v", got[2])
+	}
+}
+
+// TestSubsetRefusesANewChildOfAForwardedCommand: gc bd forwards `bd P
+// <word> ...` for every allowlisted P, so a subcommand the pin lacks under
+// one with no pinned children (show) fails as it does under a forwarding
+// parent: bd would run it for the word. A new child of a route node gc
+// does not forward (dep) is still allowed.
+func TestSubsetRefusesANewChildOfAForwardedCommand(t *testing.T) {
+	live := mutatedInventory(t, "bd-1.5.0", func(_ map[string]*InventoryCommand, inv *Inventory) {
+		inv.Commands = append(inv.Commands, InventoryCommand{Path: "show zz", Runnable: true})
+	})
+	fs := subsetOf(InventoryByName("bd-1.5.0"), live)
+	if !hasRule(fs, RuleParentWords, "show", "") {
+		t.Fatalf("no parent-words failure at show:\n%s", failureLines(fs))
+	}
+	live = mutatedInventory(t, "bd-1.5.0", func(_ map[string]*InventoryCommand, inv *Inventory) {
+		inv.Commands = append(inv.Commands, InventoryCommand{Path: "dep zz", Runnable: true})
+	})
+	if fs := subsetOf(InventoryByName("bd-1.5.0"), live); len(fs) != 0 {
+		t.Fatalf("a new child of dep refused:\n%s", failureLines(fs))
+	}
+}
+
+// TestFlagDefaultReadsASliceFromTheEarliestMarker: an element of a slice
+// default may itself hold " (default [".
+func TestFlagDefaultReadsASliceFromTheEarliestMarker(t *testing.T) {
+	if got, amb, err := FlagDefault("Use (default [x (default [z])", "stringSlice"); err != nil || amb || got != "[x (default [z]" {
+		t.Fatalf("FlagDefault = %q, %v, %v", got, amb, err)
+	}
+}
+
+// TestSubsetFlagFailuresCarryChange: every pinned-flags and flag-reuse
+// failure records what changed, so a reader needs no Detail text.
+func TestSubsetFlagFailuresCarryChange(t *testing.T) {
+	boolFlag := func(name, short string) InventoryFlag {
+		return InventoryFlag{Name: name, Shorthand: short, Type: "bool", Default: "false", NoOptDefVal: "true", Usage: "New"}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]*InventoryCommand, *Inventory)
+		rule   SubsetRule
+		path   string
+		flag   string
+		change FlagChange
+	}{
+		{"head", func(c map[string]*InventoryCommand, _ *Inventory) { localFlag(t, c["close"], "reason").Shorthand = "" }, RulePinnedFlags, "close", "--reason", FlagChangeHead},
+		{"default", func(c map[string]*InventoryCommand, _ *Inventory) { localFlag(t, c["list"], "limit").Default = "51" }, RulePinnedFlags, "list", "--limit", FlagChangeDefault},
+		{"removed", func(c map[string]*InventoryCommand, _ *Inventory) {
+			c["show"].Local = slices.DeleteFunc(c["show"].Local, func(f InventoryFlag) bool { return f.Name == "watch" })
+		}, RulePinnedFlags, "show", "--watch", FlagChangeRemoved},
+		{"ambiguous", func(c map[string]*InventoryCommand, _ *Inventory) {
+			localFlag(t, c["list"], "tree").Usage += " (default true)"
+		}, RulePinnedFlags, "list", "--tree", FlagChangeAmbiguous},
+		{"shorthand reuse", func(c map[string]*InventoryCommand, _ *Inventory) {
+			c["close"].Local = slices.DeleteFunc(c["close"].Local, func(f InventoryFlag) bool { return f.Name == "message" })
+			c["close"].Local = append(c["close"].Local, InventoryFlag{Name: "message", Type: "string", Hidden: true}, boolFlag("merge", "m"))
+		}, RuleFlagReuse, "close", "-m", FlagChangeShorthandReuse},
+		{"hidden flag shown with another head", func(c map[string]*InventoryCommand, _ *Inventory) {
+			*localFlag(t, c["close"], "message") = boolFlag("message", "m")
+		}, RuleFlagReuse, "close", "--message", FlagChangeHead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := subsetOf(InventoryByName("bd-1.5.0"), mutatedInventory(t, "bd-1.5.0", tc.mutate))
+			if !slices.ContainsFunc(fs, func(f SubsetFailure) bool {
+				return f.Rule == tc.rule && f.Path == tc.path && f.Flag == tc.flag && f.Change == tc.change
+			}) {
+				t.Fatalf("no %s %s failure with change %q:\n%s", tc.rule, tc.flag, tc.change, failureLines(fs))
+			}
+		})
+	}
+	// A new deprecation, and a block gc cannot read.
+	render := func(deprecated string) FlagEntry {
+		fs := pflag.NewFlagSet("x", pflag.ContinueOnError)
+		fs.Int("limit", 50, "Limit results")
+		fs.Lookup("limit").Deprecated = deprecated
+		es, _ := ParseFlagEntries(normalizeHelpBlock(fs.FlagUsages()))
+		return es[0]
+	}
+	if change, _ := flagChange(render(""), render("use --max"), InventoryFlag{Name: "limit", Type: "int", Default: "50"}, true); change != FlagChangeDeprecated {
+		t.Errorf("a new deprecation: change %q", change)
+	}
+	pinned := InventoryByName("bd-1.5.0")
+	live := HelpTree{}
+	for p, v := range pinned.HelpTree() {
+		live[p] = v
+	}
+	v := live["show"]
+	v.Flags = "stray text before any flag\n" + v.Flags
+	live["show"] = v
+	r := CheckSubsetWalked(SubsetInput{Inv: pinned, Live: live, Allowlisted: testAllowlist, Words: TripwireWords()})
+	if !slices.ContainsFunc(r.Failures, func(f SubsetFailure) bool {
+		return f.Rule == RulePinnedFlags && f.Path == "show" && f.Block == "local" && f.Change == FlagChangeUnreadable
+	}) {
+		t.Errorf("an unreadable block:\n%s", failureLines(r.Failures))
 	}
 }

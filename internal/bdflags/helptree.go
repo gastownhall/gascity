@@ -49,6 +49,11 @@ type HelpView struct {
 	// own name (cobra's NameAndAliases), "" when the help lists no aliases.
 	// Identity evidence too, out of the fingerprint and the comparison.
 	Name string `json:"-"`
+	// Problems are what makes the help unreadable as cobra's (ParseHelp):
+	// a structural section twice or before Usage, or a command-listing line
+	// gc cannot read. CheckIdentity fails a help with any. Out of the
+	// fingerprint and the comparison.
+	Problems []string `json:"-"`
 }
 
 // HelpTree is a bd binary's visible command tree, by command path ("" is
@@ -165,9 +170,20 @@ var helpSectionRE = regexp.MustCompile(`^[A-Za-z][^:]*:$`)
 // helpCommandLineRE matches one command line of a command listing.
 var helpCommandLineRE = regexp.MustCompile(`^  ([A-Za-z0-9_][A-Za-z0-9_-]*)(\s|$)`)
 
+// helpStructuralSections are the sections cobra's help template prints at
+// most once each, after the command's Long text: the ones gc reads the
+// command's identity, flags and children from.
+var helpStructuralSections = map[string]bool{
+	"Usage": true, "Aliases": true, "Flags": true, "Global Flags": true,
+	"Available Commands": true, "Additional Commands": true,
+}
+
 // ParseHelp reads one `bd <path> --help` output into its visible structure.
 // At the root, every section other than the known non-command ones lists
-// commands (bd groups its root commands under titled sections).
+// commands (bd groups its root commands under titled sections); below the
+// root, so does every such section after Usage (cobra prints a command's
+// grouped children under each group's title and the rest under
+// "Additional Commands").
 //
 // A Flags or Global Flags block ends at a blank line only when the next
 // non-blank line is not indented. pflag indents every continuation line of a
@@ -178,19 +194,34 @@ var helpCommandLineRE = regexp.MustCompile(`^  ([A-Za-z0-9_][A-Za-z0-9_-]*)(\s|$
 // in the pinned projection and ParseFlagEntries reads it as a continuation.
 //
 // Every Usage section's lines are kept (HelpView.Usage), each section from
-// its "Usage:" header to the next blank line or header. A command's Long text
-// can hold a "Usage:" header of its own; CheckIdentity requires every
-// section to name the command, so such text can only fail the check.
+// its "Usage:" header to the next blank line or header. A help that is not
+// cobra's shape is recorded in Problems: a structural section (Usage,
+// Aliases, Flags, Global Flags, Available Commands, Additional Commands)
+// twice, or one before Usage (bd prints a command's Long text first, and
+// text there must not be read as the command's structure), or a line of a
+// command listing after Usage that is not a command line.
 func ParseHelp(out string, root bool) HelpView {
 	var v HelpView
 	section := ""
+	seen := map[string]bool{}
+	afterUsage := false
 	var flags, global []string
 	lines := strings.Split(out, "\n")
 	for i, line := range lines {
 		if helpSectionRE.MatchString(line) {
 			section = strings.TrimSuffix(line, ":")
+			if helpStructuralSections[section] {
+				switch {
+				case seen[section]:
+					v.Problems = append(v.Problems, fmt.Sprintf("the %q section appears twice", section))
+				case !afterUsage && section != "Usage":
+					v.Problems = append(v.Problems, fmt.Sprintf("the %q section appears before the Usage section", section))
+				}
+				seen[section] = true
+			}
 			if section == "Usage" {
 				v.Usage = append(v.Usage, []string{})
+				afterUsage = true
 			}
 			continue
 		}
@@ -230,10 +261,14 @@ func ParseHelp(out string, root bool) HelpView {
 			global = append(global, line)
 		case "Examples", "Additional help topics", "":
 		default:
-			if section == "Available Commands" || root {
-				if m := helpCommandLineRE.FindStringSubmatch(line); m != nil {
-					v.Subcommands = append(v.Subcommands, m[1])
-				}
+			listing := root || afterUsage
+			if !listing {
+				continue
+			}
+			if m := helpCommandLineRE.FindStringSubmatch(line); m != nil {
+				v.Subcommands = append(v.Subcommands, m[1])
+			} else if afterUsage {
+				v.Problems = append(v.Problems, fmt.Sprintf("a line of the %q listing is not a command line: %q", section, line))
 			}
 		}
 	}

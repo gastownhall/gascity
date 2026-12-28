@@ -214,6 +214,9 @@ const (
 	IdentityProbe IdentityKind = "probe"
 	// IdentityRoot: the root's runnable state differs from the pin (I2).
 	IdentityRoot IdentityKind = "root"
+	// IdentityShape: a walked path's help is not cobra's shape for the
+	// pinned command (helpShapeFailure), so gc cannot read it (I1).
+	IdentityShape IdentityKind = "shape"
 )
 
 func (f IdentityFailure) String() string { return f.Detail }
@@ -251,6 +254,8 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 		if f, bad := identityFailure(p, p, live[p]); bad {
 			f.Kind = IdentityUsage
 			res.Failures = append(res.Failures, f)
+		} else if detail := inv.helpShapeFailure(p, p, live[p]); detail != "" {
+			fail(IdentityShape, p, "%s", detail)
 		}
 	}
 	for _, p := range paths {
@@ -298,6 +303,8 @@ func CheckIdentity(inv *Inventory, live HelpTree, identity []string, probes []Al
 			if f, bad := identityFailure(pr.Path, pr.Canonical, a.View); bad {
 				f.Kind = IdentityProbe
 				res.Failures = append(res.Failures, f)
+			} else if detail := inv.helpShapeFailure(pr.Path, pr.Canonical, a.View); detail != "" {
+				fail(IdentityProbe, pr.Path, "%s", detail)
 			} else if _, alias := splitParent(pr.Path); pr.Path != pr.Canonical && !slices.Contains(a.View.Aliases, alias) {
 				// The command answering an alias lists that alias.
 				fail(IdentityProbe, pr.Path, "%q answers as %q but its Aliases line does not list %q", pr.Path, usageName(pr.Canonical), alias)
@@ -360,6 +367,56 @@ func identityFailure(spelling, canonical string, view HelpView) (IdentityFailure
 	return IdentityFailure{Path: spelling, Detail: fmt.Sprintf("%q answers as %s, not %q", spelling, got, want)}, true
 }
 
+// helpShapeFailure checks that view, the help printed for spelling, has
+// cobra's shape for the pinned command canonical: no Problems (ParseHelp),
+// one Usage section, every Usage line starting with "bd ", and exactly the
+// lines cobra prints for the pinned command: a use line ("bd <path>" or
+// "bd <path> ...") when it is runnable, and "bd <path> [command]" when it
+// has visible subcommands, nothing else. A Use holding a newline, a usage
+// line naming another command, or a "[command]" line on a pinned leaf all
+// fail. It returns "" when the shape holds or canonical is not a command
+// of inv, else one line saying what differs.
+func (inv *Inventory) helpShapeFailure(spelling, canonical string, view HelpView) string {
+	if len(view.Problems) > 0 {
+		return fmt.Sprintf("%q printed a help gc cannot read as cobra's: %s", spelling, view.Problems[0])
+	}
+	c := inv.Command(canonical)
+	if c == nil {
+		return ""
+	}
+	if len(view.Usage) != 1 {
+		return fmt.Sprintf("%q printed %d Usage sections, not one", spelling, len(view.Usage))
+	}
+	want := usageName(canonical)
+	pinnedView, ok := inv.fullHelpTree()[canonical]
+	wantSubs := ok && len(pinnedView.Subcommands) > 0
+	var uses, subs int
+	for _, l := range view.Usage[0] {
+		switch {
+		case !strings.HasPrefix(l, usageRoot+" ") && l != usageRoot:
+			return fmt.Sprintf("%q printed the usage line %q, which does not start with %q", spelling, l, usageRoot+" ")
+		case l == want+" [command]":
+			subs++
+		case l == want || strings.HasPrefix(l, want+" "):
+			uses++
+		default:
+			return fmt.Sprintf("%q printed the usage line %q, which does not name %q", spelling, l, want)
+		}
+	}
+	wantUses := 0
+	if c.Runnable {
+		wantUses = 1
+	}
+	wantSubLines := 0
+	if wantSubs {
+		wantSubLines = 1
+	}
+	if uses != wantUses || subs != wantSubLines {
+		return fmt.Sprintf("%q printed %q, not the pinned usage shape of %q (runnable %v, subcommands %v)", spelling, view.Usage[0], want, c.Runnable, wantSubs)
+	}
+	return ""
+}
+
 // rootUsageShape reads the root's runnable state from one usage section: a
 // "bd [command]" line means subcommands; any other "bd ..." line is the use
 // line cobra prints only for a runnable command.
@@ -402,10 +459,30 @@ func (inv *Inventory) BuildMirror() (*cobra.Command, map[*cobra.Command]string) 
 	return inv.buildCobraLookup()
 }
 
-// VettedParserSet is the cobra and pflag gc's mirror resolves argv and
-// renders help with (go.mod; TestInventoryProvenanceMatchesGoMod keeps them
-// equal), as "module version". The trust policy hash covers it: a gc built
-// with another set re-judges every binary.
+// vettedParsers are the cobra and pflag gc's mirror resolves argv and
+// renders help with (go.mod; TestInventoryProvenanceMatchesGoMod keeps
+// them equal to go.mod and go.sum), with each module's go.sum h1 checksum.
+var vettedParsers = []VettedParser{
+	{Path: "github.com/spf13/cobra", Version: "v1.10.2", Sum: "h1:DMTTonx5m65Ic0GOoRY2c16WCbHxOOw6xxezuLaBpcU="},
+	{Path: "github.com/spf13/pflag", Version: "v1.0.10", Sum: "h1:4EBh2KAYBwaONj6b2Ye1GiHfwjqyROoF4RwYO+vPwFk="},
+}
+
+// VettedParser is one module of the vetted parser set.
+type VettedParser struct {
+	Path, Version, Sum string
+}
+
+// VettedParsers returns the vetted parser set: the modules a bd binary
+// must be built with, by path, version and checksum.
+func VettedParsers() []VettedParser { return slices.Clone(vettedParsers) }
+
+// VettedParserSet is the vetted parser set as "module version h1:sum"
+// lines. The trust policy hash covers it: a gc built with another set
+// re-judges every binary.
 func VettedParserSet() []string {
-	return []string{"github.com/spf13/cobra v1.10.2", "github.com/spf13/pflag v1.0.10"}
+	out := make([]string, 0, len(vettedParsers))
+	for _, p := range vettedParsers {
+		out = append(out, p.Path+" "+p.Version+" "+p.Sum)
+	}
+	return out
 }

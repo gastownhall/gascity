@@ -257,3 +257,68 @@ func TestIdentityChecksTheAliasesLineName(t *testing.T) {
 		t.Fatal("a nested command's own leaf name failed")
 	}
 }
+
+// TestParseHelpReadsEveryListingAndFlagsItsShape: below the root, every
+// section after Usage other than the known non-listing ones lists commands
+// (a command group's title, "Additional Commands"); a listing line that is
+// not a command line, a structural section twice, and a structural section
+// before Usage are problems.
+func TestParseHelpReadsEveryListingAndFlagsItsShape(t *testing.T) {
+	grouped := "Close issues.\n\nUsage:\n  bd close [id...] [flags]\n  bd close [command]\n\nMore Commands:\n  all         Close all\n\nAdditional Commands:\n  later       Later\n\nFlags:\n  -h, --help   help for close\n"
+	v := ParseHelp(grouped, false)
+	if !slices.Equal(v.Subcommands, []string{"all", "later"}) || len(v.Problems) != 0 {
+		t.Fatalf("grouped listing = %+v", v)
+	}
+	for name, out := range map[string]string{
+		"an unreadable listing line": "Usage:\n  bd close [flags]\n  bd close [command]\n\nAvailable Commands:\n  all.open    Close\n",
+		"Flags in the Long text":     "Close.\n\nFlags:\n  -r, --reason string   Reason\n\nUsage:\n  bd close [flags]\n",
+		"a second Aliases section":   "Usage:\n  bd aa [flags]\n\nAliases:\n  aa, done\n\nExamples:\nAliases:\n  close, done\n",
+		"a second Usage section":     "Usage:\n  bd close [flags]\n\nUsage:\n  bd close [flags]\n",
+		"a second Flags section":     "Usage:\n  bd close [flags]\n\nFlags:\n  -h, --help   help\n\nExamples:\nFlags:\n  -r, --reason string   Reason\n",
+	} {
+		if v := ParseHelp(out, false); len(v.Problems) == 0 {
+			t.Errorf("%s: no problem in %+v", name, v)
+		}
+	}
+	// Every pinned command's own help, as cobra prints it, has none.
+	for _, inv := range Inventories() {
+		run := mirrorHelpRunner(inv)
+		for p := range inv.HelpTree() {
+			out, err := run(strings.Fields(p))
+			if err != nil {
+				t.Fatalf("%s %q: %v", inv.Name, p, err)
+			}
+			if v := ParseHelp(out, p == ""); len(v.Problems) != 0 {
+				t.Errorf("%s %q: %q", inv.Name, p, v.Problems)
+			}
+		}
+	}
+}
+
+// TestHelpShapeFailure: a help answers in the pinned command's shape only
+// with one Usage section whose every line starts with "bd " and holds
+// exactly a use line when the command is runnable and a "[command]" line
+// when it has visible subcommands.
+func TestHelpShapeFailure(t *testing.T) {
+	inv := InventoryByName("bd-1.5.0")
+	view := func(lines ...string) HelpView { return HelpView{Usage: [][]string{lines}} }
+	for name, tc := range map[string]struct {
+		path string
+		v    HelpView
+		ok   bool
+	}{
+		"a leaf":                          {"close", view("bd close [id...] [flags]"), true},
+		"a route node":                    {"mol", view("bd mol [command]"), true},
+		"the root":                        {"", view("bd [flags]", "bd [command]"), true},
+		"a leaf with subcommands":         {"close", view("bd close [id...] [flags]", "bd close [command]"), false},
+		"a Use holding a newline":         {"list", view("bd list", "x [flags]"), false},
+		"a usage naming another command":  {"close", view("bd close [flags]", "bd aa [flags]"), false},
+		"two Usage sections":              {"close", HelpView{Usage: [][]string{{"bd close [flags]"}, {"bd close [flags]"}}}, false},
+		"a route node lost its listing":   {"mol", view("bd mol [flags]"), false},
+		"a help with a structure problem": {"close", HelpView{Usage: [][]string{{"bd close [flags]"}}, Problems: []string{"x"}}, false},
+	} {
+		if got := inv.helpShapeFailure(tc.path, tc.path, tc.v); (got == "") != tc.ok {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+}

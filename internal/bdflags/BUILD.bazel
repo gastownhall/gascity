@@ -53,7 +53,10 @@ go_test(
         "verbs_test.go",
         "version_test.go",
     ],
-    data = glob(["inventory/*.json"]) + ["//:go.mod"] + select({
+    data = glob(["inventory/*.json"]) + [
+        "//:go.mod",
+        "//:go.sum",
+    ] + select({
         "//:gotags_integration": [
             "@bd_bin_v1_5_0_rc_2//:bd",
         ],
