@@ -345,6 +345,54 @@ func TestKindSmokeReportRejectsMissingDuplicateAndMalformedInventoryIDs(t *testi
 
 const kindReportSourceFixture = "# WORKAROUND(<id>) syntax\n# WORKAROUND(alpha, example.go:1)\n# WORKAROUND(oauth)\n"
 
+// The host's verdict on the pod-to-pod mail check: exactly one message from
+// the sender to the reader, whose nonce the reader's close reason carries.
+func TestKindSmokeMailVerdict(t *testing.T) {
+	const nonce = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	cases := []struct {
+		name    string
+		mutate  func(count, message, bead map[string]any)
+		wantErr string
+	}{
+		{name: "delivered", mutate: func(_, _, _ map[string]any) {}},
+		{name: "no message", wantErr: "1 message", mutate: func(count, _, _ map[string]any) { count["total"] = 0 }},
+		{name: "second message", wantErr: "1 message", mutate: func(count, _, _ map[string]any) { count["total"] = 2 }},
+		{name: "another sender", wantErr: "from", mutate: func(_, message, _ map[string]any) { message["from"] = "human" }},
+		{name: "another recipient", wantErr: "to", mutate: func(_, message, _ map[string]any) { message["to"] = "human" }},
+		{name: "another message", wantErr: "message id", mutate: func(_, message, _ map[string]any) { message["id"] = "gm-2" }},
+		{name: "body without nonce", wantErr: "nonce", mutate: func(_, message, _ map[string]any) { message["body"] = "hello" }},
+		{name: "another nonce", wantErr: "nonce", mutate: func(_, message, _ map[string]any) {
+			message["body"] = "k8s-mail-nonce:11111111-2222-3333-4444-555555555555"
+		}},
+		{name: "reader gave up", wantErr: "close reason", mutate: func(_, _, bead map[string]any) {
+			bead["close_reason"] = "no mail before the deadline"
+		}},
+		{name: "reader bead open", wantErr: "not closed", mutate: func(_, _, bead map[string]any) { bead["status"] = "in_progress" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			count := map[string]any{"total": 1, "unread": 0}
+			message := map[string]any{"id": "gm-1", "from": "mail-sender", "to": "mail-reader", "body": "k8s-mail-nonce:" + nonce}
+			bead := map[string]any{"id": "gm-9", "status": "closed", "close_reason": "mail gm-1 nonce " + nonce}
+			tc.mutate(count, message, bead)
+			got := callKindReportFixture(t, "mail", map[string]any{
+				"count":   count,
+				"message": map[string]any{"message": message},
+				"bead":    []any{bead},
+			})
+			if tc.wantErr == "" {
+				if got.Error != "" {
+					t.Fatalf("verdict rejected a delivered message: %s", got.Error)
+				}
+				return
+			}
+			if !strings.Contains(got.Error, tc.wantErr) {
+				t.Fatalf("verdict error = %q, want one about %q", got.Error, tc.wantErr)
+			}
+		})
+	}
+}
+
 func kindReportInventoryFixture() map[string]any {
 	entry := func(id string, modes map[string]any) map[string]any {
 		return map[string]any{"id": id, "source": "harness-marker", "owner_beads": []string{"ga-fixture-defect"}, "modes": modes, "removal_condition": "relevant path passes with this workaround disabled"}
@@ -388,7 +436,7 @@ func callKindReportFixture(t *testing.T, operation string, input map[string]any)
 	log, err := runWorkflowStepScript(t, t.TempDir(), `python3 - <<'PY'
 import importlib.util, json, os, pathlib, sys
 case = json.loads(os.environ["CASE"])
-name = "derive-markers.py" if case["operation"] == "derive" else "report.py"
+name = {"derive": "derive-markers.py", "mail": "mail-verdict.py"}.get(case["operation"], "report.py")
 path = pathlib.Path(os.environ["KIND_DIR"]) / name
 sys.path.insert(0, str(path.parent))
 spec = importlib.util.spec_from_file_location("kind_fixture", path)
@@ -398,6 +446,8 @@ spec.loader.exec_module(module)
 try:
     if case["operation"] == "derive":
         value = module.derive(case["source"])
+    elif case["operation"] == "mail":
+        value = module.verdict(case["count"], case["message"], case["bead"], "mail-sender", "mail-reader")
     elif case["operation"] == "markdown":
         value = {"text": module.render_markdown(case["report"])}
     else:

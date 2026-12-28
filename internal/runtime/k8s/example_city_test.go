@@ -160,3 +160,14 @@ func TestExampleCityHasNoUnsupportedKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestExampleCityDeclaresNoMailProvider pins the shipped example to gc's
+// default mail provider (mail as beads), the one the kind smoke's pod-to-pod
+// check proves.
+func TestExampleCityDeclaresNoMailProvider(t *testing.T) {
+	city := copyExampleCity(t)
+	cfg, _ := loadExampleCity(t, city)
+	if cfg.Mail.Provider != "" {
+		t.Errorf("example city mail.provider = %q, want none (the default)", cfg.Mail.Provider)
+	}
+}

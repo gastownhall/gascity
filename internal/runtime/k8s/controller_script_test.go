@@ -271,6 +271,25 @@ func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.
 	}
 }
 
+// TestControllerScriptDeploySetsNoMailEnv: agent sessions inherit the
+// controller's GC_* env, so any mail setting on the controller pod would
+// override every agent's mail provider.
+func TestControllerScriptDeploySetsNoMailEnv(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	if len(result.manifestEnv) == 0 {
+		t.Fatal("the script applied no controller pod env")
+	}
+	for name, value := range result.manifestEnv {
+		if name == "GC_MAIL" || strings.Contains(name, "MCP_MAIL") {
+			t.Errorf("controller env %s = %q; the controller pod must set no mail provider", name, value)
+		}
+	}
+}
+
 func TestControllerScriptDeployPassesOptionalAgentPodIdentity(t *testing.T) {
 	clearDoltAndCityEnv(t)
 	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{

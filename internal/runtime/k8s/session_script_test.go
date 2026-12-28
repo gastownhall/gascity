@@ -186,6 +186,49 @@ func TestSessionScriptStartOmitsDoltEnvWhenOnlyAmbientCanonicalEnvExists(t *test
 	}
 }
 
+// TestSessionScriptStartSetsNoMailEnvByDefault: a start config that names no
+// mail provider leaves the pod on gc's default (mail as beads), whatever the
+// retired GC_K8S_MCP_MAIL_* settings say.
+func TestSessionScriptStartSetsNoMailEnvByDefault(t *testing.T) {
+	result := runSessionScriptStart(t, sessionScriptStartOptions{
+		ProcessEnv: map[string]string{
+			"GC_K8S_MCP_MAIL_HOST": "mail.example.com",
+			"GC_K8S_MCP_MAIL_PORT": "9999",
+		},
+		PayloadEnv: map[string]string{"GC_CITY": "/srv/city"},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-session-k8s start error = %v\noutput:\n%s", result.err, result.output)
+	}
+	if result.manifest == "" {
+		t.Fatal("the script applied no pod manifest")
+	}
+	for _, key := range []string{"GC_MAIL", "GC_MCP_MAIL_URL", "GC_MCP_MAIL_PROJECT"} {
+		if got, ok := result.manifestEnv[key]; ok {
+			t.Errorf("manifest %s = %q; nothing configured a mail provider", key, got)
+		}
+	}
+}
+
+// TestSessionScriptStartPassesConfiguredMailThrough: a user's own mail
+// provider settings reach the pod unchanged, like any other env.
+func TestSessionScriptStartPassesConfiguredMailThrough(t *testing.T) {
+	configured := map[string]string{
+		"GC_MAIL":             "exec:/opt/mail/provider",
+		"GC_MCP_MAIL_URL":     "http://mail.example.com:9999",
+		"GC_MCP_MAIL_PROJECT": "my-project",
+	}
+	result := runSessionScriptStart(t, sessionScriptStartOptions{PayloadEnv: configured})
+	if result.err != nil {
+		t.Fatalf("gc-session-k8s start error = %v\noutput:\n%s", result.err, result.output)
+	}
+	for key, want := range configured {
+		if got := result.manifestEnv[key]; got != want {
+			t.Errorf("manifest %s = %q, want the configured %q", key, got, want)
+		}
+	}
+}
+
 func TestSessionScriptStartRigManifestUsesPodPaths(t *testing.T) {
 	root := t.TempDir()
 	cityDir := filepath.Join(root, "city")
