@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
+	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
 
 // sessionResponse is the JSON representation of a chat session.
@@ -400,7 +401,7 @@ func (s *Server) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 	resp := sessionResponseWithReason(info, pr, cfg, s.state.SessionProvider(), strings.TrimSpace(s.state.CityPath()) != "")
 	handle, err := s.workerHandleForSession(store, id)
 	if err == nil {
-		s.enrichSessionResponse(&resp, info, cfg, handle, wantPeek, nil, true, 0)
+		s.enrichSessionResponse(&resp, info, cfg, handle, wantPeek, nil, sessionGetAllowsWorkdirTranscript(info, cfg), 0)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -766,9 +767,19 @@ func (s *Server) applySessionModelContext(resp *sessionResponse, info session.In
 	resp.Activity = meta.Activity
 }
 
-// resolveSessionTranscriptFile picks the exact transcript file for one session.
-// Get/create callers allow same-workdir discovery; list callers pass a
-// pre-batched keyed map where a missing entry is an authoritative miss.
+// sessionGetAllowsWorkdirTranscript reports whether a single-session get may
+// read its model and context from a transcript found by work directory alone.
+// A Codex session with a known key may not: after a keyed miss, the newest
+// rollout in the directory can belong to another session.
+func sessionGetAllowsWorkdirTranscript(info session.Info, cfg *config.City) bool {
+	return strings.TrimSpace(info.SessionKey) == "" ||
+		session.ProviderFamilyFromInfo(info, sessionTranscriptProviderFallback(cfg)) != "codex"
+}
+
+// resolveSessionTranscriptFile picks the transcript file for one session.
+// Create callers, and get callers unless the session is Codex with a known key,
+// allow same-workdir discovery; list callers pass a pre-batched keyed map where
+// a missing entry is an authoritative miss.
 func (s *Server) resolveSessionTranscriptFile(info session.Info, workDir, transcriptProvider string, factory *worker.Factory, allowWorkdirTranscriptDiscovery bool, keyedTranscriptPaths map[string]string) string {
 	switch {
 	case allowWorkdirTranscriptDiscovery:
@@ -776,15 +787,19 @@ func (s *Server) resolveSessionTranscriptFile(info session.Info, workDir, transc
 	case keyedTranscriptPaths != nil:
 		return keyedTranscriptPaths[info.ID]
 	default:
-		// Defensive exact-attribution path for a not-yet-existing caller that
-		// wants keyed telemetry without a prebuilt page map. No current handler
-		// reaches this branch: list callers pass a non-nil keyed map and
-		// get/create callers pass allowWorkdirTranscriptDiscovery=true. It is
-		// kept so any future caller resolves one exact session instead of
-		// silently getting "", and never falls back to a same-workdir file.
-		lookupInfo := info
-		lookupInfo.WorkDir = workDir
-		return session.ResolveKeyedTranscriptPath(lookupInfo, s.sessionLogPaths())
+		// Exact lookup for the get of a Codex session with a known key: the
+		// keyed step of DiscoverTranscript, without its same-workdir fallback.
+		paths := s.sessionLogPaths()
+		if path := workertranscript.DiscoverKeyedPath(paths, transcriptProvider, workDir, info.SessionKey); path != "" {
+			return path
+		}
+		// Codex records the physical directory, so a session started through a
+		// symlink matches its own rollout only under the resolved name.
+		physical, err := filepath.EvalSymlinks(workDir)
+		if err != nil || physical == workDir {
+			return ""
+		}
+		return workertranscript.DiscoverKeyedPath(paths, transcriptProvider, physical, info.SessionKey)
 	}
 }
 
