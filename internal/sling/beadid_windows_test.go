@@ -76,3 +76,20 @@ func TestSlingBatchRefusesAChildIDCmdExeWouldRead(t *testing.T) {
 		}
 	}
 }
+
+// TestWindowsSlingQueryRuleRefusesEveryBdNonIDShape pins that the Windows rule
+// is a superset of the rule every other OS applies: it refuses each ID that
+// rule refuses (bdNonIDSlingBeadIDs), the empty ID among them, and still
+// passes the ID shapes bd and gc mint.
+func TestWindowsSlingQueryRuleRefusesEveryBdNonIDShape(t *testing.T) {
+	for _, id := range bdNonIDSlingBeadIDs {
+		if err := CheckSlingQueryBeadID(id); err == nil || !strings.Contains(err.Error(), "bead ID") {
+			t.Errorf("CheckSlingQueryBeadID(%q) = %v, want a refusal", id, err)
+		}
+	}
+	for _, id := range routableSlingBeadIDs {
+		if err := CheckSlingQueryBeadID(id); err != nil {
+			t.Errorf("CheckSlingQueryBeadID(%q) = %v, want nil", id, err)
+		}
+	}
+}
