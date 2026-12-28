@@ -3260,6 +3260,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every bead, closed ones included. The gastownhall/workflows pack's PR and bug
   orders are the main example (gastownhall/workflows#196). Metadata filtering
   in the cell is planned.
+- **Beads Cloud: prerelease projects only, as in 1.5.3.** On a project whose
+  gateway stamps the actor with the token's subject, as Beads Cloud production
+  does, gc's claims (`gc hook --claim`, an agent's `bd update --claim`) are not
+  supported yet. That holds for gc's in-process Beads Cloud store, which this
+  release uses by default, and for commands gc runs through bd. Use a
+  prerelease project, where stamping is off.
 
 ## [1.5.3] - 2026-12-16
 
