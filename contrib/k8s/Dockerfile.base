@@ -163,6 +163,8 @@ ARG CLAUDE_CODE_VERSION=2.1.308
 # 2.8.4ubuntu0.1. The pinned base image ships them, and an install leaves an
 # installed package where it is, so they are upgraded by name, together: Trivy
 # reports each binary package of the source separately.
+# login and passwd carry CVE-2026-150246 (shadow), fixed in 1:4.13+dfsg1-4ubuntu3.4;
+# they are the two binary packages of that source the image installs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -182,6 +184,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libapt-pkg6.0t64 \
     libc-bin \
     libc6 \
+    login \
+    passwd \
     && rm -rf /var/lib/apt/lists/*
 
 # git comes from the git-core PPA ("Ubuntu Git Maintainers", signing key

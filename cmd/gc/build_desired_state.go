@@ -699,7 +699,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// rewrites gc.routed_to on open ready work, so it uses its own cache; the
 	// scale-check and named-session probes read after those writes and share a
 	// second cache created below. See readyDemandCache.
-	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	//
+	// Every read point reads through passReads: legacy's reads, whose live
+	// ones skip a store that just failed them while this city's controller runs
+	// here (demand_live_backoff.go).
+	passReads := controllerDemandReads(cityPath, cfg)
+	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
@@ -783,7 +788,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pool never wakes for it.
 		subPhaseStart = trace.demandNow()
 		var unassignedRoutedPartial bool
-		unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, unassignedRoutedPartial = collectOpenUnassignedRoutedWork(cityPath, cfg, store, rigStores, suspendedRigPaths, stderr, pass, nil)
+		unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, unassignedRoutedPartial = collectOpenUnassignedRoutedWork(cityPath, cfg, store, rigStores, suspendedRigPaths, stderr, pass, passReads)
 		// Same repair as above, over the open/unassigned collection: a bead
 		// released back to open by a drain is clobbered the same way an
 		// in_progress one is, and never appears in assignedWorkBeads once
@@ -820,7 +825,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pre-rewrite legacy routes and miss the canonical cold pool, because
 		// an explicit-handle CachingStore returns its memoized pre-write live
 		// snapshot as the authoritative demand read.
-		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
 		})
@@ -2054,7 +2059,11 @@ func collectAssignedWorkBeadsWithStores(
 			// never sees them — pool demand stays at 0 and the workflow stalls
 			// (issue #2793). The release loop further gates each bead on
 			// openSessionOwnsWork / liveOpenSessionAssignmentExists, so
-			// live-session step beads in the same range are skipped untouched.
+			// live-session step beads in the same range are skipped untouched —
+			// EXCEPT a bead routed away to a different agent than its owning
+			// session's own agent (an L1->L2 escalation handoff), which
+			// assigneeRoutedAwayFromOwnAgent releases so the target pool wakes
+			// (sr-wz8.3).
 			//
 			// This read stays on the collapsed-status cache tier ON PURPOSE. The
 			// gc-ft31x fix narrows only the DEMAND read above to live and leaves
@@ -2098,10 +2107,8 @@ func collectAssignedWorkBeadsWithStores(
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
-		for _, err := range r.errs {
-			log.Printf("collectAssignedWorkBeads: %v", err)
-			partial = true
-		}
+		logAssignedWorkErrs(r.errs)
+		partial = partial || len(r.errs) > 0
 	}
 	// Skip the Ready handoff probe only for assignees that already have a
 	// GENUINELY-ready captured bead in that store (in-progress, molecule root,
@@ -2170,12 +2177,23 @@ func collectAssignedWorkBeadsWithStores(
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
-		for _, err := range r.errs {
-			log.Printf("collectAssignedWorkBeads: %v", err)
-			partial = true
-		}
+		logAssignedWorkErrs(r.errs)
+		partial = partial || len(r.errs) > 0
 	}
 	return result, resultStores, resultStoreRefs, readyAssigned, partial
+}
+
+// logAssignedWorkErrs logs one leg's assigned-work read failures, each of
+// which makes the collection partial. A live read the backoff skipped is left
+// out: the backoff logs it once per window (demandLiveBackoff), and the Ready
+// pass would repeat it once per assignee on every pass.
+func logAssignedWorkErrs(errs []error) {
+	for _, err := range errs {
+		if errors.Is(err, errDemandLiveReadBackedOff) {
+			continue
+		}
+		log.Printf("collectAssignedWorkBeads: %v", err)
+	}
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {
@@ -5147,14 +5165,17 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 // already reflects "no ready work" -- resolvePreservedConfiguredNamedSessionTemplate
 // only replays whatever is currently stamped -- so without this check a
 // parked target re-aims every subsequent seat indefinitely (gascity#4373).
-// A target in a *different* store (info.TriggerBeadStoreRef naming a store
-// other than `store`, per namedTriggerRefIsSameStore) is left untouched: this
-// function can only see `store`, and misjudging a bead it cannot reach is
-// worse than leaving a stale stamp for one more tick. The same-store city
-// spellings do reach the status check -- the reported #4373 shape stamps one
-// ("city"/"city:<name>"), so bailing on every non-empty ref would no-op on
-// exactly the case this exists for.
-func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName string) (session.Info, error) {
+// A stamp naming a rig's store (per namedTriggerRefIsSameStore) is left
+// untouched. The same-store city spellings do reach the status check -- the
+// reported #4373 shape stamps one ("city"/"city:<name>"), so bailing on every
+// non-empty ref would no-op on exactly the case this exists for.
+//
+// store holds the session row and takes the write. trigger reads the target
+// from the store that owns it, which in a split city is not the session store,
+// so a miss there would pass for a bead that is gone; nil reads store. It must
+// also answer whether the target is blocked (legsNamedStampResolver), which a
+// live read cannot.
+func bindNamedSessionTriggerBead(store beads.Store, trigger warmClaimTriggerResolver, info session.Info, cityName string) (session.Info, error) {
 	triggerID := strings.TrimSpace(info.TriggerBeadID)
 	if triggerID == "" || store == nil {
 		return info, nil
@@ -5162,7 +5183,11 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 	if !namedTriggerRefIsSameStore(info.TriggerBeadStoreRef, cityName) {
 		return info, nil
 	}
-	target, err := store.Get(triggerID)
+	get := trigger
+	if get == nil {
+		get = store.Get
+	}
+	target, err := get(triggerID)
 	stale := errors.Is(err, beads.ErrNotFound)
 	if err != nil && !stale {
 		// Lookup failed for a reason other than "gone" (e.g. a transient
@@ -8298,7 +8323,7 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// below: it carries the per-pass write-tracking that keeps a path this pass
 	// itself wrote overridable by a later overlay layer (last-writer-wins).
 	preserveManaged := runtime.WithPreserve(hooks.PreserveManagedFile)
-	installed := hooks.InstalledWorkDirPaths(installHooks, func(name string) string { return config.BuiltinFamily(name, bp.providers) })
+	installed := installerOwnedHookPaths(installHooks, bp.providers)
 	installerOwns := func(relPath string) bool { return installed[relPath] }
 	for _, od := range packDirs {
 		if err := runtime.StageProviderOverlayDirSkippingInstalledMergeable(od, workDir, overlayProviders, installerOwns, stderr, preserveManaged); err != nil {

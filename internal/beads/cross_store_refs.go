@@ -56,6 +56,48 @@ func BdIDPrefix(id string) string {
 	return id[:idx+1]
 }
 
+// BlockingTargetIsExternalLiteral reports whether targetID, the target of a
+// blocking edge of dependentID, is a ':'-holding id that bd files as external
+// to that dependent: it holds a ':' and its bd prefix (BdIDPrefix) differs
+// from the dependent's. A reader that turns blocking edges into ids to read
+// does not read such a target; it gives the edge the answer it gives a target
+// no store holds.
+//
+// It is bd's own external-filing rule, restricted to targets holding a ':'.
+// bd (beads v1.4.2, internal/storage/issueops/dependencies.go:116-119) files
+// a dependency target as external by
+//
+//	func IsExternalDepTarget(sourceID, targetID string) bool {
+//		return strings.HasPrefix(targetID, "external:") ||
+//			types.ExtractPrefix(sourceID) != types.ExtractPrefix(targetID)
+//	}
+//
+// and stores such a target in depends_on_external, the one target column with
+// no foreign key into issues; bd never blocks a dependent on it. A typed
+// dependency literal stored as a blocks target has that shape. bd before v1.4
+// took `bd dep add <row> discovered-from:<id>` as a foreign id and stored the
+// whole string as the target (cmd/bd/dep.go refuseMalformedDepTarget, which
+// v1.4 added to refuse it), and ExtractPrefix, which stops at the first '-',
+// gives such a literal its type's prefix ("discovered-", or "related:gc-" for
+// related:gc-2) rather than its dependent's. It names no bead in its
+// dependent's store, and a remote store may refuse it outright, a ':' in a URL
+// path, instead of answering not-found, which fails every id in the batch it
+// rides in, on every read.
+//
+// A target with its dependent's bd prefix is not one, ':' or not: bd files
+// it under depends_on_issue_id (or the wisp column), with a foreign key into
+// issues (fk_dep_issue_target, migration 0043), as a bead its dependent's
+// store holds, and bd accepts such an id (`bd create --id gc-a:b`) though it
+// never mints one.
+// Nor is a cross-prefix target with no ':', which on a split city names a
+// bead another store may hold. targetID is the target the caller would read:
+// the edge's DependsOnID where bd's own verdict stands, or
+// ExternalBlockerTarget's answer where gc reads "external:<id>" as the bead
+// <id>.
+func BlockingTargetIsExternalLiteral(dependentID, targetID string) bool {
+	return strings.Contains(targetID, ":") && BdIDPrefix(targetID) != BdIDPrefix(dependentID)
+}
+
 // getManyChunk bounds one batched read's id list.
 const getManyChunk = 200
 
@@ -79,6 +121,10 @@ const getManyFanOut = 8
 //     (a substring collision included), a Get that answers a different bead,
 //     and a store stating it holds no row under a relocated class's reserved
 //     prefix (ErrBdSQLClassRelocated) read as absent.
+//
+// Every id is read, whatever it holds. A caller that turns blocking edges
+// into ids leaves out the targets BlockingTargetIsExternalLiteral names first:
+// one id a store refuses fails the whole batch it rides in.
 //
 // It never lists. Neither bd (`bd list` has no --id) nor the native store can
 // narrow a listing to ids, so a listing by id walks the whole ledger, both

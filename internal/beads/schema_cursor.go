@@ -99,10 +99,10 @@ import (
 // SchemaVersions().
 const (
 	// SchemaCursorMain is schema.LatestVersion() for the pinned library.
-	SchemaCursorMain = 74
+	SchemaCursorMain = 75
 	// SchemaCursorIgnored is schema.LatestIgnoredVersion() for the pinned
 	// library.
-	SchemaCursorIgnored = 31
+	SchemaCursorIgnored = 32
 )
 
 // The linked beads series and its floor (PHASE3 P3-03, OD-P3-1).
@@ -115,21 +115,24 @@ const (
 // stays the operator's own `bd migrate schema`.
 //
 // SchemaCursorSeriesFloor is the LOWEST main cursor any release of the series
-// ships: the main cursor of its .0 release. For the 1.4 series that is 74
-// (0074_create_id_tombstones, new in v1.4.0; every 1.3.x release stops at
-// 66), so it equals SchemaCursorMain. A 1.4 patch release that adds a
-// main-lane migration raises SchemaCursorMain and leaves the floor where it
-// is; that gap is the only one the opt-in admits.
+// ships: the main cursor of its .0 release. For the 1.5 series that is 75
+// (0075_repair_is_blocked_after_0059, new in v1.5.0, with its ignored-lane
+// twin 0032; every 1.4.x release stops at 74/31), so it equals
+// SchemaCursorMain. A 1.5 patch release that adds a main-lane migration raises
+// SchemaCursorMain and leaves the floor where it is; that gap is the only one
+// the opt-in admits.
 //
 // TestSchemaCursorSeriesFloorMatchesPinnedSeries ties both to go.mod: the
 // pinned version's major.minor must be SchemaCursorSeries, so a series bump
 // fails until both are restated, and while go.mod pins a .0 release the floor
-// must equal SchemaCursorMain.
+// must equal SchemaCursorMain. A pseudo-version pin (an untagged commit of a
+// release branch) names its series through deps.env BD_CURRENT_VERSION, as
+// the bd version range's ceiling does (scripts/bd_version_pin_test.go).
 const (
 	// SchemaCursorSeries is the linked library's release series, major.minor.
-	SchemaCursorSeries = "1.4"
+	SchemaCursorSeries = "1.5"
 	// SchemaCursorSeriesFloor is the main cursor of the series' .0 release.
-	SchemaCursorSeriesFloor = 74
+	SchemaCursorSeriesFloor = 75
 )
 
 // PinnedSchemaCursors returns the pair a proxied database must already be at

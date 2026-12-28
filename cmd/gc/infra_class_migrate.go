@@ -1934,15 +1934,24 @@ func confirmInfraConvergence(cityPath string, target infraBindingTarget, logPref
 // then consulted only when the marker records an identity (storeRecorded):
 // a legacy marker takes the full check regardless of opts, which is also
 // what back-fills the identity below.
+//
+// A one-shot whose lease is not accepted does not go straight to its own
+// full check either: sharedContainmentReport first offers it the verdict the
+// last one-shot full check left, under the same acceptance discipline, and
+// otherwise lets one one-shot at a time run the full check
+// (storage_containment_shared_verdict.go). Every hold above has run by then,
+// exactly as for the lease.
 func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, opts storageBootGateOpts) infraMigrationReport {
 	storeRecorded, current, hold := markerWorkStoreIdentityHold(cityPath, target, logPrefix, stderr)
 	if hold != nil {
 		return *hold
 	}
 	if opts.lease && storeRecorded {
-		if leased, ok := leasedContainmentReport(cityPath, target); ok {
+		leased, answer, ok := leasedContainmentReport(cityPath, target)
+		if ok {
 			return leased
 		}
+		return sharedContainmentReport(cityPath, target, logPrefix, stderr, answer)
 	}
 	report := confirmInfraContainment(cityPath, target, logPrefix, stderr)
 	if report.Outcome == infraMigrationConverged && !storeRecorded && !current.empty() {
@@ -1956,14 +1965,15 @@ func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 		} else {
 			// report.basis was captured before this rewrite (confirmInfraContainment
 			// captures first thing, ahead of this caller's own backfill), so its
-			// Marker stamp already names a file this process itself just changed
-			// underneath it — publishing that basis would hand a caller a basis
-			// no later read of the same marker will ever match again, on this of
-			// all boots. Rather than re-stamp around a write already committed,
-			// drop the basis: newContainmentLease then skips publishing this once,
-			// and the very next check captures a basis after the backfill it will
-			// not race again.
-			report.basis = containmentBasis{}
+			// Marker stamp names the marker as it was before the identity line.
+			// The basis is re-captured instead, and kept only when the back-fill
+			// is provably the one thing that changed since the check's own
+			// capture (rebasedContainmentBasis); otherwise it is dropped, and
+			// newContainmentLease skips publishing this once. Keeping it is what
+			// lets this very boot seed a lease (publishBootContainmentLease):
+			// one-shots consult a lease only once the marker records an identity,
+			// which from now on it does.
+			report.basis = rebasedContainmentBasis(cityPath, target, report.basis)
 		}
 	}
 	return report
@@ -2492,8 +2502,13 @@ func infraRowIDs(rows map[string]beads.Bead) map[string]bool {
 // readInfraSnapshotRows is readInfraSnapshotAt, also returning every row the
 // work store holds, infrastructure or not, by id, from the same list: the
 // cross-boundary plan judges the work rows an edge joins by their status.
+//
+// The list is a full scan, and asked for as one (beads.ListFullScan): on a
+// remote work store it runs to beads.RemoteLedgerScanDeadline rather than the
+// read budget, so a census of a slow store finishes instead of failing at
+// 90s with nothing wrong (the read budget still bounds its retries).
 func readInfraSnapshotRows(source infraRowLister, gen coordclass.Generation) ([]beads.Bead, map[string]beads.Bead, error) {
-	rows, err := source.List(beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth, AllowScan: true})
+	rows, err := beads.ListFullScan(source, beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth, AllowScan: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing work store: %w", err)
 	}
@@ -2790,7 +2805,10 @@ func infraUnheldExternalBlockers(cityPath string, cfg *config.City, plan infraCo
 
 // infraCityElsewhereCandidates names the blockers the city plan looks for
 // outside the source and the binding: targets of an open moved row's
-// blocking or membership edge that the source does not hold.
+// blocking or membership edge that the source does not hold. A blocking
+// edge's ':'-holding target that bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral) is not looked for, as in the rig
+// import's elsewhereCandidates.
 func infraCityElsewhereCandidates(plan infraCopyPlan, all map[string]beads.Bead) []string {
 	want := map[string]bool{}
 	for _, b := range plan.rows {
@@ -2798,7 +2816,11 @@ func infraCityElsewhereCandidates(plan infraCopyPlan, all map[string]beads.Bead)
 			continue
 		}
 		for _, d := range plan.down[b.ID] {
-			if !beads.IsReadyBlockingDependencyType(d.Type) && !rigMembershipEdge(d.Type) {
+			blocking := beads.IsReadyBlockingDependencyType(d.Type)
+			if !blocking && !rigMembershipEdge(d.Type) {
+				continue
+			}
+			if blocking && beads.BlockingTargetIsExternalLiteral(b.ID, d.DependsOnID) {
 				continue
 			}
 			if _, ok := all[d.DependsOnID]; ok || strings.HasPrefix(d.DependsOnID, "external:") {

@@ -1666,7 +1666,7 @@ func writeTestFile(t *testing.T, path string, data string, perm ...os.FileMode) 
 	if len(perm) > 0 {
 		mode = perm[0]
 	}
-	if err := os.WriteFile(path, []byte(data), mode); err != nil {
+	if err := writeFixtureFile(path, []byte(data), mode); err != nil {
 		t.Fatalf("WriteFile(%s): %v", path, err)
 	}
 }
