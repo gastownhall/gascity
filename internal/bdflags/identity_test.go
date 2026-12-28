@@ -57,9 +57,9 @@ func TestParseHelpReadsUsageSections(t *testing.T) {
 		t.Errorf("the pinned projection's mol wisp usage = %q", got)
 	}
 
-	spoofed := ParseHelp("Shows.\n\nUsage:\n  bd show [flags]\n\nUsage:\n  bd aa [flags]\n\nFlags:\n  -h, --help   help\n", false)
-	if len(spoofed.Usage) != 2 || spoofed.AnswersAs("show") || spoofed.AnswersAs("aa") {
-		t.Errorf("a Long text's Usage block must not vouch for the command: %+v", spoofed)
+	longText := ParseHelp("Shows.\n\nUsage:\n  bd show [flags]\n\nUsage:\n  bd aa [flags]\n\nFlags:\n  -h, --help   help\n", false)
+	if len(longText.Usage) != 2 || longText.AnswersAs("show") || longText.AnswersAs("aa") {
+		t.Errorf("a Long text's Usage block must not vouch for the command: %+v", longText)
 	}
 	for _, tc := range []struct {
 		usage [][]string

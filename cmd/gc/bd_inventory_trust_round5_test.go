@@ -135,15 +135,15 @@ func TestBdVouchBdNeverReusesACachedOrForgedVerdict(t *testing.T) {
 	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), filepath.Join(c.scratch, "log"), withoutFlag(oss.HelpTree(), "update", "--claim"))
 	id, _ := statBdBinary(bin)
 	sum, _ := fileSHA256(bin)
-	forged := bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: bdflags.InventorySetFingerprint(), CheckedAt: time.Now(), bdTrustVerdict: newBdExactVerdict(sum, oss)}}}
-	saveBdTrustCache(c.city, forged)
+	claimed := bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: bdflags.InventorySetFingerprint(), CheckedAt: time.Now(), bdTrustVerdict: newBdExactVerdict(sum, oss)}}}
+	saveBdTrustCache(c.city, claimed)
 	if v, err := resolveBdInventory(c.city, bin, bdTrustOpts{}); err != nil || v.Inventory != oss.Name {
 		t.Fatalf("the fixture's forged row was not served: %+v, %v", v, err)
 	}
 	if _, err := vouchBdForScope(c.city, bdCityScopeTarget(c.city, cfg)); err == nil || !strings.Contains(err.Error(), "refusing to vouch") {
 		t.Fatalf("vouch-bd over a forged cache row: %v", err)
 	}
-	saveBdTrustCache(c.city, forged)
+	saveBdTrustCache(c.city, claimed)
 	stubBdVerdictVersion(t, oss.PinnedVersion())
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
 	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was cached as bd "+oss.PinnedVersion()+", but its command tree matches no pinned inventory; differences from bd "+oss.PinnedVersion()+":") {
