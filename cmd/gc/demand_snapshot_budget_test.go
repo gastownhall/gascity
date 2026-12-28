@@ -276,7 +276,11 @@ func TestGatedDemandReadsTheLedgerOncePerReadPoint(t *testing.T) {
 	reset()
 	unkeyedBefore := unkeyed()
 	cache := newReadyDemandCache().withCrossStoreGate(cityPath, cfg, binding, nil, nil)
+	cache.gateDeadline = hangBudget * 10
 	for _, leg := range legs {
+		if _, err := cache.cachedSnapshot(leg.Store, leg.Label); err != nil {
+			t.Fatalf("cached judgment on %s: %v", leg.Label, err)
+		}
 		if _, err := cache.controllerDemandReady(leg.Store, leg.Label); err != nil {
 			t.Fatalf("demand ready on %s: %v", leg.Label, err)
 		}

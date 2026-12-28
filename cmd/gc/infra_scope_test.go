@@ -326,6 +326,9 @@ func TestSupervisorLaunchedProviderSpawnStaysUnwrapped(t *testing.T) {
 }
 
 func TestScopeWatchdogSpawnWrappedInInfraScope(t *testing.T) {
+	oldTimeout := managedDoltTestWatchdogPIDTimeout
+	managedDoltTestWatchdogPIDTimeout = hangBudget
+	t.Cleanup(func() { managedDoltTestWatchdogPIDTimeout = oldTimeout })
 	cityPath := t.TempDir()
 	start := func(t *testing.T) (string, managedDoltStartedProcess) {
 		t.Helper()

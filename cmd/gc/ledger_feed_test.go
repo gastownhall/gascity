@@ -1958,7 +1958,10 @@ func runLedgerFeedOverEmbeddedDolt(t *testing.T, hooks ledgerFeedHooks, slow *at
 	if len(entries) != 1 || entries[0].feed == nil || entries[0].feed.late {
 		t.Fatalf("entries = %+v, want one baselined feed", entries)
 	}
-	waitForLedgerFeed(t, 10*time.Second, cache.IsLive, "the cache to go live")
+	// Startup includes the asynchronous full scan of the embedded Dolt store.
+	// The busy-host failure took 183s; 10 minutes leaves over three times
+	// that observed elapsed time while still identifying a wedged prime.
+	waitForLedgerFeed(t, 10*time.Minute, cache.IsLive, "the cache to go live")
 	drain := func() int {
 		n := 0
 		for {
