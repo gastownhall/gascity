@@ -203,8 +203,8 @@ func TestBdTrustMatchesTheCommandTreeNotTheVersion(t *testing.T) {
 	if !slices.Contains(v.Diffs, `"update": --claim is missing`) {
 		t.Errorf("the refusal does not name the difference: %v", v.Diffs)
 	}
-	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
-		t.Fatalf("bdInventoryForScope on a refused tree: %v", err)
+	if _, err := bdAdmissionForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
+		t.Fatalf("bdAdmissionForScope on a refused tree: %v", err)
 	}
 }
 
@@ -613,7 +613,7 @@ func TestBdVouchInheritedManagedRigUsesWorkspacePin(t *testing.T) {
 	pinBdBuildInfoForTest(t)
 	// The fixture's fake inventory is for routing tests. This proof keeps the
 	// real resolver and structural inventory walk.
-	bdSplitInventoryResolver = bdInventoryForScope
+	bdSplitInventoryResolver = bdAdmissionForScope
 	inv := bdflags.InventoryByName("bd-1.3.2")
 	bin := filepath.Join(c.bin, "bd")
 	logPath := filepath.Join(c.scratch, "pin.log")
@@ -730,11 +730,13 @@ func TestBdInventoryDoctorWalksEachBinaryOnce(t *testing.T) {
 		forced := 0
 		check := newBdInventoryCheck(c.city, cfg)
 		check.resolve = func(_, _ string, opts bdTrustOpts) (bdTrustVerdict, error) {
+			v := newBdExactVerdict("", bdflags.InventoryByName("bd-1.3.2"))
+			v.Source = source
 			if opts.forceWalk {
 				forced++
-				return bdTrustVerdict{Inventory: "bd-1.3.2", Source: "walk"}, nil
+				v.Source = "walk"
 			}
-			return bdTrustVerdict{Inventory: "bd-1.3.2", Source: source}, nil
+			return v, nil
 		}
 		if r := check.Run(&doctor.CheckContext{CityPath: c.city}); r.Status != doctor.StatusOK {
 			t.Fatalf("claim from %s: %+v", source, r)

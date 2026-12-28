@@ -544,7 +544,8 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// (bd_qualified_operand.go). A bead id never starts with // or -, so the
 	// write-id guard below never reads one that does.
 	scopeInventory := sync.OnceValues(func() (*bdflags.Inventory, error) {
-		return bdSplitInventoryResolver(cityPath, cfg, target)
+		adm, err := bdSplitInventoryResolver(cityPath, cfg, target)
+		return adm.inv, err
 	})
 	if msg, refused := bdOtherServiceRefusal(bdArgs, workStoreClassHolds(cfg) != nil, scopeInventory); refused {
 		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
@@ -661,7 +662,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	var classGuardStore beads.Store
 	classGuard := bdClassFlipGuard(cfg, target.ScopeRoot, bdArgs, bdClassGuardDeps{
 		stdin: os.Stdin,
-		inventory: func() (*bdflags.Inventory, error) {
+		admission: func() (bdSplitAdmission, error) {
 			return bdSplitInventoryResolver(cityPath, cfg, target)
 		},
 		held: func(ids []string) (map[string]bool, error) {

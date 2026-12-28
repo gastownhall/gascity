@@ -56,14 +56,26 @@ import (
 //     a conclusive verdict is cached; a failed or empty walk is an error,
 //     remembered for a minute.
 //
-// Every admission also passes the identity checks (bdflags.CheckIdentity):
-// each walked command, and each pinned alias on a route to a command gc bd
-// forwards (probed in the same scratch directory and environment), must
-// answer --help with cobra Usage sections naming it, and the root's usage
-// must show the pinned root's runnable state. A verdict, a cached entry and
-// a vouch carry the trust policy they were judged under (bdTrustPolicy: the
-// rule version, the allowlist-derived sets, the judges' reads and the
-// parser set); one under another policy is re-judged.
+// Every exact admission also passes the identity checks
+// (bdflags.CheckIdentity): each walked command, and each pinned alias on a
+// route to a command gc bd forwards (probed in the same scratch directory
+// and environment), must answer --help with cobra Usage sections naming it,
+// and the root's usage must show the pinned root's runnable state. A
+// verdict, a cached entry and a vouch carry the trust policy they were
+// judged under (bdTrustPolicy: the rule version, the allowlist-derived sets,
+// the judges' reads, the tripwire's words and the parser set); one under
+// another policy is re-judged.
+//
+// A binary whose tree matches no pin exactly (or whose identity fails only
+// on commands gc bd neither forwards nor routes through) can still be
+// admitted by the pinned-subset rule (bdflags.CheckSubset, judgeBdSubset):
+// a later build of a pinned OSS series, at or above the newest pin of that
+// series (bdflags.SubsetCandidate), that keeps every command and flag gc bd
+// forwards, and every word and flag bd's command lookup uses to reach them,
+// unchanged, with gc's cobra and pflag. argv then still resolves against
+// that pinned inventory, so the allowed set never grows; help is forwarded
+// only for identity-verified forwarded paths (resolveBdSplitCommandFor); the
+// doctor warns about every such admission; and the vouch never records one.
 //
 // Hidden commands and flags are not in --help, so a walk can only prove the
 // visible tree; hidden elements come from the vetted inventory, dumped from
@@ -99,7 +111,8 @@ type bdTrustVerdict struct {
 	// admitted the binary. The doctor re-walks vouched binaries.
 	Vouched bool `json:"vouched,omitempty"`
 	// Match is how the binary was admitted: bdMatchExact, bdMatchSubset or
-	// bdMatchOverride; "" when it was refused. This gc produces only exact.
+	// bdMatchOverride; "" when it was refused. This gc produces exact and
+	// subset.
 	Match string `json:"match,omitempty"`
 	// AdmittedInventory is the inventory argv resolves against when the
 	// binary is admitted, however it was admitted.
@@ -109,6 +122,17 @@ type bdTrustVerdict struct {
 	Policy string `json:"policy,omitempty"`
 	// Identity is the walk's identity checks (I1, I2), when it ran them.
 	Identity *bdIdentityRecord `json:"identity,omitempty"`
+	// Judged is, for a refusal, the pinned inventory the rules were applied
+	// against (the tree's exact match, or the scope gate's candidate), ""
+	// when none was. A refusal's policy covers that inventory's sets.
+	Judged string `json:"judged,omitempty"`
+	// TreeMatched reports, for a refusal, that the binary's visible tree
+	// equals Judged's projection exactly: what failed is identity or build
+	// info, not the commands.
+	TreeMatched bool `json:"tree_matched,omitempty"`
+	// Subset is the pinned-subset rule's record: what it found, for an
+	// admission or a refusal it judged, or why it did not apply.
+	Subset *bdSubsetRecord `json:"subset,omitempty"`
 	// Source is how the verdict was reached: vouched, cache, walk.
 	Source string `json:"-"`
 }
@@ -149,10 +173,40 @@ func newBdNonExactVerdict(sum, match string, inv *bdflags.Inventory) bdTrustVerd
 	return bdTrustVerdict{SHA256: sum, Match: match, AdmittedInventory: inv.Name, Policy: bdTrustPolicy(inv)}
 }
 
-// newBdRefusedVerdict is a binary admitted by no rule.
-func newBdRefusedVerdict(sum string, diffs []string) bdTrustVerdict {
-	return bdTrustVerdict{SHA256: sum, Diffs: diffs, Policy: bdTrustPolicy(nil)}
+// newBdRefusedVerdict is a binary admitted by no rule, judged against the
+// pinned inventory judged (nil when no rule applied to one). Its policy
+// covers judged's sets, so a gc that changes them re-judges the refusal
+// too; every refusal carries a policy, so a refused binary is served from
+// the cache, never walked on every call.
+func newBdRefusedVerdict(sum string, judged *bdflags.Inventory, diffs []string) bdTrustVerdict {
+	v := bdTrustVerdict{SHA256: sum, Diffs: diffs, Policy: bdTrustPolicy(judged)}
+	if judged != nil {
+		v.Judged = judged.Name
+	}
+	return v
 }
+
+// bdSubsetRecord is what the pinned-subset rule found for one binary.
+type bdSubsetRecord struct {
+	// Gate is why the rule did not apply (bdflags.SubsetGateReason), ""
+	// when it did.
+	Gate bdflags.SubsetGateReason `json:"gate,omitempty"`
+	// Failures are every check that failed (each says what it affects:
+	// a path, a flag block, a flag, a flag name at a route node, or a whole
+	// forwarding parent), in rule order.
+	Failures []bdflags.SubsetFailure `json:"failures,omitempty"`
+	// Tripped are the tripwire's matches, one line each.
+	Tripped []string `json:"tripped,omitempty"`
+	// Differences are what the binary's tree changes from the pin, one line
+	// each, at most bdSubsetDifferenceKeep; DifferenceCount is how many in
+	// all. For an admission, every one is outside what gc bd forwards.
+	Differences     []string `json:"differences,omitempty"`
+	DifferenceCount int      `json:"difference_count,omitempty"`
+}
+
+// bdSubsetDifferenceKeep bounds the differences a subset verdict keeps:
+// doctor shows bdDoctorDiffLimit, and every kept one under --verbose.
+const bdSubsetDifferenceKeep = 200
 
 // judgedInventory is the inventory the verdict was judged against: the
 // exact match, else the admitted one; nil for a refusal. ok is false for a
@@ -175,7 +229,11 @@ func (v bdTrustVerdict) judgedInventory() (inv *bdflags.Inventory, ok bool) {
 		if v.Inventory != "" || v.AdmittedInventory != "" {
 			return nil, false
 		}
-		return nil, true
+		if v.Judged == "" {
+			return nil, true
+		}
+		inv = bdflags.InventoryByName(v.Judged)
+		return inv, inv != nil
 	default:
 		return nil, false
 	}
@@ -194,27 +252,29 @@ func (v bdTrustVerdict) currentPolicy() bool {
 // means bumps it, so every cached verdict and vouch is re-judged once.
 // Version 1 (no policy recorded) was the exact tree match alone; 2 adds the
 // identity checks (I1: every walked path and every pinned alias on a route
-// answers as itself; I2: the root's runnable state).
-const bdTrustRuleVersion = "gc-bd-trust/2 exact+identity"
+// answers as itself; I2: the root's runnable state); 3 adds the
+// pinned-subset rule and its scope gate.
+const bdTrustRuleVersion = "gc-bd-trust/3 exact+identity+subset"
 
 // bdTrustPolicy is the policy hash a verdict judged against inv is valid
 // under: sha256 of the rule version, the required set R and the forwarding
 // parents F (computed from inv and bdSplitAllowlist, so an allowlist change
-// re-judges), the bd reads gc's own judges run (J), and the cobra/pflag set
-// gc's mirror parses with. inv is nil for a refusal, which then depends on
-// the rule version, J and the parser set alone.
+// re-judges), the bd reads gc's own judges run (J), the tripwire's word
+// list, and the cobra/pflag set gc's mirror parses with. inv is nil for a
+// refusal no rule judged against an inventory, which then depends on the
+// rule version, J, the word list and the parser set alone.
 func bdTrustPolicy(inv *bdflags.Inventory) string {
 	var required, parents []string
 	if inv != nil {
 		required, parents = inv.RouteSets(bdSplitAllowlistPaths())
 	}
-	return bdTrustPolicyHash(bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.VettedParserSet())
+	return bdTrustPolicyHash(bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwireWords(), bdflags.VettedParserSet())
 }
 
 // bdTrustPolicyHash is bdTrustPolicy's pure hash of its inputs. Each list is
 // length-prefixed under its own name, so no element can move between inputs
 // without changing the hash.
-func bdTrustPolicyHash(rule string, required, parents, judgeReads, parsers []string) string {
+func bdTrustPolicyHash(rule string, required, parents, judgeReads, tripwire, parsers []string) string {
 	h := sha256.New()
 	field := func(name string, vals []string) {
 		_, _ = fmt.Fprintf(h, "%s\x00%d\x00", name, len(vals))
@@ -226,6 +286,7 @@ func bdTrustPolicyHash(rule string, required, parents, judgeReads, parsers []str
 	field("R", required)
 	field("F", parents)
 	field("J", judgeReads)
+	field("T", tripwire)
 	field("parsers", parsers)
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -551,58 +612,14 @@ func resolveBdInventory(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdi
 		record(bdTrustCacheEntry{WalkError: walkErr.Error(), ErrorUntil: time.Now().Add(bdWalkErrorTTL), bdTrustVerdict: bdTrustVerdict{Policy: bdTrustPolicy(nil)}})
 		return bdTrustVerdict{}, fmt.Errorf("checking %s's command tree: %w", id.Path, walkErr)
 	}
-	v := judgeBdWalk(cityPath, id.Path, sum, walk)
+	v, err := judgeBdWalk(cityPath, id.Path, sum, walk)
+	if err != nil {
+		record(bdTrustCacheEntry{WalkError: err.Error(), ErrorUntil: time.Now().Add(bdWalkErrorTTL), bdTrustVerdict: bdTrustVerdict{Policy: bdTrustPolicy(nil)}})
+		return bdTrustVerdict{}, fmt.Errorf("checking %s's command tree: %w", id.Path, err)
+	}
 	record(bdTrustCacheEntry{bdTrustVerdict: v})
 	v.Source = "walk"
 	return v, nil
-}
-
-// judgeBdWalk turns a walk into a verdict: an exact match of the visible
-// tree, then the identity checks on the matched inventory (every admission
-// passes them), then the build-info check. Every refusal is built on
-// newBdRefusedVerdict, so it carries the policy and is served from the
-// cache like any other verdict.
-func judgeBdWalk(cityPath, bdPath, sum string, walk bdWalkResult) bdTrustVerdict {
-	inv := walk.inv
-	if inv == nil {
-		walked := -1
-		if walk.stopped {
-			walked = walk.depth
-		}
-		v := newBdRefusedVerdict(sum, nil)
-		v.Version = bdVerdictVersionProbe(cityPath, bdPath)
-		closest := bdClosestPinned(v.Version)
-		v.Closest = closest.Name
-		all := bdflags.DiffInventory(closest, walk.tree, walked, -1)
-		v.DiffCount = len(all)
-		v.Diffs = bdCapVerdictDiffs(all)
-		return v
-	}
-	idRes := bdflags.CheckIdentity(inv, walk.tree, walk.identity, walk.probes, walk.answers)
-	record := &bdIdentityRecord{Paths: idRes.Paths, Probes: idRes.Probes, RootUsage: idRes.RootUsage, RootUsageOK: idRes.RootUsageOK}
-	for _, f := range idRes.Failures {
-		record.Failures = append(record.Failures, bdTruncateUTF8(f.String(), bdDiffDetailCap))
-	}
-	if !idRes.OK() {
-		var diffs []string
-		for _, f := range record.Failures {
-			diffs = append(diffs, "identity: "+f)
-		}
-		v := newBdRefusedVerdict(sum, bdCapVerdictDiffs(diffs))
-		v.DiffCount = len(diffs)
-		v.Version = bdVerdictVersionProbe(cityPath, bdPath)
-		v.Closest = bdRefusalClosest(inv, v.Version).Name
-		v.Identity = record
-		return v
-	}
-	if err := bdBuildInfoCheck(bdPath, inv); err != nil {
-		v := bdBuildInfoRefusal(cityPath, bdPath, sum, inv, err)
-		v.Identity = record
-		return v
-	}
-	v := newBdExactVerdict(sum, inv)
-	v.Identity = record
-	return v
 }
 
 // bdCapVerdictDiffs keeps the first bdDoctorDiffLimit differences, each cut
@@ -626,41 +643,6 @@ func bdRefusalClosest(inv *bdflags.Inventory, version string) *bdflags.Inventory
 		return bdClosestPinned(version)
 	}
 	return inv
-}
-
-// bdBuildInfoRefusal is the verdict for a binary whose tree matched inv but
-// whose build info failed bdBuildInfoCheck: refused, with that one
-// difference, against inv (or, when inv is the Enterprise build, the closest
-// OSS pin).
-func bdBuildInfoRefusal(cityPath, bdPath, sum string, inv *bdflags.Inventory, err error) bdTrustVerdict {
-	version := bdVerdictVersionProbe(cityPath, bdPath)
-	v := newBdRefusedVerdict(sum, []string{bdTruncateUTF8("build info: "+err.Error(), bdDiffDetailCap)})
-	v.DiffCount = 1
-	v.Closest = bdRefusalClosest(inv, version).Name
-	v.Version = version
-	return v
-}
-
-// bdVerdictVersionProbe reads the version a refused binary reports (`bd
-// version`) in the walk's sandbox (bdSandboxCommand), or "" when it cannot.
-// Tests replace it.
-var bdVerdictVersionProbe = func(cityPath, bdPath string) string {
-	home, err := bdWalkScratchDir(cityPath)
-	if err != nil {
-		return ""
-	}
-	defer os.RemoveAll(home) //nolint:errcheck // best-effort cleanup
-	ctx, cancel := context.WithTimeout(context.Background(), bdWalkCommandTimeout)
-	defer cancel()
-	out, err := bdSandboxCommand(ctx, bdPath, home, "version").Output()
-	if err != nil {
-		return ""
-	}
-	version := parseDepVersionLine(bdFirstLine(string(out)))
-	if _, err := bdflags.CompareBdVersions(version, version); err != nil {
-		return ""
-	}
-	return version
 }
 
 // bdTrustCacheEntrySame is the cache's lookup: an entry answers for this
@@ -725,109 +707,6 @@ func removeStaleBdWalkDirs(base string) {
 	}
 }
 
-// bdWalkResult is one structural walk: the tree, how deep it went and
-// whether the stop predicate ended it, the inventory the tree matches
-// exactly (else the differences), and that inventory's identity set and the
-// probes run for it, with their answers.
-type bdWalkResult struct {
-	tree     bdflags.HelpTree
-	depth    int
-	stopped  bool
-	inv      *bdflags.Inventory
-	diffs    map[string][]string
-	identity []string
-	probes   []bdflags.AliasProbe
-	answers  map[string]bdflags.ProbeAnswer
-}
-
-// bdWalkRunnerFor makes the walk's runner; tests replace it with an
-// in-process fake of bd.
-var bdWalkRunnerFor = bdHelpRunnerFor
-
-// bdSplitIdentitySets returns, for inv and the split allowlist, the
-// identity set (R plus every pinned child of a forwarding parent) and the
-// probes a walk of live runs: every pinned alias of every command on a
-// route to a path gc bd forwards, plus each identity-set path the walk did
-// not list.
-func bdSplitIdentitySets(inv *bdflags.Inventory, live bdflags.HelpTree) (identity []string, probes []bdflags.AliasProbe) {
-	required, parents := inv.RouteSets(bdSplitAllowlistPaths())
-	identity = inv.IdentitySet(required, parents)
-	return identity, inv.IdentityProbes(identity, required, live)
-}
-
-// walkBdHelpTree walks the binary's --help tree under one total deadline,
-// stopping at the first level no pinned inventory matches, then, when the
-// tree matches an inventory exactly, probes that inventory's aliases
-// (bdSplitIdentitySets) in the same scratch directory and environment.
-func walkBdHelpTree(cityPath, bdPath string) (bdWalkResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), bdWalkDeadline)
-	defer cancel()
-	home, err := bdWalkScratchDir(cityPath)
-	if err != nil {
-		return bdWalkResult{}, bdWalkSetupError{fmt.Errorf("creating a scratch directory for the walk: %w", err)}
-	}
-	defer os.RemoveAll(home) //nolint:errcheck // best-effort cleanup
-	help := bdWalkRunnerFor(bdPath, home)
-	var w bdWalkResult
-	w.tree, w.depth, w.stopped, err = bdflags.WalkHelpUntil(func(path []string) (string, error) {
-		if err := ctx.Err(); err != nil {
-			return "", fmt.Errorf("the walk exceeded %s", bdWalkDeadline)
-		}
-		return help(ctx, path)
-	}, bdflags.SkipUnpinnedOrUnparsed, 8, func(tree bdflags.HelpTree, depth int) bool {
-		inv, _ := bdflags.MatchHelpTreeToDepth(tree, depth)
-		return inv == nil
-	})
-	if err != nil {
-		return w, err
-	}
-	if w.stopped {
-		w.inv, w.diffs = bdflags.MatchHelpTreeToDepth(w.tree, w.depth)
-	} else {
-		w.inv, w.diffs = bdflags.MatchHelpTree(w.tree)
-	}
-	if w.inv == nil {
-		return w, nil
-	}
-	w.identity, w.probes = bdSplitIdentitySets(w.inv, w.tree)
-	w.answers = make(map[string]bdflags.ProbeAnswer, len(w.probes))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	for _, p := range w.probes {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(p bdflags.AliasProbe) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			var a bdflags.ProbeAnswer
-			if err := ctx.Err(); err != nil {
-				a.Err = fmt.Errorf("the walk exceeded %s", bdWalkDeadline)
-			} else {
-				out, err := help(ctx, strings.Fields(p.Path))
-				a = bdflags.ProbeAnswer{View: bdflags.ParseHelp(out, false), Err: err}
-			}
-			mu.Lock()
-			w.answers[p.Path] = a
-			mu.Unlock()
-		}(p)
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return w, fmt.Errorf("the walk exceeded %s", bdWalkDeadline)
-	}
-	// A probe that failed to run (killed at its timeout, a crash) proves
-	// nothing about identity: it is a walk error, reported and remembered
-	// for bdWalkErrorTTL like any other, never a cached refusal. w.probes is
-	// sorted, so the error named is stable.
-	for _, p := range w.probes {
-		if a := w.answers[p.Path]; a.Err != nil {
-			return w, fmt.Errorf("bd %s --help: %w", p.Path, a.Err)
-		}
-	}
-	return w, nil
-}
-
 // bdTruncateUTF8 cuts s to at most n bytes on a rune boundary.
 func bdTruncateUTF8(s string, n int) string {
 	if len(s) <= n {
@@ -856,20 +735,6 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// bdHelpRunnerFor runs the bd binary at bdPath for a structural walk, in
-// home, in the sandbox every judging run shares (bdSandboxCommand): the
-// caller's environment never reaches the walk, because CLICOLOR_FORCE,
-// BD_NAME, TMPDIR, a BEADS_DIR or a scope's config can all change what
-// --help prints. Each run is its own process group, killed whole on timeout.
-func bdHelpRunnerFor(bdPath, home string) bdHelpRunner {
-	return func(ctx context.Context, path []string) (string, error) {
-		ctx, cancel := context.WithTimeout(ctx, bdWalkCommandTimeout)
-		defer cancel()
-		out, err := bdSandboxCommand(ctx, bdPath, home, append(append([]string(nil), path...), "--help")...).CombinedOutput()
-		return string(out), err
-	}
 }
 
 // bdSandboxNoBeadsDir is the empty directory, inside a walk's scratch
@@ -915,25 +780,93 @@ var errBdUninventoried = errors.New("bd has no pinned gc bd inventory")
 
 // bdSplitInventoryResolver is the resolver doBd uses; tests whose fake bd has
 // no real command tree pin it to an inventory (pinTestBdInventory).
-var bdSplitInventoryResolver = bdInventoryForScope
+var bdSplitInventoryResolver = bdAdmissionForScope
 
-// bdInventoryForScope returns the pinned inventory the scope's bd binary
-// matches, or a *bdUninventoriedError (wrapping errBdUninventoried) that
-// names the binary and its first differences from the closest pinned build.
-func bdInventoryForScope(cityPath string, _ *config.City, target execStoreTarget) (*bdflags.Inventory, error) {
+// bdSplitAdmission is how gc bd admitted the scope's bd binary: the pinned
+// inventory argv resolves against, and how much of it the binary proved.
+type bdSplitAdmission struct {
+	inv *bdflags.Inventory
+	// match is bdMatchExact or bdMatchSubset.
+	match string
+	// verified, for a non-exact admission, is the forwarded and routing
+	// paths (R) whose identity the walk proved; help is forwarded only to
+	// them.
+	verified map[string]bool
+	// rootRunnable is I2: the root's runnable state is the pinned root's,
+	// so bare `gc bd` may run bd's root.
+	rootRunnable bool
+}
+
+// bdExactAdmission is an exact match of inv: everything the tree shows is
+// the pinned tree, so every rule of the exact match applies unchanged.
+func bdExactAdmission(inv *bdflags.Inventory) bdSplitAdmission {
+	return bdSplitAdmission{inv: inv, match: bdMatchExact, rootRunnable: true}
+}
+
+func (a bdSplitAdmission) exact() bool { return a.match == bdMatchExact }
+
+// bdAdmissionFromVerdict is the admission an admitting verdict grants: an
+// exact match, or a subset match whose verified paths are R minus every
+// path an identity failure names. ok is false for a refusal, an override
+// verdict (which this gc does not admit on), or a verdict naming an
+// inventory this gc does not embed.
+func bdAdmissionFromVerdict(v bdTrustVerdict) (bdSplitAdmission, bool) {
+	inv, ok := v.judgedInventory()
+	if !ok || inv == nil {
+		return bdSplitAdmission{}, false
+	}
+	switch v.Match {
+	case bdMatchExact:
+		return bdExactAdmission(inv), true
+	case bdMatchSubset:
+		a := bdSplitAdmission{inv: inv, match: bdMatchSubset, verified: map[string]bool{}}
+		required, _ := inv.RouteSets(bdSplitAllowlistPaths())
+		for _, p := range required {
+			a.verified[p] = true
+		}
+		if v.Subset != nil {
+			for _, f := range v.Subset.Failures {
+				if f.Rule == bdflags.RuleIdentity {
+					delete(a.verified, f.Path)
+				}
+			}
+		}
+		a.rootRunnable = v.Identity != nil && v.Identity.RootUsageOK
+		return a, true
+	}
+	return bdSplitAdmission{}, false
+}
+
+// bdAdmissionForScope returns how the scope's bd binary is admitted, or a
+// *bdUninventoriedError (wrapping errBdUninventoried) that names the binary
+// and its first differences from the closest pinned build.
+func bdAdmissionForScope(cityPath string, _ *config.City, target execStoreTarget) (bdSplitAdmission, error) {
 	bdPath, err := resolveBdBinaryForScope(cityPath, target.ScopeRoot)
 	if err != nil {
-		return nil, err
+		return bdSplitAdmission{}, err
 	}
 	v, err := resolveBdInventory(cityPath, bdPath, bdTrustOpts{})
 	if err != nil {
-		return nil, err
+		return bdSplitAdmission{}, err
 	}
-	inv := bdflags.InventoryByName(v.Inventory)
-	if v.Inventory == "" || inv == nil {
-		return nil, newBdUninventoriedError(bdPath, v)
+	a, ok := bdAdmissionFromVerdict(v)
+	if v.Match == bdMatchOverride {
+		a, ok = bdOverrideAdmission(cityPath, bdPath, v)
 	}
-	return inv, nil
+	if !ok {
+		return bdSplitAdmission{}, newBdUninventoriedError(bdPath, v)
+	}
+	return a, nil
+}
+
+// bdOverrideAdmission is where an override verdict (served from the cache
+// on its own path) becomes an admission. It must re-check that the
+// override record for exactly this path and digest still exists, so that
+// removing the record revokes the admission at once, and recompute what
+// the override leaves out from the current verdict. This gc admits no
+// override.
+func bdOverrideAdmission(_, _ string, _ bdTrustVerdict) (bdSplitAdmission, bool) {
+	return bdSplitAdmission{}, false
 }
 
 // bdVouchUsedEvent is recorded the first time a gc process admits a binary
@@ -948,12 +881,13 @@ func recordBdVouchUsed(cityPath, bdPath, sum, inventory string) {
 	if _, seen := bdVouchUsedOnce.LoadOrStore(bdPath+"\x00"+sum, true); seen {
 		return
 	}
-	payload, err := json.Marshal(map[string]string{"binary": bdPath, "sha256": sum, "inventory": inventory})
+	label := bdInventoryLabel(inventory)
+	payload, err := json.Marshal(map[string]string{"binary": bdPath, "sha256": sum, "inventory": inventory, "pinned_version": label})
 	if err != nil {
 		return
 	}
 	rec := openCityRecorderAt(cityPath, io.Discard)
-	rec.Record(events.Event{Type: bdVouchUsedEvent, Ts: time.Now().UTC(), Actor: eventActor(), Subject: bdPath, Message: "gc bd admitted " + bdPath + " on the city's vouch for " + inventory, Payload: payload})
+	rec.Record(events.Event{Type: bdVouchUsedEvent, Ts: time.Now().UTC(), Actor: eventActor(), Subject: bdPath, Message: "gc bd admitted " + bdPath + " on the city's vouch for bd " + label, Payload: payload})
 	if closer, ok := rec.(io.Closer); ok {
 		_ = closer.Close()
 	}

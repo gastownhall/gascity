@@ -120,10 +120,10 @@ func TestBdVouchRunsTheBuildInfoCheck(t *testing.T) {
 	}
 }
 
-// TestBdVouchBdNeverReusesACachedOrForgedVerdict: gc storage vouch-bd walks
-// for real, so a forged cache row (or vouch) claiming a match for a binary
-// that does not match is refused; gc doctor catches the forged row too.
-func TestBdVouchBdNeverReusesACachedOrForgedVerdict(t *testing.T) {
+// TestBdVouchBdWalksOverACachedMatch: gc storage vouch-bd walks for real,
+// so a cache row (or vouch) claiming a match for a binary whose tree does
+// not match is never vouched for; gc doctor reports the row too.
+func TestBdVouchBdWalksOverACachedMatch(t *testing.T) {
 	c := newBdParityCity(t, bdParityOpts{storage: bdSQLRefusalSplitStorage})
 	pinBdBuildInfoForTest(t)
 	cfg, err := loadBdPassthroughConfig(c.city, os.Stderr)
@@ -138,16 +138,16 @@ func TestBdVouchBdNeverReusesACachedOrForgedVerdict(t *testing.T) {
 	claimed := bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: bdflags.InventorySetFingerprint(), CheckedAt: time.Now(), bdTrustVerdict: newBdExactVerdict(sum, oss)}}}
 	saveBdTrustCache(c.city, claimed)
 	if v, err := resolveBdInventory(c.city, bin, bdTrustOpts{}); err != nil || v.Inventory != oss.Name {
-		t.Fatalf("the fixture's forged row was not served: %+v, %v", v, err)
+		t.Fatalf("the fixture's cached row was not served: %+v, %v", v, err)
 	}
 	if _, err := vouchBdForScope(c.city, bdCityScopeTarget(c.city, cfg)); err == nil || !strings.Contains(err.Error(), "refusing to vouch") {
-		t.Fatalf("vouch-bd over a forged cache row: %v", err)
+		t.Fatalf("vouch-bd over a cached match the tree contradicts: %v", err)
 	}
 	saveBdTrustCache(c.city, claimed)
 	stubBdVerdictVersion(t, oss.PinnedVersion())
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
 	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was cached as bd "+oss.PinnedVersion()+", but its command tree matches no pinned inventory; differences from bd "+oss.PinnedVersion()+":") {
-		t.Fatalf("gc doctor over a forged cache row: %+v", r)
+		t.Fatalf("gc doctor over a cached match the tree contradicts: %+v", r)
 	}
 }
 

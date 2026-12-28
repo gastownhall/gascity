@@ -23,8 +23,8 @@ import (
 // build. `gc storage vouch-bd` records a vouch for a binary that does match
 // (so gc bd skips the walk).
 //
-// gc doctor walks each distinct binary once per run, so neither a forged
-// vouch nor a forged cache row survives it; a walked verdict that differs
+// gc doctor walks each distinct binary once per run, so neither an edited
+// vouch nor an edited cache row survives it; a walked verdict that differs
 // from what the cache or vouch claimed is reported. In gc start's warm-up
 // (cacheOnly) it walks nothing: it reports cached verdicts, and a binary
 // with none is "pending", not a failure.
@@ -67,18 +67,30 @@ func (c *bdInventoryCheck) scopes() []execStoreTarget {
 	return out
 }
 
-func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
+func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
+	verbose := ctx != nil && ctx.Verbose
 	r := &doctor.CheckResult{Name: c.Name()}
 	if c.cfg == nil || workStoreClassHolds(c.cfg) == nil {
 		r.Status = doctor.StatusOK
 		r.Message = "single-store city: gc bd forwards every command, whatever the bd build"
 		return r
 	}
-	var bad, warn, pending []string
-	badScopes := 0
+	var bad, warn, subset, pending []string
+	badScopes, subsetScopes := 0, 0
 	fail := func(lines ...string) {
 		badScopes++
 		bad = append(bad, lines...)
+	}
+	// judge files a verdict: a refusal fails, a subset admission warns.
+	judge := func(scopeRoot, bdPath string, v bdTrustVerdict) {
+		a, ok := bdAdmissionFromVerdict(v)
+		switch {
+		case !ok:
+			fail(bdDoctorRefusalDetails(scopeRoot, bdPath, v)...)
+		case !a.exact():
+			subsetScopes++
+			subset = append(subset, bdDoctorSubsetDetails(scopeRoot, bdPath, v, verbose)...)
+		}
 	}
 	if _, err := loadBdVouches(c.cityPath); err != nil {
 		warn = append(warn, fmt.Sprintf("the vouch file is ignored: %v (gc storage vouch-bd rewrites it)", err))
@@ -107,8 +119,8 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 				pending = append(pending, bdPath)
 			case err != nil:
 				fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
-			case v.Inventory == "":
-				fail(bdDoctorRefusalDetails(target.ScopeRoot, bdPath, v)...)
+			default:
+				judge(target.ScopeRoot, bdPath, v)
 			}
 			continue
 		}
@@ -119,17 +131,18 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		if !c.cachedOnce && (claimErr != nil || claimed.Source != "walk") {
 			v, err = c.resolve(c.cityPath, bdPath, bdTrustOpts{forceWalk: true})
 		}
-		if claimErr == nil && err == nil && claimed.Inventory != "" && claimed.Inventory != v.Inventory {
+		if claimErr == nil && err == nil && claimed.AdmittedInventory != "" && (claimed.AdmittedInventory != v.AdmittedInventory || claimed.Match != v.Match) {
 			how := "cached"
 			if claimed.Vouched {
 				how = "vouched for"
 			}
-			head := fmt.Sprintf("%s: %s was %s as bd %s, but its command tree matches %s", target.ScopeRoot, bdPath, how, bdInventoryLabel(claimed.Inventory), orNone(v.Inventory))
-			if v.Inventory == "" {
+			head := fmt.Sprintf("%s: %s was %s as %s, but its command tree %s", target.ScopeRoot, bdPath, how, bdAdmissionLabel(claimed), bdWalkedAsLabel(v))
+			_, admitted := bdAdmissionFromVerdict(v)
+			if !admitted {
 				head += fmt.Sprintf("; differences from bd %s:", bdPinnedBuildLabel(bdVerdictClosest(v)))
 			}
 			lines := []string{head}
-			if v.Inventory == "" {
+			if !admitted {
 				lines = append(lines, bdDoctorDiffLines(v)...)
 			}
 			fail(lines...)
@@ -138,16 +151,24 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		switch {
 		case err != nil:
 			fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
-		case v.Inventory == "":
-			fail(bdDoctorRefusalDetails(target.ScopeRoot, bdPath, v)...)
+		default:
+			judge(target.ScopeRoot, bdPath, v)
 		}
 	}
 	if len(bad) > 0 {
 		r.Status = doctor.StatusError
 		r.Message = fmt.Sprintf("%d scope(s) run a bd whose command tree matches no pinned gc bd inventory, so gc bd refuses every command there", badScopes)
+		bad = append(bad, subset...)
 		bad = append(bad, warn...)
 		r.Details = bad
 		r.FixHint = fmt.Sprintf("install a bd build gc supports: %s (each scope's details name the build its differences are from), or have the gc maintainers inventory this build", bdPinnedVersionList())
+		return r
+	}
+	if len(subset) > 0 {
+		r.Status = doctor.StatusWarning
+		r.Message = fmt.Sprintf("%d scope(s) run a later bd build that gc admits because everything gc bd forwards is unchanged from a pinned build; gc bd resolves against that pinned build and refuses help for commands it has not vetted", subsetScopes)
+		r.Details = append(append([]string(nil), subset...), warn...)
+		r.FixHint = fmt.Sprintf("nothing is refused; for an exact match install %s, or have the gc maintainers inventory this build", bdPinnedVersionList())
 		return r
 	}
 	if len(warn) > 0 {
@@ -165,13 +186,66 @@ func (c *bdInventoryCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	return r
 }
 
-// orNone names the pinned build a verdict matched by its version, or "no
-// pinned inventory".
-func orNone(s string) string {
-	if s == "" {
-		return "no pinned inventory"
+// bdAdmissionLabel names how a verdict admitted its binary: "bd 1.4.2",
+// or "a later build of bd 1.5.0-rc.2" for a subset admission.
+func bdAdmissionLabel(v bdTrustVerdict) string {
+	if v.Match == bdMatchSubset {
+		return "a later build of bd " + bdInventoryLabel(v.AdmittedInventory)
 	}
-	return "bd " + bdInventoryLabel(s)
+	return "bd " + bdInventoryLabel(v.AdmittedInventory)
+}
+
+// bdWalkedAsLabel says what a walk found: "matches bd 1.4.2", "is a later
+// build of bd 1.5.0-rc.2", or "matches no pinned inventory".
+func bdWalkedAsLabel(v bdTrustVerdict) string {
+	if _, ok := bdAdmissionFromVerdict(v); !ok {
+		return "matches no pinned inventory"
+	}
+	if v.Match == bdMatchSubset {
+		return "is " + bdAdmissionLabel(v)
+	}
+	return "matches " + bdAdmissionLabel(v)
+}
+
+// bdDoctorSubsetDetails are a subset admission's doctor details: one line
+// naming the scope, the binary and the pinned build gc bd resolves against,
+// then what the binary changes from that build, up to bdDoctorDiffLimit
+// lines (every kept one when verbose), then "(and N more)", then what the
+// tripwire saw, if anything.
+func bdDoctorSubsetDetails(scopeRoot, bdPath string, v bdTrustVerdict, verbose bool) []string {
+	head := fmt.Sprintf("%s: %s is admitted as a later build of bd %s: everything gc bd forwards, and every word and flag bd's command lookup uses to reach it, is unchanged; gc bd resolves against bd %s and refuses help for commands it has not vetted; it differs from the pin in:", scopeRoot, bdBinaryLabel(v.Version, bdPath, v.SHA256), bdInventoryLabel(v.AdmittedInventory), bdInventoryLabel(v.AdmittedInventory))
+	out := []string{head}
+	var diffs []string
+	total := 0
+	var tripped []string
+	if v.Subset != nil {
+		diffs, total, tripped = v.Subset.Differences, v.Subset.DifferenceCount, v.Subset.Tripped
+	}
+	limit := bdDoctorDiffLimit
+	if verbose {
+		limit = len(diffs)
+	}
+	for i, d := range diffs {
+		if i >= limit {
+			break
+		}
+		out = append(out, "  "+d)
+	}
+	if len(diffs) == 0 {
+		out = append(out, "  (nothing gc bd's help walk can see)")
+	}
+	total = max(total, len(diffs))
+	if more := total - min(limit, len(diffs)); more > 0 {
+		hint := ""
+		if !verbose && len(diffs) > limit {
+			hint = "; gc doctor --verbose lists more"
+		}
+		out = append(out, fmt.Sprintf("  (and %d more%s)", more, hint))
+	}
+	for _, t := range tripped {
+		out = append(out, "  tripwire: "+t)
+	}
+	return out
 }
 
 // bdDoctorRefusalDetails are a refused binary's doctor details: one line
