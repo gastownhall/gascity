@@ -251,7 +251,7 @@ check.
 | Tool | Min version | macOS | Linux |
 |------|-------------|-------|-------|
 | dolt | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | >= 1.4.0, < 1.5.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
+| bd | >= 1.4.0, < 1.6.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
 | flock | -- | `brew install flock` | `apt install util-linux` |
 
 ### Optional for GitHub gates
@@ -296,22 +296,23 @@ Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` >= 1.4.0 and < 1.5.0, the bd series whose beads
-library it links. `gc init` and `gc start` judge the bd the city runs (its
-`workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`) and refuse one
-outside that range:
+Gas City requires `bd` >= 1.4.0 and < 1.6.0: the 1.5 series, whose beads
+library it links, and the 1.4 series before it. `gc init` and `gc start` judge
+the bd the city runs (its `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on
+`PATH`) and refuse one outside that range:
 
 ```text
-bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)
+bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)
 ```
 
-Below 1.4.0, install a bd 1.4.x release. Back up each store with the bd you
-have now first: bd 1.4 refuses `bd export` and `bd backup` on a store bd 1.3
-left behind. After the upgrade, `gc start` and `gc doctor` list each store that
-needs `bd migrate schema`, which is one-way. At 1.5.0 or above, install a bd
-1.4.x release, or a Gas City release that supports bd 1.5. A prerelease counts
-as its release (`1.4.0-rc.4` is accepted, `1.5.0-rc.1` is refused), and a bd
-whose version is not a release version (`dev`) is allowed with a warning.
+Below 1.4.0, install a bd 1.4.x or 1.5.x release. Back up each store with the
+bd you have now first: bd 1.4 refuses `bd export` and `bd backup` on a store
+bd 1.3 left behind. After the upgrade, `gc start` and `gc doctor` list each
+store that needs `bd migrate schema`, which is one-way. At 1.6.0 or above,
+install a bd 1.4.x or 1.5.x release, or a Gas City release that supports bd
+1.6. A prerelease counts as its release (`1.5.0-rc.1` is accepted,
+`1.6.0-rc.1` is refused), and a bd whose version is not a release version
+(`dev`) is allowed with a warning.
 
 To run an unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn` (exactly that
 value) in gc's environment: gc then warns instead of refusing. `gc doctor`'s
@@ -386,6 +387,19 @@ single-store instead (previous section). These are refused:
 | `gc init --storage=split ~/gas-city-ops` | Pass a non-reserved prefix: `gc init --storage=split --prefix gops ~/gas-city-ops` |
 | `gc init --file` of a split config, or `gc init --from` of a split source whose copy keeps the split, into a name that derives a reserved prefix | `--prefix` is refused with both; give the city another name: `gc init --from examples/gastown --name city-ops ~/gas-city-ops` |
 | `gc rig add` on a split city, for a rig whose prefix is reserved | Give the rig a prefix of its own: `gc rig add --prefix gqlgen ~/src/graphql-code-generator`, or the `prefix` field of an HTTP rig create |
+
+## `gc start` Refuses: Another Live City Uses a Bead Store
+
+`another live city uses a bead store of city "..."` means a store this city
+uses (its city store or a rig's) holds the presence record of another running
+city, as the same rig or as a city store. Two cities on one store adopt each
+other's sessions and claim each other's work, so `gc start` refuses, and
+`gc rig add` refuses a rig the same way. The message names the other city, its
+host and directory, and the fix: rename the rig in one city, attach one city to
+a store of its own, or stop the other city. A city that crashed stops counting
+ten minutes after its last refresh, at the time the message shows. `gc doctor`
+reports the same thing as its `shared-bead-store` check. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
 
 ## `gc bd` Refuses a Command on a Split City
 
@@ -720,6 +734,17 @@ BEADS_DOLT_POOL_WRITE_TIMEOUT=90s
 These values also reach the `bd` commands and agent sessions that inherit the
 supervisor's environment, where they take precedence over the per-workspace
 `.beads/` settings.
+
+For a Beads Cloud (`bd connect`) store, the service file also carries the
+inputs `gc`'s in-process client and `bd` read from the environment, each only
+when it is set in the shell that regenerates the file:
+`BEADS_CREDENTIALS_FILE` (made absolute), `BEADS_HTTP_TOKEN_COMMAND`,
+`BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE`, and `HTTP_PROXY`,
+`HTTPS_PROXY` and `NO_PROXY` in upper and lower case. The raw
+`BEADS_HTTP_TOKEN` is never written unless you name it in
+`GC_SUPERVISOR_ENV`. A proxy set this way applies to all of the supervisor's
+outbound HTTP, not only the bead store, and it stays in the service file until
+the file is regenerated from a shell without it.
 
 Apply the change by regenerating the service file:
 
@@ -1168,6 +1193,28 @@ check the free space first:
 ```bash
 git -C "$ARCHIVE" -c pack.windowMemory=64m -c pack.threads=1 gc
 ```
+
+### Leftover export temp files
+
+Each run writes its work files into one scratch directory,
+`<archive>/.jsonl-export.tmp.XXXXXX`, and removes it when the run exits,
+including on `TERM`, `INT` and `HUP`. A run that is killed outright (`SIGKILL`,
+a power loss) leaves the directory behind, and the next run removes any such
+directory older than 60 minutes. A directory that holds a path Git tracks is
+kept whole, and the run prints one line naming it. Older versions wrote their
+temp files inside each scope directory; the next run also deletes any
+untracked `*/export.jsonl.tmp.*`, `*/issues.jsonl.tmp.*` and
+`*/.~export.jsonl.tmp.*` it finds in a scope directory (never inside a
+`.jsonl-export.tmp.*` run directory). If an old snapshot already committed such a
+file, remove it by hand:
+
+```bash
+git -C <archive> rm --ignore-unmatch -- '*/export.jsonl.tmp.*' '*/issues.jsonl.tmp.*' '*/.~export.jsonl.tmp.*'
+git -C <archive> commit -m "remove committed export temp files"
+```
+
+This removes the files from the current snapshot only. Earlier commits, and any
+remote the archive was already pushed to, still contain them.
 
 ### Enabling off-box backup
 

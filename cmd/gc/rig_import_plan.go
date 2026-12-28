@@ -371,6 +371,13 @@ func rigScopeIsForeign(ref, rig, cityName string) bool {
 // elsewhereCandidates names the blockers the plan must look for outside the
 // rig and the binding: targets of an open infrastructure row's blocking or
 // membership edge that neither holds.
+//
+// A blocking edge's ':'-holding target that bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral: a typed literal such as
+// "discovered-from:<id>" stored as a blocks target) is not looked for: the
+// plan gives it the answer a target no store holds gets, and a store that
+// refuses such an id would otherwise read as one that could not be read,
+// refusing the import.
 func elsewhereCandidates(snap rigSnapshot, gen coordclass.Generation, held map[string]beads.Bead) []string {
 	want := map[string]bool{}
 	moves := infraClassMoves(gen)
@@ -380,7 +387,11 @@ func elsewhereCandidates(snap rigSnapshot, gen coordclass.Generation, held map[s
 		}
 		for _, d := range snap.down[b.ID] {
 			to := d.DependsOnID
-			if !beads.IsReadyBlockingDependencyType(d.Type) && !rigMembershipEdge(d.Type) {
+			blocking := beads.IsReadyBlockingDependencyType(d.Type)
+			if !blocking && !rigMembershipEdge(d.Type) {
+				continue
+			}
+			if blocking && beads.BlockingTargetIsExternalLiteral(b.ID, to) {
 				continue
 			}
 			if _, ok := snap.byID[to]; ok || strings.HasPrefix(to, "external:") {

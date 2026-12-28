@@ -290,6 +290,13 @@ func TestCheckBDRangeCeiling(t *testing.T) {
 		{ceiling: "1.4.0", goModPin: "v1.4.0", bdCurrent: "v1.4.0", wantErr: true},
 		{ceiling: "1.5.0", goModPin: "v1.5.0", bdCurrent: "v1.5.0", wantErr: true},
 		{ceiling: "1.5.0", goModPin: "v1.3.5-0.20261210120000-98652e20e06d", bdCurrent: "garbage", wantErr: true},
+		// The beads 1.5 link: the ceiling moves to 1.6.0 with it.
+		{ceiling: "1.6.0", goModPin: "v1.5.0", bdCurrent: "v1.5.0"},
+		{ceiling: "1.6.0", goModPin: "v1.5.0-rc.1", bdCurrent: "v1.5.0-rc.1"},
+		{ceiling: "1.6.0", goModPin: "v1.3.1-0.20261227074340-47964734fc0a", bdCurrent: "v1.5.0-rc.1"},
+		{ceiling: "1.5.0", goModPin: "v1.5.0-rc.1", bdCurrent: "v1.5.0-rc.1", wantErr: true},
+		{ceiling: "1.5.0", goModPin: "v1.3.1-0.20261227074340-47964734fc0a", bdCurrent: "v1.5.0-rc.1", wantErr: true},
+		{ceiling: "1.7.0", goModPin: "v1.3.1-0.20261227074340-47964734fc0a", bdCurrent: "v1.5.0-rc.1", wantErr: true},
 	} {
 		err := checkBDRangeCeiling(tt.ceiling, tt.goModPin, tt.bdCurrent)
 		if (err != nil) != tt.wantErr {

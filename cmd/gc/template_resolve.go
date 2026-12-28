@@ -403,6 +403,16 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	if err != nil {
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
+	// An operator's own [workspace.env], provider or agent value for an http
+	// client input wins over the controller's (agentEnv merges last), except
+	// BEADS_CREDENTIALS_FILE, which must match the in-process client's.
+	var operatorWorkspaceEnv map[string]string
+	if p.workspace != nil {
+		operatorWorkspaceEnv = p.workspace.Env
+	}
+	operatorLayers := []map[string]string{expandEnvMap(operatorWorkspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(cfgAgent.Env)}
+	withholdOperatorSetLibraryBackendEnv(sessionBackendEnv, operatorLayers...)
+	warnPerCityLibraryBackendCredentialsFile(p.stderr, p.cityPath, p.rigs, operatorLayers...)
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
@@ -862,6 +872,16 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 				qualifiedName, workDir, p.sessionProvider,
 			)
 		}
+	} else if mcpProjection.Provider != "" && p.fs != nil &&
+		isStage2EligibleSession(materializationRT, cfgAgent) && canonWorkDir != scopeRoot &&
+		mcpProjection.IsManaged(p.fs) {
+		// The effective catalog is empty, but this stage-2 workdir still holds
+		// the target gc projected from an earlier one. The same PreStart
+		// removes gc's servers from the target, and its marker, before the
+		// session starts. Like any project-mcp PreStart, it stops the start
+		// when it fails.
+		projectAgent := templateNameFor(cfgAgent, qualifiedName)
+		expandedPreStart = appendProjectMCPPreStart(expandedPreStart, projectAgent, qualifiedName, workDir)
 	}
 	var mcpServers []runtime.MCPServerConfig
 	if mcpInBand {
@@ -978,6 +998,22 @@ func suppressStartupPromptForAgent(cfgAgent *config.Agent) bool {
 }
 
 func sessionBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
+	env, err := sessionScopeBackendEnvWithError(cityPath, rigRoot, rigs)
+	if err != nil {
+		return env, err
+	}
+	// The in-process http lane authenticates from the controller's own
+	// credential ladder; carry its inputs so the session's raw bd and gc bd
+	// reach the same store on the same credential.
+	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, projectLibraryBackendSessionEnv); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// sessionScopeBackendEnvWithError builds the backend env for the session's own
+// bead scope (the city when rigRoot is empty).
+func sessionScopeBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
 	env := map[string]string{
 		// Suppress bd's built-in Dolt auto-start. The gc controller manages
 		// the server; bd's CLI auto-start launches rogue servers from the

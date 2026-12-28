@@ -39,6 +39,11 @@ func TestHookRunExportsItsDeadline(t *testing.T) {
 	if deadline.Before(before.Add(10*time.Second)) || deadline.After(time.Now().Add(10*time.Second)) {
 		t.Fatalf("%s = %s, want now + 10s (run started %s)", hookDeadlineEnv, deadline, before)
 	}
+	// The same deadline bounds the child's store opens, so an http open makes
+	// no extra attempt the run would kill it in the middle of.
+	if want := beads.StoreOpenDeadlineEnv + "=" + strings.TrimSpace(m[1]); !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(want) + `$`).MatchString(stdout.String()) {
+		t.Fatalf("gc hook run child env carries no %s:\n%s", want, stdout.String())
+	}
 }
 
 // TestNestedHookRunKeepsTheEarlierDeadline pins a gc hook run inside another:
@@ -51,6 +56,7 @@ func TestNestedHookRunKeepsTheEarlierDeadline(t *testing.T) {
 	t.Cleanup(func() { hookRunExecutable = originalExecutable })
 	hookRunExecutable = func() (string, error) { return exe, nil }
 	deadlineLine := regexp.MustCompile(`(?m)^` + hookDeadlineEnv + `=(.*)$`)
+	storeDeadlineLine := regexp.MustCompile(`(?m)^` + beads.StoreOpenDeadlineEnv + `=(.*)$`)
 
 	for _, tc := range []struct {
 		name          string
@@ -78,6 +84,10 @@ func TestNestedHookRunKeepsTheEarlierDeadline(t *testing.T) {
 				t.Fatalf("child env carries %d %s entries, want 1:\n%s", len(lines), hookDeadlineEnv, stdout.String())
 			}
 			got := strings.TrimSpace(lines[0][1])
+			storeLines := storeDeadlineLine.FindAllStringSubmatch(stdout.String(), -1)
+			if len(storeLines) != 1 || strings.TrimSpace(storeLines[0][1]) != got {
+				t.Fatalf("child env %s entries = %q, want exactly one equal to %s=%s", beads.StoreOpenDeadlineEnv, storeLines, hookDeadlineEnv, got)
+			}
 			if tc.wantInherited {
 				if got != inherited {
 					t.Fatalf("%s = %s, want the inherited %s", hookDeadlineEnv, got, inherited)

@@ -66,11 +66,16 @@ func TestSplitGlobalFlagsSkipsGlobalFlagValues(t *testing.T) {
 // value flags, so they are carried as value flags: filed as bools (or left
 // out) they would read their value as the verb on the fleet's bd. OSS bd
 // rejects them, so the superset costs nothing there.
+//
+// bd 1.5.0-rc.2 adds -R/--remote (`--remote string`, the named service one
+// command uses). Left out, `bd -R prod create ...` would resolve its verb to
+// "prod".
 func TestGlobalValueFlagsIsComplete(t *testing.T) {
 	want := map[string]bool{
 		"--actor": true, "--database": true, "--db": true, "-C": true,
 		"--directory": true, "--dolt-auto-commit": true, "--format": true,
 		"--mem-profile": true, "--profile": true, "--server-url": true,
+		"-R": true, "--remote": true,
 	}
 	if got := GlobalValueFlags(); !reflect.DeepEqual(got, want) {
 		t.Errorf("GlobalValueFlags() = %v, want %v; re-check `bd --help` persistent flags", got, want)

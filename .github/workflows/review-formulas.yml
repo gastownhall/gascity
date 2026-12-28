@@ -140,8 +140,27 @@ jobs:
       - name: Report routing decision
         run: |
           echo "review-formulas shard: ${{ steps.gate.outputs.reason }}"
+      # A manual dispatch gets the farm only for a commit that a branch or tag
+      # of this repository contains. head_sha is an input, so check the full
+      # SHA the jobs check out against a bare clone, which holds branches and
+      # tags and checks out no files. Anything unverified runs without the
+      # farm's certificate.
+      - name: Verify the requested source commit
+        id: source
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          HEAD_SHA: ${{ inputs.head_sha || github.sha }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          own=false
+          if [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]] &&
+            git clone --quiet --bare --filter=tree:0 "$REPOSITORY_URL" "$RUNNER_TEMP/source.git" &&
+            [[ -n "$(git -C "$RUNNER_TEMP/source.git" for-each-ref --count=1 --contains="$HEAD_SHA" refs/heads refs/tags)" ]]; then
+            own=true
+          fi
+          echo "own=$own" >> "$GITHUB_OUTPUT"
       # Remote execution on rbe-west only for code this repository trusts
-      # (a push, a same-repo PR or a dispatch of a same-repo head) while
+      # (a push, a same-repo PR or a dispatch of a verified commit) while
       # rbe-west is on; otherwise mode cache. A fork repository's own CI
       # (github.repository's owner is not gastownhall, by its id 255961667,
       # which an org rename keeps) is mode local: no rbe-cache, which would
@@ -157,13 +176,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           DISPATCH_HEAD_REPO: ${{ inputs.head_repo }}
+          OWN_SOURCE: ${{ steps.source.outputs.own }}
           REPO: ${{ github.repository }}
         run: |
           trusted=false
           case "$EVENT_NAME" in
             push) trusted=true ;;
             pull_request) [ "$PR_HEAD_REPO" = "$REPO" ] && trusted=true ;;
-            workflow_dispatch) { [ -z "$DISPATCH_HEAD_REPO" ] || [ "$DISPATCH_HEAD_REPO" = "$REPO" ]; } && trusted=true ;;
+            workflow_dispatch) { [ -z "$DISPATCH_HEAD_REPO" ] || [ "$DISPATCH_HEAD_REPO" = "$REPO" ]; } && [ "$OWN_SOURCE" = true ] && trusted=true ;;
           esac
           mode=cache
           if [ "$FORK_REPO" = true ]; then
@@ -178,8 +198,9 @@ jobs:
   # The six review-formula tests (scripts/test-integration-shard's
   # formula_tests: .bazelrc test:integration-review-formulas) as one Bazel
   # run of //test/integration:integration_test, executing on rbe-west. A
-  # trusted run (push, same-repo PR, same-repo dispatch) runs remotely;
-  # anything else (a fork head via the label dispatcher, or rbe-west off)
+  # trusted run (push, same-repo PR, dispatch of a verified commit) runs
+  # remotely; anything else (a fork head via the label dispatcher, an
+  # unverified dispatch commit, or rbe-west off)
   # executes here with lookups in the anonymous read-only cache, as
   # bazel.yml's mode cache does; mode local (a fork repository's own CI)
   # executes here without them.

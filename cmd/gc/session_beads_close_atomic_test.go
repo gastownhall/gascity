@@ -592,7 +592,7 @@ func (l *bdCloseLedger) run(_, name string, args ...string) ([]byte, error) {
 func (l *bdCloseLedger) update(args []string) ([]byte, error) {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--json", l.bead.ID:
+		case "--json", "--", l.bead.ID:
 		case "--status":
 			i++
 			l.bead.Status = args[i]

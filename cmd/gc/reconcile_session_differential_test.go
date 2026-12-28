@@ -921,7 +921,7 @@ func (w *v2World) once(t *testing.T) bool {
 	}
 	w.lane.orphanRelease(context.Background(), env)
 	if now := s.clk.Now(); w.repaired.IsZero() || now.Sub(w.repaired) >= externalReadsRepairInterval {
-		runBackstopDemandRepairs(context.Background(), env, io.Discard)
+		runBackstopDemandRepairs(context.Background(), env, nil, io.Discard)
 		w.repaired = now
 	}
 	s.audit("v2")

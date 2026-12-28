@@ -2362,3 +2362,31 @@ func TestStartRefusesARestrictionT3CannotCarry(t *testing.T) {
 		})
 	}
 }
+
+// A T3 thread carries bd's personal-remote opt-out as its session does, on both
+// the doltlite and the server return paths; a session without it gets none.
+func TestBuildThreadEnv_ForwardsPersonalRemotesOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"pinned on", map[string]string{"GC_AGENT": "a", "BD_NO_PERSONAL_REMOTES": "1"}, "1"},
+		{"config opt-back-in", map[string]string{"GC_AGENT": "a", "BD_NO_PERSONAL_REMOTES": "0"}, "0"},
+		{"doltlite path", map[string]string{"GC_AGENT": "a", "GC_BEADS_BACKEND": "doltlite", "BD_NO_PERSONAL_REMOTES": "1"}, "1"},
+		{"absent", map[string]string{"GC_AGENT": "a"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := buildThreadEnv(tc.env)["BD_NO_PERSONAL_REMOTES"]
+			if tc.want == "" {
+				if ok {
+					t.Fatalf("thread env BD_NO_PERSONAL_REMOTES = %q, want it absent", got)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("thread env BD_NO_PERSONAL_REMOTES = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -699,7 +699,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// rewrites gc.routed_to on open ready work, so it uses its own cache; the
 	// scale-check and named-session probes read after those writes and share a
 	// second cache created below. See readyDemandCache.
-	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	//
+	// Every read point reads through passReads: legacy's reads, whose live
+	// ones skip a store that just failed them while this city's controller runs
+	// here (demand_live_backoff.go).
+	passReads := controllerDemandReads(cityPath, cfg)
+	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
@@ -783,7 +788,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pool never wakes for it.
 		subPhaseStart = trace.demandNow()
 		var unassignedRoutedPartial bool
-		unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, unassignedRoutedPartial = collectOpenUnassignedRoutedWork(cityPath, cfg, store, rigStores, suspendedRigPaths, stderr, pass, nil)
+		unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, unassignedRoutedPartial = collectOpenUnassignedRoutedWork(cityPath, cfg, store, rigStores, suspendedRigPaths, stderr, pass, passReads)
 		// Same repair as above, over the open/unassigned collection: a bead
 		// released back to open by a drain is clobbered the same way an
 		// in_progress one is, and never appears in assignedWorkBeads once
@@ -820,7 +825,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pre-rewrite legacy routes and miss the canonical cold pool, because
 		// an explicit-handle CachingStore returns its memoized pre-write live
 		// snapshot as the authoritative demand read.
-		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
 		})
@@ -2102,10 +2107,8 @@ func collectAssignedWorkBeadsWithStores(
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
-		for _, err := range r.errs {
-			log.Printf("collectAssignedWorkBeads: %v", err)
-			partial = true
-		}
+		logAssignedWorkErrs(r.errs)
+		partial = partial || len(r.errs) > 0
 	}
 	// Skip the Ready handoff probe only for assignees that already have a
 	// GENUINELY-ready captured bead in that store (in-progress, molecule root,
@@ -2174,12 +2177,23 @@ func collectAssignedWorkBeadsWithStores(
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
-		for _, err := range r.errs {
-			log.Printf("collectAssignedWorkBeads: %v", err)
-			partial = true
-		}
+		logAssignedWorkErrs(r.errs)
+		partial = partial || len(r.errs) > 0
 	}
 	return result, resultStores, resultStoreRefs, readyAssigned, partial
+}
+
+// logAssignedWorkErrs logs one leg's assigned-work read failures, each of
+// which makes the collection partial. A live read the backoff skipped is left
+// out: the backoff logs it once per window (demandLiveBackoff), and the Ready
+// pass would repeat it once per assignee on every pass.
+func logAssignedWorkErrs(errs []error) {
+	for _, err := range errs {
+		if errors.Is(err, errDemandLiveReadBackedOff) {
+			continue
+		}
+		log.Printf("collectAssignedWorkBeads: %v", err)
+	}
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {

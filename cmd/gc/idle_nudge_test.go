@@ -162,8 +162,9 @@ func TestPoolClaimBackstopContent_ProcedureNudgeStillAsksToClaim(t *testing.T) {
 // TestClaimRecoveryTextIgnoresTheConfiguredNudge crosses the configured nudge
 // values a pack can ship with every claim-recovery site: each sends its own
 // built-in text (issue #9196). The configured nudge's presence still gates
-// the legacy continuation and unstarted-execution lanes, and a template not in
-// the config gets "" at every site.
+// the legacy continuation lane; the unstarted-execution lane asks a seat
+// whatever its template configures (#6748). A template not in the config gets
+// "" at every site.
 func TestClaimRecoveryTextIgnoresTheConfiguredNudge(t *testing.T) {
 	const bead = "work-b"
 	sites := []struct {
@@ -182,7 +183,7 @@ func TestClaimRecoveryTextIgnoresTheConfiguredNudge(t *testing.T) {
 			s.Metadata[executionClaimStartedKey] = startedValue(s, bead)
 			return (poolExecutionBackstop{cfg: cfg}).content(s)
 		}},
-		{name: "execution backstop, unstarted", configuredOnly: true, want: ladderClaimedNudge, text: func(cfg *config.City, s beads.Bead) string {
+		{name: "execution backstop, unstarted", want: ladderClaimedNudge, text: func(cfg *config.City, s beads.Bead) string {
 			s.Metadata[executionClaimNudgeWorkKey] = bead
 			return (poolExecutionBackstop{cfg: cfg}).content(s)
 		}},

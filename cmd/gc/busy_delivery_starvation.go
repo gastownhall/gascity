@@ -78,17 +78,24 @@ func starvedQueuedNudgeDelivery(sp runtime.Provider, name string) (delivery work
 // starvedQueuedNudgeBypass is starvedQueuedNudgeDelivery for target, the
 // one path that types a queued delivery into a session its activity clock
 // calls busy: a starved queue bypassing the quiescence gate on the screen's
-// turn look (an immediate delivery). Under the program-status switch on, a
-// target whose provider declares hold_mid_turn (its program aborts a turn
-// input is typed into) has that bypass vetoed while a fresh read of its
-// program's record says a turn is running (runtime.ProgramRecordTypingHold):
-// the screen can show no turn while one runs (the 2026-11-04 Tier-4 cohort:
-// 9 of 16 long Codex turns aborted by this bypass). A vetoed bypass holds,
-// as a turn on screen does: nothing is claimed or charged, and the next pass
-// asks again. The poller's other deliveries, the quiescence gate's own
-// included, decide as without the record; the conversation lane's quiescence
-// boundary takes the same hold (laneRecordTypingHold). Under the shadow switch the bypass's
-// verdict is recorded beside the record's (starved_bypass), read fresh.
+// turn look (an immediate delivery). The screen can show no turn while one
+// runs (the 2026-11-04 Tier-4 cohort: 9 of 16 long Codex turns aborted by
+// this bypass), so a target whose provider declares hold_mid_turn (its
+// program aborts a turn input is typed into) takes the bypass only on a
+// fresh read of its program's own record that decides and shows no working
+// turn (runtime.ProgramRecordTypingHold), under the program-status switch
+// on. A record that says working holds, and so does one that decides
+// nothing (silent, cleared, a reader lost, a pane not armed or not
+// declaring the hold): the screen's look is all that would remain, and it
+// is what aborted those turns. Under any other switch no record is read,
+// so such a target never takes the bypass (holdMidTurnWithoutRecord). A
+// held bypass holds as a turn on screen does: nothing is claimed or
+// charged, the next pass asks again, and the quiescence gate delivers once
+// the session reads quiet. The conversation lane's starved boundary takes
+// the same look (laneStarvedHold). The poller's other deliveries, the
+// quiescence gate's own included, decide as without the record. Under the
+// shadow switch the bypass's verdict is recorded beside the record's
+// (starved_bypass), read fresh.
 func starvedQueuedNudgeBypass(target nudgeTarget, sp runtime.Provider, now time.Time) (worker.NudgeDelivery, bool, error) {
 	how, hold, _, err := starvedBypassLook(target, sp, now)
 	return how, hold, err
@@ -98,8 +105,10 @@ func starvedQueuedNudgeBypass(target nudgeTarget, sp runtime.Provider, now time.
 // whether the fresh read of the program's record it took decided
 // (runtime.ProgramStatus.Decides): it takes one only for an immediate bypass
 // the screen allows, of a target that declares hold_mid_turn under the
-// switch on (programHoldDeclared), and decided is false wherever it took
-// none.
+// switch on (programHoldDeclared), and holds there unless that read decides
+// and shows no working turn; decided is false wherever it took none. An
+// immediate bypass of a target declaring hold_mid_turn under any other
+// switch (holdMidTurnWithoutRecord) holds, with no record read.
 func starvedBypassLook(target nudgeTarget, sp runtime.Provider, now time.Time) (how worker.NudgeDelivery, hold, decided bool, err error) {
 	programShadowDecideForTarget(target)
 	how, hold, err = starvedQueuedNudgeDelivery(sp, target.sessionName)
@@ -112,11 +121,22 @@ func starvedBypassLook(target nudgeTarget, sp runtime.Provider, now time.Time) (
 	}
 	runtime.ShadowCompareFresh(sp, target.sessionName, target.sessionID, target.providerFamily(),
 		runtime.ProgramPointStarvedBypass, scrape, now, runtime.ProgramTurnHoldVerdict)
-	if hold || !target.programHoldDeclared() {
+	if hold {
+		return how, true, false, nil
+	}
+	if target.holdMidTurnWithoutRecord() {
+		// The screen alone allows the bypass, and no record of the program's
+		// own is read to check it: hold, as the lane's starved boundary does.
+		return how, true, false, nil
+	}
+	if !target.programHoldDeclared() {
 		return how, hold, false, nil
 	}
+	// Only a read that decides and shows no working turn opens the bypass:
+	// an undecided record leaves the screen's look alone, as above.
 	r, held := runtime.ProgramRecordTypingHold(sp, target.sessionName, now)
-	return how, held, r.Status.Decides(), nil
+	decided = r.Status.Decides()
+	return how, held || !decided, decided, nil
 }
 
 // programHoldDeclared reports whether target's resolved provider declares

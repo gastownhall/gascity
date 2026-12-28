@@ -70,10 +70,7 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 		if err != nil {
 			return nil, err
 		}
-		credentialsFile := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
-		if credentialsFile == "" && !hosted {
-			credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
-		}
+		credentialsFile := completeBindingCredentialsFile(env, cityPath, hosted)
 		setExecProjectedBackendEnvEmpty(env)
 		if credentialsFile != "" {
 			env["BEADS_CREDENTIALS_FILE"] = credentialsFile
@@ -87,6 +84,30 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 		}
 		return runner(dir, name, args...)
 	}
+}
+
+// completeBindingCredentialsFile returns the BEADS_CREDENTIALS_FILE a bd child
+// of a complete storage binding at scopeRoot must name: env's value, else
+// (outside the hosted provider, whose bindings take nothing ambient) the
+// controller's own, always made absolute against the controller's working
+// directory, since the child runs elsewhere. A library-extension (http) scope
+// also names bd's default file when it exists, so every bd gc spawns for it
+// (gc bd, hooks and their claims, work queries, orders, the city runner) reads
+// the file the controller's in-process client reads and shares bd's token
+// cache beside it. FilterInherited strips the key from inherited env, so the
+// caller sets it as an override; "" means none.
+func completeBindingCredentialsFile(env map[string]string, scopeRoot string, hosted bool) string {
+	credentialsFile := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
+	if credentialsFile == "" && !hosted {
+		credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
+	}
+	if credentialsFile != "" {
+		return doltauth.ResolveCredentialsFile(credentialsFile)
+	}
+	if !hosted && scopeNamesLibraryExtensionBackend(scopeRoot) {
+		return libraryBackendCredentialFile()
+	}
+	return ""
 }
 
 // workspacePinnedBdBinary resolves the pinned bd executable in the order
@@ -234,12 +255,16 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 // The city scope and rigs that inherit its backend use the workspace pin so
 // every command speaks the same schema as the managed runtime. A rig whose
 // metadata names the dolt backend but whose endpoint is inherited from the
-// city is served by the city's managed Dolt and so inherits the pin too. A rig
-// that explicitly overrides the city backend keeps the ambient lookup unless it
-// carries a complete storage binding of its own. An ambient miss is
-// errBdNotOnPath so callers can phrase their own remediation; a configured
-// but unresolvable pin is returned verbatim rather than masked as a missing
-// binary.
+// city is served by the city's managed Dolt and so inherits the pin too, and
+// so does a gc-owned proxied-server rig (what `gc rig add` creates in a
+// born-split city): its metadata names a backend of its own, but it is gc's
+// own managed store, and its runtime env starts from the city's, which carries
+// the pinned BD_BIN, so gc's own bd calls for it already run the pin (#9262).
+// A rig that explicitly overrides the city backend otherwise keeps the ambient
+// lookup unless it carries a complete storage binding of its own. An ambient
+// miss is errBdNotOnPath so callers can phrase their own remediation; a
+// configured but unresolvable pin is returned verbatim rather than masked as a
+// missing binary.
 func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
 	if err != nil {
@@ -247,7 +272,8 @@ func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 	}
 	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot) ||
 		scopeInheritsCityDoltEndpoint(cityPath, scopeRoot)
-	if bound || usesCityBackend {
+	gcOwnedProxied := !bound && !usesCityBackend && scopeUsesProxiedDoltMode(cityPath, scopeRoot)
+	if bound || usesCityBackend || gcOwnedProxied {
 		pinned, err := workspacePinnedBdBinary(cityPath)
 		if err != nil {
 			return "", err
@@ -747,10 +773,7 @@ func applyCompleteNonDoltStorageBindingEnv(env map[string]string, cityPath, scop
 	if err != nil {
 		return true, err
 	}
-	credentialsFile := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
-	if credentialsFile == "" && !hosted {
-		credentialsFile = strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE"))
-	}
+	credentialsFile := completeBindingCredentialsFile(env, scopeRoot, hosted)
 	setExecProjectedBackendEnvEmpty(env)
 	if credentialsFile != "" {
 		env["BEADS_CREDENTIALS_FILE"] = credentialsFile
@@ -2718,8 +2741,11 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 	// Every env this builds is for a child gc runs for its own store,
 	// lifecycle or probe work, so it never carries bd's migrate consent
 	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
-	// gc's first bd read migrate every store.
-	return beads.WithoutBDMigrateConsentEnv(out)
+	// gc's first bd read migrate every store. Nor a bd remote selector: gc
+	// resolves the scope's store itself (beads.BDRemoteSelectorEnvKeys). And
+	// bd's personal-remote opt-out is pinned on, so the child authenticates
+	// through the credential ladder gc projects, never a saved login.
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(out))
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to
@@ -2738,6 +2764,34 @@ var hostedBeadsCredentialPassthroughKeys = []string{
 	"EIA_SCOPES",
 	"STS_MACHINE_URL",
 	"STS_TOKEN_URL",
+	// bd's HTTP backend credential command (host=command). Like
+	// BEADS_DOLT_CREDENTIAL_COMMAND it names a helper, not a secret value, but
+	// "TOKEN" marks it sensitive; without it every gc-spawned bd that targets an
+	// HTTP beads store runs unauthenticated. The raw BEADS_HTTP_TOKEN stays
+	// filtered: it is a secret value, not a reference.
+	beadsHTTPTokenCommandEnv,
+}
+
+// beadsHTTPTokenCommandEnv names the helper bd runs to mint a bearer token for
+// an HTTP beads store ("host=command", one host per value).
+const beadsHTTPTokenCommandEnv = "BEADS_HTTP_TOKEN_COMMAND"
+
+// projectBeadsHTTPTokenCommandExecEnv copies the controller's ambient
+// BEADS_HTTP_TOKEN_COMMAND into an exec-order env map. Order exec commands get
+// it back from preserveHostedBeadsCredentialEnv, but condition checks merge the
+// map over a filtered environment and never pass through that step, so a check
+// that runs `gc bd` or bd against an HTTP store would otherwise run
+// unauthenticated. A value already in the map is kept, and an empty ambient
+// value is not projected. An explicit [order.env] entry also wins, but not by
+// being in the map here: orderExecEnvWithError applies the [order.env] entries
+// after this projection, so they overwrite whatever it set.
+func projectBeadsHTTPTokenCommandExecEnv(env map[string]string) {
+	if env == nil || strings.TrimSpace(env[beadsHTTPTokenCommandEnv]) != "" {
+		return
+	}
+	if ambient := strings.TrimSpace(os.Getenv(beadsHTTPTokenCommandEnv)); ambient != "" {
+		env[beadsHTTPTokenCommandEnv] = ambient
+	}
 }
 
 // githubTokenExecEnvKeys are the GitHub CLI auth env vars an exec order needs
