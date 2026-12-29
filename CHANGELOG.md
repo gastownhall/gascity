@@ -3252,6 +3252,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Graph steps (graph.v2 formula steps) are not affected. Before a long wait,
   run `gc runtime heartbeat --duration <d>`; a foreground wait also holds a
   claude or codex seat on tmux while its busy indicator shows (#6748).
+
 - **A Beads Cloud project's read load can saturate today's smallest cell,
   whatever the session count.** On a city whose work store is a Beads Cloud
   project, the read load on today's smallest cell is dominated by gc's
@@ -3267,6 +3268,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   store's open set in one request (#10337); further reductions in the
   controller's reads, metadata filtering in the cell, and cell capacity work
   are planned.
+
 - **On Beads Cloud, a gc command or order can be refused by the 45 s
   containment wait.** On a split city, a gc CLI command that touches the
   infrastructure classes (for example `gc session suspend`) and cannot use the
@@ -3283,6 +3285,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raise hook timeouts. Retry, or manage sessions through the supervisor API
   instead: `POST /v0/city/<city>/session/<id>/suspend` or `.../wake`, with an
   `X-GC-Request` header (any non-empty value).
+
 - **Pack orders that walk `gc bd list` by metadata read the whole store on
   Beads Cloud.** Today's Beads Cloud cells do not apply metadata filters, so an
   order that runs `gc bd list --status open --metadata-field ...` reads every
@@ -3290,6 +3293,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every bead, closed ones included. The gastownhall/workflows pack's PR and bug
   orders are the main example (gastownhall/workflows#196). Metadata filtering
   in the cell is planned.
+
 - **Beads Cloud: prerelease projects only, as in 1.5.3.** On a project whose
   gateway stamps the actor with the token's subject, as Beads Cloud production
   does, gc's claims (`gc hook --claim`, an agent's `bd update --claim`) are not
