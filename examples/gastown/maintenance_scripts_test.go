@@ -7830,14 +7830,30 @@ func TestSpawnStormDetectCountsComebacksNotSweeps(t *testing.T) {
 		pool string
 		// rigs is the gc rig list answer, when the sweep reads one.
 		rigs string
+		// show is what gc bd show answers about a tracked bead this sweep,
+		// as the JSON fields that follow its id. Empty means open and
+		// unassigned; "unreadable" makes the read fail.
+		show string
+		// seen, when set, is whether the seen file still has to hold ga-loop
+		// after this sweep: "kept" or "dropped".
+		seen string
 	}
 	var (
 		reset      = sweep{pool: `[{"id":"ga-loop","status":"open","updated_at":"2026-11-03T07:00:00Z","metadata":{"recovered":"true"}}]`}
 		resetAgain = sweep{pool: `[{"id":"ga-loop","status":"open","updated_at":"2026-11-03T07:12:00Z","metadata":{"recovered":"true"}}]`}
 		untimed    = sweep{pool: `[{"id":"ga-loop","status":"open","metadata":{"recovered":"true"}}]`}
 		elsewhere  = sweep{pool: `[{"id":"ga-other","status":"open","updated_at":"2026-11-03T07:00:00Z"}]`}
-		empty      = sweep{pool: `[]`}
 		suspended  = sweep{pool: `[]`, rigs: `{"rigs":[{"name":"city","prefix":"gc","hq":true,"suspended":false},{"name":"loop","prefix":"ga","hq":false,"suspended":true}]}`}
+
+		// Out of the pool and still waiting: nothing has claimed it.
+		deferred   = sweep{pool: `[]`, show: `"status":"deferred"`, seen: "kept"}
+		blocked    = sweep{pool: `[]`, show: `"status":"blocked"`, seen: "kept"}
+		behindDep  = sweep{pool: `[]`, show: `"status":"open"`, seen: "kept"}
+		unreadable = sweep{pool: `[]`, show: "unreadable", seen: "kept"}
+		// Out of the pool because something claimed it.
+		working  = sweep{pool: `[]`, show: `"status":"in_progress"`, seen: "dropped"}
+		hooked   = sweep{pool: `[]`, show: `"status":"hooked"`, seen: "dropped"}
+		assigned = sweep{pool: `[]`, show: `"status":"open","assignee":"gascity/builder"`, seen: "dropped"}
 	)
 	for _, tc := range []struct {
 		name   string
@@ -7849,7 +7865,15 @@ func TestSpawnStormDetectCountsComebacksNotSweeps(t *testing.T) {
 		{name: "leaves the pool and comes back reset again", sweeps: []sweep{reset, elsewhere, resetAgain}, want: 2},
 		{name: "leaves the pool and comes back unwritten", sweeps: []sweep{reset, elsewhere, reset}, want: 1},
 		{name: "no updated_at, waits in the pool", sweeps: []sweep{untimed, untimed}, want: 1},
-		{name: "no updated_at, leaves the pool and comes back", sweeps: []sweep{untimed, empty, untimed}, want: 2},
+		{name: "no updated_at, deferred and back", sweeps: []sweep{untimed, deferred, untimed}, want: 1},
+		{name: "no updated_at, blocked and back", sweeps: []sweep{untimed, blocked, untimed}, want: 1},
+		{name: "no updated_at, open behind a dependency and back", sweeps: []sweep{untimed, behindDep, untimed}, want: 1},
+		{name: "no updated_at, deferred over two sweeps and back", sweeps: []sweep{untimed, deferred, deferred, untimed}, want: 1},
+		{name: "no updated_at, unreadable while out of the pool", sweeps: []sweep{untimed, unreadable, untimed}, want: 1},
+		{name: "no updated_at, seen in progress and back", sweeps: []sweep{untimed, working, untimed}, want: 2},
+		{name: "no updated_at, seen hooked and back", sweeps: []sweep{untimed, hooked, untimed}, want: 2},
+		{name: "no updated_at, seen assigned while open and back", sweeps: []sweep{untimed, assigned, untimed}, want: 2},
+		{name: "no updated_at, deferred, then claimed, then back", sweeps: []sweep{untimed, deferred, working, untimed}, want: 2},
 		{name: "no updated_at, its rig suspended and resumed", sweeps: []sweep{untimed, suspended, untimed}, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -7867,7 +7891,11 @@ case "$1" in
       if [ -n "$seen" ]; then id="$a"; break; fi
       [ "$a" = "--" ] && seen=1
     done
-    printf '[{"id":"%s","status":"open","title":"Looping bead"}]\n' "$id"
+    if [ "$SPAWN_STORM_SHOW" = "unreadable" ]; then
+      printf 'database unavailable\n' >&2
+      exit 1
+    fi
+    printf '[{"id":"%s",%s,"title":"Looping bead"}]\n' "$id" "$SPAWN_STORM_SHOW"
     ;;
 esac
 exit 0
@@ -7884,13 +7912,31 @@ exit 0
 				"SPAWN_STORM_THRESHOLD": "2",
 				"PATH":                  binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 			}
-			for _, sw := range tc.sweeps {
+			for i, sw := range tc.sweeps {
 				env["SPAWN_STORM_READY_JSON"] = sw.pool
+				env["SPAWN_STORM_SHOW"] = sw.show
+				if sw.show == "" {
+					env["SPAWN_STORM_SHOW"] = `"status":"open"`
+				}
 				delete(env, "FAKE_RIG_LIST_JSON")
 				if sw.rigs != "" {
 					env["FAKE_RIG_LIST_JSON"] = sw.rigs
 				}
 				runScript(t, coreScriptPath("spawn-storm-detect.sh"), env)
+				if sw.seen == "" {
+					continue
+				}
+				data, err := os.ReadFile(filepath.Join(stateDir, "spawn-storm-seen.json"))
+				if err != nil {
+					t.Fatalf("ReadFile(seen): %v", err)
+				}
+				var seen map[string]string
+				if err := json.Unmarshal(data, &seen); err != nil {
+					t.Fatalf("Unmarshal(seen): %v\n%s", err, data)
+				}
+				if _, kept := seen["ga-loop"]; kept != (sw.seen == "kept") {
+					t.Errorf("after sweep %d the seen record of ga-loop is kept = %v, want %s\nseen: %s", i+1, kept, sw.seen, data)
+				}
 			}
 
 			counts := readSpawnStormLedger(t, filepath.Join(stateDir, "spawn-storm-counts.json"))
