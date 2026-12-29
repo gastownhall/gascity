@@ -426,6 +426,34 @@ type NativeDoltStore struct {
 	// handed to anyone. See markLibraryExtensionStore.
 	revisionFencesWithheld string
 	libraryExtension       bool
+	// servedRows marks a store whose storage was opened by a backend the
+	// linked beads library has registered (http), not by one of the library's
+	// own Dolt engines. Every scope-rooted open sets it from the scope, so it
+	// holds for a store the factory never marked, such as a class binding's
+	// engine. See listIncludesCompleteDependencies.
+	servedRows bool
+
+	// remoteOneRead is the one-request raw-open listing's cool-down, and
+	// remoteFullScanOneRead a full scan's on a store opened without a
+	// remoteLedgerKey; see native_list_remote_one_read.go.
+	remoteOneRead         nativeListRemoteOneReadState
+	remoteFullScanOneRead nativeListRemoteOneReadState
+	// remoteActiveScanOneRead is the cache's full scan's, on a store opened
+	// without a remoteLedgerKey; see native_list_remote_active_scan.go.
+	remoteActiveScanOneRead nativeListRemoteOneReadState
+	// closedExclusionOff latches when the backend refused the cache scan's
+	// exclude_status (it does not serve issues.list.filters); the scan then
+	// reads the whole ledger for the store's lifetime.
+	closedExclusionOff atomic.Bool
+	// remoteLedgerKey names the remote ledger a library-extension store reads
+	// (libraryOpenRetryKey: the server URL and project its scope names). Its
+	// full scans share the process's one-request cool-down for that ledger
+	// with every other store of it. The factory sets it before the store is
+	// handed out (noteRemoteLedger); empty keeps the store's own.
+	remoteLedgerKey string
+	// fullScanOneReadLimitOverride, when positive, replaces
+	// nativeListRemoteFullScanOneReadLimit. Tests set it directly.
+	fullScanOneReadLimitOverride int
 
 	// poolStale marks a handle whose pooled connections point at a proxy
 	// generation that has already been replaced, so the next read must reconnect
@@ -661,6 +689,7 @@ func newNativeDoltStoreAtWithCredentialCommand(parent context.Context, scopeRoot
 	}
 	store := newNativeDoltStoreWithStorageAndPrefix(storage, nativeDoltStoreActor, prefix)
 	store.localStrings = newLocalSidecar(filepath.Join(scopeRoot, ".beads", "local-strings.json"))
+	store.servedRows = scopeServedByLibraryBackend(scopeRoot)
 	for _, opt := range opts {
 		opt(store)
 	}
@@ -677,6 +706,7 @@ func newNativeDoltStoreAtWithoutAmbientEnv(parent context.Context, scopeRoot, cr
 	}
 	store := newNativeDoltStoreWithStorageAndPrefix(storage, nativeDoltStoreActor, prefix)
 	store.localStrings = newLocalSidecar(filepath.Join(scopeRoot, ".beads", "local-strings.json"))
+	store.servedRows = scopeServedByLibraryBackend(scopeRoot)
 	for _, opt := range opts {
 		opt(store)
 	}
@@ -820,6 +850,17 @@ func NewNativeDoltStoreOverStorageForTest(storage NativeStorage) *NativeDoltStor
 	return newNativeDoltStoreForTest(storage)
 }
 
+// NewServedNativeDoltStoreOverStorageForTest is NewNativeDoltStoreOverStorageForTest
+// for a storage handle a registered backend serves, such as one bdhttp.Open
+// returns. The store is marked the way an open of a served scope marks it
+// (servedRows), so its rows do not vouch for their edges, which lets a test in
+// another package drive the http read path with no workspace on disk.
+func NewServedNativeDoltStoreOverStorageForTest(storage NativeStorage) *NativeDoltStore {
+	store := newNativeDoltStoreForTest(storage)
+	store.servedRows = true
+	return store
+}
+
 func newNativeDoltStoreForTest(storage beadslib.Storage, opts ...NativeDoltStoreOption) *NativeDoltStore {
 	store := newNativeDoltStoreWithStorage(storage, "native-test")
 	store.listPushableTypes = nativeListDefaultPushableTypes
@@ -837,8 +878,34 @@ func (s *NativeDoltStore) IDPrefix() string {
 	return s.idPrefix
 }
 
+// listIncludesCompleteDependencies reports whether every row this store's List
+// and Ready return carries its complete outgoing edge set, so that a
+// CachingStore over it may install a row's edges, or their absence, as the
+// bead's whole topology (depsComplete) and answer DepList, DepListBatch and
+// readiness from that snapshot.
+//
+// It holds for the library's own engines (a Dolt server, embedded Dolt, a
+// proxied server): their listing and ready reads select every edge of every
+// row in the same statement as the row, so a row with no edges has none.
+//
+// It does not hold for a store whose storage a registered backend opened (an
+// http workspace, servedRows) or that the factory opened through its
+// library-extension arm (libraryExtension). Such a row is what the server put
+// on the wire, and a served row may carry no edges at all while the server's
+// dependency endpoint holds them: a cache that installed it would answer
+// "no edges" for every bead, and every reader of those edges would serve a
+// dependent whose blocker is still open. Its rows are installed as incomplete
+// instead, so the cache reads edges and readiness from the store.
 func (s *NativeDoltStore) listIncludesCompleteDependencies() bool {
-	return true
+	return s != nil && !s.libraryExtension && !s.servedRows
+}
+
+// listOmitsDependencies reports that this store's listing rows may omit edges
+// the bead has, by design: its storage a served backend opened
+// (listDependencyOmissionStore). It is the converse of
+// listIncludesCompleteDependencies for a live store.
+func (s *NativeDoltStore) listOmitsDependencies() bool {
+	return s != nil && (s.libraryExtension || s.servedRows)
 }
 
 func (s *NativeDoltStore) acquireStorage() (beadslib.Storage, func(), error) {

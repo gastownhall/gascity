@@ -222,17 +222,59 @@ type bdUninventoriedError struct {
 // reported version, path and short sha256, then at most
 // bdRefusalDiffLimit differences from the closest pinned build.
 func newBdUninventoriedError(path string, v bdTrustVerdict) *bdUninventoriedError {
+	if bdSubsetRuleRefused(v) {
+		return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdSubsetRefusalRemedy(path, v)}
+	}
 	return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdInstallRemedy(v.Version)}
 }
 
-// bdRefusalSummary names a refused binary and its first differences from
-// the closest pinned build. A binary reporting exactly that build's version
-// is told so: "bd 1.4.2 at … reports 1.4.2 but its commands differ from the
-// pinned 1.4.2 build: …".
+// bdSubsetRuleRefused reports a refusal the pinned-subset rule judged: a
+// binary reporting a version in a pinned OSS series, at or above that
+// series' newest pin, whose changes reach what gc bd forwards (or whose
+// cobra or pflag differ from gc's).
+func bdSubsetRuleRefused(v bdTrustVerdict) bool {
+	return v.Match == "" && v.Subset != nil && v.Subset.Gate == "" && v.Judged != ""
+}
+
+// bdSubsetRefusalRemedy is what to do about a binary the pinned-subset rule
+// refused (bdSubsetRuleRefused): install the series' pinned build. It is
+// the one place the remedy for that case is chosen, so a remedy that
+// admits such a build by its exact digest plugs in here.
+func bdSubsetRefusalRemedy(_ string, v bdTrustVerdict) string {
+	return bdInstallRemedy(v.Version)
+}
+
+// bdRefusalSummary names a refused binary and why it is refused, then its
+// first reasons: a binary whose visible tree matched a pinned build but
+// that failed the identity or build-info check is told that ("… has the
+// commands of the pinned bd 1.4.2 build, but gc cannot admit it: …"); a
+// later build of a pinned series the pinned-subset rule refused is told
+// that; a binary reporting exactly the closest build's version is told so
+// ("bd 1.4.2 at … reports 1.4.2 but its commands differ from the pinned
+// 1.4.2 build: …"); any other matches no pinned build.
 func bdRefusalSummary(path string, v bdTrustVerdict) string {
 	closest := bdVerdictClosest(v)
 	label := bdPinnedBuildLabel(closest)
 	msg := bdBinaryLabel(v.Version, path, v.SHA256)
+	if v.TreeMatched {
+		if judged := bdflags.InventoryByName(v.Judged); judged != nil && !judged.Enterprise() {
+			msg += " has the commands of the pinned bd " + bdPinnedBuildLabel(judged) + " build, but gc cannot admit it"
+		} else {
+			msg += " has the commands of a pinned bd build, but gc cannot admit it"
+		}
+		if len(v.Diffs) > 0 {
+			msg += ": " + bdVerdictDiffSummary(v)
+		}
+		return msg
+	}
+	if c, err := bdflags.CompareBdVersions(v.Version, closest.PinnedVersion()); bdSubsetRuleRefused(v) && err == nil && c > 0 {
+		series, _ := bdflags.BdVersionSeries(v.Version)
+		msg += " is a later bd " + series + " build than the pinned bd " + label + ", and gc cannot admit it"
+		if len(v.Diffs) > 0 {
+			msg += ": " + bdVerdictDiffSummary(v)
+		}
+		return msg
+	}
 	if c, err := bdflags.CompareBdVersions(v.Version, closest.PinnedVersion()); err == nil && c == 0 {
 		msg += " reports " + v.Version + " but its commands differ from the pinned " + label + " build"
 		if len(v.Diffs) > 0 {

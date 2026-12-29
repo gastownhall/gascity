@@ -167,7 +167,8 @@ exec %s "$@"
 }
 
 func gcBdTeardownWriterMatch(cityDir, trackingID string) string {
-	// BdStore puts all update flags before the operand separator and bead ID.
+	// The outcome write's exact argv, as BdStore.Update builds it: the fields,
+	// then "--" and the id (withBdIDs), so bd never reads the id as a flag.
 	return fmt.Sprintf(`[[ "$PWD" == %s && "$*" == %s ]]`,
 		singleQuoteShell(cityDir), singleQuoteShell("update --json --add-label exec-failed -- "+trackingID))
 }

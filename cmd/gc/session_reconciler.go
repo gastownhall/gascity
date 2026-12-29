@@ -4995,6 +4995,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// See #1893 (controller: alive on_demand session ignores
 			// bd update --assignee).
 			if decision.RequiresFreshCycle && info.WakeMode == "fresh" {
+				// A cycle writes a restart handoff, which would erase a drain ack.
+				// Skip here so neither the cycle nor the wake-stamp below changes it.
+				if isDrainedSessionInfo(infoByID[target.info.ID]) {
+					continue
+				}
 				claimed, claimErr := sessionFrontDoor(store).CurrentClaimBeadID(target.info.ID)
 				selfClaimed := claimErr == nil && claimed != "" && claimed == decision.AssignedWorkBeadID
 				if !selfClaimed {
@@ -5045,8 +5050,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					}
 					// ga-pvjbx3 Q2: the anchor itself may have closed since the
 					// stale tick-start snapshot was taken. Cycling onto an anchor
-					// that is already closed on a live read is pure loss, so
-					// re-check it before killing. Failing to read it falls through
+					// that is already closed or gone on a live read is pure loss, so
+					// re-check it before killing. Other read failures fall through
 					// to the cycle: Q1 just established a complete scan with no
 					// claim, so the cycle costs no in-flight work. The same live
 					// row also decides ownership: an anchor that is now unassigned
@@ -5057,12 +5062,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
-					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran {
-						if fold != nil {
-							tick.apply(target.info.ID, fold)
-						}
-						continue
+					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran && fold != nil {
+						tick.apply(target.info.ID, fold)
 					}
+					// A refused or failed cycle must not reach the wake-stamp below: it would
+					// record the new bead as current and hide the divergence from the next tick.
+					continue
 				}
 				// selfClaimed: the session already claimed this bead itself
 				// (gc hook --claim) before this tick caught up. No cycle and no

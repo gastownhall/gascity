@@ -184,6 +184,19 @@ failure. The demand repairs step's live re-reads of the legs go through the
 same backoff, so a failed repairs read holds the lane's reads of that store
 too.
 
+The controller says when a store's live Ready read keeps failing
+(`cmd/gc/demand_ready_watch.go`). After three outright failures in a row,
+counted until a success and not reset by the backoff, it logs a warning that
+names what the failure stops: no fresh pool session for the templates whose
+demand reads the store, and, across the city, no release of work held by
+exited sessions and no demand repairs. The warning points to
+`gc doctor --check v2-demand-migrations --check-timeout 15m --fix` for the
+repairs. It repeats at most every 15 minutes while the read keeps failing,
+and one line says when the read succeeds again or the store is no longer
+read. The `v2-demand-ready` doctor check reports the same state from the
+controller over its socket (`demand-ready`); a controller that does not
+answer leaves it unknown. The watch changes no read.
+
 `gc doctor` has a `daemon-session-reconciler` check:
 
 | Value | Result |

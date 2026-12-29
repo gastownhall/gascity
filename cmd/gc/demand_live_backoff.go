@@ -121,6 +121,10 @@ type demandLiveBackoff struct {
 	clock clock.Clock
 	// logf takes the once-per-window skip line; nil is log.Printf.
 	logf func(format string, args ...any)
+	// watch, set for a v2 controller, is told every live Ready read's
+	// outcome and logs through logf when one keeps failing
+	// (demand_ready_watch.go); nil watches nothing.
+	watch *demandReadyWatch
 
 	mu      sync.Mutex
 	entries map[demandLiveBackoffKey]*demandLiveBackoffEntry
@@ -159,11 +163,13 @@ func (b *demandLiveBackoff) read(store string, read demandLiveRead, patrol time.
 	}
 	key := demandLiveBackoffKey{store: store, read: read}
 	if err := b.skip(key); err != nil {
+		b.watch.skipped(key, patrol, b.now(), b.logf)
 		return nil, err
 	}
 	started := b.now()
 	rows, err := fetch()
 	b.observe(key, demandLiveBackoffBase(patrol, b.now().Sub(started)), err)
+	b.watch.answered(key, patrol, b.now(), err, b.logf)
 	return rows, err
 }
 
