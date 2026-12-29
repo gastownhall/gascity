@@ -460,7 +460,12 @@ func TestBdVerdictClosestNeverNamesTheEnterpriseBuild(t *testing.T) {
 // directory, nothing from the caller), the scratch directory as cwd, and a
 // timed-out probe killed with its whole process group.
 func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
-	city := t.TempDir()
+	// The probe's `pwd` prints the physical path, so resolve the temp dir
+	// first: on macOS t.TempDir() is under /var, a symlink to /private/var.
+	city, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bd")
 	dump := filepath.Join(dir, "dump")
