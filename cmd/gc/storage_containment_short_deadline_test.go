@@ -388,13 +388,16 @@ func TestShortDeadlineOneShotReturnsBeforeItsDeadlineBehindAHungController(t *te
 	markWorkStoreRemote(t, true)
 	censuses := countWorkStoreCensuses(t, source, nil)
 	lis := listenControllerSocketForTest(t, cityPath)
+	// Every connection is held open, unanswered, until the test ends.
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
 	go func() {
 		for {
 			conn, err := lis.Accept()
 			if err != nil {
 				return
 			}
-			go func() { time.Sleep(5 * time.Second); _ = conn.Close() }()
+			go func() { <-testDone; _ = conn.Close() }()
 		}
 	}()
 	// At 900ms the reserve left after the first fetch is shorter than one

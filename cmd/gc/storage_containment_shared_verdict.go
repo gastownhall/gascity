@@ -352,7 +352,7 @@ func awaitContainmentVerdict(cityPath string, target infraBindingTarget, logPref
 		if remaining <= 0 {
 			break
 		}
-		time.Sleep(min(containmentLeaseRefetchInterval, remaining))
+		<-time.NewTimer(min(containmentLeaseRefetchInterval, remaining)).C
 		report, answer, ok := leasedContainmentReport(cityPath, target)
 		if ok {
 			return report
