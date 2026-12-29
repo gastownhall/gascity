@@ -40,8 +40,8 @@ source = "packs/t3demo"
 # The builtin-pack-imports doctor check repairs missing entries.
 [imports.core]
 source = "https://github.com/gastownhall/gascity.git//internal/bootstrap/packs/core"
-version = "sha:e38ce9cc55d15fa351199c042f0d07aba1a347af"
+version = "sha:a0522d1104c6f59eee1b9b17a5b4628dfeb6b3b5"
 
 [imports.bd]
 source = "https://github.com/gastownhall/gascity.git//examples/bd"
-version = "sha:e38ce9cc55d15fa351199c042f0d07aba1a347af"
+version = "sha:a0522d1104c6f59eee1b9b17a5b4628dfeb6b3b5"
