@@ -101,6 +101,15 @@ func (ops *hookClaimOps) callerDeadline() (time.Time, bool) {
 	return hookClaimCallerDeadline()
 }
 
+// callerDeadlineSpentAfter reports whether the caller's deadline will have
+// passed, or arrives exactly then, once a further wait of d has elapsed, as
+// claimWindowSpentAfter does for the claim window. It never fires for a caller
+// that was handed no deadline.
+func (ops *hookClaimOps) callerDeadlineSpentAfter(d time.Duration) bool {
+	deadline, ok := ops.callerDeadline()
+	return ok && !ops.nowOrWallClock().Add(d).Before(deadline)
+}
+
 // claimCeiling is the latest a claim CAS's budget may be extended to by the
 // time veto reads took (hookClaimMutationBudget): where the straddle fence
 // unwinds a claim that lands later (claimLandingWindowSpent), and no later

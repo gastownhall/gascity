@@ -29,13 +29,15 @@ type vetoRealBd struct {
 	env  []string
 }
 
-// newVetoRealBd skips unless a real bd is named: the pinned release bd the
-// integration build declares (GC_TEST_PINNED_BD_BIN), or GC_TEST_BD_BIN.
+// newVetoRealBd skips unless a real bd is named: GC_TEST_BD_BIN, or the pinned
+// release bd the integration build declares (GC_TEST_PINNED_BD_BIN). An
+// explicit GC_TEST_BD_BIN wins, so the integration build can run these tests
+// on another bd, such as the minimum supported one.
 func newVetoRealBd(t *testing.T) *vetoRealBd {
 	t.Helper()
-	bd := bazeltest.DataPath(t, "GC_TEST_PINNED_BD_BIN")
+	bd := strings.TrimSpace(os.Getenv("GC_TEST_BD_BIN"))
 	if bd == "" {
-		bd = strings.TrimSpace(os.Getenv("GC_TEST_BD_BIN"))
+		bd = bazeltest.DataPath(t, "GC_TEST_PINNED_BD_BIN")
 	}
 	if bd == "" {
 		t.Skip("needs a real bd: GC_TEST_PINNED_BD_BIN (set by the integration build) or GC_TEST_BD_BIN")

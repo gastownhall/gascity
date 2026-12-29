@@ -18,7 +18,9 @@ package main
 // veto, judged together in one read, and are claimed in rank order. A round
 // whose rows are all withheld too is followed by another, with the grown
 // withheld set, up to hookClaimWithheldContinuationRounds; then the store
-// drains no_work with a diagnostic. Nothing is read unbounded.
+// drains no_work with a diagnostic. Nothing is read unbounded, and no round,
+// nor a retry of its read, starts once the claim window is spent or the
+// caller's deadline has passed: what it found could not be claimed in time.
 //
 // A round that found nothing to claim is remembered (hookWithheldMemo), so
 // the next claim of the same session does not read past the same withheld
@@ -94,7 +96,8 @@ func claimPastWithheldRows(first hookClaimResult, firstOutput string, store hook
 	res := first
 	rounds := 0
 	for rounds < hookClaimWithheldContinuationRounds {
-		if storeOps.claimWindowSpent() {
+		if why := hookWithheldReadsStop(&storeOps); why != "" {
+			reportWithheldReadsStopped(stderr, where, len(withheld), rounds, why)
 			return res
 		}
 		rounds++
@@ -122,12 +125,32 @@ func claimPastWithheldRows(first hookClaimResult, firstOutput string, store hook
 		withheld = grown
 	}
 	hookWithheldMemoRecord(storeOps.WithheldMemo, memoKey, memoWithheld, memoFrontier, storeOps.nowOrWallClock())
-	reads := "1 bounded read"
-	if rounds != 1 {
-		reads = fmt.Sprintf("%d bounded reads", rounds)
-	}
-	fmt.Fprintf(stderr, "gc hook --claim: claimed nothing in %s: the gc.work_outcome=blocked veto withholds %s there, and %s past them found nothing to claim\n", where, hookWithheldRowCount(len(withheld)), reads) //nolint:errcheck
+	fmt.Fprintf(stderr, "gc hook --claim: claimed nothing in %s: the gc.work_outcome=blocked veto withholds %s there, and %s past them found nothing to claim\n", where, hookWithheldRowCount(len(withheld)), hookWithheldReadCount(rounds)) //nolint:errcheck
 	return res
+}
+
+// hookWithheldReadsStop is why no further read past withheld rows may start
+// now, or "": the claim window is spent, or the caller's deadline has passed.
+// A row such a read found could not be claimed in time.
+func hookWithheldReadsStop(ops *hookClaimOps) string {
+	switch {
+	case ops.claimWindowSpent():
+		return "the claim window is spent"
+	case ops.callerDeadlineSpentAfter(0):
+		return "the caller's deadline has passed"
+	}
+	return ""
+}
+
+// reportWithheldReadsStopped says on stderr that the reads past a store's
+// withheld rows stopped after rounds of them, and why, so the drain that
+// follows is not read as a store with nothing behind its withheld rows.
+func reportWithheldReadsStopped(stderr io.Writer, where string, withheld, rounds int, why string) {
+	if rounds == 0 {
+		fmt.Fprintf(stderr, "gc hook --claim: not reading %s past its %s withheld by the gc.work_outcome=blocked veto: %s\n", where, hookWithheldRowCount(withheld), why) //nolint:errcheck
+		return
+	}
+	fmt.Fprintf(stderr, "gc hook --claim: stopped reading %s past its %s withheld by the gc.work_outcome=blocked veto after %s: %s\n", where, hookWithheldRowCount(withheld), hookWithheldReadCount(rounds), why) //nolint:errcheck
 }
 
 // hookClaimWithheldContinuationQuery is the withheld continuation of agent a's
@@ -158,21 +181,43 @@ func hookWithheldContinuationEnv(env []string, withheld []string) []string {
 
 // runWithheldContinuationRetrying runs one continuation read with the claim
 // read's bounded retry (selectStoreWithWorkRetrying): an error is retried
-// after the same pacing while the claim window leaves room, and emptiness is
-// an answer.
+// after the same pacing while the claim window and the caller's deadline
+// leave room, and emptiness is an answer.
 func runWithheldContinuationRetrying(query, dir string, env []string, run hookStoreRunner, ops *hookClaimOps) (string, error) {
 	out, err := run(query, dir, env)
 	for attempt := 0; err != nil && attempt < hookClaimQueryRetryAttempts; attempt++ {
-		if ops.claimWindowSpentAfter(hookClaimQueryRetryInterval) {
-			return out, hookClaimRetryWindowClosed(err, ops)
+		if stopped := hookWithheldRetryStop(err, ops, hookClaimQueryRetryInterval); stopped != nil {
+			return out, stopped
 		}
 		ops.sleepOrWallClock(hookClaimQueryRetryInterval)
-		if ops.claimWindowSpentAfter(0) {
-			return out, hookClaimRetryWindowClosed(err, ops)
+		if stopped := hookWithheldRetryStop(err, ops, 0); stopped != nil {
+			return out, stopped
 		}
 		out, err = run(query, dir, env)
 	}
 	return out, err
+}
+
+// hookWithheldRetryStop annotates err, a failed continuation read, when a retry
+// after a further wait of d would not start in time: inside the claim window
+// (hookClaimRetryWindowClosed) and before the caller's deadline. It is nil
+// when the retry would.
+func hookWithheldRetryStop(err error, ops *hookClaimOps, d time.Duration) error {
+	if ops.claimWindowSpentAfter(d) {
+		return hookClaimRetryWindowClosed(err, ops)
+	}
+	if ops.callerDeadlineSpentAfter(d) {
+		return fmt.Errorf("%w (continuation read retries stopped: the caller's deadline passes before the next retry could run)", err)
+	}
+	return nil
+}
+
+// hookWithheldReadCount renders n bounded reads for a diagnostic.
+func hookWithheldReadCount(n int) string {
+	if n == 1 {
+		return "1 bounded read"
+	}
+	return fmt.Sprintf("%d bounded reads", n)
 }
 
 // hookWithheldRowCount renders n rows for a diagnostic.

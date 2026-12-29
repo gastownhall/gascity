@@ -142,6 +142,13 @@ func TestHookClaimVetoRetryStaysInsideTheWindowAndTheCallerDeadline(t *testing.T
 // on clock. It returns each claim CAS's deadline, by bead.
 func raceClaim(t *testing.T, readTakes time.Duration, callerDeadline func(start time.Time) (time.Time, bool)) (map[string]time.Time, int, string, *vetoClaim) {
 	t.Helper()
+	return raceClaimThrough(t, "doHookClaim", readTakes, callerDeadline)
+}
+
+// raceClaimThrough is raceClaim through door: the tests' single-store driver
+// (doHookClaim) or the production fan-out (claimHookWorkWithRunner).
+func raceClaimThrough(t *testing.T, door string, readTakes time.Duration, callerDeadline func(start time.Time) (time.Time, bool)) (map[string]time.Time, int, string, *vetoClaim) {
+	t.Helper()
 	clock := &vetoClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	start := clock.now
 	deadlines := map[string]time.Time{}
@@ -164,7 +171,16 @@ func raceClaim(t *testing.T, readTakes time.Duration, callerDeadline func(start 
 		return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee}, true, nil
 	}
 	var stdout, stderr bytes.Buffer
-	code := doHookClaim("query", "/city", vetoClaimOptions(), ops, &stdout, &stderr)
+	var code int
+	switch door {
+	case "doHookClaim":
+		code = doHookClaim("query", "/city", vetoClaimOptions(), ops, &stdout, &stderr)
+	case "claimHookWorkWithRunner":
+		run := func(string, string, []string) (string, error) { return c.rows, nil }
+		code = claimHookWorkWithRunner("query", "/city", nil, []hookStore{{dir: "/city"}}, vetoClaimOptions(), ops, run, nil, &stdout, &stderr)
+	default:
+		t.Fatalf("unknown door %q", door)
+	}
 	return deadlines, code, stderr.String(), c
 }
 
@@ -183,6 +199,23 @@ func TestHookClaimVetoReadAfterALostRaceKeepsTheClaimBudget(t *testing.T) {
 	// The contexts are real-clock; their spans come from the hand-moved one.
 	if lost := deadlines["gc-ready"].Sub(deadlines["gc-lost"]); lost < -time.Second {
 		t.Fatalf("gc-ready's claim ends %s before gc-lost's, want the same budget: the veto read's %s was spent from it", -lost, read)
+	}
+}
+
+// TestHookClaimVetoReadLongerThanTheBudgetStillClaimsThroughEitherDoor: a veto
+// read after a lost race that takes longer than the whole claim budget used to
+// leave the next candidate's claim an expired context, and the tier drained
+// no_work in silence with gc-ready judged claimable and never tried. Through
+// the tests' single-store driver and the production fan-out alike, gc-ready
+// is now claimed.
+func TestHookClaimVetoReadLongerThanTheBudgetStillClaimsThroughEitherDoor(t *testing.T) {
+	for _, door := range []string{"doHookClaim", "claimHookWorkWithRunner"} {
+		t.Run(door, func(t *testing.T) {
+			_, code, stderr, c := raceClaimThrough(t, door, 2*hookClaimMutationTimeout, noCallerDeadline)
+			if code != 0 || !reflect.DeepEqual(c.claims, []string{"gc-lost", "gc-ready"}) {
+				t.Fatalf("claim exit = %d after CAS %v, want gc-ready claimed after the slow veto read; stderr=%s", code, c.claims, stderr)
+			}
+		})
 	}
 }
 

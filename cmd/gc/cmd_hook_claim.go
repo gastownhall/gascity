@@ -560,25 +560,6 @@ type hookClaimResult struct {
 	lostRace bool
 }
 
-func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
-	if opts.RootBeadID != "" {
-		if ops.Runner == nil {
-			return reportClaimWorkQueryFailure(errors.New("missing scoped ready query runner"), stderr)
-		}
-		run := func(command, dir string, _ []string) (string, error) { return ops.Runner(command, dir) }
-		return claimRootHookWorkWithRunner(dir, opts.Env, nil, opts, ops, run, stdout, stderr)
-	}
-	res := tryHookClaim(workQuery, dir, &opts, &ops, stdout, stderr)
-	if res.terminal {
-		return res.code
-	}
-	reportHookClaimLeftToAnotherSession(res.left, opts.PoolSeat, stderr)
-	if res.vetoUnread != nil {
-		return reportHookClaimVetoUnread(res.vetoUnread, stderr)
-	}
-	return writeHookClaimNoWork(opts, ops, res.claimsErrored, dir, stdout, stderr)
-}
-
 // tryHookClaim runs the work query for one store (dir, via ops.Runner) and
 // attempts to claim a ready candidate. It returns a terminal result once a
 // claim, existing assignment, or hard error has been written, or a non-terminal
