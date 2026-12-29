@@ -554,7 +554,9 @@ func TestBdSchemaRefusalRemediationFollowsTheMessageAndTopology(t *testing.T) {
 			_, gc, _ := strings.Cut(got, "; "+head)
 			want := "Follow the stop bd printed; do not migrate or force a migration here."
 			if decision != "fork-skew" {
-				want = "Do not migrate or force a migration here: take that migration with `bd dolt pull`"
+				// The linked library's adopt bodies name the pull that
+				// adopts (beads 1.5.0-rc.3), so gc defers to it.
+				want = "Do not migrate or force a migration here: adopt it with the pull bd's message names"
 			}
 			if !strings.Contains(gc, want) || strings.Contains(gc, "migrate schema") {
 				t.Fatalf("a stop gets bd's text and no migrate command (want %q): %s", want, gc)
@@ -643,7 +645,7 @@ func TestBdSchemaNoticeComesFromBdsWarningOnASuccessfulOp(t *testing.T) {
 		t.Fatalf("notice quotes more than bd's message line:\n%s", notice)
 	}
 	adopt := parseBdSchemaRefusal(bdReadThroughWarningForTest(bdGateForTest("adopt", "")))
-	if adopt == nil || !strings.Contains(adopt.text, "bd bootstrap") {
+	if adopt == nil || !strings.Contains(adopt.text, "        <older bd> dolt pull\n") {
 		t.Fatalf("a stop must keep the remedy bd prints under it: %+v", adopt)
 	}
 

@@ -752,7 +752,7 @@ How a command gets through:
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
   inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
-  (bd 1.4.1 has the same tree), bd 1.5.0-rc.2 (pinned as bd-1.5.0), and
+  (bd 1.4.1 has the same tree), bd 1.5.0-rc.3 (pinned as bd-1.5.0), and
   the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
   matches one is judged against that inventory. Any other is refused, with a
   `gc_bd.refused` event and a `gc doctor` error (check
@@ -766,7 +766,7 @@ How a command gets through:
   bd whose tree is not identical to a pin, but that reports a version in a
   series gc supports (1.5 and 1.4, the series of the builds its remedies
   name) at or above that series' newest pin (for example 1.5.1, 1.5.0
-  after 1.5.0-rc.2 by semantic-version precedence, or 1.4.3 against
+  after 1.5.0-rc.3 by semantic-version precedence, or 1.4.3 against
   1.4.2), is judged against that pin by the pinned-subset rule. It is admitted when everything
   `gc bd` forwards, and every word and flag bd's command lookup uses on the
   way there, is unchanged:
@@ -847,7 +847,7 @@ How a command gets through:
   - **Who can be overridden.** Only a Go build of bd's `cmd/bd`, not an
     Enterprise build, with exactly gc's cobra (v1.10.2) and pflag (v1.0.10) as released modules,
     reporting a version in a supported pinned OSS series at or above that
-    series' pin (bd 1.5.0-rc.2 or later, or 1.4.2 or later). There is no
+    series' pin (bd 1.5.0-rc.3 or later, or 1.4.2 or later). There is no
     override for a cobra or pflag difference, another series, a version
     below the pin or one gc cannot read, an Enterprise build, or any bd
     1.3.x. An exact or subset match needs none, and the command says so.
@@ -899,7 +899,7 @@ How a command gets through:
     command the walk proved that the quarantine leaves alone. The refusal is
     one line, for example:
     ``gc bd: `close -m` is quarantined for this bd build (flag changed from
-    the pinned 1.5.0-rc.2); run `gc doctor` for the list.``
+    the pinned 1.5.0-rc.3); run `gc doctor` for the list.``
   - **Revoking it.** Remove the binary's entry from
     `.gc/bd-inventory-override.json` (or the file). The next `gc bd` call
     refuses the build. A bd with other bytes at that path has another
@@ -928,7 +928,7 @@ How a command gets through:
   an alias must also list that alias.
   This covers every walked command, every child of a
   command whose subcommands gc forwards, and every pinned alias of a command
-  on the way to one `gc bd` forwards. bd 1.5.0-rc.2 has eight such aliases
+  on the way to one `gc bd` forwards. bd 1.5.0-rc.3 has eight such aliases
   (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
   `view`), each run once more as `bd <alias> --help`. No listing may name a
   word twice. The root's usage must also show the pinned root's runnable

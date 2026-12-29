@@ -130,7 +130,7 @@ func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 			t.Errorf("%s is above the supported bd range", inv.PinnedVersion())
 		}
 	}
-	if want := "bd 1.5.0-rc.2, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.0-rc.2,1.4.2,1.4.0" {
+	if want := "bd 1.5.0-rc.3, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.0-rc.3,1.4.2,1.4.0" {
 		t.Errorf("list = %q (%v), want %q", list, labels, want)
 	}
 }
