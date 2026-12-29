@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"os"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/api/apierr"
@@ -280,9 +282,15 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 				StructuredMessages: messages,
 				Pagination:         history.Pagination,
 			}, input.IncludeThinking)
+			body := structuredTranscriptResponseFromEvent(projection)
+			body.ProviderSessionID = strings.TrimSpace(history.ProviderSessionID)
+			if observed := history.Generation.ObservedAt; !observed.IsZero() {
+				written := observed.UTC()
+				body.TranscriptLastEntryAt = &written
+			}
 			return &IndexOutput[sessionTranscriptGetResponse]{
 				Index: index,
-				Body:  structuredTranscriptResponseFromEvent(projection),
+				Body:  body,
 			}, nil
 		}
 
@@ -308,7 +316,7 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 					Format:     "raw",
 					Messages:   rawMessagesField(wrapRawFrameBytes(transcript.RawMessages)),
 					Pagination: transcript.Session.Pagination,
-				},
+				}.withTranscriptSource(transcript),
 			}, nil
 		}
 
@@ -342,7 +350,7 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 				Format:     "conversation",
 				Turns:      turns,
 				Pagination: sess.Pagination,
-			},
+			}.withTranscriptSource(transcript),
 		}, nil
 	}
 
@@ -707,6 +715,33 @@ type sessionStreamState struct {
 	historyReq worker.HistoryRequest
 	hasHistory bool
 	running    bool
+}
+
+// withTranscriptSource is r with its source fields set from the transcript
+// that was read: the provider session id it
+// records and when its file was last written. A failed stat leaves the time
+// out and is logged without the path; the transcript itself was read.
+func (r sessionTranscriptGetResponse) withTranscriptSource(transcript *worker.TranscriptResult) sessionTranscriptGetResponse {
+	if transcript == nil {
+		return r
+	}
+	if transcript.Session != nil {
+		r.ProviderSessionID = strings.TrimSpace(transcript.Session.ID)
+	}
+	path := strings.TrimSpace(transcript.TranscriptPath)
+	if path == "" {
+		return r
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		// Neither the path nor err (which embeds it) is logged: a transcript
+		// path carries user and project directory names.
+		log.Printf("gc api: session %s: transcript last-write time unavailable (file missing: %t); transcript_last_entry_at omitted", r.ID, errors.Is(err, fs.ErrNotExist))
+		return r
+	}
+	written := info.ModTime().UTC()
+	r.TranscriptLastEntryAt = &written
+	return r
 }
 
 // resolveSessionStream is the shared resolution logic used by both the

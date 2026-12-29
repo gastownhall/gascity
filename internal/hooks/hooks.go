@@ -2111,7 +2111,41 @@ func upgradeClaudeHookCommand(event, command string) (string, bool) {
 			return prefix + sessionStartCurrentFormBody("", "gc"), true
 		}
 	case "UserPromptSubmit":
-		return upgradeManagedPromptHookCommand(command, "", "")
+		upgraded, changed := upgradeManagedPromptHookCommand(command, "", "")
+		if !changed {
+			upgraded = command
+		}
+		if flagged, ok := addClaudeKeyRotationFlag(upgraded); ok {
+			return flagged, true
+		}
+		return upgraded, changed
 	}
 	return "", false
+}
+
+// claudeKeyRotationEnv opts a managed Claude prompt hook into session_key
+// rotation: Claude's prompt hook payload carries its live conversation id,
+// which /clear replaces, and gc makes session_key follow it
+// (cmd/gc/hook_session_key_rotation.go). It is an ordinary env token after
+// the PATH export, so parseManagedGCCommand keeps it in the prefix.
+const claudeKeyRotationEnv = "GC_HOOK_ROTATE_KEY"
+
+// addClaudeKeyRotationFlag adds GC_HOOK_ROTATE_KEY=1 to a managed Claude
+// nudge-drain prompt hook installed before the flag existed. An installed
+// settings file overrides the template entry by entry, so without this an
+// existing city keeps the unflagged command. It reports false for any other
+// command, or one already flagged.
+func addClaudeKeyRotationFlag(command string) (string, bool) {
+	prefix, _, env, args, ok := parseManagedGCCommand(command)
+	if !ok || prefix == "" {
+		return "", false
+	}
+	if _, flagged := env[claudeKeyRotationEnv]; flagged {
+		return "", false
+	}
+	n := len(args)
+	if n < 4 || args[n-4] != "--" || args[n-3] != "nudge" || args[n-2] != "drain" || args[n-1] != "--inject" {
+		return "", false
+	}
+	return prefix + claudeKeyRotationEnv + "=1 " + strings.TrimPrefix(command, prefix), true
 }

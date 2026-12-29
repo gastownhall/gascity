@@ -171,6 +171,17 @@ func ambiguousSessionLogDiagnostic(logCtx sessionLogContext) string {
 	return fmt.Sprintf("no exact transcript found for session %q and workdir fallback is ambiguous for %s work_dir %q", sessionID, provider, logCtx.workDir)
 }
 
+// keyedSessionLogMissDiagnostic says why a session with a session_key shows
+// no log: no transcript file carries that key, and showing the work dir's
+// newest file instead would show another conversation.
+func keyedSessionLogMissDiagnostic(logCtx sessionLogContext) string {
+	sessionID := strings.TrimSpace(logCtx.sessionID)
+	if sessionID == "" {
+		sessionID = "requested session"
+	}
+	return fmt.Sprintf("no transcript found for session %q under its session_key %q; not falling back to another conversation's log in work_dir %q", sessionID, strings.TrimSpace(logCtx.sessionKey), logCtx.workDir)
+}
+
 func resolveConfiguredSessionLogContext(cityPath string, cfg *config.City, identifier string) (string, bool) {
 	if cfg == nil {
 		return "", false
