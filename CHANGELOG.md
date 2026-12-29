@@ -176,7 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   some packaged builds are) is refused.
   A build in the pinned series that gc can't admit can be accepted for its
   exact digest with `gc storage vouch-bd --override`, from a terminal: gc
-  then also refuses the commands and flags that build changed, and
+  then also refuses the commands and flags that build changed (help too,
+  for an argv that carries a quarantined flag or route-node name), and
   `gc doctor` keeps warning about it.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a

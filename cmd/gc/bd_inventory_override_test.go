@@ -1334,3 +1334,46 @@ func TestBdGuardInventoryLeavesQuarantinedArgvToTheScans(t *testing.T) {
 		t.Errorf("a resolver error: %v, %v", got, err)
 	}
 }
+
+// TestBdOverrideRefusesHelpCarryingAQuarantinedFlag: under an override,
+// help is refused for an argv that carries a quarantined flag or route-node
+// name, as the command itself is, in every spelling; plain help for a
+// command the quarantine leaves alone is still forwarded, and help under
+// an exact or subset admission is unchanged.
+func TestBdOverrideRefusesHelpCarryingAQuarantinedFlag(t *testing.T) {
+	inv := rc2(t)
+	forceTakesValue := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		replaceFlags(cmds["close"], func(f *pflag.Flag) bool { return f.Name != "force" }, func(fs *pflag.FlagSet) {
+			fs.StringP("force", "f", "", "Force close pinned issues or unsatisfied gates")
+		})
+	}
+	o, a := overrideAdmissionFor(t, inv, combine(mutRootAsOf, forceTakesValue), nil)
+	for _, argv := range []string{"--as-of asbuilt show --help", "close --force --help", "close -f --help", "--as-of x show gc-1", "close --force gc-1"} {
+		got := resolveBdSplitCommandFor(a, strings.Fields(argv), o.city.city)
+		if !strings.Contains(got.refusal, "is quarantined for this bd build") {
+			t.Errorf("%q under the override: %q", argv, got.refusal)
+		}
+	}
+	for _, argv := range []string{"show --help", "close --help", "--help"} {
+		if got := resolveBdSplitCommandFor(a, strings.Fields(argv), o.city.city); got.refusal != "" {
+			t.Errorf("%q under the override: refused: %s", argv, got.refusal)
+		}
+	}
+	for name, adm := range map[string]bdSplitAdmission{"exact": bdExactAdmission(inv), "subset": {inv: inv, match: bdMatchSubset, verified: a.verified, rootRunnable: true}} {
+		for _, argv := range []string{"close --force --help", "show --help"} {
+			if got := resolveBdSplitCommandFor(adm, strings.Fields(argv), o.city.city); got.refusal != "" {
+				t.Errorf("%s: %q refused: %s", name, argv, got.refusal)
+			}
+		}
+	}
+	// End to end through gc bd on the split city.
+	prev := bdSplitInventoryResolver
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) { return a, nil }
+	t.Cleanup(func() { bdSplitInventoryResolver = prev })
+	for _, argv := range []string{"close -f --help", "--as-of asbuilt show --help"} {
+		var stdout, stderr bytes.Buffer
+		if code := doBd(strings.Fields(argv), &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "is quarantined for this bd build") {
+			t.Errorf("gc bd %s: exit %d, stderr %q", argv, code, stderr.String())
+		}
+	}
+}

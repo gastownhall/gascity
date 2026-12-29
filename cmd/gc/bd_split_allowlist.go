@@ -596,6 +596,18 @@ func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot s
 		if !adm.exact() && len(res.Positionals) > 0 {
 			return refuse("gc bd %s --help: refused on this split city: on this bd build gc forwards help only as `gc bd <command> --help`, with no argument after the command (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdPinnedBuildLabel(inv))
 		}
+		// Under an override, help is refused for an argv that carries a
+		// quarantined flag or route-node name, as the command itself is; an
+		// argv gc cannot parse against the pin is refused too.
+		if !adm.quarantine.empty() {
+			parsed, err := bdflags.ParseArgs(inv.FlagSpecs(path), bdArgs)
+			if err != nil {
+				return refuse("gc bd %s --help: refused on this split city: %v, and this bd build has a quarantine, so gc forwards only an argv it can read. Nothing was written.", label, err)
+			}
+			if quarantined, why, hit := adm.quarantine.hit(inv, path, parsed); hit {
+				return refuse("%s", bdQuarantineRefusal(quarantined, why))
+			}
+		}
 		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 	}
 	tokens := strings.Fields(path)
