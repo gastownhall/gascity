@@ -1052,6 +1052,9 @@ func maybeRunFakeDoltSQLServer() {
 	// binary inherits TEST_TIMEOUT, so rules_go's generated main has already
 	// registered a handler that swallows SIGTERM.
 	signal.Reset(syscall.SIGTERM)
+	if mode := os.Getenv(fakeDoltSilentListenerEnv); mode != "" {
+		serveSilentDoltListener(mode)
+	}
 	// This code runs only after the kernel has finished the exec, so
 	// /proc/<pid>/cmdline already shows the spoofed argv. The byte on fd 3
 	// (startFakeDoltSQLServer's readiness pipe) tells the parent so.
@@ -1128,6 +1131,10 @@ type fakeDoltSQLServerShape struct {
 	// setup is shell run inside the sandbox before the fake is exec'd. The
 	// fake inherits the shell's open file descriptors.
 	setup string
+	// env is added to the fake's environment.
+	env []string
+	// files are inherited by the fake from fd 4 up, after the readiness pipe.
+	files []*os.File
 }
 
 // launchFakeDoltSQLServer is the one place a fake dolt sql-server process is
@@ -1158,6 +1165,7 @@ func launchFakeDoltSQLServer(t *testing.T, configPath string, shape fakeDoltSQLS
 	}
 	cmd := exec.Command(name)
 	cmd.Args = args
+	env = append(env, shape.env...)
 	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1165,7 +1173,7 @@ func launchFakeDoltSQLServer(t *testing.T, configPath string, shape fakeDoltSQLS
 	if err != nil {
 		t.Fatalf("create fake dolt sql-server readiness pipe: %v", err)
 	}
-	cmd.ExtraFiles = []*os.File{readyW}
+	cmd.ExtraFiles = append([]*os.File{readyW}, shape.files...)
 	if err := cmd.Start(); err != nil {
 		_ = readyR.Close()
 		_ = readyW.Close()

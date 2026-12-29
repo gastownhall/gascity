@@ -145,7 +145,7 @@ func TestHealthBeadsProviderReturnsDataReadFailureWithoutRecover(t *testing.T) {
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, text)
 
 	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
+	t.Cleanup(func() { providerRecoverLocalAttempts.Delete(cityKey) })
 
 	err := healthBeadsProvider(cityPath)
 	if err == nil || !strings.Contains(err.Error(), "empty chunk returned from ChunkStore") {
@@ -158,8 +158,19 @@ func TestHealthBeadsProviderReturnsDataReadFailureWithoutRecover(t *testing.T) {
 	if got := strings.Fields(string(ops)); len(got) != 1 || got[0] != "health" {
 		t.Fatalf("provider ops = %v, want only health (no recover for a data-read failure)", got)
 	}
-	if _, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
-		t.Fatalf("a data-read failure must not start the recover cooldown for %q", cityPath)
+	if at := providerRecoverLocalAttempt(cityKey); at != nil {
+		t.Fatalf("a data-read failure must not start the recover cooldown for %q (local attempt at %s)", cityPath, at)
+	}
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath)
+	if err != nil {
+		t.Fatalf("resolve managed dolt layout: %v", err)
+	}
+	state, _, err := readManagedDoltRecoveryState(managedDoltRecoveryStatePath(layout))
+	if err != nil {
+		t.Fatalf("read recovery history: %v", err)
+	}
+	if state.LastProviderAttemptAt != nil {
+		t.Fatalf("a data-read failure must not reserve a provider recovery attempt, got %s", state.LastProviderAttemptAt)
 	}
 }
 

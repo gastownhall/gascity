@@ -63,6 +63,7 @@ process to manage.
 | 0 | Success (stdout holds the result, when any) |
 | 1 | Failure (stderr holds the error message) |
 | 2 | Unknown operation (treated as success — forward compatible) |
+| 4 | `recover` only: the server was left running because restarting it is deferred (stderr holds the reason). Still a failure, but gc retries the `bd` command that triggered the recovery |
 
 Exit code 2 is the forward-compatibility mechanism: when Gas City adds an
 operation, an older script returns exit 2 and the provider treats it as a
