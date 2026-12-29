@@ -722,10 +722,6 @@ func TestCityStatusObservationsRunInParallel(t *testing.T) {
 	const agentCount = 12
 	want := min(statusObservationConcurrency, agentCount)
 
-	oldTimeout := statusObservationTimeout
-	statusObservationTimeout = time.Hour
-	t.Cleanup(func() { statusObservationTimeout = oldTimeout })
-
 	var mu sync.Mutex
 	inflight, maxConcurrent, totalCalls := 0, 0, 0
 	full := make(chan struct{})
@@ -758,9 +754,12 @@ func TestCityStatusObservationsRunInParallel(t *testing.T) {
 	for i := range agents {
 		agents[i] = config.Agent{Name: fmt.Sprintf("a%d", i), MaxActiveSessions: intPtr(1)}
 	}
+	// The per-observation timeout is lifted so a timed-out call cannot free its
+	// pool slot while its observer stays parked and fake the concurrency.
 	cfg := &config.City{
 		Workspace: config.Workspace{Name: "city"},
 		Agents:    agents,
+		Session:   config.SessionConfig{StatusObservationTimeout: "1h"},
 	}
 
 	snapshot := collectCityStatusSnapshot(runtime.NewFake(), cfg, "/tmp/city", nil, io.Discard)
