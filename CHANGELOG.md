@@ -1821,7 +1821,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Both of these apply only to Beads Cloud work stores. On every work store, a
   command waiting on another process's check now picks up the controller's
   check as soon as the controller publishes it, instead of waiting out 45
-  seconds and refusing.
+  seconds and refusing. A command that already waited 45 seconds for another
+  process's check no longer waits again each time it resolves its storage:
+  it accepts a check that has landed meanwhile, takes the check over if the
+  other process has finished without leaving one, or refuses at once.
 
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes

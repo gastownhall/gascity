@@ -66,6 +66,10 @@ func countWorkStoreCensuses(t *testing.T, source beads.Store, hold <-chan struct
 func trustSharedVerdictBuild(t *testing.T) {
 	t.Helper()
 	setGCBuildIdentity(t, "dev", "c91f5744a2", "(devel)")
+	// Every test starts as a fresh process that has not yet waited out a
+	// lock wait.
+	containmentVerdictWaitSpent.Store(false)
+	t.Cleanup(func() { containmentVerdictWaitSpent.Store(false) })
 	if !classifierBuildIdentityTrusted() {
 		t.Fatal("fixture: the build identity is not trusted, so no verdict could be shared")
 	}

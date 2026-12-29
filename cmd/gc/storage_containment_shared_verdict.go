@@ -28,7 +28,9 @@ package main
 // So among one-shots at most one full check runs per binding at a time, and
 // about one per freshness window.
 //
-// A one-shot waits for the lock at most containmentVerdictLockWait. A holder
+// A one-shot waits for the lock at most containmentVerdictLockWait, once per
+// process: after one wait ran out, a later resolution in the same process
+// tries the lock once without waiting (containmentVerdictWaitSpent). A holder
 // still checking past that — a census of a slow remote store may run for
 // minutes — gets a transient refusal back, naming the check in progress,
 // rather than a census of the waiter's own beside it (a second concurrent
@@ -76,6 +78,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -119,6 +122,20 @@ var workStoreReadsRemotely = func(cityPath string) bool {
 	backend, _, err := contract.ReadMetadataBackend(fsys.OSFS{}, scopeMetadataJSONPath(cityPath))
 	return err == nil && contract.BackendServesRemotely(backend)
 }
+
+// containmentVerdictWaitSpent is set once this process has waited out a
+// whole containmentVerdictLockWait behind another process's census. A command
+// resolves its storage routes again after an unsettled answer expires
+// (cliStorageRoutesUnsettledTTL), and each resolution used to wait the full
+// bound again, so one command could stall for several of them before
+// refusing. Once it is set, a later resolution tries the lock once, without
+// waiting, and still accepts a lease or a shared verdict that has landed
+// meanwhile, and takes the lock and runs the check if it finds the lock free;
+// otherwise it refuses at once. The flag is process-wide, not per binding: one
+// wait that ran out gives up the wait for every binding the process resolves
+// after it. A one-shot process normally resolves one city, so that costs it
+// little.
+var containmentVerdictWaitSpent atomic.Bool
 
 // containmentVerdictLockPoll is how often a waiting one-shot retries the lock.
 const containmentVerdictLockPoll = 25 * time.Millisecond
@@ -213,7 +230,11 @@ func sharedContainmentReport(cityPath string, target infraBindingTarget, logPref
 		}
 		return ok
 	}
-	release, outcome := acquireContainmentVerdictLock(target, containmentVerdictLockWait, refetch)
+	wait := containmentVerdictLockWait
+	if containmentVerdictWaitSpent.Load() {
+		wait = 0
+	}
+	release, outcome := acquireContainmentVerdictLock(target, wait, refetch)
 	switch outcome {
 	case containmentVerdictLeased:
 		return leased
@@ -229,7 +250,9 @@ func sharedContainmentReport(cityPath string, target infraBindingTarget, logPref
 	case containmentVerdictBusy:
 		// Another one-shot is still checking past the wait. Its verdict, or
 		// the controller's lease, may have landed meanwhile; otherwise this
-		// refuses for now rather than census the store beside it.
+		// refuses for now rather than census the store beside it. This
+		// process has had its wait: a later resolution tries the lock once.
+		containmentVerdictWaitSpent.Store(true)
 		if refetch() {
 			return leased
 		}

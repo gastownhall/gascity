@@ -2736,6 +2736,7 @@ go_test(
         "storage_containment_short_deadline_test.go",
         "storage_containment_stamp_test.go",
         "storage_containment_stamp_unix_test.go",
+        "storage_containment_wait_once_test.go",
         "storage_cotenant_lock_test.go",
         "storage_id_floor_bd_integration_test.go",
         "storage_id_floor_test.go",
