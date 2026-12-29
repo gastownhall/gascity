@@ -3361,7 +3361,9 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	// so a multi-route inbox read still pays it. TierWisps keeps the scan on
 	// this leg too; that is a conservative scope choice, not a necessity, as
 	// its bd list leg could fan out the same way.
-	if query.TierMode != TierWisps && len(query.Assignees) >= 2 {
+	// In-progress rows are few per store, so one filtered scan is cheaper than
+	// per-assignee subprocesses; the much larger open set still fans out.
+	if query.Status != "in_progress" && query.TierMode != TierWisps && len(query.Assignees) >= 2 {
 		if assignees := nativeListFanOutAssignees(query); assignees != nil {
 			return s.listViaBDListFannedOutByAssignee(query, assignees)
 		}

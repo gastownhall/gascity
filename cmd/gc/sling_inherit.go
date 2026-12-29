@@ -240,22 +240,16 @@ func collectSlingInheritClaims(src slingInheritSources) ([]slingInheritClaim, er
 	if len(src.identities) == 0 {
 		return claims, nil
 	}
-	identities := make(map[string]bool, len(src.identities))
-	for _, id := range src.identities {
-		identities[id] = true
-	}
 	for _, store := range src.stores {
 		// FederatedReadTier on every leg: a relocated class store answers at
 		// exactly the queried tier, so the zero value would drop its ephemeral
 		// claims while the policy-wrapped legs still return theirs.
-		listed, err := store.List(beads.ListQuery{Status: "in_progress", TierMode: beads.FederatedReadTier, Live: true})
+		listed, err := store.List(beads.ListQuery{Status: "in_progress", Assignees: src.identities, TierMode: beads.FederatedReadTier})
 		if err != nil {
 			return nil, fmt.Errorf("listing the session's claims: %w", err)
 		}
 		for _, b := range listed {
-			if identities[b.Assignee] {
-				add(b, store)
-			}
+			add(b, store)
 		}
 	}
 	return claims, nil

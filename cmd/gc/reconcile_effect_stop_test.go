@@ -337,7 +337,7 @@ type blockingWork struct {
 }
 
 func (s blockingWork) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if q.Assignee != "" && q.Live && s.armed.Load() {
+	if (q.Assignee != "" || len(q.Assignees) > 0) && q.Live && s.armed.Load() {
 		<-s.release
 	}
 	return s.Store.List(q)

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -44,6 +45,10 @@ func (s *claimListStore) inProgressQueries() []beads.ListQuery {
 	return out
 }
 
+func queryIncludesAssignee(q beads.ListQuery, id string) bool {
+	return q.Assignee == id || slices.Contains(q.Assignees, id)
+}
+
 func TestSessionClaimLists(t *testing.T) {
 	ids := []string{"seat-id", "seat-name", "seat-alias"}
 	for _, surface := range []string{"seat", "sling", "awake"} {
@@ -79,8 +84,11 @@ func TestSessionClaimLists(t *testing.T) {
 						t.Errorf("got %v, want %v", got, want)
 					}
 					queries := store.inProgressQueries()
-					if len(queries) != 1 || queries[0].Assignee != "" || len(queries[0].Assignees) != 0 || queries[0].TierMode != beads.TierBoth || !queries[0].Live {
-						t.Errorf("in-progress lists = %+v, want one unfiltered both-tier list", queries)
+					if len(queries) == 1 && surface != "sling" && !slices.IsSorted(queries[0].Assignees) {
+						t.Errorf("identities are not sorted: %v", queries[0].Assignees)
+					}
+					if len(queries) != 1 || queries[0].Assignee != "" || !slices.Equal(slices.Sorted(slices.Values(queries[0].Assignees)), slices.Sorted(slices.Values(ids))) || queries[0].TierMode != beads.TierBoth || (surface != "sling" && !queries[0].Live) {
+						t.Errorf("in-progress lists = %+v, want one both-tier list carrying all seat identities", queries)
 					}
 				})
 			}

@@ -4801,7 +4801,7 @@ type assignOnListStore struct {
 }
 
 func (s *assignOnListStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if q.Assignee == s.sessionID {
+	if queryIncludesAssignee(q, s.sessionID) {
 		var err error
 		s.assigned.Do(func() {
 			_, err = s.Create(beads.Bead{

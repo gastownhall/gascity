@@ -6910,3 +6910,48 @@ func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
 		})
 	}
 }
+
+func TestBdStoreListMultiAssigneeStatusStrategy(t *testing.T) {
+	for _, status := range []string{"in_progress", "open"} {
+		t.Run(status, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			runner := func(_, name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				mu.Lock()
+				calls = append(calls, cmd)
+				mu.Unlock()
+				return []byte(fmt.Sprintf(`[{"id":"bd-a","title":"a","status":%q,"issue_type":"task","assignee":"a"},{"id":"bd-b","title":"b","status":%q,"issue_type":"task","assignee":"b"},{"id":"bd-c","title":"c","status":%q,"issue_type":"task","assignee":"c"},{"id":"bd-other","title":"other","status":%q,"issue_type":"task","assignee":"other"}]`, status, status, status, status)), nil
+			}
+			store := beads.NewBdStore("/city", runner)
+			got, err := store.List(beads.ListQuery{Status: status, Assignees: []string{"a", "b", "c"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(calls)
+			wantCalls := 3
+			if status == "in_progress" {
+				wantCalls = 1
+			}
+			if len(calls) != wantCalls {
+				t.Fatalf("calls = %v, want %d", calls, wantCalls)
+			}
+			for i, call := range calls {
+				if !strings.Contains(call, "--status="+status) {
+					t.Errorf("call missing status: %s", call)
+				}
+				if status == "in_progress" && strings.Contains(call, "--assignee") {
+					t.Errorf("unexpected assignee: %s", call)
+				}
+				if status == "open" && !strings.Contains(call, "--assignee="+[]string{"a", "b", "c"}[i]) {
+					t.Errorf("call missing assignee: %s", call)
+				}
+			}
+			ids := beadIDs(got)
+			slices.Sort(ids)
+			if !slices.Equal(ids, []string{"bd-a", "bd-b", "bd-c"}) {
+				t.Fatalf("ids = %v, want the three requested assignees", ids)
+			}
+		})
+	}
+}

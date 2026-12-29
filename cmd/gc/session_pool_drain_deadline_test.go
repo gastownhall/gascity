@@ -1000,11 +1000,20 @@ func TestReconcileSessionBeads_DrainDeadlineRefusedCloseLeavesNoProvenance(t *te
 	env.rec = rec
 	seat := stuckDrainedPoolSeat(t, env, "drained", poolSlotDrainRetireDeadline+time.Minute)
 
-	// Work claimed under the alias appears only after the pre-kill probe, so
-	// the retirement reaches its final fence and is refused there.
-	env.store = newWorkAppearsAfterProbeStore(env.store, seat.ID)
-
-	env.reconcile([]beads.Bead{seat})
+	// Start at the deadline handler so the injected claim lands after its
+	// initial work probe and before the separate pre-stop fence.
+	race := newWorkAppearsAfterProbeStore(env.store, seat.ID)
+	env.store = race
+	sw := testSeatWork(env.city, env.cfg, env.store, nil)
+	_, retired := retirePoolSlotAtDrainDeadline(env.city, env.cfg, env.sp, env.store, sw, sessionInfoFromBead(seat), "worker", nil, false, false, env.clk, rec, env.dt, &env.stderr)
+	if retired {
+		t.Fatal("retired despite a claim appearing before the pre-stop fence")
+	}
+	select {
+	case <-race.injected:
+	default:
+		t.Fatal("the initial work probe did not inject the claim")
+	}
 
 	got, err := env.store.Get(seat.ID)
 	if err != nil {
@@ -1037,24 +1046,28 @@ type workAppearsAfterProbeStore struct {
 	beads.Store
 	sessionID string
 	fired     sync.Once
+	injected  chan struct{}
 }
 
 func newWorkAppearsAfterProbeStore(inner beads.Store, sessionID string) *workAppearsAfterProbeStore {
-	return &workAppearsAfterProbeStore{Store: inner, sessionID: sessionID}
+	return &workAppearsAfterProbeStore{Store: inner, sessionID: sessionID, injected: make(chan struct{})}
 }
 
 func (s *workAppearsAfterProbeStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if q.Assignee != s.sessionID || q.Status != "in_progress" {
+	if !queryIncludesAssignee(q, s.sessionID) || q.Status != "in_progress" {
 		return s.Store.List(q)
 	}
 	items, err := s.Store.List(q)
 	s.fired.Do(func() {
-		if _, createErr := s.Create(beads.Bead{
-			Title: "claimed during the retirement window", Type: "task",
-			Status: "in_progress", Assignee: s.sessionID,
-		}); createErr != nil {
+		work, createErr := s.Create(beads.Bead{Title: "claimed during the retirement window", Type: "task"})
+		if createErr != nil {
 			panic("seeding raced work: " + createErr.Error())
 		}
+		status, assignee := "in_progress", s.sessionID
+		if updateErr := s.Update(work.ID, beads.UpdateOpts{Status: &status, Assignee: &assignee}); updateErr != nil {
+			panic("claiming raced work: " + updateErr.Error())
+		}
+		close(s.injected)
 	})
 	return items, err
 }
@@ -1156,13 +1169,15 @@ type workAppearsAfterStopStore struct {
 // List creates the claim on the first (session ID, in_progress) list after
 // the stop, before answering it, so the probe after the stop sees it.
 func (s *workAppearsAfterStopStore) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if q.Assignee == s.sessionID && q.Status == "in_progress" && !s.sp.IsRunning(s.name) {
+	if queryIncludesAssignee(q, s.sessionID) && q.Status == "in_progress" && !s.sp.IsRunning(s.name) {
 		s.fired.Do(func() {
-			if _, err := s.Create(beads.Bead{
-				Title: "claimed after the stop", Type: "task",
-				Status: "in_progress", Assignee: s.sessionID,
-			}); err != nil {
+			work, err := s.Create(beads.Bead{Title: "claimed after the stop", Type: "task"})
+			if err != nil {
 				panic("seeding post-stop work: " + err.Error())
+			}
+			status, assignee := "in_progress", s.sessionID
+			if err := s.Update(work.ID, beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
+				panic("claiming post-stop work: " + err.Error())
 			}
 		})
 	}

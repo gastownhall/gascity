@@ -6402,12 +6402,14 @@ func sessionHasAwakeAssignedWorkInStoreByIdentifiers(store beads.Store, identifi
 	if len(seen) == 0 {
 		return false, nil
 	}
-	items, err := store.List(beads.ListQuery{Status: "in_progress", TierMode: beads.TierBoth, Live: true})
+	sortedIDs := slices.Clone(ordered)
+	slices.Sort(sortedIDs)
+	items, err := store.List(beads.ListQuery{Assignees: sortedIDs, Status: "in_progress", TierMode: beads.TierBoth, Live: true})
 	if err != nil {
 		return false, err
 	}
 	for _, item := range items {
-		if _, ok := seen[item.Assignee]; ok && isNonSessionWork(item) {
+		if isNonSessionWork(item) {
 			return true, nil
 		}
 	}
