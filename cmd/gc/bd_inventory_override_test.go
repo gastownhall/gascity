@@ -390,6 +390,55 @@ func TestBdOverrideIsRevokedByRemovingItsRecord(t *testing.T) {
 	}
 }
 
+// TestBdOverrideRejudgesASubsetRefusalWithoutTheOverrideFields: a
+// pinned-subset refusal cached by a gc without the override says neither
+// that an override may admit it nor why not. This gc judges it again once,
+// so the refusal offers the override and an override record admits the
+// build; a refusal this gc cached is served from the cache.
+func TestBdOverrideRejudgesASubsetRefusalWithoutTheOverrideFields(t *testing.T) {
+	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	if _, err := o.admission(t); err == nil {
+		t.Fatal("gc bd admits the build without an override")
+	}
+	asOlderGc := func() {
+		t.Helper()
+		cache := loadBdTrustCache(o.city.city)
+		n := 0
+		for i := range cache.Entries {
+			if v := &cache.Entries[i].bdTrustVerdict; bdSubsetRuleRefused(*v) {
+				v.Subset.Overridable, v.Subset.NoOverride = false, ""
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%d cached pinned-subset refusals; want 1", n)
+		}
+		saveBdTrustCache(o.city.city, cache)
+	}
+	offer := "gc storage vouch-bd --override --sha256 " + o.sum(t)
+
+	asOlderGc()
+	walks := o.calls.Load()
+	_, err := o.admission(t)
+	if err == nil || !strings.Contains(bdUninventoriedRefusal(err), offer) || o.calls.Load() == walks {
+		t.Fatalf("an older gc's refusal: walked %v, %v; want it judged again, offering the override", o.calls.Load() != walks, err)
+	}
+	walks = o.calls.Load()
+	if _, err := o.admission(t); err == nil || o.calls.Load() != walks {
+		t.Fatalf("this gc's refusal: walked %v, %v; want it served from the cache", o.calls.Load() != walks, err)
+	}
+
+	asOlderGc()
+	id, err := statBdBinary(o.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBdOverride(o.city.city, bdOverride{BinaryPath: id.Path, SHA256: o.sum(t), SeriesInventory: "bd-1.5.0"}); err != nil {
+		t.Fatal(err)
+	}
+	o.mustAdmit(t)
+}
+
 // TestBdOverrideDoesNotCoverAReinstalledBuild: a reinstalled or upgraded bd
 // at the same path has another digest, so the record no longer names it; gc
 // bd refuses it and says the override no longer applies.

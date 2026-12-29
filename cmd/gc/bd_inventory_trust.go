@@ -374,10 +374,25 @@ type bdTrustCacheEntry struct {
 const bdTrustVerdictFormat = 2
 
 // usable reports whether a cached entry's verdict may be used: a refusal
-// must be in the current format. An admission of any kind (exact, subset,
-// override) is usable in any format.
+// must be in the current format, and a pinned-subset refusal must say
+// whether an override may admit it. An admission of any kind (exact,
+// subset, override) is usable in any format.
 func (e bdTrustCacheEntry) usable() bool {
+	if bdSubsetRefusalPredatesOverride(e.bdTrustVerdict) {
+		return false
+	}
 	return e.WalkError != "" || e.Inventory != "" || e.Match != "" || e.Format >= bdTrustVerdictFormat
+}
+
+// bdSubsetRefusalPredatesOverride reports a pinned-subset refusal that says
+// neither that an override may admit it nor why not: a gc without the
+// override wrote it, under the same trust policy, and this gc never does.
+// Served from the cache, it would neither offer the override nor see an
+// override record, so it is judged again once instead. Only this shape is
+// re-judged: bumping bdTrustRuleVersion would also re-judge every exact
+// and subset admission and set aside every vouch.
+func bdSubsetRefusalPredatesOverride(v bdTrustVerdict) bool {
+	return bdSubsetRuleRefused(v) && !v.Subset.Overridable && v.Subset.NoOverride == ""
 }
 
 type bdTrustCache struct {
