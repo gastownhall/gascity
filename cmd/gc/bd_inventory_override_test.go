@@ -110,7 +110,7 @@ func (o overrideCity) events(t *testing.T) string {
 	return string(data)
 }
 
-// The mutations the tests use, each of the rc.2 mirror.
+// The mutations the tests use, each of the rc.3 mirror.
 var (
 	// The pinned-subset rule refuses close's -r shorthand removed (S5).
 	mutReasonShorthand bdMirrorMutation = func(_ *cobra.Command, cmds map[string]*cobra.Command) {
@@ -204,7 +204,7 @@ func TestBdOverrideAcceptsAndRefuses(t *testing.T) {
 		{name: "an Enterprise build", inv: "bd-1.5.0", mutate: mutMergeReusesM, version: "1.5.3", setup: func(_ *testing.T) {
 			bdIsEnterpriseBuild = func(string) bool { return true }
 		}, want: "it is an Enterprise build, which gc admits on an exact match only"},
-		{name: "an exact match", inv: "bd-1.5.0", version: "1.5.0-rc.2", want: "nothing to override: gc bd already admits"},
+		{name: "an exact match", inv: "bd-1.5.0", version: "1.5.0-rc.3", want: "nothing to override: gc bd already admits"},
 		{name: "a subset match", inv: "bd-1.5.0", mutate: reworded, version: "1.5.3", want: "nothing to override: gc bd already admits"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,7 +230,7 @@ func TestBdOverrideAcceptsAndRefuses(t *testing.T) {
 			if len(overrides) != 0 || strings.Contains(o.events(t), bdOverrideWrittenEvent) {
 				t.Fatalf("a refused override wrote %+v; events:\n%s", overrides, o.events(t))
 			}
-			if _, err := o.admission(t); err == nil && tc.version != "1.5.0-rc.2" && !strings.HasPrefix(tc.name, "a subset") {
+			if _, err := o.admission(t); err == nil && tc.version != "1.5.0-rc.3" && !strings.HasPrefix(tc.name, "a subset") {
 				t.Fatal("gc bd admits a build whose override was refused")
 			}
 		})
@@ -241,7 +241,7 @@ func TestBdOverrideAcceptsAndRefuses(t *testing.T) {
 // override would apply now and the reasons, writes no record and no event,
 // and admits nothing; it reads only, so it needs no terminal.
 func TestBdOverrideDryRunWritesNothing(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	bdOverrideStdinIsTerminal = func() bool { return false }
 	t.Setenv("GC_AGENT", "mayor")
 	out, err := o.run(t, bdOverrideRequest{dryRun: true})
@@ -249,9 +249,9 @@ func TestBdOverrideDryRunWritesNothing(t *testing.T) {
 		t.Fatalf("dry run: %v", err)
 	}
 	for _, want := range []string{
-		"is refused by the pinned-subset rule against bd 1.5.0-rc.2 because:",
+		"is refused by the pinned-subset rule against bd 1.5.0-rc.3 because:",
 		`"close": new flag --merge reuses -m, the shorthand of pinned --message`,
-		"`close -m`: flag changed from the pinned 1.5.0-rc.2",
+		"`close -m`: flag changed from the pinned 1.5.0-rc.3",
 		"dry run: no record or event was written",
 	} {
 		if !strings.Contains(out, want) {
@@ -275,7 +275,7 @@ func TestBdOverrideDryRunWritesNothing(t *testing.T) {
 // override verdict for that path; and gc bd admits the build with its
 // quarantine, refusing what it changed in one line.
 func TestBdOverrideWritesTheRecordAndEvent(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	t.Setenv("BEADS_ACTOR", "operator-1")
 	before := time.Now().Add(-time.Second)
 	out, err := o.run(t, bdOverrideRequest{note: "accepted for the rollout"})
@@ -292,7 +292,7 @@ func TestBdOverrideWritesTheRecordAndEvent(t *testing.T) {
 		t.Fatalf("record = %+v", r)
 	}
 	ev := o.events(t)
-	if !strings.Contains(ev, `"type":"`+bdOverrideWrittenEvent+`"`) || !strings.Contains(ev, r.SHA256) || !strings.Contains(ev, `"pinned_version":"1.5.0-rc.2"`) {
+	if !strings.Contains(ev, `"type":"`+bdOverrideWrittenEvent+`"`) || !strings.Contains(ev, r.SHA256) || !strings.Contains(ev, `"pinned_version":"1.5.0-rc.3"`) {
 		t.Fatalf("no %s event naming the build:\n%s", bdOverrideWrittenEvent, ev)
 	}
 	// The cache holds the override verdict, so gc bd walks nothing more.
@@ -303,7 +303,7 @@ func TestBdOverrideWritesTheRecordAndEvent(t *testing.T) {
 	}
 	a := o.mustAdmit(t)
 	got := resolveBdSplitCommandFor(a, strings.Fields("close -m why gc-1"), o.city.city)
-	want := "gc bd: `close -m` is quarantined for this bd build (flag changed from the pinned 1.5.0-rc.2); run `gc doctor` for the list. Nothing was written."
+	want := "gc bd: `close -m` is quarantined for this bd build (flag changed from the pinned 1.5.0-rc.3); run `gc doctor` for the list. Nothing was written."
 	if got.refusal != want {
 		t.Fatalf("refusal = %q\nwant      %q", got.refusal, want)
 	}
@@ -331,7 +331,7 @@ func TestBdOverrideRecordsAreRefusedByLegacyGc(t *testing.T) {
 // override (TestBdTrustNewRecordsRefusedByLegacyGc runs it too).
 func assertRealOverrideRefusedByLegacyGc(t *testing.T) {
 	t.Helper()
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	if out, err := o.run(t, bdOverrideRequest{note: "n"}); err != nil {
 		t.Fatalf("override: %v\n%s", err, out)
 	}
@@ -363,7 +363,7 @@ func assertRealOverrideRefusedByLegacyGc(t *testing.T) {
 // after the record is removed refuses, says why, and offers the override
 // again.
 func TestBdOverrideIsRevokedByRemovingItsRecord(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	if out, err := o.run(t, bdOverrideRequest{}); err != nil {
 		t.Fatalf("override: %v\n%s", err, out)
 	}
@@ -396,7 +396,7 @@ func TestBdOverrideIsRevokedByRemovingItsRecord(t *testing.T) {
 // so the refusal offers the override and an override record admits the
 // build; a refusal this gc cached is served from the cache.
 func TestBdOverrideRejudgesASubsetRefusalWithoutTheOverrideFields(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	if _, err := o.admission(t); err == nil {
 		t.Fatal("gc bd admits the build without an override")
 	}
@@ -443,7 +443,7 @@ func TestBdOverrideRejudgesASubsetRefusalWithoutTheOverrideFields(t *testing.T) 
 // at the same path has another digest, so the record no longer names it; gc
 // bd refuses it and says the override no longer applies.
 func TestBdOverrideDoesNotCoverAReinstalledBuild(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	if out, err := o.run(t, bdOverrideRequest{}); err != nil {
 		t.Fatalf("override: %v\n%s", err, out)
 	}
@@ -469,7 +469,7 @@ func TestBdOverrideDoesNotCoverAReinstalledBuild(t *testing.T) {
 // digest of the walk's hash, so a binary whose bytes change after --sha256
 // was checked is refused and nothing is written.
 func TestBdOverrideRefusesABinaryThatChangesWhileChecked(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	sum := o.sum(t)
 	resolve := bdOverrideResolve
 	t.Cleanup(func() { bdOverrideResolve = resolve })
@@ -495,7 +495,7 @@ func TestBdOverrideRefusesABinaryThatChangesWhileChecked(t *testing.T) {
 // TestBdOverrideIsNeverReusedForACopy: the same bytes at another path are
 // walked and refused, never admitted on the override.
 func TestBdOverrideIsNeverReusedForACopy(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	if out, err := o.run(t, bdOverrideRequest{}); err != nil {
 		t.Fatalf("override: %v\n%s", err, out)
 	}
@@ -518,7 +518,7 @@ func TestBdOverrideIsNeverReusedForACopy(t *testing.T) {
 // lists only what the root shows. A binary an override record names is
 // walked in full, so its quarantine also holds what changed deeper.
 func TestBdOverrideForcesAFullWalk(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), combine(mutStoreCommand, mutMergeReusesM), nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), combine(mutStoreCommand, mutMergeReusesM), nil, "1.5.3")
 	v, err := resolveBdInventory(o.city.city, o.bin, bdTrustOpts{})
 	if err != nil || v.Match != "" || v.Subset == nil {
 		t.Fatalf("verdict = %+v, %v", v, err)
@@ -547,7 +547,7 @@ func TestBdOverrideForcesAFullWalk(t *testing.T) {
 // quarantines that command's change, and the record's reasons change
 // nothing.
 func TestBdOverrideQuarantineIsRecomputed(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	if _, ok := bdSplitAllowlist["dolt pull"]; ok || inv.Command("dolt pull") == nil {
 		t.Fatal("the fixture needs dolt pull pinned and not forwarded")
 	}
@@ -611,7 +611,7 @@ func overrideAdmissionFor(t *testing.T, inv *bdflags.Inventory, mutate bdMirrorM
 // by its long name and its pinned shorthand; a token after -- is a
 // positional; a route-node name is refused wherever the argv carries it.
 func TestBdOverrideQuarantineCoversEveryTokenForm(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	o, a := overrideAdmissionFor(t, inv, combine(mutReasonShorthand, mutRootAsOf), nil)
 	exact := bdExactAdmission(inv)
 	for _, argv := range []string{
@@ -655,7 +655,7 @@ func TestBdOverrideQuarantineCoversEveryTokenForm(t *testing.T) {
 // inherits quarantines every command below it too; a flag of its own
 // leaves its subcommands forwarded.
 func TestBdOverrideQuarantinesACommandWhoseDefaultChanged(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	limit := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		cmds["list"].Flags().Lookup("limit").DefValue = "51"
 	}
@@ -666,7 +666,7 @@ func TestBdOverrideQuarantinesACommandWhoseDefaultChanged(t *testing.T) {
 		if e := resolveBdSplitCommandFor(exact, args, o.city.city); e.refusal != "" {
 			t.Fatalf("the pinned rule refuses %q: %s", argv, e.refusal)
 		}
-		if got := resolveBdSplitCommandFor(a, args, o.city.city); !strings.Contains(got.refusal, "gc bd: `list` is quarantined for this bd build (flag default changed from the pinned 1.5.0-rc.2)") {
+		if got := resolveBdSplitCommandFor(a, args, o.city.city); !strings.Contains(got.refusal, "gc bd: `list` is quarantined for this bd build (flag default changed from the pinned 1.5.0-rc.3)") {
 			t.Errorf("%q under the override: %q", argv, got.refusal)
 		}
 	}
@@ -759,9 +759,9 @@ func TestBdOverrideQuarantinesACommandWhoseDefaultChanged(t *testing.T) {
 // parent (S3) quarantines that whole parent, and so does a child of one
 // that stopped parsing flags (Case E); a sibling stays forwarded.
 func TestBdOverrideQuarantinesWholeParents(t *testing.T) {
-	o, a := overrideAdmissionFor(t, rc2(t), combine(mutCommentsChild, mutGraphCheckDFP), nil)
+	o, a := overrideAdmissionFor(t, rc3(t), combine(mutCommentsChild, mutGraphCheckDFP), nil)
 	for _, argv := range []string{"comments gc-1", "comments add gc-1 text", "comments list gc-1", "graph gc-1"} {
-		if got := resolveBdSplitCommandFor(a, strings.Fields(argv), o.city.city); !strings.Contains(got.refusal, "is quarantined for this bd build (subcommands changed from the pinned 1.5.0-rc.2)") {
+		if got := resolveBdSplitCommandFor(a, strings.Fields(argv), o.city.city); !strings.Contains(got.refusal, "is quarantined for this bd build (subcommands changed from the pinned 1.5.0-rc.3)") {
 			t.Errorf("%q under the override: %q", argv, got.refusal)
 		}
 	}
@@ -791,7 +791,7 @@ func TestBdOverrideQuarantinesWholeParents(t *testing.T) {
 // check). A help gc cannot read (shape), a failure with no kind, and an
 // unknown one quarantine the parent's whole subtree.
 func TestBdOverrideIdentityQuarantineByKind(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	id := func(path string, kind bdflags.IdentityKind, word string) bdflags.SubsetFailure {
 		return bdflags.SubsetFailure{Rule: bdflags.RuleIdentity, Path: path, Kind: kind, Word: word, Detail: "identity: x"}
 	}
@@ -852,7 +852,7 @@ func TestBdOverrideIdentityQuarantineByKind(t *testing.T) {
 // cannot read quarantines every pinned flag in it (hidden ones included),
 // never nothing; the command itself, without flags, is still forwarded.
 func TestBdOverrideUnreadableBlockQuarantinesEveryPinnedFlag(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	cut := regexp.MustCompile(`(--reason-file string)\s+`)
 	post := func(path []string, out string) string {
 		if strings.Join(path, " ") == "close" {
@@ -891,7 +891,7 @@ func TestBdOverrideUnreadableBlockQuarantinesEveryPinnedFlag(t *testing.T) {
 // reads `list --parent ...`; when that flag is quarantined the verb is
 // refused, before and inside its judge, and so is the read itself.
 func TestBdOverrideRefusesAJudgedVerbWhoseReadIsQuarantined(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	o, a := overrideAdmissionFor(t, inv, mutListParent, nil)
 	got := resolveBdSplitCommandFor(a, strings.Fields("mol burn gc-1"), o.city.city)
 	if !strings.Contains(got.refusal, "gc bd mol burn: refused on this split city: gc judges it by reading `list --parent=<id>") || !strings.Contains(got.refusal, "`list --parent` is quarantined") {
@@ -932,7 +932,7 @@ func TestBdOverrideRefusesAJudgedVerbWhoseReadIsQuarantined(t *testing.T) {
 // another argv in place of the judged one (mol wisp gc becomes a delete of
 // the wisps gc checked) forwards nothing quarantined either.
 func TestBdOverrideRefusesAJudgesQuarantinedReplacement(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	deps := splitTestDeps(nil, nil)
 	deps.bdRead = fakeBdRead(nil, nil, []string{"gc-w1"})
 	plain := bdSplitAdmission{inv: inv, match: bdMatchOverride, verified: map[string]bool{}, quarantine: newBdQuarantine(inv, nil), rootRunnable: true}
@@ -978,7 +978,7 @@ func TestBdOverrideJudgeNeedsCoverJ(t *testing.T) {
 // converse: what the pinned rule forwards and the quarantine leaves alone
 // is forwarded. The allowed set is the pinned one minus the quarantine.
 func TestBdOverrideNeverWidens(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	pool := []bdMirrorMutation{
 		mutReasonShorthand, mutMergeReusesM, mutRootAsOf, mutCommentsChild, mutGraphCheckDFP, mutListParent, mutStoreCommand,
 		func(_ *cobra.Command, cmds map[string]*cobra.Command) {
@@ -1197,7 +1197,7 @@ func TestBdOverrideDoctorWarns(t *testing.T) {
 			}
 		}
 	}
-	o := newOverrideCity(t, rc2(t), many, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), many, nil, "1.5.3")
 	t.Setenv("BEADS_ACTOR", "operator-1")
 	if out, err := o.run(t, bdOverrideRequest{note: "accepted for the rollout"}); err != nil {
 		t.Fatalf("override: %v\n%s", err, out)
@@ -1208,13 +1208,13 @@ func TestBdOverrideDoctorWarns(t *testing.T) {
 		t.Fatalf("doctor = %+v; want a WARN", r)
 	}
 	head := r.Details[0]
-	for _, want := range []string{"is admitted by an operator override (written ", "by operator-1", `note "accepted for the rollout"`, "against bd 1.5.0-rc.2"} {
+	for _, want := range []string{"is admitted by an operator override (written ", "by operator-1", `note "accepted for the rollout"`, "against bd 1.5.0-rc.3"} {
 		if !strings.Contains(head, want) {
 			t.Errorf("header %q lacks %q", head, want)
 		}
 	}
 	joined := strings.Join(r.Details, "\n")
-	for _, want := range []string{"`close --reason`: flag changed from the pinned 1.5.0-rc.2", "(and ", "gc doctor --verbose lists them", "why the pinned-subset rule refuses it: "} {
+	for _, want := range []string{"`close --reason`: flag changed from the pinned 1.5.0-rc.3", "(and ", "gc doctor --verbose lists them", "why the pinned-subset rule refuses it: "} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("details lack %q:\n%s", want, joined)
 		}
@@ -1256,7 +1256,7 @@ func TestBdOverrideDoctorWarns(t *testing.T) {
 // another build (other bytes at that path) admits nothing and is a WARN
 // with the remedy, even when the new build is an exact match.
 func TestBdOverrideDoctorWarnsAboutAStaleRecord(t *testing.T) {
-	exact := newOverrideCity(t, rc2(t), nil, nil, "1.5.0-rc.2")
+	exact := newOverrideCity(t, rc3(t), nil, nil, "1.5.0-rc.3")
 	stale := bdOverride{BinaryPath: exact.bin, SHA256: strings.Repeat("0", 64), Version: "1.5.3", SeriesInventory: "bd-1.5.0", WrittenAt: time.Now(), WrittenBy: "operator-1"}
 	if id, err := statBdBinary(exact.bin); err == nil {
 		stale.BinaryPath = id.Path
@@ -1279,7 +1279,7 @@ func TestBdOverrideDoctorWarnsAboutAStaleRecord(t *testing.T) {
 // build, another series, a version below the pin and an unreadable version
 // never do.
 func TestBdOverrideMessageBranches(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	sum := strings.Repeat("ab", 32)
 	refusal := func(version string, overridable bool, gate bdflags.SubsetGateReason) bdTrustVerdict {
 		judged := inv
@@ -1355,7 +1355,7 @@ func TestBdOverrideFlags(t *testing.T) {
 // TestBdOverrideEventPayload: the event names the build, the pinned build
 // it is admitted against, who and how much it refuses.
 func TestBdOverrideEventPayload(t *testing.T) {
-	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	o := newOverrideCity(t, rc3(t), mutMergeReusesM, nil, "1.5.3")
 	if out, err := o.run(t, bdOverrideRequest{note: "n"}); err != nil {
 		t.Fatalf("override: %v\n%s", err, out)
 	}
@@ -1375,7 +1375,7 @@ func TestBdOverrideEventPayload(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			t.Fatal(err)
 		}
-		if p := ev.Payload; p.SHA256 != o.sum(t) || p.PinnedVersion != "1.5.0-rc.2" || p.Note != "n" || p.WrittenBy == "" || p.Quarantined != 1 {
+		if p := ev.Payload; p.SHA256 != o.sum(t) || p.PinnedVersion != "1.5.0-rc.3" || p.Note != "n" || p.WrittenBy == "" || p.Quarantined != 1 {
 			t.Fatalf("payload = %+v", p)
 		}
 		return
@@ -1390,7 +1390,7 @@ func TestBdOverrideEventPayload(t *testing.T) {
 // use the scans a binary no pin matches gets. Other argvs, and exact and
 // subset admissions, keep the pinned inventory.
 func TestBdGuardInventoryLeavesQuarantinedArgvToTheScans(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	_, a := overrideAdmissionFor(t, inv, combine(mutReasonShorthand, mutRootAsOf), nil)
 	for _, argv := range []string{"close gc-1 -r done", "close gc-1 --reason=done", "--as-of 2026-01-01 show gc-1"} {
 		if got, err := bdGuardInventory(a, nil, strings.Fields(argv)); got != nil || !errors.Is(err, errBdArgvQuarantined) {
@@ -1417,7 +1417,7 @@ func TestBdGuardInventoryLeavesQuarantinedArgvToTheScans(t *testing.T) {
 // command the quarantine leaves alone is still forwarded, and help under
 // an exact or subset admission is unchanged.
 func TestBdOverrideRefusesHelpCarryingAQuarantinedFlag(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	forceTakesValue := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		replaceFlags(cmds["close"], func(f *pflag.Flag) bool { return f.Name != "force" }, func(fs *pflag.FlagSet) {
 			fs.StringP("force", "f", "", "Force close pinned issues or unsatisfied gates")
@@ -1462,7 +1462,7 @@ func TestBdOverrideRefusesHelpCarryingAQuarantinedFlag(t *testing.T) {
 // such an argv too. Plain help, and help under an exact or subset
 // admission, are unchanged.
 func TestBdOverrideReadsHelpAsBdDoes(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	forceTakesValue := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		replaceFlags(cmds["close"], func(f *pflag.Flag) bool { return f.Name != "force" }, func(fs *pflag.FlagSet) {
 			fs.StringP("force", "f", "", "Force close pinned issues or unsatisfied gates")
@@ -1506,7 +1506,7 @@ func TestBdOverrideReadsHelpAsBdDoes(t *testing.T) {
 // block its ancestors' persistent flags ("Global Flags:"); together they
 // are every pinned flag of the command, each in one block.
 func TestBdPinnedBlockFlagsFollowsCobrasHelpBlocks(t *testing.T) {
-	inv := rc2(t)
+	inv := rc3(t)
 	root := inv.Command("")
 	if root == nil || len(root.Persistent) == 0 {
 		t.Fatal("the pinned root has no persistent flags")
@@ -1551,7 +1551,7 @@ func TestBdPinnedBlockFlagsFollowsCobrasHelpBlocks(t *testing.T) {
 // only on what a split city forwards; the refusal holds on every city type
 // all the same, as do all of bdQualifiedRefused.
 func TestGcBdRefusesQualifiedOperandsUnderAnOverride(t *testing.T) {
-	_, adm := overrideAdmissionFor(t, rc2(t), combine(mutMergeReusesM, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+	_, adm := overrideAdmissionFor(t, rc3(t), combine(mutMergeReusesM, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		replaceFlags(cmds["bdp get"], func(f *pflag.Flag) bool { return f.Name != "select" }, func(fs *pflag.FlagSet) {
 			fs.Bool("select", false, "Select the default projection")
 		})

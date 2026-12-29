@@ -1,8 +1,8 @@
 {
- "version": "1.5.0-rc.2",
+ "version": "1.5.0-rc.3",
  "build": "dev",
  "provenance": {
-  "commit": "441f485f2fb9f6bf6fe3fdfa81b92165c682a394",
+  "commit": "46c1415cb778952fc34498d1d4082e5d2ce3b8c6",
   "build_tags": "gms_pure_go",
   "go_version": "go1.27.5",
   "cobra_version": "v1.10.2",

@@ -11,7 +11,7 @@ import (
 
 // How split-city messages name the bd builds gc pins and summarize what a
 // refused binary changed (#10351): a pinned build is named by the exact
-// version it reports (Inventory.PinnedVersion, "bd 1.5.0-rc.2"), never by its
+// version it reports (Inventory.PinnedVersion, "bd 1.5.0-rc.3"), never by its
 // inventory id ("bd-1.5.0" reads as a match), and a refused binary's
 // differences are one line each (bdflags.DiffHelpTrees), at most
 // bdRefusalDiffLimit in a refusal and bdDoctorDiffLimit in doctor, never a
@@ -27,7 +27,7 @@ const (
 )
 
 // bdPinnedBuildLabel names a pinned build by the version it reports, with
-// "Enterprise" for an Enterprise build: "1.5.0-rc.2", or "1.3.0 Enterprise"
+// "Enterprise" for an Enterprise build: "1.5.0-rc.3", or "1.3.0 Enterprise"
 // for the pinned Enterprise inventory, which reports 1.3.0. (Other
 // Enterprise builds report other versions; the label is the pinned one's.)
 func bdPinnedBuildLabel(inv *bdflags.Inventory) string {
@@ -55,7 +55,7 @@ func bdPinnedBuilds() []*bdflags.Inventory {
 }
 
 // bdPinnedVersionList names the pinned builds a remedy may recommend
-// (bdSupportedPinnedBuilds), newest first: "bd 1.5.0-rc.2, 1.4.2 or 1.4.0".
+// (bdSupportedPinnedBuilds), newest first: "bd 1.5.0-rc.3, 1.4.2 or 1.4.0".
 func bdPinnedVersionList() string {
 	builds := bdSupportedPinnedBuilds()
 	labels := make([]string, 0, len(builds))
@@ -107,11 +107,11 @@ func bdSupportedPinnedBuilds() []*bdflags.Inventory {
 // bdInstallRemedy is what to install, for a bd reporting version that gc
 // cannot admit, naming only supported pins (bdSupportedPinnedBuilds):
 //   - a version gc cannot read or order: "install a bd build gc supports:
-//     bd 1.5.0-rc.2, 1.4.2 or 1.4.0";
-//   - a newer series than every pin (1.6.x): "install bd 1.5.0-rc.2 or
+//     bd 1.5.0-rc.3, 1.4.2 or 1.4.0";
+//   - a newer series than every pin (1.6.x): "install bd 1.5.0-rc.3 or
 //     upgrade gc" (a store a newer bd has touched may not reopen under the
 //     older one, so upgrading gc can be the only way);
-//   - older than every supported pin: "upgrade bd to 1.5.0-rc.2";
+//   - older than every supported pin: "upgrade bd to 1.5.0-rc.3";
 //   - otherwise the closest pin when it is supported, else the newest:
 //     "install bd 1.4.2", or "install the released bd 1.4.2" when bd reports
 //     exactly that version.
@@ -346,7 +346,7 @@ func bdVerdictDiffSummary(v bdTrustVerdict) string {
 }
 
 // bdInventoryLabel names a pinned inventory id by its build's version
-// ("1.5.0-rc.2"), or "none" for no inventory.
+// ("1.5.0-rc.3"), or "none" for no inventory.
 func bdInventoryLabel(name string) string {
 	if name == "" {
 		return "none"
