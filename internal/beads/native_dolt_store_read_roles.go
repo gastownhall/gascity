@@ -304,11 +304,22 @@ func (s *NativeDoltStore) list(query ListQuery, fullScan bool, retry func(func(c
 
 // listPlanRequest sends one plan request. A pushed type the backend refuses is
 // sent again without it; type pushdown latches off only when that retry is
-// answered. A retry that fails too returns both errors joined: errors.Is still
-// finds the refusal, and withReadRetry classifies the retry's own failure, so
-// a connection lost on the retry reconnects. Both sends are counted.
+// answered. A type retry that fails too returns both errors joined: errors.Is
+// still finds the refusal, and withReadRetry classifies the retry's own
+// failure, so a connection lost on the retry reconnects. The cache scan's
+// exclusion, refused, is sent again without it too, and latches off at once:
+// the refusal is the client's own, made before anything was sent, so the
+// resend's own error is the call's. Every send is counted, and only a send:
+// the refused exclusion never reached the backend.
 func (s *NativeDoltStore) listPlanRequest(ctx context.Context, reader issueops.Reader, req issueops.ListRequest, tally *nativeListTally) (issueops.IssuePage, error) {
 	page, err := reader.List(ctx, req)
+	if err != nil && len(req.ExcludeStatus) > 0 && nativeListFiltersRefused(err) {
+		// The cache scan's exclusion, refused before anything was sent
+		// (native_list_remote_active_scan.go): the scan as it was before it.
+		s.disableClosedExclusion(err)
+		req.ExcludeStatus = nil
+		page, err = reader.List(ctx, req)
+	}
 	tally.noteRequest(req, len(page.Items))
 	if err == nil || req.IssueType == "" || !nativeListTypeRefused(err) {
 		return page, err

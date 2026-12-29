@@ -11,9 +11,11 @@ import (
 // FullScanHeadroom is how near a hosted (library-extension) store's whole
 // ledger is to the most rows one full-scan request reads
 // (native_list_remote_one_read.go). Up to the bound, the storage containment
-// census and the bead cache read the ledger in one request; past it they read
-// it in 200-row pages, and a hosted server reads the whole ledger for every
-// page.
+// census reads the ledger in one request; past it, in 200-row pages, and a
+// hosted server reads the whole ledger for every page. The bead cache reads
+// the ledger's active rows alone, against a bound of its own
+// (native_list_remote_active_scan.go), on a server that serves exclude_status,
+// and the whole ledger, as the census does, on one that does not.
 type FullScanHeadroom struct {
 	// Rows is how many rows a full scan of the store reads: every status,
 	// every type, both planes.

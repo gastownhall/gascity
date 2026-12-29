@@ -12,10 +12,12 @@ import (
 // fullScanHeadroomCheck reports how near the city's hosted (http) work
 // store's whole ledger is to the most rows one full-scan request reads
 // (internal/beads native_list_remote_one_read.go). The storage containment
-// census and the bead cache read that ledger as a full scan: in one request up
-// to the bound, and in 200-row pages past it, where a hosted server reads the
-// whole ledger again for every page and the census slows with the square of
-// the ledger. The check warns from 80% of the bound, while there is still
+// census reads that ledger as a full scan: in one request up to the bound, and
+// in 200-row pages past it, where a hosted server reads the whole ledger again
+// for every page and the census slows with the square of the ledger. (The
+// bead cache reads the ledger's active beads alone, against a bound of its
+// own, from a server that serves exclude_status, and the whole ledger from one
+// that does not.) The check warns from 80% of the bound, while there is still
 // time to prune closed history or to re-measure the bound.
 //
 // It sends one count request (beads.FullScanHeadroomOf) and writes nothing. A
@@ -84,11 +86,11 @@ func (c *fullScanHeadroomCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResul
 	switch {
 	case h.Past():
 		res.Status = doctor.StatusWarning
-		res.Message = fmt.Sprintf("the city work store's ledger holds %d beads, past the %d one full-scan request reads: the containment census and the bead cache read it in 200-row pages, and a hosted server reads the whole ledger for every page", h.Rows, h.Bound)
+		res.Message = fmt.Sprintf("the city work store's ledger holds %d beads, past the %d one full-scan request reads: the containment census reads it in 200-row pages, and a hosted server reads the whole ledger for every page", h.Rows, h.Bound)
 		res.FixHint = "prune closed history from the work store, or re-measure the one-request bound before raising it"
 	case h.Near():
 		res.Status = doctor.StatusWarning
-		res.Message = fmt.Sprintf("the city work store's ledger holds %d beads, %d%% of the %d one full-scan request reads; past %d the containment census and the bead cache read it in 200-row pages", h.Rows, h.Rows*100/h.Bound, h.Bound, h.Bound)
+		res.Message = fmt.Sprintf("the city work store's ledger holds %d beads, %d%% of the %d one full-scan request reads; past %d the containment census reads it in 200-row pages", h.Rows, h.Rows*100/h.Bound, h.Bound, h.Bound)
 		res.FixHint = "prune closed history from the work store before it passes the bound, or re-measure the bound"
 	default:
 		res.Status = doctor.StatusOK

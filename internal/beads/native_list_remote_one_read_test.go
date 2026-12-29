@@ -353,6 +353,9 @@ func TestNativeDoltStoreListRemoteOneReadKillSwitch(t *testing.T) {
 type fakeV0 struct {
 	rows      []*beadslib.Issue
 	advertise bool
+	// filters advertises issues.list.filters, which exclude_status rides
+	// behind; every listing honors exclude_status either way.
+	filters bool
 	// abortSorted closes the connection mid-response on a sorted listing, as
 	// a gateway does past its response cap; refuseSorted answers it with a
 	// 503 problem instead.
@@ -375,6 +378,9 @@ func (f *fakeV0) serve(w http.ResponseWriter, r *http.Request) {
 		caps := []string{"issues.list", "issues.get", "ready.list"}
 		if f.advertise {
 			caps = append(caps, "issues.list.sort")
+		}
+		if f.filters {
+			caps = append(caps, "issues.list.filters")
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"api_version": "v0", "backend": "dolt", "bd_version": "1.4.2",
@@ -399,6 +405,9 @@ func (f *fakeV0) listIssues(w http.ResponseWriter, r *http.Request) {
 	var match []*beadslib.Issue
 	for _, issue := range f.rows {
 		if status := q.Get("status"); status != "" && string(issue.Status) != status {
+			continue
+		}
+		if slices.Contains(q["exclude_status"], string(issue.Status)) {
 			continue
 		}
 		match = append(match, issue)

@@ -294,6 +294,7 @@ go_test(
         "native_list_plan_test.go",
         "native_list_pushdown_integration_test.go",
         "native_list_pushdown_test.go",
+        "native_list_remote_active_scan_test.go",
         "native_list_remote_full_scan_headroom_test.go",
         "native_list_remote_full_scan_integration_test.go",
         "native_list_remote_full_scan_test.go",

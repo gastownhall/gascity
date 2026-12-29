@@ -37,7 +37,8 @@ import (
 // infrastructure-typed rows and templates, with parents, blockers, labels and
 // metadata, and many rows sharing a priority and a creation instant, so the
 // order rests on the id tie-break. A recording proxy in front of bd serve
-// counts the wire requests and can hide issues.list.sort from the handshake.
+// counts the wire requests and can hide capabilities (issues.list.sort,
+// issues.list.filters) from the handshake.
 
 // fullScanLedgerRows is the seeded ledger's size: three 200-row walk pages.
 const fullScanLedgerRows = 520
@@ -112,7 +113,7 @@ type fullScanServer struct {
 
 	mu       sync.Mutex
 	listings []url.Values
-	hideSort bool
+	hidden   []string
 }
 
 func (fx *fullScanServer) sentListings() []url.Values {
@@ -121,10 +122,13 @@ func (fx *fullScanServer) sentListings() []url.Values {
 	return slices.Clone(fx.listings)
 }
 
-func (fx *fullScanServer) hideSortCapability(hide bool) {
+// hideCapabilities hides caps from every handshake the proxy answers from now
+// on, and none when caps is empty. A store opened after it reads them as
+// unserved.
+func (fx *fullScanServer) hideCapabilities(caps ...string) {
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
-	fx.hideSort = hide
+	fx.hidden = slices.Clone(caps)
 }
 
 func startFullScanServer(t *testing.T) *fullScanServer {
@@ -193,9 +197,9 @@ func startFullScanServer(t *testing.T) *fullScanServer {
 	}}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		srv.mu.Lock()
-		hide := srv.hideSort
+		hidden := srv.hidden
 		srv.mu.Unlock()
-		if !hide || resp.Request.URL.Path != "/v0/beads/context" || resp.StatusCode != http.StatusOK {
+		if len(hidden) == 0 || resp.Request.URL.Path != "/v0/beads/context" || resp.StatusCode != http.StatusOK {
 			return nil
 		}
 		raw, err := io.ReadAll(resp.Body)
@@ -210,7 +214,7 @@ func startFullScanServer(t *testing.T) *fullScanServer {
 		caps, _ := body["capabilities"].([]any)
 		kept := caps[:0]
 		for _, c := range caps {
-			if c != "issues.list.sort" {
+			if name, _ := c.(string); !slices.Contains(hidden, name) {
 				kept = append(kept, c)
 			}
 		}
@@ -387,12 +391,18 @@ func TestFullScanOneReadAgainstRealBdServe(t *testing.T) {
 		return k
 	}
 
+	// The cache's scan asks the server to leave closed rows out
+	// (native_list_remote_active_scan.go); the census reads them all.
+	wantOne := map[string]string{
+		"census":     fullScanOneRequestQuery(nativeListRemoteFullScanOneReadLimit),
+		"cache scan": "all=true&exclude_status=closed&include_ephemeral=true&include_gates=true&include_infra=true&include_templates=true&limit=" + strconv.Itoa(nativeListRemoteActiveScanOneReadLimit) + "&sort=priority",
+	}
 	for name, query := range map[string]ListQuery{"census": census, "cache scan": cacheFullScanQuery()} {
 		t.Run(name+": one request answers what the walk answers", func(t *testing.T) {
 			k := key(t)
 			one := fx.read(t, fx.open(t, k), query)
-			if len(one.listings) != 1 || one.listings[0].Encode() != fullScanOneRequestQuery(nativeListRemoteFullScanOneReadLimit) {
-				t.Fatalf("the full scan sent %v, want the one request %s", one.listings, fullScanOneRequestQuery(nativeListRemoteFullScanOneReadLimit))
+			if len(one.listings) != 1 || one.listings[0].Encode() != wantOne[name] {
+				t.Fatalf("the full scan sent %v, want the one request %s", one.listings, wantOne[name])
 			}
 			t.Setenv(RemoteListOneReadEnv, "off")
 			walk := fx.read(t, fx.open(t, k), query)
@@ -442,8 +452,8 @@ func TestFullScanOneReadAgainstRealBdServe(t *testing.T) {
 		t.Setenv(RemoteListOneReadEnv, "off")
 		want := fx.read(t, fx.open(t, k), census).beads
 		t.Setenv(RemoteListOneReadEnv, "")
-		fx.hideSortCapability(true)
-		t.Cleanup(func() { fx.hideSortCapability(false) })
+		fx.hideCapabilities("issues.list.sort")
+		t.Cleanup(func() { fx.hideCapabilities() })
 
 		// The bounded request is answered by the client's own walk: the same
 		// pages as today, and the same rows.
@@ -465,5 +475,30 @@ func TestFullScanOneReadAgainstRealBdServe(t *testing.T) {
 		assertFullScanWalk(t, twice.listings[:walkPages])
 		assertFullScanWalk(t, twice.listings[walkPages:])
 		requireSameAnswer(t, "the over-bound census without issues.list.sort", twice.beads, want)
+	})
+
+	t.Run("a server without issues.list.filters", func(t *testing.T) {
+		k := key(t)
+		t.Cleanup(func() { nativeListRemoteFullScanStates.Delete(k + "#active") })
+		t.Setenv(RemoteListOneReadEnv, "off")
+		want := fx.read(t, fx.open(t, k), cacheFullScanQuery()).beads
+		t.Setenv(RemoteListOneReadEnv, "")
+		fx.hideCapabilities("issues.list.filters")
+		t.Cleanup(func() { fx.hideCapabilities() })
+
+		// The client refuses the excluding request before it is sent; the
+		// store sends the whole-ledger one request at once, then and for every
+		// scan after, and gc's own filter answers the same rows.
+		store := fx.open(t, k)
+		for _, when := range []string{"the first cache scan", "the next cache scan"} {
+			got := fx.read(t, store, cacheFullScanQuery())
+			if len(got.listings) != 1 || got.listings[0].Encode() != fullScanOneRequestQuery(nativeListRemoteFullScanOneReadLimit) {
+				t.Fatalf("%s against a server without issues.list.filters sent %v, want the whole-ledger one request alone", when, got.listings)
+			}
+			requireSameAnswer(t, when+" without issues.list.filters", got.beads, want)
+		}
+		if !store.closedExclusionOff.Load() {
+			t.Fatal("the refused exclusion did not latch off")
+		}
 	})
 }

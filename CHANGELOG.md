@@ -1638,6 +1638,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beads, or 80% of the response cap, a full scan logs a warning at most once
   an hour, and the `work-store-full-scan` check of `gc doctor` counts the city
   work store's ledger with one request and warns from the same point.
+- **The bead cache's scan of a hosted (http) work store reads active beads
+  only.** The cache's prime and reconcile ask for every bead that is not
+  closed, and gc dropped the closed ones itself after the server had read and
+  sent the whole ledger. On a hosted HTTP bead store gc now asks the server to
+  leave closed beads out (`exclude_status=closed`, which a server offering
+  `issues.list.filters` serves), so those reads, in one request or in pages,
+  carry only the active beads: on a measured 4,867-bead ledger, 2,111 beads
+  and 5.16 MB instead of 15.44 MB. The cache holds the same beads as before,
+  and the containment census still reads the whole ledger. A server that
+  does not offer the parameter is read as before, after one warning.
+  `GC_REMOTE_LIST_ONE_READ=off` restores the whole-ledger read.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city

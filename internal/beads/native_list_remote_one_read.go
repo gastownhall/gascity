@@ -109,58 +109,62 @@ import (
 // lengthens it by the step, which is harmless (the store walks a little
 // longer). No monotonic clock is needed.
 //
-// THE FULL SCAN IS ONE REQUEST TOO. Two readers list a remote store's whole
-// ledger, closed rows included, and name the read a full scan
+// THE FULL SCAN IS ONE REQUEST TOO. Two readers name their read a full scan
 // (ListFullScan): the infrastructure snapshot the storage-class containment
 // census and the storage commands read (cmd/gc readInfraSnapshotRows:
-// ListQuery{IncludeClosed, TierBoth, AllowScan}), and the cache's prime and
-// reconcile (cacheFullScanQuery). Their requests are byte-identical: no
-// predicate, every status (AllFlag), every type and both planes, no limit.
-// The cache's IncludeClosed:false is applied in Go over the answer, so both
-// read every row of the ledger, and on a server that re-reads the whole
-// ledger for every page both pay that read once per 200 rows. Measured on an
-// otherwise idle hosted 2-vCPU cell with a 4,867-row ledger, one request cost
-// about 3.3 vCPU-s against about 78 for the 25-page walk: each page of the
-// walk cost 75-95% of a full read, because the server reads the whole set for
-// every page, so the walk's cost grows with pages times rows. Such a scan
-// (nativeListRemoteFullScanShape) is bounded the same way, at
-// nativeListRemoteFullScanOneReadLimit, under every rule above: the same rows
-// in the same order, never a cut page, a cool-down after an overflow or a
-// failure, no walk after a failed bounded request in the same call, and no
-// re-send by gc. Only a scan its caller names as one takes it, as only such a
-// scan runs to RemoteLedgerScanDeadline: a plain List of the same query sends
-// what it sent.
+// ListQuery{IncludeClosed, TierBoth, AllowScan}), the whole ledger with its
+// closed rows, and the cache's prime and reconcile (cacheFullScanQuery), every
+// row that is not closed. Both requests carry every status (AllFlag), every
+// type and both planes, and no limit; the cache's also asks the server to
+// leave closed rows out (native_list_remote_active_scan.go), and gc applies
+// its IncludeClosed:false over the answer either way. On a server that
+// re-reads the whole ledger for every page, each pays that read once per 200
+// rows. Measured on an otherwise idle hosted 2-vCPU cell with a 4,867-row
+// ledger, one request cost about 3.3 vCPU-s against about 78 for the 25-page
+// walk: each page of the walk cost 75-95% of a full read, because the server
+// reads the whole set for every page, so the walk's cost grows with pages
+// times rows. Such a scan (nativeListRemoteFullScanShape) is bounded the same
+// way, at nativeListRemoteFullScanOneReadLimit, under every rule above: the
+// same rows in the same order, never a cut page, a cool-down after an overflow
+// or a failure, no walk after a failed bounded request in the same call, and
+// no re-send by gc. Only a scan its caller names as one takes it, as only such
+// a scan runs to RemoteLedgerScanDeadline: a plain List of the same query
+// sends what it sent.
 //
-// ONE COOL-DOWN PER SHAPE. The two listings bound different sets, the open
-// rows and the whole ledger, so an overflow or a failure of one says nothing
-// about the other, and each keeps its own cool-down: a ledger past the
-// full-scan bound leaves the raw-open request bounded, and an open set past
-// its bound leaves the full scan bounded. The raw-open cool-down is the
-// store's own (its reader, the controller's demand pass, holds one store for
-// the process's life). The full scan's is the process's, one per remote
-// ledger (nativeListRemoteFullScanStateFor, keyed by the server URL and
-// project the scope names): the census opens a fresh store for every census,
-// so a cool-down kept on the store would be gone by the next one, and every
-// census of an over-bound ledger would pay the bounded read and the walk. The
-// census and the cache of one ledger also share it, because they read the
-// same rows. A store opened without a key (one built directly over a storage
-// value) keeps its own. A one-shot process starts with no memory, so its
-// first full scan of an over-bound ledger sends the bounded request once
+// ONE COOL-DOWN PER SHAPE. The raw-open listing and the census's full scan
+// bound different sets, the open rows and the whole ledger, so an overflow or
+// a failure of one says nothing about the other, and each keeps its own
+// cool-down: a ledger past the full-scan bound leaves the raw-open request
+// bounded, and an open set past its bound leaves the full scan bounded. The
+// raw-open cool-down is the store's own (its reader, the controller's demand
+// pass, holds one store for the process's life). The full scan's is the
+// process's, one per remote ledger (nativeListRemoteFullScanStateFor, keyed by
+// the server URL and project the scope names): the census opens a fresh store
+// for every census, so a cool-down kept on the store would be gone by the next
+// one, and every census of an over-bound ledger would pay the bounded read and
+// the walk. The cache's scan, which reads the active rows, keeps one of its
+// own beside it (native_list_remote_active_scan.go), and shares the census's
+// only when its server does not serve the exclusion, so that it reads the
+// whole ledger too. A store opened without a key (one built directly over a
+// storage value) keeps its own. A one-shot process starts with no memory, so
+// its first full scan of an over-bound ledger sends the bounded request once
 // before it walks.
 //
-// A LEDGER NEARING THE BOUND IS SAID SO. At most once an hour per ledger in
-// a process (nativeListRemoteFullScanNearInterval), a full scan's bounded page
+// A LEDGER NEARING THE BOUND IS SAID SO. At most once an hour per ledger in a
+// process (nativeListRemoteFullScanNearInterval), a full scan's bounded page
 // is measured, rows and encoded bytes, and a ledger at 80% of the row bound or
 // of the response cap, or past the bound, is logged as a warning
-// (noteFullScanHeadroom). `gc doctor` asks the same of the city's work store
-// with one count request (FullScanHeadroomOf).
+// (noteFullScanHeadroom). The cache's scan measures its active rows the same
+// way, in its own words. `gc doctor` asks the same of the city's work store's
+// whole ledger with one count request (FullScanHeadroomOf).
 //
-// GATED. Only those two shapes on a library-extension store take it; every
-// other listing, and every local Dolt, proxied, DoltLite, SQLite or bd-backed
-// store, sends what it sent. GC_REMOTE_LIST_ONE_READ=off restores the walk for
-// both shapes in the process (nativeListRemoteOneReadEnabled): for a
-// supervised city, in the supervisor's environment, which `gc start` persists
-// into the service file, and the supervisor must be restarted with it.
+// GATED. Only those shapes on a library-extension store take it, and the cache
+// scan's exclusion with it; every other listing, and every local Dolt,
+// proxied, DoltLite, SQLite or bd-backed store, sends what it sent.
+// GC_REMOTE_LIST_ONE_READ=off restores the walk for every shape, without the
+// exclusion, in the process (nativeListRemoteOneReadEnabled): for a supervised
+// city, in the supervisor's environment, which `gc start` persists into the
+// service file, and the supervisor must be restarted with it.
 // beads.native_transport="off" remains the whole-city escape, since it opens
 // no native store at all.
 
@@ -328,8 +332,10 @@ type nativeListOneRead struct {
 	// overflowing bounded request.
 	failed, overflowed string
 	// headroom says the listing's pages are measured against the bound
-	// (noteFullScanHeadroom): the full scan's.
-	headroom bool
+	// (noteFullScanHeadroom): the full scans'. nearMsg and pastMsg are its
+	// warnings.
+	headroom         bool
+	nearMsg, pastMsg string
 }
 
 func (o nativeListOneRead) active() bool { return o.limit > 0 }
@@ -363,22 +369,32 @@ func (s *NativeDoltStore) fullScanOneRead() nativeListOneRead {
 		failed:     "native bead store: the one-request full scan failed; the ledger is walked for the cool-down",
 		overflowed: "native bead store: the ledger fills the one-request full scan; walking it instead, and for the cool-down",
 		headroom:   true,
+		nearMsg:    "native bead store: the ledger nears the one-request full-scan bound; past it, full scans read it in 200-row pages",
+		pastMsg:    "native bead store: the ledger is past the one-request full-scan bound; full scans read it in 200-row pages",
 	}
 }
 
 // listPlan is the plan NativeDoltStore.List sends for query: nativeListPlan,
 // with its one request bounded on a library-extension store when it is the
 // raw-open listing, or a full scan its caller named as one (fullScan), unless
-// the kill switch is off or that listing is in its cool-down. one is the
+// the kill switch is off or that listing is in its cool-down. A full scan that
+// leaves closed rows out also asks the server to leave them out
+// (native_list_remote_active_scan.go), cool-down or not. one is the
 // one-request read it bounded the plan with, if any.
 func (s *NativeDoltStore) listPlan(query ListQuery, pushableTypes map[string]bool, fullScan bool) (plan []issueops.ListRequest, one nativeListOneRead) {
 	plan = nativeListPlan(query, pushableTypes)
 	if !s.libraryExtension || len(plan) != 1 || !nativeListRemoteOneReadEnabled() {
 		return plan, nativeListOneRead{}
 	}
+	activeScan := fullScan && nativeListRemoteActiveScanShape(query) && !s.closedExclusionOff.Load()
+	if activeScan {
+		plan[0].ExcludeStatus = []string{nativeListActiveScanExcludedStatus}
+	}
 	switch {
 	case nativeListRemoteOneReadShape(query):
 		one = s.rawOpenOneRead()
+	case activeScan:
+		one = s.activeScanOneRead()
 	case fullScan && nativeListRemoteFullScanShape(query):
 		one = s.fullScanOneRead()
 	default:
@@ -495,9 +511,9 @@ func (s *NativeDoltStore) noteFullScanHeadroom(page issueops.IssuePage, one nati
 	if !past && rows < bound*4/5 && bytes < nativeListRemoteFullScanNearBytes {
 		return
 	}
-	msg := "native bead store: the ledger nears the one-request full-scan bound; past it, full scans read it in 200-row pages"
+	msg := one.nearMsg
 	if past {
-		msg = "native bead store: the ledger is past the one-request full-scan bound; full scans read it in 200-row pages"
+		msg = one.pastMsg
 	}
 	s.listLogger().Warn(msg,
 		"prefix", s.idPrefix, "rows", rows, "row_bound", bound, "bytes", bytes, "byte_cap", nativeListRemoteResponseCap)

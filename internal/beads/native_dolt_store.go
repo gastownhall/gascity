@@ -432,6 +432,13 @@ type NativeDoltStore struct {
 	// remoteLedgerKey; see native_list_remote_one_read.go.
 	remoteOneRead         nativeListRemoteOneReadState
 	remoteFullScanOneRead nativeListRemoteOneReadState
+	// remoteActiveScanOneRead is the cache's full scan's, on a store opened
+	// without a remoteLedgerKey; see native_list_remote_active_scan.go.
+	remoteActiveScanOneRead nativeListRemoteOneReadState
+	// closedExclusionOff latches when the backend refused the cache scan's
+	// exclude_status (it does not serve issues.list.filters); the scan then
+	// reads the whole ledger for the store's lifetime.
+	closedExclusionOff atomic.Bool
 	// remoteLedgerKey names the remote ledger a library-extension store reads
 	// (libraryOpenRetryKey: the server URL and project its scope names). Its
 	// full scans share the process's one-request cool-down for that ledger
