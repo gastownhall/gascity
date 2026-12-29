@@ -159,8 +159,8 @@ func (s *NativeDoltStore) CloseWithMetadataIfMatch(id string, expectedRevision i
 		return Bead{}, fmt.Errorf("closing bead %q atomically: transaction returned status %q", id, final.Status)
 	}
 	// The returned row carries the anchor's stored edges, read the way Get
-	// reads them: this store declares its rows complete, so a cache installs
-	// this row's edge set as the bead's whole topology.
+	// reads them, and vouches for them (Bead.DependenciesComplete), so a cache
+	// installs this row's edge set as the bead's whole topology.
 	edges, err := readAnchorEdges(ctx, storage, id)
 	if err != nil {
 		return Bead{}, err
@@ -222,7 +222,7 @@ func conditionalWriteVeto(refusal *beadslib.ErrUnsupported) bool {
 
 // markLibraryExtensionStore records that the factory opened this store
 // through the library-extension arm. The factory calls it before
-// handing the store out, so it needs no lock. It has two effects:
+// handing the store out, so it needs no lock. It has three effects:
 //
 //   - The store offers no conditional (revision-fenced) writes.
 //     ResolveConditionalWriter reports it incapable: under auto its callers
@@ -236,10 +236,15 @@ func conditionalWriteVeto(refusal *beadslib.ErrUnsupported) bool {
 //     fences, so this is decided by the open path, not per server.
 //   - AtomicTx reports false until a batch apply has succeeded on the store,
 //     because the backend may not serve batch apply at all.
+//   - Its rows do not vouch for their edges (listIncludesCompleteDependencies),
+//     because a served listing row may carry none. The scope-rooted opens
+//     withdraw that claim for every served scope already (servedRows); the
+//     mark withdraws it for a store the arm opened by any other means.
 //
 // The mark is a property of this open path only. Another path that opens a
 // native store over a served backend (a storage binding's own open) does not
-// set it, and keeps the store's default answers.
+// set it, and keeps the store's default answers to the first two; its rows
+// are unvouched all the same, because that open sets servedRows.
 func (s *NativeDoltStore) markLibraryExtensionStore() {
 	s.revisionFencesWithheld = libraryExtensionConditionalWritesReason
 	s.libraryExtension = true

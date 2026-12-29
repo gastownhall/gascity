@@ -138,7 +138,14 @@ func (m *MemStore) snapshot() (int, []Bead, []Dep) {
 // cloneBead returns a deep copy of a bead, cloning reference fields
 // (Metadata, Labels, Needs) to prevent shared-state races between callers
 // and the store.
+//
+// The copy does not vouch for its edges (Bead.DependenciesComplete). That mark
+// describes the one read that returned the row, and a copy a store keeps or
+// serves from its own state is not that read: a store that keeps a row's edges
+// beside it (a CachingStore, MemStore) moves them without touching the row's
+// Dependencies.
 func cloneBead(b Bead) Bead {
+	b.DependenciesComplete = false
 	b.Priority = cloneIntPtr(b.Priority)
 	b.DeferUntil = cloneTimePtr(b.DeferUntil)
 	b.IsBlocked = cloneBoolPtr(b.IsBlocked)

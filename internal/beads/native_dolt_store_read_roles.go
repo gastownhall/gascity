@@ -103,10 +103,10 @@ func nativeListReadRequest() issueops.ListRequest {
 // THE EDGES ARE THE STORED ROWS, read by the same door DepList's DOWN leg uses.
 // The detail view lists the far-end ISSUES rather than the edge rows, so an
 // edge whose target is an "external:" reference or an id in another ledger —
-// a cross-ledger molecule parent, most often — has no entry there. This store
-// declares its rows complete (listIncludesCompleteDependencies), so a cache
-// installs a Get row's edge set as the bead's whole topology, and a thinner set
-// would erase those edges from every cached dependency walk. ParentID is
+// a cross-ledger molecule parent, most often — has no entry there. A Get row
+// vouches for its edge set (Bead.DependenciesComplete), so a cache installs it
+// as the bead's whole topology, and a thinner set would erase those edges from
+// every cached dependency walk. ParentID is
 // derived from the same set, so a parent this store cannot resolve still
 // round-trips. The two reads are two transactions: an edge written between them
 // is seen by the next read, and a bead deleted between them is ErrNotFound —
@@ -1037,6 +1037,10 @@ func beadFromNativeIssueDetails(details *issueops.IssueDetails, edges issueops.A
 	if err != nil {
 		return Bead{}, err
 	}
+	// The edges are the anchor's own, of every type, read by EdgeReader beside
+	// the row, so the row answers for its edge set on every lane: a served one
+	// too, whose listing rows carry none.
+	bead.DependenciesComplete = true
 	// issueops.IssueDetails.Revision is a decimal string wire token in beads
 	// v1.3.x (RevisionToken), not the int64 Bead.Revision carries. Parse it
 	// when the detail view actually published one; an empty token means this

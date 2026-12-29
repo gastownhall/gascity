@@ -622,12 +622,22 @@ func (c *CachingStore) clearDependentReadyProjectionsLocked(dependsOnID string) 
 	}
 	// Without depsComplete a row with no deps entry may depend on dependsOnID
 	// unseen. When the backing declares that its rows carry their edges
-	// (SQLite, NativeDolt, a BdStore once it has seen inline edges, and a
-	// ProxiedStore over any of them), every entry was installed from such a
-	// row and still answers for it, so only the entry-less rows are unknown.
-	// Otherwise (MemStore, FileStore, a BdStore before that) an entry may be
-	// a guess derived from fields that omit edges, and every verdict goes.
-	if !c.depsComplete && !c.backingRowsCarryDependencies() {
+	// (SQLite, NativeDolt over the library's own engines, a BdStore once it
+	// has seen inline edges, and a ProxiedStore over any of them), every entry
+	// was installed from such a row and still answers for it, so only the
+	// entry-less rows are unknown. Otherwise (MemStore, FileStore, a BdStore
+	// before that) an entry may be a guess derived from fields that omit
+	// edges, and every verdict goes.
+	//
+	// Except over a backing whose listing rows omit edges by design (a
+	// NativeDoltStore a served backend opened, backingRowsOmitDependencies).
+	// Its entries are guesses for the cache's whole life, and no readiness
+	// read judges from its verdicts: the cache's own reads take the backing,
+	// and its strict cache-only reads decline (cachedEdgesAreGuessesLocked).
+	// Wiping every verdict there only made the next scan re-announce every
+	// active row, after each claim or close; its targeted invalidation below
+	// still drops the verdicts of rows known to wait on dependsOnID.
+	if !c.depsComplete && !c.backingRowsCarryDependencies() && !c.backingRowsOmitDependencies() {
 		return c.clearAllReadyProjectionsLocked()
 	}
 	cleared := make([]string, 0)
