@@ -143,6 +143,9 @@ func TestGcBdFixtureStopsCancelledOrderWriters(t *testing.T) {
 	}
 	trackingID := history.Entries[0].BeadID
 	t.Logf("in-flight supervisor order tracking bead: %s", trackingID)
+	// The outcome write's exact argv, as BdStore.Update builds it: the fields,
+	// then "--" and the id (withBdIDs), so bd never reads the id as a flag.
+	outcomeWrite := "update --json --add-label exec-failed -- " + trackingID
 	script := fmt.Sprintf(`#!/bin/bash
 set -eu
 if [[ "$PWD" == %s && "$*" == %s ]]; then
@@ -153,7 +156,7 @@ if [[ "$PWD" == %s && "$*" == %s ]]; then
   read -r -u 9 release
 fi
 exec %s "$@"
-`, singleQuoteShell(cityDir), singleQuoteShell("update --json "+trackingID+" --add-label exec-failed"), writerBarrier.address(), singleQuoteShell(originalBD))
+`, singleQuoteShell(cityDir), singleQuoteShell(outcomeWrite), writerBarrier.address(), singleQuoteShell(originalBD))
 	if err := os.WriteFile(wrapper+".new", []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
