@@ -427,6 +427,10 @@ type NativeDoltStore struct {
 	revisionFencesWithheld string
 	libraryExtension       bool
 
+	// remoteOneRead is the one-request raw-open listing's cool-down; see
+	// native_list_remote_one_read.go.
+	remoteOneRead nativeListRemoteOneReadState
+
 	// poolStale marks a handle whose pooled connections point at a proxy
 	// generation that has already been replaced, so the next read must reconnect
 	// BEFORE it is served rather than after it fails.

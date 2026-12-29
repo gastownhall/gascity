@@ -1591,6 +1591,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `active_work_errors` (session lists) or `partial_errors` (agent list).
   A read that returns a partial result is reported but no longer hides the
   active beads its decoded rows hold.
+- **The controller's live read of a hosted (http) work store's open work is
+  one request.** Every demand pass lists each work store's open beads live.
+  On a hosted HTTP bead store (Beads Cloud) opened in process, that listing
+  was fetched in 200-row pages, and a server that re-reads every open bead to
+  answer each page read the whole open set about once per 200 open beads, on
+  every pass. gc now asks for up to 4,001 rows at once, which a server
+  advertising `issues.list.sort` answers with one request and one read; the
+  rows and their order are unchanged. The bound keeps one response well under
+  the 32 MiB response cap. A store with more than 4,000 open beads is read in
+  pages as before, and for the next 10 minutes reads in pages without asking
+  for the large page first. A large-page read that fails is not followed by a
+  paged read in the same pass, and gc does not retry it unless it failed to
+  connect at all: the read fails, and the controller backs off from it like
+  any failed demand read. If the
+  failure was the request's own (a dropped connection, a response cut off, a
+  timeout) or the server refused the request's shape (400, 422, 501), the
+  store reads in pages for the next 10 minutes; a 429 or other 5xx, a failure
+  to connect, or the read's own budget running out changes nothing. A server
+  without `issues.list.sort` is read in pages as before. Only that listing
+  shape on an http store changes; local Dolt, DoltLite, SQLite and bd CLI
+  stores read as before. `GC_REMOTE_LIST_ONE_READ=off` restores the paged
+  read: for a supervised city, run `GC_REMOTE_LIST_ONE_READ=off gc start`,
+  which writes it into the supervisor's service file, and restart the
+  supervisor; unset it the same way. In delegated supervisor mode, where the
+  operator owns the unit and gc writes no service file, set it in that unit.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
