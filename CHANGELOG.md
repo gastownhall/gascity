@@ -2115,6 +2115,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opens no store, and reports the state unknown when no controller answers.
   What the controller reads and does is unchanged.
 
+- **The v2 reconciler's orphan release and stranded-claim detection keep
+  running while a store's Ready read fails.** When the only reads that failed
+  in a pass were the assigned-work Ready probes, which name no session holders,
+  the pass's summary was partial and orphan release and the stranded-claim
+  detector skipped it, so work assigned to a dead session stayed assigned for
+  as long as the store's Ready kept failing. They now run over such a summary
+  when the session census is complete and every other read behind the release
+  (the in-progress, raw open and cached open lists of every store the
+  collection reads) answered cleanly. The work ladder, nudges, scaling and
+  holds still treat the summary as partial.
+
+- **The v2 demand repairs keep repairing routes while a store's Ready read
+  fails.** The external-reads lane skipped its whole demand repairs step while
+  any work store's demand read was failing, so a store whose unfiltered Ready
+  kept failing (a long dependency check under load) also stopped the
+  legacy-route and slot-suffix migrations and the control-dispatcher route
+  repair, with its `control.dispatcher_scope_gap` events, though those read
+  only the open lists. The step now waits only on the open lists, and its
+  assigned-work half, which also reads Ready, runs only while every demand read
+  answers. The step takes the reads of a store the lane reads from the lane's
+  latest recording when that read started after the step's last run, and never
+  re-reads such a store's Ready itself; a store served from an exact cache
+  (SQLite) is read as before.
+
+- **Each v2 demand repairs run reads a store's open list once.** Its two
+  collections each read the live open list of every store they share, so a
+  store both of them read was read twice per run. The second collection now
+  reuses the first one's good read when the repairs between them wrote nothing,
+  and reads live again after any write.
+
 - **The v2 reconciler no longer re-reads a slow store's demand back to back.**
   When a store's live demand read ran past the 10-second source deadline and
   answered, the read's late end started the next one at once, so a store slower
