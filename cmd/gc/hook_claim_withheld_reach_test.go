@@ -214,12 +214,18 @@ func TestHookClaimStopsReadingPastWithheldRowsWhenTimeRunsOut(t *testing.T) {
 		runs     int
 		line     string
 	}{
-		{"caller deadline, before the first round", 1, true, 1,
-			"not reading store /city past its 1 row withheld by the gc.work_outcome=blocked veto: the caller's deadline has passed"},
-		{"caller deadline, between rounds", 2, true, 2,
-			"stopped reading store /city past its 2 rows withheld by the gc.work_outcome=blocked veto after 1 bounded read: the caller's deadline has passed"},
-		{"claim window, before the first round", 1, false, 1,
-			"not reading store /city past its 1 row withheld by the gc.work_outcome=blocked veto: the claim window is spent"},
+		{
+			"caller deadline, before the first round", 1, true, 1,
+			"not reading store /city past its 1 row withheld by the gc.work_outcome=blocked veto: the caller's deadline has passed",
+		},
+		{
+			"caller deadline, between rounds", 2, true, 2,
+			"stopped reading store /city past its 2 rows withheld by the gc.work_outcome=blocked veto after 1 bounded read: the caller's deadline has passed",
+		},
+		{
+			"claim window, before the first round", 1, false, 1,
+			"not reading store /city past its 1 row withheld by the gc.work_outcome=blocked veto: the claim window is spent",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := &vetoClock{now: start}

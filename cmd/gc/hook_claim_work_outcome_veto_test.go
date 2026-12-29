@@ -671,12 +671,20 @@ func TestHookClaimVetoBatchReadFailureFailsClosed(t *testing.T) {
 		fail func(*vetoLedger)
 		want []string
 	}{
-		{"dependency read fails", func(l *vetoLedger) { l.fail["gc-a"] = refused },
-			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b",
-				"dep list gc-a gc-b", "dep list gc-a gc-b", "dep list gc-a gc-b"}},
-		{"blocker read fails", func(l *vetoLedger) { l.failShow["gc-ba"] = refused },
-			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b", "show gc-ba gc-bb",
-				"dep list gc-a gc-b", "show gc-ba gc-bb", "dep list gc-a gc-b", "show gc-ba gc-bb", "dep list gc-a gc-b", "show gc-ba gc-bb"}},
+		{
+			"dependency read fails", func(l *vetoLedger) { l.fail["gc-a"] = refused },
+			[]string{
+				"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b",
+				"dep list gc-a gc-b", "dep list gc-a gc-b", "dep list gc-a gc-b",
+			},
+		},
+		{
+			"blocker read fails", func(l *vetoLedger) { l.failShow["gc-ba"] = refused },
+			[]string{
+				"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b", "show gc-ba gc-bb",
+				"dep list gc-a gc-b", "show gc-ba gc-bb", "dep list gc-a gc-b", "show gc-ba gc-bb", "dep list gc-a gc-b", "show gc-ba gc-bb",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ledger := newVetoLedger(t)

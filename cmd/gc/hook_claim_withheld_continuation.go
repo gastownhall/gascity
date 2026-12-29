@@ -87,8 +87,8 @@ func claimPastWithheldRows(first hookClaimResult, firstOutput string, store hook
 		return first
 	}
 	where := hookWithheldStoreLabel(store, storeDir)
-	memoKey := hookWithheldMemoKey(verdictStore, storeOpts, query)
-	memoWithheld, memoFrontier := hookWithheldFingerprint(strings.Join(withheld, ",")), hookWithheldFingerprint(firstOutput)
+	memoKey := hookWithheldMemoKey(storeDir, store.rig, storeOpts, query)
+	memoWithheld, memoFrontier := hookWithheldFingerprint(strings.Join(withheld, ",")), hookWithheldFrontier(firstOutput)
 	if age, fresh := hookWithheldMemoFresh(storeOps.WithheldMemo, memoKey, memoWithheld, memoFrontier, storeOps.nowOrWallClock()); fresh {
 		fmt.Fprintf(stderr, "gc hook --claim: not reading %s past its %s withheld by the gc.work_outcome=blocked veto: a read past them %s ago found nothing to claim, and its first answer is unchanged\n", where, hookWithheldRowCount(len(withheld)), age.Round(time.Second)) //nolint:errcheck
 		return first
@@ -238,22 +238,42 @@ func hookWithheldStoreLabel(store hookStore, dir string) string {
 }
 
 // hookWithheldMemoKey names what a read past withheld rows depends on besides
-// the store's first answer: the store, the session's identities and route
-// targets, which the query's tiers read through, and the query itself.
-func hookWithheldMemoKey(store hookWorkOutcomeStore, opts hookClaimOptions, query string) string {
+// the store's first answer: the store (its directory and rig), the session's
+// identities and route targets, which the query's tiers read through, and the
+// generated query itself.
+//
+// Every part is an identifier. None is read out of the claim's environment,
+// which also carries the store's credentials (BEADS_DOLT_PASSWORD): the
+// session's own identity values are already its IdentityCandidates, so a key
+// needs nothing else from it.
+func hookWithheldMemoKey(dir, rig string, opts hookClaimOptions, query string) string {
 	identities := slices.Clone(opts.IdentityCandidates)
 	slices.Sort(identities)
 	targets := slices.Clone(opts.RouteTargets)
 	slices.Sort(targets)
 	return hookWithheldFingerprint(strings.Join([]string{
-		store.dir, store.beadsDir, opts.Assignee,
+		dir, rig, opts.Assignee,
 		strings.Join(identities, ","), strings.Join(targets, ","),
-		hookClaimEnvValue(opts.Env, "GC_SESSION_ID"), hookClaimEnvValue(opts.Env, "GC_SESSION_NAME"), hookClaimEnvValue(opts.Env, "GC_ALIAS"),
 		query,
 	}, "\x00"))
 }
 
-// hookWithheldFingerprint is a short stable digest of s.
+// hookWithheldFrontier fingerprints a store's first answer, output, by what
+// says it changed: each row's id and its updated_at, in the answer's order.
+// The rows' content is never part of it: a title, a description or a metadata
+// value holds whatever its writer put there.
+func hookWithheldFrontier(output string) string {
+	rows, _, _ := decodeHookClaimBeads(output)
+	versions := make([]string, 0, len(rows))
+	for _, row := range rows {
+		versions = append(versions, row.ID+"@"+row.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	}
+	return hookWithheldFingerprint(strings.Join(versions, ","))
+}
+
+// hookWithheldFingerprint is a short stable digest of s, a string of
+// identifiers: a cache key and change detector for the memo, never a secret's
+// hash.
 func hookWithheldFingerprint(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:16])

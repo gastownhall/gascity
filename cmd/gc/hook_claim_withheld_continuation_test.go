@@ -436,3 +436,47 @@ func TestHookClaimWithheldContinuationQueryIsTheGeneratedQuerysOwn(t *testing.T)
 		t.Fatalf("the continuation with the veto off = %q, want none", got)
 	}
 }
+
+// TestHookWithheldMemoFingerprintsOnlyIdentifiers: the memo keeps no secret,
+// not even hashed. Its key is the store, the session's identities and route
+// targets and the query, and nothing read out of the claim's environment,
+// which carries the store's credentials. Its frontier is the first answer's
+// row ids and versions, and none of the rows' content.
+func TestHookWithheldMemoFingerprintsOnlyIdentifiers(t *testing.T) {
+	opts := continuationOptions()
+	opts.Env = []string{"BEADS_DOLT_PASSWORD=first-secret", "GC_SESSION_ID=gc-session-1"}
+	key := hookWithheldMemoKey("/city", "", opts, "continuation")
+	other := opts
+	other.Env = []string{"BEADS_DOLT_PASSWORD=second-secret", "GC_SESSION_ID=gc-session-1"}
+	if hookWithheldMemoKey("/city", "", other, "continuation") != key {
+		t.Fatal("the memo key changed with the claim's environment: it read the environment, which carries the store's credentials")
+	}
+	for name, changed := range map[string]string{
+		"dir":        hookWithheldMemoKey("/city/rigs/other", "", opts, "continuation"),
+		"rig":        hookWithheldMemoKey("/city", "other", opts, "continuation"),
+		"query":      hookWithheldMemoKey("/city", "", opts, "another continuation"),
+		"identities": hookWithheldMemoKey("/city", "", func() hookClaimOptions { o := opts; o.IdentityCandidates = []string{"worker-2"}; return o }(), "continuation"),
+		"assignee":   hookWithheldMemoKey("/city", "", func() hookClaimOptions { o := opts; o.Assignee = "worker-2"; return o }(), "continuation"),
+		"targets":    hookWithheldMemoKey("/city", "", func() hookClaimOptions { o := opts; o.RouteTargets = []string{"other"}; return o }(), "continuation"),
+	} {
+		if changed == key {
+			t.Errorf("the memo key ignores the %s", name)
+		}
+	}
+
+	row := func(id, updated, title string) string {
+		return fmt.Sprintf(`{"id":%q,"title":%q,"status":"open","issue_type":"task","updated_at":%q,"metadata":{"note":%q}}`, id, title, updated, title)
+	}
+	frontier := hookWithheldFrontier(vetoRows(row("gc-w01", "2026-01-01T00:00:00Z", "first secret"), row("gc-w02", "2026-01-01T00:00:00Z", "x")))
+	if hookWithheldFrontier(vetoRows(row("gc-w01", "2026-01-01T00:00:00Z", "second secret"), row("gc-w02", "2026-01-01T00:00:00Z", "y"))) != frontier {
+		t.Fatal("the frontier changed with the rows' content: it hashed what a bead's writer put in them")
+	}
+	for name, changed := range map[string]string{
+		"a row's version": hookWithheldFrontier(vetoRows(row("gc-w01", "2026-01-01T00:00:01Z", "first secret"), row("gc-w02", "2026-01-01T00:00:00Z", "x"))),
+		"the rows":        hookWithheldFrontier(vetoRows(row("gc-w01", "2026-01-01T00:00:00Z", "first secret"))),
+	} {
+		if changed == frontier {
+			t.Errorf("the frontier ignores %s", name)
+		}
+	}
+}
