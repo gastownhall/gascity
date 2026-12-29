@@ -31,6 +31,13 @@ import (
 // arrives while it redraws after a stop, so a shell that is still listed gets
 // another x.
 //
+// Claude Code 2.1.355 reworded these screens, and both wordings are read,
+// without regard to letter case. It offers "enter to view tasks"; the list
+// counts "2 shells" where it said "2 active shells"; and one shell's details
+// are headed by the command's description (or the command), then "shell",
+// where they were headed "Shell details". The captures under
+// testdata/claude-background are from 2.1.357.
+//
 // This stops ALL of the session's background shells, including ones an
 // earlier turn started (a dev server, a watcher), for the same reason Codex's
 // /stop does (see codex_background_stop.go): only an explicit stop calls it.
@@ -59,15 +66,17 @@ var (
 	// the pane's width, so the entry may end the row, and it starts the row
 	// when no permission mode is shown before it.
 	claudeFooterShellsRe = regexp.MustCompile(`(?:^|· )([0-9]+) shells?(?: ·|…|$)`)
-	// claudeTaskViewActiveRe matches the background-task view's count of
-	// running shells, e.g. "2 active shells".
-	claudeTaskViewActiveRe = regexp.MustCompile(`^([0-9]+) active shells?\b`)
+	// claudeFooterTaskViewRe matches the footer's offer to open the
+	// background-task view, drawn once its shells entry is selected.
+	claudeFooterTaskViewRe = regexp.MustCompile(`(?i)\benter to view tasks\b`)
+	// claudeTaskViewCountRe matches the list's count of running shells, the
+	// row under its heading: "2 shells", or "2 active shells".
+	claudeTaskViewCountRe = regexp.MustCompile(`(?i)^([0-9]+) (?:active )?shells?\b`)
 	// claudeTaskViewHintRe matches the key hints at the bottom of the
-	// background-task view: "↑/↓ to select · Enter to view · x to stop · Esc
-	// to close" for the list, "← to go back · Esc/Enter/Space to close · x to
-	// stop" for one shell's details. They are below the pane when the view is
-	// taller than it.
-	claudeTaskViewHintRe = regexp.MustCompile(`\bEsc(?:/Enter/Space)? to close\b`)
+	// background-task view, which end in "esc to close" for the list and for
+	// one shell's details ("Esc/Enter/Space to close" in older releases' details).
+	// They are below the pane when the view is taller than it.
+	claudeTaskViewHintRe = regexp.MustCompile(`(?i)\besc(?:/enter/space)? to close\b`)
 )
 
 // claudeInputBoxEnd returns the index of the rule that closes Claude Code's
@@ -124,7 +133,7 @@ func claudeFooterOffersTaskView(lines []string) bool {
 		return false
 	}
 	for _, line := range footer {
-		if strings.Contains(line, "Enter to view tasks") {
+		if claudeFooterTaskViewRe.MatchString(line) {
 			return true
 		}
 	}
@@ -142,16 +151,50 @@ type claudeTaskView struct {
 	running int
 }
 
+// claudeShellViewTitled reports whether rows, the ones under a rule, begin the
+// view of one shell as Claude Code 2.1.355 and later draw it: a title, which
+// wraps onto more rows when long, then a "shell" row, and next the "Status:"
+// row. The title is free text, so the two rows below it are what tell the view
+// from any other screen.
+func claudeShellViewTitled(rows []string) bool {
+	for i, line := range rows {
+		row := strings.TrimSpace(line)
+		if row == "" || isDialogRule(line) {
+			return false
+		}
+		if i > 0 && strings.EqualFold(row, "shell") {
+			return strings.HasPrefix(strings.ToLower(firstNonBlank(rows[i+1:])), "status:")
+		}
+	}
+	return false
+}
+
+// firstNonBlank returns the first row that holds text, trimmed, or "".
+func firstNonBlank(rows []string) string {
+	for _, line := range rows {
+		if row := strings.TrimSpace(line); row != "" {
+			return row
+		}
+	}
+	return ""
+}
+
 // readClaudeTaskView reads the background-task view from a pane capture. The
-// view is open when its heading ("Background", or "Shell details" for one
-// shell) sits directly under a rule with no input box below it. The view is
-// cut at the bottom of the pane: live, in GC's 24-row pane a command that
-// wrapped to a second row pushed the details' key hints off screen, so the
-// hints are read when they are on screen and not required.
+// view is open when its heading sits directly under a rule with no input box
+// below it: "Background" for the list, and for one shell "Shell details" or
+// its title (see claudeShellViewTitled). The view is cut at the bottom of the
+// pane: live, in GC's 24-row pane a command that wrapped to a second row
+// pushed the details' key hints off screen, so the hints are read when they
+// are on screen and not required.
 func readClaudeTaskView(lines []string) claudeTaskView {
-	heading := -1
+	heading, list := -1, false
 	for i := len(lines) - 1; i >= 1; i-- {
-		if row := strings.TrimSpace(lines[i]); (row == "Background" || row == "Shell details") && isDialogRule(lines[i-1]) {
+		if !isDialogRule(lines[i-1]) {
+			continue
+		}
+		row := strings.TrimSpace(lines[i])
+		list = strings.EqualFold(row, "Background")
+		if list || strings.EqualFold(row, "Shell details") || claudeShellViewTitled(lines[i:]) {
 			heading = i
 			break
 		}
@@ -160,18 +203,20 @@ func readClaudeTaskView(lines []string) claudeTaskView {
 		return claudeTaskView{}
 	}
 	view := claudeTaskView{open: true}
+	if list {
+		if m := claudeTaskViewCountRe.FindStringSubmatch(firstNonBlank(lines[heading+1:])); m != nil {
+			view.running, _ = strconv.Atoi(m[1])
+		}
+	}
 	hinted := false
 	for _, line := range lines[heading+1:] {
 		row := strings.TrimSpace(line)
-		if m := claudeTaskViewActiveRe.FindStringSubmatch(row); m != nil {
-			view.running, _ = strconv.Atoi(m[1])
-		}
-		if fields := strings.Fields(row); len(fields) == 2 && fields[0] == "Status:" && fields[1] == "running" {
+		if fields := strings.Fields(row); len(fields) == 2 && strings.EqualFold(fields[0], "Status:") && strings.EqualFold(fields[1], "running") {
 			view.running = 1
 		}
 		if claudeTaskViewHintRe.MatchString(row) {
 			hinted = true
-			view.canStop = strings.Contains(row, "x to stop")
+			view.canStop = strings.Contains(strings.ToLower(row), "x to stop")
 		}
 	}
 	if !hinted {
