@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	// Embedded zoneinfo: named-zone results must not depend on the host's tzdata.
 	_ "time/tzdata"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
@@ -210,6 +212,40 @@ func TestCheckTriggerConditionUsesOptions(t *testing.T) {
 	})
 	if !result.Due {
 		t.Errorf("Due = false, want true with condition cwd/env: %s", result.Reason)
+	}
+}
+
+// TestCheckTriggerConditionHandsTheCheckItsStoreOpenDeadline pins that a
+// condition check carries the deadline it is killed at, so a store open in it
+// makes no extra attempt it could not finish; the 10s default applies when the
+// order sets no check_timeout, and an explicit override still reaches it.
+func TestCheckTriggerConditionHandsTheCheckItsStoreOpenDeadline(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("the check is POSIX shell")
+	}
+	out := filepath.Join(t.TempDir(), "deadline")
+	a := Order{
+		Name:    "check",
+		Trigger: "condition",
+		Check:   `printf '%s' "$` + beads.StoreOpenDeadlineEnv + `" > "$OUT" && test "$ORDER_API_TOKEN" = kept`,
+	}
+	before := time.Now()
+	result := CheckTriggerWithOptions(a, before, neverRan, nil, nil, TriggerOptions{
+		ConditionEnv: []string{"OUT=" + out, "ORDER_API_TOKEN=kept"},
+	})
+	if !result.Due {
+		t.Fatalf("Due = false: %s", result.Reason)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, string(raw))
+	if err != nil {
+		t.Fatalf("parsing %s=%q: %v", beads.StoreOpenDeadlineEnv, raw, err)
+	}
+	if deadline.Before(before.Add(defaultConditionCheckTimeout)) || deadline.After(time.Now().Add(defaultConditionCheckTimeout)) {
+		t.Fatalf("%s = %s, want now + %s", beads.StoreOpenDeadlineEnv, deadline, defaultConditionCheckTimeout)
 	}
 }
 

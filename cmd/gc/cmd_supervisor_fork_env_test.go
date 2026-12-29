@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // TestSupervisorForkEnv exercises supervisorForkEnv, which derives the
@@ -38,6 +40,19 @@ func TestSupervisorForkEnv(t *testing.T) {
 				for _, kv := range got {
 					if strings.HasPrefix(kv, hookDeadlineEnv+"=") {
 						t.Fatalf("supervisorForkEnv result %v still carries %s", got, hookDeadlineEnv)
+					}
+				}
+			},
+		},
+		{
+			// Likewise the store-open deadline a hook or condition check
+			// handed its process: a supervisor would make no open retry.
+			name:   "drops the store-open deadline",
+			parent: []string{"PATH=/bin", beads.StoreOpenDeadlineEnv + "=2026-10-11T12:00:00Z", "HOME=/home/x"},
+			check: func(t *testing.T, got []string) {
+				for _, kv := range got {
+					if strings.HasPrefix(kv, beads.StoreOpenDeadlineEnv+"=") {
+						t.Fatalf("supervisorForkEnv result %v still carries %s", got, beads.StoreOpenDeadlineEnv)
 					}
 				}
 			},

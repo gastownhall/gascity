@@ -28,6 +28,7 @@ import (
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionk8s "github.com/gastownhall/gascity/internal/runtime/k8s"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/spf13/cobra"
@@ -424,13 +425,29 @@ func controlDispatchOptions(cityPath, storePath string, graph beads.GraphStore, 
 }
 
 // validateDispatchSessionProviderConfig checks, once when a control
-// dispatcher starts, that the city's session provider can be constructed, so a
+// dispatcher starts, that the city's session provider config is valid, so a
 // broken [session] config fails the dispatcher at startup with a clear error
-// instead of surfacing only when a retry first recycles a session. It builds the
-// provider from config alone, without the session snapshot the recycle path
-// reads, so it costs no bd call.
+// instead of surfacing only when a retry first recycles a session. A marked K8s
+// worker validates static settings without constructing a client: its Pod has no
+// Kubernetes credentials, and live provider construction belongs to the controller.
 func validateDispatchSessionProviderConfig(cfg *config.City, cityPath string) error {
 	ctx := sessionProviderContextForCity(cfg, cityPath, os.Getenv("GC_SESSION"))
+	if isK8sManagedWorker(ctx.providerName) {
+		if _, err := runtimeRegistryForCity(cfg); err != nil {
+			return fmt.Errorf("control dispatcher: session provider config is invalid: %w", err)
+		}
+		if err := sessionk8s.ValidateStaticConfig(sessionk8s.PodSecurityConfig{
+			RunAsUser:  ctx.sc.K8s.RunAsUser,
+			RunAsGroup: ctx.sc.K8s.RunAsGroup,
+			FSGroup:    ctx.sc.K8s.FSGroup,
+		}); err != nil {
+			return fmt.Errorf("control dispatcher: session provider config is invalid: %w", err)
+		}
+		if err := config.ValidateK8sSecretProjection(cfg, "control dispatcher"); err != nil {
+			return fmt.Errorf("control dispatcher: session provider config is invalid: %w", err)
+		}
+		return nil
+	}
 	sp, err := newSessionProviderFromContext(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("control dispatcher: session provider config is invalid (retry session recycling would fail): constructing session provider: %w", err)
@@ -439,6 +456,16 @@ func validateDispatchSessionProviderConfig(cfg *config.City, cityPath string) er
 		return fmt.Errorf("control dispatcher: session provider config is invalid: no provider for %q", ctx.providerName)
 	}
 	return nil
+}
+
+// isK8sManagedWorker identifies only agent Pods created by the Kubernetes
+// provider. GC_SESSION_ID alone also marks local managed sessions and cannot
+// distinguish the worker's missing Kubernetes-credential boundary.
+func isK8sManagedWorker(providerName string) bool {
+	if strings.TrimSpace(os.Getenv("GC_SESSION_ID")) == "" || os.Getenv(config.K8sWorkerPodMarkerEnv) != "true" {
+		return false
+	}
+	return providerName == "k8s" || providerName == "hybrid"
 }
 
 // recycleDispatchSubjectSession returns the RecycleSession hook for a retry
@@ -2251,8 +2278,16 @@ func workflowDeleteRunnerForPath(cfg *config.City, cityPath, scopePath string) b
 // The binding is deleted through the store handle rather than a `bd` invocation
 // and is swept first, for sweepOrder's reason.
 func deleteWorkflowMatches(matches []workflowStoreMatch) (int, error) {
+	ordered := sweepOrder(matches)
+	// Every match is checked before the first delete, so a refusal deletes
+	// nothing rather than part of the workflow.
+	for _, m := range ordered {
+		if err := checkWorkflowMatchDeletable(m); err != nil {
+			return 0, err
+		}
+	}
 	deleted := 0
-	for _, m := range sweepOrder(matches) {
+	for _, m := range ordered {
 		ids := workflowBeadIDs(m.beads)
 		if m.role == convoyViewClassBinding {
 			// No directory, so no bd invocation. The store handle is the whole
@@ -2265,17 +2300,35 @@ func deleteWorkflowMatches(matches []workflowStoreMatch) (int, error) {
 			}
 			continue
 		}
-		if m.runner == nil {
-			return deleted, refusePartialSweep("deleting beads in", m.label, errors.New("delete runner missing"))
-		}
-		args := append([]string{"delete"}, ids...)
-		args = append(args, "--cascade", "--force")
+		// bd reads its operands after "--", so an id cannot pass for a flag.
+		args := append([]string{"delete", "--cascade", "--force", "--"}, ids...)
 		if _, err := m.runner(m.path, "bd", args...); err != nil {
 			return deleted, refusePartialSweep("deleting beads in", m.label, err)
 		}
 		deleted += len(ids)
 	}
 	return deleted, nil
+}
+
+// checkWorkflowMatchDeletable reports why deleteWorkflowMatches cannot delete
+// m through bd: no runner, or an id bd would not read back as a bead id (one
+// holding '/' or '@', or starting with '-'). A class binding deletes through
+// its store handle and needs neither.
+func checkWorkflowMatchDeletable(m workflowStoreMatch) error {
+	if m.role == convoyViewClassBinding {
+		return nil
+	}
+	if m.runner == nil {
+		return refusePartialSweep("deleting beads in", m.label,
+			errors.New("delete runner missing"))
+	}
+	for _, id := range workflowBeadIDs(m.beads) {
+		if !beads.IsBdIDSelector(id) {
+			return refusePartialSweep("deleting beads in", m.label,
+				fmt.Errorf("%q is %w", id, beads.ErrNotBeadID))
+		}
+	}
+	return nil
 }
 
 type sourceWorkflowStoreMatch struct {
@@ -3718,10 +3771,11 @@ type sourceWorkflowWriteTarget struct {
 // with nothing said about it, which is the same wrong copy this resolution
 // exists to stop — arrived at silently instead of by the selector.
 //
-// The walk carries no rig legs (see cliByIDBindingOwner), so a rig-owned source
-// bead has no binding answer and the owning copy is the store the selector
-// named. That is what keeps every unsplit city, and every --rig run, on exactly
-// the store it wrote before.
+// A selector that names a rig scope never reaches the walk: the write stays in
+// the rig, matching the scope the caller locked, even when the id is one the
+// binding owns. The walk carries no rig legs (see cliByIDBindingOwner), so a
+// rig-owned source bead has no binding answer either way. That is what keeps
+// every unsplit city, and every --rig run, on exactly the store it wrote before.
 //
 // Opening the retained twin is best-effort for the same reason writing it is
 // (see clearSourceWorkflowTwins): a converged city whose retained ledger has
@@ -3740,6 +3794,13 @@ func resolveSourceWorkflowWriteTarget(cfg *config.City, cityPath string, target 
 			return sourceWorkflowWriteTarget{}, err
 		}
 		selected = view
+	}
+	// A selector that names a rig scope keeps the write in that scope. The lock
+	// the caller took is keyed on the same scope, so redirecting to a binding
+	// here — a city-scope write — would run it under a lock that does not
+	// exclude a city-scoped run (ga-grk7rk).
+	if !samePath(selected.scopePath(cityPath), cityPath) {
+		return sourceWorkflowWriteTarget{owning: selected}, nil
 	}
 	owner, ownedByBinding, err := cliByIDBindingOwner(cityPath, target.sourceBeadID)
 	if err != nil {

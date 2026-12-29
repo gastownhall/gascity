@@ -2,6 +2,7 @@ package molecule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/formula"
 )
 
@@ -77,6 +79,227 @@ func instantiateViaGraphApply(ctx context.Context, applier beads.GraphApplyStore
 		IDMapping:     applied.IDs,
 		Created:       len(applied.IDs),
 	}, nil
+}
+
+// rollbackCloseReason is the close_reason a rollback stamps on a bead it
+// closes because the store would not delete it. bd's validation.on-close=error
+// refuses a reason under 20 characters.
+const rollbackCloseReason = "molecule instantiation failed part way; rolled back"
+
+// createdBead is a bead a one-at-a-time instantiation created, with the status
+// the store gave it, so a rollback can tell a bead nobody has touched from one
+// a worker has claimed since.
+type createdBead struct {
+	id     string
+	status string
+}
+
+// failSequentialInstantiation settles the beads a failed one-at-a-time
+// instantiation created and returns its error. With rollback it first undoes
+// them (rollbackCreated). Every bead it does not undo is marked failed
+// (markFailed), and the error names any whose stamp it could not confirm
+// (failInstantiation). A clean rollback returns cause unchanged.
+func failSequentialInstantiation(store beads.MoleculeTarget, created []createdBead, cause error, rollback bool, closeMetadata map[string]string) error {
+	ids := make([]string, 0, len(created))
+	for _, bead := range created {
+		ids = append(ids, bead.id)
+	}
+	if rollback {
+		ids = rollbackCreated(store, created, closeMetadata)
+	}
+	return failInstantiation(markFailed(store, ids), cause)
+}
+
+// rollbackCreated undoes the beads a one-at-a-time instantiation created
+// before it failed, when that instantiation stood in for a graph apply the
+// store's backend refused as unsupported. The caller asked for one
+// all-or-nothing write and the backend cannot make one, so a failure part way
+// must not leave part of a molecule open.
+//
+// A bead whose status has changed since it was created (a worker claimed it,
+// or someone closed it) is left where it is: it is no longer this call's to
+// remove. The guard is best effort: it compares status only, a claim can land
+// between its read and the delete or close, and a cached read may not have
+// seen another process's claim yet. A claimed fragment bead it leaves open is
+// discarded by fan-out's next resume, as before. Every other bead is deleted where the store serves deletes, newest
+// first, in one batch when the store batches them (beads.BatchDeleter: a bd
+// CLI store runs one `bd delete <ids> --force`), and otherwise bead by bead. A
+// per-bead delete that reports the bead missing counts only once a read
+// confirms it. Where the store does not serve deletes (a hosted gateway that
+// withholds issues.delete), or a delete fails, the remaining beads are closed
+// instead, blocker-first, as a failed workflow is: molecule_failed,
+// gc.outcome=skipped, the instantiation fence cleared, plus closeMetadata. It
+// returns, in creation order, the beads it neither deleted nor closed, for the
+// caller to mark failed.
+func rollbackCreated(store beads.MoleculeTarget, created []createdBead, closeMetadata map[string]string) []string {
+	if len(created) == 0 {
+		return nil
+	}
+	var untouched []beads.Bead
+	left := make(map[string]bool)
+	for i := len(created) - 1; i >= 0; i-- {
+		bead, err := store.Get(created[i].id)
+		if err != nil || bead.Status != created[i].status {
+			left[created[i].id] = true
+			continue
+		}
+		untouched = append(untouched, bead)
+	}
+	present := deleteCreated(store, untouched)
+	stillOpen := closeAsFailed(store, present, closeMetadata)
+	for _, bead := range stillOpen {
+		left[bead.ID] = true
+	}
+	var remaining []string
+	for _, bead := range created {
+		if left[bead.id] {
+			remaining = append(remaining, bead.id)
+		}
+	}
+	graphApplyTracef("graph-apply fallback rollback created=%d deleted=%d closed=%d left=%d",
+		len(created), len(untouched)-len(present), len(present)-len(stillOpen), len(remaining))
+	return remaining
+}
+
+// deleteCreated deletes beads (newest first) and returns those still present.
+func deleteCreated(store beads.MoleculeTarget, beadsToDelete []beads.Bead) []beads.Bead {
+	if len(beadsToDelete) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(beadsToDelete))
+	for _, bead := range beadsToDelete {
+		ids = append(ids, bead.ID)
+	}
+	deleted := make(map[string]bool, len(ids))
+	oneByOne := true
+	if deleter, ok := beads.As[beads.BatchDeleter](store); ok {
+		err := deleter.DeleteBatch(ids)
+		var partial *beads.BatchDeleteError
+		if errors.As(err, &partial) {
+			for _, id := range partial.Committed {
+				deleted[id] = true
+			}
+		}
+		switch {
+		case err == nil:
+			for _, id := range ids {
+				deleted[id] = true
+			}
+			oneByOne = false
+		case isDeleteUnsupported(err):
+			oneByOne = false
+		}
+		if err != nil {
+			graphApplyTracef("graph-apply fallback rollback batch-delete-error ids=%d err=%v", len(ids), err)
+		}
+	}
+	if oneByOne {
+		for _, id := range ids {
+			if deleted[id] {
+				continue
+			}
+			err := store.Delete(id)
+			if err == nil || (errors.Is(err, beads.ErrNotFound) && confirmedGone(store, id)) {
+				deleted[id] = true
+				continue
+			}
+			graphApplyTracef("graph-apply fallback rollback delete-error id=%s err=%v", id, err)
+			if isDeleteUnsupported(err) {
+				break
+			}
+		}
+	}
+	var present []beads.Bead
+	for _, bead := range beadsToDelete {
+		if !deleted[bead.ID] {
+			present = append(present, bead)
+		}
+	}
+	return present
+}
+
+// confirmedGone reports whether a read confirms id no longer exists. A store's
+// delete can report "not found" for a failure that never reached the bead.
+func confirmedGone(store beads.MoleculeTarget, id string) bool {
+	_, err := store.Get(id)
+	return errors.Is(err, beads.ErrNotFound)
+}
+
+// isDeleteUnsupported reports whether err is the store's refusal of the delete
+// itself: a typed issueops.ErrUnsupported naming an issues.delete capability,
+// or bd's text for one. A hosted gateway may withhold issues.delete, and bd
+// then refuses every delete before it dials.
+func isDeleteUnsupported(err error) bool {
+	return beads.IsCapabilityRefusal(err, "issues.delete")
+}
+
+// closeAsFailed closes beads that could not be deleted, as a failed workflow
+// is closed, and returns those still open.
+func closeAsFailed(store beads.MoleculeTarget, open []beads.Bead, closeMetadata map[string]string) []beads.Bead {
+	if len(open) == 0 {
+		return nil
+	}
+	metadata := map[string]string{
+		beadmeta.MoleculeFailedMetadataKey: "true",
+		beadmeta.OutcomeMetadataKey:        beadmeta.OutcomeSkipped,
+		InstantiatingMetadataKey:           "",
+		"close_reason":                     rollbackCloseReason,
+	}
+	maps.Copy(metadata, closeMetadata)
+	_, err := CloseMembersWithMetadataExcept(store, open, metadata, nil)
+	if err == nil {
+		// The close skips controller-owned rows (coordclass.ControllerOwned),
+		// so those stay open for the caller to mark.
+		var skipped []beads.Bead
+		for _, bead := range open {
+			if coordclass.ControllerOwned(bead) {
+				skipped = append(skipped, bead)
+			}
+		}
+		return skipped
+	}
+	graphApplyTracef("graph-apply fallback rollback close-error ids=%d err=%v", len(open), err)
+	var stillOpen []beads.Bead
+	for _, bead := range open {
+		current, getErr := store.Get(bead.ID)
+		if getErr != nil || current.Status != "closed" {
+			stillOpen = append(stillOpen, bead)
+		}
+	}
+	return stillOpen
+}
+
+// wirePlanOwnershipEdges adds, one at a time, the ownership edges the graph
+// apply's plan adds on its own: every plan "tracks" edge into the root (rootKey
+// within the plan, or rootID outside it) whose step wired reports has no
+// tracks dep of its own on the root already.
+// A molecule created in place of a refused graph apply then has the edges the
+// apply would have written. Taking them from the plan builders keeps their
+// rules (the existing-edge skip, the single-step finalizer exception,
+// su-mla5h) in one place.
+func wirePlanOwnershipEdges(store beads.MoleculeTarget, plan *beads.GraphApplyPlan, rootKey, rootID string, idMapping map[string]string, wired func(stepID string) bool) error {
+	for _, edge := range plan.Edges {
+		if edge.Type != "tracks" || edge.FromKey == "" || wired(edge.FromKey) {
+			continue
+		}
+		var toID string
+		switch {
+		case rootKey != "" && edge.ToKey == rootKey:
+			toID = idMapping[rootKey]
+		case rootID != "" && edge.ToKey == "" && edge.ToID == rootID:
+			toID = rootID
+		default:
+			continue
+		}
+		fromID := idMapping[edge.FromKey]
+		if fromID == "" || toID == "" {
+			continue
+		}
+		if err := store.DepAdd(fromID, toID, "tracks"); err != nil {
+			return fmt.Errorf("wiring ownership dep %s->%s: %w", edge.FromKey, toID, err)
+		}
+	}
+	return nil
 }
 
 func isTransientGraphApplyError(err error) bool {

@@ -25,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
+	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
@@ -652,6 +653,10 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 	// or not the city came up (a city store the pinned bd cannot open is one
 	// way it does not).
 	printBdSchemaStartWarnings(cityPath, stderr)
+	// The supervisor's shared bead store warnings went to its log too; a
+	// refusal is already the start's error, but the warnings are repeated
+	// here.
+	printSharedStoreStartWarnings(cityPath, stderr)
 	if code != 0 {
 		return code
 	}
@@ -691,6 +696,33 @@ func printRigFederationStartWarnings(cityPath string, stderr io.Writer) {
 		return
 	}
 	for _, w := range config.RigFederationWarnings(cfg.Rigs) {
+		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// printSharedStoreStartWarnings writes gc start's warnings from the shared
+// bead store check the supervisor ran for this city: a rig another live city
+// shares under another name, a live copy of this city, and a store the check
+// could not read. A conflict is left out: it refused the start, whose error
+// says so. A config that does not load says nothing here; the start reports
+// it.
+func printSharedStoreStartWarnings(cityPath string, stderr io.Writer) {
+	cfg, err := loadCityConfigFS(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), io.Discard)
+	if err != nil {
+		return
+	}
+	resolveRigPaths(cityPath, cfg.Rigs)
+	cityName := loadedCityName(cfg, cityPath)
+	self, warning := sharedStoreSelfOrWarning(cityPath, cityName)
+	if warning != "" {
+		fmt.Fprintf(stderr, "gc start: warning: %s\n", warning) //nolint:errcheck // best-effort stderr
+		return
+	}
+	now := time.Now()
+	report := collectSharedStoreReport(self, cityPresenceCheckTargets(cityPath, cfg), openPresenceCheckStore(cityPath, cfg), now)
+	report.conflicts = nil
+	warnings, _ := judgeSharedStoreReport(cityName, report, now, sharedStoreStart, false)
+	for _, w := range warnings {
 		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
 	}
 }
@@ -947,6 +979,14 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc start: beads health check: %v\n", err) //nolint:errcheck // best-effort stderr
 		// Non-fatal warning — server may recover by the time agents need it.
 	}
+	// One live city per bead store: refuse while another live city uses one
+	// of the city's stores as the same rig, or either city uses it as its city
+	// store, before the start's own writes to them (the blocked-flag repair,
+	// the controller). --dry-run reads only, and previews the refusal.
+	if err := checkSharedBeadStores(cityPath, cityName, cfg, stderr, "gc start"); err != nil {
+		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
 	// it warns and retries on the next start instead of failing this one.
 	// --dry-run only previews, so it writes nothing.
@@ -1182,7 +1222,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	ds := dsResult.State
 	cfgNames := configuredSessionNamesWithSnapshot(cfg, cityName, sessionBeads)
 	_, sessionBeads = syncSessionBeadsWithSnapshotAndRigStores(
-		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, stderr, true, sessionBeads, nil,
+		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, recorder, stderr, true, sessionBeads, nil,
 	)
 
 	// Same protection as the daemon tick: wake candidates computed before the
@@ -1211,7 +1251,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		ds = dsResult.State
 		cfgNames = configuredSessionNamesWithSnapshot(cfg, cityName, sessionBeads)
 		_, sessionBeads = syncSessionBeadsWithSnapshotAndRigStores(
-			cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, stderr, true, sessionBeads, nil,
+			cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, recorder, stderr, true, sessionBeads, nil,
 		)
 	}
 
@@ -1270,7 +1310,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	ds = dsResult.State
 	cfgNames = configuredSessionNamesWithSnapshot(cfg, cityName, sessionBeads)
 	syncSessionBeadsWithSnapshotAndRigStores(
-		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, stderr, false, sessionBeads, nil,
+		cityPath, beads.SessionStore{Store: sessStore}, newSeatWork(legs), ds, sp, cfgNames, cfg, clock.Real{}, recorder, stderr, false, sessionBeads, nil,
 	)
 
 	fmt.Fprintln(stdout, "City started.") //nolint:errcheck // best-effort stdout
@@ -1515,7 +1555,11 @@ func claudeSettingsSource(cityPath string) (src, rel string) {
 // Claude's city-level .gc/settings.json is staged here because settingsArgs
 // points --settings at the city-root path. Workdir hook files are included
 // only when they match the resolved provider or requested install-hook slots.
-func stageHookFiles(copyFiles []runtime.CopyEntry, cityPath, workDir string, hookProviders []string) []runtime.CopyEntry {
+//
+// installerOwned is the set from installerOwnedHookPaths: the work-dir paths
+// hooks.Install writes on the tick. A nil or empty set means no installer owns
+// any file, so every hook file keeps its content probe.
+func stageHookFiles(copyFiles []runtime.CopyEntry, cityPath, workDir string, hookProviders []string, installerOwned map[string]bool) []runtime.CopyEntry {
 	// Compute the relative path from cityPath to workDir so that
 	// container-side RelDst places files under the agent's WorkingDir
 	// (/workspace/<relWorkDir>/), not always at /workspace/.
@@ -1536,9 +1580,35 @@ func stageHookFiles(copyFiles []runtime.CopyEntry, cityPath, workDir string, hoo
 		for _, rel := range provider.relPaths {
 			abs := filepath.Join(workDir, rel)
 			if _, err := os.Stat(abs); err == nil {
+				// A hook file's content enters the fingerprint only when the
+				// tick makes it what session start will leave; otherwise
+				// presence only. For a gc-managed mergeable file
+				// (overlay.IsMergeablePath) that is decided by who writes it
+				// on the tick:
+				//   - hooks.Install owns it (installerOwned): the tick cannot
+				//     stage the overlay there (two writers, hybrid document),
+				//     so session-start staging is the first writer after the
+				//     fingerprint and re-merges the bundled overlay into it.
+				//     Hashing its content makes a session drift once, right
+				//     after its own start (ga-d9y4nr, ga-sf1dpe), so it is
+				//     path-only (Probed: false); presence still enters the
+				//     fingerprint via the CopyFiles entry.
+				//   - no installer owns it: the tick stages the overlay into it
+				//     before the fingerprint
+				//     (materializeProviderOverlaysBeforeFingerprint, #7944),
+				//     so the probe sees what session start leaves and a real
+				//     overlay edit is still a config change.
+				// "The tick stages it" and "the probe is content-hashed" are the
+				// same predicate: the tick skips exactly installerOwned mergeable
+				// paths.
+				probed := !overlay.IsMergeablePath(rel) || !installerOwned[rel]
+				var contentHash string
+				if probed {
+					contentHash = runtime.HashHookSettingsContent(abs, rel)
+				}
 				copyFiles = append(copyFiles, runtime.CopyEntry{
 					Src: abs, RelDst: path.Join(relWorkDir, rel),
-					Probed: true, ContentHash: runtime.HashHookSettingsContent(abs, rel),
+					Probed: probed, ContentHash: contentHash,
 				})
 			}
 		}
@@ -1602,6 +1672,16 @@ var orderedWorkDirHookProviders = []workDirHookProvider{
 		path.Join(".kimi", "config.toml"),
 		path.Join(".kimi", "hooks", "gascity-session-start.py"),
 	}},
+}
+
+// installerOwnedHookPaths returns the work-dir-relative paths hooks.Install
+// writes for installHooks, resolving each name to its built-in family against
+// providers. It is the single definition of "the installer owns this file" for
+// both consumers: the tick's overlay staging skips exactly these mergeable
+// paths (materializeProviderOverlaysBeforeFingerprint) and stageHookFiles
+// fingerprints exactly these mergeable paths by presence only.
+func installerOwnedHookPaths(installHooks []string, providers map[string]config.ProviderSpec) map[string]bool {
+	return hooks.InstalledWorkDirPaths(installHooks, func(name string) string { return config.BuiltinFamily(name, providers) })
 }
 
 func hookFileProvidersForResolved(resolved *config.ResolvedProvider, installHooks []string, providers map[string]config.ProviderSpec) []string {

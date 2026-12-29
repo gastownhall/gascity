@@ -227,7 +227,9 @@ func (c *gateSandboxReadCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 			"check that BEADS_CREDENTIALS_FILE and GC_HOME in the details above point at real, readable paths " +
 			"(gc threads the resolved beads credentials file into the gate env; set BEADS_CREDENTIALS_FILE in the controller's environment to override). " +
 			"Those four are not the whole delta — the controller's read is built by bdRuntimeEnvWithErrorRecoveryContext, so if they look right, " +
-			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough)"
+			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough). " +
+			"For an http (`bd connect`) store, the gate runs BEADS_HTTP_TOKEN_COMMAND with HOME=<city> and a narrow PATH, and bd stops when a configured credential fails: " +
+			"name the helper by an absolute path and make sure it does not read $HOME or ~"
 		return res
 	}
 	res.Status = doctor.StatusOK

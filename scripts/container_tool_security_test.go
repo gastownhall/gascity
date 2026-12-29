@@ -69,9 +69,9 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 
 func TestAgentImageRebuildsBDAndGCWithPatchedGRPC(t *testing.T) {
 	const (
-		bdSourceRef    = "98652e20e06d6e1f5d20c54533dd5640119f6bc2"
-		bdSourceSHA256 = "071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319"
-		bdBuild        = "98652e20e06"
+		bdSourceRef    = "441f485f2fb9f6bf6fe3fdfa81b92165c682a394"
+		bdSourceSHA256 = "9ab1f1cdb982df89574dffc2551c693fee7bd60ec943e344dbeb5ff2781e9aee"
+		bdBuild        = "441f485f2fb"
 		bdBranch       = "HEAD"
 	)
 
@@ -173,6 +173,7 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		"opentelemetry-api>=1.45.1",
 		"dnspython>=2.9.2",
 		"joserfc>=1.7.5",
+		"docutils>=0.23.1",
 	} {
 		if !strings.Contains(input, want) {
 			t.Errorf("mcp-agent-mail input requirements missing security floor %q", want)
@@ -209,6 +210,7 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		"opentelemetry-api==1.45.1 \\",
 		"authlib==1.9.1 \\",
 		"dnspython==2.9.2 \\",
+		"docutils==0.23.2 \\",
 		// Lock-only CVE bumps: no input floor, so this pin is their only guard.
 		"bleach==6.4.0 \\",
 		"h2==4.4.1 \\",

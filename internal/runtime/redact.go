@@ -68,6 +68,12 @@ var envRedactionInert = map[string]bool{
 	// the diagnostic for bazel-executed controllers - the exact diagnostics
 	// outage this list exists to prevent; it authenticates nothing.
 	"TEST_TMPDIR": true,
+	// NO_PROXY lists hosts that bypass the proxy (localhost, .internal), not
+	// credentials, and those names appear in nearly every network error;
+	// scrubbing them would blank the diagnostic. The proxy URLs themselves
+	// (HTTP_PROXY, HTTPS_PROXY) can carry credentials and stay redactable.
+	"NO_PROXY": true,
+	"no_proxy": true,
 }
 
 // redactableEnvValue reports whether this key/value pair should be scrubbed out

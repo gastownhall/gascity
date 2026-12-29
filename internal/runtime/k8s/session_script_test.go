@@ -3,6 +3,7 @@ package k8s
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -82,6 +83,45 @@ func TestSessionScriptStartOmitsDoltEnvForEmptyPayloadPortWithoutMarker(t *testi
 	for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT"} {
 		if got, ok := result.manifestEnv[key]; ok {
 			t.Fatalf("manifest projected %s = %q for a payload without a Dolt target: %#v", key, got, result.manifestEnv)
+		}
+	}
+}
+
+// TestSessionScriptStartKeepsTheRawHTTPTokenOutOfThePodSpec: a raw
+// BEADS_HTTP_TOKEN in the start config never becomes a pod-spec literal,
+// which etcd stores and pod read access reveals, nor a kubectl argument. gc
+// keeps it out of this script's start config already (the script declares no
+// locality); the script drops it for any other caller. The http credential
+// pointers gc does send are the operator's own, naming the pod's mounted file
+// and the cluster's proxy, so they reach the pod unchanged.
+func TestSessionScriptStartKeepsTheRawHTTPTokenOutOfThePodSpec(t *testing.T) {
+	const sentinel = "raw-bearer-SENTINEL"
+	operatorPointers := map[string]string{
+		"BEADS_CREDENTIALS_FILE": "/var/run/beads/credentials",
+		"HTTPS_PROXY":            "http://egress.cluster:3128",
+	}
+	payload := map[string]string{"BEADS_HTTP_TOKEN": sentinel}
+	for key, value := range operatorPointers {
+		payload[key] = value
+	}
+	result := runSessionScriptStart(t, sessionScriptStartOptions{PayloadEnv: payload})
+	if result.err != nil {
+		t.Fatalf("gc-session-k8s start error = %v\noutput:\n%s", result.err, result.output)
+	}
+	if result.manifest == "" {
+		t.Fatal("the script applied no pod manifest")
+	}
+	if got, ok := result.manifestEnv["BEADS_HTTP_TOKEN"]; ok {
+		t.Errorf("manifest BEADS_HTTP_TOKEN = %q; a raw bearer must not be a pod-spec literal", got)
+	}
+	for where, text := range map[string]string{"pod manifest": result.manifest, "kubectl calls": result.callLog, "output": result.output} {
+		if strings.Contains(text, sentinel) {
+			t.Errorf("the raw token appears in the %s", where)
+		}
+	}
+	for key, want := range operatorPointers {
+		if got := result.manifestEnv[key]; got != want {
+			t.Errorf("manifest %s = %q, want the operator's %q", key, got, want)
 		}
 	}
 }
@@ -211,8 +251,10 @@ type sessionScriptStartResult struct {
 	callLog             string
 	// stageRecord is what the script wrote to the pod's remote-stage record.
 	stageRecord string
-	output      string
-	err         error
+	// manifest is the pod manifest the script applied, as it was sent.
+	manifest string
+	output   string
+	err      error
 }
 
 func runSessionScriptStart(t *testing.T, opts sessionScriptStartOptions) sessionScriptStartResult {
@@ -349,6 +391,7 @@ exit 1
 	}
 	return sessionScriptStartResult{
 		stageRecord:         string(stageBytes),
+		manifest:            string(manifestBytes),
 		manifestEnv:         manifestEnv,
 		manifestMounts:      manifestMounts,
 		containerWorkingDir: containerWorkingDir,
@@ -361,14 +404,48 @@ exit 1
 
 func sessionScriptPath(t *testing.T) string {
 	t.Helper()
+	return contribSessionScriptPath(t, "gc-session-k8s")
+}
+
+// contribSessionScriptPath is the path of the bundled exec script name in
+// contrib/session-scripts.
+func contribSessionScriptPath(t *testing.T, name string) string {
+	t.Helper()
 	if root := bazeltest.OverrideRoot(); root != "" {
-		return filepath.Join(root, "contrib", "session-scripts", "gc-session-k8s")
+		return filepath.Join(root, "contrib", "session-scripts", name)
 	}
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
 	}
-	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "..", "contrib", "session-scripts", "gc-session-k8s"))
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "..", "contrib", "session-scripts", name))
+}
+
+// TestBundledSessionScriptsDeclareTheirLocality pins the locality gc reads
+// from the bundled exec scripts, which decides whether a start config keeps
+// the controller's http credential inputs: gc-session-k8s's pods are remote,
+// so gc never sends it those inputs or a raw BEADS_HTTP_TOKEN, and
+// gc-session-screen's sessions run on the controller's host, so gc sends them
+// as it does to a tmux session.
+func TestBundledSessionScriptsDeclareTheirLocality(t *testing.T) {
+	for script, wantLocal := range map[string]bool{"gc-session-k8s": false, "gc-session-screen": true} {
+		out, err := runScriptCommand(os.Environ(), nil, contribSessionScriptPath(t, script), "protocol")
+		var info gcruntime.ProtocolInfo
+		var exitErr *exec.ExitError
+		switch {
+		case errors.As(err, &exitErr) && exitErr.ExitCode() == 2:
+			// No handshake: protocol version 0, which declares no locality.
+		case err != nil:
+			t.Fatalf("%s protocol: %v\n%s", script, err, out)
+		case len(bytes.TrimSpace(out)) > 0:
+			if err := json.Unmarshal(bytes.TrimSpace(out), &info); err != nil {
+				t.Fatalf("%s protocol: %v\n%s", script, err, out)
+			}
+		}
+		if got := info.DeclaresLocal(); got != wantLocal {
+			t.Errorf("%s declares its boxes local = %v, want %v", script, got, wantLocal)
+		}
+	}
 }
 
 // TestSessionScriptStartRecordsTheRemoteStage (S5-A, owner decision D4): the

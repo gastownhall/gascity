@@ -205,12 +205,16 @@ func nativeBdProjectIdentityPlan(dir, database string, env []string) (string, []
 }
 
 // nativeBdInitRunEnv returns the environment of op_provider_owned_init's bd
-// child: GC_BEADS_PROVIDER_INIT=1 for this one run and, for a proxied init,
-// the shared-server pin run_provider_owned_bd applies under that marker.
+// child: GC_BEADS_PROVIDER_INIT=1 and BD_NO_REMOTE_ADOPT=1 for this one run
+// and, for a proxied init, the shared-server pin run_provider_owned_bd
+// applies under that marker. BD_NO_REMOTE_ADOPT keeps bd from adopting a
+// remote derived from the scope's git origin, which bd 1.5 refuses to do
+// without consent when origin has Dolt history; bd 1.4.x init ignores it.
 // The pin a found proxied scope's config asks for is decided in the Windows
 // run-bd itself (nativeBdRunPinsSharedServerOff).
 func nativeBdInitRunEnv(env []string) []string {
 	child := nativeBdEnvSet(append([]string(nil), env...), "GC_BEADS_PROVIDER_INIT", "1")
+	child = nativeBdEnvSet(child, "BD_NO_REMOTE_ADOPT", "1")
 	if nativeBdEnvGet(child, "GC_BEADS_TRANSPORT") == "proxied" {
 		for _, pair := range pinProxiedSharedServerOff() {
 			child = nativeBdEnvSet(child, pair[0], pair[1])
