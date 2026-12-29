@@ -205,8 +205,8 @@ func (p *Provider) NoteInterrupt(name string) {
 var _ runtime.InterruptNoteProvider = (*Provider)(nil)
 
 // startupHandbacks holds, per session, the startup nudge a Start left
-// undelivered behind a dialog its program reported (errStartupNudgeBlocked),
-// until the Start's caller takes it (TakeStartupNudgeHandback). Each Start
+// undelivered behind a dialog (runtime.ErrPendingInteraction), until the
+// Start's caller takes it (TakeStartupNudgeHandback). Each Start
 // clears its session's entry first, so an untaken one never outlives the
 // next start of that session.
 type startupHandbacks struct {
@@ -238,8 +238,8 @@ func (h *startupHandbacks) take(session string) (string, bool) {
 }
 
 // TakeStartupNudgeHandback implements [runtime.StartupNudgeHandbackProvider]:
-// the startup nudge the last Start of name could not type because its
-// program reported a dialog through the whole startup ladder, once.
+// the startup nudge the last Start of name could not submit because of a
+// dialog, once.
 func (p *Provider) TakeStartupNudgeHandback(name string) (runtime.StartupNudge, bool) {
 	nudge, ok := p.tm.handbacks.take(name)
 	return runtime.StartupNudge{Text: nudge}, ok

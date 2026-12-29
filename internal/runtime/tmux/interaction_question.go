@@ -80,10 +80,10 @@ import (
 // The dialog is live only while the footer is the last thing on screen. Once
 // it is answered the frame stays in scrollback with the agent's output (or
 // the idle composer) beneath it, so a footer with anything below it is
-// history. No dialog gc handles today ends in this footer — resume and the
-// spend-limit modal end in "Enter to confirm …", the Codex model-switch
-// modal in "Press enter to confirm or esc to go back", and the session-limit
-// chooser and the feedback dialog in their options.
+// history. No dialog gc handles today ends in this footer — resume, the
+// usage-limit options and the spend-limit modal end in "enter to confirm …",
+// the Codex model-switch modal in "Press enter to confirm or esc to go back",
+// and the session-limit chooser and the feedback dialog in their options.
 //
 // The matcher is verified against the captures under testdata/claude-question
 // (see TestParseQuestionDialog_Fixtures for each one's provenance). A form it
@@ -300,9 +300,10 @@ func questionTitleRow(rows []string) int {
 // footer. Claude Code redraws its dialogs between releases, and a message
 // typed into one answers it, so a dialog gc cannot read is reported as a
 // question answered in the terminal instead of as an idle pane. Dialogs that
-// offer "enter to confirm" are not reported: they are the business of gc's own
-// dismissers (runtime.DismissMidSessionDialogs, runtime.AcceptStartupDialogs),
-// which a refused nudge would not reach. A multi-select question taller than
+// offer "enter to confirm" are not reported: gc's own dismissers
+// (runtime.DismissMidSessionDialogs, runtime.AcceptStartupDialogs) answer the
+// ones it knows, and the rest refuse input without being a pending interaction
+// (undismissedConfirmDialog). A multi-select question taller than
 // the pane shows that footer too, with its rule and title cut off, so two
 // kinds are reported all the same: one that lists numbered checkboxes, and one
 // whose footer stands under the row that counts what is cut off, as all the

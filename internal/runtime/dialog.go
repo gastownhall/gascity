@@ -703,7 +703,7 @@ func acceptClaudeResumeDialog(
 func containsClaudeResumeDialog(content string) bool {
 	return strings.Contains(content, "Resume from summary") &&
 		strings.Contains(content, "Resume full session as-is") &&
-		strings.Contains(content, "Enter to confirm")
+		strings.Contains(strings.ToLower(content), "enter to confirm")
 }
 
 func acceptClaudeResumeDialogFromStream(

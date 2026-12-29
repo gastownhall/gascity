@@ -13,17 +13,17 @@ import (
 //
 // tailAnchor is a substring unique to the dialog's bottom-most rendered line
 // (its footer or last option). A dialog is treated as active only when this
-// anchor appears on the last non-blank line of the capture, i.e. the dialog
-// is the bottom-most rendered block. That rejects a fully rendered but stale
-// dialog left above a later idle prompt or newer agent output, which would
-// otherwise satisfy the contains-based match and inject dismissal keys into a
-// live prompt.
+// anchor appears, in any case, on the last non-blank line of the capture, i.e.
+// the dialog is the bottom-most rendered block. That rejects a fully rendered
+// but stale dialog left above a later idle prompt or newer agent output, which
+// would otherwise satisfy the contains-based match and inject dismissal keys
+// into a live prompt.
 //
 // tailSpan bounds how many trailing non-blank lines of the capture match may
 // inspect: the dialog's full body must sit inside that bottom block. Without
 // it, match would scan the whole visible screen while tailAnchor checks only
 // the last line, so a stale dialog above a different active modal sharing the
-// same footer (e.g. Claude's spend-limit modal, which also ends in "Enter to
+// same footer (e.g. Claude's spend-limit modal, which also ends in "enter to
 // confirm") would satisfy both and receive the stale dialog's keys.
 type midSessionDialog struct {
 	name       string
@@ -57,7 +57,7 @@ var midSessionDialogs = []midSessionDialog{
 		name:       "claude-resume",
 		match:      containsClaudeResumeDialog,
 		keys:       []string{"Enter"},
-		tailAnchor: "Enter to confirm",
+		tailAnchor: "enter to confirm",
 		tailSpan:   6,
 	},
 	{
@@ -80,6 +80,17 @@ var midSessionDialogs = []midSessionDialog{
 		keys:       []string{"1", "Enter"},
 		tailAnchor: "Upgrade",
 		tailSpan:   4,
+	},
+	{
+		// The chooser Claude Code 2.1.357 opens at the weekly usage limit
+		// ("What do you want to do?"). Enter takes the highlighted "Stop and
+		// wait". It is sent alone: "1" closes the chooser too, so an Enter
+		// after it would reach the input box.
+		name:       "claude-limit-options",
+		match:      containsClaudeLimitOptionsDialog,
+		keys:       []string{"Enter"},
+		tailAnchor: "enter to confirm",
+		tailSpan:   6,
 	},
 }
 
@@ -136,9 +147,9 @@ func MidSessionDialogShowing(content string) bool {
 // activeMidSessionDialog returns the mid-session dialog that is content's
 // active bottom-most rendered block, as [DismissMidSessionDialogs] documents.
 func activeMidSessionDialog(content string) (midSessionDialog, bool) {
-	tail := lastNonBlankLine(content)
+	tail := strings.ToLower(lastNonBlankLine(content))
 	for _, dialog := range midSessionDialogs {
-		if dialog.match(lastNonBlankLines(content, dialog.tailSpan)) && strings.Contains(tail, dialog.tailAnchor) {
+		if dialog.match(lastNonBlankLines(content, dialog.tailSpan)) && strings.Contains(tail, strings.ToLower(dialog.tailAnchor)) {
 			return dialog, true
 		}
 	}
@@ -175,6 +186,14 @@ func lastNonBlankLines(content string, n int) string {
 	}
 	slices.Reverse(block)
 	return strings.Join(block, "\n")
+}
+
+// containsClaudeLimitOptionsDialog reports whether content shows the
+// usage-limit chooser with "Stop and wait" highlighted. With the focus moved to
+// another option, Enter would take that one, so it does not match.
+func containsClaudeLimitOptionsDialog(content string) bool {
+	return strings.Contains(content, "What do you want to do?") &&
+		strings.Contains(content, "❯ 1. Stop and wait")
 }
 
 // containsClaudeSessionFeedbackDialog reports whether the pane is actively

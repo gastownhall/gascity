@@ -928,8 +928,9 @@ func approvalOptionLabels(approval *parsedApproval) []string {
 }
 
 // checkNoApprovalPrompt returns an error wrapping runtime.ErrPendingInteraction
-// when the pane is showing a permission prompt or an AskUserQuestion dialog.
-// Text typed into either would be read as menu input — Enter picks the
+// when the pane is showing a permission prompt, an AskUserQuestion dialog or an
+// "enter to confirm" dialog gc does not answer (undismissedConfirmDialog).
+// Text typed into one would be read as menu input — Enter picks the
 // highlighted option and a digit picks that option — so delivery paths call
 // this before sending any text. Capture failures are returned as-is for the
 // caller to classify.
@@ -947,6 +948,10 @@ func (t *Tmux) checkNoApprovalPromptIn(name, target string) error {
 	if q := dialog.question; q != nil {
 		return fmt.Errorf("%w: session %q is waiting on a question dialog (%s, request %s); %s",
 			runtime.ErrPendingInteraction, name, q.promptText(), q.requestID(), q.answerHint(name))
+	}
+	if hints := dialog.confirm; hints != nil {
+		return fmt.Errorf("%w: session %q is showing a dialog gc does not answer (%s); answer it in the terminal (gc session attach %s), not by a message",
+			runtime.ErrPendingInteraction, name, strings.Join(hints, " · "), name)
 	}
 	approval := dialog.approval
 	if approval == nil {
@@ -1003,6 +1008,10 @@ func questionMetadata(q *parsedQuestion) map[string]string {
 type paneDialog struct {
 	question *parsedQuestion
 	approval *parsedApproval
+	// confirm is the footer of an "enter to confirm" dialog that no dismisser
+	// of gc's answers. A message typed into one is lost, or picks the
+	// highlighted option, so it refuses input; it is not a pending interaction.
+	confirm []string
 }
 
 // dialogInPane reads target's agent pane once for the dialog that owns its
@@ -1026,7 +1035,10 @@ func (t *Tmux) dialogInPane(target string) (paneDialog, error) {
 	}
 	approval := parseApprovalPrompt(paneText)
 	if approval == nil {
-		return paneDialog{question: parseUnrecognizedDialog(lines)}, nil
+		if q := parseUnrecognizedDialog(lines); q != nil {
+			return paneDialog{question: q}, nil
+		}
+		return paneDialog{confirm: undismissedConfirmDialog(paneText, lines)}, nil
 	}
 	if !approval.Codex {
 		return paneDialog{approval: approval}, nil
@@ -1036,6 +1048,17 @@ func (t *Tmux) dialogInPane(target string) (paneDialog, error) {
 		return paneDialog{}, err
 	}
 	return paneDialog{approval: parseApprovalCapture(pane)}, nil
+}
+
+// undismissedConfirmDialog returns the footer hints of the "enter to confirm"
+// dialog the screen paneText, split into lines, ends in when
+// runtime.DismissMidSessionDialogs would not answer it, or nil.
+func undismissedConfirmDialog(paneText string, lines []string) []string {
+	_, hints := paneFooter(trimTrailingBlankRows(lines))
+	if !slices.Contains(hints, "enter to confirm") || runtime.MidSessionDialogShowing(paneText) {
+		return nil
+	}
+	return hints
 }
 
 // approvalInPane returns the approval prompt target's agent pane shows, or

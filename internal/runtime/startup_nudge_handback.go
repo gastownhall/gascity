@@ -18,8 +18,9 @@ type StartupNudge struct {
 // StartupNudgeHandbackProvider is an optional extension: a leaf whose Start
 // did not deliver its startup nudge ([Config.Nudge]) hands the nudge back to
 // the Start's caller, which queues it for later delivery. One cause is a
-// session whose program reported a dialog through the whole startup ladder
-// (design §10.2 row A20, under the program-status switch on); another is an
+// session showing a dialog the nudge would answer, on screen or, under the
+// program-status switch on, reported by its program (design §10.2 row A20);
+// another is an
 // exec pack's un-welded launch, whose Start never types the first turn and
 // always hands it back. The Start itself succeeded: an undelivered startup
 // nudge never fails a start. Composites do not implement it

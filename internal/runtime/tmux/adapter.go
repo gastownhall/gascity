@@ -2421,13 +2421,14 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			// startup turn started from an argv prompt can outlast the
 			// ladder. That is a warning too, with no claim of delivery. Any
 			// other error still fails the start.
-			// A nudge the program's own record held back through the whole
-			// ladder (errStartupNudgeBlocked, switch on only: a dialog the
-			// nudge would answer) was not typed. It is a warning too, never a
-			// start failure (design §10.2 row A20), and the nudge is handed
-			// back for the start's caller to queue behind the dialog.
+			// A nudge held back by a dialog it would answer
+			// (runtime.ErrPendingInteraction: one on screen, or one the
+			// program's own record reported through the whole ladder,
+			// errStartupNudgeBlocked) was not submitted. It is a warning too,
+			// never a start failure (design §10.2 row A20), and the nudge is
+			// handed back for the start's caller to queue behind the dialog.
 			switch {
-			case errors.Is(err, errStartupNudgeBlocked):
+			case errors.Is(err, runtime.ErrPendingInteraction):
 				fmt.Fprintf(os.Stderr, "warning: startup nudge to %q not delivered: %v\n", name, err)
 				if decides {
 					decider.handBackStartupNudge(name, cfg.Nudge)
