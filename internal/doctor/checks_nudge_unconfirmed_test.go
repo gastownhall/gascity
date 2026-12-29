@@ -263,7 +263,8 @@ func TestNudgeUnconfirmedCheckSupersedesStartupAfterActivityOnly(t *testing.T) {
 	if err := os.WriteFile(startupPath, []byte("delivery: delivered\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recordedAt := time.Date(2026, time.December, 27, 18, 0, 0, 123456789, time.UTC)
+	// Relative to now: the check ignores diagnostics older than 24 hours.
+	recordedAt := time.Now().Add(-time.Hour).Truncate(time.Second).Add(123456789 * time.Nanosecond)
 	if err := os.Chtimes(startupPath, recordedAt, recordedAt); err != nil {
 		t.Fatalf("set startup diagnostic time: %v", err)
 	}
