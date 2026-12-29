@@ -230,6 +230,9 @@ func TestNudgeNowRefusesWrappedPermissionQuestion(t *testing.T) {
 // and took the Enter as "1. Yes", and a question took the text as its answer.
 // Every dialog captured from that layout refuses the nudge, and so does one gc
 // has no reader for: the next rewording must not open the guard again.
+//
+// The plan-approval-* captures are a live 2.1.357 asking to leave plan mode, at
+// 80x24 and 28x50. Its footer names the plan file, a hint that says no key.
 func TestNudgeNowRefusesClaudeDialogsWithReworkedFooters(t *testing.T) {
 	panes := map[string]string{"dialog gc has no reader for": unrecognizedDialogPane}
 	for _, dir := range []string{"claude-approval", "claude-question"} {
