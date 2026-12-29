@@ -287,6 +287,36 @@ func TestParseUnrecognizedDialog_LeavesConfirmDialogUnderATaskList(t *testing.T)
 	}
 }
 
+// A multi-select question too tall for its pane can have no checkbox left on
+// screen: a long free-text answer pushes every option out of view. It still
+// shows "enter to confirm", and the row above that footer, which counts what is
+// cut off, is what tells it from a dialog gc's own dismissers answer. A narrow
+// pane shortens that row.
+func TestParseUnrecognizedDialog_ReportsClippedConfirmDialog(t *testing.T) {
+	for _, clipped := range []string{
+		"\u2191 3 more lines",
+		"\u2193 1 more line",
+		"\u2191 8 more lines \u00b7 +2 more options \u00b7 Option 3 selected",
+		"\u2191 11 more lines \u00b7 +4 more \u2026",
+		"\u2191 8 more lines \u00b7\u2026",
+	} {
+		pane := "  the end of a long answer\n       Submit\n " + clipped + "\n  enter to confirm \u00b7 esc to cancel\n"
+		if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got == nil {
+			t.Errorf("%q above the footer: parseUnrecognizedDialog = nil, want a dialog", clipped)
+		}
+	}
+}
+
+// Only the row right above the footer says the dialog is cut off: the same
+// words higher up, in the history, leave a confirm dialog to the dismissers.
+func TestParseUnrecognizedDialog_LeavesConfirmDialogUnderAQuotedClippedRow(t *testing.T) {
+	pane := "\u25cf The log said:\n  \u2191 3 more lines\n\n  Resume from summary?\n\n" +
+		"  \u276f 1. Yes\n    2. No\n\n  enter to confirm \u00b7 esc to cancel\n"
+	if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got != nil {
+		t.Errorf("parseUnrecognizedDialog = %+v, want nil", got)
+	}
+}
+
 // A permission prompt does not turn idle on its own, so the wait-idle Nudge
 // refuses it before the idle wait rather than after it: the queued-nudge
 // dispatcher must not stall for the whole idle timeout on every pass over a
