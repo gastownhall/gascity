@@ -76,8 +76,9 @@ func ComputeEffectiveDefaults(schema []ProviderOption, providerDefaults, agentDe
 
 // ResolveOptions validates user-specified options against a provider's schema
 // and produces extra CLI args to inject into the command. Options not specified
-// by the user fall back to effectiveDefaults (then schema Default). Returns the
-// extra args and metadata entries (opt_<key>=<value>) for bead persistence.
+// by the user fall back to effectiveDefaults (or, when that is nil, to the schema
+// Default). Returns the extra args and metadata entries (opt_<key>=<value>) for
+// bead persistence.
 //
 // Args are emitted in schema declaration order for deterministic command lines.
 func ResolveOptions(schema []ProviderOption, options map[string]string, effectiveDefaults map[string]string) (extraArgs []string, metadata map[string]string, err error) {
@@ -101,9 +102,11 @@ func ResolveOptions(schema []ProviderOption, options map[string]string, effectiv
 			extraArgs = append(extraArgs, flagArgs...)
 			metadata[beadmeta.OptionMetadataPrefix+opt.Key] = value
 		} else {
-			// Use effective default, falling back to schema default.
+			// Use effective default, falling back to schema default. Effective
+			// defaults already include the schema's: one they lack was replaced
+			// (ResolvedProvider.DefaultsNotApplied) and must not come back.
 			defValue := effectiveDefaults[opt.Key]
-			if defValue == "" {
+			if effectiveDefaults == nil {
 				defValue = opt.Default
 			}
 			if flagArgs, ok := OptionFlagArgs(opt, defValue); ok {
@@ -152,27 +155,6 @@ func ResolveExplicitOptions(schema []ProviderOption, overrides map[string]string
 	return extraArgs, nil
 }
 
-func completeResumeCommandDefaults(command, resumeFlag, resumeStyle string, schema []ProviderOption, effectiveDefaults map[string]string) string {
-	if strings.TrimSpace(command) == "" || len(schema) == 0 || len(effectiveDefaults) == 0 {
-		return command
-	}
-	missingArgs := missingDefaultArgsForCommand(command, schema, effectiveDefaults)
-	if len(missingArgs) == 0 {
-		return command
-	}
-	tokens := shellquote.Split(command)
-	insertAt := len(tokens)
-	if resumeStyle == "subcommand" && resumeFlag != "" {
-		insertAt = subcommandResumeInsertIndex(tokens, resumeFlag)
-	}
-	out := make([]string, 0, len(tokens)+len(missingArgs))
-	out = append(out, tokens[:insertAt]...)
-	out = append(out, missingArgs...)
-	out = append(out, tokens[insertAt:]...)
-	joined := shellquote.Join(out)
-	return strings.ReplaceAll(joined, "'{{.SessionKey}}'", "{{.SessionKey}}")
-}
-
 func subcommandResumeInsertIndex(tokens []string, resumeFlag string) int {
 	sessionIndex := -1
 	for i, token := range tokens {
@@ -195,29 +177,6 @@ func subcommandResumeInsertIndex(tokens []string, resumeFlag string) int {
 		}
 	}
 	return len(tokens)
-}
-
-func missingDefaultArgsForCommand(command string, schema []ProviderOption, effectiveDefaults map[string]string) []string {
-	tokens := shellquote.Split(command)
-	var missing []string
-	for _, opt := range schema {
-		if commandContainsOption(tokens, opt) {
-			continue
-		}
-		value := effectiveDefaults[opt.Key]
-		if value == "" {
-			value = opt.Default
-		}
-		if value == "" {
-			continue
-		}
-		flagArgs, ok := OptionFlagArgs(opt, value)
-		if !ok || len(flagArgs) == 0 {
-			continue
-		}
-		missing = append(missing, flagArgs...)
-	}
-	return missing
 }
 
 func commandContainsOption(tokens []string, opt ProviderOption) bool {

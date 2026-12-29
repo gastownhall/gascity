@@ -51,6 +51,7 @@ go_library(
         "select.go",
         "skill_checks.go",
         "skill_dangling_sink_check.go",
+        "skill_missing_sink_check.go",
         "stale_local_pack_dir_check.go",
         "store_liveness.go",
         "types.go",
@@ -119,6 +120,7 @@ go_test(
         "checks_formula_requirements_test.go",
         "checks_instructions_file_test.go",
         "checks_legacy_suspended_test.go",
+        "checks_library_http_scope_test.go",
         "checks_named_session_test.go",
         "checks_nudge_unconfirmed_test.go",
         "checks_order_dispatch_floor_test.go",
@@ -160,6 +162,7 @@ go_test(
         "select_test.go",
         "skill_checks_test.go",
         "skill_dangling_sink_check_test.go",
+        "skill_missing_sink_check_test.go",
         "stale_local_pack_dir_check_test.go",
         "store_liveness_test.go",
         "tempdir_guard_test.go",
@@ -189,6 +192,7 @@ go_test(
         "//internal/suspensionstate",
         "//internal/testenv",
         "//internal/testutil",
+        "@com_github_steveyegge_beads//backend",
     ],
 )
 

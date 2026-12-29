@@ -34,9 +34,14 @@ type bdVouch struct {
 	// InventorySet is the embedded inventory set the walk matched against
 	// (bdflags.InventorySetFingerprint); a gc whose set differs ignores the
 	// vouch and re-judges the binary.
-	InventorySet string    `json:"inventory_set"`
-	WrittenAt    time.Time `json:"written_at"`
-	WrittenBy    string    `json:"written_by"`
+	InventorySet string `json:"inventory_set"`
+	// Policy is the trust policy the walk behind the vouch was judged under
+	// (bdTrustPolicy); a vouch under another policy (an older gc's, which
+	// did not check identity, or another allowlist) is ignored and the
+	// binary walked again.
+	Policy    string    `json:"policy,omitempty"`
+	WrittenAt time.Time `json:"written_at"`
+	WrittenBy string    `json:"written_by"`
 }
 
 type bdVouchFile struct {
@@ -66,11 +71,14 @@ func loadBdVouches(cityPath string) ([]bdVouch, error) {
 }
 
 // findBdVouch returns the vouch for this binary — its resolved path and its
-// bytes (sha256) — written under this gc's inventory set.
+// bytes (sha256) — written under this gc's inventory set and trust policy.
 func findBdVouch(cityPath, binaryPath, sum, set string) (bdVouch, bool) {
 	vouches, _ := loadBdVouches(cityPath)
 	for _, v := range vouches {
-		if v.BinaryPath == binaryPath && v.SHA256 == sum && v.InventorySet == set && bdflags.InventoryByName(v.Inventory) != nil {
+		if v.BinaryPath != binaryPath || v.SHA256 != sum || v.InventorySet != set {
+			continue
+		}
+		if inv := bdflags.InventoryByName(v.Inventory); inv != nil && v.Policy == bdTrustPolicy(inv) {
 			return v, true
 		}
 	}
@@ -123,14 +131,28 @@ func vouchBdForScope(cityPath string, target execStoreTarget) (bdVouch, error) {
 	if err != nil {
 		return bdVouch{}, fmt.Errorf("refusing to vouch for %s: %w", id.Path, err)
 	}
-	if v.Inventory == "" {
-		return bdVouch{}, fmt.Errorf("refusing to vouch for %s: its command tree matches no pinned gc bd inventory:\n  %s", id.Path, strings.Join(v.Diffs, "\n  "))
+	vouch, err := bdVouchFromVerdict(id.Path, v)
+	if err != nil {
+		return bdVouch{}, err
 	}
-	vouch := bdVouch{BinaryPath: id.Path, SHA256: v.SHA256, Inventory: v.Inventory, InventorySet: bdflags.InventorySetFingerprint(), WrittenAt: time.Now().UTC(), WrittenBy: eventActor()}
 	if err := writeBdVouch(cityPath, vouch); err != nil {
 		return bdVouch{}, err
 	}
 	return vouch, nil
+}
+
+// bdVouchFromVerdict is the vouch for a verdict. The vouch file holds exact
+// matches only: every gc since the vouch admits a vouched binary on path,
+// sha256, inventory set and inventory with no further check, so a subset or
+// override admission (or a malformed verdict) is never written here.
+func bdVouchFromVerdict(binaryPath string, v bdTrustVerdict) (bdVouch, error) {
+	if adm, ok := bdAdmissionFromVerdict(v); ok && !adm.exact() {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s is admitted as a later build of bd %s, not an exact match, and the vouch file holds exact matches only; gc bd already admits it without a vouch, and gc doctor lists what differs", bdBinaryLabel(v.Version, binaryPath, v.SHA256), bdPinnedBuildLabel(adm.inv))
+	}
+	if inv, ok := v.judgedInventory(); !ok || inv == nil || v.Match != bdMatchExact || v.Inventory == "" {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s (gc supports %s)", bdRefusalSummary(binaryPath, v), bdPinnedVersionList())
+	}
+	return bdVouch{BinaryPath: binaryPath, SHA256: v.SHA256, Inventory: v.Inventory, InventorySet: bdflags.InventorySetFingerprint(), Policy: v.Policy, WrittenAt: time.Now().UTC(), WrittenBy: eventActor()}, nil
 }
 
 const storageVouchBdVerb = "vouch-bd"

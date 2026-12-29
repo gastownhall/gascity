@@ -352,16 +352,18 @@ func runNudgeBackstop(
 			}
 			content := pred.content(*s)
 			if content == "" {
-				// Nothing is deliverable for this session. `agent.Nudge` is
-				// optional and pool templates routinely leave it unset, so this
-				// is the common case, not the exotic one. Skipping silently
-				// parks the state machine on its observe marker forever: no
-				// attempt is ever reserved, the cap is never reached, and the
-				// predicate's terminal action never runs — which for the
-				// execution backstop is the drain that is the only thing that
-				// releases the claim. The bounded attempts exist to give the
-				// agent a chance to ANSWER a nudge; with no nudge to send there
-				// is nothing to wait for, so go straight to the terminal action
+				// Nothing is deliverable for this session: its template names
+				// no configured agent, which every predicate refuses to nudge,
+				// or configures no nudge where that gates the text (the
+				// continuation backstop, and a one-shot agent's unstarted claim
+				// on the execution backstop). Skipping silently parks the
+				// state machine on its observe marker forever: no attempt is
+				// ever reserved, the cap is never reached, and the predicate's
+				// terminal action never runs — which for the execution
+				// backstop is the drain that is the only thing that releases
+				// the claim. The bounded attempts exist to give the agent a
+				// chance to ANSWER a nudge; with no nudge to send there is
+				// nothing to wait for, so go straight to the terminal action
 				// after the same grace window.
 				//
 				// poolExecutionBackstop.escalatesNext mirrors this shortcut;

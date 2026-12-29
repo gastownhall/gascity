@@ -144,9 +144,9 @@ type IgnoredSentinelFlooredTable struct {
 // ignoredSentinelFlooredTables are in the library's probing order. events is
 // created by ignored/0019, bd_events_journal/bd_events_seq by ignored/0022 and
 // wisp_id_tombstones by ignored/0030 (beads v1.4.0, #7931), hence floors 18,
-// 21 and 29. A clone at ignored 31 that lost wisp_id_tombstones is one the
-// library believes is at 29, and its next writable open replays ignored
-// 0030-0031, re-creating the table empty.
+// 21 and 29. A clone at ignored 32 (the beads 1.5 pin) that lost
+// wisp_id_tombstones is one the library believes is at 29, and its next
+// writable open replays ignored 0030-0032, re-creating the table empty.
 var ignoredSentinelFlooredTables = []IgnoredSentinelFlooredTable{
 	{Table: "events", Floor: 18},
 	{Table: "bd_events_journal", Floor: 21},

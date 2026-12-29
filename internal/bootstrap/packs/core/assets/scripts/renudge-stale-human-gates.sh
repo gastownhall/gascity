@@ -198,7 +198,7 @@ renudge_gate() {
     # Re-fetch: the list projection omits assignee/metadata, and re-reading
     # closes the tiny window where the gate resolved since the list. Confirm
     # it is still an open human gate before sending.
-    GATE_JSON="$(gc bd show "$gate_id" "$@" --json 2>/dev/null \
+    GATE_JSON="$(gc bd show "$@" --json -- "$gate_id" 2>/dev/null \
         | jq -c 'if type == "array" then .[0] else . end' 2>/dev/null)" || return 0
     [ -n "$GATE_JSON" ] && [ "$GATE_JSON" != "null" ] || return 0
     GATE_TYPE="$(printf '%s' "$GATE_JSON" | jq -r \

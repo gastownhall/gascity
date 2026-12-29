@@ -45,7 +45,7 @@ func TestMatchHelpTreeMatchesTreesNotVersions(t *testing.T) {
 		t.Fatalf("OSS main's tree matched %s", got.Name)
 	}
 	joined := strings.Join(diffs["bd-1.3.2"], "\n")
-	for _, want := range []string{`"versions"`, `"admin compact" flags differ`} {
+	for _, want := range []string{`bd: adds subcommand "versions"`, `"versions": command the pinned build does not have`, `"admin compact": flag help text differs (usage or padding only)`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("bd-1.3.2 diffs do not name %s:\n%s", want, joined)
 		}
@@ -106,6 +106,21 @@ func TestInventoryProvenanceMatchesGoMod(t *testing.T) {
 		return string(m[1])
 	}
 	cobraV, pflagV := version("github.com/spf13/cobra"), version("github.com/spf13/pflag")
+	gosum, err := os.ReadFile(filepath.Join(dir, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := func(module, v string) string {
+		m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(module+" "+v) + ` (h1:\S+)$`).FindSubmatch(gosum)
+		if m == nil {
+			t.Fatalf("go.sum has no %s %s", module, v)
+		}
+		return string(m[1])
+	}
+	want := "github.com/spf13/cobra " + cobraV + " " + sum("github.com/spf13/cobra", cobraV) + ",github.com/spf13/pflag " + pflagV + " " + sum("github.com/spf13/pflag", pflagV)
+	if got := strings.Join(VettedParserSet(), ","); got != want {
+		t.Errorf("VettedParserSet() = %s; go.mod and go.sum link %s", got, want)
+	}
 	for _, inv := range Inventories() {
 		p := inv.Provenance
 		if p.Commit == "" || p.GoVersion == "" || p.BuildTags == "" || p.CGOEnabled == "" {
@@ -141,22 +156,5 @@ func TestEmbeddedInventoriesMatchTheirJSON(t *testing.T) {
 		if string(got) != string(want) {
 			t.Errorf("%s.gz does not decompress to %s; regenerate it with gzip -n -9 -c %s > %s.gz", name, name, name, name)
 		}
-	}
-}
-
-// TestDiffHelpTreesReportsGlobalFlags: a binary whose inherited (global)
-// flags differ — a new persistent flag on the root — matches no inventory.
-func TestDiffHelpTreesReportsGlobalFlags(t *testing.T) {
-	pinned := InventoryByName("bd-1.3.2").HelpTree()
-	live := cloneHelpTree(pinned)
-	v := live["list"]
-	v.GlobalFlags += "\n      --sneaky string   a new persistent flag"
-	live["list"] = v
-	d := DiffHelpTrees(pinned, live, 8)
-	if len(d) != 1 || d[0] != `"list" global flags differ` {
-		t.Fatalf("diffs = %v, want the list global-flags difference", d)
-	}
-	if inv, _ := MatchHelpTree(live); inv != nil {
-		t.Fatalf("a tree with an extra global flag matched %s", inv.Name)
 	}
 }

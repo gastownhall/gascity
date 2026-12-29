@@ -129,10 +129,16 @@ func (l *externalReadsLane) requestExecutionStalled(env externalReadsEnv) func(b
 // orphanRelease is the orphan-release step: legacy's release of pool work
 // whose assignee no open session holds, only over complete snapshots
 // (INC-016) and sparing work the allocation would wake, then its
-// bead.dead_assignee_reopened events.
+// bead.dead_assignee_reopened events and the stranded-claim detector. A
+// summary partial only in its Ready probes (PartialReadyProbeOnly) counts as
+// complete here, and only here.
 func (l *externalReadsLane) orphanRelease(_ context.Context, env externalReadsEnv) {
 	s := l.laneSummary()
-	if s == nil || s.Partial || env.Cfg == nil || env.CityStore == nil {
+	if s == nil || env.Cfg == nil || env.CityStore == nil {
+		return
+	}
+	partial := s.Partial && !s.PartialReadyProbeOnly
+	if partial {
 		return
 	}
 	work := env.WorkStore
@@ -140,7 +146,7 @@ func (l *externalReadsLane) orphanRelease(_ context.Context, env externalReadsEn
 		work = env.CityStore
 	}
 	wake, wakeRefs := filterAssignedWorkBeadsForSessionWake(env.Cfg, env.CityPath, work, s.OpenSessions, s.AssignedWork, s.AssignedStoreRefs)
-	snapshot := DesiredStateResult{AssignedWorkBeads: s.AssignedWork, AssignedWorkStores: s.AssignedStores, AssignedWorkStoreRefs: s.AssignedStoreRefs, StoreQueryPartial: s.Partial}
+	snapshot := DesiredStateResult{AssignedWorkBeads: s.AssignedWork, AssignedWorkStores: s.AssignedStores, AssignedWorkStoreRefs: s.AssignedStoreRefs, StoreQueryPartial: partial}
 	released := releaseOrphanedPoolAssignmentsWhenSnapshotsComplete(work, beads.SessionStore{Store: env.CityStore}, env.Cfg, env.CityPath, s.OpenSessions, snapshot, env.RigStores, protectedWakeWorkKeys(wake, wakeRefs), nil, &l.deadAssigneeKeeps)
 	for _, r := range released {
 		fmt.Fprintf(l.stderr, "released orphaned pool work: %s\n", r.ID) //nolint:errcheck // best-effort stderr

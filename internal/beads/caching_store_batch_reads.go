@@ -91,7 +91,14 @@ func (c *CachingStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Be
 // reports ErrDepListBatchUnsupported, which callers treat as the cue to fall
 // back to DepList per anchor (served from memory where this cache holds it).
 func (c *CachingStore) DepListBatch(ids []string) (map[string][]Dep, error) {
-	batch, ok := DepListBatchFor(c.backing)
+	return c.depListBatchFrom(c.backing, ids)
+}
+
+// depListBatchFrom is DepListBatch with its misses read from backing: the
+// cache's own backing store, or a view of it bound to one caller's context
+// (CachingStore.bindReadContext).
+func (c *CachingStore) depListBatchFrom(backing Store, ids []string) (map[string][]Dep, error) {
+	batch, ok := DepListBatchFor(backing)
 	if !ok {
 		return nil, ErrDepListBatchUnsupported
 	}

@@ -41,6 +41,16 @@ if ! grep -A3 '^    format_overrides:' "$config" | tr -d '\n' |
 	exit 1
 fi
 
+# Release builds run with the Green Tea garbage collector off (#9156: a
+# long-running supervisor hit "fatal error: found pointer to free object" under
+# it). Every build entry must set GOEXPERIMENT=nogreenteagc in its env.
+builds_count="$(awk '/^[^ #]/ { in_builds = ($0 ~ /^builds:/); next } in_builds && /^  - / { n++ } END { print n+0 }' "$config")"
+nogreentea_count="$(awk '/^[^ #]/ { in_builds = ($0 ~ /^builds:/); next } in_builds && /^      - GOEXPERIMENT=nogreenteagc$/ { n++ } END { print n+0 }' "$config")"
+if [[ "$builds_count" -eq 0 || "$nogreentea_count" -ne "$builds_count" ]]; then
+	echo "$config: $nogreentea_count of $builds_count builds set GOEXPERIMENT=nogreenteagc in env, want all (#9156)" >&2
+	exit 1
+fi
+
 cd "$work"
 git init --quiet
 git remote add origin https://github.com/gastownhall/gascity.git

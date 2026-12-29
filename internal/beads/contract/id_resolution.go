@@ -12,8 +12,8 @@ import "strings"
 // internal/utils.ResolvePartialID), which is the collision gc's exact-ID write
 // guard reads for (gcy-g4o).
 //
-// The pinned beads (v1.4.0) carries both changes, but no bd-contract cell
-// pins this resolution yet.
+// The pinned beads (release/1.5.0) carries both changes, but no bd-contract
+// cell pins this resolution yet.
 var exactIDBackends = map[BackendName]struct{}{
 	"http": {},
 }

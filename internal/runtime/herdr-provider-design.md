@@ -56,6 +56,16 @@ exhaustion; bead az-405 has the full evidence trail). The adapter was rewritten 
   nothing else ever removes an ephemeral wisp's pane (unique tab label ⇒ no future
   Start recycles it; not-running ⇒ no Stop is issued), which leaked one zsh per
   completed wisp. A `bindModeShell` pane runs while it exists.
+- **Unknown is not absent**: `ObserveLivenessWithError` (and the Start guard) sort a
+  session read into running, confirmed absent, or unknown; a failed read is unknown
+  (an error wrapping `ErrRuntimeUnavailable` and the cause, never a partial
+  Liveness), so the worker defers instead of treating the session as gone. Absent
+  needs an answered read, or a server socket that is missing or refuses a connect
+  (`serverEndpointAbsent`, dial only so Windows works); an unreadable pane-root
+  identity never takes that route, as the server answered. A pane is gone only by a
+  typed herdr `not_found`/`*_not_found` code (e.g. `pane_not_found`), never by error
+  text. herdr reports no object identity, so there is no fresh-read trait. Residual: a transport fault that also
+  refuses connects reads as absent, as the tmux provider's dead-server read does.
 - **Start ordering matters**: the sidecar is seeded from cfg.Env AND provisionally
   bound BEFORE the (now seconds-long) launch — reconcile ticks that fire mid-boot read
   both stores, and an unseeded sidecar makes the ownership check roll the fresh runtime

@@ -298,39 +298,101 @@ func capLeaseList(ids []string) ([]string, bool) {
 // the same identity WorkStore stamps, so however the files change around
 // the capture, no basis ever names an identity that was not compared.
 func captureContainmentBasis(cityPath string, target infraBindingTarget) (containmentBasis, error) {
+	basis, _, err := captureContainmentBasisAndMarker(cityPath, target)
+	return basis, err
+}
+
+// rebasedContainmentBasis re-captures the containment basis right after this
+// process back-filled a legacy marker's work-store identity
+// (confirmInfraConvergenceWith), for the report whose own basis, before, was
+// captured ahead of its check and so names the marker as it was before the
+// back-fill. It returns the new basis only when the back-fill is provably the
+// one thing that changed since before was captured:
+//
+//   - every field but Marker is unchanged — the manifest, the cleared note,
+//     the database, the work-store identity and the classifier are the ones
+//     the check's verdict rests on, so a change to any of them while the
+//     check ran means the verdict may describe neither basis;
+//   - the marker now on disk is either the bytes before digested, unchanged
+//     (a guard another process held deferred the back-fill), or a
+//     work-store identity line followed by exactly those bytes, which is all
+//     backfillMarkerWorkStoreIdentity writes. The prepended line changes
+//     nothing the check reads: the work-store identity is held against by
+//     each caller's own markerWorkStoreIdentityHold (and the capture itself
+//     refuses one that contradicts this city's), and a legacy manifest's
+//     bound is the marker's last field (readInfraMarkerBound), which a
+//     prepended line leaves where it was.
+//
+// Anything else returns the empty basis, which publishes no lease, as the
+// back-filling boot always did before.
+func rebasedContainmentBasis(cityPath string, target infraBindingTarget, before containmentBasis) containmentBasis {
+	if before.empty() {
+		return containmentBasis{}
+	}
+	after, marker, err := captureContainmentBasisAndMarker(cityPath, target)
+	if err != nil {
+		return containmentBasis{}
+	}
+	unchanged := after
+	unchanged.Marker = before.Marker
+	if unchanged != before {
+		return containmentBasis{}
+	}
+	if after.Marker == before.Marker {
+		return after
+	}
+	line, rest, ok := strings.Cut(string(marker), "\n")
+	if !ok || !strings.HasPrefix(line, workStoreIdentityLinePrefix) {
+		return containmentBasis{}
+	}
+	if containmentMarkerDigest([]byte(rest)) != before.Marker {
+		return containmentBasis{}
+	}
+	return after
+}
+
+// containmentMarkerDigest is the containment basis's Marker field for the
+// marker bytes marker: "sha256:" plus their hex digest.
+func containmentMarkerDigest(marker []byte) string {
+	sum := sha256.Sum256(marker)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// captureContainmentBasisAndMarker is captureContainmentBasis, also returning
+// the marker bytes the basis's Marker field digests, read once.
+func captureContainmentBasisAndMarker(cityPath string, target infraBindingTarget) (containmentBasis, []byte, error) {
 	marker, err := os.ReadFile(target.MarkerPath())
 	if err != nil {
-		return containmentBasis{}, fmt.Errorf("capturing the containment basis: reading %s: %w", target.MarkerPath(), err)
+		return containmentBasis{}, nil, fmt.Errorf("capturing the containment basis: reading %s: %w", target.MarkerPath(), err)
 	}
 	manifestStamp, err := containmentBasisStamp(target.ManifestPath(), true)
 	if err != nil {
-		return containmentBasis{}, fmt.Errorf("capturing the containment basis: stat %s: %w", target.ManifestPath(), err)
+		return containmentBasis{}, nil, fmt.Errorf("capturing the containment basis: stat %s: %w", target.ManifestPath(), err)
 	}
 	notePath := infraClearedNotePath(cityPath)
 	clearedStamp, err := containmentBasisStamp(notePath, true)
 	if err != nil {
-		return containmentBasis{}, fmt.Errorf("capturing the containment basis: stat %s: %w", notePath, err)
+		return containmentBasis{}, nil, fmt.Errorf("capturing the containment basis: stat %s: %w", notePath, err)
 	}
 	databaseStamp, err := containmentBasisStamp(target.Database, false)
 	if err != nil {
-		return containmentBasis{}, fmt.Errorf("capturing the containment basis: stat %s: %w", target.Database, err)
+		return containmentBasis{}, nil, fmt.Errorf("capturing the containment basis: stat %s: %w", target.Database, err)
 	}
 	workStore, err := currentWorkStoreIdentity(cityPath)
 	if err != nil {
-		return containmentBasis{}, fmt.Errorf("capturing the containment basis: %w", err)
+		return containmentBasis{}, nil, fmt.Errorf("capturing the containment basis: %w", err)
 	}
 	if err := checkMarkerWorkStoreIdentity(target.MarkerPath(), marker, workStore); err != nil {
-		return containmentBasis{}, fmt.Errorf("capturing the containment basis: %w", err)
+		return containmentBasis{}, nil, fmt.Errorf("capturing the containment basis: %w", err)
 	}
-	markerSum := sha256.Sum256(marker)
 	return containmentBasis{
-		Marker:     "sha256:" + hex.EncodeToString(markerSum[:]),
+		Marker:     containmentMarkerDigest(marker),
 		Manifest:   manifestStamp,
 		Cleared:    clearedStamp,
 		Database:   databaseStamp,
 		WorkStore:  workStore.String(),
 		Classifier: classifierBasisString(),
-	}, nil
+	}, marker, nil
 }
 
 // checkMarkerWorkStoreIdentity returns an error when marker, the bytes of
