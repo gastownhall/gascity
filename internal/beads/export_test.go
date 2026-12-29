@@ -137,3 +137,11 @@ func (s *BdStore) SetTxProjectionTimeoutForTest(d time.Duration) {
 // BdListAssigneeFanOutLimitForTest is bdListAssigneeFanOutLimit, the most
 // per-assignee bd list reads a fanned-out BdStore List runs at once.
 const BdListAssigneeFanOutLimitForTest = bdListAssigneeFanOutLimit
+
+// RowsVouchForEdgesForTest reports whether store declares that every row its
+// List and Ready return carries its complete edge set
+// (listIncludesCompleteDependencies), for the external row-edge contract test.
+func RowsVouchForEdgesForTest(store Store) bool {
+	declarer, ok := store.(listDependencyCompletenessStore)
+	return ok && declarer.listIncludesCompleteDependencies()
+}

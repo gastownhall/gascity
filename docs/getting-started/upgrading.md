@@ -83,6 +83,16 @@ as well as the new `gc`. Upgrade every `bd` that reaches these databases,
 including copies elsewhere on your `PATH` (`which -a bd`). An older `bd` cannot
 open a migrated database.
 
+Check for older copies of `gc` too. The orders the supervisor runs call the
+first `gc` on the supervisor's `PATH`, which need not be the binary the
+supervisor itself runs. When `gc start` installs the supervisor as a service,
+it puts `~/.local/bin` and `~/bin` at the front of that `PATH`, ahead of your
+shell's, so look in those two directories as well as at `which -a gc`. An
+older `gc` found first, such as a `~/.local/bin/gc` symlink left by an earlier
+install, runs this release's orders, and they fail with errors such as
+`unknown flag: --check-budget` or, on a city that splits its storage, a
+`gc bd` refusal. Point the symlink at the new `gc`, or remove it.
+
 <Note>
 A city on Beads Cloud can replace its token command with an API key in the
 credentials file once it runs `gc` 1.6.0 or newer and every `bd` it runs is
@@ -306,11 +316,24 @@ gc doctor
 ```
 
 `gc start` registers the city with the supervisor again. If the supervisor is
-still running the old binary, `gc start` restarts it on the new one. `gc doctor`
+still running the old binary, `gc start` restarts it on the new one. If you
+upgraded without stopping the city, sessions that kept running keep the
+`GC_BIN` and `BD_BIN` they started with until they respawn. `gc doctor`
 reports anything left to repair; `gc doctor --fix` applies the fixes it can
 make safely, such as renaming an `[imports.gascity]` pack import to
 `[imports.gc]`. A `✗ beads-store` or `✗ rig:<name>:beads` failure that
 mentions `leases` means that scope still needs `migrate schema`.
+
+<Note>
+From `gc` 1.6.0, `gc dolt sync`, which the `dolt-remotes-patrol` order runs,
+also syncs the scopes whose Dolt store `bd` owns. Earlier releases skipped
+them, printing "nothing to do" and reporting success while their remotes went
+stale. A database whose remote had already diverged now fails the order with
+`diverged (N ahead / M behind) — manual reconcile`, on each run until it is
+reconciled. The divergence predates the upgrade; only the report is new.
+Decide which side to keep and reconcile it by hand: `gc dolt sync` never
+pushes a diverged database without `--force`.
+</Note>
 
 Then repair blocked flags. A Beads 1.3 schema migration can mark beads as
 blocked when they are not, which hides them from `bd ready` and stops Gas City
