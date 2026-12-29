@@ -228,19 +228,22 @@ func TestBdStoreCombinedListAgainstRealBd(t *testing.T) {
 		}
 	}
 	old := beads.NewBdStore(dir, legacyListRunner(newConditionalIntegrationRunner(t, dir)))
-	for _, tier := range []beads.TierMode{beads.TierBoth, beads.TierWisps} {
-		for _, order := range []beads.SortOrder{beads.SortDefault, beads.SortCreatedDesc} {
-			q := beads.ListQuery{TierMode: tier, Type: "task", Sort: order}
-			want, err := old.List(q)
-			if err != nil || len(want) < 2 {
-				t.Fatalf("pair: %v %v", want, err)
-			}
-			got, err := store.List(q)
-			if err != nil || !slices.EqualFunc(got, want, func(a, b beads.Bead) bool {
-				return a.ID == b.ID && a.Ephemeral == b.Ephemeral && a.NoHistory == b.NoHistory
-			}) {
-				t.Errorf("%+v: got %v, %v; want %v", q, got, err, want)
-			}
+	// Read the reference set once. Both the wisp filter and the explicit
+	// created order are applied locally to the same unbounded candidates.
+	reference, err := old.List(beads.ListQuery{TierMode: beads.TierBoth, Type: "task"})
+	if err != nil || len(reference) != 3 {
+		t.Fatalf("pair: %v %v", reference, err)
+	}
+	for _, q := range []beads.ListQuery{
+		{TierMode: beads.TierBoth, Type: "task"},
+		{TierMode: beads.TierWisps, Type: "task", Sort: beads.SortCreatedDesc, Limit: 2},
+	} {
+		want := beads.ApplyListQuery(reference, q)
+		got, err := store.List(q)
+		if err != nil || !slices.EqualFunc(got, want, func(a, b beads.Bead) bool {
+			return a.ID == b.ID && a.Ephemeral == b.Ephemeral && a.NoHistory == b.NoHistory
+		}) {
+			t.Errorf("%+v: got %v, %v; want %v", q, got, err, want)
 		}
 	}
 }
