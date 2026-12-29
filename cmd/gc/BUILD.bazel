@@ -2321,6 +2321,7 @@ go_test(
         "ralph_finalize_wiring_test.go",
         "ready_federation_test.go",
         "ready_unsupported_leg_test.go",
+        "ready_work_api_cancel_test.go",
         "ready_work_api_test.go",
         "reaper_op_rows_test.go",
         "reconcile_admit_test.go",
