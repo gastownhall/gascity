@@ -468,9 +468,11 @@ type (
 	// hookWorkflowStoreFunc (ctx, dir, env, beadID, actor) opens the store
 	// that holds beadID's workflow, writing as actor.
 	hookWorkflowStoreFunc func(ctx context.Context, dir string, env []string, beadID, actor string) beads.Store
-	// hookReadWorkOutcomeVetoesFunc (ctx, dir, env, beadIDs) maps each of
-	// beadIDs the gc.work_outcome=blocked veto withholds to its blocker.
-	hookReadWorkOutcomeVetoesFunc func(ctx context.Context, dir string, env []string, beadIDs []string) (map[string]string, error)
+	// hookReadWorkOutcomeVetoesFunc (ctx, dir, env, beadIDs, known) maps each
+	// of beadIDs the gc.work_outcome=blocked veto withholds to its blocker.
+	// known holds the edges of ids whose rows vouch for them, which cost no
+	// dependency read (beads.BdStore.ReadyWorkOutcomeVetoes).
+	hookReadWorkOutcomeVetoesFunc func(ctx context.Context, dir string, env []string, beadIDs []string, known map[string][]beads.Dep) (map[string]string, error)
 )
 
 type hookClaimJSONResult struct {

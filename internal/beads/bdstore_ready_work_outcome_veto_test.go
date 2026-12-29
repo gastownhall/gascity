@@ -48,7 +48,7 @@ func depRecords(edges ...string) func([]string) ([]byte, error) {
 // judgeOne judges bd-dependent alone, the read a claim pays for the one
 // candidate it is about to claim, and returns the blocker that withholds it.
 func judgeOne(s *beads.BdStore) (string, error) {
-	vetoedBy, err := s.ReadyWorkOutcomeVetoes([]string{"bd-dependent"})
+	vetoedBy, err := s.ReadyWorkOutcomeVetoes([]string{"bd-dependent"}, nil)
 	return vetoedBy["bd-dependent"], err
 }
 
@@ -288,7 +288,7 @@ func TestBdStoreReadyWorkOutcomeVetoesJudgesManyCandidatesInTwoRequests(t *testi
 			"bd-y", `{}`,
 			"bd-z", `{"gc.work_outcome":"blocked"}`,
 		))
-	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b", "bd-c", "bd-d"})
+	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b", "bd-c", "bd-d"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,10 +310,10 @@ func TestBdStoreReadyWorkOutcomeVetoesJudgesManyCandidatesInTwoRequests(t *testi
 func TestBdStoreReadyWorkOutcomeVetoesSkipsBlankAndRepeatedIDs(t *testing.T) {
 	runner, calls := vetoReadRunner(t, edgeRecords(), nil)
 	store := beads.NewBdStore("/city", runner)
-	if got, err := store.ReadyWorkOutcomeVetoes([]string{"", ""}); err != nil || got != nil || len(*calls) != 0 {
+	if got, err := store.ReadyWorkOutcomeVetoes([]string{"", ""}, nil); err != nil || got != nil || len(*calls) != 0 {
 		t.Fatalf("ReadyWorkOutcomeVetoes(blanks) = %v, %v after %v, want nothing read", got, err, *calls)
 	}
-	if _, err := store.ReadyWorkOutcomeVetoes([]string{"bd-a", "", "bd-a", "bd-b", "bd-a"}); err != nil {
+	if _, err := store.ReadyWorkOutcomeVetoes([]string{"bd-a", "", "bd-a", "bd-b", "bd-a"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := [][]string{{"dep", "list", "--json", "--", "bd-a", "bd-b"}}; !reflect.DeepEqual(*calls, want) {
@@ -337,7 +337,7 @@ func TestBdStoreReadyWorkOutcomeVetoesReadsEachAnchorWhenTheBatchIsUnsupported(t
 		}
 	}
 	runner, calls := vetoReadRunner(t, depList, closedBlockers("bd-x", `{}`, "bd-y", `{"gc.work_outcome":"blocked"}`))
-	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b"})
+	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,4 +353,162 @@ func TestBdStoreReadyWorkOutcomeVetoesReadsEachAnchorWhenTheBatchIsUnsupported(t
 	if !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("bd calls = %v, want %v", *calls, want)
 	}
+}
+
+// TestBdStoreReadyWorkOutcomeVetoesTakesKnownEdgesWithoutADependencyRead: an id
+// whose edges the caller vouches for costs no dependency read. With every id
+// known the judgement is the blocker read alone, and a known edge-free id costs
+// nothing; ids without an entry are still read, together.
+func TestBdStoreReadyWorkOutcomeVetoesTakesKnownEdgesWithoutADependencyRead(t *testing.T) {
+	known := map[string][]beads.Dep{
+		"bd-a": {{IssueID: "bd-a", DependsOnID: "bd-x", Type: "waits-for"}},
+		"bd-b": nil,
+	}
+	for _, tc := range []struct {
+		name  string
+		ids   []string
+		want  map[string]string
+		calls [][]string
+	}{
+		{"every id known", []string{"bd-a", "bd-b"}, map[string]string{"bd-a": "bd-x"},
+			[][]string{{"show", "--json", "--", "bd-x"}}},
+		{"known and edge-free", []string{"bd-b"}, nil, [][]string{}},
+		{"known and unknown ids", []string{"bd-a", "bd-b", "bd-c", "bd-d"}, map[string]string{"bd-a": "bd-x", "bd-c": "bd-y"},
+			[][]string{{"dep", "list", "--json", "--", "bd-c", "bd-d"}, {"show", "--json", "--", "bd-x", "bd-y"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, calls := vetoReadRunner(t,
+				edgeRecords("bd-c", "bd-y", "blocks"),
+				closedBlockers("bd-x", `{"gc.work_outcome":"blocked"}`, "bd-y", `{"gc.work_outcome":"blocked"}`))
+			got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes(tc.ids, known)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.want) && (len(got) != 0 || len(tc.want) != 0) {
+				t.Fatalf("ReadyWorkOutcomeVetoes = %v, want %v", got, tc.want)
+			}
+			if !reflect.DeepEqual(*calls, tc.calls) {
+				t.Fatalf("bd calls = %v, want %v", *calls, tc.calls)
+			}
+		})
+	}
+}
+
+// confirmRunner stands in for bd across a judgement whose blockers bd show
+// mostly leaves out: `bd dep list` answers deps, `bd show` returns shown, and
+// `bd query` answers query. Every argument vector is recorded.
+func confirmRunner(t *testing.T, deps, shown func([]string) ([]byte, error), query func([]string) ([]byte, error)) (beads.CommandRunner, *[][]string) {
+	t.Helper()
+	calls := &[][]string{}
+	return func(_, name string, args ...string) ([]byte, error) {
+		if name != "bd" || len(args) == 0 {
+			t.Fatalf("unexpected command: %s %v", name, args)
+		}
+		*calls = append(*calls, append([]string(nil), args...))
+		switch args[0] {
+		case "dep":
+			return deps(args)
+		case "show":
+			return shown(args)
+		case "query":
+			return query(args)
+		}
+		t.Fatalf("unexpected bd %v", args)
+		return nil, nil
+	}, calls
+}
+
+// TestBdStoreConfirmsMissingBlockersTogether: blockers bd show left out are
+// confirmed in two requests however many there are. One unqualified query ORs
+// them all, then one wisp-tier query ORs those it did not return. A blocker
+// found in either is judged, and one neither returns is absent.
+func TestBdStoreConfirmsMissingBlockersTogether(t *testing.T) {
+	deps := edgeRecords(
+		"bd-a", "bd-p", "blocks",
+		"bd-a", "bd-q", "blocks",
+		"bd-b", "bd-r", "waits-for",
+		"bd-c", "bd-s", "blocks",
+	)
+	shown := closedBlockers("bd-p", `{}`)
+	query := func(args []string) ([]byte, error) {
+		switch args[2] {
+		case `id="bd-q" OR id="bd-r" OR id="bd-s"`:
+			return []byte(`[{"id":"bd-q","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+		case `ephemeral=true AND (id="bd-r" OR id="bd-s")`:
+			return []byte(`[{"id":"bd-r","title":"wisp","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+		}
+		return nil, fmt.Errorf("unexpected query: %v", args)
+	}
+	runner, calls := confirmRunner(t, deps, shown, query)
+	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b", "bd-c"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"bd-a": "bd-q", "bd-b": "bd-r"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReadyWorkOutcomeVetoes = %v, want %v: bd-s is absent from both tiers and withholds nothing", got, want)
+	}
+	want := [][]string{
+		{"dep", "list", "--json", "--", "bd-a", "bd-b", "bd-c"},
+		{"show", "--json", "--", "bd-p", "bd-q", "bd-r", "bd-s"},
+		{"query", "--json", `id="bd-q" OR id="bd-r" OR id="bd-s"`, "--all", "--limit", "0"},
+		{"query", "--json", `ephemeral=true AND (id="bd-r" OR id="bd-s")`, "--all", "--limit", "0"},
+	}
+	if !reflect.DeepEqual(*calls, want) {
+		t.Fatalf("bd calls = %v, want %v", *calls, want)
+	}
+}
+
+// TestBdStoreConfirmsEachBlockerWhenBdRefusesTheBatchedClause: a bd that reads
+// the OR'd clause as an invalid expression has each blocker confirmed by its
+// own exact queries, as before batching. Any other failure of the batched query
+// fails the judgement rather than confirming blockers one by one.
+func TestBdStoreConfirmsEachBlockerWhenBdRefusesTheBatchedClause(t *testing.T) {
+	deps := edgeRecords("bd-a", "bd-q", "blocks", "bd-a", "bd-r", "blocks")
+	shown := func([]string) ([]byte, error) {
+		return []byte(`{"error":"no issues found matching the provided IDs","schema_version":1}`),
+			errors.New(`exit status 1: no issue found matching "bd-q"`)
+	}
+	t.Run("clause refused", func(t *testing.T) {
+		query := func(args []string) ([]byte, error) {
+			if strings.Contains(args[2], " OR ") {
+				return []byte(`{"error":"invalid query expression: expected field name at position 14, got OR","schema_version":1}`),
+					errors.New("exit status 1: invalid query expression: expected field name at position 14, got OR")
+			}
+			if args[2] == `id="bd-q"` {
+				return []byte(`[{"id":"bd-q","title":"blocker","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+			}
+			return []byte(`[]`), nil
+		}
+		runner, calls := confirmRunner(t, deps, shown, query)
+		got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got["bd-a"] != "bd-q" {
+			t.Fatalf("ReadyWorkOutcomeVetoes = %v, want bd-a withheld by bd-q", got)
+		}
+		var queries []string
+		for _, c := range *calls {
+			if c[0] == "query" {
+				queries = append(queries, c[2])
+			}
+		}
+		want := []string{`id="bd-q" OR id="bd-r"`, `id="bd-q"`, `id="bd-r"`, `ephemeral=true AND id="bd-r"`}
+		if !reflect.DeepEqual(queries, want) {
+			t.Fatalf("queries = %q, want the batch then each blocker's own: %q", queries, want)
+		}
+	})
+	t.Run("transport failure", func(t *testing.T) {
+		query := func([]string) ([]byte, error) {
+			return nil, errors.New("exit status 1: Error: dial tcp 127.0.0.1:3307: connect: connection refused")
+		}
+		runner, calls := confirmRunner(t, deps, shown, query)
+		got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a"}, nil)
+		if err == nil {
+			t.Fatalf("ReadyWorkOutcomeVetoes = %v, nil error: a failed confirmation was served as a verdict", got)
+		}
+		if n := len(*calls); n != 3 {
+			t.Fatalf("bd calls = %v, want the dependency read, bd show and the one failed batch query", *calls)
+		}
+	})
 }

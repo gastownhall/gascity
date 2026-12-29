@@ -512,7 +512,7 @@ func TestHookClaimVetoReadSpendsNoClaimBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var readReturnedAt time.Time
 			c := &vetoClaim{t: t, rows: vetoRows(tc.row)}
-			c.readVetoes = func(context.Context, string, []string, []string) (map[string]string, error) {
+			c.readVetoes = func(context.Context, string, []string, []string, map[string][]beads.Dep) (map[string]string, error) {
 				readReturnedAt = time.Now()
 				return nil, nil
 			}
@@ -578,7 +578,7 @@ func TestHookClaimCommandJudgesWorkOutcomeOnASingleStoreCity(t *testing.T) {
 func TestHookClaimVetoReadEndsWithTheClaimWindow(t *testing.T) {
 	var readDeadline time.Time
 	c := &vetoClaim{t: t, rows: vetoRows(routedVetoRow("gc-ready"))}
-	c.readVetoes = func(ctx context.Context, _ string, _ []string, _ []string) (map[string]string, error) {
+	c.readVetoes = func(ctx context.Context, _ string, _ []string, _ []string, _ map[string][]beads.Dep) (map[string]string, error) {
 		readDeadline, _ = ctx.Deadline()
 		return nil, nil
 	}

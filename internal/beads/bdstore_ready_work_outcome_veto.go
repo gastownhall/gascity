@@ -29,18 +29,37 @@ import (
 // absent blocker withholds nothing. A read that fails returns an error, never a
 // verdict, for every id: the caller must take none of them on it.
 //
+// known carries the edges of ids whose rows the caller can vouch for: an entry,
+// even an empty one, is that id's complete down-edge set, and those ids cost no
+// dependency read. Only ids without an entry are read, so when every id has
+// one the judgement is the blocker read alone.
+//
 // A backend that cannot batch dependency reads (ErrDepListBatchUnsupported) is
 // read per anchor (DepList), the fallback every other DepListBatch caller
 // takes, at one dependency read per id. That answer omits an edge whose target
 // has no row, which withholds nothing either way.
-func (s *BdStore) ReadyWorkOutcomeVetoes(ids []string) (map[string]string, error) {
+func (s *BdStore) ReadyWorkOutcomeVetoes(ids []string, known map[string][]Dep) (map[string]string, error) {
 	ids = uniqueNonEmpty(ids)
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	deps, err := s.readyWorkOutcomeEdges(ids)
-	if err != nil {
-		return nil, fmt.Errorf("reading the dependencies of %d candidate(s) starting at %q: %w", len(ids), ids[0], err)
+	deps := make(map[string][]Dep, len(ids))
+	var unknown []string
+	for _, id := range ids {
+		if edges, ok := known[id]; ok {
+			deps[id] = edges
+			continue
+		}
+		unknown = append(unknown, id)
+	}
+	if len(unknown) > 0 {
+		read, err := s.readyWorkOutcomeEdges(unknown)
+		if err != nil {
+			return nil, fmt.Errorf("reading the dependencies of %d candidate(s) starting at %q: %w", len(unknown), unknown[0], err)
+		}
+		for id, edges := range read {
+			deps[id] = edges
+		}
 	}
 	return s.workOutcomeVetoes(deps)
 }

@@ -178,7 +178,7 @@ func hookClaimWorkOutcomeVerdictsRead(store hookWorkOutcomeStore, ids []string, 
 		readVetoes = hookReadWorkOutcomeVetoesWithBdStore
 	}
 	ctx, cancel := ops.workOutcomeVetoContext()
-	vetoedBy, err := readVetoes(ctx, store.dir, opts.Env, ids)
+	vetoedBy, err := readVetoes(ctx, store.dir, opts.Env, ids, nil)
 	cancel()
 	verdicts := make(map[string]*hookWorkOutcomeVerdict, len(ids))
 	for _, id := range ids {
@@ -213,8 +213,8 @@ func hookClaimUnjudgedWindow(store hookWorkOutcomeStore, current string, window 
 // hookReadWorkOutcomeVetoesWithBdStore is the default ReadWorkOutcomeVetoes
 // seam: the bd store at dir, read with the claim's own environment and bound
 // to ctx.
-func hookReadWorkOutcomeVetoesWithBdStore(ctx context.Context, dir string, env []string, beadIDs []string) (map[string]string, error) {
-	return hookClaimBdStoreContext(ctx, dir, env, "").ReadyWorkOutcomeVetoes(beadIDs)
+func hookReadWorkOutcomeVetoesWithBdStore(ctx context.Context, dir string, env []string, beadIDs []string, known map[string][]beads.Dep) (map[string]string, error) {
+	return hookClaimBdStoreContext(ctx, dir, env, "").ReadyWorkOutcomeVetoes(beadIDs, known)
 }
 
 // reportHookClaimVetoUnread ends an invocation that claimed nothing while a

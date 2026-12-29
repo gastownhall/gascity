@@ -4246,6 +4246,10 @@ func (s *BdStore) workOutcomeVetoes(depsByID map[string][]Dep) (map[string]strin
 // an ID it does not return is confirmed again with the explicit
 // "ephemeral=true AND id=…" clause getEphemeralByID uses. Both quote the ID,
 // so they also reach the dotted child IDs molecule steps carry ("ga-abc.1").
+// Two or more such IDs are confirmed together, by the same two queries with
+// their clauses OR'd (confirmBlockersTogether), so a lookup costs at most two
+// confirmation requests however many blockers bd show left out; a bd that
+// refuses the OR'd clause has each ID confirmed on its own as before.
 // Only a bead-level miss from both queries (isBdNoIssueMatch,
 // isBdBeadNotFound, or on the wisp leg isBdQueryUnsupported) or an empty
 // result counts as absent, and a blocker absent from both tiers is the
@@ -4309,6 +4313,7 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 		found[b.ID] = true
 	}
+	var missing []string
 	for _, id := range ids {
 		if found[id] {
 			continue
@@ -4316,6 +4321,24 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 		if !isExactIDQueryable(id) {
 			return nil, nil, fmt.Errorf("blocker %q cannot be looked up: no exact bd query can carry its ID", id)
 		}
+		missing = append(missing, id)
+	}
+	// Several blockers bd show left out are confirmed together, two requests
+	// however many there are (confirmBlockersTogether). One keeps its own
+	// exact queries below, as does a batch whose clause bd refuses.
+	if len(missing) > 1 {
+		confirmed, err := s.confirmBlockersTogether(missing)
+		if err == nil {
+			for _, b := range confirmed {
+				record(b)
+			}
+			return statusByID, workOutcomeByID, nil
+		}
+		if !errors.Is(err, errBlockerQueryBatchRefused) {
+			return nil, nil, err
+		}
+	}
+	for _, id := range missing {
 		// isExactIDQueryable admits only printable ASCII without '"' or '\',
 		// which strconv.Quote leaves unescaped, so this is exactly id="<id>".
 		quoted := strconv.Quote(id)
