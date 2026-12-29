@@ -96,7 +96,9 @@ import (
 // ran; a key-less poke (poke) may start it once D has passed since that end.
 // The pass still publishes the source's last result and the steps still run,
 // as they do while a read is in flight. A read that failed is not paced: the
-// live-read backoff governs it, unchanged, so the two never stack. A read that
+// live-read backoff governs it, unchanged, so the two never stack. Beside a
+// read the backoff skipped, the one that answered is paced, but released no
+// later than the skipped read may run again (lateReadRelease). A read that
 // ends inside the deadline is never paced.
 //
 // Across a config reload the scale_check source serves the result the last
@@ -736,15 +738,28 @@ func (l *externalReadsLane) wakePacedAt(at, now time.Time) {
 }
 
 // paceLateRead paces key's source after its read r ended with res: a demand
-// source whose read ran longer than the source deadline and answered every
-// read whole waits latePaceGap after that end before its next read, or, once
-// a poke has come, as long as that read ran (pokeAt), whichever is sooner.
-// Any other ended read clears the source's pacing: a failed read keeps the
-// live-read backoff's path unchanged. Callers hold mu.
+// source whose read ran longer than the source deadline, and whose leg reads
+// each answered whole or were skipped by the live-read backoff with at least
+// one answering, waits latePaceGap after that end before its next read, or,
+// once a poke has come, as long as that read ran (pokeAt), whichever is
+// sooner; and never past the release lateReadRelease sets for a skipped read.
+// It paces only when the lane serves this read's own result: beside a skip,
+// keepLastGood may serve an earlier good one, whose freshness the gap was not
+// cut for. Any other ended read clears the source's pacing: a failed read
+// keeps the live-read backoff's path unchanged. Callers hold mu.
 func (l *externalReadsLane) paceLateRead(s externalSource, res sourceResult, r *sourceRead) {
 	delete(l.paced, s.key)
 	took := res.EndedAt.Sub(res.StartedAt)
-	if s.key.kind != sourceDemand || took <= r.deadline || res.Err != nil || res.Leg.RawOpenErr != nil || res.Leg.ReadyAllErr != nil {
+	if s.key.kind != sourceDemand || took <= r.deadline || res.Err != nil {
+		return
+	}
+	release, ok := lateReadRelease(res, took)
+	if !ok {
+		return
+	}
+	// Beside a skip, keepLastGood may serve an earlier good result: pace only
+	// when the lane serves this read's, so the gap's freshness bound holds.
+	if served := l.results[s.key]; !served.EndedAt.Equal(res.EndedAt) {
 		return
 	}
 	gap := latePaceGap(r.patrol, r.freshFor, r.deadline, took)
@@ -752,10 +767,50 @@ func (l *externalReadsLane) paceLateRead(s externalSource, res sourceResult, r *
 		return
 	}
 	p := sourcePace{started: res.StartedAt, took: took, pokeAt: res.EndedAt.Add(min(took, gap)), notBefore: res.EndedAt.Add(gap)}
+	if !release.IsZero() {
+		p.notBefore = earlierTime(p.notBefore, release)
+		p.pokeAt = earlierTime(p.pokeAt, release)
+	}
 	l.paced[s.key] = p
 	if gcDebugEnabled() {
 		fmt.Fprintf(l.stderr, "external reads: pacing late demand source %s: read took %s, next read not before %s (on a poke, %s)\n", beads.PhysicalStoreKey(s.key.store), took, p.notBefore.Format(time.RFC3339), p.pokeAt.Format(time.RFC3339)) //nolint:errcheck
 	}
+}
+
+// lateReadRelease reports whether a late demand read may pace its source, and
+// the latest time its next read may start: each of the leg's two live reads
+// answered or was skipped by the live-read backoff (a skip ran nothing), and at
+// least one answered; a failure of either leaves the backoff's path unchanged.
+// release is zero, or, for a skipped read, its backoff window's end less where
+// that read runs in the source (ReadyAll after RawOpen, about took), so the
+// skipped read is tried again exactly when it would be unpaced, never later:
+// the two waits never stack.
+func lateReadRelease(res sourceResult, took time.Duration) (release time.Time, ok bool) {
+	answered := false
+	for _, read := range []struct {
+		err   error
+		after time.Duration
+	}{{res.Leg.RawOpenErr, 0}, {res.Leg.ReadyAllErr, took}} {
+		if read.err == nil {
+			answered = true
+			continue
+		}
+		var skipped *demandLiveReadSkipped
+		if !errors.As(read.err, &skipped) {
+			return time.Time{}, false
+		}
+		if at := skipped.until.Add(-read.after); release.IsZero() || at.Before(release) {
+			release = at
+		}
+	}
+	return release, answered
+}
+
+func earlierTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // latePaceGap is how long after a late read that took took ends its source's
@@ -768,19 +823,25 @@ func (l *externalReadsLane) paceLateRead(s externalSource, res sourceResult, r *
 // previous pass ran, which waits at most deadline for its reads; a pass already
 // running at E + gap starts the read when its deadline passes. A poke only
 // starts it sooner. That read ends by E + gap + deadline + D', D' its run
-// time, so with gap ≤ freshFor − deadline − 2·took the result never goes stale
-// across the gap while D' ≤ 2·took: the next read may run up to twice as long
-// as the late one, start one source deadline late, and still end fresh. At a
+// time, so with gap ≤ freshFor − deadline − 2·took the next read may run up to
+// twice as long as the late one, start one source deadline late, and still end
+// while the result it replaces is fresh. Its late end is published after at
+// most one woken pass's wait, p (no more than a source deadline; about the 2 s
+// minimum wake gap unless another pass has just run), so the leg never goes
+// stale across the gap while D' ≤ 2·took − p. At a
 // 60 s patrol that leaves max(patrol, took) uncut for reads up to 55 s,
 // shortens the gap for slower reads (50 s at 60 s, 30 s at 70 s), and paces
 // none from 85 s: there freshness wins, and the reads run back to back as
 // before.
 //
 // Visibility. A change written just after a paced read took its rows shows
-// when the next read ends, 2·took + gap after it (plus the lane's start and
-// publish delay). Since gap ≤ max(patrol, took), and gap > 0 only while
-// took < 1.5 × patrol, that is within 3 × patrol + took wherever a source is
-// paced, as an upper bound, not a tight one; an unpaced source is as before.
+// once the next read's result is published: within took + gap + deadline +
+// D' + p of the write, which the cut bounds by freshFor − took + D' + p. That
+// is 3 × patrol + p ≤ 3 × patrol + deadline when the next read runs as long as
+// the late one, and 3 × patrol + took + deadline at the doubling edge
+// (D' = 2·took). The worst-case visibility of a change on a paced source is
+// therefore 3 × patrol + took + one source deadline. With no start or publish
+// delay it is 2·took + gap. An unpaced source is as before.
 func latePaceGap(patrol, freshFor, deadline, took time.Duration) time.Duration {
 	return min(max(patrol, took), freshFor-deadline-externalReadsPaceDouble*took)
 }

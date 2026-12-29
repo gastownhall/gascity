@@ -2048,7 +2048,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the served demand stays fresh; reads that take most of the freshness window
   (from about 85 seconds at a 60-second patrol) are not paced and run back to
   back as before. A read that fails takes the existing backoff instead, never
-  both, and a read that ends inside the deadline is read as before. With
+  both. When the backoff skips one of a store's two demand reads while the
+  other answers slowly, the answering read is paced, and the skipped read is
+  still tried again when its backoff window ends, as before. A change to a
+  paced store's demand is served at worst three patrol intervals, plus the slow
+  read's run time, plus 10 seconds after it is written. A read that ends
+  inside the deadline is read as before. With
   `GC_DEBUG` set, each paced read is logged with its run time and when the next
   may start.
 

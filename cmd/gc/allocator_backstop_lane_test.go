@@ -1812,20 +1812,35 @@ func TestExternalReadsPacingConcurrentPokesAndLateEnds(t *testing.T) {
 	})
 }
 
-// Kills: a paced gap that delays a change past the visibility bound, and one
-// that never paces. A bead written just after a read took its rows is first
-// served when the next read ends, 2D + gap after the write, plus at most a
-// source deadline for the lane to start that read and publish it; never later
-// than 3 × patrol + D. The gap is max(patrol, D) at D = 20 s and 55 s; at
-// D = 90 s it is cut to nothing (latePaceGap), so the next read starts at the
-// late end and the change shows after 2D.
+// pacedVisibilityBound is the accepted worst-case visibility of a change on a
+// source paced after a late read that took d: 3 × patrol + D + one source
+// deadline (latePaceGap's Visibility). Tightening it is a change here alone.
+func pacedVisibilityBound(patrol, d time.Duration) time.Duration {
+	return externalReadsFreshPatrols*patrol + d + externalReadsSourceDeadline
+}
+
+// Kills: a paced gap that delays a change past the visibility bound, one that
+// never paces, and one that lets the leg go stale meanwhile. A bead written
+// just after a read took its rows is first served once the next read's result
+// is published: D + gap + D' after the write, D' the next read's run time,
+// plus at most a source deadline for the lane to start that read and publish
+// it; never later than pacedVisibilityBound. The gap is max(patrol, D) at
+// D = 20 s and 55 s, cut to 50 s at 60 s and 30 s at 70 s, and at D = 90 s cut
+// to nothing, so the next read starts at the late end. The doubling cases run
+// the next read twice as long as the late one, the literal worst case.
 func TestExternalReadsPacedVisibilityBound(t *testing.T) {
-	for _, tc := range []struct{ d, gap time.Duration }{
-		{20 * time.Second, pacedTestPatrol},
-		{55 * time.Second, pacedTestPatrol},
-		{90 * time.Second, 0},
+	for _, tc := range []struct {
+		name         string
+		d, next, gap time.Duration
+	}{
+		{"20s", 20 * time.Second, 20 * time.Second, pacedTestPatrol},
+		{"55s", 55 * time.Second, 55 * time.Second, pacedTestPatrol},
+		{"70s", 70 * time.Second, 70 * time.Second, 30 * time.Second},
+		{"90s", 90 * time.Second, 90 * time.Second, 0},
+		{"60s-then-120s", 60 * time.Second, 120 * time.Second, 50 * time.Second},
+		{"70s-then-140s", 70 * time.Second, 140 * time.Second, 30 * time.Second},
 	} {
-		t.Run(tc.d.String(), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			if got := max(latePaceGap(pacedTestPatrol, externalReadsFreshPatrols*pacedTestPatrol, externalReadsSourceDeadline, tc.d), 0); got != tc.gap {
 				t.Fatalf("D %v: gap %v, want %v", tc.d, got, tc.gap)
 			}
@@ -1834,26 +1849,32 @@ func TestExternalReadsPacedVisibilityBound(t *testing.T) {
 				lane := newPacedTestLane(externalReadsEnv{CityStore: store})
 				startBackstopLaneInBubble(t, lane)
 				advanceBackstop(time.Millisecond)
+				store.d.Store(int64(tc.next)) // the first read already runs for d
 				if _, err := store.Create(routedDemandBead("gc-new")); err != nil {
 					t.Fatal(err)
 				}
 				written := time.Now()
+				served := false
 				for {
-					rows, _ := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store)
+					rows, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store)
 					if slices.ContainsFunc(rows, func(b beads.Bead) bool { return b.Title == "gc-new" }) {
 						break
 					}
+					if served && err != nil {
+						t.Fatalf("D %v, next %v: at +%v the leg is not served (%v) while the change waits", tc.d, tc.next, time.Since(written), err)
+					}
+					served = served || err == nil
 					if time.Since(written) > 10*time.Minute {
 						t.Fatal("the new bead was never served")
 					}
 					advanceBackstop(time.Second)
 				}
 				vis := time.Since(written)
-				if bound := externalReadsFreshPatrols*pacedTestPatrol + tc.d; vis > bound {
-					t.Fatalf("D %v: the change showed after %v, past the bound 3 × patrol + D = %v", tc.d, vis, bound)
+				if bound := pacedVisibilityBound(pacedTestPatrol, tc.d); vis > bound {
+					t.Fatalf("D %v, next %v: the change showed after %v, past the bound 3 × patrol + D + deadline = %v", tc.d, tc.next, vis, bound)
 				}
-				if least := 2*tc.d + tc.gap; vis <= least-time.Second || vis > least+externalReadsSourceDeadline {
-					t.Fatalf("D %v: the change showed after %v, want 2D + gap = %v, plus at most a source deadline", tc.d, vis, least)
+				if least := tc.d + tc.gap + tc.next; vis <= least-time.Second || vis > least+externalReadsSourceDeadline {
+					t.Fatalf("D %v, next %v: the change showed after %v, want D + gap + D' = %v, plus at most a source deadline", tc.d, tc.next, vis, least)
 				}
 			})
 		})
@@ -1921,5 +1942,171 @@ func TestExternalReadsPacingAndBackoffNeverStack(t *testing.T) {
 			advanceBackstop(time.Second)
 			wantStarts(t, "the success's notBefore", store, t0, 0, 80*time.Second, 160*time.Second)
 		})
+	})
+}
+
+// twoReadStore is a demand leg whose live List (RawOpen) and live Ready
+// (ReadyAll) each take a set time and fail while told to. It records when
+// each real call ran: a live-read backoff skip never reaches the store.
+type twoReadStore struct {
+	beads.Store
+	mu                    sync.Mutex
+	listD, readyD         time.Duration
+	failList, failReady   bool
+	listCalls, readyCalls []time.Time
+}
+
+func newTwoReadStore(listD, readyD time.Duration) *twoReadStore {
+	return &twoReadStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{routedDemandBead("gc-p1")}, nil), listD: listD, readyD: readyD}
+}
+
+func (s *twoReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if !q.Live {
+		return s.Store.List(q)
+	}
+	s.mu.Lock()
+	s.listCalls = append(s.listCalls, time.Now())
+	d, fail := s.listD, s.failList
+	s.mu.Unlock()
+	rows, err := s.Store.List(q)
+	<-time.After(d)
+	if fail {
+		return nil, errDemandBackingDown
+	}
+	return rows, err
+}
+
+func (s *twoReadStore) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
+	s.mu.Lock()
+	s.readyCalls = append(s.readyCalls, time.Now())
+	d, fail := s.readyD, s.failReady
+	s.mu.Unlock()
+	<-time.After(d)
+	if fail {
+		return nil, errDemandBackingDown
+	}
+	return s.Store.Ready(q...)
+}
+
+// calls returns when each real List and Ready call ran, from t0.
+func (s *twoReadStore) calls(t0 time.Time) (list, ready []time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.listCalls {
+		list = append(list, c.Sub(t0))
+	}
+	for _, c := range s.readyCalls {
+		ready = append(ready, c.Sub(t0))
+	}
+	return list, ready
+}
+
+// runTwoReadLane runs a lane over store, with the city's live-read backoff
+// published, for run, and returns when each real List and Ready call ran.
+func runTwoReadLane(t *testing.T, store *twoReadStore, run time.Duration) (list, ready []time.Duration, lane *externalReadsLane) {
+	cityPath := t.TempDir()
+	t.Cleanup(registerDemandLiveBackoff(context.Background(), cityPath, &demandLiveBackoff{logf: func(string, ...any) {}}))
+	lane = newPacedTestLane(externalReadsEnv{CityPath: cityPath, CityStore: store})
+	t0 := time.Now()
+	startBackstopLaneInBubble(t, lane)
+	advanceBackstop(run)
+	list, ready = store.calls(t0)
+	return list, ready, lane
+}
+
+// withinMinGap reports whether got is want, each value up to the lane's 2 s minimum
+// wake gap later (externalReadsMinGap): two wakes at one instant (a paced wake
+// and the backstop) may run a pass that pushes the next one back by that gap.
+func withinMinGap(got, want []time.Duration) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] < want[i] || got[i] > want[i]+externalReadsMinGap {
+			return false
+		}
+	}
+	return true
+}
+
+// Kills: a late read beside a backoff skip left unpaced (the skip counted as
+// a failure), and a paced source that holds a backed-off read past its window.
+// RawOpen answers in 20 s, ReadyAll fails at once and is then skipped by the
+// backoff (windows 60 s, 120 s, 240 s). Unpaced, RawOpen runs back to back,
+// 13 times in 240 s, and ReadyAll runs at +20, +80, +200 s, each the instant
+// its window ends. Paced, ReadyAll runs at the same times (the waits never
+// stack) and RawOpen is paced between them.
+func TestExternalReadsPacesALateReadBesideASkippedReadyAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTwoReadStore(20*time.Second, 0)
+		store.failReady = true
+		list, ready, lane := runTwoReadLane(t, store, 240*time.Second)
+		t.Logf("RawOpen calls %v; ReadyAll calls %v", list, ready)
+		if want := []time.Duration{20 * time.Second, 80 * time.Second, 200 * time.Second}; !withinMinGap(ready, want) {
+			t.Errorf("ReadyAll calls %v, want %v: pacing moved a backed-off read's next attempt", ready, want)
+		}
+		if want := []time.Duration{0, 20 * time.Second, 60 * time.Second, 80 * time.Second, 160 * time.Second, 180 * time.Second, 200 * time.Second}; !withinMinGap(list, want) {
+			t.Errorf("RawOpen calls %v, want %v: a late read beside a backoff skip was re-read back to back", list, want)
+		}
+		if _, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store); err != nil {
+			t.Errorf("RawOpen served: %v, want the leg's rows", err)
+		}
+	})
+}
+
+// Kills: a release that ignores where the skipped read runs in the source.
+// The reverse order: RawOpen fails at once and is skipped; ReadyAll answers
+// in 20 s. RawOpen's real calls stay where the backoff puts them unpaced
+// (+0, +60, +180 s); ReadyAll is paced between them.
+func TestExternalReadsPacesALateReadyAllBesideASkippedRawOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTwoReadStore(0, 20*time.Second)
+		store.failList = true
+		list, ready, _ := runTwoReadLane(t, store, 240*time.Second)
+		t.Logf("RawOpen calls %v; ReadyAll calls %v", list, ready)
+		if want := []time.Duration{0, 60 * time.Second, 180 * time.Second}; !withinMinGap(list, want) {
+			t.Errorf("RawOpen calls %v, want %v: pacing moved a backed-off read's next attempt", list, want)
+		}
+		if want := []time.Duration{0, 20 * time.Second, 60 * time.Second, 80 * time.Second, 160 * time.Second, 180 * time.Second, 200 * time.Second}; !withinMinGap(ready, want) {
+			t.Errorf("ReadyAll calls %v, want %v", ready, want)
+		}
+	})
+}
+
+// Kills: pacing judged on a read whose result the lane does not serve. A good
+// read is paced, then ReadyAll starts failing, and keepLastGood serves that
+// good result beside the skips until it goes stale. Pacing does not hold that
+// kept result past its freshness: the leg is stale for no longer than it is
+// unpaced.
+func TestExternalReadsPacingNeverHoldsAKeptResultPastItsFreshness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTwoReadStore(20*time.Second, 0)
+		cityPath := t.TempDir()
+		t.Cleanup(registerDemandLiveBackoff(context.Background(), cityPath, &demandLiveBackoff{logf: func(string, ...any) {}}))
+		lane := newPacedTestLane(externalReadsEnv{CityPath: cityPath, CityStore: store})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(20 * time.Second)
+		store.mu.Lock()
+		store.failReady = true
+		store.mu.Unlock()
+		var stale time.Duration
+		for time.Since(t0) < 10*time.Minute {
+			advanceBackstop(time.Second)
+			if _, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store); err != nil {
+				stale += time.Second
+			}
+		}
+		list, ready := store.calls(t0)
+		t.Logf("RawOpen calls %v; ReadyAll calls %v; stale %v", list, ready, stale)
+		// Unpaced, the leg goes stale once the kept result expires until the
+		// read in flight then ends: up to one read (20 s), plus the lane's 2 s
+		// minimum wake gap and this loop's 1 s sampling.
+		if bound := 20*time.Second + externalReadsMinGap + time.Second; stale > bound {
+			t.Errorf("the leg was stale for %v, want at most one read plus the wake gap (%v)", stale, bound)
+		}
+		if len(list) > 20 {
+			t.Errorf("%d RawOpen reads in 10 minutes: not paced beside the skips (back to back is about 26)", len(list))
+		}
 	})
 }
