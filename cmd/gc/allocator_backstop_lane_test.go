@@ -48,15 +48,16 @@ func newTestBackstopLane(env externalReadsEnv) (*externalReadsLane, *atomic.Int6
 }
 
 // awaitEveryRead makes a pass on a pinned clock wait for all of its reads,
-// however loaded the host is. The lane's source deadline is a real-time timer,
-// but collect judges a source's timeout on the lane's clock: a test that pins
-// that clock (at) never sees a read time out there, so a read the timer cuts off
-// is dropped from the recording instead of recorded as a timeout, and the test
-// reads a missing or stale leg. A deadline no test outlives removes the race.
-// Tests that exercise the deadline itself run in a synctest bubble and do not
-// call this.
+// however loaded the host is. Source and gate deadlines use real time, but
+// collect compares source completion against the lane's clock: a test that
+// pins that clock (at) never sees a source read time out there, so a read the
+// timer cuts off is dropped from the recording. A gate timeout instead leaves
+// rows ungated. Lifting both deadlines keeps those tests from observing either
+// failure. Tests that exercise either deadline itself run in a synctest bubble
+// and do not call this.
 func awaitEveryRead(lane *externalReadsLane) *externalReadsLane {
 	lane.sourceDeadline = time.Hour
+	lane.gateDeadline = time.Hour
 	return lane
 }
 
