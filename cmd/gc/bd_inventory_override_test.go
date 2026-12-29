@@ -416,6 +416,33 @@ func TestBdOverrideDoesNotCoverAReinstalledBuild(t *testing.T) {
 	}
 }
 
+// TestBdOverrideRefusesABinaryThatChangesWhileChecked: the record binds the
+// digest of the walk's hash, so a binary whose bytes change after --sha256
+// was checked is refused and nothing is written.
+func TestBdOverrideRefusesABinaryThatChangesWhileChecked(t *testing.T) {
+	o := newOverrideCity(t, rc2(t), mutMergeReusesM, nil, "1.5.3")
+	sum := o.sum(t)
+	resolve := bdOverrideResolve
+	t.Cleanup(func() { bdOverrideResolve = resolve })
+	bdOverrideResolve = func(cityPath, bdPath string, opts bdTrustOpts) (bdTrustVerdict, error) {
+		if err := os.WriteFile(bdPath, append(mustReadFile(t, bdPath), []byte("# changed\n")...), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bumpMtime(t, bdPath)
+		return resolve(cityPath, bdPath, opts)
+	}
+	out, err := o.run(t, bdOverrideRequest{})
+	if err == nil || !strings.Contains(err.Error(), "changed while gc checked it (sha256 "+sum+", then "+o.sum(t)+"); run again with its digest") {
+		t.Fatalf("override of a binary that changed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(bdOverridePath(o.city.city)); !os.IsNotExist(err) {
+		t.Fatalf("wrote %s: %v", bdOverridePath(o.city.city), err)
+	}
+	if strings.Contains(o.events(t), bdOverrideWrittenEvent) {
+		t.Fatalf("recorded an event:\n%s", o.events(t))
+	}
+}
+
 // TestBdOverrideIsNeverReusedForACopy: the same bytes at another path are
 // walked and refused, never admitted on the override.
 func TestBdOverrideIsNeverReusedForACopy(t *testing.T) {

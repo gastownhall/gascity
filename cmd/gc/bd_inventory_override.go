@@ -267,6 +267,10 @@ type bdOverridePlan struct {
 	reasons    []string
 }
 
+// bdOverrideResolve is resolveBdInventory, for planBdOverride; a test
+// replaces it to change the binary between gc's two hashes of it.
+var bdOverrideResolve = resolveBdInventory
+
 // planBdOverride judges the scope's bd for an override: sum must be the
 // full sha256 of the binary gc resolves for the scope, which is walked for
 // real and in full; only a refusal an override may admit is planned. An
@@ -287,9 +291,14 @@ func planBdOverride(cityPath string, target execStoreTarget, sum string) (bdOver
 	if sum != actual {
 		return bdOverridePlan{}, fmt.Errorf("--sha256 %s is not the digest of %s, the bd gc runs for %s (sha256 %s); an override names one exact build", sum, id.Path, target.ScopeRoot, actual)
 	}
-	v, err := resolveBdInventory(cityPath, bdPath, bdTrustOpts{forceWalk: true, fullWalk: true})
+	v, err := bdOverrideResolve(cityPath, bdPath, bdTrustOpts{forceWalk: true, fullWalk: true})
 	if err != nil {
 		return bdOverridePlan{}, fmt.Errorf("checking %s: %w", id.Path, err)
+	}
+	if v.SHA256 != sum {
+		// The walk hashed the file again; the record binds that digest, so
+		// it must be the one checked above.
+		return bdOverridePlan{}, fmt.Errorf("%s changed while gc checked it (sha256 %s, then %s); run again with its digest", id.Path, sum, v.SHA256)
 	}
 	label := bdBinaryLabel(v.Version, id.Path, v.SHA256)
 	if adm, ok := bdAdmissionFromVerdict(v); ok {
