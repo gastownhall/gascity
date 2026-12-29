@@ -1981,6 +1981,7 @@ func collectAssignedWorkBeadsWithStores(
 		// A refused city has told this scan nothing, and an empty assigned-work
 		// snapshot presented as complete is the drain-a-live-holder shape. Report
 		// it partial so every consumer retains rather than reaps.
+		cache.markReleaseInputsPartial()
 		return nil, nil, nil, nil, true
 	}
 
@@ -2109,6 +2110,9 @@ func collectAssignedWorkBeadsWithStores(
 		}
 		logAssignedWorkErrs(r.errs)
 		partial = partial || len(r.errs) > 0
+	}
+	if partial {
+		cache.markReleaseInputsPartial()
 	}
 	// Skip the Ready handoff probe only for assignees that already have a
 	// GENUINELY-ready captured bead in that store (in-progress, molecule root,
@@ -3369,6 +3373,28 @@ type readyDemandCache struct {
 	// answers: every controller and gc start pass leads with the sessions
 	// store already.
 	sessions beads.SessionStore
+	// releaseInputsFailed is set by an assigned-work collection that read
+	// through this cache when a read other than its Ready handoff probes
+	// failed (releaseInputsPartial).
+	releaseInputsFailed atomic.Bool
+}
+
+// releaseInputsPartial reports whether the assigned-work collection that read
+// through c (collectAssignedWorkBeadsWithStores) was partial outside its Ready
+// handoff pass: its leg set was refused, or on some leg the cached
+// in_progress List, the live open List or the cached open List failed in any
+// way (partial, skipped by the backoff, or a panic). Those three reads hold
+// every row orphan release can act on (open or in_progress, routed): the
+// Ready pass only adds rows they already hold, or rows with no route. A nil
+// cache reports false.
+func (c *readyDemandCache) releaseInputsPartial() bool {
+	return c != nil && c.releaseInputsFailed.Load()
+}
+
+func (c *readyDemandCache) markReleaseInputsPartial() {
+	if c != nil {
+		c.releaseInputsFailed.Store(true)
+	}
 }
 
 // withSessionsStore names the session-class store the closed named-session

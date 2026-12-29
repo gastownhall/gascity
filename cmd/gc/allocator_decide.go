@@ -105,6 +105,10 @@ type demandView struct {
 	AssignedStoreRefs []string
 	ReadyAssigned     map[storeScopedBeadKey]bool
 	StorePartial      bool
+	// ReleaseInputsPartial is whether StorePartial came from a read other
+	// than the collection's Ready handoff pass (releaseInputsPartial): with
+	// StorePartial set and this clear, only the Ready probes failed.
+	ReleaseInputsPartial bool
 	// Collected is the rest of the demand pass's collection. The pass fills
 	// its custom counts from ScaleCheck and projects its routed rows.
 	Collected collectedDemand
