@@ -1965,13 +1965,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller logs a warning: no new pool sessions start for templates whose
   demand comes from that store, and, across the city, work held by exited
   sessions is not released and demand repairs are skipped; `gc doctor --check
-  v2-demand-migrations --fix` applies the migration repairs meanwhile. The
-  warning repeats at most every 15 minutes while the read keeps failing, and
-  one line says when it succeeds again. The new `gc doctor` check
-  `v2-demand-ready` reports the same state, with the count and how long it has
-  lasted, from the running controller over its socket; it opens no store, and
-  reports the state unknown when no controller answers. What the controller
-  reads and does is unchanged.
+  v2-demand-migrations --check-timeout 15m --fix` applies the migration
+  repairs meanwhile. The warning repeats at most every 15 minutes while the
+  read keeps failing, and one line says when it succeeds again. The new
+  `gc doctor` check `v2-demand-ready` reports the same state, with the count
+  and how long it has lasted, from the running controller over its socket; it
+  opens no store, and reports the state unknown when no controller answers.
+  What the controller reads and does is unchanged.
 
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the

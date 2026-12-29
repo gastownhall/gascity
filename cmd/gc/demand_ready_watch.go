@@ -248,8 +248,10 @@ func demandReadyConsequences(subject string) string {
 }
 
 // demandReadyRepairsHint names the doctor fix for the repairs the controller
-// skips meanwhile.
-const demandReadyRepairsHint = "run `gc doctor --check v2-demand-migrations --fix` to apply the migration repairs meanwhile"
+// skips meanwhile. That check reads the city's work legs live, as the
+// demand pass does, so on a store slow enough to fail this read it runs past
+// doctor's default 60 s per-check timeout: the command raises it.
+const demandReadyRepairsHint = "run `gc doctor --check v2-demand-migrations --check-timeout 15m --fix` to apply the migration repairs meanwhile"
 
 // demandReadyWarningLine is run's warning, and its reminder, at now.
 func demandReadyWarningLine(store string, run *demandReadyRun, now time.Time) string {

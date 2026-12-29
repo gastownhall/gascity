@@ -101,7 +101,7 @@ func TestDemandReadyWatchLines(t *testing.T) {
 	want := "demand: the live Ready read of store store-a has failed 3 consecutive times over 2m0s (since 2026-12-27T12:00:00Z). " +
 		"While it keeps failing, new pool sessions are not started for templates whose demand comes from that store, " +
 		"and, across the city, work held by exited sessions is not released and demand repairs are skipped; " +
-		"run `gc doctor --check v2-demand-migrations --fix` to apply the migration repairs meanwhile, " +
+		"run `gc doctor --check v2-demand-migrations --check-timeout 15m --fix` to apply the migration repairs meanwhile, " +
 		"and `gc doctor --check v2-demand-ready` to see this state. Last failure: " + errReadyWatchDown.Error()
 	if got := h.fail("store-a", 2*time.Minute); !slices.Equal(got, []string{want}) {
 		t.Fatalf("the third failure logged\n%q\nwant\n%q", got, want)

@@ -190,12 +190,12 @@ counted until a success and not reset by the backoff, it logs a warning that
 names what the failure stops: no fresh pool session for the templates whose
 demand reads the store, and, across the city, no release of work held by
 exited sessions and no demand repairs. The warning points to
-`gc doctor --check v2-demand-migrations --fix` for the repairs. It repeats at
-most every 15 minutes while the read keeps failing, and one line says when the
-read succeeds again or the store is no longer read. The `v2-demand-ready`
-doctor check reports the same state from the controller over its socket
-(`demand-ready`); a controller that does not answer leaves it unknown. The
-watch changes no read.
+`gc doctor --check v2-demand-migrations --check-timeout 15m --fix` for the
+repairs. It repeats at most every 15 minutes while the read keeps failing,
+and one line says when the read succeeds again or the store is no longer
+read. The `v2-demand-ready` doctor check reports the same state from the
+controller over its socket (`demand-ready`); a controller that does not
+answer leaves it unknown. The watch changes no read.
 
 `gc doctor` has a `daemon-session-reconciler` check:
 

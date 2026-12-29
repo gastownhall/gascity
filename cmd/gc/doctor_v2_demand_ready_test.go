@@ -69,7 +69,7 @@ func TestV2DemandReadyDoctorCheck(t *testing.T) {
 				"store store-b: 1 consecutive failure(s) over 1m0s, the last 1m0s ago (below the 3 that raise the warning)",
 				"orphan release and stranded-claim detection are skipped and the work ladder holds its fresh restarts",
 			},
-			wantHint: []string{"run `gc doctor --check v2-demand-migrations --fix` to apply the migration repairs meanwhile", "`gc doctor --check v2-demand-ready --verbose`"},
+			wantHint: []string{"run `gc doctor --check v2-demand-migrations --check-timeout 15m --fix` to apply the migration repairs meanwhile", "`gc doctor --check v2-demand-ready --verbose`"},
 		},
 		{
 			name: "two stores keep failing", st: watched(run("store-a", 3, 11*time.Minute), run("store-b", 4, 20*time.Minute)),
