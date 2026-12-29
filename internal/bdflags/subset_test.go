@@ -209,11 +209,12 @@ func TestSubsetCandidateIsTheScopeGate(t *testing.T) {
 		version, want string
 		reason        SubsetGateReason
 	}{
-		{"1.5.0-rc.2", "bd-1.5.0", ""},
-		{"v1.5.0-rc.2", "bd-1.5.0", ""},
+		{"1.5.0-rc.3", "bd-1.5.0", ""},
+		{"v1.5.0-rc.3", "bd-1.5.0", ""},
 		{"1.5.0-rc.10", "bd-1.5.0", ""},
 		{"1.5.0", "bd-1.5.0", ""},
 		{"1.5.7+build.3", "bd-1.5.0", ""},
+		{"1.5.0-rc.2", "", SubsetGateBelowPin},
 		{"1.5.0-rc.1", "", SubsetGateBelowPin},
 		{"1.5.0-beta", "", SubsetGateBelowPin},
 		{"1.4.2", "bd-1.4.2", ""},

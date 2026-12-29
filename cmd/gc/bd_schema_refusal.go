@@ -342,7 +342,7 @@ func (r *bdSchemaRefusal) notice(city bdSchemaCity, scope bdSchemaScope, bdPath 
 	if !r.observed.IsZero() {
 		when = " at " + r.observed.Format(time.RFC3339)
 	}
-	line := bdSchemaRefusalLine(city, bdSchemaGap{scope: scope}, bdPath, r.kind) + " The pinned bd reported" + when + ": "
+	line := bdSchemaRefusalLine(city, bdSchemaGap{scope: scope}, bdPath, r.kind, r.text) + " The pinned bd reported" + when + ": "
 	if !strings.Contains(r.text, "\n") {
 		return line + r.text
 	}
@@ -353,8 +353,10 @@ func (r *bdSchemaRefusal) notice(city bdSchemaCity, scope bdSchemaScope, bdPath 
 // bdSchemaRefusalLine is gc's line for a scope whose database bd flagged:
 // which scope and directory, and what to do for the kind of message, in the
 // steps the scope's topology takes (migrateInstruction). A stop gets no
-// migrate command, and a server-owned schema no client step.
-func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind bdSchemaRefusalKind) string {
+// migrate command, and a server-owned schema no client step. bdText is bd's
+// message the line accompanies ("" when there is none); an adopt stop's line
+// depends on the remedy it names (bdRecommendsBootstrap).
+func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind bdSchemaRefusalKind, bdText string) string {
 	scope := gap.scope
 	head := fmt.Sprintf("bd schema: %s database (scope directory %s)", scope.label, shellQuotePOSIXPath(scope.root))
 	switch {
@@ -362,11 +364,20 @@ func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind
 		return head + " is behind the pinned bd's schema, and its server owns that schema: bd never migrates it, so there is no client-side step. The server's operator upgrades the database (`bts migrate` for a team server)."
 	case kind == bdRefusalStop:
 		return head + ": the pinned bd stopped before migrating it (adopt, pull first, or forked schema). Follow the stop bd printed; do not migrate or force a migration here."
-	case kind == bdRefusalAdopt:
+	case kind == bdRefusalAdopt && !bdRecommendsBootstrap(bdText):
 		// The remote already holds another clone's migration. From beads
-		// 1.5.0 (#8987) `bd dolt pull` adopts it. bd's adopt body still names
+		// 1.5.0-rc.3 (beads#9033, the backport of #9025) bd's adopt body names
+		// the pull that adopts it, which is not always this bd's: bd decides
+		// that from what it found. gc defers to that pull, and to where bd
+		// says to run it (a proxied body names the server host itself),
+		// without restating bd's condition.
+		return head + ": the pinned bd stopped before migrating it, because another clone already migrated and pushed this database's remote. Do not migrate or force a migration here: adopt it with the pull bd's message names, run where bd's message says."
+	case kind == bdRefusalAdopt:
+		// The adopt body of a bd before 1.5.0-rc.3 (the 1.4.x pins, and a
+		// 1.5.0-rc.2, whose command tree matches the pinned rc.3's) suggests
 		// `bd bootstrap`, a re-clone that fails on the shared server every gc
-		// scope is on, so gc names the pull instead.
+		// scope is on, so gc names the pull instead: from beads 1.5.0 (#8987)
+		// `bd dolt pull` adopts the migration.
 		where := ""
 		if scope.proxied {
 			where = " on the server host, from a workspace with direct access to the database (the proxied workspace refuses the pull)"
@@ -423,7 +434,8 @@ func bdSchemaScopeForRoot(cityPath, scopeRoot string, cfg *config.City) bdSchema
 // bdSchemaRefusalRemediation is the remediation line for a failure carrying
 // bd's schema message of kind for the scope at scopeRoot, resolved from the
 // city's config and the scope's own files. gc never runs the command it names.
-func bdSchemaRefusalRemediation(cityPath, scopeRoot string, kind bdSchemaRefusalKind) string {
+// bdText is the failure's text, which carries bd's message.
+func bdSchemaRefusalRemediation(cityPath, scopeRoot string, kind bdSchemaRefusalKind, bdText string) string {
 	cfg := bdSchemaRefusalCityConfig(cityPath)
 	gap := bdSchemaGap{scope: bdSchemaScopeForRoot(cityPath, scopeRoot, cfg)}
 	if target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, cityPath, scopeRoot); err == nil {
@@ -432,7 +444,24 @@ func bdSchemaRefusalRemediation(cityPath, scopeRoot string, kind bdSchemaRefusal
 		gap.port = strings.TrimSpace(target.Port)
 		gap.socket = strings.TrimSpace(target.Socket)
 	}
-	return bdSchemaRefusalLine(newBdSchemaCity(cityPath, cfg), gap, liveBdSchemaDeps.binary(cityPath, scopeRoot), kind)
+	return bdSchemaRefusalLine(newBdSchemaCity(cityPath, cfg), gap, liveBdSchemaDeps.binary(cityPath, scopeRoot), kind, bdText)
+}
+
+// bdRecommendsBootstrap reports whether bd's message suggests `bd bootstrap`
+// as the command to run, as the adopt stops of bd builds before 1.5.0-rc.3
+// do: in the text body, a line that is exactly that command, indented under
+// bd's guidance; in the --json block, a `remote_migrate_gate.options`
+// commands element that is exactly that command. A line that only mentions
+// bootstrap (rc.3's agent directive says "`bd bootstrap` never replaces an
+// existing database") is not a suggestion.
+func bdRecommendsBootstrap(bdText string) bool {
+	for _, line := range strings.Split(bdText, "\n") {
+		switch strings.TrimSpace(line) {
+		case "bd bootstrap", `"bd bootstrap"`, `"bd bootstrap",`:
+			return true
+		}
+	}
+	return false
 }
 
 // bdSchemaRefusalError is a failure whose text carries bd's schema message,
@@ -480,7 +509,7 @@ func withBdSchemaRefusalRemediation(cityPath, scopeRoot string, err error) error
 	scope := bdSchemaScopeForRoot(cityPath, scopeRoot, cfg)
 	return &bdSchemaRefusalError{
 		err:         err,
-		remediation: bdSchemaRefusalRemediation(cityPath, scopeRoot, kind),
+		remediation: bdSchemaRefusalRemediation(cityPath, scopeRoot, kind, err.Error()),
 		kind:        kind,
 		serverOwned: kind == bdRefusalServerOwned || scope.teamServer,
 	}

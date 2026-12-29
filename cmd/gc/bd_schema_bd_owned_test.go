@@ -322,15 +322,17 @@ func TestBdQuoteDropsOnlyConsentRecommendations(t *testing.T) {
 	}
 }
 
-// TestBdStopPullRouteOnlyForAnAlreadyMigratedRemote pins that gc adds the
-// upgrade guide's pull route only where the remote already holds the
+// TestBdStopAdoptLineOnlyForAnAlreadyMigratedRemote pins that gc's adopt
+// line (here, for the linked library's bodies, which name the pull that
+// adopts: the deferral to it) goes only where the remote already holds the
 // migration (adopt, lossless adopt), never to a forked schema, where bd's
-// body says a pull can no longer merge.
-func TestBdStopPullRouteOnlyForAnAlreadyMigratedRemote(t *testing.T) {
+// body says a pull can no longer merge; that gets neither gc's pull route nor
+// the deferral.
+func TestBdStopAdoptLineOnlyForAnAlreadyMigratedRemote(t *testing.T) {
 	scope := bdSchemaScope{label: "city", root: "/city"}
 	for _, tc := range []struct {
 		decision string
-		route    bool
+		adopt    bool
 	}{
 		{"adopt", true},
 		{"adopt-ff", true},
@@ -347,8 +349,11 @@ func TestBdStopPullRouteOnlyForAnAlreadyMigratedRemote(t *testing.T) {
 			if !found {
 				t.Fatalf("notice does not quote bd:\n%s", line)
 			}
-			if got := strings.Contains(gcLine, "take that migration with `bd dolt pull`"); got != tc.route {
-				t.Fatalf("pull route = %v, want %v:\n%s", got, tc.route, gcLine)
+			if got := strings.Contains(gcLine, bdAdoptDeferral); got != tc.adopt {
+				t.Fatalf("adopt deferral = %v, want %v:\n%s", got, tc.adopt, gcLine)
+			}
+			if strings.Contains(gcLine, bdAdoptPullRoute) {
+				t.Fatalf("gc's own pull route on a body that names no `bd bootstrap`:\n%s", gcLine)
 			}
 			if strings.Contains(gcLine, "migrate schema") {
 				t.Fatalf("a stop got a migrate command:\n%s", gcLine)

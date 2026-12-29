@@ -26,7 +26,7 @@ exchanges (see [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 | Need | Why |
 |---|---|
 | `gc` 1.6.0 or newer | Its in-process bead store reads the credentials-file `method` sections. |
-| `bd` 1.5.0 or newer (1.5.0-rc.2 until 1.5.0 ships) for every `bd` the city runs, including copies elsewhere on your `PATH` (`which -a bd`) | An older `bd` reads only `password` from a section and sends no credential. Upgrade `beads` and `gascity` together. |
+| `bd` 1.5.0 or newer (1.5.0-rc.3 until 1.5.0 ships) for every `bd` the city runs, including copies elsewhere on your `PATH` (`which -a bd`) | An older `bd` reads only `password` from a section and sends no credential. Upgrade `beads` and `gascity` together. |
 | A Beads Cloud API key, and its key id | The key id is shown next to the key in the Beads Cloud console. |
 
 The city's workspace must already be connected to Beads Cloud with

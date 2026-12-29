@@ -46,7 +46,7 @@ func bdFlagGuardCities(t *testing.T) []bdFlagGuardCity {
 
 // TestGcBdFlagGuardsReadFlagsBeforeTheVerb: bd's command parses its flags
 // wherever they are written, before the verb too, and on real bd (1.4.0,
-// 1.4.2, 1.5.0-rc.2) each pre-verb spelling below sets the flag. gc bd's
+// 1.4.2, 1.5.0-rc.3) each pre-verb spelling below sets the flag. gc bd's
 // assignee-shape, rig-qualified metadata and dropped-pair guards read such
 // an argv as they read the same flag after the verb: the same refusal, before
 // bd runs, on every city type, with an inventory and without one.
@@ -149,7 +149,7 @@ func TestGcBdFlagGuardsForwardWhatTheyAccept(t *testing.T) {
 }
 
 // TestGcBdWriteGuardReadsAShorthandClusterAsBdDoes: pflag reads -reason as
-// -r with the value "eason", so on real bd (1.4.0, 1.4.2, 1.5.0-rc.2)
+// -r with the value "eason", so on real bd (1.4.0, 1.4.2, 1.5.0-rc.3)
 // `close A -reason B` and `done A -reason B` close A and B. The write guard
 // reads B as a bead, exactly as in `close A B --reason eason`.
 func TestGcBdWriteGuardReadsAShorthandClusterAsBdDoes(t *testing.T) {
