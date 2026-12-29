@@ -3,11 +3,15 @@
 package main
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // bdFlagGuardCity is one city type and inventory the flag guard cases run on.
@@ -185,6 +189,73 @@ func TestGcBdForwardsAHelpClusterWithAnInventory(t *testing.T) {
 			// split city's class guard reads the ledger.
 			if got.code != 0 || !got.ran || slices.ContainsFunc(got.reads, func(r string) bool { return strings.HasPrefix(r, "show ") }) {
 				t.Errorf("gc bd -hq close dv7 = exit %d, ran %v, reads %q, stderr %q; want it forwarded with no write guard read", got.code, got.ran, got.reads, got.stderr)
+			}
+		})
+	}
+}
+
+// TestGcBdCopiesAMetadataFileWrittenBeforeTheVerb: a --metadata @file written
+// before the verb is read once and handed to bd as the private copy, as it is
+// after the verb, so a pipe operand is not drained by the checks before bd
+// reads it.
+func TestGcBdCopiesAMetadataFileWrittenBeforeTheVerb(t *testing.T) {
+	for _, city := range bdFlagGuardCities(t) {
+		for _, argv := range [][]string{
+			{"update", "demo-abc", "--metadata", "@meta.json"},
+			{"--metadata", "@meta.json", "update", "demo-abc"},
+			{"--metadata=@meta.json", "update", "demo-abc"},
+		} {
+			t.Run(city.name+"/"+strings.Join(argv, " "), func(t *testing.T) {
+				c := newBdParityCity(t, city.opts)
+				pinBdGuardInventory(t, city.inv)
+				if err := os.WriteFile(filepath.Join(c.city, "meta.json"), []byte(`{"k":"v"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var stdout, stderr bytes.Buffer
+				code := doBd(argv, &stdout, &stderr)
+				log := readBdParityLog(t, c.scratch)
+				if code != 0 || strings.Contains(log, "@meta.json") || !strings.Contains(log, "--metadata") {
+					t.Errorf("gc bd %q = exit %d, stderr %q; bd log:\n%s\nwant bd handed the private copy, not @meta.json", argv, code, stderr.String(), log)
+				}
+			})
+		}
+	}
+}
+
+// TestGcBdFlagGuardsResolveTheInventoryOnlyForAWriteNotNamedFirst: on a
+// single-store city, a read, and a write that names its verb first, do not
+// resolve the inventory of the bd about to run; a write with a flag before the
+// verb does, and is refused as its post-verb spelling is.
+func TestGcBdFlagGuardsResolveTheInventoryOnlyForAWriteNotNamedFirst(t *testing.T) {
+	for _, tc := range []struct {
+		argv     []string
+		resolves bool
+	}{
+		{[]string{"list"}, false},
+		{[]string{"--json", "list"}, false},
+		{[]string{"show", "demo-abc"}, false},
+		{[]string{"ready"}, false},
+		{[]string{"update", "demo-abc", "--title", "t"}, false},
+		{[]string{"create", "--title", "t"}, false},
+		{[]string{"close", "demo-abc"}, false},
+		{[]string{"--assignee", "cairn/", "update", "demo-abc"}, true},
+	} {
+		t.Run(strings.Join(tc.argv, " "), func(t *testing.T) {
+			newBdParityCity(t, bdParityOpts{})
+			calls := 0
+			prev := bdSplitInventoryResolver
+			t.Cleanup(func() { bdSplitInventoryResolver = prev })
+			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+				calls++
+				return bdflags.InventoryByName("bd-1.5.0"), nil
+			}
+			var stdout, stderr bytes.Buffer
+			code := doBd(tc.argv, &stdout, &stderr)
+			if (calls > 0) != tc.resolves {
+				t.Errorf("gc bd %q resolved the inventory %d times (exit %d); want resolved %v", tc.argv, calls, code, tc.resolves)
+			}
+			if tc.resolves && code != 1 {
+				t.Errorf("gc bd %q = exit %d, stderr %q; want the assignee-shape refusal", tc.argv, code, stderr.String())
 			}
 		})
 	}

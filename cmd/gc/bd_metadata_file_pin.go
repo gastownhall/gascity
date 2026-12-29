@@ -74,11 +74,8 @@ func bdPinMetadataFiles(scopeRoot string, bdArgs []string) ([]string, func(), er
 // an argv with a flag no pinned build declares, whose token widths gc cannot
 // know.
 func bdMetadataFileValueTokens(bdArgs []string) []int {
-	verb, _ := bdflags.SplitGlobalFlags(bdArgs)
-	if verb == "new" {
-		verb = "create"
-	}
-	if verb != "create" && verb != "update" {
+	verb := bdMetadataFileVerb(bdArgs)
+	if verb == "" {
 		return nil
 	}
 	specs := append(bdflags.CommandFlagSpecs(verb), bdflags.GlobalFlagSpecs()...)
@@ -109,4 +106,29 @@ func bdMetadataFileValueTokens(bdArgs []string) []int {
 		}
 	}
 	return at
+}
+
+// bdMetadataFileVerb returns the create or update bdArgs runs, or "": the verb
+// after the known global flags (SplitGlobalFlags), or the one cobra's lookup
+// rule finds, a flag gc does not know read both ways (bdCobraVerbIndex). bd's
+// command parses a --metadata written before the verb as well as after it, so
+// such a value is read once and copied too.
+func bdMetadataFileVerb(bdArgs []string) string {
+	split, _ := bdflags.SplitGlobalFlags(bdArgs)
+	candidates := []string{split}
+	flags := bdRootFlagsOf(nil)
+	for _, unknownTakesNone := range []bool{false, true} {
+		if i := bdCobraVerbIndex(bdArgs, flags, unknownTakesNone); i >= 0 {
+			candidates = append(candidates, bdArgs[i])
+		}
+	}
+	for _, verb := range candidates {
+		if verb == "new" {
+			verb = "create"
+		}
+		if verb == "create" || verb == "update" {
+			return verb
+		}
+	}
+	return ""
 }

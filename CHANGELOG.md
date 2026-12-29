@@ -1842,7 +1842,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now read those values in either position, and refuse the pre-verb spelling
   exactly as the post-verb one. With the pinned inventory of the bd about to
   run, its resolution of the argv decides; without one, a flag gc does not
-  know is read both ways. The write guard and the close gate also read a
+  know is read both ways. A `--metadata @file` written before the verb is
+  read once and handed to bd as a copy, as one written after it is. The
+  write guard and the close gate also read a
   single-dash token of several letters as bd does, as shorthand letters:
   `close <a> -reason <b>` sets the reason to `eason` and closes both, and the
   write guard reads both.

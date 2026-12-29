@@ -31,6 +31,16 @@ var bdFlagGuardFlags = []string{"--assignee", "--set-metadata", "--metadata"}
 // A guard refuses when it refuses any of them.
 func bdFlagGuardReadings(bdArgs []string, inventory func() (*bdflags.Inventory, error)) [][]string {
 	readings := [][]string{bdArgs}
+	fallbacks := bdGuardFallbackReadings(bdArgs, bdFlagGuardVerbs)
+	if len(fallbacks) == 0 || (len(bdArgs) > 0 && bdFlagGuardVerbFirst(bdArgs[0])) {
+		// gc's reading finds no create or update, either way a flag gc does
+		// not know is read, and every pinned build's lookup places the verb
+		// as gc's tables do; or argv names the verb first, so every flag of
+		// the command comes after it, where each guard reads it. Either way
+		// the argv as written is all there is to read, and the inventory is
+		// not resolved.
+		return readings
+	}
 	if inventory != nil {
 		if inv, err := inventory(); err == nil && inv != nil {
 			if res, err := inv.Resolve(bdArgs); err == nil {
@@ -41,7 +51,13 @@ func bdFlagGuardReadings(bdArgs []string, inventory func() (*bdflags.Inventory, 
 			}
 		}
 	}
-	return append(readings, bdGuardFallbackReadings(bdArgs, bdFlagGuardVerbs)...)
+	return append(readings, fallbacks...)
+}
+
+// bdFlagGuardVerbFirst reports whether an argv's first word is a command the
+// flag guards judge (create, its alias new, or update).
+func bdFlagGuardVerbFirst(word string) bool {
+	return word == "new" || bdFlagGuardVerbs[word]
 }
 
 // bdFlagGuardResolvedArgv is an inventory's resolution of an argv as the flag

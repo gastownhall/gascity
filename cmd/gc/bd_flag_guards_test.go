@@ -217,3 +217,25 @@ func TestBdGuardAliasUnionPrefersAGuardedTarget(t *testing.T) {
 		t.Errorf("single pin: zz = %q, want list", got)
 	}
 }
+
+// TestBdMetadataFileValueTokensReadsAValueBeforeTheVerb: bd's command parses a
+// --metadata written before the verb as well as after it, so its @file value
+// is the token the pin copies, in every spelling.
+func TestBdMetadataFileValueTokensReadsAValueBeforeTheVerb(t *testing.T) {
+	for _, tc := range []struct {
+		argv []string
+		want []int
+	}{
+		{[]string{"update", "gc-1", "--metadata", "@m.json"}, []int{3}},
+		{[]string{"--metadata", "@m.json", "update", "gc-1"}, []int{1}},
+		{[]string{"--metadata=@m.json", "update", "gc-1"}, []int{0}},
+		{[]string{"-q", "--metadata", "@m.json", "update", "gc-1"}, []int{2}},
+		{[]string{"--metadata", "@m.json", "new", "t"}, []int{1}},
+		{[]string{"--metadata", "@m.json", "show", "gc-1"}, nil},
+		{[]string{"update", "gc-1", "--", "--metadata", "@m.json"}, nil},
+	} {
+		if got := bdMetadataFileValueTokens(tc.argv); !slices.Equal(got, tc.want) {
+			t.Errorf("bdMetadataFileValueTokens(%q) = %v, want %v", tc.argv, got, tc.want)
+		}
+	}
+}
