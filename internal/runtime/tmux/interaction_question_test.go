@@ -182,6 +182,9 @@ const unrecognizedDialogPane = `────────────────
 //   - question-*-2.1.357-{20,28,34,44}x24.txt: live 2.1.357 captures at those
 //     widths, narrow enough to wrap or cut short the footer, taken for
 //     ga-7ggsiu0r.
+//   - question-multiselect-*-clipped-2.1.357-*.txt: live 2.1.357 captures of a
+//     multi-select page taller than the pane, with Submit or the free-text row
+//     focused. The rule that opens the page is cut off.
 func TestParseQuestionDialog_Fixtures(t *testing.T) {
 	cases := []struct {
 		fixture string
@@ -1441,8 +1444,10 @@ Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questi
 // A page an option's key does not answer offers no options, and Respond
 // refuses a select on it before any key, whatever the select names: on a
 // multi-select page (the live 2.1.314 pair) the key ticks the option in
-// place, and on a page whose options show previews it only moves the focus.
-// Typing there would change the page and report an answer it never took.
+// place, on a page whose options show previews it only moves the focus, and
+// with the free-text row focused it is typed into the field. A multi-select
+// page taller than the pane loses its rule and title, and counts too. Typing
+// there would change the page and report an answer it never took.
 func TestRespondRefusesQuestionPagesAKeyDoesNotAnswer(t *testing.T) {
 	withFastRespondVerify(t, 20*time.Millisecond)
 	for name, pane := range map[string]string{
@@ -1452,6 +1457,11 @@ func TestRespondRefusesQuestionPagesAKeyDoesNotAnswer(t *testing.T) {
 		"multi-select, 2.1.357":         strings.Join(readQuestionFixture(t, "question-multiselect-2.1.357.txt"), "\n"),
 		"part of the page cut off":      strings.Join(readQuestionFixture(t, "question-clipped-2.1.357.txt"), "\n"),
 		"a dialog gc has no reader for": unrecognizedDialogPane,
+		"free-text row focused":         strings.Join(readQuestionFixture(t, "question-other-focused-2.1.357.txt"), "\n"),
+		"free-text row, wrapped footer": strings.Join(readQuestionFixture(t, "question-other-focused-2.1.357-44x24.txt"), "\n"),
+		"tall multi-select, on Submit":  strings.Join(readQuestionFixture(t, "question-multiselect-submit-clipped-2.1.357-80x20.txt"), "\n"),
+		"tall multi-select, scrolled":   strings.Join(readQuestionFixture(t, "question-multiselect-submit-clipped-2.1.357-28x16.txt"), "\n"),
+		"tall multi-select, free text":  strings.Join(readQuestionFixture(t, "question-multiselect-other-clipped-2.1.357-34x14.txt"), "\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			tm0, _ := questionTmux(pane)

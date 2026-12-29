@@ -275,6 +275,18 @@ func TestParseUnrecognizedDialog_LeavesWrappedConfirmFooter(t *testing.T) {
 	}
 }
 
+// A numbered task list in the history is not a dialog's checklist: a dialog
+// opens with a rule, so a confirm dialog below such a list is still left to
+// gc's own dismissers.
+func TestParseUnrecognizedDialog_LeavesConfirmDialogUnderATaskList(t *testing.T) {
+	pane := "\u25cf Plan:\n  1. [x] write the test\n  2. [ ] make it pass\n\n" +
+		strings.Repeat("\u2500", 40) + "\n  Resume from summary?\n\n" +
+		"  \u276f 1. Yes\n    2. No\n\n  enter to confirm \u00b7 esc to cancel\n"
+	if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got != nil {
+		t.Errorf("parseUnrecognizedDialog = %+v, want nil", got)
+	}
+}
+
 // A permission prompt does not turn idle on its own, so the wait-idle Nudge
 // refuses it before the idle wait rather than after it: the queued-nudge
 // dispatcher must not stall for the whole idle timeout on every pass over a
