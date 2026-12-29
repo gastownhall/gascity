@@ -1500,3 +1500,45 @@ func TestBdOverrideReadsHelpAsBdDoes(t *testing.T) {
 		t.Errorf("the guards' inventory for a run hiding --force: %v, %v", got, err)
 	}
 }
+
+// TestBdPinnedBlockFlagsFollowsCobrasHelpBlocks: a command's "local" block
+// is its own local and persistent flags (cobra's "Flags:"), its "inherited"
+// block its ancestors' persistent flags ("Global Flags:"); together they
+// are every pinned flag of the command, each in one block.
+func TestBdPinnedBlockFlagsFollowsCobrasHelpBlocks(t *testing.T) {
+	inv := rc2(t)
+	root := inv.Command("")
+	if root == nil || len(root.Persistent) == 0 {
+		t.Fatal("the pinned root has no persistent flags")
+	}
+	persistent := "--" + root.Persistent[0].Name
+	if got := bdPinnedBlockFlags(inv, "", "local"); !slices.Contains(got, persistent) {
+		t.Errorf("the root's local block %q lacks its own persistent %s", got, persistent)
+	}
+	if got := bdPinnedBlockFlags(inv, "", "inherited"); len(got) != 0 {
+		t.Errorf("the root inherits %q", got)
+	}
+	// bdp has persistent flags of its own (no forwarded path does but the
+	// root): they are in its local block, the root's in its inherited one.
+	if c := inv.Command("bdp"); c == nil || len(c.Persistent) == 0 {
+		t.Fatal("the pinned bdp has no persistent flags")
+	} else if got := bdPinnedBlockFlags(inv, "bdp", "local"); !slices.Contains(got, "--"+c.Persistent[0].Name) {
+		t.Errorf("bdp's local block %q lacks its own persistent --%s", got, c.Persistent[0].Name)
+	}
+	for _, path := range []string{"", "close", "comments add", "mol wisp list", "bdp", "bdp get"} {
+		local, inherited := bdPinnedBlockFlags(inv, path, "local"), bdPinnedBlockFlags(inv, path, "inherited")
+		var want []string
+		for _, f := range inv.Flags(path) {
+			want = append(want, "--"+f.Name)
+		}
+		got := append(append([]string(nil), local...), inherited...)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: local %q + inherited %q; want each of %q once", path, local, inherited, want)
+		}
+		if path != "" && !slices.Contains(inherited, persistent) {
+			t.Errorf("%q: the root's persistent %s is not inherited: %q", path, persistent, inherited)
+		}
+	}
+}

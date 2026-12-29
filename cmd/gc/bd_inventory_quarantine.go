@@ -261,15 +261,16 @@ func bdPathParent(p string) string {
 }
 
 // bdPinnedBlockFlags is every pinned flag (hidden ones included) of path's
-// block: "local" is its own flags, "inherited" the ones it inherits. Each is
-// "--name".
+// block, as cobra renders help: "local" (its "Flags:") is its own local and
+// persistent flags, "inherited" ("Global Flags:") its ancestors' persistent
+// flags. Each is "--name".
 func bdPinnedBlockFlags(inv *bdflags.Inventory, path, block string) []string {
 	c := inv.Command(path)
 	if c == nil {
 		return nil
 	}
 	local := map[string]bool{}
-	for _, f := range c.Local {
+	for _, f := range append(append([]bdflags.InventoryFlag(nil), c.Local...), c.Persistent...) {
 		local[f.Name] = true
 	}
 	var out []string
