@@ -12,13 +12,10 @@ import (
 
 var errTestStoreTimeout = errors.New("store timed out")
 
-// TestAppendRigHookStoresExcludesSuspendedRig pins AC3 of the custom
-// scale_check fan-out work (ga-drb140): buildDesiredStateWithSessionBeads'
-// activeStores already excludes a suspended rig's store from scale_check
-// (build_desired_state.go), so the store set backing "gc hook" work_query
-// must exclude it too -- otherwise scale_check and work_query disagree on
-// which stores exist for the same city-scoped agent, and hook can route
-// work into a rig that scale_check will never fan out to (or vice versa).
+// TestAppendRigHookStoresExcludesSuspendedRig pins that the store set behind
+// "gc hook" work_query excludes a suspended rig, as the demand pass's active
+// stores do: otherwise a hook could claim work in a rig whose work never
+// raises demand.
 func TestAppendRigHookStoresExcludesSuspendedRig(t *testing.T) {
 	cityPath := t.TempDir()
 	cfg := &config.City{

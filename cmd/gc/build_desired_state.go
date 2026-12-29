@@ -212,12 +212,6 @@ type poolEvalWork struct {
 	poolDir   string
 	env       map[string]string
 	newDemand bool
-	// probes is non-nil only for a city-scoped agent with a custom
-	// scale_check: evaluatePendingPools sums sp.Check's count across every
-	// probe (city + non-suspended rigs) instead of running it once against
-	// poolDir. nil preserves the single-store evaluatePool/evaluatePoolNewDemand
-	// path unchanged (ga-drb140 AC1/AC4).
-	probes []poolStoreProbe
 }
 
 type defaultScaleCheckTarget struct {
@@ -401,44 +395,23 @@ func evaluatePendingPools(
 		wg.Add(1)
 		sp := pw.sp
 		probeEnv := pw.env
-		if len(pw.probes) == 0 {
-			// A fan-out pool prefixes each probe from that probe's own env in
-			// evaluatePoolFanOutSum; one prefix from this pool's env would
-			// re-point every rig probe at the city's Dolt endpoint.
-			sp.Check = prefixShellEnv(controllerQueryPrefixEnv(probeEnv), sp.Check)
-		}
+		sp.Check = prefixShellEnv(controllerQueryPrefixEnv(probeEnv), sp.Check)
 		template := cfg.Agents[pw.agentIdx].QualifiedName()
 		agentName := cfg.Agents[pw.agentIdx].Name
 		agentIndex := pw.agentIdx
 		newDemand := pw.newDemand
-		probes := pw.probes
-		go func(idx int, template, agentName string, agentIndex int, sp scaleParams, dir string, newDemand bool, probes []poolStoreProbe) {
+		go func(idx int, template, agentName string, agentIndex int, sp scaleParams, dir string, newDemand bool) {
 			defer wg.Done()
 			defer recoverLeg(&evalResults[idx].err, "scale_check "+template, stderr)
-			var started time.Time
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			started := time.Now()
 			var d int
 			var err error
-			if len(probes) > 0 {
-				// evaluatePoolFanOutSum shares this same sem, acquiring it
-				// itself once per probe. Acquiring it again here would nest an
-				// outer whole-item wait around per-probe acquires on the
-				// identical channel, which can deadlock once sem is saturated
-				// (ga-drb140 AC1).
-				started = time.Now()
-				var errs []error
-				d, errs = evaluatePoolFanOutSum(agentName, sp, probes, runner, sem, newDemand, stderr)
-				err = errors.Join(errs...)
+			if newDemand {
+				d, err = evaluatePoolNewDemand(agentName, sp, dir, probeEnv, runner)
 			} else {
-				sem <- struct{}{}
-				func() {
-					defer func() { <-sem }()
-					started = time.Now()
-					if newDemand {
-						d, err = evaluatePoolNewDemand(agentName, sp, dir, probeEnv, runner)
-					} else {
-						d, err = evaluatePool(agentName, sp, dir, probeEnv, runner)
-					}
-				}()
+				d, err = evaluatePool(agentName, sp, dir, probeEnv, runner)
 			}
 			evalResults[idx] = poolEvalResult{desired: d, err: err}
 			if trace != nil {
@@ -456,7 +429,7 @@ func evaluatePendingPools(
 					"agent_index":    agentIndex,
 				})
 			}
-		}(j, template, agentName, agentIndex, sp, pw.poolDir, newDemand, probes)
+		}(j, template, agentName, agentIndex, sp, pw.poolDir, newDemand)
 	}
 	wg.Wait()
 
@@ -1575,8 +1548,7 @@ func buildDemandTargets(
 					coldWakeTemplates[template] = true
 				}
 			}
-			probes := customScaleCheckFanOutProbes(cityPath, cfg, &cfg.Agents[i], rigName, poolDir, nil, suspendedRigPaths)
-			pendingPools = append(pendingPools, poolEvalWork{agentIdx: i, sp: sp, poolDir: poolDir, newDemand: store != nil, probes: probes})
+			pendingPools = append(pendingPools, poolEvalWork{agentIdx: i, sp: sp, poolDir: poolDir, newDemand: store != nil})
 			continue
 		}
 
@@ -1679,8 +1651,7 @@ func buildDemandTargets(
 			fmt.Fprintf(stderr, "scaleCheck: building env for %s: %v\n", cfg.Agents[i].QualifiedName(), err) //nolint:errcheck
 			continue
 		}
-		probes := customScaleCheckFanOutProbes(cityPath, cfg, &cfg.Agents[i], rigName, poolDir, env, suspendedRigPaths)
-		pendingPools = append(pendingPools, poolEvalWork{agentIdx: i, sp: sp, poolDir: poolDir, env: env, newDemand: store != nil, probes: probes})
+		pendingPools = append(pendingPools, poolEvalWork{agentIdx: i, sp: sp, poolDir: poolDir, env: env, newDemand: store != nil})
 	}
 	return demandTargets{
 		pendingPools:             pendingPools,
