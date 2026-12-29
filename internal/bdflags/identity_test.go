@@ -3,6 +3,7 @@ package bdflags
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -364,9 +365,9 @@ func TestParseHelpReadsEveryGroupTitle(t *testing.T) {
 		}
 	}
 	// cobra's own shapes have none: groups, Additional Commands, footer,
-	// help topics after the flags.
+	// help topics after the flags (read as children by their full path).
 	ok := "Long text.\n\nUsage:\n  bd mol [command]\n\nAliases:\n  mol, protomolecule\n\nWork Commands:\n  pour        Pour\n\nAdditional Commands:\n  show        Show\n\nFlags:\n  -h, --help   help for mol\n\nGlobal Flags:\n      --json   JSON\n\nAdditional help topics:\n  bd mol topic   A topic\n\nUse \"bd mol [command] --help\" for more information about a command.\n"
-	if v := ParseHelp(ok, false); len(v.Problems) != 0 || !slices.Equal(v.Subcommands, []string{"pour", "show"}) {
+	if v := ParseHelp(ok, false); len(v.Problems) != 0 || !slices.Equal(v.Subcommands, []string{"pour", "show", "topic"}) || !slices.Equal(v.Topics, []string{"bd mol topic"}) {
 		t.Fatalf("cobra's shape = %+v", v)
 	}
 }
@@ -409,5 +410,37 @@ func TestHelpFooterIsCobrasOwn(t *testing.T) {
 	deprecated := "Command \"old\" is deprecated, use new instead\nUsage:\n  bd old [flags]\n\nFlags:\n  -h, --help   help\n"
 	if v := ParseHelp(deprecated, false); len(v.Problems) != 0 {
 		t.Errorf("a deprecation notice: %q", v.Problems)
+	}
+}
+
+// TestHelpTopicsAreChildren: a help-topic child cobra lists under
+// "Additional help topics" is read as a child; one whose path is not a
+// child of the command fails the shape check; and no pinned inventory has
+// a help-topic command, so every pinned tree reads unchanged.
+func TestHelpTopicsAreChildren(t *testing.T) {
+	inv := InventoryByName("bd-1.5.0")
+	out := "Usage:\n  bd mol [command]\n\nAvailable Commands:\n  pour        Pour\n\nFlags:\n  -h, --help   help\n\nAdditional help topics:\n  %s Topic\n\nUse \"bd mol [command] --help\" for more information about a command.\n"
+	v := ParseHelp(fmt.Sprintf(out, "bd mol topic   "), false)
+	if !slices.Contains(v.Subcommands, "topic") || len(v.Problems) != 0 {
+		t.Fatalf("view = %+v", v)
+	}
+	for _, line := range []string{"bd dep topic   ", "bd topic       "} {
+		v := ParseHelp(fmt.Sprintf(out, line), false)
+		v.Usage = [][]string{{"bd mol [command]"}}
+		if inv.helpShapeFailure("mol", "mol", v) == "" {
+			t.Errorf("topic %q passed the shape check", line)
+		}
+	}
+	if v := ParseHelp(fmt.Sprintf(out, "not a path"), false); len(v.Problems) == 0 {
+		t.Errorf("an unreadable topic line: %+v", v)
+	}
+	for _, pinned := range Inventories() {
+		root, byCmd := pinned.buildCobra()
+		_ = root
+		for c, p := range byCmd {
+			if c.IsAdditionalHelpTopicCommand() {
+				t.Errorf("%s %q is a help-topic command", pinned.Name, p)
+			}
+		}
 	}
 }

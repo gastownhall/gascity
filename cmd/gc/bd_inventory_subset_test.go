@@ -1596,3 +1596,38 @@ func TestBdSubsetShapeOfAForwardedCommandWithoutAnAlias(t *testing.T) {
 		})
 	}
 }
+
+// TestBdHelpTopicChildrenAreRead: cobra lists a help-topic child (no Run,
+// no runnable descendant) under "Additional help topics", by its full
+// path. gc reads it as a child like any other: under a forwarding parent it
+// is refused by both rules; at the root, or under a route node gc does not
+// forward, it is a new command there: no exact match, and allowed by the
+// pinned-subset rule.
+func TestBdHelpTopicChildrenAreRead(t *testing.T) {
+	inv := rc2(t)
+	topic := func(parent string) bdMirrorMutation {
+		return func(root *cobra.Command, cmds map[string]*cobra.Command) {
+			c := root
+			if parent != "" {
+				c = cmds[parent]
+			}
+			c.AddCommand(&cobra.Command{Use: "zz-topic", Short: "A help topic"})
+		}
+	}
+	for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
+		v, _ := subsetVerdict(t, topic("comments"), version)
+		if _, ok := bdAdmissionFromVerdict(v); ok {
+			t.Errorf("a help topic under comments, %s: admitted as %q", version, v.Match)
+		}
+	}
+	for _, parent := range []string{"", "dep"} {
+		v, _ := subsetVerdict(t, topic(parent), inv.PinnedVersion())
+		if v.Match == bdMatchExact {
+			t.Errorf("a help topic under %q: an exact match", parent)
+		}
+		v, _ = subsetVerdict(t, topic(parent), "1.5.3")
+		if v.Match != bdMatchSubset {
+			t.Errorf("a help topic under %q, 1.5.3: %q (subset %+v); want a subset admission", parent, v.Match, v.Subset)
+		}
+	}
+}

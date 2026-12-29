@@ -60,6 +60,12 @@ type HelpView struct {
 	// own path; the identity check holds them to that. Out of the
 	// fingerprint and the comparison.
 	Footers []string `json:"-"`
+	// Topics are the command paths an "Additional help topics" section
+	// lists (cobra prints a help-topic child, one with no Run and no
+	// runnable descendant, there by its full path); each one's last word
+	// is in Subcommands too, and the identity check holds the rest of the
+	// path to the command's own. Out of the fingerprint and the comparison.
+	Topics []string `json:"-"`
 }
 
 // HelpTree is a bd binary's visible command tree, by command path ("" is
@@ -190,6 +196,14 @@ var helpStructuralSections = map[string]bool{
 // command's own (helpShapeFailure).
 var helpFooterRE = regexp.MustCompile(`^Use "[^"]*\[command\] --help" for more information about a command\.$`)
 
+// helpTopicLineRE matches the start of one line of an "Additional help
+// topics" section: the topic's full command path, starting at bd's root,
+// then its short description.
+var helpTopicLineRE = regexp.MustCompile(`^  bd [A-Za-z0-9_]`)
+
+// helpCommandNameRE matches a command name.
+var helpCommandNameRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
+
 // aliasesLineRE matches the one line of cobra's Aliases section: the
 // command's name and aliases, comma-separated.
 var aliasesLineRE = regexp.MustCompile(`^  [^\s,]+(, [^\s,]+)*$`)
@@ -231,6 +245,7 @@ func ParseHelp(out string, root bool) HelpView {
 	afterUsage, seenFlags := false, false
 	problem := func(format string, a ...any) { v.Problems = append(v.Problems, fmt.Sprintf(format, a...)) }
 	var flags, global []string
+	var topics [][]string
 	lines := strings.Split(out, "\n")
 	for i, line := range lines {
 		header := helpSectionRE.MatchString(line)
@@ -313,7 +328,16 @@ func ParseHelp(out string, root bool) HelpView {
 			flags = append(flags, line)
 		case "Global Flags":
 			global = append(global, line)
-		case "Examples", "Additional help topics":
+		case "Examples":
+		case "Additional help topics":
+			// cobra lists a help-topic child here by its full path:
+			// `  bd <path> <name>   <short>`. It is a child like any
+			// other, which bd's lookup routes a word to.
+			if helpTopicLineRE.MatchString(line) && (root || afterUsage) {
+				topics = append(topics, strings.Fields(line))
+			} else if afterUsage {
+				problem("a line of the %q listing is not a help topic line: %q", section, line)
+			}
 		case "":
 			if afterUsage {
 				problem("the line %q after the Usage section is in no section", line)
@@ -329,6 +353,26 @@ func ParseHelp(out string, root bool) HelpView {
 				problem("a line of the %q listing is not a command line: %q", section, line)
 			}
 		}
+	}
+	// A topic line is the topic's full path, padded, then its short text
+	// (one space apart when it is the only topic). The command's own path
+	// is the words the line shares with the first usage line; the next word
+	// is the topic's name.
+	var own []string
+	if len(v.Usage) > 0 && len(v.Usage[0]) > 0 {
+		own = strings.Fields(v.Usage[0][0])
+	}
+	for _, words := range topics {
+		n := 0
+		for n < len(words) && n < len(own) && words[n] == own[n] {
+			n++
+		}
+		if n == 0 || n >= len(words) || !helpCommandNameRE.MatchString(words[n]) {
+			problem("a help topic line %q does not name a child of this command", strings.Join(words, " "))
+			continue
+		}
+		v.Topics = append(v.Topics, strings.Join(words[:n+1], " "))
+		v.Subcommands = append(v.Subcommands, words[n])
 	}
 	sort.Strings(v.Aliases)
 	sort.Strings(v.Subcommands)

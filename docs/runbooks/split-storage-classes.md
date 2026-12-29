@@ -846,7 +846,9 @@ How a command gets through:
   cobra's sections other than cobra's footer naming the command's own path
   (a command group's title gc cannot read as a header is refused, and the
   commands under it are still read); every line of a command listing,
-  grouped or not, a command line; and, when it lists aliases, one
+  grouped or not, a command line (a help topic, which cobra lists by its
+  full path under "Additional help topics", counts as a child like any
+  other); and, when it lists aliases, one
   `Aliases:` line that starts with that command's name. The help answering
   an alias must also list that alias.
   This covers every walked command, every child of a

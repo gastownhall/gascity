@@ -414,6 +414,13 @@ func (inv *Inventory) helpShapeFailure(spelling, canonical string, view HelpView
 	if uses != wantUses || subs != wantSubLines {
 		return fmt.Sprintf("%q printed %q, not the pinned usage shape of %q (runnable %v, subcommands %v)", spelling, view.Usage[0], want, c.Runnable, wantSubs)
 	}
+	// A help topic is listed by its full path: this command's, then one
+	// word.
+	for _, topic := range view.Topics {
+		if parent, _ := splitParent(strings.TrimPrefix(topic, usageRoot+" ")); usageName(parent) != want || strings.Count(topic, " ") != strings.Count(want, " ")+1 {
+			return fmt.Sprintf("%q lists the help topic %q, which is not a child of %q", spelling, topic, want)
+		}
+	}
 	// cobra's footer: once, naming the command's own path, exactly when it
 	// has visible subcommands.
 	footer := `Use "` + want + ` [command] --help" for more information about a command.`
