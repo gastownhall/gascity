@@ -982,23 +982,27 @@ func (s failingLiveStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 
 // Kills: a step judged on the previous recording rather than the one its
 // pass publishes (M5: steps before the publish), and a step run while the
-// legs it reads just failed. A pass whose demand leg read fails skips the
-// step; the pass whose read recovers runs it.
+// legs it reads just failed. A pass whose demand leg's open List fails skips
+// the step, whether it reads the legs whole (sourceDemand) or only their open
+// Lists (sourceDemandOpen, the demand repairs step); the pass whose read
+// recovers runs it.
 func TestExternalReadsStepSkippedWhileItsLegsFail(t *testing.T) {
-	fail := &atomic.Bool{}
-	lane, _ := newTestBackstopLane(externalReadsEnv{Cfg: demandReadsTestConfig(), CityStore: failingLiveStore{Store: beads.NewMemStore(), fail: fail}})
-	var runs atomic.Int64
-	lane.steps = []*laneStep{{name: "repairs", every: time.Minute, legs: sourceDemand, run: func(context.Context, externalReadsEnv) { runs.Add(1) }}}
-	t0 := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
-	fail.Store(true)
-	passAndJoin(context.Background(), at(lane, t0))
-	if got := runs.Load(); got != 0 {
-		t.Fatalf("legs failing: %d step runs, want the step skipped", got)
-	}
-	fail.Store(false)
-	passAndJoin(context.Background(), at(lane, t0.Add(backstopTestInterval)))
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("legs recovered: %d step runs, want the step run by the pass that read them", got)
+	for _, legs := range []sourceKind{sourceDemand, sourceDemandOpen} {
+		fail := &atomic.Bool{}
+		lane, _ := newTestBackstopLane(externalReadsEnv{Cfg: demandReadsTestConfig(), CityStore: failingLiveStore{Store: beads.NewMemStore(), fail: fail}})
+		var runs atomic.Int64
+		lane.steps = []*laneStep{{name: "repairs", every: time.Minute, legs: legs, run: func(context.Context, externalReadsEnv) { runs.Add(1) }}}
+		t0 := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+		fail.Store(true)
+		passAndJoin(context.Background(), at(lane, t0))
+		if got := runs.Load(); got != 0 {
+			t.Fatalf("legs %d failing: %d step runs, want the step skipped", legs, got)
+		}
+		fail.Store(false)
+		passAndJoin(context.Background(), at(lane, t0.Add(backstopTestInterval)))
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("legs %d recovered: %d step runs, want the step run by the pass that read them", legs, got)
+		}
 	}
 }
 
@@ -1510,7 +1514,7 @@ func TestBackstopLaneRepairStopsBetweenHalvesOnShutdown(t *testing.T) {
 		{ID: "ga-run", Type: "task", Status: "in_progress", Assignee: clobberSessionName, Metadata: clobberedWorkDir()},
 		workBead("ga-slot", "rig-A/planner-2", "", "open", 5),
 	}, nil)
-	runBackstopDemandRepairs(ctx, externalReadsEnv{Cfg: cfg, CityStore: cancelOnWriteStore{Store: mem, cancel: cancel}, Sessions: newSessionBeadSnapshot([]beads.Bead{stampTestSession(clobberSessionName, clobberLiveWorkDir)})}, nil, io.Discard)
+	runBackstopDemandRepairs(ctx, externalReadsEnv{Cfg: cfg, CityStore: cancelOnWriteStore{Store: mem, cancel: cancel}, Sessions: newSessionBeadSnapshot([]beads.Bead{stampTestSession(clobberSessionName, clobberLiveWorkDir)})}, nil, true, io.Discard)
 	if ctx.Err() == nil {
 		t.Fatal("fixture: the assigned half wrote nothing, so shutdown never began")
 	}

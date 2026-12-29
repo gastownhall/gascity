@@ -84,7 +84,7 @@ func wantRepaired(t *testing.T, store beads.Store, id string) {
 // it; a row added between runs is read and repaired by the next run.
 func TestDemandRepairsReadOpenOncePerRunWhenTheAssignedHalfWritesNothing(t *testing.T) {
 	env, backing := newOneReadEnv(t, clobberedRoutedBead("ga-r1"))
-	runBackstopDemandRepairs(context.Background(), env, nil, io.Discard)
+	runBackstopDemandRepairs(context.Background(), env, nil, true, io.Discard)
 	if open, _ := backing.reads(); open != 1 {
 		t.Fatalf("run 1 made %d live open Lists, want 1", open)
 	}
@@ -94,7 +94,7 @@ func TestDemandRepairsReadOpenOncePerRunWhenTheAssignedHalfWritesNothing(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	runBackstopDemandRepairs(context.Background(), env, nil, io.Discard)
+	runBackstopDemandRepairs(context.Background(), env, nil, true, io.Discard)
 	if open, _ := backing.reads(); open != 2 {
 		t.Fatalf("after run 2 the store saw %d live open Lists, want 2: one per run", open)
 	}
@@ -116,7 +116,7 @@ func TestDemandRepairsReadOpenLiveAgainAfterAnAssignedWrite(t *testing.T) {
 			t.Errorf("fixture: route ga-moved: %v", err)
 		}
 	}
-	runBackstopDemandRepairs(context.Background(), env, nil, io.Discard)
+	runBackstopDemandRepairs(context.Background(), env, nil, true, io.Discard)
 	wantRepaired(t, backing.Store, "ga-run") // the assigned half wrote
 	if open, _ := backing.reads(); open != 2 {
 		t.Fatalf("the run made %d live open Lists, want 2: the assigned half wrote", open)
@@ -130,7 +130,7 @@ func TestDemandRepairsReadOpenLiveAgainAfterAnAssignedWrite(t *testing.T) {
 func TestDemandRepairsReadOpenAgainAfterAFailedFirstRead(t *testing.T) {
 	env, backing := newOneReadEnv(t, clobberedRoutedBead("ga-r1"))
 	backing.failOpen = 1
-	runBackstopDemandRepairs(context.Background(), env, nil, io.Discard)
+	runBackstopDemandRepairs(context.Background(), env, nil, true, io.Discard)
 	if open, _ := backing.reads(); open != 2 {
 		t.Fatalf("the run made %d live open Lists, want 2: the first failed", open)
 	}

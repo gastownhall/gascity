@@ -89,8 +89,9 @@ func TestDemandRepairsSuccessClearsTheBackoff(t *testing.T) {
 }
 
 // Kills: a repairs read failure that the lane's own reads of the store do not
-// share. The leg read well, then the repairs step's open List failed and the
-// store recovered: the lane's next pass, inside the window, does not read the
+// share. The leg read well, the repairs step ran on that read, then its next
+// run read the store live (the recorded read predates the last run) and its
+// open List failed, and the store recovered: the lane's next pass, inside the window, does not read the
 // store's open List, keeps serving the leg's last good rows as complete, marks
 // the skip as the leg's failed read, and the leg counts as failing, so the
 // steps stay gated. After the window the pass reads it live again and the leg
@@ -107,20 +108,25 @@ func TestDemandRepairsFailureHoldsTheLanesReadsOfTheStore(t *testing.T) {
 		t.Fatal("the first pass recorded a failing leg; the store answers")
 	}
 	wantReads(t, h.backing, "after the good pass", 1, 1)
+	// The repairs take the good pass's reads from its recording; the next run
+	// does not, since that read started before this run ended: it reads the
+	// open List live, and leaves the Ready it cannot take from the recording
+	// unread.
+	h.repairsAt(t, time.Second, 1, 1)
 
 	h.backing.fail(errLiveDemandDown, nil)
-	h.repairsAt(t, 5*time.Second, 2, 2)
+	h.repairsAt(t, 5*time.Second, 2, 1)
 	h.backing.fail(nil, nil) // the store recovered, but the repairs failure holds it
 
 	now := h.at(10 * time.Second)
 	rec := passAt(10 * time.Second)
-	wantReads(t, h.backing, "after the pass inside the repairs failure's window", 2, 3) // Ready, unheld, is read
+	wantReads(t, h.backing, "after the pass inside the repairs failure's window", 2, 2) // Ready, unheld, is read
 	src, ok := rec.source(keyOf(sourceDemand, h.store))
 	if !ok || !errors.Is(src.FailedRead, errDemandLiveReadBackedOff) || !src.EndedAt.Equal(h.start) {
 		t.Fatalf("the pass recorded %+v (ok=%t), want the good result from +0s kept, marked with the backed-off read", src, ok)
 	}
-	if !rec.failing(sourceDemand) {
-		t.Fatal("the leg does not count as failing; the steps would read the held store")
+	if !rec.failing(sourceDemand) || !rec.failing(sourceDemandOpen) {
+		t.Fatal("the leg does not count as failing, whole and in its open List; the steps would read the held store")
 	}
 	rows, err := newV2DemandReads(now, rec).RawOpen(h.store)
 	if err != nil || !slices.Equal(ids(rows), []string{"gc-r1"}) {
@@ -128,7 +134,7 @@ func TestDemandRepairsFailureHoldsTheLanesReadsOfTheStore(t *testing.T) {
 	}
 
 	rec = passAt(5*time.Second + backoffTestPatrol) // the repairs failure's window is over
-	wantReads(t, h.backing, "after the pass past the window", 3, 4)
+	wantReads(t, h.backing, "after the pass past the window", 3, 3)
 	if rec.failing(sourceDemand) {
 		t.Fatal("after a good read past the window the leg still counts as failing")
 	}
@@ -141,7 +147,7 @@ func TestDemandRepairsFailureHoldsTheLanesReadsOfTheStore(t *testing.T) {
 func TestDemandRepairsReadAsTodayWithNoBackoffPublished(t *testing.T) {
 	h := newRepairsHarness(t, false)
 	h.backing.fail(errLiveDemandDown, errLiveDemandDown)
-	runBackstopDemandRepairs(context.Background(), h.env, nil, h.lane.stderr)
+	runBackstopDemandRepairs(context.Background(), h.env, nil, true, h.lane.stderr)
 	legacyOpen, legacyReady := h.backing.reads()
 	if legacyOpen == 0 {
 		t.Fatal("fixture: the repairs made no live read of the store")

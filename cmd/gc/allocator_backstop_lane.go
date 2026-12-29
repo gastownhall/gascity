@@ -61,10 +61,14 @@ import (
 // (POOL-019/020), at most once a minute from the end of
 // the last run, in legacy order over every leg: the session stamp, the
 // control-dispatcher route repair (which emits control.dispatcher_scope_gap
-// itself), and the four migration repairs. Its live re-reads of the legs go
-// through the same live-read backoff as the sources: a repairs read that fails
-// holds the sources' reads of that store, whose last good result the pass
-// keeps serving (keepLastGood), and the steps stay gated until a read answers.
+// itself), and the four migration repairs. It is gated on the legs' open
+// Lists alone, and its assigned half also on their Ready, so a leg whose Ready
+// keeps failing leaves the routed half's repairs running (demandRepairs). It
+// serves a lane-fed leg's reads from the recording when that holds a good read
+// taken since its last run; its other live reads of the legs go through the
+// same live-read backoff as the sources: a repairs read that fails holds the
+// sources' reads of that store, whose last good result the pass keeps serving
+// (keepLastGood), and the step stays gated until a read answers.
 // The four stay in the lane by owner decision (2026-10-05): ops step G′'s
 // counts were never taken, and the doctor --fix move is re-measured after
 // cutover. Those writes run only under v2; legacy keeps them in its tick, so
@@ -147,6 +151,9 @@ const (
 	sourceScaleCheck                    // sourcePayload.ScaleCheck
 	// sourceNone is a step's legs when it reads no recorded leg.
 	sourceNone sourceKind = -1
+	// sourceDemandOpen is a step's legs when it needs only the demand legs'
+	// open Lists (RawOpen): it is gated on those alone, not on their Ready.
+	sourceDemandOpen sourceKind = -2
 )
 
 // sourceKey names one source: its kind and the store behind the policy front
@@ -281,16 +288,52 @@ func (r *externalReadsRecording) scaleCheckRun(now time.Time) (*scaleCheckResult
 }
 
 // failing reports whether a kind source r publishes holds a failed read.
+// For sourceDemandOpen it is whether a demand source holds a failed open
+// List: the source failed whole, or its open List did, now or in the read a
+// kept result stands in for (keepLastGood).
 func (r *externalReadsRecording) failing(kind sourceKind) bool {
 	if r == nil {
 		return false
 	}
 	for key, s := range r.Sources {
+		if kind == sourceDemandOpen && key.kind == sourceDemand && s.rawOpenFailing() {
+			return true
+		}
 		if key.kind == kind && (s.Err != nil || s.FailedRead != nil || s.Leg.RawOpenErr != nil || s.Leg.ReadyAllErr != nil) {
 			return true
 		}
 	}
 	return false
+}
+
+// rawOpenFailing reports whether a demand leg's result holds a failed open
+// List, its own or the one its FailedRead names.
+func (s sourceResult) rawOpenFailing() bool {
+	return s.Err != nil || s.Leg.RawOpenErr != nil || failedDemandRead(s.FailedRead, demandLiveReadOpen)
+}
+
+// demandReadFailure is a demand leg's outright failure (demandFailure) and
+// the read that failed: demandLiveReadOpen, demandLiveReadReady, or "" for
+// the source as a whole. It reads as the failure itself.
+type demandReadFailure struct {
+	read demandLiveRead
+	err  error
+}
+
+func (f *demandReadFailure) Error() string { return f.err.Error() }
+func (f *demandReadFailure) Unwrap() error { return f.err }
+
+// failedDemandRead reports whether err, a FailedRead, is a failure of read or
+// of the whole source. A failure that does not name its read counts as any.
+func failedDemandRead(err error, read demandLiveRead) bool {
+	if err == nil {
+		return false
+	}
+	var f *demandReadFailure
+	if !errors.As(err, &f) {
+		return true
+	}
+	return f.read == "" || f.read == read
 }
 
 // sameContent reports whether r and o hold the same sources with the same
@@ -450,6 +493,9 @@ type externalReadsLane struct {
 	// clock alone. ladderTurns caches what it read, per seat.
 	turnReaderFor func(env externalReadsEnv) ladderTurnReader
 	ladderTurns   ladderTurns
+	// repairsEnded is when the demand repairs step's last run ended: a
+	// recorded read the step serves must have started after it.
+	repairsEnded atomic.Pointer[time.Time]
 }
 
 // sourceRead is one read in flight.
@@ -489,7 +535,7 @@ func newExternalReadsLane(interval time.Duration, env func() (externalReadsEnv, 
 		runner: shellScaleCheck, queryEnv: controllerQueryRuntimeEnv, wakeCh: make(chan struct{}, 1),
 		results: make(map[sourceKey]sourceResult), inFlight: make(map[sourceKey]*sourceRead), paced: make(map[sourceKey]sourcePace),
 	}
-	l.steps = []*laneStep{{name: "demand-repairs", every: externalReadsRepairInterval, legs: sourceDemand, run: l.demandRepairs}}
+	l.steps = []*laneStep{{name: "demand-repairs", every: externalReadsRepairInterval, legs: sourceDemandOpen, run: l.demandRepairs}}
 	return l
 }
 
@@ -911,11 +957,11 @@ func (l *externalReadsLane) keepLastGood(key sourceKey, res sourceResult, freshF
 // read answered.
 func (s sourceResult) demandFailure() error {
 	if s.Err != nil {
-		return s.Err
+		return &demandReadFailure{err: s.Err}
 	}
-	for _, err := range []error{s.Leg.RawOpenErr, s.Leg.ReadyAllErr} {
+	for i, err := range []error{s.Leg.RawOpenErr, s.Leg.ReadyAllErr} {
 		if err != nil && !beads.IsPartialResult(err) {
-			return err
+			return &demandReadFailure{read: demandLiveReads[i], err: err}
 		}
 	}
 	return nil
@@ -1149,20 +1195,42 @@ func (l *externalReadsLane) runStep(ctx context.Context, env externalReadsEnv, s
 }
 
 // demandRepairs is the demand repairs step: legacy's repair sequence, then
-// one control.dispatcher_scope_gap event per scope gap the run found. Its live
-// reads go through the city's live-read backoff, as the lane's sources do
-// (sources), so a store whose read just failed, here or in a source, is not
-// read again inside its window, and a failure here holds the sources' reads of
-// that store too.
+// one control.dispatcher_scope_gap event per scope gap the run found.
+//
+// Each half runs on the reads it needs. The step is gated on the demand legs'
+// open Lists alone (sourceDemandOpen), which is all the routed half reads;
+// the assigned half, which also reads their Ready, runs only when no demand
+// leg's read is failing in the latest recording. So a leg whose Ready keeps
+// failing leaves the routed half's repairs running.
+//
+// A lane-fed leg's open List and Ready come from the recording when it holds
+// a good read of them that is fresh and started after this step's last run
+// ended, so the step sees that run's writes (laneRecordedReads). Any other
+// live read goes through the city's live-read backoff, as the lane's sources
+// do (sources), so a store whose read just failed, here or in a source, is
+// not read again inside its window, and a failure here holds the sources'
+// reads of that store too. A lane-fed leg's Ready the recording cannot serve
+// is not read live: the assigned collection reads that leg partial.
 func (l *externalReadsLane) demandRepairs(ctx context.Context, env externalReadsEnv) {
-	reads := legacyDemandReads{backoff: demandLiveBackoffFor(env.CityPath), patrol: l.interval}
-	gaps := runBackstopDemandRepairs(ctx, env, reads, l.stderr)
-	emitControlDispatcherScopeGapEvents(l.events, env.CityName, gaps, l.now())
+	rec, now := l.recording(), l.now()
+	var after time.Time
+	if ended := l.repairsEnded.Load(); ended != nil {
+		after = *ended
+	}
+	reads := legacyDemandReads{
+		backoff: demandLiveBackoffFor(env.CityPath), patrol: l.interval,
+		lane: &laneRecordedReads{rec: rec, now: now, after: after},
+	}
+	gaps := runBackstopDemandRepairs(ctx, env, reads, !rec.failing(sourceDemand), l.stderr)
+	ended := l.now()
+	l.repairsEnded.Store(&ended)
+	emitControlDispatcherScopeGapEvents(l.events, env.CityName, gaps, ended)
 }
 
 // runBackstopDemandRepairs is legacy's demand-pass repair sequence
 // (buildDesiredStateWithSessionBeadsAt), collections included, in legacy
-// order: each collection is read live right before the repairs over it, so
+// order: each collection is read right before the repairs over it (live, or
+// with the lane's reads from a recording taken since the step's last run), so
 // the unassigned collection sees the assigned repairs' writes, and the work
 // dir repair runs before the stamp that must get the last word. It stops
 // between the halves once ctx ends (shutdown or the step deadline), and
@@ -1174,13 +1242,21 @@ func (l *externalReadsLane) demandRepairs(ctx context.Context, env externalReads
 // assigned collection's good open Lists of this run (rawOpenRunReads) instead
 // of reading them again; after any write, as each repair counts its own, it
 // reads them all live.
-func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, reads demandReads, stderr io.Writer) []ControlDispatcherScopeGap {
+//
+// The assigned half (its collection and its three repairs) runs only when
+// assignedHalf is set. The routed half always runs; with no assigned half it
+// made no writes, so it reads as it does after an assigned half that wrote
+// nothing.
+func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, reads demandReads, assignedHalf bool, stderr io.Writer) []ControlDispatcherScopeGap {
 	cfg := env.Cfg
 	assignedReads, routedReads := rawOpenRunReads(reads)
-	assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCacheWithReads(assignedReads))
-	writes := repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
-	writes += stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
-	writes += canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
+	writes := 0
+	if assignedHalf {
+		assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCacheWithReads(assignedReads))
+		writes += repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
+		writes += stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
+		writes += canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
