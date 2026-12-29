@@ -2005,6 +2005,7 @@ go_test(
         "hook_claim_retry_window_test.go",
         "hook_claim_self_resume_residency_test.go",
         "hook_claim_sigpipe_unwind_test.go",
+        "hook_claim_withheld_continuation_query_test.go",
         "hook_claim_work_outcome_veto_bd_integration_test.go",
         "hook_claim_work_outcome_veto_test.go",
         "hook_cross_store_failure_test.go",
