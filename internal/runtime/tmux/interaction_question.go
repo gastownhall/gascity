@@ -196,7 +196,7 @@ func parseQuestionPage(lines []string) *parsedQuestion {
 	if strings.Contains(joinTrimmedRows(block[footer:]), askUserQuestionPreviewHint) {
 		q.TerminalOnly = questionWithPreviews
 	}
-	if footer > 0 && dialogClippedRe.MatchString(strings.TrimSpace(block[footer-1])) {
+	if clippedAbove(block, footer) {
 		q.TerminalOnly = questionClipped
 	}
 	header, title := questionHeader(block[:footer])
@@ -302,13 +302,15 @@ func questionTitleRow(rows []string) int {
 // question answered in the terminal instead of as an idle pane. Dialogs that
 // offer "enter to confirm" are not reported: they are the business of gc's own
 // dismissers (runtime.DismissMidSessionDialogs, runtime.AcceptStartupDialogs),
-// which a refused nudge would not reach. One that lists checkboxes is reported
-// all the same: none of theirs numbers one, and a multi-select question taller
-// than the pane shows that footer with its rule and title cut off.
+// which a refused nudge would not reach. A multi-select question taller than
+// the pane shows that footer too, with its rule and title cut off, so two
+// kinds are reported all the same: one that lists numbered checkboxes, and one
+// whose footer stands under the row that counts what is cut off, as all the
+// checkboxes can be.
 func parseUnrecognizedDialog(lines []string) *parsedQuestion {
 	block := trimTrailingBlankRows(lines)
-	_, hints := paneFooter(block)
-	if hints == nil || slices.Contains(hints, "enter to confirm") && !drawsChecklist(block) {
+	footer, hints := paneFooter(block)
+	if hints == nil || slices.Contains(hints, "enter to confirm") && !clippedAbove(block, footer) && !drawsChecklist(block) {
 		return nil
 	}
 	return &parsedQuestion{
@@ -316,6 +318,12 @@ func parseUnrecognizedDialog(lines []string) *parsedQuestion {
 		Question:     "gc does not recognize it (" + strings.Join(hints, " · ") + ")",
 		TerminalOnly: questionUnrecognized,
 	}
+}
+
+// clippedAbove reports whether the row above the footer, which starts at
+// block[footer], counts rows of its dialog that are not on screen.
+func clippedAbove(block []string, footer int) bool {
+	return footer > 0 && dialogClippedRe.MatchString(strings.TrimSpace(block[footer-1]))
 }
 
 // drawsChecklist reports whether the dialog at the bottom of block lists

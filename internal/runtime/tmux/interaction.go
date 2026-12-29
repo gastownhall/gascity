@@ -131,8 +131,10 @@ var (
 
 	// dialogClippedRe matches the row Claude Code draws above a dialog's
 	// footer when the dialog is taller than the pane ("↑ 9 more lines"). The
-	// rows it counts are not on screen.
-	dialogClippedRe = regexp.MustCompile(`^[↑↓] \d+ more lines?$`)
+	// rows it counts are not on screen. When options are among them it goes
+	// on ("· +2 more options · Option 3 selected"), which a narrow pane cuts
+	// short.
+	dialogClippedRe = regexp.MustCompile(`^[↑↓] \d+ more lines?(?:\s*[·…].*)?$`)
 )
 
 // dialogFooterMaxRows bounds how many rows a narrow pane wraps a dialog's
