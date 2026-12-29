@@ -247,6 +247,10 @@ A definite not-found anchor skips the cycle. Other anchor read errors are
 "could not tell", and the cycle proceeds, since Q1 already ruled out a claim
 a kill could cost. A drained session is never cycled; re-read its row live at
 the kill boundary and report a failed read while withholding the cycle.
+Drained means `state=drained`, or `state=asleep` with `sleep_reason=drained`
+(`isDrainedSessionInfo`): the awake heals leave `sleep_reason` behind, so the
+reason alone does not mean drained. A refused or failed cycle does not stamp
+the new bead as current, so the next tick still sees the reassignment.
 
 ## Worker sites
 

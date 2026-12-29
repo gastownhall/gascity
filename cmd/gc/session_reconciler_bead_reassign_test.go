@@ -268,6 +268,9 @@ func TestReconcileSessionBeads_FreshCycleDefers_WhenPreviousBeadStillOpen(t *tes
 	}
 
 	workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -395,6 +398,9 @@ func TestReconcileSessionBeads_FreshCycleDefers_WhenIncarnationStartedAfterPrevi
 	}
 
 	workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -981,6 +987,9 @@ func TestReconcileSessionBeads_FreshCycleEmitsNoEvent_WhenNoKill(t *testing.T) {
 			env, session, sessionName, fake := newFreshCycleEventEnv(t)
 			tc.setup(env, sessionName)
 			workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+			liveAnchor := workBead
+			liveAnchor.Status = "open"
+			reproCreate(t, env.store, liveAnchor)
 
 			reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -1003,30 +1012,37 @@ func TestReconcileSessionBeads_FreshCycleEmitsNoEvent_WhenNoKill(t *testing.T) {
 // failure half of ga-uci1jl at the function level: each early return before
 // the cycle completes leaves the event stream silent and reports not-ran.
 func TestCycleAliveSessionForFreshReassign_EarlyReturnsEmitNoEvent(t *testing.T) {
+	const stopDiagnostic = "stopping fresh-cycle"
 	cases := []struct {
 		name      string
 		nilStore  bool
 		newBeadID string
+		stopErr   error
 	}{
-		{"nil store", true, "wb-new"},
-		{"empty new bead id", false, "  "},
-		// The session row is absent from the store, so the kill cannot
-		// resolve it and fails.
-		{"kill fails", false, "wb-new"},
+		{name: "nil store", nilStore: true, newBeadID: "wb-new"},
+		{name: "empty new bead id", newBeadID: "  "},
+		// The session row is readable, so the cycle gets as far as the kill,
+		// and the runtime refuses the stop.
+		{name: "kill fails", newBeadID: "wb-new", stopErr: errors.New("stop refused")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := events.NewFake()
-			var store beads.Store
-			if !tc.nilStore {
-				store = beads.NewMemStore()
+			env, session, sessionName, fake := newFreshCycleEventEnv(t)
+			store := env.store
+			if tc.nilStore {
+				store = nil
 			}
-			info := sessionpkg.Info{ID: "gm-missing", CurrentlyProcessingBeadID: "wb-prev"}
+			if tc.stopErr != nil {
+				env.sp.StopErrors[sessionName] = tc.stopErr
+			}
 			var stderr strings.Builder
-			ran, fold := cycleAliveSessionForFreshReassign("", fake, info, TemplateParams{TemplateName: "witness"},
-				runtime.NewFake(), store, &config.City{}, nil, "witness", tc.newBeadID, "", time.Now(), nil, &stderr, nil)
+			ran, fold := cycleAliveSessionForFreshReassign(env.city, fake, sessionInfoFromBead(session), env.desiredState[sessionName],
+				env.sp, store, env.cfg, nil, sessionName, tc.newBeadID, "", time.Now(), nil, &stderr, nil)
 			if ran || fold != nil {
 				t.Fatalf("ran = %v, fold = %v, want false, nil", ran, fold)
+			}
+			if got, want := strings.Contains(stderr.String(), stopDiagnostic), tc.stopErr != nil; got != want {
+				t.Fatalf("stderr = %q, contains %q = %v, want %v: the cycle returned from a different branch", stderr.String(), stopDiagnostic, got, want)
 			}
 			evs, err := fake.List(events.Filter{})
 			if err != nil {

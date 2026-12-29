@@ -4997,7 +4997,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if decision.RequiresFreshCycle && info.WakeMode == "fresh" {
 				// A cycle writes a restart handoff, which would erase a drain ack.
 				// Skip here so neither the cycle nor the wake-stamp below changes it.
-				if freshCycleDrained(infoByID[target.info.ID]) {
+				if isDrainedSessionInfo(infoByID[target.info.ID]) {
 					continue
 				}
 				claimed, claimErr := sessionFrontDoor(store).CurrentClaimBeadID(target.info.ID)
@@ -5062,12 +5062,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
-					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran {
-						if fold != nil {
-							tick.apply(target.info.ID, fold)
-						}
-						continue
+					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran && fold != nil {
+						tick.apply(target.info.ID, fold)
 					}
+					// A refused or failed cycle must not reach the wake-stamp below: it would
+					// record the new bead as current and hide the divergence from the next tick.
+					continue
 				}
 				// selfClaimed: the session already claimed this bead itself
 				// (gc hook --claim) before this tick caught up. No cycle and no

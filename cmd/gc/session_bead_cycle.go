@@ -186,11 +186,12 @@ func freshAnchorCycleSkippable(terminal bool, assignee string, err error, identi
 // cycleAliveSessionForFreshReassign tears down a live wake_mode=fresh
 // session whose assigned bead has changed, then primes the bead so the
 // next reconciler tick wakes the session on a brand-new conversation.
-// Returns (true, fold) when the cycle ran; the caller must `continue` so it
-// does not double-process the drain/idle bookkeeping for a session it just
-// killed. The fold is the in-memory mirror it applied (RestartRequestPatch
-// minus ResetCommittedAtKey), for the reconciler to fold onto the infoByID
-// snapshot (write-returns-Info).
+// Returns (true, fold) when the cycle ran. The caller must `continue` whether
+// or not it ran: after a cycle, so it does not double-process the drain/idle
+// bookkeeping for a session it just killed; after a refused or failed one, so
+// it does not stamp the new bead as current. The fold is the in-memory mirror
+// it applied (RestartRequestPatch minus ResetCommittedAtKey), for the
+// reconciler to fold onto the infoByID snapshot (write-returns-Info).
 //
 // The teardown path mirrors the agent-initiated restart handoff
 // (`gc runtime request-restart`): kill the process, reset the named-session
@@ -234,7 +235,7 @@ func cycleAliveSessionForFreshReassign(
 		}
 		return false, nil
 	}
-	if freshCycleDrained(sessionInfoFromBead(current)) {
+	if isDrainedSessionInfo(sessionInfoFromBead(current)) {
 		return false, nil
 	}
 	newBeadID = strings.TrimSpace(newBeadID)

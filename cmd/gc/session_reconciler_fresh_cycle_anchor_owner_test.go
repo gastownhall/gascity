@@ -369,6 +369,9 @@ func TestFreshCycleRepro_DrainedNeverCycles(t *testing.T) {
 			if after.Metadata["continuation_reset_pending"] != before.Metadata["continuation_reset_pending"] || after.Metadata["sleep_reason"] != before.Metadata["sleep_reason"] || after.Metadata["state"] != before.Metadata["state"] {
 				t.Errorf("drain changed: before %v after %v", before.Metadata, after.Metadata)
 			}
+			if got, want := after.Metadata[sessionpkg.CurrentBeadIDKey], before.Metadata[sessionpkg.CurrentBeadIDKey]; got != want {
+				t.Errorf("%s = %q, want %q: a refused cycle must not stamp the new bead", sessionpkg.CurrentBeadIDKey, got, want)
+			}
 			for _, call := range env.sp.SnapshotCalls()[calls:] {
 				if call.Method == "Start" || call.Method == "Relaunch" {
 					t.Errorf("unexpected %s for %s", call.Method, name)
@@ -376,4 +379,18 @@ func TestFreshCycleRepro_DrainedNeverCycles(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The awake heals leave sleep_reason in place, so a session woken after a drain
+// can still carry sleep_reason=drained. It is not drained, and must cycle.
+func TestFreshCycleRepro_HealedAwakeWithDrainedReasonCycles(t *testing.T) {
+	env, session, _, rig, anchor := freshCycleAnchorOwnerEnv(t)
+	env.setSessionMetadata(&session, map[string]string{"state": "awake", "sleep_reason": "drained"})
+	rigs := map[string]beads.Store{"gascity": rig}
+	sw := testSeatWork(env.city, env.cfg, env.store, rigs)
+	sw.once.Do(sw.load)
+
+	reconcileFreshCycleReproWithSeatWork(env, sw, []beads.Bead{session}, []beads.Bead{anchor}, rigs)
+
+	assertCycled(t, env, session, "an awake session with a leftover drained reason is not drained")
 }
