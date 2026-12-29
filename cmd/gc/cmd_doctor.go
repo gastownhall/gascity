@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -527,6 +528,13 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(newCrossStoreGatesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newStorageRigsCheck(cfg, cityPath))
 			registerCityStoreCheck(newStorageSplitCheck(cfg, cityPath))
+			registerCityStoreCheck(newFullScanHeadroomCheck(cityPath, func(ctx context.Context) (beads.FullScanHeadroom, bool, error) {
+				store, err := storeFactory(cityPath)
+				if err != nil {
+					return beads.FullScanHeadroom{}, false, fmt.Errorf("opening the city bead store: %w", err)
+				}
+				return beads.FullScanHeadroomOf(ctx, store)
+			}))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newHoldLabelRoutedToCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newPoolIdleRoutedWorkCheck(cfg, cityPath, storeFactory))

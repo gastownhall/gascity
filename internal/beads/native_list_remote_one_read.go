@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -147,6 +148,13 @@ import (
 // first full scan of an over-bound ledger sends the bounded request once
 // before it walks.
 //
+// A LEDGER NEARING THE BOUND IS SAID SO. At most once an hour per ledger in
+// a process (nativeListRemoteFullScanNearInterval), a full scan's bounded page
+// is measured, rows and encoded bytes, and a ledger at 80% of the row bound or
+// of the response cap, or past the bound, is logged as a warning
+// (noteFullScanHeadroom). `gc doctor` asks the same of the city's work store
+// with one count request (FullScanHeadroomOf).
+//
 // GATED. Only those two shapes on a library-extension store take it; every
 // other listing, and every local Dolt, proxied, DoltLite, SQLite or bd-backed
 // store, sends what it sent. GC_REMOTE_LIST_ONE_READ=off restores the walk for
@@ -180,8 +188,27 @@ const nativeListRemoteOneReadLimit = 4001
 // aborts it), and like any failed bounded request it is answered by no rows,
 // starts the cool-down, and the next full scan walks; never a cut set. A
 // ledger past the bound overflows to the walk in the same call. Re-measure the
-// row size before raising it.
+// row size before raising it; a ledger nearing it is warned about
+// (nativeListRemoteFullScanNearRows, nativeListRemoteFullScanNearBytes).
 const nativeListRemoteFullScanOneReadLimit = 7501
+
+// nativeListRemoteResponseCap is the response cap a one-request read must fit
+// under: the beads http client refuses a body past 32 MiB (its
+// DefaultMaxResponseBytes), and a hosted gateway aborts one past the same size.
+const nativeListRemoteResponseCap = 32 << 20
+
+// nativeListRemoteFullScanNearRows and nativeListRemoteFullScanNearBytes are
+// where a full scan's one request is said to near its bound: 80% of the rows
+// it answers (6,000 of 7,500) or of the response cap. Both derive from the
+// bound and the cap, so moving either moves them.
+const (
+	nativeListRemoteFullScanNearRows  = (nativeListRemoteFullScanOneReadLimit - 1) * 4 / 5
+	nativeListRemoteFullScanNearBytes = nativeListRemoteResponseCap * 4 / 5
+)
+
+// nativeListRemoteFullScanNearInterval is how often at most a process
+// measures one ledger's headroom, and so how often it warns about it.
+const nativeListRemoteFullScanNearInterval = time.Hour
 
 // nativeListRemoteOneReadCooldown is how long a listing is sent unlimited after
 // its bounded request overflowed, or failed other than with a server refusal.
@@ -198,6 +225,9 @@ const RemoteListOneReadEnv = "GC_REMOTE_LIST_ONE_READ"
 // cool-down store nearly the same instant, and either is correct.
 type nativeListRemoteOneReadState struct {
 	until atomic.Int64
+	// headroomAt is the instant (UnixNano) before which the listing's
+	// headroom is not measured again (claimHeadroomCheck); zero for now.
+	headroomAt atomic.Int64
 	// now is the clock the cool-down runs on; nil is time.Now. Tests set it
 	// before the state is shared.
 	now func() time.Time
@@ -219,6 +249,18 @@ func (st *nativeListRemoteOneReadState) coolingDown() bool {
 // startCooldown sends the listing unlimited for the cool-down.
 func (st *nativeListRemoteOneReadState) startCooldown() {
 	st.until.Store(st.clock().Add(nativeListRemoteOneReadCooldown).UnixNano())
+}
+
+// claimHeadroomCheck reports whether the listing's headroom may be measured
+// now, and if so holds the next measurement off for
+// nativeListRemoteFullScanNearInterval. Of concurrent callers one wins.
+func (st *nativeListRemoteOneReadState) claimHeadroomCheck() bool {
+	now := st.clock()
+	next := st.headroomAt.Load()
+	if now.UnixNano() < next {
+		return false
+	}
+	return st.headroomAt.CompareAndSwap(next, now.Add(nativeListRemoteFullScanNearInterval).UnixNano())
 }
 
 // nativeListRemoteFullScanStates is the process's full-scan cool-downs, one
@@ -285,6 +327,9 @@ type nativeListOneRead struct {
 	// failed and overflowed are the log lines for a failed and an
 	// overflowing bounded request.
 	failed, overflowed string
+	// headroom says the listing's pages are measured against the bound
+	// (noteFullScanHeadroom): the full scan's.
+	headroom bool
 }
 
 func (o nativeListOneRead) active() bool { return o.limit > 0 }
@@ -317,6 +362,7 @@ func (s *NativeDoltStore) fullScanOneRead() nativeListOneRead {
 		state:      state,
 		failed:     "native bead store: the one-request full scan failed; the ledger is walked for the cool-down",
 		overflowed: "native bead store: the ledger fills the one-request full scan; walking it instead, and for the cool-down",
+		headroom:   true,
 	}
 }
 
@@ -411,6 +457,9 @@ func (s *NativeDoltStore) listPlanRequestWhole(ctx context.Context, reader issue
 		return s.listPlanRequest(ctx, reader, req, tally)
 	}
 	page, err := s.listPlanRequest(ctx, reader, req, tally)
+	if err == nil && one.headroom {
+		s.noteFullScanHeadroom(page, one)
+	}
 	switch {
 	case err != nil && (ctx.Err() != nil || !nativeListRemoteOneReadCoolsDown(err)):
 		return page, err
@@ -430,4 +479,41 @@ func (s *NativeDoltStore) listPlanRequestWhole(ctx context.Context, reader issue
 	zero := 0
 	unlimited.Limit = &zero
 	return s.listPlanRequest(ctx, reader, unlimited, tally)
+}
+
+// noteFullScanHeadroom measures a full scan's bounded page, at most once per
+// nativeListRemoteFullScanNearInterval for its ledger, and warns when the
+// ledger nears the bound (80% of the rows the request answers, or of the
+// response cap) or is past it. It never changes the read.
+func (s *NativeDoltStore) noteFullScanHeadroom(page issueops.IssuePage, one nativeListOneRead) {
+	if !one.state.claimHeadroomCheck() {
+		return
+	}
+	rows, bytes := len(page.Items), nativeListEncodedSize(page.Items)
+	bound := one.limit - 1
+	past := nativeListRemoteOneReadOverflowed(page, one.limit)
+	if !past && rows < bound*4/5 && bytes < nativeListRemoteFullScanNearBytes {
+		return
+	}
+	msg := "native bead store: the ledger nears the one-request full-scan bound; past it, full scans read it in 200-row pages"
+	if past {
+		msg = "native bead store: the ledger is past the one-request full-scan bound; full scans read it in 200-row pages"
+	}
+	s.listLogger().Warn(msg,
+		"prefix", s.idPrefix, "rows", rows, "row_bound", bound, "bytes", bytes, "byte_cap", nativeListRemoteResponseCap)
+}
+
+// nativeListEncodedSize is rows' size encoded as JSON, which is their size on
+// the v0 wire within a few bytes: the client decodes each row into the type
+// the server encodes it from.
+func nativeListEncodedSize(rows []*issueops.IssueWithCounts) int {
+	size := 0
+	for _, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			continue
+		}
+		size += len(raw) + 1 // the separator
+	}
+	return size
 }

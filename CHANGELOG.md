@@ -1634,7 +1634,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not send the other to pages. A large-page full scan that fails follows
   the open-work listing's rules: it is not followed by a paged read in the
   same call and gc does not retry it unless it failed to connect.
-  `GC_REMOTE_LIST_ONE_READ=off` restores the paged read for both.
+  `GC_REMOTE_LIST_ONE_READ=off` restores the paged read for both. From 6,000
+  beads, or 80% of the response cap, a full scan logs a warning at most once
+  an hour, and the `work-store-full-scan` check of `gc doctor` counts the city
+  work store's ledger with one request and warns from the same point.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
