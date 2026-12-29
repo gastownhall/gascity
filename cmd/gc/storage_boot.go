@@ -1280,7 +1280,7 @@ func (s *strandRecheck) tick() {
 			// as the report.Transient branch below, rather than left to age
 			// on the normal cadence as though nothing had gone wrong.
 			s.lastCheckDuration = time.Since(takenAt)
-			s.extendLeaseOnTransientFailure(takenAt, true)
+			s.extendLeaseOnTransientFailure(takenAt, true, false)
 		}
 	}()
 	if s.quiescent != nil && s.quiescent() {
@@ -1295,8 +1295,14 @@ func (s *strandRecheck) tick() {
 	report.Target = s.target
 	report.CheckedAt = takenAt
 	if report.Outcome == infraMigrationUncheckable {
-		if report.Transient || s.faulted {
-			if report.Transient && s.stderr != nil {
+		// A remote work store that refused or timed out the read gave no
+		// answer about the ledger (workStoreGaveNoAnswer). That is transient
+		// here even where the gate's own classification is not (a 429): the
+		// last good lease is kept within its cap, flagged as resting on a
+		// no-answer, rather than withdrawn.
+		noAnswer := s.remote && !containmentLeaseDisabled() && workStoreGaveNoAnswer(report.Fault)
+		if report.Transient || noAnswer || s.faulted {
+			if (report.Transient || noAnswer) && s.stderr != nil {
 				fmt.Fprintf(s.stderr, "%s: the strand recheck could not run this time: %v\n", s.logPrefix, report.Fault) //nolint:errcheck // best-effort stderr
 			}
 			// Q3: a transient failure must not drop the lease a definitive
@@ -1306,7 +1312,7 @@ func (s *strandRecheck) tick() {
 			// to strandRecheckFreshCap past its own TakenAt (owner decision
 			// Q3): a lease never outlives that cap no matter how long the
 			// recheck keeps failing.
-			s.extendLeaseOnTransientFailure(takenAt, report.FaultFromWorkStore)
+			s.extendLeaseOnTransientFailure(takenAt, report.FaultFromWorkStore, noAnswer)
 			return
 		}
 		// A standing (non-transient) fault is not a lease to keep stale: it
@@ -1414,7 +1420,14 @@ func (s *strandRecheck) noteBasisCapture(basisErr error) {
 // work-store read could be followed by one attempt that fails for an
 // unrelated reason, and the caller would then accept a lease whose
 // staleness the work-store fault is still the true cause of.
-func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromWorkStore bool) {
+//
+// noAnswer, meaningful with fromWorkStore, says that work-store failure was a
+// no-answer from a remote work store (workStoreGaveNoAnswer). It carries onto
+// the lease as RecheckFailureNoAnswer only while every work-store failure in
+// the streak was one: the first work-store failure sets it from noAnswer,
+// and any later work-store failure that is not one clears it until a
+// definitive tick. A failure elsewhere leaves it as it was.
+func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromWorkStore, noAnswer bool) {
 	if s.routes == nil {
 		return
 	}
@@ -1426,6 +1439,13 @@ func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromW
 	extended.FreshMS = strandRecheckFreshCap.Milliseconds()
 	extended.RecheckFailing = true
 	extended.RecheckFailureFromWorkStore = current.RecheckFailureFromWorkStore || fromWorkStore
+	switch {
+	case !fromWorkStore:
+	case current.RecheckFailureFromWorkStore:
+		extended.RecheckFailureNoAnswer = current.RecheckFailureNoAnswer && noAnswer
+	default:
+		extended.RecheckFailureNoAnswer = noAnswer
+	}
 	extended.LastAttemptAt = attemptAt
 	s.routes.lease.Store(&extended)
 }
