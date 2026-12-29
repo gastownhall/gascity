@@ -158,7 +158,7 @@ type seatWorkList struct {
 }
 
 // load lists every leg once, concurrently: one live list per status (per
-// identity on a seat's read), both tiers.
+// identity for open work on a seat's read), both tiers.
 func (sw *SeatWork) load() {
 	sw.read = sw.legs.seatWorkLegs()
 	var lists []seatWorkList
@@ -166,7 +166,7 @@ func (sw *SeatWork) load() {
 		sw.read[i].byAssignee = make(map[string][]beads.Bead)
 		sw.read[i].errs = make(map[string]error)
 		for _, status := range seatWorkStatuses {
-			if sw.ids == nil {
+			if sw.ids == nil || (status == "in_progress" && len(sw.ids) > 0) {
 				lists = append(lists, seatWorkList{leg: i, q: beads.ListQuery{Status: status, TierMode: beads.TierBoth, Live: true}})
 				continue
 			}
@@ -196,6 +196,9 @@ func (sw *SeatWork) load() {
 			continue
 		}
 		for _, b := range rows[i] {
+			if l.q.Status == "in_progress" && sw.ids != nil && !sw.ids[b.Assignee] {
+				continue
+			}
 			if assignee := strings.TrimSpace(b.Assignee); assignee != "" {
 				leg.byAssignee[assignee] = append(leg.byAssignee[assignee], b)
 			}

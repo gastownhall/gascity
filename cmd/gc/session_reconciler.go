@@ -6389,44 +6389,36 @@ func sessionHasAwakeAssignedWorkInStoreByIdentifiers(store beads.Store, identifi
 		return false, nil
 	}
 	seen := make(map[string]struct{}, len(identifiers))
+	var ordered []string
 	for _, assignee := range identifiers {
 		if assignee == "" {
 			continue
 		}
-		if _, ok := seen[assignee]; ok {
-			continue
+		if _, ok := seen[assignee]; !ok {
+			seen[assignee] = struct{}{}
+			ordered = append(ordered, assignee)
 		}
-		seen[assignee] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return false, nil
+	}
+	items, err := store.List(beads.ListQuery{Status: "in_progress", TierMode: beads.TierBoth, Live: true})
+	if err != nil {
+		return false, err
+	}
+	for _, item := range items {
+		if _, ok := seen[item.Assignee]; ok && isNonSessionWork(item) {
+			return true, nil
+		}
+	}
+	for _, assignee := range ordered {
 		for _, tierMode := range []beads.TierMode{beads.TierIssues, beads.TierWisps} {
-			if has, err := sessionHasInProgressAssignedWorkForTier(store, assignee, tierMode); err != nil || has {
-				return has, err
-			}
 			if has, err := sessionHasReadyAssignedWorkForTier(store, assignee, tierMode); err != nil || has {
 				return has, err
 			}
 		}
 	}
 	return false, nil
-}
-
-func sessionHasInProgressAssignedWorkForTier(store beads.Store, assignee string, tierMode beads.TierMode) (bool, error) {
-	if tierMode == beads.TierWisps {
-		return sessionHasOpenAssignedWispWork(store, assignee, "in_progress")
-	}
-	return sessionHasOpenAssignedWorkForTier(store, assignee, "in_progress", tierMode, true)
-}
-
-func sessionHasOpenAssignedWispWork(store beads.Store, assignee, status string) (bool, error) {
-	wa := workAssignmentForStore(beads.WorkStore{Store: store})
-	// This positive-only probe intentionally keeps the tier-scoped cache
-	// helper: HandlesFor(...).Cached.List reads both tiers by contract. The
-	// CachedList assertion lives inside the façade on the unwrapped .Store.
-	if items, ok := wa.CachedOpenAssignedWisps(assignee, status); ok {
-		if wa.HasNonSessionWork(items) {
-			return true, nil
-		}
-	}
-	return sessionHasOpenAssignedWorkForTier(store, assignee, status, beads.TierWisps, true)
 }
 
 func sessionHasReadyAssignedWorkForTier(store beads.Store, assignee string, tierMode beads.TierMode) (bool, error) {
@@ -6445,15 +6437,6 @@ func sessionHasReadyAssignedWorkForTier(store beads.Store, assignee string, tier
 		}
 	}
 	return wa.HasNonSessionWork(unheld), nil
-}
-
-func sessionHasOpenAssignedWorkForTier(store beads.Store, assignee, status string, tierMode beads.TierMode, live bool) (bool, error) {
-	wa := workAssignmentForStore(beads.WorkStore{Store: store})
-	items, err := wa.OpenAssignedTo(assignee, status, tierMode, live)
-	if err != nil {
-		return false, err
-	}
-	return wa.HasNonSessionWork(items), nil
 }
 
 // namedSessionActivityThreshold is the maximum age of the last reliable

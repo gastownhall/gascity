@@ -1541,11 +1541,6 @@ cmd/gc/session_reconciler.go	resolveTaskWorkDir	raw-param	1
 cmd/gc/session_reconciler.go	sessionAttachedForConfigDrift	mint	1
 cmd/gc/session_reconciler.go	sessionAttachedForConfigDrift	raw-param	1
 cmd/gc/session_reconciler.go	sessionHasAwakeAssignedWorkInStoreByIdentifiers	raw-param	1
-cmd/gc/session_reconciler.go	sessionHasInProgressAssignedWorkForTier	raw-param	1
-cmd/gc/session_reconciler.go	sessionHasOpenAssignedWispWork	mint	1
-cmd/gc/session_reconciler.go	sessionHasOpenAssignedWispWork	raw-param	1
-cmd/gc/session_reconciler.go	sessionHasOpenAssignedWorkForTier	mint	1
-cmd/gc/session_reconciler.go	sessionHasOpenAssignedWorkForTier	raw-param	1
 cmd/gc/session_reconciler.go	sessionHasReadyAssignedWorkForTier	mint	1
 cmd/gc/session_reconciler.go	sessionHasReadyAssignedWorkForTier	raw-param	1
 cmd/gc/session_reconciler.go	strandedAssignedWork	raw-field	1
