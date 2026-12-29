@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -184,15 +185,23 @@ func cmdReady(flags readyFlags, stdout, stderr io.Writer) int {
 	// the config this command is about to load, so the memo serves them from it
 	// (see invocationConfigMemo for what callers may and may not touch).
 	defer beginInvocationConfigMemo()()
-	// The reader is city-wide: no rig context selects anything, so the
-	// resolution skips the full config load a rig name costs.
+	// No rig context selects anything, so the resolution skips the full config
+	// load a rig name costs.
 	cityPath, err := resolveCityPathOnly()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	ctx := readywork.WithLegNotices(context.Background(), readyLegNoticeWarner(stderr))
-	if rows, ok := readyThroughController(ctx, cityPath, flags.query, stderr); ok {
+	// The controller answers city-wide, so a read scoped to one store runs
+	// in-process.
+	storeRoot := os.Getenv(hookReadyStoreRootEnv)
+	var rows []readywork.ReadyBead
+	answered := false
+	if storeRoot == "" {
+		rows, answered = readyThroughController(ctx, cityPath, flags.query, stderr)
+	}
+	if answered {
 		if flags.untilUnblocked {
 			// The controller answers the whole window with every row resolved, and
 			// its cut is the in-process read's answer. A row past the cut that cannot
@@ -211,25 +220,17 @@ func cmdReady(flags readyFlags, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	cityStore, err := openCityStoreAtWithConfig(cityPath, cfg)
+	var legs []readywork.Leg
+	if storeRoot == "" {
+		legs, err = readyCityLegs(cityPath, cfg)
+	} else {
+		legs, err = readyStoreLegs(cityPath, cfg, storeRoot)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	rigStores, err := readyRigLegStores(cfg, cityPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	legs, err := readyFederationLegs(cityPath, loadedCityName(cfg, cityPath), cfg, cityStore, rigStores)
-	if err != nil {
-		// A refused city: the plan carries the refusal that names the remedy, and
-		// a work-only answer here is a short array indistinguishable from "no
-		// work" for every work query this reader backs.
-		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	rows, err := flags.read(ctx, legs)
+	rows, err = flags.read(ctx, legs)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1

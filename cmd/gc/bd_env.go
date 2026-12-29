@@ -2710,6 +2710,7 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 		"GC_DOLT_PORT",
 		"GC_DOLT_STATE_FILE",
 		"GC_DOLT_USER",
+		hookReadyStoreRootEnv, // only `gc hook` sets it, per leg
 		"GC_PACK_STATE_DIR",
 		"GC_RIG",
 		"GC_RIG_ROOT",

@@ -103,6 +103,23 @@ func hookStoresScopeToPrimary(federatedCommand, singleStoreCommand string) bool 
 	return singleStoreCommand != "" && singleStoreCommand != strings.TrimSpace(federatedCommand)
 }
 
+// hookReadyStoreRootEnv names the one store a leg's `gc ready` reads: `gc hook`
+// sets it to the leg's GC_STORE_ROOT, and the leg claims in that store's bd
+// workspace. It is plumbing between those two processes, not a setting.
+const hookReadyStoreRootEnv = "GC_HOOK_READY_STORE_ROOT"
+
+// hookStoresReadingOwnStore scopes each leg's `gc ready` to the leg's own
+// store, for the generated query of a single-store city. The reader is
+// city-wide by default, so every leg would get the same answer and claim it in
+// a workspace that may not hold the bead, and the cross-store ranking would
+// have nothing per store to compare.
+func hookStoresReadingOwnStore(stores []hookStore) []hookStore {
+	for i := range stores {
+		stores[i].env = withEnvValue(stores[i].env, hookReadyStoreRootEnv, envListValue(stores[i].env, "GC_STORE_ROOT"))
+	}
+	return stores
+}
+
 // hookStoreQueryEnv builds one fan-out leg's work-query environment, the
 // agent's own leg included. A variable so tests can count the legs built.
 var hookStoreQueryEnv = hookQueryEnv

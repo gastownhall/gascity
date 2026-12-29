@@ -45,10 +45,12 @@ func (t QueryTopology) includeEphemeralReady() bool {
 }
 
 // Ready reader commands. bdReadyCommand reads exactly one store — whichever one
-// `bd` resolves from the working directory — and is what every city runs today.
-// gcReadyCommand is the in-process federation over every store a city spreads
-// work across (cmd/gc's `gc ready`); it accepts every flag the queries in this
-// file generate, so the swap is the command word and nothing else. That is a
+// `bd` resolves from the working directory; no generated ready read uses it.
+// gcReadyCommand, the reader they all use, is the in-process federation over
+// every store a city spreads work across (cmd/gc's `gc ready`); `gc hook` narrows
+// it to one store per leg in a single-store city with rigs. It accepts every
+// flag the queries in this file generate, so the two differ in the command word
+// and nothing else. That is a
 // claim about THESE queries, not about all of `bd ready`: `gc ready` registers
 // the generated subset and rejects the rest of bd's ready surface, which is why
 // the operator-facing refusals that steer at it say so
@@ -57,10 +59,10 @@ const (
 	bdReadyCommand = "bd ready"
 	gcReadyCommand = "gc ready"
 	// bdListInProgressCommand is the crash-recovery tier's single-store read.
-	// It is a fifth swap site alongside the four `bd ready` ones: it reads a
-	// STATUS rather than the ready set, but it is just as blind to a claim
-	// living in a relocated class binding, which is what made a session unable
-	// to see work it already owned.
+	// Unlike the ready reads it is swapped only on a FederatedReady topology: it
+	// reads a STATUS rather than the ready set, but it is just as blind to a
+	// claim living in a relocated class binding, which is what made a session
+	// unable to see work it already owned.
 	bdListInProgressCommand = "bd list --status in_progress"
 )
 

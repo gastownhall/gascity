@@ -109,6 +109,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -138,6 +140,62 @@ import (
 // not be opened has already failed the whole query at readyRigLegStores.
 func readyFederationLegs(cityPath, cityName string, cfg *config.City, cityStore beads.Store, rigStores map[string]beads.Store) ([]readywork.Leg, error) {
 	return readyLegsForTopology(cliResidencyTopology(cityPath, cfg, cityStore, rigLegsExcludingCityName(cityName, rigStores)))
+}
+
+// readyCityLegs opens the city store and every serving rig's, and returns the
+// city-wide leg list over them.
+func readyCityLegs(cityPath string, cfg *config.City) ([]readywork.Leg, error) {
+	cityStore, err := openCityStoreAtWithConfig(cityPath, cfg)
+	if err != nil {
+		return nil, err
+	}
+	rigStores, err := readyRigLegStores(cfg, cityPath)
+	if err != nil {
+		return nil, err
+	}
+	// A refused city's plan carries the refusal that names the remedy, and a
+	// work-only answer here is a short array indistinguishable from "no work"
+	// for every work query this reader backs.
+	return readyFederationLegs(cityPath, loadedCityName(cfg, cityPath), cfg, cityStore, rigStores)
+}
+
+// readyStoreLegs is the leg list of a read scoped to the one store rooted at
+// root, the city's or a rig's (hookReadyStoreRootEnv). It opens no other store.
+// A suspended rig is outside the serving frame, so it has no leg.
+func readyStoreLegs(cityPath string, cfg *config.City, root string) ([]readywork.Leg, error) {
+	root = resolveStoreScopeRoot(cityPath, root)
+	if root == resolveStoreScopeRoot(cityPath, cityPath) {
+		cityStore, err := openCityStoreAtWithConfig(cityPath, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return readyLegsForTopology(assembleResidencyTopology(cfg, cityStore, nil, nil, nil))
+	}
+	atRoot := func(rig config.Rig) bool {
+		return strings.TrimSpace(rig.Path) != "" && resolveStoreScopeRoot(cityPath, rig.Path) == root
+	}
+	serving, err := readyServingRigs(cfg, cityPath)
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(serving, atRoot)
+	if i < 0 {
+		if slices.ContainsFunc(cfg.Rigs, atRoot) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s=%q is no store of this city", hookReadyStoreRootEnv, root)
+	}
+	rigStore, err := readyRigStoreOpener(cfg)(serving[i].Path, cityPath)
+	if err != nil {
+		return nil, fmt.Errorf("rig %q store: %w", serving[i].Name, err)
+	}
+	// The plan reads a one-store topology's store as the work leg, which fails
+	// loudly; only the label says which rig it is.
+	legs, err := readyLegsForTopology(assembleResidencyTopology(cfg, rigStore, nil, nil, nil))
+	for j := range legs {
+		legs[j].Label = readyLegLabel(storeref.RigRef(serving[i].Name))
+	}
+	return legs, err
 }
 
 // readyFederationLegsOverBinding assembles the legs for an EXPLICITLY supplied

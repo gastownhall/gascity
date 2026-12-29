@@ -600,6 +600,11 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	} else {
 		stores = hookWorkQueryStores(cityPath, cfg, &a, agentForQuery, workDir, queryEnv, overrides, buildEffectiveSuspendedRigNames(cfg, st))
 	}
+	// A custom work_query runs verbatim, and a federated city's claim reads one
+	// store above; only the generated single-store query is scoped per leg.
+	if !topo.FederatedReady && a.WorkQuery == "" && len(cfg.Rigs) > 0 {
+		stores = hookStoresReadingOwnStore(stores)
+	}
 
 	// emitQueryFailure surfaces a killed/timed-out work query on the event bus
 	// so the reconciler can escalate instead of silently treating the strand as
