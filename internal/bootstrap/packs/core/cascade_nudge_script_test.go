@@ -832,7 +832,7 @@ func TestCascadeNudgeSkipsSessionAndMessageCloses(t *testing.T) {
 				t.Fatalf("cascade-nudge-on-blocker-close.sh failed: %v\n%s", err, out)
 			}
 			got, logged := countNudges(t, logPath)
-			looked := strings.Contains(logged, "gc bd dep list ga-blk")
+			looked := strings.Contains(logged, "gc bd dep list --direction=up --type=blocks --json -- ga-blk\n")
 			if looked != tc.wantLooks {
 				t.Fatalf("dep lookup for ga-blk = %v, want %v; gc calls:\n%s", looked, tc.wantLooks, logged)
 			}
@@ -873,7 +873,7 @@ func TestCascadeNudgeReadsABlockerWithNoDependentsOnce(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read gc log: %v", err)
 		}
-		return strings.Count(string(logged), "gc bd dep list ga-blk ")
+		return strings.Count(string(logged), "gc bd dep list --direction=up --type=blocks --json -- ga-blk\n")
 	}
 	run := func(n int) {
 		t.Helper()

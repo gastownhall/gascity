@@ -208,8 +208,8 @@ while IFS="$(printf '\t')" read -r blocker close_seq; do
 
     set_rig_args "$blocker"
     [ -z "$RIG_SUSPENDED" ] || continue
-    DEPS="$(gc bd dep list "$blocker" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
-            --direction=up --type=blocks --json 2>/dev/null)" || continue
+    DEPS="$(gc bd dep list ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
+            --direction=up --type=blocks --json -- "$blocker" 2>/dev/null)" || continue
     if [ "$DEPS" = "[]" ]; then
         if [ -n "$memo" ]; then
             STATE="$(echo "$STATE" | jq --arg k "$memo" --arg now "$NOW" '.[$k] = $now')"
