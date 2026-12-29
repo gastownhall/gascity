@@ -1,0 +1,24 @@
+
+
+[38;5;231m●[39m Done.                                                                         
+
+[38;5;248m✻[39m [38;5;248mCooked for 2s · done 12:47 AM[39m                        
+
+[38;5;248m[48;5;236m❯ [38;5;231mGO-REPRO bg[39m                                                                   
+
+[49m  [38;5;248mRan [1m1[0m[38;5;248m shell command
+[39m                     
+[38;5;231m●[39m Done.                        
+
+[38;5;248m✻[39m [38;5;248mChurned for 2s · done 12:47 AM · 2 shells still running[39m                       
+
+────────────────────────────────────────────────────────────────────────────────
+  [1mBackground
+[0m  [38;5;248m2 shells
+
+[39m  [38;5;153m❯[39m [38;5;248m●[39m [38;5;153msleep 622[39m   [38;5;248mrunning[39m                                             
+    [38;5;248m●[39m sleep 611   [38;5;248mrunning[39m                                                     
+
+      Earlier in this session (0)
+
+  [38;5;248m↑/↓ to navigate · x to stop · enter to view · esc to close[39m                  

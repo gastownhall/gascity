@@ -1,0 +1,24 @@
+
+[38;5;220m●[39m Task "Watch the build log" was stopped by the user
+                     
+[38;5;220m●[39m Task "Wait in the background" was stopped by the user
+
+  [38;5;248mRan [1m1[0m[38;5;248m shell command
+
+[38;5;231m●[39m Done.
+
+[38;5;248m✻[39m [38;5;248mBrewed for 2s · done 12:47 AM · 1 shell still running
+
+[39m────────────────────────────────────────────────────────────────────────────────
+  [1mWait in the background for the long integration suite to finish and then 
+[0m  [1mreport what it printed to the log
+[0m  [38;5;248mshell[39m                               
+
+  [1mStatus:[0m   running
+  [1mRuntime:[0m  7s
+  [1mCommand:[0m  sleep 633                                                 
+                                                                              
+  [1mOutput[0m                                                                        
+  [38;5;248mNo output yet[39m                  
+
+  [38;5;248m← to go back · x to stop · enter/space to close · esc to close[39m              

@@ -3,6 +3,8 @@ package tmux
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -492,6 +494,206 @@ func TestReadClaudeTaskView(t *testing.T) {
 			pane.longCommand = tc.long
 			if got := readClaudeTaskView(pane.render()); got != tc.want {
 				t.Fatalf("readClaudeTaskView = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// claudeCapture reads one screen of testdata/claude-background as
+// captureInputLines would return it. The 2.1.357-* files are `tmux capture-pane
+// -p -e -J` of a real Claude Code 2.1.357 in an 80x24 pane, driven by a local
+// mock of the Messages API (only the header's project path is replaced); the
+// background-* files are the plain captures of the same report.
+func claudeCapture(t testing.TB, name string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "claude-background", name+".txt"))
+	if err != nil {
+		t.Fatalf("reading the capture: %v", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
+		lines[i] = stripDimText(line)
+	}
+	return lines
+}
+
+// TestClaudeBackgroundMatchersReadCaptures: Claude Code 2.1.355 reworded its
+// background-task screens ("enter to view tasks", a one-shell view titled with
+// the command's description, "2 shells" for "2 active shells", lower-case key
+// hints), and gc, reading the old words, left the shells running.
+func TestClaudeBackgroundMatchersReadCaptures(t *testing.T) {
+	stoppable := func(running int) claudeTaskView {
+		return claudeTaskView{open: true, canStop: true, running: running}
+	}
+	for _, tc := range []struct {
+		capture  string
+		offers   bool
+		view     claudeTaskView
+		shells   int
+		readable bool
+	}{
+		{capture: "2.1.357-idle-one", shells: 1, readable: true},
+		{capture: "2.1.357-idle-two", shells: 2, readable: true},
+		{capture: "2.1.357-selected-one", offers: true, shells: 1, readable: true},
+		{capture: "2.1.357-selected-two", offers: true, shells: 2, readable: true},
+		{capture: "background-selected-2.1.357-80x24", offers: true, shells: 1, readable: true},
+		{capture: "2.1.357-view-one", view: stoppable(1)},
+		{capture: "background-view-2.1.357-80x24", view: stoppable(1)},
+		// The title wraps, so "shell" is not the second row under the rule.
+		{capture: "2.1.357-view-long-description", view: stoppable(1)},
+		// Without a description the title is the command, cut off.
+		{capture: "2.1.357-view-no-description", view: stoppable(1)},
+		{capture: "2.1.357-list-two", view: stoppable(2)},
+		{capture: "2.1.357-list-one", view: stoppable(1)},
+		{capture: "2.1.357-list-empty", view: claudeTaskView{open: true}},
+		{capture: "2.1.357-after-one", readable: true},
+		{capture: "2.1.357-closed", readable: true},
+	} {
+		t.Run(tc.capture, func(t *testing.T) {
+			lines := claudeCapture(t, tc.capture)
+			if got := claudeFooterOffersTaskView(lines); got != tc.offers {
+				t.Errorf("claudeFooterOffersTaskView = %t, want %t", got, tc.offers)
+			}
+			if got := readClaudeTaskView(lines); got != tc.view {
+				t.Errorf("readClaudeTaskView = %+v, want %+v", got, tc.view)
+			}
+			shells, readable := claudePaneReportsBackgroundShells(lines)
+			if shells != tc.shells || readable != tc.readable {
+				t.Errorf("claudePaneReportsBackgroundShells = (%d, %t), want (%d, %t)", shells, readable, tc.shells, tc.readable)
+			}
+		})
+	}
+}
+
+// TestReadClaudeTaskViewOfOneShell pins what makes a screen the view of one
+// shell, whose title is free text: under a rule, a title, a "shell" row and
+// then the "Status:" row. A screen with less is not the view, so no x is sent
+// to it.
+func TestReadClaudeTaskViewOfOneShell(t *testing.T) {
+	open := claudeTaskView{open: true, canStop: true, running: 1}
+	view := func(rows ...string) []string {
+		return append([]string{"  Ran 1 shell command", claudeRule}, rows...)
+	}
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  claudeTaskView
+	}{
+		{
+			"hints below the pane",
+			view("  Wait in the background", "  shell", "", "  Status:   running", "  Command:  sleep 40"),
+			open,
+		},
+		{
+			"output draws its own rule",
+			view("  Build", "  shell", "", "  Status:   running", "  Command:  make", "", "  Output",
+				"  "+claudeRule, "  ok"),
+			open,
+		},
+		{"no title", view("  shell", "", "  Status:   running"), claudeTaskView{}},
+		{"no shell row", view("  Wait in the background", "", "  Status:   running"), claudeTaskView{}},
+		{"no status row", view("  Wait in the background", "  shell", "", "  Command:  sleep 40"), claudeTaskView{}},
+		{"status not next", view("  Which one?", "  shell", "  zsh", "  Status:   running"), claudeTaskView{}},
+		{"no rule", []string{"  Wait in the background", "  shell", "", "  Status:   running"}, claudeTaskView{}},
+		{
+			"quoted above the input box",
+			view("  Wait in the background", "  shell", "", "  Status:   running", claudeRule, "❯ ", claudeRule,
+				claudeIdleFooter),
+			claudeTaskView{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := readClaudeTaskView(tc.lines); got != tc.want {
+				t.Fatalf("readClaudeTaskView = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// claudeReplayPane is a tmux executor that replays the captured screens of
+// Claude Code 2.1.357: each key moves to the screen it brought up live. A key
+// with no such move on the current screen is recorded as stray.
+type claudeReplayPane struct {
+	t *testing.T
+
+	mu     sync.Mutex
+	screen string
+	keys   []string
+	stray  []string
+}
+
+// claudeReplayMoves maps a screen and a key to the screen Claude showed next.
+var claudeReplayMoves = map[string]map[string]string{
+	"idle-one":     {"Down": "selected-one"},
+	"selected-one": {"Enter": "view-one"},
+	"view-one":     {"x": "after-one"},
+	"idle-two":     {"Down": "selected-two"},
+	"selected-two": {"Enter": "list-two"},
+	"list-two":     {"x": "list-one"},
+	"list-one":     {"x": "list-empty"},
+	"list-empty":   {"Escape": "closed"},
+}
+
+func (f *claudeReplayPane) execute(args []string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if row, ok := fakeAgentPaneRow(args); ok {
+		return row, nil
+	}
+	switch tmuxSubcommand(args) {
+	case "show-environment":
+		if slices.Contains(args, "GC_PROVIDER") {
+			return "GC_PROVIDER=claude", nil
+		}
+		return "", fmt.Errorf("unknown variable")
+	case "display-message":
+		if slices.Contains(args, "#{pane_in_mode}") {
+			return "0", nil
+		}
+	case "capture-pane":
+		data, err := os.ReadFile(filepath.Join("testdata", "claude-background", "2.1.357-"+f.screen+".txt"))
+		if err != nil {
+			f.t.Errorf("reading the capture: %v", err)
+		}
+		return string(data), err
+	case "send-keys":
+		key := args[len(args)-1]
+		f.keys = append(f.keys, key)
+		if next, ok := claudeReplayMoves[f.screen][key]; ok {
+			f.screen = next
+		} else {
+			f.stray = append(f.stray, key)
+		}
+	}
+	return "", nil
+}
+
+func (f *claudeReplayPane) executeCtx(_ context.Context, args []string) (string, error) {
+	return f.execute(args)
+}
+
+// TestClaudeStopBackgroundWorkStopsShellsOnClaude2_1_357 runs the stop over
+// the captured 2.1.357 screens, for one shell (its own view) and for two (the
+// list).
+func TestClaudeStopBackgroundWorkStopsShellsOnClaude2_1_357(t *testing.T) {
+	for _, tc := range []struct {
+		session, start, end string
+		keys                []string
+	}{
+		{"claude-bg-stop-357-one", "idle-one", "after-one", []string{"Down", "Enter", "x"}},
+		{"claude-bg-stop-357-two", "idle-two", "closed", []string{"Down", "Enter", "x", "x", "Escape"}},
+	} {
+		t.Run(tc.start, func(t *testing.T) {
+			pane := &claudeReplayPane{t: t, screen: tc.start}
+			tm := NewTmux()
+			tm.exec = pane
+			tm.backgroundStopSleep = func(context.Context, time.Duration) error { return nil }
+
+			if err := tm.StopBackgroundWork(context.Background(), tc.session); err != nil {
+				t.Fatalf("StopBackgroundWork: %v", err)
+			}
+			if !slices.Equal(pane.keys, tc.keys) || len(pane.stray) != 0 || pane.screen != tc.end {
+				t.Fatalf("keys %q (stray %q) ending on %q, want %q ending on %q", pane.keys, pane.stray, pane.screen, tc.keys, tc.end)
 			}
 		})
 	}

@@ -1,0 +1,24 @@
+
+  [38;5;248mRan [1m1[0m[38;5;248m shell command[39m                                  
+
+[38;5;231m●[39m Done.              
+
+[38;5;248m✻[39m [38;5;248mSautéed for 2s · done 12:48 AM · 1 shell still running
+[39m                                
+────────────────────────────────────────────────────────────────────────────────
+  [1msleep 655 && printf finished > /home/tester/staging/qualification/lifecycle-
+[0m  [1mclaude-interrupt-e6e8ad4f/lifecycle-claude-interrupt-e6e8ad4f/lifecycle-clau[0m  
+  [1mde-interrupt-e6e8ad4f/lifecycle-claude-interrup…[0m          
+  [38;5;248mshell[39m                                                                         
+                                                                                
+  [1mStatus:[0m   running
+  [1mRuntime:[0m  7s                                                                  
+  [1mCommand:[0m  sleep 655 && printf finished >                                     
+            /home/tester/staging/qualification/lifecycle-claude-interrupt-e6e8
+            ad4f/lifecycle-claude-interrupt-e6e8ad4f/lifecycle-claude-interrup
+            t-e6e8ad4f/lifecycle-claude-interrupt-e6e8ad4f/artifact.txt
+                                                                              
+  [1mOutput[0m                                                                        
+  [38;5;248mNo output yet[39m                  
+
+  [38;5;248m← to go back · x to stop · enter/space to close · esc to close[39m              
