@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gastownhall/gascity/internal/bdflags"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 )
@@ -90,24 +89,18 @@ func TestGcBdSplitNeverWritesACrossStoreEdge(t *testing.T) {
 	})
 }
 
-// heldIDDeps is the runEdgeCases world under one pinned bd inventory:
-// relic-1 is a migrated relic the class binding holds, and the work store
-// holds no copy of it (gc storage migrate clears that copy).
+// heldIDDeps is the runEdgeCases world (graphJudgeDeps) after gc storage
+// migrate cleared relic-1's work copy: the class binding still holds relic-1,
+// and the work store no longer does.
 func heldIDDeps(inventory string) bdClassGuardDeps {
-	deps := splitTestDeps(nil, func(id string) (beads.Bead, bdReadResult) {
-		if id == "demo-1" || id == "demo-2" {
-			return beads.Bead{ID: id, Type: "task"}, bdReadFound
+	deps := graphJudgeDeps(inventory)
+	read := deps.read
+	deps.read = func(id string) (beads.Bead, bdReadResult) {
+		if id == "relic-1" {
+			return beads.Bead{}, bdReadNotFound
 		}
-		return beads.Bead{}, bdReadNotFound
-	})
-	deps.held = func(ids []string) (map[string]bool, error) {
-		out := map[string]bool{}
-		for _, id := range ids {
-			out[id] = id == "relic-1"
-		}
-		return out, nil
+		return read(id)
 	}
-	deps.inventory = func() (*bdflags.Inventory, error) { return bdflags.InventoryByName(inventory), nil }
 	return deps
 }
 
@@ -388,8 +381,8 @@ func TestGcBdSplitShouldFixes(t *testing.T) {
 	})
 	g := bdClassFlipGuard(splitGuardTestCity(), t.TempDir(), []string{"show", "demo-1"}, func() bdClassGuardDeps {
 		d := splitTestDeps(nil, func(string) (beads.Bead, bdReadResult) { return guardTask, bdReadFound })
-		d.inventory = func() (*bdflags.Inventory, error) {
-			return nil, fmt.Errorf("%w: /opt/bd (sha256 0123456789ab) matches none", errBdUninventoried)
+		d.admission = func() (bdSplitAdmission, error) {
+			return bdSplitAdmission{}, fmt.Errorf("%w: /opt/bd (sha256 0123456789ab) matches none", errBdUninventoried)
 		}
 		return d
 	}())
@@ -398,7 +391,7 @@ func TestGcBdSplitShouldFixes(t *testing.T) {
 	}
 	g = bdClassFlipGuard(splitGuardTestCity(), t.TempDir(), []string{"show", "demo-1"}, func() bdClassGuardDeps {
 		d := splitTestDeps(nil, nil)
-		d.inventory = func() (*bdflags.Inventory, error) { return nil, errors.New("exec: bd: not found") }
+		d.admission = func() (bdSplitAdmission, error) { return bdSplitAdmission{}, errors.New("exec: bd: not found") }
 		return d
 	}())
 	if !strings.Contains(g.refusal, "exec: bd: not found") {

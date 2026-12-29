@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/searchpath"
 )
 
@@ -167,13 +168,19 @@ func (b *cappedBuffer) String() string { return b.buf.String() }
 // startup is found. That order is built from the raw HOME: the child's /tmp
 // HOME fallback never contributes search dirs.
 //
-// GITHUB_TOKEN is deliberately NOT forwarded: none of the dashboard's
-// credential-free probes (git log/diff, Beads connectivity, version probes)
-// need it, and leaking it into a git invocation whose cwd is
+// GITHUB_TOKEN is deliberately NOT forwarded: none of the dashboard's probes
+// (git log/diff, Beads connectivity, version probes) need it, and leaking it
+// into a git invocation whose cwd is
 // request-influenced would be needless credential exposure (least privilege).
 // The GIT_* settings neutralize attacker-authored repo config in a probed cwd
 // — no transport protocols and no terminal credential prompt — so a hostile
 // repo cannot drive an out-of-band helper that inherits this environment.
+//
+// The Beads connectivity probe (`bd ping`) is an authenticated request on a
+// Beads Cloud rig. It carries bd's personal-remote opt-out
+// (beads.BDPersonalRemotesOptOutEnv) like every bd gc starts: under the
+// operator's real HOME, bd would otherwise send the user's saved login for the
+// rig's URL instead of the credential ladder the city uses.
 func cleanEnv() []string {
 	home := os.Getenv("HOME")
 	path := cleanEnvPath(os.Getenv("ADMIN_PATH"), home, runtime.GOOS)
@@ -187,6 +194,7 @@ func cleanEnv() []string {
 		"NO_COLOR=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ALLOW_PROTOCOL=none",
+		beads.BDPersonalRemotesOptOutEnv + "=1",
 	}
 }
 

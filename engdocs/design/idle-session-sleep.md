@@ -121,7 +121,7 @@ The controller already has optional runtime extension points:
 These signals are uneven across providers. The design must tolerate:
 
 - full support (`tmux`, `exec` packs that declare `report-activity`,
-  `report-attachment` and `proc.exec`)
+  `report-attachment`, `idle-boundary` and either `carrier.ops` or `proc.exec`)
 - activity-only support (`k8s`, other `exec` packs)
 - no meaningful idle-boundary support (`subprocess`)
 - routed mixed capability (`auto`, `hybrid`)
@@ -495,8 +495,16 @@ Preferred path:
 2. verify no hard wake reason currently applies,
 3. call `WaitForIdle(name, shortProbeTimeout)` if the provider supports
    it,
-4. immediately re-check wake reasons,
-5. only then begin or continue an idle drain.
+4. when the routed leaf implements `runtime.BackgroundWorkObserver`, ask
+   it whether the agent has work running outside its turn (a shell a
+   Claude Code turn started in the background, a Codex background
+   terminal), and treat the proof as failed while it reports some: such
+   an agent shows the ready prompt and no spinner, so `WaitForIdle`
+   succeeds, but the drain would kill that work
+   (`idleProofHeldByBackgroundWork`, read in `launchIdleProbes` and in
+   the v2 effect pass's `provedIdle`),
+5. immediately re-check wake reasons,
+6. only then begin or continue an idle drain.
 
 If `work`, `wait`, `attached`, or `pending` appears during or after the
 probe, abort the idle-sleep attempt for that tick.
@@ -535,7 +543,8 @@ Interactive safety is stricter than worker safety:
   that session, even when an agent-level override asked for sleep
 - interactive auto-sleep therefore fails closed on k8s/ACP-style
   backends today, and on `exec` packs unless they declare
-  `report-activity`, `report-attachment` and `proc.exec`
+  `report-activity`, `report-attachment`, `idle-boundary` and either
+  `carrier.ops` or the default carrier's `proc.exec`
 
 For tmux-like providers, `WaitForIdle` must treat a foreground process
 blocked on stdin or a visible approval prompt as not idle. A provider
@@ -614,7 +623,7 @@ Provider classes in current code:
 |---|---|---|---|---|
 | `tmux` | yes | no structured pending today | yes | strongest support |
 | `k8s` | yes | no | no | timed-only sleep |
-| `exec` | script-dependent | no | pane scan over `exec` when declared | `full` with report-activity + report-attachment + proc.exec (5s idle-proof budget), otherwise `timed_only` |
+| `exec` | script-dependent | no | selected carrier's Peek followed by pane classification | `full` with report-activity + report-attachment + idle-boundary + either carrier.ops or proc.exec, with a 5s idle-proof budget; otherwise `timed_only` |
 | `subprocess` | no useful activity | no | no | disabled |
 | `acp` | yes (`session/update`, durably stamped) | yes (held `session/request_permission`, seen by the owning provider) | no | timed-only sleep |
 | `auto` / `hybrid` | routed | routed | routed | decide per session, not globally |

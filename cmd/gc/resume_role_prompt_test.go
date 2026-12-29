@@ -282,12 +282,12 @@ func TestResumeOnHookPrimedProviderNeverReplaysRolePrompt(t *testing.T) {
 	}
 }
 
-// TestResumeOnHookPrimedProviderWithBlankNudgeLandsIdle pins that with no
-// configured nudge the hook-primed resume submits NO restart turn. The role
-// is already in the system prompt through the plugin, so a content-free wake
-// turn only buys a generation that acknowledges and waits; the next human
-// message, queued nudge, or reconcile-tick claim backstop starts a real turn.
-func TestResumeOnHookPrimedProviderWithBlankNudgeLandsIdle(t *testing.T) {
+// TestResumeOnHookPrimedProviderWithBlankNudgeSendsBeacon pins that with no
+// configured nudge the hook-primed resume submits the beacon alone. The plugin
+// supplies the role but never starts a generation, and the claim backstops
+// cover pool seats only, so without a turn a named session holding work would
+// land idle. The role prompt is still never replayed.
+func TestResumeOnHookPrimedProviderWithBlankNudgeSendsBeacon(t *testing.T) {
 	prevProbe := staleResumeKeyProbe
 	staleResumeKeyProbe = func([]string, string, string, string) (present, probeable bool) { return true, true }
 	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
@@ -301,14 +301,17 @@ func TestResumeOnHookPrimedProviderWithBlankNudgeLandsIdle(t *testing.T) {
 	}
 
 	prepared := prepareResumeRoleStart(t, tp, "resume-key")
-	if prepared.cfg.Nudge != "" {
-		t.Fatalf("cfg.Nudge = %q, want no restart turn when no nudge is configured", prepared.cfg.Nudge)
+	if want := runtime.FormatBeaconAt("resume-role-city", "worker", false, time.Unix(0, 0)); prepared.cfg.Nudge != want {
+		t.Fatalf("cfg.Nudge = %q, want the bare beacon %q when no nudge is configured", prepared.cfg.Nudge, want)
+	}
+	if strings.Contains(prepared.cfg.Nudge, "Base worker prompt") {
+		t.Fatalf("cfg.Nudge = %q, want no replayed role prompt", prepared.cfg.Nudge)
 	}
 	if prepared.cfg.PromptSuffix != "" || prepared.cfg.PromptFlag != "" {
 		t.Fatalf("launch prompt = (%q, %q), want none on resume", prepared.cfg.PromptSuffix, prepared.cfg.PromptFlag)
 	}
 	// The hook still keys on the delivered marker; the role reaches the model
-	// through the plugin, so the session is primed even though nothing is sent.
+	// through the plugin, so the session is primed even though the turn omits it.
 	if prepared.cfg.Env[startupPromptDeliveredEnv] != "1" {
 		t.Fatalf("%s = %q, want 1", startupPromptDeliveredEnv, prepared.cfg.Env[startupPromptDeliveredEnv])
 	}

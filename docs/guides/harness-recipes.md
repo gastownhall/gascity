@@ -205,6 +205,17 @@ provider = "copilot"
 upstream = "copilot-custom"
 ```
 
+Copilot sessions launch with `--yolo --no-ask-user`. Copilot's `ask_user` tool
+opens a question prompt in the pane, and an unattended worker would wait at it
+indefinitely. To restore the tool for an agent you attach to and talk with,
+such as the `mayor`, opt in:
+
+```toml
+# agent.toml
+provider = "copilot"
+option_defaults = { ask_user = "on" }   # off (default) · on
+```
+
 ### Sourcegraph AMP — `provider = "amp"`
 
 Reads `AMP_URL` and `AMP_API_KEY`.
@@ -267,6 +278,61 @@ option_defaults = { model = "opencode/big-pickle" }
 [upstreams.my-provider]
 api_key     = "$MY_PROVIDER_KEY"
 api_key_env = "OPENROUTER_API_KEY"   # whatever env var the chosen provider reads
+```
+
+### DeepSeek V4 through OpenCode
+
+OpenCode selects DeepSeek's V4 models as `deepseek/deepseek-v4-pro` and
+`deepseek/deepseek-v4-flash`; run `opencode models deepseek --refresh` to confirm
+the ids your install exposes. The built-in `model` option is open, so a pin
+needs no new provider:
+
+```toml
+# agents/worker/agent.toml
+provider        = "opencode"
+upstream        = "deepseek"
+option_defaults = { model = "deepseek/deepseek-v4-pro" }
+
+# city.toml
+[upstreams.deepseek]
+api_key     = "$DEEPSEEK_KEY"
+api_key_env = "DEEPSEEK_API_KEY"
+```
+
+To offer Pro and Flash as picker choices, and title sessions with the cheaper
+model, declare a preset on top of `builtin:opencode`. `by_key` replaces only
+the inherited `model` option; `flag_template` keeps it open, so an id missing
+from `choices` still reaches the CLI:
+
+```toml
+# city.toml
+[providers.opencode-deepseek]
+base                 = "builtin:opencode"
+display_name         = "OpenCode DeepSeek V4"
+options_schema_merge = "by_key"
+title_model          = "deepseek/deepseek-v4-flash"
+
+[[providers.opencode-deepseek.options_schema]]
+key           = "model"
+label         = "Model"
+type          = "select"
+default       = "deepseek/deepseek-v4-pro"
+flag_template = ["--model", "{value}"]
+
+  [[providers.opencode-deepseek.options_schema.choices]]
+  value     = "deepseek/deepseek-v4-pro"
+  label     = "DeepSeek V4 Pro"
+  flag_args = ["--model", "deepseek/deepseek-v4-pro"]
+
+  [[providers.opencode-deepseek.options_schema.choices]]
+  value     = "deepseek/deepseek-v4-flash"
+  label     = "DeepSeek V4 Flash"
+  flag_args = ["--model", "deepseek/deepseek-v4-flash"]
+
+# agents/triage/agent.toml — routine, high-volume work on the faster model
+# provider        = "opencode-deepseek"
+# upstream        = "deepseek"
+# option_defaults = { model = "deepseek/deepseek-v4-flash" }
 ```
 
 ### Permissions

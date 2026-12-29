@@ -1,3 +1,5 @@
+//go:build unix
+
 package dolt_test
 
 import (
@@ -47,7 +49,7 @@ if [ "$1 $2" = "dolt-state fsync-probe" ]; then
 fi
 exit 1
 `, probeLog, probeMode, probeMS)
-	if err := os.WriteFile(fakeGC, []byte(body), 0o755); err != nil {
+	if err := writeFixtureFile(fakeGC, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return &stallFixture{

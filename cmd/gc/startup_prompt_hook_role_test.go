@@ -190,6 +190,60 @@ func TestStartupPromptContractHookSuppliedRoleIsNotReplayedOnResume(t *testing.T
 	}
 }
 
+// TestStartupPromptContractHookPrimedResumeWithoutNudgeSendsBeacon pins the
+// restart turn of a hook-primed resume with no configured nudge. The hook
+// supplies the role but never starts a generation, so the reconciler sends the
+// beacon alone; the worker factories carry no beacon and send no turn. No path
+// replays the role, and every path marks the session primed.
+func TestStartupPromptContractHookPrimedResumeWithoutNudgeSendsBeacon(t *testing.T) {
+	beacon := runtime.FormatBeaconAt("test-city", "worker", false, hookRoleBeaconTime)
+	for _, tc := range []struct {
+		provider string
+		session  string
+	}{
+		{provider: "opencode", session: config.SessionTransportTmux},
+		{provider: "mimocode"},
+	} {
+		city := newHookRoleContractCity(t, tc.provider, tc.session, nil)
+		city.cfg.Agents[0].Nudge = ""
+		for _, builder := range hookRoleResumeBuilders {
+			t.Run(tc.provider+"/"+builder.name, func(t *testing.T) {
+				cfg := builder.build(t, city, resumeWithKey(t), contractPromptBody)
+				want := ""
+				if builder.name == "reconciler" {
+					want = beacon
+				}
+				if cfg.Nudge != want {
+					t.Errorf("restart turn = %q, want %q", abbreviate(cfg.Nudge), want)
+				}
+				if strings.Contains(cfg.Nudge, contractPromptBody) || cfg.PromptSuffix != "" || cfg.PromptFlag != "" {
+					t.Errorf("resume replayed the role the hook already supplies: Nudge=%q PromptSuffix=%q PromptFlag=%q", abbreviate(cfg.Nudge), abbreviate(cfg.PromptSuffix), cfg.PromptFlag)
+				}
+				if cfg.Env[startupPromptDeliveredEnv] != "1" {
+					t.Errorf("%s = %q, want 1: the hook still primes the session", startupPromptDeliveredEnv, cfg.Env[startupPromptDeliveredEnv])
+				}
+			})
+		}
+	}
+}
+
+// TestResumeNudgeSuppressedStartupPromptSendsNoTurn pins that a hook-primed
+// source whose startup prompt is suppressed (a deterministic control
+// dispatcher) gets no restart turn, even though it carries a beacon.
+func TestResumeNudgeSuppressedStartupPromptSendsNoTurn(t *testing.T) {
+	src := startupPromptSource{
+		Beacon:           runtime.FormatBeaconAt("test-city", "worker", false, hookRoleBeaconTime),
+		HookEnabled:      true,
+		ResolvedProvider: &config.ResolvedProvider{Name: "opencode", BuiltinAncestor: "opencode"},
+	}
+	if !src.roleSuppliedByHook() {
+		t.Fatal("fixture must be a hook-primed source")
+	}
+	if got := src.resumeNudge(); got != "" {
+		t.Fatalf("resumeNudge = %q, want no turn when the startup prompt is suppressed", got)
+	}
+}
+
 // TestStartupPromptContractRoleStillReplayedOnResumeWithoutPerTurnHook guards
 // the other side: when no plugin carries the role into every generation, every
 // resume builder keeps replaying it in the nudge. That covers an operator's

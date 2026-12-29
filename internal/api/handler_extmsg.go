@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/session"
@@ -52,13 +53,12 @@ func (s *Server) extmsgDefaultAgentForConversation() func(extmsg.ConversationRef
 	if cfg == nil || len(cfg.ExtMsg.DefaultRoutes) == 0 {
 		return nil
 	}
-	store := s.state.SessionsBeadStore().Store
 	return func(ref extmsg.ConversationRef) string {
 		agent := cfg.ExtMsgDefaultRouteAgent(ref.Provider, ref.AccountID)
 		if agent == "" {
 			return ""
 		}
-		spec, ok, err := s.findNamedSessionSpecForTarget(store, agent)
+		spec, ok, err := s.findNamedSessionSpecForTarget(agent)
 		if err != nil || !ok {
 			log.Printf("extmsg: default-route agent %q for %s/%s does not resolve to a configured named session (err=%v)", agent, ref.Provider, ref.AccountID, err)
 			return ""
@@ -73,8 +73,8 @@ func (s *Server) extmsgDefaultAgentForConversation() func(extmsg.ConversationRef
 // without materializing one. HandleOutbound uses it to authorize publishes on
 // agent-bound conversations.
 func (s *Server) extmsgResolveSessionSelector() func(ctx context.Context, selector string) (string, error) {
-	store := s.state.SessionsBeadStore().Store
-	if store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return nil
 	}
 	return func(ctx context.Context, selector string) (string, error) {
@@ -94,11 +94,11 @@ func extmsgHandleLabel(value string) string {
 }
 
 func (s *Server) extmsgSessionHandleForSelector(selector string) string {
-	store := s.state.SessionsBeadStore().Store
-	if store == nil {
+	sessions := s.state.Stores().Sessions()
+	if sessions == (beads.SessionStore{}) {
 		return extmsgHandleLabel(selector)
 	}
-	resolvedID, err := session.ResolveSessionIDAllowClosed(store, selector)
+	resolvedID, err := session.ResolveSessionIDAllowClosed(sessions, selector)
 	if err != nil {
 		return extmsgHandleLabel(selector)
 	}
@@ -106,8 +106,8 @@ func (s *Server) extmsgSessionHandleForSelector(selector string) string {
 }
 
 func (s *Server) extmsgSessionHandleForResolvedID(resolvedID, fallback string) string {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) {
 		return extmsgHandleLabel(fallback)
 	}
 	source, ok := session.NewStore(store).ExtmsgHandleSource(resolvedID)
@@ -133,20 +133,37 @@ func (s *Server) extmsgNotifyMembers(
 	text string,
 	excludeSelector string,
 	explicitTarget string,
+	messageDetails ...extmsgNotifyReminder,
 ) {
+	messageReminder := extmsgNotifyReminder{
+		ActorDisplay: actorDisplayName, ActorKind: actorKind, Text: text, ExplicitTarget: explicitTarget,
+	}
+	if len(messageDetails) > 0 {
+		messageReminder.ProviderMessageID = messageDetails[0].ProviderMessageID
+		messageReminder.Attribution = messageDetails[0].Attribution
+	}
 	svc := s.state.ExtMsgServices()
 	// Sessions class, and a WRITE path: the member fan-out below materializes a
 	// configured named session that has no live bead yet, so through the work
 	// store on a relocated city every cold-wake mints a stranded session bead.
-	store := s.state.SessionsBeadStore().Store
-	if svc == nil || store == nil {
+	store := s.state.Stores().Sessions()
+	if svc == nil || store == (beads.SessionStore{}) {
 		return
 	}
 	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "extmsg-notify"}
-	explicitTargetSessionID := extmsgNotifyExplicitTargetSessionID(ctx, svc, conv, explicitTarget)
+	explicitTargetSessionID := extmsgNotifyExplicitTargetSessionID(ctx, svc, conv, messageReminder.ExplicitTarget)
 	members, err := svc.Transcript.ListMemberships(ctx, caller, conv)
 	if err != nil {
 		log.Printf("extmsg: ListMemberships failed for %s/%s: %v", conv.Provider, conv.ConversationID, err)
+		return
+	}
+	if len(members) == 0 {
+		// Membership is the routing truth for this fan-out: zero members means
+		// the message notifies nobody. That is legitimate for a conversation
+		// with no bound/participating sessions, but when it happens on a bound
+		// conversation it is the hq-ar4 black hole — make it observable either
+		// way instead of returning in silence.
+		log.Printf("extmsg: no transcript members for %s/%s — nobody notified (actor=%q)", conv.Provider, conv.ConversationID, actorDisplayName)
 		return
 	}
 
@@ -163,18 +180,14 @@ func (s *Server) extmsgNotifyMembers(
 
 	notifyResolved := func(sessionSelector, resolvedID string) {
 		handle := s.extmsgSessionHandleForResolvedID(resolvedID, sessionSelector)
-		nudge := s.extmsgNotice(extmsgNotifyReminder{
-			Provider:                conv.Provider,
-			ConversationID:          conv.ConversationID,
-			ActorDisplay:            actorDisplayName,
-			ActorKind:               actorKind,
-			Text:                    text,
-			RecipientSelector:       sessionSelector,
-			RecipientSessionID:      resolvedID,
-			Handle:                  handle,
-			ExplicitTarget:          explicitTarget,
-			ExplicitTargetSessionID: explicitTargetSessionID,
-		})
+		reminder := messageReminder
+		reminder.Provider = conv.Provider
+		reminder.ConversationID = conv.ConversationID
+		reminder.RecipientSelector = sessionSelector
+		reminder.RecipientSessionID = resolvedID
+		reminder.Handle = handle
+		reminder.ExplicitTargetSessionID = explicitTargetSessionID
+		nudge := s.extmsgNotice(reminder)
 		if err := s.sendBackgroundMessageToSession(ctx, store, resolvedID, nudge); err != nil {
 			log.Printf("extmsg: notify %s failed: %v", sessionSelector, err)
 		}
@@ -236,7 +249,9 @@ func (s *Server) extmsgNotifyInboundMembers(ctx context.Context, msg extmsg.Exte
 	if !msg.Actor.IsBot {
 		actorKind = "human"
 	}
-	s.extmsgNotifyMembers(ctx, msg.Conversation, msg.Actor.DisplayName, actorKind, msg.Text, "", msg.ExplicitTarget)
+	s.extmsgNotifyMembers(ctx, msg.Conversation, msg.Actor.DisplayName, actorKind, msg.Text, "", msg.ExplicitTarget, extmsgNotifyReminder{
+		ProviderMessageID: msg.ProviderMessageID, Attribution: msg.Attribution,
+	})
 }
 
 // titleCaseProvider uppercases the first ASCII byte of a provider name.
@@ -277,6 +292,11 @@ type extmsgNotifyReminder struct {
 	Handle                  string
 	ExplicitTarget          string
 	ExplicitTargetSessionID string
+	ProviderMessageID       string
+	Attribution             map[string]string
+	// AttributionOmitted replaces the attribution with a note that it was
+	// left out, for a notice it would not fit.
+	AttributionOmitted bool
 }
 
 // formatExtmsgNotifyReminder builds the inbound-message reminder body.
@@ -310,6 +330,9 @@ func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 			safeTarget,
 		)
 	}
+	if len(r.Attribution) > 0 {
+		writeExtmsgAttribution(&b, r)
+	}
 	fmt.Fprintf(&b,
 		"To reply in %s, write your response to a file and run:\n"+
 			"  gc %s reply-current --conversation-id %s --body-file <path>\n"+
@@ -320,6 +343,27 @@ func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 		r.Handle,
 	)
 	return b.String()
+}
+
+// writeExtmsgAttribution writes the reminder's provider message ID and its
+// attribution, or the note that the attribution was omitted.
+func writeExtmsgAttribution(b *strings.Builder, r extmsgNotifyReminder) {
+	messageID := extmsg.SanitizeForSystemReminder(r.ProviderMessageID)
+	if r.AttributionOmitted {
+		fmt.Fprintf(b, "Provider message ID: %q\n%s\n\n", messageID, extmsgAttributionOmittedNote)
+		return
+	}
+	// JSON encoding preserves adapter-defined strings and escapes control
+	// characters and HTML, including reminder delimiter sequences.
+	attribution, err := json.Marshal(r.Attribution)
+	if err != nil {
+		// A string dictionary is always encodable. Preserve a diagnostic
+		// if that contract ever changes rather than silently dropping it.
+		log.Printf("extmsg: encode inbound attribution: %v", err)
+		return
+	}
+	fmt.Fprintf(b, "Provider message ID: %q\nAdapter-asserted attribution (trusted only as far as the adapter): %s\n\n",
+		messageID, attribution)
 }
 
 func extmsgNotifyReminderTargetsRecipient(r extmsgNotifyReminder, target string) bool {

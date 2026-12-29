@@ -130,15 +130,20 @@ rest_smoke_tests=(
 # integration tag. Keep this manifest exact; scripts tests compare it with the
 # canonical linux/amd64 shard's tagged source declarations.
 cmd_gc_integration_tests=(
+  TestBdTrustRealPinnedBdPassesIdentity
   TestBlockedRepairOnRealBdIsHarmlessOnACleanStore
   TestBlockedRepairOnRealBdRestoresOverBlockedWork
   TestCapstoneIntegrationRealMinter
+  TestCityRestoreRoundTripsAManagedDoltSplitWithItsWisps
+  TestCmdGCIntegrationNudgeStatusPreservesAvailableStore
   TestControllerDiscoversAddedCronOrderWithoutRestart
   TestGcBdBurnAndWispGCJudgesReadRealBd
   TestGcBdBurnJudgeCoversAProxiedServerCascade
   TestGcBdCreateGraphJudgeFactsRealBd
   TestGcBdMolWispRootOnlyMintsOneWorkBead
   TestGcBdSplitJudgesMetadataAsTheStoresReadItBack
+  TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd
+  TestInitJudgeSplitBDMatchesGcBdVerdictOnRealBinaries
   TestInitializingARealEmbeddedRigLetsItCreateGcTypedBeads
   TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind
   TestManagedBeadsNativeCLICompatibility
@@ -148,8 +153,10 @@ cmd_gc_integration_tests=(
   TestPhase2WorkerCoreRealTransportProof
   TestProbeDetachedWork_RealTmuxMatchesSessionExactly
   TestProbeDetachedWork_RealTmuxOtherTMUXTMPDIRIsError
+  TestPurgeStrandedBatchedEdgeReadMatchesThePerRowReadOnRealBd
   TestPurgeStrandedMessagesOnARealBdWorkStore
   TestPurgeStrandedResumesAfterTheEdgesWereRemovedOnARealBdWorkStore
+  TestRealBdAnswersALeadingHelpFlagAsGcResolvesIt
   TestRestorePurgeLeavesOutAParentThatIsGoneOrADifferentBeadOnARealBdWorkStore
   TestRestorePurgePutsAParentBackOnARealBdWorkStore
   TestRigAddIncludeResolvesScopedRegistryPackName
@@ -158,6 +165,14 @@ cmd_gc_integration_tests=(
   TestStartRecycleSparesAZombiesOperatorPaneOnRealTmux
   TestStopRefusesARuntimeReplacedAtTheCallOnRealTmux
   TestStorageGateServesACityFromItsBeadsWorkspace
+  TestStorageMigrateAdoptsAManagedDoltLeftRunningOnTheStoppedCity
+  TestStorageMigrateDoesNotCountItsOwnPooledSessions
+  TestStorageMigrateMovesAStoppedManagedDoltCityInsideTheMaintenanceWindow
+  TestStorageMigrateRefusesAForeignSessionOnTheManagedDoltItStarted
+  TestStorageSnapshotHostedBdWorkStore
+  TestStorageSplitGuidedOnAStoppedManagedDoltCity
+  TestTheCityFloorHoldsOnARealBdStore
+  TestTheDefaultFloorOpenerReachesARealBdCity
 )
 
 join_regex() {

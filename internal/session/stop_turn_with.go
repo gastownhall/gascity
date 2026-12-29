@@ -67,10 +67,16 @@ type StopTurnOptions struct {
 	// showing the session busy (runtime.ErrWaitUnobserved, or a runtime
 	// that could not answer), since that cannot tell either; and so does a
 	// caller whose ctx deadline leaves less than stopTurnRestartBound by
-	// then, since the restart could outlive it. A restart once decided runs
-	// apart from ctx, within stopTurnRestartBound. As with
-	// Still, whether the runtime runs is a fresh liveness read's
-	// (StopTurnWith).
+	// then, since the restart could outlive it. A stop whose own waits ended
+	// on a pending interaction (an error wrapping ErrPendingInteraction: under
+	// program_status "on", a dialog the interrupted program raised since the
+	// interrupt) gets no restart either, which would discard the dialog, but
+	// an error wrapping ErrPendingInteraction and runtime.ErrTurnNotEnded,
+	// with Settle too: the stop reads its waits' error before Settle replaces
+	// it. A restart once decided runs apart from ctx, within
+	// stopTurnRestartBound; a running pool worker with no stored session key
+	// gets none (restartAfterFailedInterruptLocked). As with Still, whether
+	// the runtime runs is a fresh liveness read's (StopTurnWith).
 	Restart *StopTurnRestart
 }
 
@@ -211,6 +217,10 @@ func (m *Manager) StopTurnWith(ctx context.Context, id string, opts StopTurnOpti
 			// first key: it ended, and the stop's own waits pass.
 			waitErr = nil
 		}
+		// Read before Settle, whose error names the waits' in its text only:
+		// a wait that ended on a pending interaction withholds a restart on
+		// either path (restartWithheld).
+		pending := errors.Is(waitErr, ErrPendingInteraction)
 		if opts.Settle != nil {
 			waitErr = opts.Settle(waitErr)
 		}
@@ -218,7 +228,7 @@ func (m *Manager) StopTurnWith(ctx context.Context, id string, opts StopTurnOpti
 			if !restart || !errors.Is(waitErr, runtime.ErrTurnNotEnded) {
 				return waitErr
 			}
-			if err := restartWithheld(ctx, "stopping the turn of "+id, refusal, waitErr); err != nil {
+			if err := restartWithheld(ctx, "stopping the turn of "+id, refusal, pending, waitErr); err != nil {
 				return err
 			}
 			if err := m.restartAfterFailedInterruptLocked(ctx, by, id, b, sessName, opts.Restart); err != nil {
@@ -314,7 +324,10 @@ func (m *Manager) waitForInterruptSettleLocked(ctx context.Context, b beads.Bead
 // stop, its lease budget), which is no reason to stop the runtime, or its
 // deadline leaves less than stopTurnRestartBound, so the restart, which runs
 // apart from ctx, could outlive the caller's lease and leave a runtime
-// stopped under a lease another host may take; or the
+// stopped under a lease another host may take; or the stop's own waits ended
+// on a pending interaction (pending: under program_status "on", the
+// interrupted program reports a dialog raised since the interrupt), which a
+// restart would discard with whatever the turn left in it; or the
 // check refused the keystroke sequence's follow-up interrupt (refusal), so
 // the turn it names left Current, or the check could not tell, and whatever
 // runs now may be another turn, the ended one's successor, which a restart
@@ -325,17 +338,23 @@ func (m *Manager) waitForInterruptSettleLocked(ctx context.Context, b beads.Bead
 // follow-up interrupt failed to send with nothing before it that read the
 // session busy (errFollowUpNotSent). On the turn-scoped path Settle has
 // already replaced waitErr with a text-only error, so the latter rules
-// cannot fire there; there a follow-up goes only after the check read the
-// turn current. Nothing more is sent, the runtime is left as it is, and
-// whether the interrupt ended the turn is unknown: the error wraps
-// ErrInterruptOutcomeUnknown and runtime.ErrRuntimeUnavailable, not
-// runtime.ErrTurnNotEnded.
-func restartWithheld(ctx context.Context, what string, refusal, waitErr error) error {
+// cannot fire there, and pending is read before Settle runs; there a
+// follow-up goes only after the check read the turn current. Nothing more is
+// sent and the runtime is left as it is. Behind a pending interaction the
+// turn still runs, held by the dialog: the error wraps ErrPendingInteraction
+// and waitErr's runtime.ErrTurnNotEnded. Otherwise whether the interrupt
+// ended the turn is unknown: the error wraps ErrInterruptOutcomeUnknown and
+// runtime.ErrRuntimeUnavailable, not runtime.ErrTurnNotEnded.
+func restartWithheld(ctx context.Context, what string, refusal error, pending bool, waitErr error) error {
 	if cerr := ctx.Err(); cerr != nil {
 		return fmt.Errorf("%s: the caller's context ended before its interrupted turn was seen to end, not restarting it: %w: %w: %w (%s)", what, ErrInterruptOutcomeUnknown, runtime.ErrRuntimeUnavailable, cerr, waitErr.Error())
 	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < stopTurnRestartBound {
 		return fmt.Errorf("%s: the caller's deadline leaves less than the %s a restart may take, not restarting it: %w: %w (%s)", what, stopTurnRestartBound, ErrInterruptOutcomeUnknown, runtime.ErrRuntimeUnavailable, waitErr.Error())
+	}
+	if pending {
+		// It waits for the dialog's answer instead.
+		return fmt.Errorf("%s: the interrupted session waits on a pending interaction, not restarting it: %w: %w", what, ErrPendingInteraction, waitErr)
 	}
 	if refusal != nil {
 		return fmt.Errorf("%s: the check refused the follow-up interrupt (%s), so another turn may run now, not restarting it: %w: %w (%s)", what, refusal.Error(), ErrInterruptOutcomeUnknown, runtime.ErrRuntimeUnavailable, waitErr.Error())
@@ -366,11 +385,18 @@ func waitReadNothing(err error) bool {
 // the interrupt was sent, its turn was not seen to end, and the runtime is
 // as the stop left it. A start that fails once the runtime stopped is an
 // error wrapping ErrRestartNotStarted and no other sentinel, the start's
-// error in its text.
+// error in its text. A pool worker with no stored session key, whose resume
+// would start a fresh conversation (#9608), is neither stopped nor started
+// unless a fresh read shows its agent gone, as interrupt_now's timeout
+// restart (keylessRestartWithheld): the error wraps ErrInterruptOutcomeUnknown
+// and runtime.ErrRuntimeUnavailable.
 func (m *Manager) restartAfterFailedInterruptLocked(ctx context.Context, by Actor, id string, b beads.Bead, sessName string, r *StopTurnRestart) error {
+	what := fmt.Sprintf("restarting session %s after its interrupted turn was not seen to end", id)
+	if err := m.keylessRestartWithheld(b, sessName, r.Hints.ProcessNames, what, runtime.ErrTurnNotEnded); err != nil {
+		return err
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTurnRestartBound)
 	defer cancel()
-	what := fmt.Sprintf("restarting session %s after its interrupted turn was not seen to end", id)
 	if err := runtime.StopForCleanup(m.sp, sessName); err != nil {
 		return TurnNotEndedError(what+": stopping it", err)
 	}

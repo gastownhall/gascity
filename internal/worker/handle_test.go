@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
@@ -111,7 +112,7 @@ func TestSessionHandleStateBusyDoesNotPrimeHistoryCache(t *testing.T) {
 	workDir := t.TempDir()
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{
 		Manager:     manager,
 		SearchPaths: []string{searchBase},
@@ -565,6 +566,76 @@ func TestSessionHandleCloseUsesWorkerBoundary(t *testing.T) {
 	}
 	if bead.Status != "closed" {
 		t.Fatalf("bead status = %q, want closed", bead.Status)
+	}
+}
+
+// A start refusal stops starts and nothing else: whoever tightened the config
+// has to be able to talk to the session, look at it and stop it.
+func TestSessionHandleStartRefusalStopsOnlyStarts(t *testing.T) {
+	ctx := context.Background()
+	handle, _, sp, mgr := newTestSessionHandle(t, SessionSpec{
+		Template: "probe", Title: "Probe", Command: "claude", WorkDir: t.TempDir(), Provider: "claude",
+	})
+	operator := handleActor(t, handle, sessionpkg.ActorOperator)
+	if err := handle.Start(ctx, operator); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	info, err := mgr.Get(handle.sessionID)
+	if err != nil {
+		t.Fatalf("manager.Get: %v", err)
+	}
+	refusal := errors.New("not with these settings")
+	handle.session.StartRefusal = refusal
+	starts := map[string]func() error{
+		"Start":  func() error { return handle.Start(ctx, operator) },
+		"Attach": func() error { return handle.Attach(ctx, operator) },
+		"Message": func() error {
+			_, err := handle.Message(ctx, operator, MessageRequest{Text: "hi"})
+			return err
+		},
+		"Nudge": func() error {
+			_, err := handle.Nudge(ctx, operator, NudgeRequest{Text: "hi", Delivery: NudgeDeliveryImmediate})
+			return err
+		},
+	}
+
+	for name, call := range starts {
+		if err := call(); err != nil {
+			t.Errorf("%s on the live session: %v", name, err)
+		}
+	}
+	if _, err := handle.Peek(ctx, 5); err != nil {
+		t.Errorf("Peek: %v", err)
+	}
+	// What may stop the live session to start it again is refused beforehand.
+	sp.WaitForIdleErrors = map[string]error{info.SessionName: errors.New("still busy")}
+	for name, call := range map[string]func() error{
+		"interrupt-now message": func() error {
+			_, err := handle.Message(ctx, operator, MessageRequest{Text: "do this instead", Delivery: DeliveryIntentInterruptNow})
+			return err
+		},
+		"interrupt with a restart on failure": func() error {
+			_, err := handle.InterruptAs(ctx, operator, InterruptRequest{OnFailure: InterruptOnFailureRestart})
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, refusal) || !sp.IsRunning(info.SessionName) {
+			t.Errorf("%s = %v, session running: %v, want the refusal and the session left alone", name, err, sp.IsRunning(info.SessionName))
+		}
+	}
+	if err := handle.Stop(ctx, operator); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	for name, call := range starts {
+		if err := call(); !errors.Is(err, refusal) || !strings.Contains(err.Error(), info.ID) {
+			t.Errorf("%s on the stopped session = %v, want the refusal for %s", name, err, info.ID)
+		}
+	}
+	if sp.IsRunning(info.SessionName) {
+		t.Error("the refused session runs")
+	}
+	if err := handle.Close(ctx, operator); err != nil {
+		t.Errorf("Close: %v", err)
 	}
 }
 
@@ -2138,11 +2209,11 @@ type idleSnapshotFake struct {
 func (f *idleSnapshotFake) SnapshotIdle(string) (bool, error) { return f.idle, f.err }
 
 // A wait-idle nudge whose pre-read (runtime.IdleBoundaryNow) shows the
-// session busy, or reads indeterminate while the runtime reports a pending
-// interaction (an open dialog), is queued at once: it reports
-// no_idle_boundary without entering the 30 s idle wait and types nothing. A
-// pre-read at the boundary, or one that cannot tell, waits for idle as
-// before.
+// session busy, reads a pending choice (a numbered menu), or reads
+// indeterminate while the runtime reports a pending interaction (an open
+// dialog), is queued at once: it reports no_idle_boundary without entering
+// the 30 s idle wait and types nothing. A pre-read at the boundary, or one
+// that cannot tell, waits for idle as before.
 func TestRuntimeHandleWaitIdleBusySnapshotQueuesWithoutWaiting(t *testing.T) {
 	indeterminate := fmt.Errorf("scan: %w", runtime.ErrIdleIndeterminate)
 	for _, tc := range []struct {
@@ -2155,6 +2226,7 @@ func TestRuntimeHandleWaitIdleBusySnapshotQueuesWithoutWaiting(t *testing.T) {
 	}{
 		{name: "busy"},
 		{name: "pending", err: indeterminate, pending: &runtime.PendingInteraction{RequestID: "tmux-1", Kind: "approval", Prompt: "Allow Bash?"}},
+		{name: "pending choice", err: fmt.Errorf("scan: %w", runtime.ErrIdlePendingChoice)},
 		{name: "at the boundary", idle: true, wantWait: true, delivered: true},
 		{name: "indeterminate", err: indeterminate, wantWait: true, delivered: true},
 	} {
@@ -2233,7 +2305,7 @@ func TestRuntimeHandleNudgeWaitIdleUnsupportedProviderReturnsUndelivered(t *test
 func TestSessionCatalogUsesWorkerBoundary(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	mgr := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	mgr := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{
 		Manager: mgr,
 		Session: SessionSpec{
@@ -2659,7 +2731,7 @@ func TestSessionHandleStartUsesSessionIDOnFirstStartAndResumeAfterSuspend(t *tes
 	if err != nil {
 		t.Fatalf("Get(%q): %v", handle.sessionID, err)
 	}
-	handle.searchPaths = []string{searchBase}
+	handle.adapter.SearchPaths = []string{searchBase}
 	transcriptDir := filepath.Join(searchBase, sessionlog.ProjectSlug(info.WorkDir))
 	if err := os.MkdirAll(transcriptDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
@@ -2690,7 +2762,7 @@ func TestSessionHandleStartUsesSessionIDOnFirstStartAndResumeAfterSuspend(t *tes
 func TestSessionHandleStartUsesCurrentResumeOverridesAfterSuspend(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 
 	info, err := manager.CreateSession(
 		context.Background(), sessionpkg.CreateOptions{Template: "probe", Title: "Probe", Command: "legacy-agent", WorkDir: t.TempDir(), Provider: "legacy-agent", Env: nil, Resume: sessionpkg.ProviderResume{
@@ -2764,7 +2836,7 @@ func newTestSessionHandleWithRecorder(t *testing.T, spec SessionSpec, recorder e
 
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{
 		Manager:  manager,
 		Recorder: recorder,
@@ -3061,7 +3133,7 @@ func startKeyedClaudeHistorySession(t *testing.T) keyedClaudeHistorySession {
 	store := beads.NewMemStore()
 	// The stale-resume-key probe delay is production timing, not what these
 	// tests own; skip it so the keyed (session-id) start does not sleep.
-	manager := sessionpkg.NewManagerWithOptions(store, runtime.NewFake(), sessionpkg.WithStaleKeyDetectionWaiter(
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), runtime.NewFake(), sessionpkg.WithStaleKeyDetectionWaiter(
 		func(context.Context, string) error { return nil },
 	), sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{

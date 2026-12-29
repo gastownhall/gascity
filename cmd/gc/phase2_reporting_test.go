@@ -302,7 +302,7 @@ func resumeRestartPromptResult(tc phase2ProviderCase, prepared *preparedStart, r
 			fmt.Sprintf("%s = %q, want 1 when restart prompt is delivered", startupPromptDeliveredEnv, prepared.cfg.Env[startupPromptDeliveredEnv])).WithEvidence(evidence)
 	case hookSuppliesRole:
 		return workertest.Pass(tc.profileID, requirement,
-			fmt.Sprintf("%s on a hook-primed provider resumes with the configured nudge only, or idle when none is configured (role supplied by the hook), without replaying initial_message", label)).WithEvidence(evidence)
+			fmt.Sprintf("%s on a hook-primed provider resumes with the beacon plus the configured nudge, or the bare beacon when none is configured (role supplied by the hook), without replaying initial_message", label)).WithEvidence(evidence)
 	default:
 		return workertest.Pass(tc.profileID, requirement,
 			fmt.Sprintf("%s receives a restart prompt on resume without replaying initial_message", label)).WithEvidence(evidence)
@@ -321,8 +321,9 @@ var phase2HookSuppliesRolePerTurnFamilies = map[string]bool{
 
 // hookPrimedResumeRoleResult checks WC-INPUT-006 against a resume prepared
 // WITH provider hooks installed for the profile's family: hook-primed
-// families must deliver only the configured nudge (no rendered role prompt),
-// while every other family keeps the rendered prompt in its restart turn.
+// families must deliver the beacon plus the configured nudge, or the bare
+// beacon when none is configured (never the rendered role prompt), while every
+// other family keeps the rendered prompt in its restart turn.
 func hookPrimedResumeRoleResult(tc phase2ProviderCase, prepared *preparedStart) workertest.Result {
 	got, evidence, err := phase2PromptPayload(tc, prepared)
 	if err != nil {
@@ -365,7 +366,7 @@ func hookPrimedResumeRoleResult(tc phase2ProviderCase, prepared *preparedStart) 
 			fmt.Sprintf("cfg.Nudge = %q, want no replayed initial_message on resume", prepared.cfg.Nudge)).WithEvidence(evidence)
 	case wantHookSuppliesRole:
 		return workertest.Pass(tc.profileID, workertest.RequirementInputHookPrimedResumeRoleOmitted,
-			"hook-primed provider resumes with the configured nudge as its restart turn, or idle when none is configured; the role prompt is never replayed as a user turn").WithEvidence(evidence)
+			"hook-primed provider resumes with the beacon plus the configured nudge as its restart turn, or the bare beacon when none is configured; the role prompt is never replayed as a user turn").WithEvidence(evidence)
 	default:
 		return workertest.Pass(tc.profileID, workertest.RequirementInputHookPrimedResumeRoleOmitted,
 			"SessionStart-primed provider still receives the rendered prompt in its restart turn").WithEvidence(evidence)
@@ -380,19 +381,18 @@ func phase2Beacon(prepared *preparedStart) string {
 }
 
 // hookPrimedRestartTurnMismatch returns "" when a hook-primed profile's
-// resume nudge is the expected restart turn: exactly "" when no nudge is
-// configured (the role is in the system prompt via the plugin, so the
-// session resumes idle and the next message, queued nudge, or claim backstop
-// starts a turn), otherwise beacon + separator + configured nudge, and never
-// the rendered template. Non-empty return is the failure detail.
+// resume nudge is the expected restart turn: the bare beacon when no nudge is
+// configured (the plugin supplies the role but never starts a generation),
+// otherwise beacon + separator + configured nudge, and never the rendered
+// template. Non-empty return is the failure detail.
 func hookPrimedRestartTurnMismatch(prepared *preparedStart) string {
 	nudge := prepared.cfg.Nudge
 	if strings.Contains(nudge, "Base worker prompt") {
 		return fmt.Sprintf("cfg.Nudge = %q, want no replayed role prompt when the provider hook supplies it to every generation", nudge)
 	}
-	want := ""
+	want := phase2Beacon(prepared)
 	if configured := prepared.candidate.tp.Hints.Nudge; configured != "" {
-		want = phase2Beacon(prepared) + startupPromptNudgeSeparator + configured
+		want += startupPromptNudgeSeparator + configured
 	}
 	if nudge != want {
 		return fmt.Sprintf("cfg.Nudge = %q, want restart turn %q", nudge, want)

@@ -227,7 +227,7 @@ func (c *CachingStore) CachedList(query ListQuery) ([]Bead, bool) {
 	if !c.cacheServableForListQueryLocked(query) || len(c.dirty) > 0 {
 		return nil, false
 	}
-	return c.collectCachedListLocked(query), true
+	return c.collectCachedListLocked(query, nil), true
 }
 
 // ObservedList returns a detached active-only cache census and an opaque stamp
@@ -249,7 +249,7 @@ func (c *CachingStore) ObservedList(query ListQuery) ([]Bead, CacheObservation, 
 	if !c.observationAdmissibleLocked() {
 		return nil, CacheObservation{}, false
 	}
-	return c.collectCachedListLocked(query), CacheObservation{
+	return c.collectCachedListLocked(query, nil), CacheObservation{
 		owner:    c,
 		revision: c.observationRevision,
 		cacheRev: CacheRevision{Epoch: c.epoch, Seq: c.mutationSeq},
@@ -302,11 +302,16 @@ func (c *CachingStore) observationAdmissibleLocked() bool {
 		c.observationRevision != 0
 }
 
-// collectCachedListLocked materializes CachedList and ObservedList results.
-// Caller must hold c.mu for reading or writing.
-func (c *CachingStore) collectCachedListLocked(query ListQuery) []Bead {
+// collectCachedListLocked materializes CachedList, CachedListRefreshing and
+// ObservedList results, omitting the rows in suppressed, which a refresh of
+// the dirty rows found gone from the backing. Caller must hold c.mu for
+// reading or writing.
+func (c *CachingStore) collectCachedListLocked(query ListQuery, suppressed map[string]struct{}) []Bead {
 	cached := make([]Bead, 0, len(c.beads))
 	for _, b := range c.beads {
+		if _, gone := suppressed[b.ID]; gone {
+			continue
+		}
 		if !query.Matches(b) {
 			continue
 		}
@@ -520,6 +525,7 @@ func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string
 		return nil
 	}
 
+	now := c.clockNow()
 	var stale []string
 	for id, bead := range c.beads {
 		if _, ok := freshIDs[id]; ok {
@@ -539,6 +545,14 @@ func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string
 		if query.Status != "" && bead.SourceStatus != "" && bead.SourceStatus != query.Status {
 			continue
 		}
+		// A row deferred into the future is absent from a Live "open" by
+		// design too: a SQLite store records a deferral as its defer_until
+		// alone and leaves the row out of its raw open
+		// (sqliteListLeavesOutDeferred). Another process's close or claim of
+		// such a row waits for its event or the next reconcile, as above.
+		if query.Status == "open" && LiveOpenLeavesOut(bead, now) {
+			continue
+		}
 		stale = append(stale, id)
 	}
 	return stale
@@ -553,8 +567,18 @@ func (c *CachingStore) ListOpen(status ...string) ([]Bead, error) {
 	return c.List(query)
 }
 
-// Get returns a single bead by ID from the cache or backing store.
+// Get returns a single bead by ID from the cache or backing store. The row
+// does not vouch for its edges (Bead.DependenciesComplete) even when a backing
+// read answered it: a cache read answers as the cache, which keeps the row's
+// edges beside it, and two reads of one bead must not differ by which path
+// answered them.
 func (c *CachingStore) Get(id string) (Bead, error) {
+	b, err := c.get(id)
+	b.DependenciesComplete = false
+	return b, err
+}
+
+func (c *CachingStore) get(id string) (Bead, error) {
 	// Deferred so it runs after every unlock below: a dirty-row refresh can be
 	// the first reader to see a close or a claim made by another process.
 	defer c.announceReadInstalls()
@@ -1090,6 +1114,29 @@ func (c *CachingStore) ReadyContext(ctx context.Context, query ...ReadyQuery) ([
 	return rows, nil
 }
 
+// ReadyJudgmentContext is ReadyContext for a reader that trusts the cache
+// row by row: it judges every candidate the cache can vouch for, leaves a
+// dirty or unanswerable one unjudged rather than declining the whole read, and
+// returns the snapshot its verdicts were reached on (ReadyJudgment): each
+// judged candidate's edges, and which rows the cache held and trusted. A
+// reader that must know a verdict judged every target, rather than skipping
+// one the cache does not hold, reads this. Like ReadyContext it never reads
+// the backing: a cache that cannot vouch for any of it (not live, coverage
+// incomplete, projection degraded, busy) returns ErrCacheUnavailable.
+func (c *CachingStore) ReadyJudgmentContext(ctx context.Context, query ReadyQuery) (ReadyJudgment, error) {
+	if err := ctx.Err(); err != nil {
+		return ReadyJudgment{}, err
+	}
+	j, err := c.cachedReadyJudgment(ctx, c.readyTier(query), true)
+	if err != nil {
+		return ReadyJudgment{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ReadyJudgment{}, err
+	}
+	return j, nil
+}
+
 // CachedReady returns ready beads from the in-memory active read model.
 // The boolean reports whether the cache was initialized enough to answer
 // without touching the backing store. Unlike Ready, this can answer from a
@@ -1104,7 +1151,7 @@ func (c *CachingStore) CachedReady() ([]Bead, bool) {
 	if c.state != cacheLive && c.state != cachePartial {
 		return nil, false
 	}
-	if c.primePartialErr != nil || len(c.dirty) > 0 || c.readyReadsMustGoLive() {
+	if c.primePartialErr != nil || len(c.dirty) > 0 || c.readyReadsMustGoLive() || c.cachedEdgesAreGuessesLocked() {
 		return nil, false
 	}
 

@@ -43,6 +43,9 @@ type CachingStore struct {
 	// reconcileGate, when set, is asked before each periodic reconcile; a
 	// false answer skips that cycle (WithReconcileGate).
 	reconcileGate func() bool
+	// storeWork, when set, counts each of the cache's own background reads as
+	// its owner's store work (WithStoreWork).
+	storeWork func() (end func())
 	// now is the clock every window and due time reads (WithClock); nil
 	// reads the real one. Read it through clockNow.
 	now func() time.Time
@@ -193,6 +196,7 @@ type CachingStore struct {
 	stats          CacheStats
 	onChange       func(source ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)
 	problemf       func(string)
+	logger         *log.Logger
 	problemLog     map[string]cacheProblemLogState
 
 	// lastReconcileLogAt rate-limits the per-reconcile success log line
@@ -232,6 +236,10 @@ type CachingStore struct {
 	eventCheckAfter               func(time.Duration) <-chan time.Time
 	applyEventBeforeCommitForTest func()
 
+	// dirtyRefreshRun is the latest refresh of the dirty rows that
+	// CachedListRefreshing starts (startDirtyRefresh), nil before the first.
+	dirtyRefreshRun atomic.Pointer[dirtyRefresh]
+
 	// ownEmits holds, per row, the snapshots this cache emitted within the
 	// recency window, so applyEvent tells its own echoes from other writers'
 	// events (ownEmission). ownEmitMu guards both and is never held while
@@ -267,9 +275,10 @@ func (o CacheObservation) CacheRev() CacheRevision {
 //
 // A census is admitted only while the whole store's dirty set is empty, so any
 // dirty row withholds a covering census from every consumer. A dirty row is
-// refreshed by its next Get, by a List or Ready that overlays dirty rows, or
-// by the next reconcile. Count and CachedList never refresh one: Count falls
-// back to the backing and CachedList declines. Rows go dirty after:
+// refreshed by its next Get, by a List or Ready that overlays dirty rows, by
+// the refresh CachedListRefreshing starts, or by the next reconcile. Count
+// and CachedList never refresh one: Count falls back to the backing and
+// CachedList declines. Rows go dirty after:
 //   - a conditional write that failed and evicted (precondition, exhausted
 //     retries, or a lost CAS);
 //   - an ambiguous failure of a conditional write or SetMetadataBatch, whose
@@ -468,6 +477,9 @@ type CacheStats struct {
 	CadenceDriver string
 	// ReconcileRequests counts RequestReconcile calls.
 	ReconcileRequests int64
+	// ReconcilePaused reports that the cache's reconcile gate (WithReconcileGate)
+	// was closed when Stats ran, so its periodic re-scans are skipped until it opens.
+	ReconcilePaused bool
 }
 
 const (
@@ -617,11 +629,42 @@ func WithEventIDPrefixes(prefixes ...string) CachingStoreOption {
 // the cache resumes reconciling as soon as allowed answers true again. A
 // caller whose backing store must not be touched for a while (its scope is
 // quiescent) uses this to stop the loop's full scans without rebuilding the
-// cache.
+// cache. Stats also calls allowed, so it must be safe for concurrent use, must
+// not block, and must not call back into the cache.
 func WithReconcileGate(allowed func() bool) CachingStoreOption {
 	return func(c *CachingStore) {
 		c.reconcileGate = allowed
 	}
+}
+
+// WithStoreWork makes the cache count its own background reads (PrimeActive,
+// Prime, and each reconcile cycle, from before it asks its reconcile gate) as
+// its owner's store work: begin is called as the read starts and the func it
+// returns as the read ends.
+func WithStoreWork(begin func() (end func())) CachingStoreOption {
+	return func(c *CachingStore) {
+		c.storeWork = begin
+	}
+}
+
+// JoinCachingStoreOptions applies opts, in order, as one option.
+func JoinCachingStoreOptions(opts ...CachingStoreOption) CachingStoreOption {
+	return func(c *CachingStore) {
+		for _, opt := range opts {
+			if opt != nil {
+				opt(c)
+			}
+		}
+	}
+}
+
+// beginStoreWork counts one background read as the owner's store work
+// (WithStoreWork) and returns the func that ends it.
+func (c *CachingStore) beginStoreWork() func() {
+	if c.storeWork == nil {
+		return func() {}
+	}
+	return c.storeWork()
 }
 
 // WithClock sets the clock the cache's windows and due times read: the
@@ -646,6 +689,25 @@ func WithClock(now func() time.Time) CachingStoreOption {
 	return func(c *CachingStore) {
 		c.now = now
 	}
+}
+
+// WithLogger sends the cache's log lines (its reconcile heartbeat, cadence
+// changes, stagger and problems) to logger instead of the standard logger.
+// A nil logger keeps the default. No production cache injects a logger.
+func WithLogger(logger *log.Logger) CachingStoreOption {
+	return func(c *CachingStore) {
+		c.logger = logger
+	}
+}
+
+// logf writes one log line to the cache's logger (WithLogger), the standard
+// logger by default.
+func (c *CachingStore) logf(format string, args ...any) {
+	if c.logger != nil {
+		c.logger.Printf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // NewCachingStoreForTest wraps any Store for testing without production prefix
@@ -702,7 +764,7 @@ func (c *CachingStore) SetPrimeRetryDelayForTest(fn func(attempt int) time.Durat
 }
 
 func newCachingStore(backing Store, idPrefix string, onChange func(source ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)) *CachingStore {
-	return &CachingStore{
+	c := &CachingStore{
 		backing:             backing,
 		idPrefix:            normalizeIDPrefix(idPrefix),
 		epoch:               cacheEpochs.Add(1),
@@ -718,13 +780,14 @@ func newCachingStore(backing Store, idPrefix string, onChange func(source Change
 		readyProjectionLost: make(map[string]struct{}),
 		problemLog:          make(map[string]cacheProblemLogState),
 		onChange:            onChange,
-		problemf: func(msg string) {
-			log.Printf("beads cache: %s", msg)
-		},
-		primeRetryDelay: defaultCachePrimeRetryDelay,
-		stopCh:          make(chan struct{}),
-		reconcileKick:   make(chan struct{}, 1),
+		primeRetryDelay:     defaultCachePrimeRetryDelay,
+		stopCh:              make(chan struct{}),
+		reconcileKick:       make(chan struct{}, 1),
 	}
+	c.problemf = func(msg string) {
+		c.logf("beads cache: %s", msg)
+	}
+	return c
 }
 
 // clockNow reads the cache's clock (WithClock), the real one by default.
@@ -734,6 +797,12 @@ func (c *CachingStore) clockNow() time.Time {
 	}
 	return c.now()
 }
+
+// cachePrimeRetryWindow is how long into a full prime its failed full scan
+// may still be retried at once: three attempts that each fail at the read
+// budget fit, as they always did, while a scan that ran longer before failing
+// is left to the reconciler's backoff (prime).
+const cachePrimeRetryWindow = 3 * nativeReadRetryBudget
 
 func defaultCachePrimeRetryDelay(attempt int) time.Duration {
 	return time.Duration(attempt*5) * time.Second
@@ -999,6 +1068,9 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 		previous, hadPrevious = *opts.evicted, true
 	}
 	bead = c.absorbReadyProjectionLocked(id, bead, opts)
+	// The copy does not vouch for its edges (cloneBead): the cache's own copy
+	// of them is c.deps[id], which writes, events and scans move without
+	// touching the row.
 	c.beads[id] = cloneBead(bead)
 	c.trackCloseTransitionLocked(id, previous, hadPrevious, bead, opts.closeAnnounced, opts.closeClaimed)
 	c.trackReadUpdateLocked(id, previous, hadPrevious, bead, opts.announceRead)
@@ -1064,7 +1136,7 @@ func (c *CachingStore) absorbReadyProjectionLocked(id string, bead Bead, opts ab
 		// Nothing was lost: a row that never carried a verdict keeps answering
 		// from the dependency-derived predicate, which is all the cache ever
 		// had for it. Marking these would decline readiness for every store
-		// with no projection at all (MemStore, DoltLite) and for the rows the
+		// with no projection at all (DoltLite) and for the rows the
 		// projection skips by design (message and gc:nudge rows).
 		return bead
 	}
@@ -1112,6 +1184,34 @@ func (c *CachingStore) readyPredicateCanAnswerLocked(deps []Dep) bool {
 	return true
 }
 
+// readyEdgesJudgeableLocked is readyPredicateCanAnswerLocked for a reader
+// that trusts the cache row by row (ReadyJudgmentContext). The
+// dependency-derived predicate reads a row's direct ready-blocking edges, as
+// the Ready of a store that strands absent targets does (SQLite, the
+// in-memory stores), so for such a store it reproduces a lost verdict exactly
+// when every ready-blocking edge lands on a resident row: a non-blocking edge
+// (tracks, relates-to, parent-child) is read by none of them, and the
+// controller judges rows this way only on such a store's cache. bd's verdict
+// reads more than the predicate models: it propagates blocked-ness down
+// parent-child edges, judges a waits-for edge by the target's children rather
+// than the target, and counts a pinned target as satisfied. A parent-child
+// edge keeps the row unjudged; over a bd backing the rest is the same
+// approximation readyPredicateCanAnswerLocked makes. Caller must hold c.mu.
+func (c *CachingStore) readyEdgesJudgeableLocked(deps []Dep) bool {
+	for _, dep := range deps {
+		if dep.Type == "parent-child" {
+			return false
+		}
+		if !isReadyBlockingDependencyType(dep.Type) {
+			continue
+		}
+		if _, resident := c.beads[dep.DependsOnID]; !resident {
+			return false
+		}
+	}
+	return true
+}
+
 // markReadyProjectionLostLocked records that this row's projected verdict is
 // gone. Whether that costs the row its readiness answer is decided at read time
 // by readyProjectionUnknownLocked, so the mark itself stays a pure function of
@@ -1150,7 +1250,7 @@ func effectiveAbsorbDeps(cached []Dep, bead Bead, opts absorbOpts) []Dep {
 //
 // Two conditions, and both are needed. The row must have LOST a verdict this
 // cache held — deliberately narrower than "IsBlocked == nil", which is the
-// NORMAL state for a backing with no projection at all (MemStore, DoltLite) and
+// NORMAL state for a backing with no projection at all (DoltLite) and
 // for the rows every projection skips (closed, message, gc:nudge); declining
 // those would send every readiness read to a live backing scan, the
 // multi-second stall the projection exists to remove. And the row's own edges
@@ -1473,6 +1573,7 @@ func (c *CachingStore) fetchDirtyOverlay(todo []string, suppressed map[string]st
 // cachePartial state: filtered active queries and Get hit cache for primed
 // beads, while closed-bead queries still delegate to the backing store.
 func (c *CachingStore) PrimeActive() error {
+	defer c.beginStoreWork()()
 	c.mu.RLock()
 	startSeq, startScan := c.mutationSeq, c.scanGen
 	c.mu.RUnlock()
@@ -1557,6 +1658,7 @@ func (c *CachingStore) PrimeActive() error {
 // Retries up to 3 times on failure since bd list can time out under
 // concurrent dolt load.
 func (c *CachingStore) Prime(ctx context.Context) error {
+	defer c.beginStoreWork()()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1592,8 +1694,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	var all []Bead
 	var err error
 	var partialErr error
+	primeStart := c.clockNow()
 	for attempt := 1; attempt <= 3; attempt++ {
-		all, err = c.backing.List(cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
+		all, err = ListFullScan(c.backing, cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
 		if err == nil {
 			break
 		}
@@ -1604,6 +1707,14 @@ func (c *CachingStore) prime(ctx context.Context) error {
 			break
 		}
 		c.recordProblem(fmt.Sprintf("prime cache attempt %d/3", attempt), err)
+		if attempt < 3 && c.clockNow().Sub(primeStart) >= cachePrimeRetryWindow {
+			// A full scan that ran this long before failing — a remote store's
+			// may run to RemoteLedgerScanDeadline — is not read again at once:
+			// the reconciler, started once this returns, retries it on its own
+			// failure backoff. That bounds a failing prime to about one long
+			// attempt instead of three.
+			break
+		}
 		if attempt < 3 {
 			delay := defaultCachePrimeRetryDelay(attempt)
 			if c.primeRetryDelay != nil {
@@ -1863,6 +1974,13 @@ func (c *CachingStore) beginLazyFullPrime(now time.Time) (*fullPrimeCycle, bool,
 	if c.primeRunning {
 		return c.primeCycle, false, state != cacheUninitialized
 	}
+	if c.reconciling.Load() {
+		// A reconcile in flight reads the same full scan and installs the
+		// same snapshot (beginReconcile); starting a prime beside it would
+		// only read the store twice for one answer. Its caller takes the
+		// live backing, as for any suppressed prime.
+		return nil, false, true
+	}
 	if c.lastFullPrimeStartedAt.IsZero() {
 		return c.startFullPrimeLocked(), true, false
 	}
@@ -1951,7 +2069,7 @@ func (c *CachingStore) StartReconciler(ctx context.Context, stagger StaggerOptio
 	c.stats.StaggerOffsetMs = offset.Milliseconds()
 	c.mu.Unlock()
 
-	log.Printf("beads cache: stagger=%dms agent=%s", offset.Milliseconds(), agentID)
+	c.logf("beads cache: stagger=%dms agent=%s", offset.Milliseconds(), agentID)
 
 	go func() {
 		defer c.lifecycleWG.Done()
@@ -1985,10 +2103,15 @@ func (c *CachingStore) Stopped() <-chan struct{} {
 
 // Stats returns current cache statistics.
 func (c *CachingStore) Stats() CacheStats {
+	// The gate is immutable after construction; ask it outside c.mu so it can
+	// never deadlock against the cache.
+	paused := c.reconcileGate != nil && !c.reconcileGate()
+
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	s := c.stats
+	s.ReconcilePaused = paused
 	switch c.state {
 	case cachePartial:
 		s.State = "partial"
@@ -2163,6 +2286,32 @@ func (c *CachingStore) backingRowsCarryDependencies() bool {
 	return ok && backing.listIncludesCompleteDependencies()
 }
 
+// listDependencyOmissionStore is a backing whose listing rows may omit edges
+// the bead has, by design rather than by a projection not yet proven: a
+// NativeDoltStore whose storage a served backend opened. No listing of it will
+// ever vouch for its rows' edges.
+type listDependencyOmissionStore interface {
+	listOmitsDependencies() bool
+}
+
+// backingRowsOmitDependencies reports whether the backing's listing rows may
+// omit edges the bead has (listDependencyOmissionStore).
+func (c *CachingStore) backingRowsOmitDependencies() bool {
+	backing, ok := c.backing.(listDependencyOmissionStore)
+	return ok && backing.listOmitsDependencies()
+}
+
+// cachedEdgesAreGuessesLocked reports whether the deps entries this cache holds
+// are guesses: coverage is incomplete, and the backing's listing rows omit
+// edges by design (backingRowsOmitDependencies). An entry installed from such a
+// row reads as "no edges" whether or not the bead has any. Readiness and edge
+// reads take the backing while it holds (they need depsComplete), and the
+// strict cache-only reads decline rather than judge from such entries.
+// Caller must hold c.mu.
+func (c *CachingStore) cachedEdgesAreGuessesLocked() bool {
+	return !c.depsComplete && c.backingRowsOmitDependencies()
+}
+
 // rowAnswersEdges reports whether b, read from the backing, answers for its
 // edge set: it carries its edges, or the backing declares its rows complete.
 // A row that does not leaves the cached edges standing, which may predate a
@@ -2236,8 +2385,12 @@ func depsFromBeadFields(b Bead) []Dep {
 	return deps
 }
 
+// beadCarriesDependencyFields reports whether b states its edge set: it
+// carries edges, or the read that returned it vouches that it carries all of
+// them, none included (Bead.DependenciesComplete). A row that does neither may
+// omit edges it has.
 func beadCarriesDependencyFields(b Bead) bool {
-	return len(b.Dependencies) > 0 || len(b.Needs) > 0
+	return len(b.Dependencies) > 0 || len(b.Needs) > 0 || b.DependenciesComplete
 }
 
 func cloneDeps(deps []Dep) []Dep {

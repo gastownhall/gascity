@@ -34,9 +34,10 @@ type startupPromptSource struct {
 	Prompt       string
 	// Beacon is the bare identity line (`[city] agent • ts`, no prime
 	// instruction) that opens a resume turn when the provider hook supplies
-	// the role (roleSuppliedByHook). The worker resolvers leave it empty: they
-	// carry no configured nudge, so that resume sends no turn at all. Were
-	// they to carry one, it would go out without a beacon.
+	// the role (roleSuppliedByHook), and is the whole turn when no nudge is
+	// configured. The worker resolvers leave it empty, and that is what makes
+	// a worker-factory resume send no turn: they carry no configured nudge
+	// either. Were they to carry one, it would go out without a beacon.
 	Beacon string
 	IsACP  bool
 	// HookEnabled is config.AgentHasHooks for the launching agent: its
@@ -79,15 +80,19 @@ func (s startupPromptSource) roleSuppliedByHook() bool {
 //
 // On that hook-primed branch the turn is the beacon followed by the configured
 // nudge: the nudge is the reason for the turn, and the beacon identifies the
-// wake. With no configured nudge there is no restart turn. The role is already
-// in the system prompt through the plugin, so a content-free wake turn only
-// buys a generation that acknowledges and waits; the next human message, queued
-// nudge or claim backstop (nudgeStalledPoolClaims) starts a real turn. tmux and
-// herdr skip an empty nudge, so "" delivers nothing.
+// wake. With no configured nudge the turn is the beacon alone: the hook supplies
+// the role but never starts a generation, and the claim backstops cover pool
+// seats only, so a named session holding work would otherwise land idle. A
+// source with no Beacon (the worker resolvers) or with a suppressed startup
+// prompt sends no turn: tmux and herdr skip an empty nudge.
 func (s startupPromptSource) resumeNudge() string {
 	if s.roleSuppliedByHook() {
 		if strings.TrimSpace(s.HintNudge) == "" {
-			return ""
+			if strings.TrimSpace(s.Prompt) == "" {
+				// Startup prompt suppressed (deterministic control dispatcher).
+				return ""
+			}
+			return s.Beacon
 		}
 		return restartPromptNudge(s.Beacon, s.HintNudge)
 	}

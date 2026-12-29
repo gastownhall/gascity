@@ -45,6 +45,9 @@ func mainExitCode(args []string, stdout, stderr io.Writer) int {
 	// Also before dispatch: every MySQL connection config copies the driver
 	// logger when it is built (mysql_driver_log.go).
 	installMySQLDriverLogger()
+	// Also before dispatch, and after every init(): the beads "http" backend
+	// registration carries the resolved build version (distribution_http_backend.go).
+	registerHTTPBackend()
 	// A test-only cadence hook (internal/clock.BackstopSpeedupEnv) announces
 	// itself before anything else runs, active or ignored.
 	clock.AnnounceBackstopSpeedup(stderr)
@@ -246,9 +249,15 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 			return code
 		}
 	}
-	if target, _, findErr := root.Find(args); findErr == nil && invocationStoreMemoEligible(target) {
-		endStoreMemo := beginInvocationStoreMemo()
-		defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
+	if target, _, findErr := root.Find(args); findErr == nil {
+		defer beginInvocationConfigMemoFor(target)()
+		if invocationStoreMemoEligible(target) {
+			endStoreMemo := beginInvocationStoreMemo()
+			defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
+		}
+		if invocationBdReadMemoEligible(target) {
+			defer installInvocationBdReadMemo()()
+		}
 	}
 	executedCommand, executeErr := root.ExecuteC()
 	lifecycle.attemptFinalOutcome(resolveProductMetricsFinalOutcome(executedCommand, classification))
@@ -351,7 +360,7 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 	root.PersistentFlags().StringVar(&contextFlag, "context", "",
 		"operate the REMOTE city named by this context (~/.gc/contexts.toml)")
 	root.PersistentFlags().StringVar(&cityURLFlag, "city-url", "",
-		"operate a REMOTE city at this base URL (https, or http on a loopback host; requires --city-name). A remote target is served by the API, so --json prints the API rendering where a command has two (see gc session list --help)")
+		"operate a REMOTE city at this base URL (https, or http on a loopback host; requires --city-name). A remote target is served by the API, so --json prints the API rendering where a command has two")
 	root.PersistentFlags().StringVar(&cityNameFlag, "city-name", "",
 		"remote city name for --city-url (does not overload --city)")
 	configureJSONSchemaFlag(root)
@@ -1209,7 +1218,7 @@ func rigFromCwdDir(cityPath, cwd string, mode contextResolutionMode) string {
 	if mode.advisory || mode.cityOnly {
 		return ""
 	}
-	cfg, err := loadCityConfig(cityPath, io.Discard)
+	cfg, err := loadCityConfigForRigScan(cityPath)
 	if err != nil {
 		return ""
 	}
@@ -1399,12 +1408,28 @@ func siteBindingHasCandidate(city supervisor.CityEntry, siteBinding *config.Site
 }
 
 // loadRegisteredCityConfig loads one registered city's config for a rig-binding
-// scan. An advisory scan refuses to wait on the repo-cache lock, and takes
-// builtin packs as they already are on disk — the same staleness window shell
-// completion has always accepted.
+// scan. The scan only reads which rigs a city declares, so neither mode runs
+// the builtin-pack refresh; the command that operates the resolved city does
+// its own full load. An advisory scan additionally refuses to wait on the
+// repo-cache lock, and takes builtin packs as they already are on disk — the
+// same staleness window shell completion has always accepted.
 func loadRegisteredCityConfig(cityPath string, mode contextResolutionMode) (*config.City, error) {
 	if mode.advisory {
 		return loadCityConfigAdvisory(cityPath)
+	}
+	return loadCityConfigForRigScan(cityPath)
+}
+
+// loadCityConfigForRigScan reads a city's rigs without the builtin-pack
+// refresh. If composition over the on-disk caches fails, it falls back to the
+// full load, whose refresh can heal a rejected cache, as the scan always could.
+func loadCityConfigForRigScan(cityPath string) (*config.City, error) {
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	if err == nil {
+		return cfg, nil
+	}
+	if _, ok := missingRootCityTOML(err, cityPath); ok {
+		return nil, err
 	}
 	return loadCityConfig(cityPath, io.Discard)
 }
@@ -1648,7 +1673,7 @@ func effectiveFileStorePrefix(scopeRoot, cityPath string) string {
 			return ""
 		}
 	}
-	cfg, _, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	cfg, _, err := loadComposedCityConfig(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), skipRevisionSnapshot)
 	if err != nil {
 		return ""
 	}
@@ -1688,13 +1713,25 @@ func openExistingScopeLocalFileStore(scopeRoot, cityPath string) (*beads.FileSto
 	return openScopeLocalFileStoreForCity(scopeRoot, cityPath)
 }
 
-func openCompatibleFileStore(scopeRoot, cityPath string) (*beads.FileStore, error) {
+// compatibleFileStoreRoot returns the root of the file store
+// openCompatibleFileStore opens for scopeRoot. A scope with its own
+// .gc/beads.json, and every scope of a city on the scoped-roots layout, opens
+// the store at its own root (scoped is true); on the legacy shared layout
+// every other scope opens the city store.
+func compatibleFileStoreRoot(scopeRoot, cityPath string) (root string, scoped bool) {
 	scopeRoot = resolveStoreScopeRoot(cityPath, scopeRoot)
 	if !samePath(scopeRoot, cityPath) && scopeUsesFileStoreContract(scopeRoot) {
-		return openExistingScopeLocalFileStore(scopeRoot, cityPath)
+		return scopeRoot, true
 	}
 	if fileStoreUsesScopedRoots(cityPath) {
-		return openExistingScopeLocalFileStore(scopeRoot, cityPath)
+		return scopeRoot, true
+	}
+	return cityPath, false
+}
+
+func openCompatibleFileStore(scopeRoot, cityPath string) (*beads.FileStore, error) {
+	if root, scoped := compatibleFileStoreRoot(scopeRoot, cityPath); scoped {
+		return openExistingScopeLocalFileStore(root, cityPath)
 	}
 	return openScopeLocalFileStoreForCity(cityPath, cityPath)
 }
@@ -1827,10 +1864,14 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 	if authoritative {
 		provider = authoritativeBeadsProviderForScope(scopeRoot, runtimeCityPath)
 	}
+	// The storage migration's maintenance window forces the proxied-native
+	// lane for this city's opens alone (storage_maintenance.go). Its opens
+	// skip the memo: a scope memoized before the window took the other lane.
+	forceProxied := activeMigrationWindow(runtimeCityPath) != nil
 	// A one-shot invocation with the memo active opens each scope once; see
 	// invocation_store_memo.go. Long-lived opens never take the memo.
 	var memoEntry *invocationStoreEntry
-	if memo := activeInvocationStoreMemo(); memo != nil && !longLived {
+	if memo := activeInvocationStoreMemo(); memo != nil && !longLived && !forceProxied {
 		memoEntry = memo.entry(invocationStoreKey{scopeRoot: scopeRoot, cityPath: runtimeCityPath, provider: provider, authoritative: authoritative})
 		memoEntry.mu.Lock()
 		defer memoEntry.mu.Unlock()
@@ -1888,6 +1929,7 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 		ConditionalWrites:          mode,
 		ConditionalWritesDefaulted: conditionalWritesOpenDefaulted(cfg, mode),
 		NativeTransport:            nativeTransport,
+		ForceProxiedNative:         forceProxied,
 		LongLived:                  longLived,
 		OnConditionalWritesDegraded: func() func(beads.ConditionalWritesDegrade) {
 			flags, resolved := resolvedConditionalWritesFlags(cfg)
@@ -2068,6 +2110,11 @@ func openExecStoreAtForCityWithConfig(provider, scopeRoot, runtimeCityPath strin
 	}
 	store := beadsexec.NewStore(strings.TrimPrefix(provider, "exec:"))
 	store.SetEnv(env)
+	if !execProviderIsBdBacked(provider) {
+		// The exec protocol carries no dependency payload, and nothing under
+		// this provider is bd, where a graph plan writes one (S5 §1.4).
+		store.DeclarePayloadBlind()
+	}
 	return store, nil
 }
 

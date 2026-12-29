@@ -74,10 +74,8 @@ func buildWorkflowRunProjections(state State, requestedScopeKind, requestedScope
 	var requestedScopeErr error
 
 	for _, info := range stores {
-		if info.store == nil {
-			continue
-		}
-		openBeads, err := listActiveWorkflowProjectionBeads(info.store)
+		// Strict: the open-row read carried no marker.
+		openBeads, err := listActiveWorkflowProjectionBeads(info.leg.Strict)
 		if err != nil {
 			if requestedScopeErr == nil && info.scopeKind == requestedScopeKind && info.scopeRef == requestedScopeRef {
 				requestedScopeErr = err
@@ -99,22 +97,15 @@ func buildWorkflowRunProjections(state State, requestedScopeKind, requestedScope
 			openChildrenByRoot[rootID] = append(openChildrenByRoot[rootID], bead)
 		}
 
-		// Relic leg (S4 debt) on a scope store: a city or rig ledger holds these
-		// rows only as pre-split copies, so beads.RelicRead counts the read as
-		// debt; on the class binding the same read is legitimate.
-		// One leg of the workflowStores federation (graph, city, rigs): each
-		// leg lists only the roots it holds.
-		var roots []beads.Bead
-		err = beads.RelicRead(func() error {
-			var listErr error
-			roots, listErr = info.store.List(beads.ListQuery{
-				Metadata: map[string]string{
-					beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
-					beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
-				},
-				IncludeClosed: true,
-			})
-			return listErr
+		// One leg of the workflowStores federation (graph, city, rigs), read
+		// in its plan role (a scope leg of a split city is a relic leg, S4
+		// debt): each leg lists only the roots it holds.
+		roots, err := info.leg.Reader.List(beads.ListQuery{
+			Metadata: map[string]string{
+				beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+				beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+			},
+			IncludeClosed: true,
 		})
 		if err != nil {
 			log.Printf("api: workflow run projection closed-root list failed for %s: %v", info.ref, err)
@@ -143,7 +134,7 @@ func buildWorkflowRunProjections(state State, requestedScopeKind, requestedScope
 			}
 
 			runBeads := append([]beads.Bead{bead}, openChildrenByRoot[bead.ID]...)
-			children, childErr := info.store.List(beads.ListQuery{
+			children, childErr := info.leg.Strict.List(beads.ListQuery{
 				Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: bead.ID},
 				IncludeClosed: true,
 			})
@@ -207,10 +198,8 @@ func buildWorkflowRunProjectionsRootOnly(state State, requestedScopeKind, reques
 	var requestedScopeErr error
 
 	for _, info := range stores {
-		if info.store == nil {
-			continue
-		}
-		openBeads, err := listActiveWorkflowProjectionBeads(info.store)
+		// Strict: the open-row read carried no marker.
+		openBeads, err := listActiveWorkflowProjectionBeads(info.leg.Strict)
 		if err != nil {
 			if requestedScopeErr == nil && info.scopeKind == requestedScopeKind && info.scopeRef == requestedScopeRef {
 				requestedScopeErr = err
@@ -232,28 +221,21 @@ func buildWorkflowRunProjectionsRootOnly(state State, requestedScopeKind, reques
 			openChildrenByRoot[rootID] = append(openChildrenByRoot[rootID], bead)
 		}
 
-		// Relic leg (S4 debt) on a scope store: a city or rig ledger holds these
-		// rows only as pre-split copies, so beads.RelicRead counts the read as
-		// debt; on the class binding the same read is legitimate.
-		// One leg of the workflowStores federation (graph, city, rigs): each
-		// leg lists only the roots it holds.
-		var roots []beads.Bead
-		err = beads.RelicRead(func() error {
-			var listErr error
-			roots, listErr = info.store.List(beads.ListQuery{
-				Metadata: map[string]string{
-					beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
-					beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
-				},
-				IncludeClosed: true,
-				// The root-only projection reads only id/status/created/metadata,
-				// never labels, so skip the per-root label hydration on this
-				// closed-history scan — same rows and order, less work per root
-				// (gascity#3253). Bounding this scan further is not contract-safe
-				// because the feed orders by computed status rank, not created_at.
-				SkipLabels: true,
-			})
-			return listErr
+		// One leg of the workflowStores federation (graph, city, rigs), read
+		// in its plan role (a scope leg of a split city is a relic leg, S4
+		// debt): each leg lists only the roots it holds.
+		roots, err := info.leg.Reader.List(beads.ListQuery{
+			Metadata: map[string]string{
+				beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+				beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+			},
+			IncludeClosed: true,
+			// The root-only projection reads only id/status/created/metadata,
+			// never labels, so skip the per-root label hydration on this
+			// closed-history scan — same rows and order, less work per root
+			// (gascity#3253). Bounding this scan further is not contract-safe
+			// because the feed orders by computed status rank, not created_at.
+			SkipLabels: true,
 		})
 		if err != nil {
 			if requestedScopeErr == nil && info.scopeKind == requestedScopeKind && info.scopeRef == requestedScopeRef {
@@ -323,7 +305,7 @@ func buildWorkflowRunProjectionsRootOnly(state State, requestedScopeKind, reques
 // reappears on the next patrol.
 var activeWorkflowProjectionStatuses = []string{"in_progress", "open"}
 
-func listActiveWorkflowProjectionBeads(store beads.Store) ([]beads.Bead, error) {
+func listActiveWorkflowProjectionBeads(store beads.FederatedReader) ([]beads.Bead, error) {
 	// One Live, status-scoped read per active status, unioned by ID.
 	//
 	// The old raw scan could not gate status at all (gc-4zb): mapBdStatus folds
@@ -357,12 +339,13 @@ func listActiveWorkflowProjectionBeads(store beads.Store) ([]beads.Bead, error) 
 
 func buildOrderRunFeedItems(state State, requestedScopeKind, requestedScopeRef string, limit int) (orderRunFeedResult, error) {
 	// The feed lists order-tracking beads, which are orders class and live in
-	// the orders binding on a split city. workflowStores leads with the GRAPH
-	// binding (its own callers scan workflow roots), so on a city that relocates
-	// only graph the tracking beads would still be missed; the orders leg is
-	// appended here and deduplicated, so a city that serves both classes from
-	// one binding — the shape this build supports — reads it once.
-	stores := appendOrdersClassStoreInfo(workflowStores(state), state, workflowCityScopeRef(state.CityName()))
+	// the orders binding on a split city. The workflow legs lead with the GRAPH
+	// binding (their own callers scan workflow roots), so on a city that
+	// relocates only graph the tracking beads would still be missed; the
+	// every-order legs add the orders leg and dedupe it, so a city that serves
+	// both classes from one binding — the shape this build supports — reads it
+	// once.
+	stores := everyOrderLegs(state.Stores(), state.CityName())
 	allOrders := state.OrdersAll()
 	orderByScopedName := make(map[string]orders.Order, len(allOrders))
 	for _, order := range allOrders {
@@ -375,21 +358,14 @@ func buildOrderRunFeedItems(state State, requestedScopeKind, requestedScopeRef s
 	partialErrors := make([]string, 0)
 	var requestedScopeErr error
 	for _, info := range stores {
-		if info.store == nil {
+		if beads.IsNilStore(info.leg.Reader) {
 			continue
 		}
-		front := orders.NewStore(beads.OrdersStore{Store: info.store})
-		// Relic leg (S4 debt) on a scope store: a city or rig ledger holds these
-		// rows only as pre-split copies, so beads.RelicRead counts the read as
-		// debt; on the class binding the same read is legitimate.
 		// One leg of the order-feed federation (graph, orders binding, and
-		// the city and rig scopes for pre-cutover history).
-		var runs []orders.OrderRun
-		err := beads.RelicRead(func() error {
-			var listErr error
-			runs, listErr = front.ListTracking(limit)
-			return listErr
-		})
+		// the city and rig scopes for pre-cutover history), read in its plan
+		// role: a relocated city's scope legs are relic legs (S4 debt), the
+		// bindings federated.
+		runs, err := orders.ListTrackingOn(info.leg.Reader, limit)
 		if err != nil {
 			if requestedScopeErr == nil && info.scopeKind == requestedScopeKind && info.scopeRef == requestedScopeRef {
 				requestedScopeErr = err
@@ -402,8 +378,9 @@ func buildOrderRunFeedItems(state State, requestedScopeKind, requestedScopeRef s
 			continue
 		}
 
-		// Scoped to this store's front: LatestOpenRun is a per-store lookup, so
-		// a cache keyed only by run.Scoped must not be reused across stores.
+		// Scoped to this leg: LatestOpenRun is a per-store lookup, so a cache
+		// keyed only by run.Scoped must not be reused across legs. It read
+		// unmarked, so it reads the leg strict.
 		// Runs sharing a scoped name within this store's result (repeat runs of
 		// the same order) cost one backing lookup instead of one per run.
 		latestOpenCache := make(map[string]latestOpenRunLookup, len(runs))
@@ -413,7 +390,7 @@ func buildOrderRunFeedItems(state State, requestedScopeKind, requestedScopeRef s
 				continue
 			}
 
-			updatedAt := orderTrackingUpdatedAt(front, run, latestOpenCache)
+			updatedAt := orderTrackingUpdatedAt(info.leg.Strict, run, latestOpenCache)
 			orderDef, ok := orderByScopedName[run.Scoped]
 			title := orderTrackingTitle(run.Scoped, orderDef, ok)
 			target := orderTrackingTarget(orderDef, ok, run)
@@ -456,11 +433,11 @@ type latestOpenRunLookup struct {
 	err   error
 }
 
-func orderTrackingUpdatedAt(front *orders.Store, run orders.OrderRun, cache map[string]latestOpenRunLookup) time.Time {
+func orderTrackingUpdatedAt(leg beads.FederatedReader, run orders.OrderRun, cache map[string]latestOpenRunLookup) time.Time {
 	updatedAt := run.CreatedAt
 	lookup, cached := cache[run.Scoped]
 	if !cached {
-		latest, found, err := front.LatestOpenRun(run.Scoped)
+		latest, found, err := orders.LatestOpenRunOn(leg, run.Scoped)
 		lookup = latestOpenRunLookup{run: latest, found: found, err: err}
 		cache[run.Scoped] = lookup
 	}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -212,15 +211,16 @@ func bdDepsEndpoints(values []string) []string {
 // (beads.MetadataReadings). A write is judged under every reading: the bd CLI
 // reads a JSON null on gc.root_bead_id as "", but a native Dolt store reads it
 // as the text "null", a graph marker. bd reads a file only for a value that
-// starts with "@"; gc also judges the file a space-padded "@" names, which bd
-// rejects as JSON, but hands bd no copy of it.
+// starts with "@", and reads the path after it as written, spaces included;
+// gc also judges the file a space-padded "@" names, which bd rejects as JSON,
+// but hands bd no copy of it.
 func (in bdClassGuardInput) bdMetadataReadings(value string) ([]map[string]string, string) {
 	body := []byte(value)
 	if path, isFile := strings.CutPrefix(strings.TrimSpace(value), "@"); isFile {
 		var data []byte
 		var err error
-		if strings.HasPrefix(value, "@") {
-			data, err = in.readJudgedFile("--metadata", "@", path)
+		if exact, ok := strings.CutPrefix(value, "@"); ok {
+			data, err = in.readJudgedFile("--metadata", "@", exact)
 		} else {
 			data, err = in.readScopeFile(path)
 		}
@@ -655,7 +655,7 @@ func judgeBdImport(in bdClassGuardInput) bdClassGuard {
 	}
 	dryRun := in.args.Bool("--dry-run")
 	if split.skipped > 0 && !skipInfra && !dryRun {
-		return in.refuse("gc bd import: refused on this split city: %s holds %d row(s) of a class this store does not hold (%s). bd import would strand every one in the work store, and every later gc command would refuse until they were repaired. They are not routed to the class store either: it already holds the live copies, and replaying an archive over them would roll sessions and running graphs back. Re-run with %s to import only the %d row(s) this store holds; the rest are left out and counted. Nothing was written.",
+		return in.refuse("gc bd import: refused on this split city: %s holds %d row(s) of a class this store does not hold (%s). bd import would strand every one in the work store, where no class reader sees them and the city serves degraded until they are repaired. They are not routed to the class store either: it already holds the live copies, and replaying an archive over them would roll sessions and running graphs back. Re-run with %s to import only the %d row(s) this store holds; the rest are left out and counted. Nothing was written.",
 			source, split.skipped, formatClassCounts(split.byClass), bdImportSkipInfraFlag, len(split.keep))
 	}
 	if !dryRun {
@@ -689,7 +689,7 @@ func judgeBdImport(in bdClassGuardInput) bdClassGuard {
 	}
 	// bd re-opens a named source, so it is handed a private copy of exactly
 	// the rows judged (bd_split_judged_files.go).
-	name, err := bdWriteJudgedCopy(body, "gc-bd-import-work-*.jsonl")
+	copyPath, remove, err := bdWriteJudgedCopy(body, source)
 	if err != nil {
 		return in.refuse("gc bd import: refused: could not write the judged copy of %s: %v. Nothing was written.", source, err)
 	}
@@ -699,16 +699,16 @@ func judgeBdImport(in bdClassGuardInput) bdClassGuard {
 	var redirected []string
 	var ok bool
 	if len(in.args.positionals) == 0 {
-		redirected, ok = bdRepointFlag(in.inv, args, "--input", name)
+		redirected, ok = bdRepointFlag(in.inv, args, "--input", copyPath)
 	} else {
-		redirected, ok = bdRepointPositional(in.inv, args, source, name)
+		redirected, ok = bdRepointPositional(in.inv, args, source, copyPath)
 	}
 	if !ok {
-		_ = os.Remove(name)
+		remove()
 		return in.refuse("gc bd import: refused on this split city: gc could not point bd at the judged copy of %s (spell the source as a plain argument or --input <file>). Nothing was written.", source)
 	}
 	out.args = redirected
-	out.cleanup = func() { _ = os.Remove(name) }
+	out.cleanup = remove
 	return out
 }
 
@@ -899,6 +899,25 @@ func judgeBdMolBurn(in bdClassGuardInput) bdClassGuard {
 	return in.pass()
 }
 
+// bdSplitJudgeReads is J: the bd reads gc's own split-city judges run
+// (bdBurnChildrenArgs, bdDependentsArgs, and bdWispGCCandidates' --dry-run
+// --json re-run of the judged argv), with placeholder ids. The bd trust
+// policy hash (bdTrustPolicy) covers it, so a change to what the judges
+// read re-judges every binary.
+func bdSplitJudgeReads() []string {
+	return []string{
+		strings.Join(bdBurnChildrenArgs("<id>"), " "),
+		strings.Join(bdDependentsArgs([]string{"<id>"}), " "),
+		strings.Join(bdDryRunJSONArgs([]string{"mol", "wisp", "gc", "<judged argv>"}), " "),
+	}
+}
+
+// bdDryRunJSONArgs is argv re-run as a dry run with JSON output, as
+// bdWispGCCandidates asks bd which wisps a mol wisp gc would delete.
+func bdDryRunJSONArgs(argv []string) []string {
+	return append(slices.Clone(argv), "--dry-run", "--json")
+}
+
 // bdBurnChildrenArgs lists, in every status, type and plane and unpaged, the
 // beads bd's `list --parent` filter puts under id: its parent-child
 // dependents, and any hierarchical id below it (id.N, id.N.M) that has no
@@ -932,6 +951,9 @@ func (in bdClassGuardInput) bdBurnMembers(roots []string) ([]string, error) {
 		add(id)
 	}
 	for i := 0; i < len(members); i++ {
+		if bdIDSelectorUnsafe(members[i]) {
+			return nil, fmt.Errorf("%q is not a plain local bead id", members[i])
+		}
 		out, err := in.bdRead(bdBurnChildrenArgs(members[i])...)
 		if err != nil {
 			return nil, err
@@ -952,8 +974,11 @@ func (in bdClassGuardInput) bdBurnMembers(roots []string) ([]string, error) {
 // bdDependentsArgs lists the beads that depend on ids, through any edge type,
 // in either plane and in every status: bd's dep list read upward, one answer
 // for all of ids.
+//
+// The ids follow --, so bd never reads one as a flag; bdGuardRead refuses an
+// id that is not a plain local id before running bd.
 func bdDependentsArgs(ids []string) []string {
-	return append([]string{"dep", "list", "--direction=up", "--json"}, ids...)
+	return append([]string{"dep", "list", "--direction=up", "--json", "--"}, ids...)
 }
 
 // bdBurnDependents returns the beads outside ids that depend on one of them,
@@ -1047,6 +1072,11 @@ func judgeBdMolWispGC(in bdClassGuardInput) bdClassGuard {
 	if err != nil {
 		return in.refuse("gc bd mol wisp gc: refused on this split city: gc could not ask bd which wisps it would delete (%v). Nothing was written.", err)
 	}
+	// Fail closed: one id that is not a plain local bead id refuses the
+	// whole gc, before anything reads it, so nothing is partly deleted.
+	if i := slices.IndexFunc(wisps, bdIDSelectorUnsafe); i >= 0 {
+		return in.refuse("gc bd mol wisp gc: refused on this split city: bd's dry run selected %q, which is not a plain local bead id. Nothing was written.", wisps[i])
+	}
 	id, dependents, err := in.bindingDependentOf(wisps)
 	switch {
 	case err != nil:
@@ -1088,7 +1118,9 @@ func judgeBdMolWispGC(in bdClassGuardInput) bdClassGuard {
 // (--json, --actor and the rest, restated as --flag=value). --force makes it
 // the delete the gc itself runs on bd's direct route (deleteBatch with force
 // and no cascade, bd 1.3.2 and 1.3.0 Enterprise): it deletes without asking,
-// removes the wisps' edges, and orphans what depends on them.
+// removes the wisps' edges, and orphans what depends on them. The ids follow
+// --, so bd never reads one as a flag; the judge has already refused any id
+// that is not a plain local bead id.
 func (in bdClassGuardInput) bdWispGCDeleteArgs(ids []string) []string {
 	args := []string{"delete", "--force"}
 	for _, g := range bdflags.GlobalFlagSpecs() {
@@ -1096,7 +1128,7 @@ func (in bdClassGuardInput) bdWispGCDeleteArgs(ids []string) []string {
 			args = append(args, g.Long+"="+v)
 		}
 	}
-	return append(args, ids...)
+	return append(append(args, "--"), ids...)
 }
 
 // bdWispGCCandidates asks bd which wisps this `mol wisp gc` argv would
@@ -1111,7 +1143,7 @@ func (in bdClassGuardInput) bdWispGCCandidates() ([]string, error) {
 	if in.bdRead == nil {
 		return nil, errors.New("gc cannot ask bd for a dry run here")
 	}
-	out, err := in.bdRead(append(slices.Clone(in.bdArgs), "--dry-run", "--json")...)
+	out, err := in.bdRead(bdDryRunJSONArgs(in.bdArgs)...)
 	if err != nil {
 		return nil, err
 	}

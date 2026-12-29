@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -587,7 +588,7 @@ func TestReconcileTraceResultsObservePostTickValues(t *testing.T) {
 	loserName := spec.SessionName + "-stale"
 	loserID := mk("3", loserName)
 
-	all, err := session.ListAllSessionBeads(store, beads.ListQuery{})
+	all, err := session.ListAllSessionBeads(beadstest.Sessions(store), beads.ListQuery{})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -980,11 +981,7 @@ func TestTraceCloseDoesNotDependOnMutableFlushChannelField(t *testing.T) {
 	go tracer.runFlushLoop(flushCh)
 	close(flushCh)
 
-	select {
-	case <-tracer.flushDone:
-	case <-time.After(time.Second):
-		t.Fatal("flush loop did not exit after the original channel closed")
-	}
+	awaitClose(t, tracer.flushDone, "flush loop to exit after the original channel closed")
 }
 
 func TestTraceFlushCurrentBatchWaitBudgetDegrades(t *testing.T) {

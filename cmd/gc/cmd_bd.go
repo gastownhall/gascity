@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/spf13/cobra"
 )
 
@@ -102,12 +105,21 @@ invocation the generated work query builds, not with all of "bd ready" —
 "gc ready --help" lists what it takes. A city that relocates no class is
 unaffected.
 
-All arguments after "gc bd" are forwarded to bd unchanged, with one
-exception: a "list" that filters on the wisps (ephemeral) tier —
+All arguments after "gc bd" are forwarded to bd unchanged, with two
+exceptions. A "list" that filters on the wisps (ephemeral) tier —
 "--type=molecule", "--type=wisp", "--mol-type", "--wisp-type" — also gets
 "--include-infra". bd skips that tier on any list without the flag, so those
 filters would otherwise return [] and exit 0 on a ledger full of live
-molecules. Every other list is forwarded as written. "heartbeat
+molecules. Every other list is forwarded as written. A ready frontier —
+"ready", or "list --ready" — also gets "--exclude-type=session" and
+"--exclude-label=order-tracking". gc's per-agent session beads and per-run
+order-tracking beads are open, unassigned and unblocked for their whole
+lifetime, so bd would list them as claimable work; claiming or closing one
+edits the reconciler's own state. Each exclusion is dropped when the argv
+already names what it would hide ("--type session", "--label
+order-tracking") or already excludes it. The label exclusion is also
+dropped when "--skip-labels" is set, which bd will not combine with
+"--exclude-label". "heartbeat
 <issue-id>" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show <id>
 --watch" (or "show --current --watch", or the "view" alias) is served by gc
@@ -123,7 +135,10 @@ too. Like bd's own watch, it renders the plain form and ignores show's
 display flags (--json, --short, --long, --refs, --children). gc adds one
 subcommand of its own: "release-if-current <issue-id> <assignee>", which
 conditionally resets an in-progress assignment only when the bead still has
-that assignee.
+that assignee. It is routed by the issue id, as "show" and "update" are; the
+assignee never selects the store. It prints "released" when it cleared the
+assignment and "skipped" when that store holds the bead under another
+assignee or status, and exits 1 when that store does not hold the bead.
 
 gc bd forces BD_EXPORT_AUTO=false to prevent bd's git auto-export hook
 from wedging the wrapper after printing command output. To write a JSONL
@@ -201,6 +216,10 @@ func resolveBdInvokingGCBinary() (string, error) {
 	if !filepath.IsAbs(executable) {
 		return "", fmt.Errorf("invoking gc executable %q is not absolute", executable)
 	}
+	// canonical-path-exception: existence/resolvability only, not comparison
+	// preparation. GC_BIN pins the physical executable bd re-invokes, so an
+	// unresolvable path must be an error, never a lexical fallback
+	// (TestLoadBearingGCBinPinsStayStrict).
 	canonical, err := filepath.EvalSymlinks(executable)
 	if err != nil {
 		return "", fmt.Errorf("canonicalize invoking gc executable: %w", err)
@@ -209,7 +228,7 @@ func resolveBdInvokingGCBinary() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("stat invoking gc executable: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !info.Mode().IsRegular() || !fsys.IsExecutable(info) {
 		return "", fmt.Errorf("invoking gc executable %q is not an executable regular file", canonical)
 	}
 	return canonical, nil
@@ -285,7 +304,7 @@ func bestEffortInvokingGCBinary() string {
 // follows symlinks, so a link whose target an upgrade removed is refused too.
 func runnableGCBinary(path string) bool {
 	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
+	return err == nil && info.Mode().IsRegular() && fsys.IsExecutable(info)
 }
 
 func warnExternalBdOverrideDrift(stderr io.Writer, cityPath string, target execStoreTarget) {
@@ -343,6 +362,9 @@ func rewriteBdHeartbeatArgs(bdArgs []string) ([]string, error) {
 //
 // An `@file` body is read — relative to scopeRoot, the directory bd runs in —
 // and validated like an inline one; a file that cannot be read is refused.
+// bd reads a file only for a value that starts with "@", and reads the path
+// after it as written, spaces included, so that is the path read here; a
+// space-padded "@", which bd rejects as JSON, is read with the spaces trimmed.
 func bdRigQualifiedMetadataRefusal(cfg *config.City, scopeRoot string, bdArgs []string) (string, bool) {
 	verb, args := bdflags.SplitGlobalFlags(bdArgs)
 	// bd registers `new` as an alias for `create` (bd create --help: "Aliases:
@@ -416,6 +438,9 @@ func bdRigQualifiedMetadataRefusal(cfg *config.City, scopeRoot string, bdArgs []
 
 		metadataJSON := strings.TrimSpace(value)
 		if path, isFile := strings.CutPrefix(metadataJSON, "@"); isFile {
+			if exact, ok := strings.CutPrefix(value, "@"); ok {
+				path = exact
+			}
 			if !filepath.IsAbs(path) {
 				path = filepath.Join(scopeRoot, path)
 			}
@@ -464,9 +489,27 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// molecules. See bd_wisp_tier.go.
 	bdArgs = rewriteBdWispTierArgs(bdArgs)
 
+	// A ready frontier (`ready`, or `list --ready`) hides gc's own session and
+	// order-tracking beads, which bd would otherwise list as claimable work.
+	// See bd_ready_internal.go.
+	bdArgs = rewriteBdReadyInternalArgs(bdArgs)
+
 	// Refuse a dropped --set-metadata pair before any store work, so nothing is
 	// written and the exit code is honest. bd applies the subset and exits 0.
 	if msg, mistyped := mistypedMetadataPairRefusal(bdArgs); mistyped {
+		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+
+	// Assignee shape guard (crn-23jqc): refuse a non-empty --assignee value
+	// with an empty rig or role segment (e.g. "cairn/", "/pm", "a//b") before
+	// it reaches bd. Such a value is invisible to both --assignee=<role>
+	// exact matching and --unassigned matching, so a bead written with it
+	// becomes silently unreachable by every agent. "" (clear) is unaffected.
+	// Pure argv analysis with no store dependency, so it runs here alongside
+	// its sibling refusal — ahead of the by-ID class route, which would
+	// otherwise serve the write in process and never reach a later guard.
+	if msg, refused := bdAssigneeShapeRefusal(bdArgs); refused {
 		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -495,6 +538,45 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// A qualified //NAME/ID operand and the root -R/--remote name another bd
+	// service, and gc bd acts on this city's store only: refuse them on every
+	// city before any guard below reads an id or runs bd
+	// (bd_qualified_operand.go). A bead id never starts with // or -, so the
+	// write-id guard below never reads one that does.
+	split := workStoreClassHolds(cfg) != nil
+	nonExact := false
+	scopeInventory := sync.OnceValues(func() (*bdflags.Inventory, error) {
+		adm, err := bdSplitInventoryResolver(cityPath, cfg, target)
+		nonExact = err == nil && adm.inv != nil && !adm.exact()
+		return adm.inv, err
+	})
+	if msg, refused := bdOtherServiceRefusal(bdArgs, split, scopeInventory); refused {
+		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	// A non-exact admission proves the pinned tree only for what a split
+	// city's gc bd forwards and routes through, and a split city refuses
+	// every other command. Elsewhere gc bd forwards every command, so such a
+	// binary also gets the conservative scans a binary no pin matches gets.
+	if nonExact && !split {
+		if msg, refused := bdOtherServiceRefusal(bdArgs, split, nil); refused {
+			fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+	}
+	// The write guard and the close gate read argv through bdGuardArgsFor
+	// (bd_guard_verb.go): the canonical verb first, whatever alias, leading
+	// global flags or command flags before the verb argv uses. bd itself
+	// still runs bdArgs.
+	guardArgs := bdGuardArgsFor(bdArgs, scopeInventory)
+	if ids, ok, _ := bdMutationWriteIDs(guardArgs); ok && slices.ContainsFunc(ids, bdNotABeadID) {
+		fmt.Fprintln(stderr, bdQualifiedOperandRefusalMsg) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if _, _, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok && err != nil {
+		fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// A `--metadata @file` is read once, here, and every check below and bd
 	// read that private copy (bd_metadata_file_pin.go).
 	bdArgs, unpinMetadata, err := bdPinMetadataFiles(target.ScopeRoot, bdArgs)
@@ -503,7 +585,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer unpinMetadata()
-	if msg, refused := bdRigQualifiedMetadataRefusal(cfg, target.ScopeRoot, bdArgs); refused {
+	// The flag guards (the dropped-pair and assignee-shape refusals above,
+	// and the rig-qualified metadata refusal) read the argv as bd does as
+	// well, now that the inventory of the bd about to run is known: a flag
+	// written before the verb is read as it is after it
+	// (bd_flag_guards.go).
+	if msg, refused := bdFlagGuardRefusal(cfg, target.ScopeRoot, bdArgs, scopeInventory); refused {
 		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -578,15 +665,22 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// `update --add-label wisp`, `label add <id> gc:session`, `update --type
 	// message`, or an `import` of an archive taken before the split each turn
 	// work-store rows into infrastructure-class rows in place, and one such row
-	// makes every later routed gc command refuse until the fleet is stopped. It
-	// runs after the by-id door, which has already served or refused every
-	// binding resident, so what reaches it is the work scope's. A single-store
-	// city holds every class in its one store and the guard passes everything
-	// through unchanged.
+	// is invisible to its class readers until it is repaired. It
+	// runs after the by-id door (maybeRouteBdByID), which serves or refuses
+	// the binding residents it probes: the subjects of a served verb, a write
+	// mutation, a by-id read or a subject-table verb (bdByIDSubjectTable),
+	// and every reserved-prefix id an argv OUTSIDE that table addresses. It
+	// does not probe a non-subject position of a table verb (comment text, a
+	// `dep remove` target, a label), nor a work-prefixed id in an argv no
+	// scanner reduces to subjects (a verb in no table, a flag outside the
+	// manifest), so such an argv can reach this guard naming a binding
+	// resident; the guard does not decide residence (bdClassFlipGuard). A
+	// single-store city holds every class in its one store and the guard
+	// passes everything through unchanged.
 	var classGuardStore beads.Store
 	classGuard := bdClassFlipGuard(cfg, target.ScopeRoot, bdArgs, bdClassGuardDeps{
 		stdin: os.Stdin,
-		inventory: func() (*bdflags.Inventory, error) {
+		admission: func() (bdSplitAdmission, error) {
 			return bdSplitInventoryResolver(cityPath, cfg, target)
 		},
 		held: func(ids []string) (map[string]bool, error) {
@@ -637,6 +731,9 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, classGuard.notice) //nolint:errcheck // best-effort stderr
 	}
 	bdArgs = classGuard.args
+	// The class guard consumes gc's own flags (--gc-allow-dangling-edges) and
+	// may rewrite the argv: the guard and the gate read the argv bd runs.
+	guardArgs = bdGuardArgsFor(bdArgs, scopeInventory)
 
 	// Disclose which store answers a read-only passthrough, so a zero-row
 	// result is distinguishable from a true empty (gastownhall/gascity#5170).
@@ -698,12 +795,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		guardStore beads.Store
 		guardBeads map[string]beads.Bead
 	)
-	if writeIDs, writeOK, ambiguous := bdMutationWriteIDs(bdArgs); writeOK {
+	if writeIDs, writeOK, ambiguous := bdMutationWriteIDs(guardArgs); writeOK {
 		if ambiguous {
 			fmt.Fprintf(stderr, "gc bd: cannot safely verify bead IDs (unrecognized flag in args %v); aborting to prevent substring-resolution mutation of the wrong bead\n", bdArgs) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		if len(writeIDs) > 0 && bdWriteGuardNeedsRead(bdArgs, writeIDs, target.ScopeRoot) {
+		if len(writeIDs) > 0 && bdWriteGuardNeedsRead(guardArgs, writeIDs, target.ScopeRoot) {
 			store := bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
 			guardStore = store
 			guardBeads = make(map[string]beads.Bead, len(writeIDs))
@@ -747,7 +844,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// blocks the close only when GC_WORK_RECORD_ENFORCE is set. Reuses the
 	// store/beads the write-ID guard above already opened and read, and the
 	// config the caller already loaded.
-	if runWorkRecordCloseGate(bdArgs, target.ScopeRoot, cityPath, cfg, guardStore, guardBeads, stderr) {
+	if runWorkRecordCloseGate(guardArgs, target.ScopeRoot, cityPath, cfg, guardStore, guardBeads, stderr) {
 		return 1
 	}
 
@@ -792,7 +889,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	cmd.Env = workQueryEnvForDir(env, cmd.Dir)
 	// A session closing work it claimed closes it under the identity the claim
 	// recorded, so bd's assignee check passes without --force.
-	cmd.Env = ownClaimCloseEnv(cmd.Env, bdArgs, guardBeads, os.Getenv)
+	cmd.Env = ownClaimCloseEnv(cmd.Env, guardArgs, guardBeads, os.Getenv)
 
 	// bd refuses `show --watch` in proxied-server mode, the default transport
 	// for a new city, and bd cannot call back into gc. gc serves the watch
@@ -810,6 +907,31 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}, interval, stdout, stderr)
 	}
 
+	// A heartbeat's output is held back until bd exits: when bd refused it
+	// only because the server keeps no claim leases (a Beads Cloud cell does
+	// not serve issues.heartbeat), gc answers with a read-only check of the
+	// claim instead of bd's refusal (bd_heartbeat_unleased.go). Any other
+	// outcome is replayed exactly as bd wrote it.
+	heartbeat := len(bdArgs) == 2 && bdArgs[0] == "heartbeat"
+	var heartbeatStdout, heartbeatStderr bytes.Buffer
+	if heartbeat {
+		cmd.Stdout = &heartbeatStdout
+		cmd.Stderr = io.MultiWriter(&heartbeatStderr, stderrScan)
+	}
+
+	// A plain claim's output is held back until bd exits: when the claim
+	// failed for any reason but the bead's own state, gc reads the bead back,
+	// and a claim that landed for the caller is answered as one rather than
+	// reported as a failure the caller would walk away from
+	// (claim_unknown_outcome.go). Any other outcome is replayed exactly as bd
+	// wrote it.
+	claimID, claimJSON, claim := bdClaimPassthrough(bdArgs)
+	var claimStdout, claimStderr bytes.Buffer
+	if claim {
+		cmd.Stdout = &claimStdout
+		cmd.Stderr = io.MultiWriter(&claimStderr, stderrScan)
+	}
+
 	traceStart := time.Now()
 	runErr := cmd.Run()
 	traceExit := 0
@@ -822,6 +944,38 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	beads.TraceBDCall("go:gc-bd-passthrough", target.ScopeRoot, bdArgs, traceStart, traceExit, runErr)
+
+	if heartbeat {
+		claimReader := func() beadReader {
+			if guardStore == nil {
+				guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+			}
+			return guardStore
+		}
+		if code, answered := answerBdHeartbeatRefusal(traceExit, &heartbeatStdout, &heartbeatStderr, bdArgs[1], cmd.Env, claimReader, stdout, stderr); answered {
+			return code
+		}
+		_, _ = stdout.Write(heartbeatStdout.Bytes())
+		_, _ = stderr.Write(heartbeatStderr.Bytes())
+	}
+
+	if claim {
+		readBack := func(id string) (beads.Bead, error) {
+			if guardStore == nil {
+				guardStore = bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
+			}
+			return guardStore.Get(id)
+		}
+		code, answered, note := answerBdClaimFailure(traceExit, &claimStdout, &claimStderr, claimID, claimJSON, cmd.Env, readBack, stdout, stderr)
+		if answered {
+			return code
+		}
+		_, _ = stdout.Write(claimStdout.Bytes())
+		_, _ = stderr.Write(claimStderr.Bytes())
+		if note != "" {
+			_, _ = io.WriteString(stderr, note)
+		}
+	}
 
 	if runErr != nil {
 		if traceExit > 0 {
@@ -854,7 +1008,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 
 	// A close the bd subprocess just made reaches the supervisor's run views
 	// only through the city event log, so announce it (bd_close_events.go).
-	announceBdPassthroughCloses(cityPath, guardStore, guardBeads, bdArgs)
+	announceBdPassthroughCloses(cityPath, guardStore, guardBeads, guardArgs)
 	return 0
 }
 
@@ -864,6 +1018,10 @@ func parseBdReleaseIfCurrentArgs(args []string) (id, expectedAssignee string, ok
 	}
 	if len(args) != 3 || invalidBdReleaseIfCurrentArg(args[1]) || invalidBdReleaseIfCurrentArg(args[2]) {
 		return "", "", true, fmt.Errorf("usage: gc bd release-if-current <issue-id> <assignee>")
+	}
+	if bdNotABeadID(args[1]) {
+		// A bead id never starts with // or -: refuse before anything reads it.
+		return "", "", true, errors.New(strings.TrimPrefix(bdQualifiedOperandRefusalMsg, "gc bd: "))
 	}
 	return args[1], args[2], true, nil
 }
@@ -896,6 +1054,9 @@ func invalidBdReleaseIfCurrentArg(value string) bool {
 // All returned IDs must be verified via BdStore.Get (exact-ID guard) before
 // the mutation is forwarded to the bd subprocess.
 func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
+	// An alias (close's done, heartbeat's hb) or a leading global flag does
+	// not hide the verb (bdGuardArgv).
+	args = bdGuardArgv(args, nil)
 	if len(args) == 0 {
 		return nil, false, false
 	}
@@ -908,7 +1069,7 @@ func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
 
 	// The flag sets are the complete value-consuming and boolean (no-value)
 	// flags for this subcommand, in both long and short form, sourced from
-	// `bd <sub> --help` (bd 1.3.2, 2026-10-24). Unknown flags not in either set
+	// `bd <sub> --help` (bd 1.3.4, 2026-11-04). Unknown flags not in either set
 	// make the scan ambiguous.
 	ids, ambiguous = bdScanPositionalIDs(args[1:], bdSubcmdValueFlags(sub), bdSubcmdBoolFlags(sub), nil)
 	if ambiguous {
@@ -948,6 +1109,25 @@ func bdScanPositionalIDs(rest []string, valueFlags, boolFlags, idValueFlags map[
 			continue
 		}
 		// Flag token.
+		// A single-dash token of several letters (-qv, -reason) is
+		// shorthand letters, as pflag reads it: -reason is -r with the value
+		// "eason", which takes no argument. A letter neither set names is
+		// ambiguous, and so is a last letter that takes the next argument:
+		// the guard's argv keeps a root flag's value with the flag before the
+		// verb (bdGuardArgvAt), where pflag gives this letter the next
+		// argument instead.
+		if bdIsShortCluster(arg) {
+			short, known := bdReadShortFlags(arg, valueFlags, boolFlags)
+			if !known || short[len(short)-1].valueNext {
+				return nil, true
+			}
+			for _, f := range short {
+				if idValueFlags[f.short] && f.value != "" {
+					ids = append(ids, f.value)
+				}
+			}
+			continue
+		}
 		// --flag=value form: value is embedded, no next-arg consumed.
 		if name, value, inline := strings.Cut(arg, "="); inline {
 			if idValueFlags[name] && value != "" {
@@ -1032,6 +1212,22 @@ func doBdReleaseIfCurrent(cityPath string, cfg *config.City, target execStoreTar
 		fmt.Fprintln(stdout, "released") //nolint:errcheck // best-effort stdout
 		return 0
 	}
+	// "skipped" is the compare-and-swap verdict: this store holds the bead,
+	// and it is no longer in progress under expectedAssignee. The store answers
+	// a bead it does not hold the same way, since there is nothing there to
+	// release, so the bead is read back before the verdict is printed. A
+	// release sent to a store that does not hold the bead (an explicit --city
+	// or --rig naming another store, or an id no store holds) is an error, as
+	// `gc bd show` and `gc bd update` of that id are; callers read "skipped"
+	// as "someone else holds it" and stop.
+	if _, err := store.Get(id); err != nil {
+		if errors.Is(err, beads.ErrNotFound) {
+			fmt.Fprintf(stderr, "gc bd release-if-current: bead %q is not in the %s store; nothing was released\n", id, scopeLabel(target)) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		fmt.Fprintf(stderr, "gc bd release-if-current: %s was not released, and reading it back from the %s store failed: %v\n", id, scopeLabel(target), err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	fmt.Fprintln(stdout, "skipped") //nolint:errcheck // best-effort stdout
 	return 0
 }
@@ -1065,6 +1261,11 @@ func extractBdScopeFlags(args []string) (string, string, []string) {
 	var rigName string
 	var rest []string
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			// Everything after -- is bd's: operands, never gc's scope flags.
+			rest = append(rest, args[i:]...)
+			break
+		}
 		switch {
 		case args[i] == "--city" && i+1 < len(args):
 			cityName = args[i+1]
@@ -1156,7 +1357,7 @@ func resolveBdScopeTarget(cfg *config.City, cityPath, rigName string, args []str
 	// store AND the store the rest of the chain would pick are the same store,
 	// the answer is that store whatever the probes say — and the passthrough
 	// below is the one bd invocation the command pays.
-	candidates := bdScopeProbeCandidates(cfg, cityTarget, cityPath, args)
+	candidates := bdScopeProbeCandidates(cfg, cityTarget, cityPath, bdScopeProbeArgs(args))
 	fallback, gcRigDiscarded, fallbackErr := bdScopeFallbackTarget(cfg, cityPath, cityTarget, args)
 	if len(candidates) > 0 && fallbackErr == nil && gcRigDiscarded == "" && bdScopeCandidatesAgree(candidates, fallback) {
 		return fallback, nil
@@ -1213,6 +1414,18 @@ func bdScopeProbeCandidates(cfg *config.City, cityTarget execStoreTarget, cityPa
 	return candidates
 }
 
+// bdScopeProbeArgs narrows argv to the tokens that may name the bead whose
+// store the command runs in. A release-if-current names its bead first and the
+// expected assignee second; the assignee is an identity, often a pool
+// session's bead id that exists in the city store, so probing it would run
+// the release of a rig bead in the city store, where it is skipped.
+func bdScopeProbeArgs(args []string) []string {
+	if id, _, ok, err := parseBdReleaseIfCurrentArgs(args); ok && err == nil {
+		return []string{args[0], id}
+	}
+	return args
+}
+
 // bdScopeCandidatesAgree reports whether every candidate routes to fallback,
 // in which case no existence probe can change the resolved store.
 func bdScopeCandidatesAgree(candidates []bdScopeProbe, fallback execStoreTarget) bool {
@@ -1229,11 +1442,10 @@ func bdScopeCandidatesAgree(candidates []bdScopeProbe, fallback execStoreTarget)
 // returned rather than printed, so a caller that resolved via a candidate
 // never emits it.
 //
-// Honor -C / --directory passed to bd: if it names a path inside a registered
-// rig, use that rig's store. This lets `gc bd create -C /path/to/packs-rig ...`
-// route to the packs rig even when GC_RIG or cwd point elsewhere. The flag
-// stays in bdArgs so bd itself still sees it and changes directory
-// accordingly.
+// Honor -C / --directory: if it names a path inside a registered rig, use
+// that rig's store. doBd then refuses the flag itself (bdOtherServiceRefusal:
+// gc bd always works on the city's own store; `gc bd --rig <rig>` picks a
+// scope), so this only decides which scope that refusal is reported for.
 //
 // Then honor GC_RIG env (set by the controller on every rig agent). This is a
 // weaker signal than an explicit flag or a bead-prefix hit, but a stronger
