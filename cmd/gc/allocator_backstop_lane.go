@@ -88,6 +88,17 @@ import (
 // claim subtraction (claimsAfterRun) ends within about one run of the claim:
 // the lane's minimum gap, the run, then the planner's pass.
 //
+// A demand source whose read ran past the source deadline and answered is
+// paced (paceLateRead): the lane's duty cycle measures its passes, which never
+// outlast the deadline, not the background read, so without this a slow store
+// would hold one read in flight back to back. Its next read waits until
+// notBefore, max(patrol, D) after that read's end, where D is how long the read
+// ran; a key-less poke (poke) may start it once D has passed since that end.
+// The pass still publishes the source's last result and the steps still run,
+// as they do while a read is in flight. A read that failed is not paced: the
+// live-read backoff governs it, unchanged, so the two never stack. A read that
+// ends inside the deadline is never paced.
+//
 // Across a config reload the scale_check source serves the result the last
 // publish served, less the templates whose check changed, until the new
 // config's run ends; it ages from its own end. A pass that runs no check
@@ -113,6 +124,10 @@ const (
 	// externalReadsFreshPatrols is how many patrol intervals a source result
 	// stays fresh after its read ended.
 	externalReadsFreshPatrols = 3
+	// externalReadsPaceDouble is how many times longer than a paced source's
+	// late read its next read may run and still end while that read's result
+	// is fresh (latePaceGap).
+	externalReadsPaceDouble = 2
 	// externalReadsSafeTickTrigger names the lane in safeTick panic lines.
 	externalReadsSafeTickTrigger = "v2-external-reads"
 )
@@ -394,7 +409,15 @@ type externalReadsLane struct {
 	results  map[sourceKey]sourceResult // each source's latest ended read
 	inFlight map[sourceKey]*sourceRead
 	late     bool // a late read ended since the last collect
-	steps    []*laneStep
+	// paced holds each demand source whose last read ran past the source
+	// deadline and answered (paceLateRead); pokedAt is when the last key-less
+	// poke asked for a pass (poke); pacedWake is the wake set for the earliest
+	// paced source's next read, due at pacedWakeAt.
+	paced       map[sourceKey]sourcePace
+	pokedAt     time.Time
+	pacedWake   *time.Timer
+	pacedWakeAt time.Time
+	steps       []*laneStep
 	// servedScaleCheck is the scale_check result the last collect
 	// published, and the config it was published for; scaleCheckVoidBefore
 	// is when the last collect without the scale_check source ran.
@@ -435,6 +458,19 @@ type sourceRead struct {
 	// freshFor is how long a result stays fresh, as of the read's launch
 	// (keepLastGood): the interval may change while a read is in flight.
 	freshFor time.Duration
+	// patrol and deadline are the interval and the source deadline as of the
+	// read's launch (paceLateRead).
+	patrol, deadline time.Duration
+}
+
+// sourcePace is when a paced demand source's next read may start: at
+// notBefore, or at pokeAt once a key-less poke has come since its late read
+// started. took is how long that read ran.
+type sourcePace struct {
+	started   time.Time
+	took      time.Duration
+	pokeAt    time.Time
+	notBefore time.Time
 }
 
 // newExternalReadsLane returns a lane paced at interval (the patrol) that
@@ -449,7 +485,7 @@ func newExternalReadsLane(interval time.Duration, env func() (externalReadsEnv, 
 		interval: interval, env: env, onChange: onChange, safeTick: safeTick, events: rec, stderr: stderr, now: time.Now,
 		sourceDeadline: externalReadsSourceDeadline, scaleCheckBudget: parseBDProbeTimeout(stderr),
 		runner: shellScaleCheck, queryEnv: controllerQueryRuntimeEnv, wakeCh: make(chan struct{}, 1),
-		results: make(map[sourceKey]sourceResult), inFlight: make(map[sourceKey]*sourceRead),
+		results: make(map[sourceKey]sourceResult), inFlight: make(map[sourceKey]*sourceRead), paced: make(map[sourceKey]sourcePace),
 	}
 	l.steps = []*laneStep{{name: "demand-repairs", every: externalReadsRepairInterval, legs: sourceDemand, run: l.demandRepairs}}
 	return l
@@ -460,6 +496,18 @@ func newExternalReadsLane(interval time.Duration, env func() (externalReadsEnv, 
 func (l *externalReadsLane) wake() {
 	l.wantReads.Store(true)
 	l.signal()
+}
+
+// poke is wake for a key-less, allocator or control-dispatch enqueue or a
+// reload (plannerRuntime.wakeReads): it also lets a paced source's next read
+// start once its late read's run time has passed since that read ended, not
+// the whole pacing interval (pacedUntil). Pokes that land before then join
+// the one read that starts then.
+func (l *externalReadsLane) poke() {
+	l.mu.Lock()
+	l.pokedAt = l.now()
+	l.mu.Unlock()
+	l.wake()
 }
 
 func (l *externalReadsLane) signal() {
@@ -626,25 +674,115 @@ wait:
 	return l.collect(sources)
 }
 
-// launch starts a read of each source neither in flight nor in started, adds
-// it to started, and returns how many it started. late marks reads the pass
-// does not wait for.
+// launch starts a read of each source neither in flight, nor in started, nor
+// paced (pacedUntil), adds it to started, and returns how many it started.
+// late marks reads the pass does not wait for. A paced source it skips sets a
+// wake for when its next read may start.
 func (l *externalReadsLane) launch(sources []externalSource, started map[sourceKey]bool, late bool, ended chan<- struct{}) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.now()
+	var wakeAt time.Time
 	n := 0
 	for _, s := range sources {
 		if l.inFlight[s.key] != nil || started[s.key] {
 			continue
 		}
-		r := &sourceRead{started: l.now(), late: late, freshFor: externalReadsFreshPatrols * l.interval}
+		if due, held := l.pacedUntil(s.key, now); held {
+			if wakeAt.IsZero() || due.Before(wakeAt) {
+				wakeAt = due
+			}
+			continue
+		}
+		delete(l.paced, s.key)
+		r := &sourceRead{started: now, late: late, freshFor: externalReadsFreshPatrols * l.interval, patrol: l.interval, deadline: l.sourceDeadline}
 		l.inFlight[s.key] = r
 		started[s.key] = true
 		n++
 		l.wg.Add(1)
 		go l.readSource(s, r, ended)
 	}
+	if !wakeAt.IsZero() {
+		l.wakePacedAt(wakeAt, now)
+	}
 	return n
+}
+
+// pacedUntil reports whether key is paced at now, and until when: its
+// notBefore, or its pokeAt once a poke has come since its late read started.
+// Callers hold mu.
+func (l *externalReadsLane) pacedUntil(key sourceKey, now time.Time) (time.Time, bool) {
+	p, ok := l.paced[key]
+	if !ok {
+		return time.Time{}, false
+	}
+	due := p.notBefore
+	if !l.pokedAt.IsZero() && !l.pokedAt.Before(p.started) && p.pokeAt.Before(due) {
+		due = p.pokeAt
+	}
+	return due, now.Before(due)
+}
+
+// wakePacedAt wakes the lane at at, unless a wake no later than at is already
+// set. Callers hold mu.
+func (l *externalReadsLane) wakePacedAt(at, now time.Time) {
+	if l.pacedWake != nil && l.pacedWakeAt.After(now) && !l.pacedWakeAt.After(at) {
+		return
+	}
+	if l.pacedWake != nil {
+		l.pacedWake.Stop()
+	}
+	l.pacedWake, l.pacedWakeAt = time.AfterFunc(at.Sub(now), l.wake), at
+}
+
+// paceLateRead paces key's source after its read r ended with res: a demand
+// source whose read ran longer than the source deadline and answered every
+// read whole waits latePaceGap after that end before its next read, or, once
+// a poke has come, as long as that read ran (pokeAt), whichever is sooner.
+// Any other ended read clears the source's pacing: a failed read keeps the
+// live-read backoff's path unchanged. Callers hold mu.
+func (l *externalReadsLane) paceLateRead(s externalSource, res sourceResult, r *sourceRead) {
+	delete(l.paced, s.key)
+	took := res.EndedAt.Sub(res.StartedAt)
+	if s.key.kind != sourceDemand || took <= r.deadline || res.Err != nil || res.Leg.RawOpenErr != nil || res.Leg.ReadyAllErr != nil {
+		return
+	}
+	gap := latePaceGap(r.patrol, r.freshFor, r.deadline, took)
+	if gap <= 0 {
+		return
+	}
+	p := sourcePace{started: res.StartedAt, took: took, pokeAt: res.EndedAt.Add(min(took, gap)), notBefore: res.EndedAt.Add(gap)}
+	l.paced[s.key] = p
+	if gcDebugEnabled() {
+		fmt.Fprintf(l.stderr, "external reads: pacing late demand source %s: read took %s, next read not before %s (on a poke, %s)\n", beads.PhysicalStoreKey(s.key.store), took, p.notBefore.Format(time.RFC3339), p.pokeAt.Format(time.RFC3339)) //nolint:errcheck
+	}
+}
+
+// latePaceGap is how long after a late read that took took ends its source's
+// next timer or late-end read waits: max(patrol, took), cut so that the next
+// read stays inside freshness. Zero or less paces nothing.
+//
+// Freshness invariant. A result that ended at E is served until E + freshFor
+// (3 × patrol). The paced source's next read starts by E + gap + deadline: the
+// lane sets a wake for E + gap, and a woken pass waits at most as long as the
+// previous pass ran, which waits at most deadline for its reads; a pass already
+// running at E + gap starts the read when its deadline passes. A poke only
+// starts it sooner. That read ends by E + gap + deadline + D', D' its run
+// time, so with gap ≤ freshFor − deadline − 2·took the result never goes stale
+// across the gap while D' ≤ 2·took: the next read may run up to twice as long
+// as the late one, start one source deadline late, and still end fresh. At a
+// 60 s patrol that leaves max(patrol, took) uncut for reads up to 55 s,
+// shortens the gap for slower reads (50 s at 60 s, 30 s at 70 s), and paces
+// none from 85 s: there freshness wins, and the reads run back to back as
+// before.
+//
+// Visibility. A change written just after a paced read took its rows shows
+// when the next read ends, 2·took + gap after it (plus the lane's start and
+// publish delay). Since gap ≤ max(patrol, took), and gap > 0 only while
+// took < 1.5 × patrol, that is within 3 × patrol + took wherever a source is
+// paced, as an upper bound, not a tight one; an unpaced source is as before.
+func latePaceGap(patrol, freshFor, deadline, took time.Duration) time.Duration {
+	return min(max(patrol, took), freshFor-deadline-externalReadsPaceDouble*took)
 }
 
 // readSource runs one read and stores its result, waking the lane when the
@@ -656,6 +794,7 @@ func (l *externalReadsLane) readSource(s externalSource, r *sourceRead, ended ch
 	l.mu.Lock()
 	l.results[s.key] = l.keepLastGood(s.key, res, r.freshFor)
 	delete(l.inFlight, s.key)
+	l.paceLateRead(s, res, r)
 	late := r.late
 	l.late = l.late || late
 	l.mu.Unlock()
@@ -747,6 +886,11 @@ func (l *externalReadsLane) collect(sources []externalSource) map[sourceKey]sour
 	for key := range l.results {
 		if _, keep := out[key]; !keep {
 			delete(l.results, key)
+		}
+	}
+	for key := range l.paced {
+		if !slices.ContainsFunc(sources, func(s externalSource) bool { return s.key == key }) {
+			delete(l.paced, key)
 		}
 	}
 	return out

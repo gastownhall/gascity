@@ -2035,6 +2035,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opens no store, and reports the state unknown when no controller answers.
   What the controller reads and does is unchanged.
 
+- **The v2 reconciler no longer re-reads a slow store's demand back to back.**
+  When a store's live demand read ran past the 10-second source deadline and
+  answered, the read's late end started the next one at once, so a store slower
+  than that, such as a loaded hosted http store, always had one demand read in
+  flight. Such a store's next read now waits one patrol interval after the slow
+  read ended, or as long as that read ran when that is longer, while the v2
+  reconciler keeps serving the read it has. A gc sling or other controller poke
+  may start it sooner, once as long as the slow read ran has passed since it
+  ended. The wait is cut short where it would let the served read go stale
+  before the next read could end, even if the next read ran twice as long, so
+  the served demand stays fresh; reads that take most of the freshness window
+  (from about 85 seconds at a 60-second patrol) are not paced and run back to
+  back as before. A read that fails takes the existing backoff instead, never
+  both, and a read that ends inside the deadline is read as before. With
+  `GC_DEBUG` set, each paced read is logged with its run time and when the next
+  may start.
+
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the
   store as offering conditional writes. A Beads Cloud cell does not serve the

@@ -1518,3 +1518,408 @@ func TestBackstopLaneRepairStopsBetweenHalvesOnShutdown(t *testing.T) {
 		t.Errorf("the routed half ran after shutdown: ga-slot route = %q", b.Metadata[beadmeta.RoutedToMetadataKey])
 	}
 }
+
+// pacedTestPatrol is the patrol of the late-read pacing tests: freshness is
+// 3 × patrol, 180 s, as at the default patrol.
+const pacedTestPatrol = time.Minute
+
+// pacedStore is a demand leg whose live List reads its rows when it starts,
+// then takes d of bubble time, and fails while fail is set. It records when
+// each live List started.
+type pacedStore struct {
+	beads.Store
+	d    atomic.Int64
+	fail atomic.Bool
+	mu   sync.Mutex
+	at   []time.Time
+}
+
+func newPacedStore(d time.Duration) *pacedStore {
+	s := &pacedStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{routedDemandBead("gc-p1")}, nil)}
+	s.d.Store(int64(d))
+	return s
+}
+
+func (s *pacedStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if !q.Live {
+		return s.Store.List(q)
+	}
+	s.mu.Lock()
+	s.at = append(s.at, time.Now())
+	s.mu.Unlock()
+	rows, err := s.Store.List(q)
+	<-time.After(time.Duration(s.d.Load()))
+	if s.fail.Load() {
+		return nil, errDemandBackingDown
+	}
+	return rows, err
+}
+
+// starts returns when each live List started.
+func (s *pacedStore) starts() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.at)
+}
+
+// newPacedTestLane returns a lane over env at pacedTestPatrol, with no steps.
+func newPacedTestLane(env externalReadsEnv) *externalReadsLane {
+	if env.Cfg == nil {
+		env.Cfg = demandReadsTestConfig()
+	}
+	lane, _ := newTestBackstopLane(env)
+	lane.interval = pacedTestPatrol
+	lane.steps = nil
+	return lane
+}
+
+// wantStarts fails unless the live Lists of s started at t0 plus offsets.
+func wantStarts(t *testing.T, when string, s *pacedStore, t0 time.Time, offsets ...time.Duration) {
+	t.Helper()
+	got := s.starts()
+	want := make([]time.Time, len(offsets))
+	for i, o := range offsets {
+		want[i] = t0.Add(o)
+	}
+	if !slices.EqualFunc(got, want, time.Time.Equal) {
+		gotOff := make([]time.Duration, len(got))
+		for i, g := range got {
+			gotOff[i] = g.Sub(t0)
+		}
+		t.Fatalf("%s: live reads started at +%v, want +%v", when, gotOff, offsets)
+	}
+}
+
+// pacedOf returns the lane's pacing of store's demand source.
+func pacedOf(lane *externalReadsLane, store beads.Store) (sourcePace, bool) {
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	p, ok := lane.paced[keyOf(sourceDemand, store)]
+	return p, ok
+}
+
+// Kills: a late read relaunched as soon as it ends (no notBefore), and a
+// timer or late-end pass that starts a paced read early. A 20 s read ends at
+// +20 s past its pass's deadline; its late end publishes it but starts no
+// read, nor does any pass before +80 s (end + max(patrol, D)); the next read
+// starts then. Under GC_DEBUG the pacing is logged.
+func TestExternalReadsPacesALateSourceUntilNotBefore(t *testing.T) {
+	t.Setenv("GC_DEBUG", "1")
+	synctest.Test(t, func(t *testing.T) {
+		const d = 20 * time.Second
+		store := newPacedStore(d)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+		var stderr lockedBuffer
+		lane.stderr = &stderr
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(d)
+		src, ok := lane.recording().source(keyOf(sourceDemand, store))
+		if !ok || src.Err != nil || !src.EndedAt.Equal(t0.Add(d)) {
+			t.Fatalf("after the late read ended: source %+v (recorded=%t), want its result published at +%v", src, ok, d)
+		}
+		if p, ok := pacedOf(lane, store); !ok || p.took != d || !p.notBefore.Equal(t0.Add(d+pacedTestPatrol)) || !p.pokeAt.Equal(t0.Add(2*d)) {
+			t.Fatalf("pacing %+v (paced=%t), want D %v, notBefore +%v, pokeAt +%v", p, ok, d, d+pacedTestPatrol, 2*d)
+		}
+		if got := stderr.String(); !strings.Contains(got, "pacing late demand source") || !strings.Contains(got, "read took 20s") {
+			t.Fatalf("GC_DEBUG log %q, want the paced source with its run time", got)
+		}
+		for time.Now().Before(t0.Add(d + pacedTestPatrol - time.Second)) {
+			advanceBackstop(time.Second)
+			wantStarts(t, fmt.Sprintf("at +%v", time.Since(t0)), store, t0, 0)
+		}
+		advanceBackstop(time.Second)
+		wantStarts(t, "at notBefore", store, t0, 0, d+pacedTestPatrol)
+	})
+}
+
+// Kills: a poke that ignores pacing, one that waits out the whole interval,
+// and pokes that each start a read. After the 20 s late read ends at +20 s,
+// pokes at +25, +30 and +35 s start nothing; at +40 s (D after the end) one
+// read starts, well before notBefore at +80 s.
+func TestExternalReadsPokeStartsAPacedReadAfterD(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const d = 20 * time.Second
+		store := newPacedStore(d)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(d)
+		for range 3 {
+			advanceBackstop(5 * time.Second)
+			lane.poke()
+			synctest.Wait()
+			wantStarts(t, fmt.Sprintf("poke at +%v", time.Since(t0)), store, t0, 0)
+		}
+		advanceBackstop(time.Until(t0.Add(2 * d)))
+		wantStarts(t, "D after the late end", store, t0, 0, 2*d)
+		advanceBackstop(d / 2)
+		wantStarts(t, "while the poked read runs", store, t0, 0, 2*d)
+	})
+}
+
+// Kills: pacing applied to a failed read, which would stack on the live-read
+// backoff. A 20 s read that fails ends late; it is not paced, so its late end
+// starts the next read at once, as before pacing, and that read is the
+// backoff's skip: the store is not read again until the backoff window
+// (patrol) after the failure ends.
+func TestExternalReadsLateFailureFollowsTheBackoffNotPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const d = 20 * time.Second
+		cityPath := t.TempDir()
+		t.Cleanup(registerDemandLiveBackoff(context.Background(), cityPath, &demandLiveBackoff{logf: func(string, ...any) {}}))
+		store := newPacedStore(d)
+		store.fail.Store(true)
+		lane := newPacedTestLane(externalReadsEnv{CityPath: cityPath, CityStore: store})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(d)
+		if _, paced := pacedOf(lane, store); paced {
+			t.Fatal("a late failed read is paced; want the backoff alone")
+		}
+		src, _ := lane.recording().source(keyOf(sourceDemand, store))
+		if !src.StartedAt.Equal(t0.Add(d)) || !errors.Is(src.Leg.RawOpenErr, errDemandLiveReadBackedOff) {
+			t.Fatalf("after the late failure: source %+v, want the next read started at its end (+%v) and skipped by the backoff", src, d)
+		}
+		advanceBackstop(pacedTestPatrol - time.Second)
+		wantStarts(t, "inside the backoff window", store, t0, 0)
+		advanceBackstop(time.Second)
+		wantStarts(t, "the backoff window over", store, t0, 0, d+pacedTestPatrol)
+	})
+}
+
+// Kills: pacing applied to a read that ended inside the source deadline. A
+// 1 s source beside a 20 s one: the slow one's late end at +20 s wakes a pass
+// that starts the fast one again at once, as before pacing, and the fast one
+// is never paced.
+func TestExternalReadsFastSourceIsNotPaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fast, slow := newPacedStore(time.Second), newPacedStore(20*time.Second)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: fast, ProbeStores: []beads.Store{slow}})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(20 * time.Second)
+		wantStarts(t, "slow source's late end", fast, t0, 0, 20*time.Second)
+		if _, paced := pacedOf(lane, fast); paced {
+			t.Fatal("a 1 s read is paced")
+		}
+		if _, paced := pacedOf(lane, slow); !paced {
+			t.Fatal("the 20 s read is not paced")
+		}
+	})
+}
+
+// Kills: a paced gap that lets the recording go stale. Over 15 minutes at
+// read times inside and past the uncut range, and with a read that runs twice
+// as long as the late one before it, every sample after warm-up serves the
+// leg, while the source is read far less often than back to back.
+func TestExternalReadsPacedGapKeepsTheRecordingFresh(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, next time.Duration
+	}{
+		{"20s", 20 * time.Second, 20 * time.Second},
+		{"45s", 45 * time.Second, 45 * time.Second},
+		{"70s", 70 * time.Second, 70 * time.Second},
+		{"65s-then-130s", 65 * time.Second, 130 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := newPacedStore(tc.first)
+				lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+				t0 := time.Now()
+				startBackstopLaneInBubble(t, lane)
+				advanceBackstop(tc.first)
+				store.d.Store(int64(tc.next))
+				for _, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store); err != nil; _, err = newV2DemandReads(time.Now(), lane.recording()).RawOpen(store) {
+					advanceBackstop(time.Second) // warm-up: the first publish of the first result
+				}
+				for end := t0.Add(15 * time.Minute); time.Now().Before(end); {
+					advanceBackstop(time.Second)
+					if _, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store); err != nil {
+						t.Fatalf("at +%v: %v, want the leg served fresh across every paced gap", time.Since(t0), err)
+					}
+				}
+				if gap := latePaceGap(pacedTestPatrol, externalReadsFreshPatrols*pacedTestPatrol, externalReadsSourceDeadline, tc.first); gap > 0 && tc.first == tc.next {
+					if n, most := len(store.starts()), int(15*time.Minute/(tc.first+gap))+2; n > most {
+						t.Errorf("%d reads in 15 minutes, want at most %d: the source was not paced", n, most)
+					}
+				}
+			})
+		})
+	}
+}
+
+// Kills: a pacing gap that eats into the next read's freshness. Wherever the
+// gap paces, the next read may run twice as long as the late one, start a
+// source deadline late, and still end inside freshness; within that bound the
+// gap is max(patrol, D) uncut.
+func TestLatePaceGapKeepsTheFreshnessBound(t *testing.T) {
+	deadline := externalReadsSourceDeadline
+	for _, patrol := range []time.Duration{15 * time.Second, time.Minute, 5 * time.Minute} {
+		fresh := externalReadsFreshPatrols * patrol
+		for took := deadline + time.Millisecond; took < fresh; took += 250 * time.Millisecond {
+			gap := latePaceGap(patrol, fresh, deadline, took)
+			if gap > 0 && gap+deadline+2*took > fresh {
+				t.Fatalf("patrol %v, D %v: gap %v leaves the next read %v, past freshness %v", patrol, took, gap, gap+deadline+2*took, fresh)
+			}
+			if uncut := max(patrol, took); uncut+deadline+2*took <= fresh && gap != uncut {
+				t.Fatalf("patrol %v, D %v: gap %v, want max(patrol, D) = %v", patrol, took, gap, uncut)
+			}
+		}
+	}
+	for _, tc := range []struct{ took, want time.Duration }{
+		{20 * time.Second, time.Minute},
+		{55 * time.Second, time.Minute},
+		{60 * time.Second, 50 * time.Second},
+		{70 * time.Second, 30 * time.Second},
+		{85 * time.Second, 0},
+		{90 * time.Second, 0},
+	} {
+		if got := max(latePaceGap(time.Minute, 3*time.Minute, deadline, tc.took), 0); got != tc.want {
+			t.Errorf("60 s patrol, D %v: gap %v, want %v", tc.took, got, tc.want)
+		}
+	}
+}
+
+// Kills: unguarded pacing state. Under -race, pokes from many goroutines
+// land while two late sources end and relaunch; the lane keeps serving both.
+func TestExternalReadsPacingConcurrentPokesAndLateEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newPacedStore(12*time.Second), newPacedStore(17*time.Second)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: a, ProbeStores: []beads.Store{b}})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				for time.Since(t0) < 5*time.Minute {
+					lane.poke()
+					<-time.After(700 * time.Millisecond)
+				}
+			})
+		}
+		wg.Wait()
+		synctest.Wait()
+		for _, s := range []*pacedStore{a, b} {
+			if _, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(s); err != nil {
+				t.Fatalf("after concurrent pokes: %v, want the leg served", err)
+			}
+			if n := len(s.starts()); n < 2 {
+				t.Fatalf("%d reads in 5 minutes of pokes, want the paced source read again", n)
+			}
+		}
+	})
+}
+
+// Kills: a paced gap that delays a change past the visibility bound, and one
+// that never paces. A bead written just after a read took its rows is first
+// served when the next read ends, 2D + gap after the write, plus at most a
+// source deadline for the lane to start that read and publish it; never later
+// than 3 × patrol + D. The gap is max(patrol, D) at D = 20 s and 55 s; at
+// D = 90 s it is cut to nothing (latePaceGap), so the next read starts at the
+// late end and the change shows after 2D.
+func TestExternalReadsPacedVisibilityBound(t *testing.T) {
+	for _, tc := range []struct{ d, gap time.Duration }{
+		{20 * time.Second, pacedTestPatrol},
+		{55 * time.Second, pacedTestPatrol},
+		{90 * time.Second, 0},
+	} {
+		t.Run(tc.d.String(), func(t *testing.T) {
+			if got := max(latePaceGap(pacedTestPatrol, externalReadsFreshPatrols*pacedTestPatrol, externalReadsSourceDeadline, tc.d), 0); got != tc.gap {
+				t.Fatalf("D %v: gap %v, want %v", tc.d, got, tc.gap)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				store := newPacedStore(tc.d)
+				lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+				startBackstopLaneInBubble(t, lane)
+				advanceBackstop(time.Millisecond)
+				if _, err := store.Create(routedDemandBead("gc-new")); err != nil {
+					t.Fatal(err)
+				}
+				written := time.Now()
+				for {
+					rows, _ := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store)
+					if slices.ContainsFunc(rows, func(b beads.Bead) bool { return b.Title == "gc-new" }) {
+						break
+					}
+					if time.Since(written) > 10*time.Minute {
+						t.Fatal("the new bead was never served")
+					}
+					advanceBackstop(time.Second)
+				}
+				vis := time.Since(written)
+				if bound := externalReadsFreshPatrols*pacedTestPatrol + tc.d; vis > bound {
+					t.Fatalf("D %v: the change showed after %v, past the bound 3 × patrol + D = %v", tc.d, vis, bound)
+				}
+				if least := 2*tc.d + tc.gap; vis <= least-time.Second || vis > least+externalReadsSourceDeadline {
+					t.Fatalf("D %v: the change showed after %v, want 2D + gap = %v, plus at most a source deadline", tc.d, vis, least)
+				}
+			})
+		})
+	}
+}
+
+// Kills: pacing and the live-read backoff stacking, either way round. A
+// failure after a paced success clears the pacing and waits out only the
+// backoff (patrol after the failure); a success after a backoff is paced from
+// its own end only.
+func TestExternalReadsPacingAndBackoffNeverStack(t *testing.T) {
+	const d = 20 * time.Second
+	run := func(t *testing.T, failFirst bool, script func(lane *externalReadsLane, store *pacedStore, t0 time.Time)) {
+		synctest.Test(t, func(t *testing.T) {
+			cityPath := t.TempDir()
+			t.Cleanup(registerDemandLiveBackoff(context.Background(), cityPath, &demandLiveBackoff{logf: func(string, ...any) {}}))
+			store := newPacedStore(d)
+			store.fail.Store(failFirst)
+			lane := newPacedTestLane(externalReadsEnv{CityPath: cityPath, CityStore: store})
+			t0 := time.Now()
+			startBackstopLaneInBubble(t, lane)
+			script(lane, store, t0)
+		})
+	}
+	t.Run("failure-after-paced-success", func(t *testing.T) {
+		run(t, false, func(lane *externalReadsLane, store *pacedStore, t0 time.Time) {
+			advanceBackstop(30 * time.Second)
+			store.fail.Store(true) // the paced read at +80 s fails at +100 s
+			advanceBackstop(time.Until(t0.Add(101 * time.Second)))
+			if _, paced := pacedOf(lane, store); paced {
+				t.Fatal("after the failure: the source is still paced; want the backoff alone")
+			}
+			if _, err := newV2DemandReads(time.Now(), lane.recording()).RawOpen(store); err != nil {
+				t.Fatalf("after the failure: %v, want the last good rows served (keepLastGood)", err)
+			}
+			advanceBackstop(time.Until(t0.Add(150 * time.Second)))
+			wantStarts(t, "inside the backoff after the failure", store, t0, 0, 80*time.Second)
+			store.fail.Store(false)
+			advanceBackstop(time.Until(t0.Add(170 * time.Second)))
+			starts := store.starts()
+			// The backoff holds the store until +160 s; the lane's next pass reads it.
+			if len(starts) != 3 || starts[2].Before(t0.Add(160*time.Second)) || !starts[2].Before(t0.Add(165*time.Second)) {
+				t.Fatalf("after the backoff window: reads at %v, want a third at +160 s, not held by pacing too", starts)
+			}
+			notBefore := starts[2].Add(d + pacedTestPatrol)
+			advanceBackstop(time.Until(notBefore.Add(-time.Second)))
+			if n := len(store.starts()); n != 3 {
+				t.Fatalf("before the success's notBefore: %d reads, want 3", n)
+			}
+			advanceBackstop(time.Second)
+			if got := store.starts(); len(got) != 4 || !got[3].Equal(notBefore) {
+				t.Fatalf("at the success's notBefore: reads at %v, want a fourth at %v", got, notBefore)
+			}
+		})
+	})
+	t.Run("success-after-backoff", func(t *testing.T) {
+		run(t, true, func(lane *externalReadsLane, store *pacedStore, t0 time.Time) {
+			advanceBackstop(30 * time.Second)
+			if _, paced := pacedOf(lane, store); paced {
+				t.Fatal("after the late failure: paced; want the backoff alone")
+			}
+			store.fail.Store(false) // the read after the backoff, at +80 s, answers at +100 s
+			advanceBackstop(time.Until(t0.Add(159 * time.Second)))
+			wantStarts(t, "paced from the success's end", store, t0, 0, 80*time.Second)
+			advanceBackstop(time.Second)
+			wantStarts(t, "the success's notBefore", store, t0, 0, 80*time.Second, 160*time.Second)
+		})
+	})
+}
