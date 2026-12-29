@@ -3263,8 +3263,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command refused by the 45 s containment wait (next item). Pausing those
   orders with `[orders] skip` removed most of the refusals in our test. Keep
   `[daemon] max_wakes_per_tick` at its default of 5 or lower to spread session
-  starts; do not raise it. Narrower controller reads (#10321, #10337), metadata
-  filtering in the cell, and cell capacity work are planned.
+  starts; do not raise it. Since that test, the controller reads a hosted
+  store's open set in one request (#10337); further reductions in the
+  controller's reads, metadata filtering in the cell, and cell capacity work
+  are planned.
 - **On Beads Cloud, a gc command or order can be refused by the 45 s
   containment wait.** On a split city, a gc CLI command that touches the
   infrastructure classes (for example `gc session suspend`) and cannot use the
