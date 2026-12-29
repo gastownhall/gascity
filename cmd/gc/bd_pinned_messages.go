@@ -237,8 +237,8 @@ func newBdUninventoriedErrorFor(path, rig string, v bdTrustVerdict) *bdUninvento
 // newBdUninventoriedErrorForScope is gc bd's refusal of the scope's bd: the
 // refusal (newBdUninventoriedErrorFor), saying, after its key facts, when
 // an override no longer admits the binary: its record was removed
-// (revoked), or it names the path under another digest, because bd was
-// reinstalled or upgraded since.
+// (revoked), or it names the path under another digest, because the bytes
+// at that path have changed since.
 func newBdUninventoriedErrorForScope(cityPath, bdPath, rig string, v bdTrustVerdict, revoked bool) *bdUninventoriedError {
 	e := newBdUninventoriedErrorFor(bdPath, rig, v)
 	switch {
@@ -247,7 +247,7 @@ func newBdUninventoriedErrorForScope(cityPath, bdPath, rig string, v bdTrustVerd
 	default:
 		if id, err := statBdBinary(bdPath); err == nil {
 			if o, stale := bdStaleOverrideFor(cityPath, id.Path, v.SHA256); stale {
-				e.msg += fmt.Sprintf("; the override recorded for %s is for another build (sha256 %s): bd was reinstalled or upgraded, so the override no longer applies", id.Path, shortSHA(o.SHA256))
+				e.msg += fmt.Sprintf("; the override recorded for %s is for another build (sha256 %s): the bd at that path has other bytes now, so the override no longer applies", id.Path, shortSHA(o.SHA256))
 			}
 		}
 	}

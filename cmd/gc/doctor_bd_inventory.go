@@ -192,7 +192,7 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 		}
 	}
 	// An override record that names no judged binary as it is now is
-	// stale: the binary was reinstalled or upgraded (another digest), or no
+	// stale: the binary at its path has other bytes (another digest), or no
 	// scope runs it. It admits nothing; it is shown so it can be removed.
 	if !c.cacheOnly {
 		for _, o := range overrides {
@@ -325,7 +325,7 @@ func bdDoctorOverrideDetails(cityPath, scopeRoot, bdPath string, v bdTrustVerdic
 		}
 	}
 	lines := a.quarantine.lines()
-	head := fmt.Sprintf("%s: %s is admitted by an operator override%s against bd %s; gc bd resolves against bd %s and refuses %d command(s) and flag(s) the build changed:", scopeRoot, bdBinaryLabel(v.Version, bdPath, v.SHA256), written, bdInventoryLabel(v.AdmittedInventory), bdInventoryLabel(v.AdmittedInventory), len(lines))
+	head := fmt.Sprintf("%s: %s is admitted by an operator override%s against bd %s; gc bd resolves argv against that pinned build and refuses %d command(s) and flag(s) the build changed:", scopeRoot, bdBinaryLabel(v.Version, bdPath, v.SHA256), written, bdInventoryLabel(v.AdmittedInventory), len(lines))
 	out := []string{head}
 	limit := bdDoctorDiffLimit
 	if verbose {
@@ -361,7 +361,7 @@ func bdDoctorOverrideDetails(cityPath, scopeRoot, bdPath string, v bdTrustVerdic
 // binary's resolved path to its digest), or no scope of the city runs it.
 func bdDoctorStaleOverrideLine(cityPath string, o bdOverride, judged map[string]string) string {
 	if sum, ok := judged[o.BinaryPath]; ok {
-		return fmt.Sprintf("the override for %s is for another build (sha256 %s, now %s): bd was reinstalled or upgraded, so it no longer applies; remove its entry from %s, or judge the new build with gc storage vouch-bd --override --dry-run --sha256 %s", o.BinaryPath, shortSHA(o.SHA256), shortSHA(sum), bdOverridePath(cityPath), sum)
+		return fmt.Sprintf("the override for %s is for another build (sha256 %s, now %s): the bd at that path has other bytes now, so it no longer applies; remove its entry from %s, or judge the new build with gc storage vouch-bd --override --dry-run --sha256 %s", o.BinaryPath, shortSHA(o.SHA256), shortSHA(sum), bdOverridePath(cityPath), sum)
 	}
 	return fmt.Sprintf("the override for %s (sha256 %s) names a binary no scope of this city runs, so it applies to nothing; remove its entry from %s", o.BinaryPath, shortSHA(o.SHA256), bdOverridePath(cityPath))
 }

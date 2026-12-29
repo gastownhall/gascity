@@ -38,7 +38,7 @@ import (
 // this path and digest, read again at every admission, so removing it
 // revokes the override at once, and a fresh verdict under this gc's trust
 // policy, from a walk that read every pinned path (a binary a record names
-// is always walked in full). A reinstalled or upgraded bd has another
+// is always walked in full). A bd with other bytes at that path has another
 // digest, so the record no longer names it, and the refusal says so. An
 // override verdict is cached for its own path only, never reused for the
 // same bytes elsewhere (bdTrustCacheEntryReusable).
@@ -139,7 +139,7 @@ func findBdOverride(cityPath, binaryPath, sum string) (bdOverride, bool) {
 }
 
 // bdStaleOverrideFor returns the override recorded for binaryPath under
-// another digest than sum: the binary was reinstalled or upgraded since.
+// another digest than sum: the bytes at that path have changed since.
 func bdStaleOverrideFor(cityPath, binaryPath, sum string) (bdOverride, bool) {
 	overrides, _ := loadBdOverrides(cityPath)
 	for _, o := range overrides {
@@ -397,7 +397,7 @@ type bdOverrideRequest struct {
 func overrideBdForScope(cityPath string, target execStoreTarget, req bdOverrideRequest, stdout io.Writer) error {
 	if !req.dryRun {
 		if why := bdOverrideCallerRefusal(); why != "" {
-			return fmt.Errorf("refusing to write an override: %s (--dry-run shows what it would refuse, and writes nothing)", why)
+			return fmt.Errorf("refusing to write an override: %s (--dry-run shows what it would refuse, and writes no record and no event)", why)
 		}
 	}
 	plan, err := planBdOverride(cityPath, target, req.sha256)
@@ -418,7 +418,7 @@ func overrideBdForScope(cityPath string, target execStoreTarget, req bdOverrideR
 		fmt.Fprintln(stdout, "  nothing more (every difference is outside what gc bd forwards)") //nolint:errcheck // best-effort stdout
 	}
 	if req.dryRun {
-		fmt.Fprintf(stdout, "dry run: nothing was written; run the same command without --dry-run, from a terminal, to record the override in %s\n", bdOverridePath(cityPath)) //nolint:errcheck // best-effort stdout
+		fmt.Fprintf(stdout, "dry run: no record or event was written; run the same command without --dry-run, from a terminal, to record the override in %s\n", bdOverridePath(cityPath)) //nolint:errcheck // best-effort stdout
 		return nil
 	}
 	o := bdOverride{
@@ -436,6 +436,6 @@ func overrideBdForScope(cityPath string, target execStoreTarget, req bdOverrideR
 	if _, ok := bdOverrideAdmission(cityPath, plan.binaryPath, again); !ok {
 		return fmt.Errorf("the override is recorded in %s, but gc bd still does not admit %s; run gc doctor", bdOverridePath(cityPath), plan.binaryPath)
 	}
-	fmt.Fprintf(stdout, "override recorded for %s (sha256 %s) in %s: gc bd admits it against bd %s and refuses what is listed above; gc doctor warns about it. Remove the entry to revoke it; a reinstalled or upgraded bd is not covered.\n", plan.binaryPath, shortSHA(v.SHA256), bdOverridePath(cityPath), bdPinnedBuildLabel(plan.inv)) //nolint:errcheck // best-effort stdout
+	fmt.Fprintf(stdout, "override recorded for %s (sha256 %s) in %s: gc bd admits it against bd %s and refuses what is listed above; gc doctor warns about it. Remove the entry to revoke it; a bd with other bytes at that path is not covered.\n", plan.binaryPath, shortSHA(v.SHA256), bdOverridePath(cityPath), bdPinnedBuildLabel(plan.inv)) //nolint:errcheck // best-effort stdout
 	return nil
 }

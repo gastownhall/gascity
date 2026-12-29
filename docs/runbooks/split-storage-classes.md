@@ -854,7 +854,7 @@ How a command gets through:
     `--sha256` must be the full digest of the binary gc runs for that scope.
   - **Who can write one.** Only a terminal: the command refuses when
     `GC_AGENT`, `GC_SESSION_ID` or `GC_ALIAS` is set, or when stdin is not
-    a terminal. `--dry-run` writes nothing, so it runs anywhere.
+    a terminal. `--dry-run` writes no record and no event, so it runs anywhere.
   - **What it records.** `.gc/bd-inventory-override.json` (never the vouch
     file, which holds exact matches only, and in a shape no older gc reads
     as a vouch) gets the binary's path and sha256, the version it reports,
@@ -902,8 +902,8 @@ How a command gets through:
     the pinned 1.5.0-rc.2); run `gc doctor` for the list.``
   - **Revoking it.** Remove the binary's entry from
     `.gc/bd-inventory-override.json` (or the file). The next `gc bd` call
-    refuses the build. A reinstalled or upgraded bd has another digest, so
-    the override no longer applies, and the refusal says so.
+    refuses the build. A bd with other bytes at that path has another
+    digest, so the override no longer applies, and the refusal says so.
   - **Doctor.** `bd-command-inventory` reports every override as a warning,
     never OK and never an error: when and by whom it was written, the note,
     the current quarantine (20 lines; `--verbose` shows every one) and the

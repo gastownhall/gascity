@@ -252,7 +252,7 @@ func TestBdOverrideDryRunWritesNothing(t *testing.T) {
 		"is refused by the pinned-subset rule against bd 1.5.0-rc.2 because:",
 		`"close": new flag --merge reuses -m, the shorthand of pinned --message`,
 		"`close -m`: flag changed from the pinned 1.5.0-rc.2",
-		"dry run: nothing was written",
+		"dry run: no record or event was written",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dry run lacks %q:\n%s", want, out)
@@ -439,7 +439,7 @@ func TestBdOverrideRejudgesASubsetRefusalWithoutTheOverrideFields(t *testing.T) 
 	o.mustAdmit(t)
 }
 
-// TestBdOverrideDoesNotCoverAReinstalledBuild: a reinstalled or upgraded bd
+// TestBdOverrideDoesNotCoverAReinstalledBuild: a bd with other bytes
 // at the same path has another digest, so the record no longer names it; gc
 // bd refuses it and says the override no longer applies.
 func TestBdOverrideDoesNotCoverAReinstalledBuild(t *testing.T) {
@@ -457,7 +457,7 @@ func TestBdOverrideDoesNotCoverAReinstalledBuild(t *testing.T) {
 		t.Fatal("gc bd admits a reinstalled build on the old override")
 	}
 	msg := bdUninventoriedRefusal(err)
-	if !strings.Contains(msg, "is for another build (sha256 "+shortSHA(old)+"): bd was reinstalled or upgraded, so the override no longer applies") {
+	if !strings.Contains(msg, "is for another build (sha256 "+shortSHA(old)+"): the bd at that path has other bytes now, so the override no longer applies") {
 		t.Fatalf("refusal does not say the override no longer applies:\n%s", msg)
 	}
 	if !strings.Contains(msg, "--sha256 "+o.sum(t)) || strings.Contains(msg, "--sha256 "+old) {
@@ -1253,7 +1253,7 @@ func TestBdOverrideDoctorWarns(t *testing.T) {
 }
 
 // TestBdOverrideDoctorWarnsAboutAStaleRecord: a record whose path now holds
-// another build (bd reinstalled or upgraded) admits nothing and is a WARN
+// another build (other bytes at that path) admits nothing and is a WARN
 // with the remedy, even when the new build is an exact match.
 func TestBdOverrideDoctorWarnsAboutAStaleRecord(t *testing.T) {
 	exact := newOverrideCity(t, rc2(t), nil, nil, "1.5.0-rc.2")
@@ -1265,7 +1265,7 @@ func TestBdOverrideDoctorWarnsAboutAStaleRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	sr := newBdInventoryCheck(exact.city.city, exact.cfg).Run(&doctor.CheckContext{CityPath: exact.city.city})
-	if sr.Status != doctor.StatusWarning || !strings.Contains(strings.Join(sr.Details, "\n"), "is for another build (sha256 000000000000, now "+shortSHA(exact.sum(t))+"): bd was reinstalled or upgraded, so it no longer applies; remove its entry from "+bdOverridePath(exact.city.city)) {
+	if sr.Status != doctor.StatusWarning || !strings.Contains(strings.Join(sr.Details, "\n"), "is for another build (sha256 000000000000, now "+shortSHA(exact.sum(t))+"): the bd at that path has other bytes now, so it no longer applies; remove its entry from "+bdOverridePath(exact.city.city)) {
 		t.Fatalf("doctor with a stale override = %+v", sr)
 	}
 	if _, err := exact.admission(t); err != nil {
@@ -1539,6 +1539,42 @@ func TestBdPinnedBlockFlagsFollowsCobrasHelpBlocks(t *testing.T) {
 		}
 		if path != "" && !slices.Contains(inherited, persistent) {
 			t.Errorf("%q: the root's persistent %s is not inherited: %q", path, persistent, inherited)
+		}
+	}
+}
+
+// TestGcBdRefusesQualifiedOperandsUnderAnOverride is the override's
+// counterpart of TestGcBdRefusesQualifiedOperandsUnderASubsetAdmission:
+// bdp get's --select no longer takes a value, so bd reads //work/x as a
+// qualified operand. A split city does not forward bdp get, so the
+// quarantine does not hold it, and an override vouches for the pinned tree
+// only on what a split city forwards; the refusal holds on every city type
+// all the same, as do all of bdQualifiedRefused.
+func TestGcBdRefusesQualifiedOperandsUnderAnOverride(t *testing.T) {
+	_, adm := overrideAdmissionFor(t, rc2(t), combine(mutMergeReusesM, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		replaceFlags(cmds["bdp get"], func(f *pflag.Flag) bool { return f.Name != "select" }, func(fs *pflag.FlagSet) {
+			fs.Bool("select", false, "Select the default projection")
+		})
+	}), nil)
+	if _, _, hit := adm.quarantine.hitArgv(adm.inv, strings.Fields("bdp get --select //work/x")); hit {
+		t.Fatalf("the quarantine holds bdp get --select, which a split city does not forward: %q", adm.quarantine.lines())
+	}
+	argvs := append([][]string{{"bdp", "get", "--select", "//work/x"}}, bdQualifiedRefused...)
+	for name, opts := range map[string]bdParityOpts{"single-store": {}, "split": {storage: bdSQLRefusalSplitStorage}} {
+		for _, argv := range argvs {
+			t.Run(name+"/"+strings.Join(argv, " "), func(t *testing.T) {
+				c := newBdParityCity(t, opts)
+				prev := bdSplitInventoryResolver
+				bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) { return adm, nil }
+				t.Cleanup(func() { bdSplitInventoryResolver = prev })
+				var stdout, stderr bytes.Buffer
+				if code := doBd(argv, &stdout, &stderr); code != 1 {
+					t.Errorf("exit = %d, want 1 (stderr %q)", code, stderr.String())
+				}
+				if log := readBdParityLog(t, c.scratch); log != "" {
+					t.Errorf("bd ran: %s", bdFirstLine(log))
+				}
+			})
 		}
 	}
 }

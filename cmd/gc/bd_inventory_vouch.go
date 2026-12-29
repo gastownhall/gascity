@@ -193,9 +193,10 @@ pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
 the binary gc runs for the scope. gc bd then admits that exact build against
 the series' pin and also refuses every command and flag it changed (the
 quarantine, recomputed at every admission). --dry-run prints that quarantine
-and the reasons and writes nothing. An override is written only from a
+and the reasons and writes no record and no event. An override is written only from a
 terminal, never from an agent session. gc doctor warns about every override.
-Removing the entry revokes it; a reinstalled or upgraded bd is not covered.`,
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.`,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if !overrideFlag {
 				for _, name := range []string{"sha256", "note", "dry-run"} {
@@ -238,7 +239,7 @@ Removing the entry revokes it; a reinstalled or upgraded bd is not covered.`,
 	cmd.Flags().BoolVar(&overrideFlag, "override", false, "record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only)")
 	cmd.Flags().StringVar(&override.sha256, "sha256", "", "with --override: the full sha256 of the bd binary gc runs for the scope")
 	cmd.Flags().StringVar(&override.note, "note", "", "with --override: a note recorded with the override, which gc doctor shows")
-	cmd.Flags().BoolVar(&override.dryRun, "dry-run", false, "with --override: print what gc bd would refuse on the build, and write nothing")
+	cmd.Flags().BoolVar(&override.dryRun, "dry-run", false, "with --override: print what gc bd would refuse on the build, and write no record and no event")
 	return cmd
 }
 
