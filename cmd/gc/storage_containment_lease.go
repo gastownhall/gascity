@@ -142,6 +142,18 @@ type containmentLease struct {
 	// lease exists to avoid re-reading, but one reading the work store is
 	// a fault in that very read.
 	RecheckFailureFromWorkStore bool
+	// RecheckFailureNoAnswer is set alongside RecheckFailureFromWorkStore
+	// when every attempt in the failing streak that failed reading the work
+	// store got no answer from a remote work store
+	// (workStoreGaveNoAnswer: a 503 or 429 admission refusal, a deadline or
+	// timeout). A no-answer failure says nothing about the ledger, so a
+	// caller may accept such a lease within its cap, as it accepts one whose
+	// failure was elsewhere. This changes the earlier rule that any
+	// work-store failure made a recheck_failing lease unacceptable; every
+	// other work-store failure, and any failure on a local work store, still
+	// does. Sticky like RecheckFailureFromWorkStore: one work-store failure
+	// of any other kind in the streak clears it until a definitive tick.
+	RecheckFailureNoAnswer bool
 	// Basis is the containment basis captured for this verdict.
 	Basis containmentBasis
 	// Serving and ServesDegraded are infraMigrationReport.serving() and
@@ -188,15 +200,21 @@ type containmentLeaseWire struct {
 	// RecheckFailingFromWorkStore mirrors containmentLease.RecheckFailureFromWorkStore
 	// (design doc carry-over 3). Meaningful only alongside RecheckFailing;
 	// the slice 2 caller refuses a recheck_failing lease carrying it rather
-	// than accept one within the 10-minute cap.
-	RecheckFailingFromWorkStore bool                `json:"recheck_failing_from_work_store,omitempty"`
-	Basis                       containmentBasis    `json:"basis"`
-	ProvenBeads                 int                 `json:"proven_beads"`
-	LostCrossEdges              []string            `json:"lost_cross_edges,omitempty"`
-	Stranded                    []string            `json:"stranded,omitempty"`
-	PresumedReused              []string            `json:"presumed_reused,omitempty"`
-	Declassifiable              map[string][]string `json:"declassifiable,omitempty"`
-	Complete                    bool                `json:"complete"`
+	// than accept one within the 10-minute cap, unless RecheckFailingNoAnswer
+	// is set too.
+	RecheckFailingFromWorkStore bool `json:"recheck_failing_from_work_store,omitempty"`
+	// RecheckFailingNoAnswer mirrors containmentLease.RecheckFailureNoAnswer.
+	// A caller accepts a recheck_failing_from_work_store lease, within the
+	// cap, only when this is set too. A controller that predates it never
+	// sends it, so its leases are rejected as before.
+	RecheckFailingNoAnswer bool                `json:"recheck_failing_no_answer,omitempty"`
+	Basis                  containmentBasis    `json:"basis"`
+	ProvenBeads            int                 `json:"proven_beads"`
+	LostCrossEdges         []string            `json:"lost_cross_edges,omitempty"`
+	Stranded               []string            `json:"stranded,omitempty"`
+	PresumedReused         []string            `json:"presumed_reused,omitempty"`
+	Declassifiable         map[string][]string `json:"declassifiable,omitempty"`
+	Complete               bool                `json:"complete"`
 }
 
 // wire renders l as of now, using the controller's own clock for AgeMS and
@@ -216,6 +234,7 @@ func (l *containmentLease) wire(now time.Time) containmentLeaseWire {
 		RecheckFailing:              l.RecheckFailing,
 		LastAttemptMS:               now.Sub(l.LastAttemptAt).Milliseconds(),
 		RecheckFailingFromWorkStore: l.RecheckFailureFromWorkStore,
+		RecheckFailingNoAnswer:      l.RecheckFailureNoAnswer,
 		Basis:                       l.Basis,
 		ProvenBeads:                 l.ProvenBeads,
 		LostCrossEdges:              l.LostCrossEdges,

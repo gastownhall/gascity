@@ -11,6 +11,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/dispatch"
+	bdhttp "github.com/steveyegge/beads/backend/http"
 )
 
 // One vocabulary for "the store did not answer". Two consumers read it, and
@@ -66,6 +67,48 @@ func storeGotNoAnswer(err error, lowerText string) bool {
 	return messageHasMarker(lowerText, bdTransportRetryableMarkers) ||
 		messageHasMarker(lowerText, bdConnectionErrorMarkers) ||
 		messageHasMarker(lowerText, storeNoAnswerMarkers)
+}
+
+// workStoreNoAnswerMarkers are the renderings of a work store that refused to
+// answer a read at all, or did not answer it in time: an admission refusal
+// (503, its slots in use or its retry budget spent; 429, rate limited) or a
+// deadline or timeout. They are what workStoreGaveNoAnswer reads.
+var workStoreNoAnswerMarkers = []string{
+	"answered 503",
+	"answered 429",
+	"context deadline exceeded",
+	"i/o timeout",
+}
+
+// workStoreGaveNoAnswer reports whether err is a read of the WORK STORE
+// (faultFromWorkStore) that got no answer about its contents: a 503 or 429
+// admission refusal, or a deadline or timeout. It is narrower than
+// storeGotNoAnswer: a connection refused or reset, a truncated reply, a
+// killed process or any other failure is not one, and neither is any error
+// that also carries a standing marker (storeStandingMarkers). A containment
+// recheck that failed this way learned nothing about the ledger, so the lease
+// it could not refresh may still be accepted within its cap
+// (containmentLease.RecheckFailureNoAnswer).
+func workStoreGaveNoAnswer(err error) bool {
+	if err == nil || !faultFromWorkStore(err) {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	if messageHasMarker(text, storeStandingMarkers) {
+		return false
+	}
+	var prob *bdhttp.ProblemError
+	if errors.As(err, &prob) {
+		return prob.Status == 503 || prob.Status == 429
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return messageHasMarker(text, workStoreNoAnswerMarkers)
 }
 
 // storeStandingMarkers are answers that hold until an operator acts, even when

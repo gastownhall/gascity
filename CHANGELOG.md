@@ -1917,6 +1917,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store, and the cross-store check judges a ready row by the edges the
   store's own ready read already fetched, so it sends no extra request.
 
+- **gc commands keep using the controller's storage containment check while a
+  Beads Cloud work store is refusing or timing out reads.** When the
+  controller's recheck fails only because the work store answered 503 or 429,
+  or did not answer in time, a gc command still accepts the controller's last
+  serving check, for up to the same ten minutes from when that check ran.
+  Before, such a command ran the whole check itself against the same
+  struggling store. Any other recheck failure, a local work store, and
+  `GC_STORAGE_CONTAINMENT_LEASE=off` behave as before.
+
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
   (the default for a new city) and scopes bd owns in direct mode. A proxy
