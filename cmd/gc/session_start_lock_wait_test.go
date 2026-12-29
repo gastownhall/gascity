@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"reflect"
 	"strings"
@@ -645,4 +646,50 @@ func TestExecutePlannedStarts_BusySessionHoldsNoSlotOrProbeWhileItWaitsAtTheGate
 			})
 		})
 	}
+}
+
+// Kills: the rollback of a refused start's pending seat, which the tick runs
+// after parking the work bead, waiting on a held session lock without a bound.
+func TestSettleStartRefusal_BusySessionLockDefersTheSeatRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newCapacityEnv(t, false, "helper")
+		c := e.session(t, "helper", "", map[string]string{
+			"session_name":              "helper",
+			"pending_create_claim":      "true",
+			"pending_create_started_at": pendingCreateStartedAtNow(e.clk.Now()),
+			"last_woke_at":              e.clk.Now().UTC().Format(time.RFC3339),
+			"template":                  "helper",
+			"state":                     "creating",
+			"instance_token":            "test-token",
+		})
+		before := e.bead(t, c.info.ID)
+		release := holdSessionMutationLock(t, c.info.ID)
+		refusal := &startRefusal{seat: c.info, workBeadID: "work-1", err: errors.New("refused")}
+		settle := func() bool {
+			settleStartRefusal(refusal, c, func(*startRefusal) error { return nil },
+				sessionFrontDoor(e.store), e.clk, e.rec, &e.log)
+			return true
+		}
+
+		res := runBounded(release, settle)
+
+		if !res.finished || res.elapsed != testGateWaitBound {
+			t.Fatalf("finished=%v elapsed=%v, want the rollback to give up after exactly %v", res.finished, res.elapsed, testGateWaitBound)
+		}
+		after := e.bead(t, c.info.ID)
+		if !maps.Equal(after.Metadata, before.Metadata) || after.Status != before.Status {
+			t.Fatalf("a busy rollback changed the store:\nbefore %s %v\nafter  %s %v", before.Status, before.Metadata, after.Status, after.Metadata)
+		}
+		if log := e.log.String(); !strings.Contains(log, testLogResidualLockBusy) {
+			t.Fatalf("stderr = %q, want a line naming the busy session lock", log)
+		}
+		release()
+
+		if res := runBounded(func() {}, settle); !res.finished {
+			t.Fatal("the settle after release did not finish")
+		}
+		if got := e.bead(t, c.info.ID); got.Status != "closed" {
+			t.Fatalf("status after the lock was free = %q, want the seat rolled back", got.Status)
+		}
+	})
 }
