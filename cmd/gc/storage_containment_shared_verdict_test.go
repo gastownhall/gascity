@@ -125,9 +125,9 @@ func concurrentOneShotChecks(t *testing.T, cityPath string, cfg *config.City, so
 
 	reached := make(chan struct{}, checks)
 	prevLock := acquireContainmentVerdictLock
-	acquireContainmentVerdictLock = func(target infraBindingTarget, wait time.Duration) (func(), containmentVerdictLockOutcome) {
+	acquireContainmentVerdictLock = func(target infraBindingTarget, wait time.Duration, answered func() bool) (func(), containmentVerdictLockOutcome) {
 		reached <- struct{}{}
-		return prevLock(target, wait)
+		return prevLock(target, wait, answered)
 	}
 	t.Cleanup(func() { acquireContainmentVerdictLock = prevLock })
 
@@ -490,7 +490,7 @@ func TestSharedVerdictFailuresNeverFailTheCommand(t *testing.T) {
 		// the refusal is never memoized.
 		cityPath, cfg, source, target := sharedVerdictCity(t)
 		censuses := countWorkStoreCensuses(t, source, nil)
-		held, outcome := lockContainmentVerdict(target, time.Second)
+		held, outcome := lockContainmentVerdict(target, time.Second, nil)
 		if outcome != containmentVerdictLocked {
 			t.Fatal("fixture: could not take the verdict lock")
 		}
