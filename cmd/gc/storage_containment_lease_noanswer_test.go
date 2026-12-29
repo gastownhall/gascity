@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -27,11 +28,23 @@ import (
 
 // readRetryBudgetExhausted is the error the native work store's census
 // returns when a read it kept re-sending was still failing when its retry
-// window ran out: the window's own deadline wrapped beside the last cause.
-// It is internal/beads nativeReadRetryBudgetError's exact shape, which
-// TestListFullScanRetryBudgetErrorShape pins on the real census read.
+// window ran out: the window's own deadline beside the last cause, built by
+// the same constructor the native read uses. TestListFullScanRetryBudgetErrorShape
+// pins that the real census read returns it.
 func readRetryBudgetExhausted(last error) error {
-	return fmt.Errorf("native Dolt read retry budget exhausted (%w), last error: %w", context.DeadlineExceeded, last)
+	return beads.NewReadRetryBudgetError(context.DeadlineExceeded, last)
+}
+
+// besideAnotherDeadline is a failure some wrapper other than the native
+// read's retry budget reports beside a deadline of its own, such as a client
+// retry that gave up.
+func besideAnotherDeadline(last error) error {
+	return fmt.Errorf("request retry gave up (%w): %w", context.DeadlineExceeded, last)
+}
+
+// dialFailure is a dial to the hosted work store that failed with err.
+func dialFailure(err error) error {
+	return fmt.Errorf("listIssues: %w", &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 7), Port: 443}, Err: err})
 }
 
 // noAnswerRecheckFailures are reads of a remote work store that got no answer.
@@ -47,7 +60,10 @@ var noAnswerRecheckFailures = map[string]error{
 	"i/o timeout, retried past the window": readRetryBudgetExhausted(errors.New(`dial tcp 10.0.0.1:443: i/o timeout`)),
 	"slow walk, retried past the window":   readRetryBudgetExhausted(fmt.Errorf("listIssues page 24 of 25: %w", context.DeadlineExceeded)),
 	"503, retried past the window":         readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 503, Code: "UNAVAILABLE"})),
-	"429, retried past the window":         readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 429, Code: "RATE_LIMITED"})),
+	// An answer's own status decides before a refusal its detail mentions.
+	"503 whose detail mentions a reset":     fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 503, Code: "UNAVAILABLE", Detail: "upstream connection reset"}),
+	"timeout retried inside a retried read": readRetryBudgetExhausted(readRetryBudgetExhausted(errors.New(`dial tcp 10.0.0.1:443: i/o timeout`))),
+	"429, retried past the window":          readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 429, Code: "RATE_LIMITED"})),
 }
 
 // otherRecheckFailures are reads of the work store that failed some other way.
@@ -72,6 +88,18 @@ var otherRecheckFailures = map[string]error{
 	// that lost its typed error on the way.
 	"refused, typed only, retried past the window":  readRetryBudgetExhausted(opaqueCause{err: syscall.ECONNREFUSED}),
 	"reset, rendered only, retried past the window": readRetryBudgetExhausted(errors.New(`listIssues: read tcp 10.0.0.1:443: read: connection reset by peer`)),
+	// Every other dial failure the native read re-sends until its window
+	// runs out: the last cause decides, and none of these is a no-answer.
+	"no route to host, retried past the window":       readRetryBudgetExhausted(dialFailure(os.NewSyscallError("connect", syscall.EHOSTUNREACH))),
+	"network unreachable, retried past the window":    readRetryBudgetExhausted(dialFailure(os.NewSyscallError("connect", syscall.ENETUNREACH))),
+	"name lookup failed, retried past the window":     readRetryBudgetExhausted(dialFailure(&net.DNSError{Err: "server misbehaving", Name: "hosted-bd", IsTemporary: true})),
+	"retried inside a retried read, last refused":     readRetryBudgetExhausted(readRetryBudgetExhausted(dialFailure(os.NewSyscallError("connect", syscall.ECONNREFUSED)))),
+	"retried inside a retried read, last unreachable": readRetryBudgetExhausted(readRetryBudgetExhausted(dialFailure(os.NewSyscallError("connect", syscall.EHOSTUNREACH)))),
+	// A refusal, reset or cut-off reply beside some other wrapper's deadline
+	// is still not a no-answer (workStoreReadBrokeOff), typed or rendered.
+	"refused, typed only, beside another deadline":  besideAnotherDeadline(opaqueCause{err: syscall.ECONNREFUSED}),
+	"reset, rendered only, beside another deadline": besideAnotherDeadline(errors.New(`read tcp 10.0.0.1:443: read: connection reset by peer`)),
+	"truncated, beside another deadline":            besideAnotherDeadline(fmt.Errorf("decode page: %w", io.ErrUnexpectedEOF)),
 	// An answer's own status decides before any deadline beside it.
 	"500, retried past the window": readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 500, Code: "INTERNAL"})),
 }
@@ -100,6 +128,9 @@ func remoteRecheckFixture(t *testing.T, remote bool) (cityPath string, target in
 }
 
 func TestWorkStoreGaveNoAnswer(t *testing.T) {
+	if text := noAnswerRecheckFailures["503 whose detail mentions a reset"].Error(); !strings.Contains(text, "connection reset") {
+		t.Fatalf("fixture: the 503's rendering %q does not mention the reset", text)
+	}
 	for name, err := range noAnswerRecheckFailures {
 		if !workStoreGaveNoAnswer(infraWorkStoreFault{err: err}) {
 			t.Errorf("%s from the work store: not a no-answer", name)

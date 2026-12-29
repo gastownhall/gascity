@@ -1127,11 +1127,63 @@ func (s *NativeDoltStore) withReadRetryWindow(parent context.Context, deadline, 
 	}
 }
 
+// nativeReadRetryBudgetError is the error a native read returns when its retry
+// budget ran out (NewReadRetryBudgetError).
 func nativeReadRetryBudgetError(ctxErr, lastErr error) error {
-	if lastErr == nil {
-		return fmt.Errorf("native Dolt read retry budget exhausted: %w", ctxErr)
+	return NewReadRetryBudgetError(ctxErr, lastErr)
+}
+
+// NewReadRetryBudgetError is the error a native read returns when its retry
+// budget ran out: the budget's own deadline and the last attempt's failure,
+// both reachable through errors.Is and errors.As, and the last failure
+// through ReadRetryBudgetCause. It is exported so a caller that classifies
+// such an error can build exactly that shape in its tests.
+func NewReadRetryBudgetError(deadline, last error) error {
+	return &readRetryBudgetError{deadline: deadline, last: last}
+}
+
+// readRetryBudgetError is nativeReadRetryBudgetError's error. It is a named
+// type, not an fmt.Errorf wrapper, so ReadRetryBudgetCause can find it in any
+// chain or error tree with errors.As. Its text and its Unwrap set are exactly
+// what the fmt.Errorf wrapper it replaced rendered and unwrapped to.
+type readRetryBudgetError struct {
+	deadline error
+	last     error
+}
+
+func (e *readRetryBudgetError) Error() string {
+	if e.last == nil {
+		return fmt.Sprintf("native Dolt read retry budget exhausted: %v", e.deadline)
 	}
-	return fmt.Errorf("native Dolt read retry budget exhausted (%w), last error: %w", ctxErr, lastErr)
+	return fmt.Sprintf("native Dolt read retry budget exhausted (%v), last error: %v", e.deadline, e.last)
+}
+
+func (e *readRetryBudgetError) Unwrap() []error {
+	errs := make([]error, 0, 2)
+	for _, err := range []error{e.deadline, e.last} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// ReadRetryBudgetCause returns, when err holds a native read whose retry
+// budget ran out (anywhere in its chain or tree), that read's last failure:
+// the cause the retry loop gave up on. It returns nil for any other error.
+// The budget's own deadline is the retry loop's, not anything the store
+// answered, so a caller that asks what the store said should look at the
+// cause instead. When the budget ran out with no failed attempt recorded,
+// the cause is the deadline.
+func ReadRetryBudgetCause(err error) error {
+	var budget *readRetryBudgetError
+	if !errors.As(err, &budget) {
+		return nil
+	}
+	if budget.last == nil {
+		return budget.deadline
+	}
+	return budget.last
 }
 
 // markPoolStale asks this handle to reconnect before it serves another read,

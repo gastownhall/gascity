@@ -89,34 +89,51 @@ var workStoreNoAnswerMarkers = []string{
 // workStoreGaveNoAnswer reports whether err is a read of the WORK STORE
 // (faultFromWorkStore) that got no answer about its contents: a 503 or 429
 // admission refusal, or a deadline or timeout. It is not storeGotNoAnswer:
-// it counts a 429, which that does not, and it does not count a refused or
-// reset connection, a broken pipe, a truncated reply, a killed process or any
-// other failure, even when the read was retried until a retry window's
-// deadline ran out. Nor does it count any error that also carries a standing
-// marker (storeStandingMarkers). It decides in this order: a standing marker;
-// then an answer's own status (a 503 or 429 problem counts, any other does
-// not); then a refused, reset or truncated read anywhere in the chain
-// (workStoreReadBrokeOff), which does not count; then a deadline or timeout,
-// which does. A containment recheck that failed with a no-answer learned
-// nothing about the ledger, so the lease it could not refresh may still be
-// accepted within its cap (containmentLease.RecheckFailureNoAnswer).
+// it counts a 429, which that does not, and it counts no other failure: not
+// a refused or reset connection, a broken pipe, a truncated reply, an
+// unreachable host or network, a failed name lookup, a killed process, nor
+// anything else. Nor does it count any error that also carries a standing
+// marker (storeStandingMarkers).
+//
+// It decides in this order:
+//
+//  1. a standing marker anywhere in err: not a no-answer;
+//  2. a read the native store retried until its retry budget ran out
+//     (beads.ReadRetryBudgetCause): only the last failure it gave up on is
+//     classified from here on, never the budget's own deadline, which is the
+//     retry loop's and says nothing about what the store answered;
+//  3. an answer's own status: a 503 or 429 problem is a no-answer, any other
+//     status is not;
+//  4. a refused, reset or truncated read (workStoreReadBrokeOff): not a
+//     no-answer, whatever deadline some other wrapper puts beside it;
+//  5. a deadline or timeout: a no-answer. Anything else is not.
+//
+// A containment recheck that failed with a no-answer learned nothing about
+// the ledger, so the lease it could not refresh may still be accepted within
+// its cap (containmentLease.RecheckFailureNoAnswer).
 func workStoreGaveNoAnswer(err error) bool {
 	if err == nil || !faultFromWorkStore(err) {
 		return false
 	}
-	text := strings.ToLower(err.Error())
-	if messageHasMarker(text, storeStandingMarkers) {
+	if messageHasMarker(strings.ToLower(err.Error()), storeStandingMarkers) {
 		return false
 	}
+	// A cause may itself be a retried read (a reconnect that ran out of
+	// budget inside another): follow it to the innermost last failure. Each
+	// step goes one retried read deeper, so the bound is never reached by a
+	// real chain; it only stops a malformed one.
+	for range 16 {
+		cause := beads.ReadRetryBudgetCause(err)
+		if cause == nil {
+			break
+		}
+		err = cause
+	}
+	text := strings.ToLower(err.Error())
 	var prob *bdhttp.ProblemError
 	if errors.As(err, &prob) {
 		return prob.Status == 503 || prob.Status == 429
 	}
-	// The native store re-sends a read whose connection was refused or reset,
-	// or whose reply was cut short, until its retry window runs out, and then
-	// returns that window's own deadline wrapped beside the last cause
-	// (internal/beads nativeReadRetryBudgetError). The deadline is the retry
-	// loop's, not the store's answer, so the cause decides.
 	if workStoreReadBrokeOff(err, text) {
 		return false
 	}
@@ -142,7 +159,10 @@ var workStoreBrokeOffMarkers = []string{
 // workStoreReadBrokeOff reports whether err carries a refused, reset or
 // truncated read anywhere in its chain, typed or rendered: the store was
 // reached, or meant to be, and the exchange broke off. Such a failure is not a
-// no-answer (workStoreGaveNoAnswer), whatever deadline it also carries.
+// no-answer (workStoreGaveNoAnswer), whatever deadline it also carries. The
+// native store's own retry deadline is already set aside by then
+// (beads.ReadRetryBudgetCause); this covers an error that carries a refusal
+// beside a deadline some other way, such as a client's own retry wrapper.
 func workStoreReadBrokeOff(err error, lowerText string) bool {
 	for _, sentinel := range []error{io.ErrUnexpectedEOF, syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EPIPE} {
 		if errors.Is(err, sentinel) {
