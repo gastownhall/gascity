@@ -63,7 +63,7 @@ func TestV2DemandReadyDoctorCheck(t *testing.T) {
 			wantStatus: doctor.StatusWarning,
 			wantMessage: []string{"the live Ready read keeps failing on store store-a (10 consecutive failures over 1h4m0s); while it keeps failing, " +
 				"new pool sessions are not started for templates whose demand comes from that store, " +
-				"and across the city work held by exited sessions is not released and demand repairs are skipped"},
+				"and, across the city, work held by exited sessions is not released and demand repairs are skipped"},
 			wantDetails: []string{
 				"store store-a: 10 consecutive failure(s) over 1h4m0s, the last 1m0s ago (keeps failing): the store spent its read budget",
 				"store store-b: 1 consecutive failure(s) over 1m0s, the last 1m0s ago (below the 3 that raise the warning)",

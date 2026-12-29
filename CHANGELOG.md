@@ -1963,7 +1963,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what that stops.** Before, only the backoff's skip line, whose count kept
   rising, showed it. Once the read has failed three times in a row, the
   controller logs a warning: no new pool sessions start for templates whose
-  demand comes from that store, and across the city work held by exited
+  demand comes from that store, and, across the city, work held by exited
   sessions is not released and demand repairs are skipped; `gc doctor --check
   v2-demand-migrations --fix` applies the migration repairs meanwhile. The
   warning repeats at most every 15 minutes while the read keeps failing, and

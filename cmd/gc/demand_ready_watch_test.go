@@ -100,7 +100,7 @@ func TestDemandReadyWatchLines(t *testing.T) {
 	h.fail("store-a", time.Minute)
 	want := "demand: the live Ready read of store store-a has failed 3 consecutive times over 2m0s (since 2026-12-27T12:00:00Z). " +
 		"While it keeps failing, new pool sessions are not started for templates whose demand comes from that store, " +
-		"and across the city work held by exited sessions is not released and demand repairs are skipped; " +
+		"and, across the city, work held by exited sessions is not released and demand repairs are skipped; " +
 		"run `gc doctor --check v2-demand-migrations --fix` to apply the migration repairs meanwhile, " +
 		"and `gc doctor --check v2-demand-ready` to see this state. Last failure: " + errReadyWatchDown.Error()
 	if got := h.fail("store-a", 2*time.Minute); !slices.Equal(got, []string{want}) {
@@ -319,10 +319,13 @@ func TestDemandReadyIdleCoversThePatrol(t *testing.T) {
 }
 
 // Kills: a watch that changes what a read returns, which reads run, or what
-// the backoff logs. The same reads through a backoff with a watch and one
-// without run the same fetches and return the same rows and errors, and the
-// watched backoff logs the same lines plus the watch's own: its warning
-// through the backoff's logger, and its recovered line.
+// the backoff logs, and a partial result that starts a run. The same reads
+// through a backoff with a watch and one without run the same fetches and
+// return the same rows and errors, and the watched backoff logs the same
+// lines plus the watch's own: its warning through the backoff's logger, and
+// its recovered line. Ready answers partially before it fails and again after
+// it recovers: the backoff holds no partial read, and the watch counts its run
+// from the first outright failure and starts none after the recovery.
 func TestDemandReadyWatchChangesNoRead(t *testing.T) {
 	type result struct {
 		read demandLiveRead
@@ -330,23 +333,43 @@ func TestDemandReadyWatchChangesNoRead(t *testing.T) {
 		rows int
 		err  string
 	}
+	// The open List fails for its first 3 minutes. Ready answers partially
+	// for its first 2, fails outright until 20, answers whole until 25 and
+	// partially again after.
+	openAnswer := func(after time.Duration) error {
+		if after < 3*time.Minute {
+			return errLiveDemandDown
+		}
+		return nil
+	}
+	readyAnswer := func(after time.Duration) error {
+		switch {
+		case after < 2*time.Minute, after >= 25*time.Minute:
+			return partialLiveDemand()
+		case after < 20*time.Minute:
+			return errLiveDemandDown
+		}
+		return nil
+	}
+	const end = 26 * time.Minute
 	run := func(h *backoffHarness) (results []result, fetches int) {
-		fetch := func(failUntil time.Duration) func() ([]beads.Bead, error) {
+		fetch := func(answer func(time.Duration) error) func() ([]beads.Bead, error) {
 			return func() ([]beads.Bead, error) {
 				fetches++
-				if h.clk.Now().Sub(h.start) < failUntil {
-					return nil, errLiveDemandDown
+				err := answer(h.clk.Now().Sub(h.start))
+				if err != nil && !beads.IsPartialResult(err) {
+					return nil, err
 				}
-				return []beads.Bead{{ID: "gc-1"}}, nil
+				return []beads.Bead{{ID: "gc-1"}}, err
 			}
 		}
-		for after := time.Duration(0); after <= 25*time.Minute; after += backoffTestPatrol {
+		for after := time.Duration(0); after <= end; after += backoffTestPatrol {
 			h.at(after)
 			for _, r := range []struct {
-				read      demandLiveRead
-				failUntil time.Duration
-			}{{demandLiveReadOpen, 3 * time.Minute}, {demandLiveReadReady, 20 * time.Minute}} {
-				rows, err := h.backoff.read("store-a", r.read, backoffTestPatrol, fetch(r.failUntil))
+				read   demandLiveRead
+				answer func(time.Duration) error
+			}{{demandLiveReadOpen, openAnswer}, {demandLiveReadReady, readyAnswer}} {
+				rows, err := h.backoff.read("store-a", r.read, backoffTestPatrol, fetch(r.answer))
 				results = append(results, result{read: r.read, at: after, rows: len(rows), err: errorText(err)})
 			}
 		}
@@ -369,8 +392,13 @@ func TestDemandReadyWatchChangesNoRead(t *testing.T) {
 	if !slices.Equal(rest, plain.logs()) {
 		t.Fatalf("the watched backoff logged other backoff lines than the plain one:\n%s\n---\n%s", strings.Join(rest, "\n"), strings.Join(plain.logs(), "\n"))
 	}
-	if len(added) < 2 || !strings.Contains(added[0], "store store-a has failed 3 consecutive times") || !strings.Contains(added[len(added)-1], "store store-a succeeded again") {
-		t.Fatalf("the watch logged %q, want its warning first and its recovered line last", added)
+	// The first outright failure is Ready's read at +2m, which nothing holds
+	// back: the run starts there, not at the partial results before it.
+	if len(added) < 2 || !strings.Contains(added[0], "store store-a has failed 3 consecutive times") || !strings.Contains(added[0], "(since 2026-12-27T12:02:00Z)") || !strings.Contains(added[len(added)-1], "store store-a succeeded again") {
+		t.Fatalf("the watch logged %q, want its warning first, counting from the first outright failure at +2m, and its recovered line last", added)
+	}
+	if st := watched.backoff.watch.status(watched.start.Add(end)); len(st) != 0 {
+		t.Fatalf("after the recovery and the partial results that followed it the watch holds %+v, want no run", st)
 	}
 	if watchLines(plain.logs()) != nil {
 		t.Fatalf("a backoff without a watch logged %q", watchLines(plain.logs()))

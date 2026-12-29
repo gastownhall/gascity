@@ -64,16 +64,21 @@ import (
 // about eleven for one that spends its 90 s read budget. One failure is a
 // blip and two can be a store restarting; by the third, at the default
 // patrol, the leg's last good rows have gone stale too, so every consequence
-// the warning names is in effect.
+// the warning names is in effect. Reads of the store that overlap can count
+// two failures in one window: the lane's read and the demand repairs' read,
+// started before either failed, both pass the backoff. The third failure,
+// and the warning, can then come a window sooner, possibly while the leg's
+// last good rows are still served.
 const demandReadyWarnAfter = 3
 
-// demandReadyWarnEvery is the least time between two warnings about one
-// store while its read keeps failing: at most four lines an hour per store,
-// under half the rate of the backoff's skip line at its 5-minute windows.
-// The reminder comes with the first read of the store after it, run or
-// skipped, which a store that keeps failing gets every patrol except while a
-// read of it runs (at most two read budgets), so the last twenty minutes of
-// the log show the warning while the read keeps failing.
+// demandReadyWarnEvery is the least time between two warnings of one run
+// while its read keeps failing: at most four lines an hour per run, under
+// half the rate of the backoff's skip line at its 5-minute windows. A store
+// that recovers and fails again starts a new run, which warns at its own
+// third failure. The reminder comes with the first read of the store after
+// it, run or skipped, which a store that keeps failing gets every patrol
+// except while a read of it runs (at most two read budgets), so the last
+// twenty minutes of the log show the warning while the read keeps failing.
 const demandReadyWarnEvery = 15 * time.Minute
 
 // demandReadyFailureMax caps the failure text a run keeps, so a warning and
@@ -239,7 +244,7 @@ func (r *demandReadyRun) idleAt(now time.Time) bool {
 // in plain words: subject is "that store" or "those stores".
 func demandReadyConsequences(subject string) string {
 	return "new pool sessions are not started for templates whose demand comes from " + subject +
-		", and across the city work held by exited sessions is not released and demand repairs are skipped"
+		", and, across the city, work held by exited sessions is not released and demand repairs are skipped"
 }
 
 // demandReadyRepairsHint names the doctor fix for the repairs the controller
