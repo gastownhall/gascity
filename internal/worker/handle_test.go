@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
@@ -111,7 +112,7 @@ func TestSessionHandleStateBusyDoesNotPrimeHistoryCache(t *testing.T) {
 	workDir := t.TempDir()
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{
 		Manager:     manager,
 		SearchPaths: []string{searchBase},
@@ -568,6 +569,76 @@ func TestSessionHandleCloseUsesWorkerBoundary(t *testing.T) {
 	}
 }
 
+// A start refusal stops starts and nothing else: whoever tightened the config
+// has to be able to talk to the session, look at it and stop it.
+func TestSessionHandleStartRefusalStopsOnlyStarts(t *testing.T) {
+	ctx := context.Background()
+	handle, _, sp, mgr := newTestSessionHandle(t, SessionSpec{
+		Template: "probe", Title: "Probe", Command: "claude", WorkDir: t.TempDir(), Provider: "claude",
+	})
+	operator := handleActor(t, handle, sessionpkg.ActorOperator)
+	if err := handle.Start(ctx, operator); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	info, err := mgr.Get(handle.sessionID)
+	if err != nil {
+		t.Fatalf("manager.Get: %v", err)
+	}
+	refusal := errors.New("not with these settings")
+	handle.session.StartRefusal = refusal
+	starts := map[string]func() error{
+		"Start":  func() error { return handle.Start(ctx, operator) },
+		"Attach": func() error { return handle.Attach(ctx, operator) },
+		"Message": func() error {
+			_, err := handle.Message(ctx, operator, MessageRequest{Text: "hi"})
+			return err
+		},
+		"Nudge": func() error {
+			_, err := handle.Nudge(ctx, operator, NudgeRequest{Text: "hi", Delivery: NudgeDeliveryImmediate})
+			return err
+		},
+	}
+
+	for name, call := range starts {
+		if err := call(); err != nil {
+			t.Errorf("%s on the live session: %v", name, err)
+		}
+	}
+	if _, err := handle.Peek(ctx, 5); err != nil {
+		t.Errorf("Peek: %v", err)
+	}
+	// What may stop the live session to start it again is refused beforehand.
+	sp.WaitForIdleErrors = map[string]error{info.SessionName: errors.New("still busy")}
+	for name, call := range map[string]func() error{
+		"interrupt-now message": func() error {
+			_, err := handle.Message(ctx, operator, MessageRequest{Text: "do this instead", Delivery: DeliveryIntentInterruptNow})
+			return err
+		},
+		"interrupt with a restart on failure": func() error {
+			_, err := handle.InterruptAs(ctx, operator, InterruptRequest{OnFailure: InterruptOnFailureRestart})
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, refusal) || !sp.IsRunning(info.SessionName) {
+			t.Errorf("%s = %v, session running: %v, want the refusal and the session left alone", name, err, sp.IsRunning(info.SessionName))
+		}
+	}
+	if err := handle.Stop(ctx, operator); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	for name, call := range starts {
+		if err := call(); !errors.Is(err, refusal) || !strings.Contains(err.Error(), info.ID) {
+			t.Errorf("%s on the stopped session = %v, want the refusal for %s", name, err, info.ID)
+		}
+	}
+	if sp.IsRunning(info.SessionName) {
+		t.Error("the refused session runs")
+	}
+	if err := handle.Close(ctx, operator); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
 func TestSessionHandleRenameUsesWorkerBoundary(t *testing.T) {
 	handle, _, _, mgr := newTestSessionHandle(t, SessionSpec{
 		Template: "probe",
@@ -764,6 +835,47 @@ func TestSessionHandleMessageInterruptNowUsesWorkerBoundary(t *testing.T) {
 	}
 	if hasCall(calls, "SendKeys", "C-u") {
 		t.Fatalf("methods = %v, want no single SendKeys C-u", methods)
+	}
+}
+
+// A deliver-now whose interrupt went out but whose replacement a pending
+// interaction kept from being prepared is returned, not queued, even to a
+// caller that queues behind a pending interaction (QueueBehindPending): the
+// queue would deliver it as a plain message, onto a session never prepared
+// for it.
+func TestSessionHandleMessageDoesNotQueueAnUnpreparedReplacement(t *testing.T) {
+	handle, _, sp, mgr := newTestSessionHandle(t, SessionSpec{
+		Profile:  ProfileClaudeTmuxCLI,
+		Template: "probe",
+		Title:    "Probe",
+		Command:  "claude",
+		WorkDir:  t.TempDir(),
+		Provider: "claude",
+	})
+	by := handleActor(t, handle, sessionpkg.ActorAgent)
+	if err := handle.Start(context.Background(), by); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	info, err := mgr.Get(handle.sessionID)
+	if err != nil {
+		t.Fatalf("manager.Get(%q): %v", handle.sessionID, err)
+	}
+	sp.WaitForIdleErrors[info.SessionName] = nil
+	// A permission prompt opened as the turn ended, after the manager's
+	// look: the input clear is refused behind it.
+	sp.ClearInputErrors[info.SessionName] = fmt.Errorf("%w: approval open", runtime.ErrPendingInteraction)
+
+	startCalls := len(sp.Calls)
+	result, err := handle.Message(context.Background(), by, MessageRequest{
+		Text:               "replacement task",
+		Delivery:           DeliveryIntentInterruptNow,
+		QueueBehindPending: true,
+	})
+	if !errors.Is(err, sessionpkg.ErrReplacementNotPrepared) || !errors.Is(err, sessionpkg.ErrPendingInteraction) || result.Queued {
+		t.Fatalf("Message(interrupt_now, QueueBehindPending) = %+v, %v; want ErrReplacementNotPrepared wrapping ErrPendingInteraction, nothing queued", result, err)
+	}
+	if lastCall(sp.Calls[startCalls:], "NudgeNow") != nil || lastCall(sp.Calls[startCalls:], "Nudge") != nil {
+		t.Fatalf("calls = %v, want the unprepared replacement not typed", sp.Calls[startCalls:])
 	}
 }
 
@@ -2086,6 +2198,78 @@ func TestRuntimeHandleNudgeWaitIdleInteractionUnsupportedReturnsProviderUnsuppor
 	}
 }
 
+// idleSnapshotFake is a Fake whose one-look idle snapshot answers idle and
+// err (runtime.IdleSnapshotProvider).
+type idleSnapshotFake struct {
+	*runtime.Fake
+	idle bool
+	err  error
+}
+
+func (f *idleSnapshotFake) SnapshotIdle(string) (bool, error) { return f.idle, f.err }
+
+// A wait-idle nudge whose pre-read (runtime.IdleBoundaryNow) shows the
+// session busy, reads a pending choice (a numbered menu), or reads
+// indeterminate while the runtime reports a pending interaction (an open
+// dialog), is queued at once: it reports no_idle_boundary without entering
+// the 30 s idle wait and types nothing. A pre-read at the boundary, or one
+// that cannot tell, waits for idle as before.
+func TestRuntimeHandleWaitIdleBusySnapshotQueuesWithoutWaiting(t *testing.T) {
+	indeterminate := fmt.Errorf("scan: %w", runtime.ErrIdleIndeterminate)
+	for _, tc := range []struct {
+		name      string
+		idle      bool
+		err       error
+		pending   *runtime.PendingInteraction
+		wantWait  bool
+		delivered bool
+	}{
+		{name: "busy"},
+		{name: "pending", err: indeterminate, pending: &runtime.PendingInteraction{RequestID: "tmux-1", Kind: "approval", Prompt: "Allow Bash?"}},
+		{name: "pending choice", err: fmt.Errorf("scan: %w", runtime.ErrIdlePendingChoice)},
+		{name: "at the boundary", idle: true, wantWait: true, delivered: true},
+		{name: "indeterminate", err: indeterminate, wantWait: true, delivered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := runtime.NewFake()
+			if err := fake.Start(context.Background(), "legacy-worker", runtime.Config{}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			fake.WaitForIdleErrors["legacy-worker"] = nil
+			fake.SetPendingInteraction("legacy-worker", tc.pending)
+			handle, err := NewRuntimeHandle(RuntimeHandleConfig{
+				Provider:     &idleSnapshotFake{Fake: fake, idle: tc.idle, err: tc.err},
+				SessionName:  "legacy-worker",
+				ProviderName: "claude",
+			})
+			if err != nil {
+				t.Fatalf("NewRuntimeHandle: %v", err)
+			}
+
+			result, err := handle.Nudge(context.Background(), handleActor(t, handle, sessionpkg.ActorAgent), NudgeRequest{
+				Text:     "check deploy status",
+				Delivery: NudgeDeliveryWaitIdle,
+				Source:   "mail",
+			})
+			if err != nil {
+				t.Fatalf("Nudge(wait_idle): %v", err)
+			}
+			if result.Delivered != tc.delivered {
+				t.Fatalf("Nudge(wait_idle) = %+v, want delivered=%t", result, tc.delivered)
+			}
+			if !tc.delivered && result.Undelivered != NudgeUndeliveredNoIdleBoundary {
+				t.Fatalf("Nudge(wait_idle) = %+v, want undelivered %q", result, NudgeUndeliveredNoIdleBoundary)
+			}
+			if waited := fake.CountCalls("WaitForIdle", "legacy-worker") != 0; waited != tc.wantWait {
+				t.Fatalf("waited for idle = %t, want %t", waited, tc.wantWait)
+			}
+			if typed := fake.CountCalls("NudgeNow", "legacy-worker") != 0; typed != tc.delivered {
+				t.Fatalf("typed = %t, want %t", typed, tc.delivered)
+			}
+		})
+	}
+}
+
 func TestRuntimeHandleNudgeWaitIdleUnsupportedProviderReturnsUndelivered(t *testing.T) {
 	sp := runtime.NewFake()
 	if err := sp.Start(context.Background(), "legacy-worker", runtime.Config{}); err != nil {
@@ -2121,7 +2305,7 @@ func TestRuntimeHandleNudgeWaitIdleUnsupportedProviderReturnsUndelivered(t *test
 func TestSessionCatalogUsesWorkerBoundary(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	mgr := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	mgr := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{
 		Manager: mgr,
 		Session: SessionSpec{
@@ -2514,7 +2698,8 @@ func TestSessionHandleStartResolvedUsesProvidedRuntime(t *testing.T) {
 }
 
 func TestSessionHandleStartUsesSessionIDOnFirstStartAndResumeAfterSuspend(t *testing.T) {
-	handle, _, sp, _ := newTestSessionHandle(t, SessionSpec{
+	searchBase := t.TempDir()
+	handle, _, sp, manager := newTestSessionHandle(t, SessionSpec{
 		Profile:  ProfileClaudeTmuxCLI,
 		Template: "probe",
 		Title:    "Probe",
@@ -2542,6 +2727,18 @@ func TestSessionHandleStartUsesSessionIDOnFirstStartAndResumeAfterSuspend(t *tes
 	if strings.Contains(firstCommand, "--resume") {
 		t.Fatalf("first start command = %q, want no --resume", firstCommand)
 	}
+	info, err := manager.Get(handle.sessionID)
+	if err != nil {
+		t.Fatalf("Get(%q): %v", handle.sessionID, err)
+	}
+	handle.adapter.SearchPaths = []string{searchBase}
+	transcriptDir := filepath.Join(searchBase, sessionlog.ProjectSlug(info.WorkDir))
+	if err := os.MkdirAll(transcriptDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(transcriptDir, info.SessionKey+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
 
 	if err := handle.Stop(context.Background(), handleActor(t, handle, sessionpkg.ActorOperator)); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -2565,7 +2762,7 @@ func TestSessionHandleStartUsesSessionIDOnFirstStartAndResumeAfterSuspend(t *tes
 func TestSessionHandleStartUsesCurrentResumeOverridesAfterSuspend(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 
 	info, err := manager.CreateSession(
 		context.Background(), sessionpkg.CreateOptions{Template: "probe", Title: "Probe", Command: "legacy-agent", WorkDir: t.TempDir(), Provider: "legacy-agent", Env: nil, Resume: sessionpkg.ProviderResume{
@@ -2639,7 +2836,7 @@ func newTestSessionHandleWithRecorder(t *testing.T, spec SessionSpec, recorder e
 
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp, sessionpkg.WithCityPath(t.TempDir()))
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{
 		Manager:  manager,
 		Recorder: recorder,
@@ -2936,7 +3133,7 @@ func startKeyedClaudeHistorySession(t *testing.T) keyedClaudeHistorySession {
 	store := beads.NewMemStore()
 	// The stale-resume-key probe delay is production timing, not what these
 	// tests own; skip it so the keyed (session-id) start does not sleep.
-	manager := sessionpkg.NewManagerWithOptions(store, runtime.NewFake(), sessionpkg.WithStaleKeyDetectionWaiter(
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), runtime.NewFake(), sessionpkg.WithStaleKeyDetectionWaiter(
 		func(context.Context, string) error { return nil },
 	), sessionpkg.WithCityPath(t.TempDir()))
 	handle, err := NewSessionHandle(SessionHandleConfig{

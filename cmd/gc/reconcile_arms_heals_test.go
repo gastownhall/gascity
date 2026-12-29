@@ -369,7 +369,7 @@ func TestAsleepHealPatchMatchesLegacy(t *testing.T) {
 						info.CreatedAt = gatherNow.Add(-time.Hour)
 						info.ConfiguredNamedSession, info.ConfiguredNamedMode = mode != "", mode
 						info.SessionOrigin, info.ManualSessionMetadata = manual.SessionOrigin, manual.ManualSessionMetadata
-						if got, want := asleepHealPatch(info), legacyHeal(info); !maps.Equal(got, want) {
+						if got, want := asleepHealPatch(info, gatherNow), legacyHeal(info); !maps.Equal(got, want) {
 							t.Errorf("%s/%q/%+v/%q/%+v: patch %v, legacy %v", state, reason, cont, mode, manual, got, want)
 						}
 					}
@@ -402,7 +402,7 @@ func TestAsleepHealPatchKeepsKilledContinuation(t *testing.T) {
 			SessionKey: "resume-key", StartedConfigHash: "config-hash", CreatedAt: gatherNow.Add(-time.Hour),
 		}
 		want := session.MetadataPatch{"state": string(session.StateAsleep)}
-		if got := asleepHealPatch(info); !maps.Equal(got, want) {
+		if got := asleepHealPatch(info, gatherNow); !maps.Equal(got, want) {
 			t.Errorf("%s: patch %v, want %v", state, got, want)
 		}
 	}
@@ -482,6 +482,7 @@ func TestCurrentBeadStampedOnAliveWakeRow(t *testing.T) {
 		{"reassigned", livenessAlive, desireWake, work, []string{session.CurrentBeadIDKey, "ga-6"}, true},
 		{"fresh cycle in resume mode", livenessAlive, desireWake, &assignedWorkView{BeadID: "ga-7", RequiresFreshCycle: true}, []string{"wake_mode", "resume"}, true},
 		{"already stamped", livenessAlive, desireWake, work, []string{session.CurrentBeadIDKey, "ga-7"}, false},
+		{"root backfill", livenessAlive, desireWake, &assignedWorkView{BeadID: "ga-7", WorkflowRoot: "root-1"}, []string{session.CurrentBeadIDKey, "ga-7"}, true},
 		{"no work", livenessAlive, desireWake, &assignedWorkView{BeadID: " "}, nil, false},
 		{"keep", livenessAlive, desireKeep, work, nil, false},
 		{"dead", livenessDead, desireWake, work, nil, false},
@@ -500,7 +501,7 @@ func TestCurrentBeadStampedOnAliveWakeRow(t *testing.T) {
 			if !tc.stamp {
 				return
 			}
-			legacy := recordCurrentBeadIDOnWake(c.w.Census.Rows[c.k].Info, sessionFrontDoor(beads.NewMemStoreFrom(0, []beads.Bead{sessionRow(c.k.ID, meta...)}, nil)), tc.work.BeadID, io.Discard)
+			legacy := recordCurrentBeadIDOnWake(c.w.Census.Rows[c.k].Info, sessionFrontDoor(beads.NewMemStoreFrom(0, []beads.Bead{sessionRow(c.k.ID, meta...)}, nil)), tc.work.BeadID, tc.work.WorkflowRoot, io.Discard)
 			if it.Kind != intentRowHeal || !maps.Equal(it.folded(), legacy) {
 				t.Fatalf("intent (%q, %v), want a row heal of legacy's %v", it.Kind, it.folded(), legacy)
 			}
@@ -586,6 +587,19 @@ func awakeHealCases(t *testing.T, state string) {
 			}
 		})
 	}
+}
+
+// parkedClearCase is a pool seat parked on pre-assigned blocked work
+// (ga-ylpbsy.16) that still carries the marker a stranded pass left: A21
+// proposes the parked clear, a fresh heal.
+func parkedClearCase(t *testing.T) *healCase {
+	t.Helper()
+	slept := gatherNow.Add(-time.Hour)
+	c := newHealCase(t, livenessGone, desireSleep, "pool_managed", "true", "pool_slot", "1", "state", "asleep", "sleep_reason", "idle",
+		"slept_at", slept.UTC().Format(time.RFC3339), strandedEventEmittedKey, rowAt(-time.Hour))
+	e := c.a.Snapshot.Entries[c.k]
+	e.Template, e.Park = "worker", parkVerdict{Eligible: true, Parked: true, Until: slept.Add(parkedWorkMaxHold)}
+	return c
 }
 
 // ownRuntimeCase is a row whose runtime the inventory reads alive at
@@ -827,7 +841,7 @@ func TestA6ItemsFoldIntoOneCAS(t *testing.T) {
 	tracked[c.k.ID] = resolvedSessionSleepPolicy{Class: config.SessionSleepInteractiveResume, Effective: "5m", Capability: runtime.SessionSleepCapabilityFull}
 	c.w.SleepPolicies = tracked
 	c.a.Snapshot.Entries[c.k].AssignedWork = &assignedWorkView{BeadID: "ga-7"}
-	want := session.MetadataPatch{"wake_attempts": "0", "detached_at": rowAt(0), strandedEventEmittedKey: "", session.CurrentBeadIDKey: "ga-7"}
+	want := session.MetadataPatch{"wake_attempts": "0", "detached_at": rowAt(0), strandedEventEmittedKey: "", session.CurrentBeadIDKey: "ga-7", session.CurrentWorkflowRootKey: ""}
 	it, s := c.run(t, nil, nil)
 	if it.Kind != intentRowHeal || it.Reason != decideStabilityClear || !maps.Equal(it.folded(), want) || s.Outcome != settledLanded {
 		t.Fatalf("intent (%q, %q, %v), settlement %+v, want the stability clear carrying %v", it.Kind, it.Reason, it.folded(), s, want)
@@ -944,6 +958,7 @@ func TestNoArmActsOnACensusOnlyRow(t *testing.T) {
 		{"A19 drain void", decideDrainVoid + drainSuspended, func(t *testing.T) *healCase {
 			return newHealCase(t, livenessAlive, desireWake, append([]string{"state", "active"}, intentAt(drainSuspended, "3")...)...)
 		}},
+		{"A21 parked clear", decideParkedClear, parkedClearCase},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := tc.row(t)

@@ -9,6 +9,7 @@ import (
 	beadslib "github.com/steveyegge/beads"
 
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/execenv"
 )
 
 // bdEnvPrefix is the namespace bd's own CLI configures itself from. It is not
@@ -28,16 +29,16 @@ const bdEnvPrefix = "BD_"
 //
 // They fall into two groups with opposite purposes.
 //
-// The first five are UNLOCKS, and they are listed so they are guaranteed
+// The first six are UNLOCKS, and they are listed so they are guaranteed
 // UNSET: a key in an open-env key list whose value the projected map omits is
 // actively unset for the window (see withProjectedOpenEnvLocked). bd reads
-// BD_ALLOW_REMOTE_MIGRATE and BD_IGNORE_SCHEMA_SKEW to bypass exactly the gate
-// gc runs before it admits a proxied database, BD_SMART_GATE and
+// BD_ALLOW_MIGRATE, BD_ALLOW_REMOTE_MIGRATE and BD_IGNORE_SCHEMA_SKEW to bypass
+// exactly the gate gc runs before it admits a proxied database, BD_SMART_GATE and
 // BD_EVENTS_JOURNAL change behavior gc has not accounted for, and
 // BEADS_TEST_MODE relaxes the library. gc must not be able to migrate or
 // schema-skew somebody else's shared database because the operator's shell
 // exported an unlock for an unrelated bd command. The BEADS_/BD_ prefix
-// withholding already removes all five, so naming them here is belt and braces
+// withholding already removes all six, so naming them here is belt and braces
 // rather than the load-bearing scrub — but it makes the list a complete written
 // statement of what the window decides, which is what a reader auditing the
 // hermetic claim needs.
@@ -51,6 +52,7 @@ const bdEnvPrefix = "BD_"
 // them would attribute a gc write to whoever last ran a git command in that
 // shell. PR2 serves no writes, but the pin is what PR3's authorship stands on.
 var proxiedOnlyOpenEnvKeys = []string{
+	"BD_ALLOW_MIGRATE",
 	"BD_ALLOW_REMOTE_MIGRATE",
 	"BD_EVENTS_JOURNAL",
 	"BD_IGNORE_SCHEMA_SKEW",
@@ -75,7 +77,8 @@ var proxiedNativeOpenEnvKeys = append(append([]string(nil), nativeDoltOpenEnvKey
 // OpenNativeDoltStoreAtProxied opens a native Dolt-backed store against a
 // database served by bd's proxy, through a hermetic environment window.
 //
-// The window is one indivisible transition under nativeDoltOpenEnvMu:
+// The window is one indivisible transition inside the process environment
+// projection window (execenv.EnterProjectionWindow):
 //
 //  1. withhold the whole BEADS_ and BD_ namespaces, so nothing the ambient
 //     shell carries can re-point the open or unlock a migration;
@@ -85,10 +88,12 @@ var proxiedNativeOpenEnvKeys = append(append([]string(nil), nativeDoltOpenEnvKey
 //  3. open, read the issue prefix while the env still stands;
 //  4. restore both, in reverse.
 //
-// Holding nativeDoltOpenEnvMu across all four is what makes the process
+// Holding the projection window across all four is what makes the process
 // environment look atomic to ProcessEnvSnapshotExcludingNativeDoltOpen and to
-// AmbientNativeDoltOpenEnv: a concurrent scope open or a bd-child env build
-// blocks rather than reading this window's transient values.
+// AmbientNativeDoltOpenEnv: a concurrent bd-child env build or ambient read
+// answers from the environment the window found rather than reading this
+// window's transient values, and a concurrent scope open waits for the window
+// until its own context ends.
 //
 // It does NOT decide whether the scope may be served natively. That is
 // admission's job, which runs first and produces the pin this env is built
@@ -141,8 +146,11 @@ func OpenNativeStorageAtProxied(ctx context.Context, scopeRoot string, env map[s
 }
 
 func openNativeStorageProxied(ctx context.Context, scopeRoot string, env map[string]string, readPrefix bool) (beadslib.Storage, string, error) {
-	nativeDoltOpenEnvMu.Lock()
-	defer nativeDoltOpenEnvMu.Unlock()
+	exit, err := execenv.EnterProjectionWindow(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("entering proxied native Dolt open window: %w", err)
+	}
+	defer exit()
 
 	restoreNamespaces, err := withWithheldPrefixesLocked(beadsEnvPrefix, bdEnvPrefix)
 	if err != nil {

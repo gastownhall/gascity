@@ -14,12 +14,13 @@ package main
 // the claim.
 //
 // This predicate closes that with the same bounded shape as its two siblings:
-// observe, nudge, back off, give up. It re-delivers the agent's OWN configured
-// claim nudge (a seat whose step started gets the pool default when none is
-// configured; see below), which is idempotent by construction — re-running
-// `gc hook --claim` on a bead this session already owns returns action=work
-// reason=existing_assignment (the ga-i44k invariant), so a slot that was merely
-// slow re-reads its assignment instead of being handed a second one.
+// observe, nudge, back off, give up. It delivers the SDK's built-in claim line
+// whatever the agent's template configures as its nudge (a seat whose step
+// started gets the held-claim text; see below), which is idempotent by
+// construction — re-running `gc hook --claim` on a bead this session already
+// owns returns action=work reason=existing_assignment (the ga-i44k invariant),
+// so a slot that was merely slow re-reads its assignment instead of being
+// handed a second one.
 //
 // # The churn guard is provider idleness, and it is the predicate's job
 //
@@ -35,14 +36,16 @@ package main
 //
 // Stale activity is not always an ended turn: tmux measures pane output, so a
 // long model turn or a quiet tool call can age past the grace while the TUI
-// still shows its busy indicator. For a busy-readable provider family
-// (tmux.BusyIndicatorReadable) on a non-ACP transport, the predicate therefore
-// also holds while a point-in-time snapshot shows that indicator, or when the
-// snapshot fails. Only the indicator vetoes: a pane showing neither it nor a
-// ready prompt (scrolled away, overwritten by a broadcast, or never repainted
-// by an idle TUI) proves nothing, and holding on it would keep an abandoned
-// claim forever. That pane, every other session, and a runtime that cannot
-// take a snapshot keep the activity clock alone.
+// still shows its busy indicator. On a non-ACP transport the predicate
+// therefore also holds while a point-in-time snapshot reads busy, or when the
+// snapshot fails. Which families' busy readings count is the runtime leaf's
+// policy: tmux reports a busy indicator it cannot vouch for (any family but
+// claude and codex) as indeterminate. Only a busy reading vetoes: a pane
+// showing neither the indicator nor a ready prompt (scrolled away, overwritten
+// by a broadcast, or never repainted by an idle TUI) proves nothing, and
+// holding on it would keep an abandoned claim forever. That pane, an
+// indeterminate reading, and a runtime that cannot take a snapshot keep the
+// activity clock alone.
 //
 // # Execution evidence vetoes the drain, not the nudge
 //
@@ -54,8 +57,8 @@ package main
 // running it, so it does not hold the nudge (ga-ba7k1f). A turn that dies on a
 // provider error leaves the seat at its prompt with its stamp and its claim,
 // and only a nudge brings it back. Once its pane has read quiet past the window
-// it gets the same bounded nudges as any seat, the pool default when its
-// template configures none, and when they are spent it is held as executing.
+// it gets the same bounded nudges as any seat, with the held-claim text, and
+// when they are spent it is held as executing.
 // The nudge is idempotent (the hook hands the seat back its own claim), so a
 // seat that ended its turn on purpose, waiting on a human approval, re-checks
 // and waits again.
@@ -100,7 +103,6 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
-	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -162,6 +164,10 @@ const (
 	// rather than drained.
 	executionHoldExecuting     = "executing"
 	executionHoldSnapshotError = "snapshot_error"
+	// executionHoldHeartbeat names a seat that called `gc runtime heartbeat`:
+	// its held_until is still in the future, so a silent pane is a declared
+	// long operation rather than a stalled claim.
+	executionHoldHeartbeat = "heartbeat"
 )
 
 // executionClaimNudgeLabel names the execution backstop in its log lines and
@@ -176,8 +182,8 @@ const executionClaimNudgeLabel = "execution-claim-nudge"
 // safe: beginSessionDrainInfo is a no-op for a session already draining.
 const executionStalledLatchRetryAfter = 30 * time.Minute
 
-// nudgeStalledPoolExecution re-delivers the configured claim nudge to a pool slot
-// that HOLDS an in-progress claim it never started executing, and escalates once
+// nudgeStalledPoolExecution nudges a pool slot that HOLDS an in-progress claim
+// it never started executing with the built-in claim line, and escalates once
 // the bounded attempts are spent.
 //
 // work/workStores/workStoreRefs are the reconciler's index-aligned assigned-work
@@ -201,7 +207,7 @@ func nudgeStalledPoolExecution(
 	if sp == nil || cfg == nil || store == nil || snapshotPartial {
 		return // hot reconcile path: never panic on a half-built dependency
 	}
-	if sess, ok := store.(beads.SessionStore); ok && sess.Store == nil {
+	if beads.IsNilStore(store) {
 		return
 	}
 	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, executionClaimNudgeLabel, poolExecutionBackstop{
@@ -228,6 +234,11 @@ type executionClaim struct {
 	// graph step, the session that holds it, and its kind
 	// (executionLifecycleCandidate).
 	StepID, SessionID, SessionName, Kind string
+	// AwaitingHuman is the claimed bead's gc.awaiting_human, read off this
+	// claim's own bead and never another store's with its ID: the session
+	// that asked a person about it and waits on their decision
+	// (beadmeta.AwaitsHuman).
+	AwaitingHuman string
 }
 
 // executionLifecycleCandidate reports whether claim can carry a step_started
@@ -265,13 +276,14 @@ func newExecutionClaimSnapshot(work []beads.Bead, stores []beads.Store, storeRef
 			continue
 		}
 		claim := executionClaim{
-			BeadID:      wb.ID,
-			RootID:      strings.TrimSpace(wb.Metadata[beadmeta.RootBeadIDMetadataKey]),
-			Assignee:    assignee,
-			StepID:      strings.TrimSpace(wb.Metadata[beadmeta.StepIDMetadataKey]),
-			SessionID:   strings.TrimSpace(wb.Metadata[beadmeta.SessionIDMetadataKey]),
-			SessionName: strings.TrimSpace(wb.Metadata[beadmeta.SessionNameMetadataKey]),
-			Kind:        strings.TrimSpace(wb.Metadata[beadmeta.KindMetadataKey]),
+			BeadID:        wb.ID,
+			RootID:        strings.TrimSpace(wb.Metadata[beadmeta.RootBeadIDMetadataKey]),
+			Assignee:      assignee,
+			StepID:        strings.TrimSpace(wb.Metadata[beadmeta.StepIDMetadataKey]),
+			SessionID:     strings.TrimSpace(wb.Metadata[beadmeta.SessionIDMetadataKey]),
+			SessionName:   strings.TrimSpace(wb.Metadata[beadmeta.SessionNameMetadataKey]),
+			Kind:          strings.TrimSpace(wb.Metadata[beadmeta.KindMetadataKey]),
+			AwaitingHuman: strings.TrimSpace(wb.Metadata[beadmeta.AwaitingHumanMetadataKey]),
 		}
 		if i < len(storeRefs) {
 			claim.StoreRef = claimStoreRef(storeRefs[i])
@@ -330,9 +342,10 @@ func (p poolExecutionBackstop) governs(s beads.Bead) bool {
 
 // resolve reports an outstanding stall only when all of it holds: the session
 // holds exactly ONE in-progress claim under a current identity, and the runtime
-// says the session has been quiet for at least the grace window (quietHold). A
-// seat with execution evidence is held as executing instead whenever the
-// engine's next action would escalate it (escalatesNext); its nudges go out.
+// says the session has been quiet for at least the grace window (quietHold)
+// with no heartbeat hold in force (held_until). A seat with execution evidence
+// is held as executing instead whenever the engine's next action would
+// escalate it (escalatesNext); its nudges go out.
 //
 // Exactly one, because the pacing state names a single bead: a session juggling
 // several claims is demonstrably doing something, and picking one of them to
@@ -364,6 +377,15 @@ func (p poolExecutionBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, se
 	if !started && (workStartedAtGen(s, claim) ||
 		executionLifecycleCandidate(claim, s) && p.executedSinceWake(s, claim.BeadID)) {
 		started = p.markStarted(&s, claim.BeadID)
+	}
+	// A seat that called `gc runtime heartbeat` declared a long silent
+	// operation, the same declaration that defers the reconciler's idle and
+	// max-age timers. Like every hold here it skips the tick and leaves the
+	// pacing state alone, so a hold that lapses with the seat still quiet
+	// resumes the escalation instead of restarting the grace window.
+	if sessionpkg.DecodeDisposition(s.Metadata).HeartbeatHeld(p.now) {
+		p.observeHold(p.store, &s, executionHoldHeartbeat, p.stdout)
+		return backstopTarget{}, backstopResolutionHold
 	}
 	if hold := p.quietHold(s, sessName); hold != "" {
 		p.observeHold(p.store, &s, hold, p.stdout)
@@ -408,8 +430,9 @@ func holdIs(s beads.Bead, reason string) bool {
 }
 
 // escalatesNext reports whether the engine's next action on s, given its
-// pacing, is the terminal escalation (exhausted): the attempts are spent, or a
-// nudge is due with no content to deliver, which the engine escalates at once.
+// pacing, is the terminal escalation (exhausted): the attempts are spent and
+// the last one's backoff has passed, or a nudge is due with no content to
+// deliver, which the engine escalates at once.
 // The second mirrors runNudgeBackstop's empty-content shortcut; change the two
 // in lockstep.
 func (p poolExecutionBackstop) escalatesNext(s beads.Bead, attempts int, last time.Time) bool {
@@ -425,15 +448,18 @@ func (p poolExecutionBackstop) escalatesNext(s beads.Bead, attempts int, last ti
 
 // quietHold names the gate that keeps session s from counting as quiet, or
 // returns "" when it is quiet: the runtime has observed no activity for at
-// least the grace window and, for a busy-readable provider family on a
-// non-ACP transport (executionSnapshotVetoApplies), a point-in-time snapshot
-// does not show the busy indicator. An unreadable or unset activity signal is
+// least the grace window and, on a non-ACP transport
+// (executionSnapshotVetoApplies), a point-in-time snapshot does not read
+// busy. An unreadable or unset activity signal is
 // NOT quiet: a backstop that treats "unknown" as "idle" nudges working agents,
 // which is exactly how the reverted idle-session nudger produced restart
 // storms. The snapshot is taken only once activity is stale, so a session still
 // producing output costs no pane capture.
 func (p poolExecutionBackstop) quietHold(s beads.Bead, sessName string) string {
-	return sessionQuietHold(p.sp, s, sessName, p.now, snapshotHoldFor)
+	hold := sessionQuietHold(p.sp, s, sessName, p.now, snapshotHoldFor)
+	shadowHold(p.sp, sessName, s.ID, sessionpkg.ProviderFamilyFromMetadata(s.Metadata, ""),
+		runtime.ProgramPointExecutionBackstop, hold != "", p.now, runtime.ProgramHoldVerdict)
+	return hold
 }
 
 // sessionQuietHold is quietHold for any backstop: the hold that keeps sp's
@@ -485,21 +511,15 @@ func snapshotHoldFor(sp runtime.Provider, sessName string) string {
 }
 
 // executionSnapshotVetoApplies reports whether a snapshot may veto the activity
-// clock for the session whose metadata is meta: its provider family (resolved
-// the way the pane's GC_PROVIDER is) is busy-readable
-// (tmux.BusyIndicatorReadable), and its transport is not ACP. Busy-readable is
-// a policy, tmux's submitVerifyEligibleFamilies, not a property of the pane
-// scan: the scan does not tell families apart and also matches Gemini's busy
-// strings, yet a gemini session, like every unlisted family, keeps the
-// activity clock alone. Adding a family to submitVerifyEligibleFamilies widens
-// this set. It is the claude, non-ACP restriction the idle tracker's content
-// clock applies (idleTrackerContentClockApplies), taken to the full
-// busy-readable set.
+// clock for the session whose metadata is meta: its transport is not ACP. ACP
+// delivers in-process, with no pane to read. Which provider families' busy
+// readings count is the runtime leaf's policy, not this gate's: the tmux leaf
+// reports a busy indicator it cannot vouch for, on every family but claude
+// and codex, as runtime.ErrIdleIndeterminate, which holds nothing
+// (snapshotHoldFor, turnHoldFor), so such a session keeps the activity clock
+// alone.
 func executionSnapshotVetoApplies(meta map[string]string) bool {
-	if strings.TrimSpace(meta["transport"]) == "acp" {
-		return false
-	}
-	return tmux.BusyIndicatorReadable(sessionpkg.ProviderFamilyFromMetadata(meta, ""))
+	return strings.TrimSpace(meta["transport"]) != "acp"
 }
 
 func (p poolExecutionBackstop) state(s beads.Bead, target backstopTarget) (same bool, attempts int, last time.Time) {
@@ -509,19 +529,25 @@ func (p poolExecutionBackstop) state(s beads.Bead, target backstopTarget) (same 
 	return same, atoiOr0(s.Metadata[executionClaimNudgeCountKey]), parseRFC3339OrZero(s.Metadata[executionClaimNudgeAtKey])
 }
 
-// content is the agent's configured claim nudge. A seat whose stamp shows the
-// marker's claim started this incarnation gets the held-claim default when
-// none is configured (heldClaimNudgeFor: the started-rung text, which names
-// the claim and carries no --drain-ack, mc-ilr3b): its escalation is vetoed, so with nothing to
-// send it would wait at its prompt forever. A seat seen started on a pass whose stamp write failed gets no
-// default; escalatesNext holds it until the stamp lands. A started seat whose
-// template names no configured agent gets no default either, and is held as
-// executing, as in the stamp-failure case.
+// content is built-in claim text, chosen whatever the agent's template
+// configures as its nudge and never that text. A seat whose stamp shows the
+// marker's claim started this incarnation gets the held-claim text
+// (heldClaimNudgeFor: the started-rung text, which names the claim and carries
+// no --drain-ack, mc-ilr3b): its escalation is vetoed, so with nothing to send
+// it would wait at its prompt forever. Any other seat gets the claim line
+// (unstartedClaimNudgeFor), which carries no --drain-ack either: a quiet seat
+// can answer a nudge, so it is asked, up to the attempt cap, before it is
+// drained (#6748). A seat seen started on a pass whose stamp write failed gets
+// the unstarted case, and escalatesNext holds it once its attempts are spent.
+// A seat unstartedClaimNudgeFor sends nothing (its template names no
+// configured agent, or a one-shot agent's with no nudge) gets no text: a
+// started one is held as executing once a nudge falls due (escalatesNext),
+// and any other escalates after the grace.
 func (p poolExecutionBackstop) content(s beads.Bead) string {
 	if p.markedStarted(s, s.Metadata[executionClaimNudgeWorkKey]) {
 		return heldClaimNudgeFor(p.cfg, s, s.Metadata[executionClaimNudgeWorkKey])
 	}
-	return claimNudgeFor(p.cfg, s)
+	return unstartedClaimNudgeFor(p.cfg, s)
 }
 
 // revalidate re-reads the claim through the owning store's authoritative live
@@ -640,9 +666,10 @@ func (p poolExecutionBackstop) markedStarted(s beads.Bead, beadID string) bool {
 // beadID, and reports whether the evidence holds (it does even when the write
 // fails: the sighting is this pass's evidence, and the next pass reads again).
 // Once the stamp lands, the backstop's open notices are withdrawn, and so is
-// the slot's warm-bind claim notice (withdrawWarmBindNotice): they carry the
-// unstarted claim text, whose --drain-ack a started seat must not run
-// (mc-ilr3b), and the next attempt carries the held-claim text.
+// the slot's warm-bind claim notice (withdrawWarmBindNotice): they carry
+// unstarted claim text, the warm-bind notice's with a --drain-ack that a
+// started seat must not run (mc-ilr3b), and the next attempt carries the
+// held-claim text.
 func (p poolExecutionBackstop) markStarted(s *beads.Bead, beadID string) bool {
 	if writeSessionMetadata(p.store, s, map[string]string{executionClaimStartedKey: startedValue(*s, beadID)}, "execution-claim-started", p.stdout) {
 		withdrawBackstopNotices(p.store, s, executionClaimNudgeLabel, "the claimed step started", p.stdout)
@@ -652,6 +679,17 @@ func (p poolExecutionBackstop) markStarted(s *beads.Bead, beadID string) bool {
 }
 
 func (p poolExecutionBackstop) observe(store beads.Store, s *beads.Bead, target backstopTarget, now time.Time, stdout io.Writer) {
+	// A new claim, or a new incarnation, starts without the old latch. A
+	// failed clear leaves the window unopened, so the next pass observes
+	// again rather than opening the new window under the old latch.
+	if s.Metadata[executionClaimNudgeStalledKey] != "" || s.Metadata[executionClaimNudgeStalledTokenKey] != "" {
+		if !writeSessionMetadata(store, s, map[string]string{
+			executionClaimNudgeStalledKey:      "",
+			executionClaimNudgeStalledTokenKey: "",
+		}, executionClaimNudgeLabel, stdout) {
+			return
+		}
+	}
 	writeExecutionClaimMarker(store, s, target, 0, now, stdout)
 }
 
@@ -741,10 +779,10 @@ func (p poolExecutionBackstop) exhausted(store beads.Store, s *beads.Bead, stdou
 	}, executionClaimNudgeLabel, stdout) {
 		return
 	}
-	// Report the attempts actually DELIVERED, not the cap. An agent with no
-	// configured nudge escalates at 0/3 having never been contacted, and an
-	// operator reading "after 3 attempts" there would go looking for three
-	// nudges that were never sent.
+	// Report the attempts actually DELIVERED, not the cap. A seat with no text
+	// to send (unstartedClaimNudgeFor) escalates at 0/3 having never been
+	// contacted, and an operator reading "after 3 attempts" there would go
+	// looking for three nudges that were never sent.
 	attempts := atoiOr0(s.Metadata[executionClaimNudgeCountKey])
 	p.emitStepStalled(s, beadID, attempts)
 	fmt.Fprintf(stdout, //nolint:errcheck // best-effort

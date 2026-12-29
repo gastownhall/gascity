@@ -22,14 +22,15 @@ import (
 	"github.com/gastownhall/gascity/internal/dispatch"
 )
 
-// TestGcBdSplitRound4Refusals covers the #8333 allowlist round-2 review:
-// --graph is refused, a parent's inherited labels are judged, init --prefix
-// may not take a reserved namespace, and an external: endpoint is not a
-// cross-store edge.
+// TestGcBdSplitRound4Refusals covers the #8333 allowlist round-2 review: a
+// --graph plan gc cannot read is refused (bd_split_graph_judge_test.go covers
+// the node-by-node judgment of a readable plan), a parent's inherited labels
+// are judged, init --prefix may not take a reserved namespace, and an
+// external: endpoint is not a cross-store edge.
 func TestGcBdSplitRound4Refusals(t *testing.T) {
 	runGuardCases(t, []guardCase{
-		{"create --graph", []string{"create", "--graph", "plan.json"}, beads.Bead{}, bdReadNotFound, true, "--graph", false},
-		{"create --graph enterprise", []string{"create", "--graph", "plan.json"}, beads.Bead{}, bdReadNotFound, true, "--graph", true},
+		{"create --graph of an unreadable plan", []string{"create", "--graph", "plan.json"}, beads.Bead{}, bdReadNotFound, true, "--graph", false},
+		{"create --graph of an unreadable plan enterprise", []string{"create", "--graph", "plan.json"}, beads.Bead{}, bdReadNotFound, true, "--graph", true},
 		{"init --prefix in a reserved namespace", []string{"init", "--prefix", "gcg"}, beads.Bead{}, bdReadNotFound, true, "reserved namespace", false},
 		{"init --prefix with its dash", []string{"init", "--prefix", "gcg-"}, beads.Bead{}, bdReadNotFound, true, "reserved namespace", false},
 		{"init --prefix work", []string{"init", "--prefix", "demo"}, beads.Bead{}, bdReadNotFound, false, "", false},
@@ -251,6 +252,15 @@ func TestGcBdRefusalsNeverAdviseRawBd(t *testing.T) {
 	}
 	for flag, why := range bdSplitRedirectFlags {
 		check("redirect "+flag, why)
+	}
+	// gc bd prints the qualified-operand refusal on every city.
+	check("qualified-operand refusal", bdQualifiedOperandRefusalMsg)
+	check("-R/--remote refusal", bdRemoteFlagRefusalMsg)
+	for _, f := range bdStoreFlags {
+		check("store flag refusal "+f.label, bdStoreFlagRefusalMsg(f))
+	}
+	for verb := range bdConnectionVerbs {
+		check("connection verb refusal "+verb, bdConnectionVerbRefusalMsg(verb))
 	}
 	// The documents the refusals point at.
 	for _, rel := range []string{"docs/runbooks/split-storage-classes.md", "examples/bd/dolt/docs/journal-corruption-recovery.md"} {

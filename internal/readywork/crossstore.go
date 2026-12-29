@@ -64,6 +64,11 @@ import (
 // one exact batch read where the leg has one, otherwise one keyed Get per id,
 // never a listing), and every verdict and row decision is memoized for the
 // read, so the bounded read's per-leg refill and the final gate share them.
+// The one target never read is a ':'-holding id bd files as external to its
+// row (beads.BlockingTargetIsExternalLiteral: a typed literal such as
+// "discovered-from:<id>", which bd before v1.4 stored as a blocks target): it
+// gets the answer a target no store holds gets, so a store that refuses such
+// an id fails no read.
 //
 // The in-progress tier judges each blocker as the ready arm does, from every
 // copy the legs hold, and reports it by the copy that holds it unreleased: an
@@ -172,6 +177,10 @@ type crossStore struct {
 	stranded map[legRow]bool
 	// verdicts memoizes each verified blocker id across the legs.
 	verdicts map[string]blockerVerdict
+	// refused marks the legs whose store refused the ready read's metadata
+	// filter: they answer empty for the whole read (notice.go). Set once,
+	// before the stranded rows are listed.
+	refused []bool
 }
 
 // legRow names one leg's copy of a row. A migrated bead can be held by two legs
@@ -232,9 +241,11 @@ func (cs *crossStore) addStranded(ctx context.Context, q beads.ReadyQuery, items
 	if cs == nil {
 		return items, nil
 	}
-	results := readLegs(ctx, cs.legs, func(ctx context.Context, leg Leg) legResult {
+	// A leg that refused the read's metadata filter answers empty for the
+	// whole read, so it is not listed either (notice.go).
+	results := readLegsSkipping(ctx, cs.legs, func(ctx context.Context, leg Leg) legResult {
 		return listStranded(ctx, leg, q)
-	})
+	}, cs.refused)
 	if err := firstLegError(cs.legs, results); err != nil {
 		return nil, err
 	}
@@ -289,36 +300,28 @@ func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bea
 		return nil, err
 	}
 
-	// Which targets need a verdict, per row.
+	// Which targets need a verdict, per row. A ':'-holding target bd files as
+	// external to the row (beads.BlockingTargetIsExternalLiteral: a typed
+	// literal such as "discovered-from:<id>") is never read: it gets the
+	// answer a target no store holds gets. To verify, that is unresolved,
+	// which holds the row; as a relic candidate, no binding holds it, so the
+	// serving store's own judgment stands.
 	type edge struct{ row, target string }
 	var verify []edge
 	var relicCandidates []edge
+	blockedNow := make(map[string]bool, len(pending))
 	cs.mu.Lock()
 	for _, id := range pending {
 		for _, dep := range deps[id] {
-			if !beads.IsReadyBlockingDependencyType(dep.Type) || dep.DependsOnID == id {
-				continue
-			}
-			target, capability := beads.ExternalBlockerTarget(dep.DependsOnID)
+			target, need := judgeEdge(leg, stranding, cs.stranded[legRow{own, id}], id, dep)
+			literal := beads.BlockingTargetIsExternalLiteral(id, target)
 			switch {
-			case capability:
-				// Names no bead; bd never blocks on it, nor does gc.
-			case target != dep.DependsOnID, cs.stranded[legRow{own, id}]:
+			case need == edgeVerify && literal:
+				blockedNow[id] = true
+			case need == edgeVerify:
 				verify = append(verify, edge{id, target})
-			case stranding && leg.ClassBinding && inAnyNamespace(target, leg.ReservedPrefixes):
-				// The binding judged a target in its own reserved namespace,
-				// which no other store holds.
-			case stranding && leg.ClassBinding:
-				// The binding judged its copy of a work-shaped target; the
-				// store the target was minted in may hold another.
-				verify = append(verify, edge{id, target})
-			case stranding, beads.BdIDPrefix(target) == beads.BdIDPrefix(id):
-				// The store judged its own copy: a stranding store every
-				// target it holds, bd a same-prefix one. A class binding may
-				// hold another (a migrated relic), checked below.
+			case need == edgeRelicCandidate && !literal:
 				relicCandidates = append(relicCandidates, edge{id, target})
-			default:
-				verify = append(verify, edge{id, target})
 			}
 		}
 	}
@@ -338,7 +341,6 @@ func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bea
 	if err != nil {
 		return nil, err
 	}
-	blockedNow := make(map[string]bool, len(pending))
 	for _, e := range verify {
 		if !verdicts[e.target].satisfied {
 			blockedNow[e.row] = true
@@ -351,6 +353,92 @@ func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bea
 	}
 	cs.mu.Unlock()
 	return out, nil
+}
+
+// edgeNeed is what judging one edge of a served row takes under the
+// cross-store rule (judgeEdge).
+type edgeNeed int
+
+const (
+	// edgeNone: not a blocking edge, or a self edge.
+	edgeNone edgeNeed = iota
+	// edgeCapability: an "external:<rig>:<capability>" ref, which names no
+	// bead and never blocks, as in bd.
+	edgeCapability
+	// edgeOwnJudgment: a target in the serving class binding's own reserved
+	// namespace, which no other store holds, so the binding's own Ready
+	// judged the only copy.
+	edgeOwnJudgment
+	// edgeRelicCandidate: a target the serving store judged its own copy of,
+	// which a class binding may also hold (a migrated relic).
+	edgeRelicCandidate
+	// edgeVerify: a target the federation judges from every copy the legs
+	// hold.
+	edgeVerify
+)
+
+// judgeEdge returns the bead dep names, a ready-blocking edge of row id that
+// leg served, and what judging it takes. stranding says leg's store reads an
+// absent target as a blocker (strands); stranded says the row reached the
+// reader from leg's absent-blocker listing, whose targets its store judged
+// none of.
+func judgeEdge(leg Leg, stranding, stranded bool, id string, dep beads.Dep) (string, edgeNeed) {
+	if !beads.IsReadyBlockingDependencyType(dep.Type) || dep.DependsOnID == id {
+		return "", edgeNone
+	}
+	target, capability := beads.ExternalBlockerTarget(dep.DependsOnID)
+	switch {
+	case capability:
+		return "", edgeCapability
+	case target != dep.DependsOnID, stranded:
+		return target, edgeVerify
+	case stranding && leg.ClassBinding && inAnyNamespace(target, leg.ReservedPrefixes):
+		return target, edgeOwnJudgment
+	case stranding && leg.ClassBinding:
+		// The binding judged its copy of a work-shaped target; the store the
+		// target was minted in may hold another.
+		return target, edgeVerify
+	case stranding, beads.BdIDPrefix(target) == beads.BdIDPrefix(id):
+		// The store judged its own copy: a stranding store every target it
+		// holds, bd a same-prefix one. A class binding may hold another (a
+		// migrated relic).
+		return target, edgeRelicCandidate
+	default:
+		return target, edgeVerify
+	}
+}
+
+// OwnVerdictStands reports whether the cross-store rule settles row id of leg,
+// whose edges are deps, by leg's own ready verdict alone: leg is a class
+// binding whose store strands absent targets, and every blocking edge names a
+// target in its own reserved namespace, which no other store holds. The gate
+// (LegGate.Gate) then verifies nothing for the row and serves it exactly when
+// leg's own Ready does.
+//
+// held says which targets the caller's verdict judged. A reader standing in
+// for leg's Ready (a cache, whose readiness reads a target it does not hold
+// as no blocker) passes what it held; a target held reports false keeps the
+// row with the federation, as the store's own Ready strands it. A nil held is
+// the store's own verdict, which judged every target. A capability-ref edge
+// keeps the row with the federation too: the store strands the row behind it
+// and the gate serves the row from its absent-blocker listing.
+func OwnVerdictStands(leg Leg, id string, deps []beads.Dep, held func(id string) bool) bool {
+	if !leg.ClassBinding || leg.Store == nil || !strands(leg) {
+		return false
+	}
+	for _, dep := range deps {
+		target, need := judgeEdge(leg, true, false, id, dep)
+		switch need {
+		case edgeNone:
+		case edgeOwnJudgment:
+			if held != nil && !held(target) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func edgeTargets[E any](edges []E, target func(E) string) []string {
@@ -471,7 +559,7 @@ func legDeps(ctx context.Context, leg Leg, ids []string) (map[string][]beads.Dep
 			return nil, fmt.Errorf("%s store: listing dependencies: %w", leg.Label, err)
 		}
 	}
-	live := beads.HandlesFor(leg.Store).Live
+	live := beads.LiveFor(leg.Store)
 	lists := make([][]beads.Dep, len(ids))
 	errs := make([]error, len(ids))
 	fanout.Bounded(len(ids), LegFanOut, func(i int) {
@@ -545,9 +633,13 @@ func (cs *crossStore) gate(ctx context.Context, owners map[string]int, items []b
 	return kept, nil
 }
 
-// blockerStatuses resolves, for the in-progress tier, each target of a row
-// served by legs[own], keyed by the target as written. A target with no entry
-// is not a blocker of the row and is omitted from blocked_by.
+// blockerEdge is one blocking edge of a row the in-progress tier resolves:
+// the row and its target as written.
+type blockerEdge struct{ row, raw string }
+
+// blockerStatuses resolves, for the in-progress tier, each blocking edge of a
+// row served by legs[own], keyed by the edge. An edge with no entry is not a
+// blocker of its row and is omitted from blocked_by.
 //
 // On a split city every target is judged from every copy the legs hold
 // (verdictsFor), as the ready arm judges it, so a closed copy on the serving
@@ -557,26 +649,38 @@ func (cs *crossStore) gate(ctx context.Context, owners map[string]int, items []b
 // On a city with no binding the answer is bd's: bd never blocks on an
 // "external:" target, nor on a target the serving store does not hold, so both
 // are omitted and no other leg is read.
-func blockerStatuses(ctx context.Context, cs *crossStore, legs []Leg, own int, targets []string) (map[string]blockerVerdict, error) {
-	out := make(map[string]blockerVerdict, len(targets))
-	ids := make([]string, 0, len(targets))
-	rawFor := make(map[string][]string, len(targets))
-	for _, raw := range targets {
-		if cs == nil && strings.HasPrefix(strings.TrimSpace(raw), "external:") {
+//
+// A ':'-holding target bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral: a typed literal such as
+// "discovered-from:<id>") is never read, so a store that refuses such an id
+// does not fail the tier: its edge gets the answer a target no store holds
+// gets, unresolved on a split city and omitted on a city with no binding.
+func blockerStatuses(ctx context.Context, cs *crossStore, legs []Leg, own int, edges []blockerEdge) (map[blockerEdge]blockerVerdict, error) {
+	out := make(map[blockerEdge]blockerVerdict, len(edges))
+	ids := make([]string, 0, len(edges))
+	edgesFor := make(map[string][]blockerEdge, len(edges))
+	for _, e := range edges {
+		if cs == nil && strings.HasPrefix(strings.TrimSpace(e.raw), "external:") {
 			continue
 		}
-		target, capability := beads.ExternalBlockerTarget(raw)
+		target, capability := beads.ExternalBlockerTarget(e.raw)
 		if capability {
 			continue
 		}
-		if _, seen := rawFor[target]; !seen {
+		if beads.BlockingTargetIsExternalLiteral(e.row, target) {
+			if cs != nil {
+				out[e] = verdictOfCopies(target, nil)
+			}
+			continue
+		}
+		if _, seen := edgesFor[target]; !seen {
 			ids = append(ids, target)
 		}
-		rawFor[target] = append(rawFor[target], raw)
+		edgesFor[target] = append(edgesFor[target], e)
 	}
 	set := func(id string, v blockerVerdict) {
-		for _, raw := range rawFor[id] {
-			out[raw] = v
+		for _, e := range edgesFor[id] {
+			out[e] = v
 		}
 	}
 	if len(ids) == 0 {

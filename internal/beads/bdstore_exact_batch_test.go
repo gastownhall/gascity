@@ -13,7 +13,7 @@ func TestBdStoreGetExactBatchReadsAllIDsInOneShow(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gc-1 gc-wisp-2 gc-3`: {
+		`bd show --json -- gc-1 gc-wisp-2 gc-3`: {
 			// gc-3 is missing (bd reports it on stderr and exits 0).
 			out: []byte(`[{"id":"gc-1","title":"one","status":"open","issue_type":"task"},{"id":"gc-wisp-2","title":"two","status":"open","issue_type":"task","ephemeral":true}]`),
 		},
@@ -38,7 +38,7 @@ func TestBdStoreGetExactBatchLeavesCollisionsUnresolved(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gcy-realbead gcy-dv7`: {
+		`bd show --json -- gcy-realbead gcy-dv7`: {
 			out: []byte(`[{"id":"gcy-realbead","title":"real","status":"open","issue_type":"task"},{"id":"gcy-wisp-dv78","title":"other","status":"open","issue_type":"task"}]`),
 		},
 	})
@@ -60,7 +60,7 @@ func TestBdStoreGetExactBatchAllMissingIsNotAnError(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gc-a gc-b`: {err: fmt.Errorf("issue gc-a not found")},
+		`bd show --json -- gc-a gc-b`: {err: fmt.Errorf("issue gc-a not found")},
 	})
 	s := beads.NewBdStore("/city", runner)
 	found, unresolved, err := s.GetExactBatch([]string{"gc-a", "gc-b"})
@@ -74,7 +74,7 @@ func TestBdStoreGetExactBatchReturnsTransportErrors(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json gc-a gc-b`: {err: fmt.Errorf("dial tcp 127.0.0.1:1: connection refused")},
+		`bd show --json -- gc-a gc-b`: {err: fmt.Errorf("dial tcp 127.0.0.1:1: connection refused")},
 	})
 	s := beads.NewBdStore("/city", runner)
 	if _, _, err := s.GetExactBatch([]string{"gc-a", "gc-b"}); err == nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/materialize"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -97,6 +98,29 @@ func TestPassthroughEnvPinsControllerTokenEmpty(t *testing.T) {
 		t.Errorf("passthroughEnv() omits %s; want present and empty so the session cannot inherit the controller's value", convergence.TokenEnvVar)
 	} else if val != "" {
 		t.Errorf("passthroughEnv()[%s] = %q, want empty", convergence.TokenEnvVar, val)
+	}
+	if got["GC_BEADS"] != "file" {
+		t.Errorf("passthroughEnv()[GC_BEADS] = %q, want %q (the exclusion must be by exact name)", got["GC_BEADS"], "file")
+	}
+}
+
+// The demand-spawn keys are GC_-prefixed too, so the sweep would copy a
+// controller's own GC_TRIGGER_* (a supervisor started from an agent's pane
+// carries that pane's) over the pin and hand every session another
+// session's trigger id (gastownhall/gascity#5738).
+func TestPassthroughEnvWithholdsInheritedDemandSpawnEnv(t *testing.T) {
+	keys := []string{"GC_SPAWN_ORIGIN", "GC_TRIGGER_BEAD_ID", "GC_TRIGGER_WORK_BEAD_ID", "GC_TRIGGER_BEAD_STORE_REF", "GC_TRIGGER_WORK_STORE_REF"}
+	for _, key := range keys {
+		t.Setenv(key, "ga-foreign")
+	}
+	t.Setenv("GC_BEADS", "file")
+
+	got := passthroughEnv()
+
+	for _, key := range keys {
+		if val, ok := got[key]; !ok || val != "" {
+			t.Errorf("passthroughEnv()[%s] = (%q, present=%v), want (\"\", true) so the session cannot inherit the controller's copy", key, val, ok)
+		}
 	}
 	if got["GC_BEADS"] != "file" {
 		t.Errorf("passthroughEnv()[GC_BEADS] = %q, want %q (the exclusion must be by exact name)", got["GC_BEADS"], "file")
@@ -1092,7 +1116,7 @@ func TestStageHookFilesIncludesCanonicalClaudeHook(t *testing.T) {
 		t.Fatalf("WriteFile(%q): %v", settingsPath, err)
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"})
+	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"}, nil)
 	for _, entry := range got {
 		// City-root-relative hook: no workDir prefix in RelDst.
 		if entry.RelDst == path.Join(".gc", "settings.json") {
@@ -1124,7 +1148,7 @@ func TestStageHookFilesFallsBackToLegacyClaudeHook(t *testing.T) {
 		t.Fatalf("WriteFile(%q): %v", hookPath, err)
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"})
+	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"}, nil)
 	for _, entry := range got {
 		if entry.RelDst == path.Join("hooks", "claude.json") {
 			if entry.Src != hookPath {
@@ -1158,13 +1182,13 @@ func TestRuntimeSettingsContentChangeDoesNotCascadeStaleSession(t *testing.T) {
 	if err := os.WriteFile(settingsPath, []byte(`{"hooks":{"v1":true}}`), 0o644); err != nil {
 		t.Fatalf("WriteFile v1: %v", err)
 	}
-	before := stageHookFiles(nil, cityDir, workDir, []string{"claude"})
+	before := stageHookFiles(nil, cityDir, workDir, []string{"claude"}, nil)
 
 	// Simulate binary upgrade: rewrite settings with new embedded defaults.
 	if err := os.WriteFile(settingsPath, []byte(`{"hooks":{"v2":true}}`), 0o644); err != nil {
 		t.Fatalf("WriteFile v2: %v", err)
 	}
-	after := stageHookFiles(nil, cityDir, workDir, []string{"claude"})
+	after := stageHookFiles(nil, cityDir, workDir, []string{"claude"}, nil)
 
 	// Locate the settings entry in both results.
 	settingsRel := path.Join(".gc", "settings.json")
@@ -1205,7 +1229,7 @@ func TestStageHookFilesDoesNotStageClaudeSkillsDir(t *testing.T) {
 		t.Fatalf("WriteFile(%q): %v", skillPath, err)
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"})
+	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"}, nil)
 	wantRelDst := path.Join("worker", ".claude", "skills")
 	for _, entry := range got {
 		if entry.RelDst == wantRelDst {
@@ -1225,7 +1249,7 @@ func TestStageHookFilesSkipsUnrequestedWorkDirHooks(t *testing.T) {
 		t.Fatalf("WriteFile(%q): %v", hookPath, err)
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"})
+	got := stageHookFiles(nil, cityDir, workDir, []string{"claude"}, nil)
 	for _, entry := range got {
 		if entry.RelDst == path.Join("worker", ".gemini", "settings.json") {
 			t.Fatalf("stageHookFiles() staged unrequested hook %q", entry.Src)
@@ -1244,22 +1268,39 @@ func TestStageHookFilesIncludesAntigravityHooks(t *testing.T) {
 		t.Fatalf("WriteFile(%q): %v", hookPath, err)
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"antigravity"})
-	for _, entry := range got {
-		if entry.RelDst == path.Join("worker", ".agents", "hooks.json") {
-			if entry.Src != hookPath {
-				t.Fatalf("stageHookFiles() staged %q, want %q", entry.Src, hookPath)
+	// .agents/hooks.json is one of the gc-managed mergeable paths
+	// (overlay.IsMergeablePath). It is path-only fingerprinted (Probed: false)
+	// exactly when hooks.Install owns it on the tick (installer names the
+	// provider); otherwise the tick stages the overlay into it before the
+	// fingerprint (#7944) and the content probe is sound, so it stays Probed.
+	for _, tc := range []struct {
+		name      string
+		owned     map[string]bool
+		wantProbe bool
+	}{
+		{name: "installer owns the file", owned: hooks.InstalledWorkDirPaths([]string{"antigravity"}, nil), wantProbe: false},
+		{name: "no installer owns the file", owned: nil, wantProbe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stageHookFiles(nil, cityDir, workDir, []string{"antigravity"}, tc.owned)
+			for _, entry := range got {
+				if entry.RelDst != path.Join("worker", ".agents", "hooks.json") {
+					continue
+				}
+				if entry.Src != hookPath {
+					t.Fatalf("stageHookFiles() staged %q, want %q", entry.Src, hookPath)
+				}
+				if entry.Probed != tc.wantProbe {
+					t.Fatalf("stageHookFiles() .agents/hooks.json Probed = %v, want %v", entry.Probed, tc.wantProbe)
+				}
+				if gotHash := entry.ContentHash != ""; gotHash != tc.wantProbe {
+					t.Fatalf("stageHookFiles() .agents/hooks.json ContentHash = %q, want non-empty=%v", entry.ContentHash, tc.wantProbe)
+				}
+				return
 			}
-			if !entry.Probed {
-				t.Fatal("stageHookFiles() .agents/hooks.json not marked Probed")
-			}
-			if entry.ContentHash == "" {
-				t.Fatal("stageHookFiles() .agents/hooks.json has empty ContentHash")
-			}
-			return
-		}
+			t.Fatal("stageHookFiles() did not stage Antigravity .agents/hooks.json")
+		})
 	}
-	t.Fatal("stageHookFiles() did not stage Antigravity .agents/hooks.json")
 }
 
 func TestStageHookFilesIncludesMimoCodeHooks(t *testing.T) {
@@ -1273,7 +1314,7 @@ func TestStageHookFilesIncludesMimoCodeHooks(t *testing.T) {
 		t.Fatalf("WriteFile(%q): %v", hookPath, err)
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"mimocode"})
+	got := stageHookFiles(nil, cityDir, workDir, []string{"mimocode"}, nil)
 	for _, entry := range got {
 		if entry.RelDst == path.Join("worker", ".mimocode", "plugin", "gascity.js") {
 			if entry.Src != hookPath {
@@ -1305,7 +1346,7 @@ func TestStageHookFilesIncludesKimiHooks(t *testing.T) {
 		}
 	}
 
-	got := stageHookFiles(nil, cityDir, workDir, []string{"kimi"})
+	got := stageHookFiles(nil, cityDir, workDir, []string{"kimi"}, nil)
 	want := map[string]string{
 		path.Join("worker", ".kimi", "config.toml"):                       configPath,
 		path.Join("worker", ".kimi", "hooks", "gascity-session-start.py"): scriptPath,
@@ -2146,6 +2187,10 @@ func TestDoStart_FlagValidationRunsBeforeDriftCheck(t *testing.T) {
 // real child that way and asks it what it actually sees. Deleting the key
 // instead of pinning it empty passes every assertion on the map and fails here,
 // which is how the leak shipped.
+//
+// The child is this test binary re-executed into maybeRunControllerTokenChildSpy
+// rather than a shell one-liner: the leak is platform-neutral, so the check has
+// to run everywhere the CLI runs, not only where a POSIX shell exists.
 func TestPassthroughEnvWithholdsControllerTokenFromChildProcess(t *testing.T) {
 	const token = "super-secret-controller-token"
 	t.Setenv(convergence.TokenEnvVar, token)
@@ -2156,11 +2201,21 @@ func TestPassthroughEnvWithholdsControllerTokenFromChildProcess(t *testing.T) {
 		env = append(env, k+"="+v)
 	}
 
-	cmd := exec.Command("/bin/sh", "-c", `printf %s "[${`+convergence.TokenEnvVar+`-ABSENT}]"`)
-	cmd.Env = env
-	out, err := cmd.Output()
+	exe, err := os.Executable()
 	if err != nil {
-		t.Fatalf("running child: %v", err)
+		t.Fatalf("locating test binary: %v", err)
+	}
+	record := filepath.Join(t.TempDir(), "child-view")
+	cmd := exec.Command(exe)
+	env = append(env, controllerTokenChildSpyPath+"="+record)
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("running child: %v\n%s", err, out)
+	}
+
+	out, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("reading child view of %s: %v", convergence.TokenEnvVar, err)
 	}
 
 	if got := string(out); got != "[]" {
@@ -2239,5 +2294,38 @@ func TestStartStandaloneBuildsSessionProviderFromResolvedCityConfig(t *testing.T
 	}
 	if gotCityPath != cityPath {
 		t.Errorf("city path = %q, want %q", gotCityPath, cityPath)
+	}
+}
+
+// The idle tracker carries the progress-stall content anchor, so a city that
+// sets only a stall timeout still gets one (ga-4m00q9q3).
+func TestBuildIdleTracker_StallTimeoutOnlyBuildsTracker(t *testing.T) {
+	tests := []struct {
+		name    string
+		session config.SessionConfig
+		wantNil bool
+	}{
+		{name: "progress stall timeout", session: config.SessionConfig{ProgressStallTimeout: "30m"}},
+		{name: "claim holder stall timeout", session: config.SessionConfig{ClaimHolderStallTimeout: "20m"}},
+		{name: "no stall timeout", wantNil: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Session:   tt.session,
+				Agents:    []config.Agent{{Name: "worker", StartCommand: "true"}},
+			}
+			it := buildIdleTracker(cfg, "test-city", "", runtime.NewFake())
+			if tt.wantNil {
+				if it != nil {
+					t.Fatalf("buildIdleTracker = %#v, want nil with no idle or stall timeout", it)
+				}
+				return
+			}
+			if _, ok := it.(*memoryIdleTracker); !ok {
+				t.Fatalf("buildIdleTracker = %#v, want a *memoryIdleTracker", it)
+			}
+		})
 	}
 }

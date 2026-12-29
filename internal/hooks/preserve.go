@@ -27,18 +27,15 @@ var managedOverlayHookPaths = map[string]string{
 // It is deliberately conservative: anything it does not recognize as a current
 // managed hook file returns false and is staged exactly as before.
 func PreserveManagedFile(relPath string, existing []byte) bool {
-	provider, ok := managedOverlayHookPaths[filepath.Clean(relPath)]
+	cleanRelPath := filepath.ToSlash(filepath.Clean(relPath))
+	provider, ok := managedOverlayHookPaths[cleanRelPath]
 	if !ok {
 		return false
 	}
-	// The desired bytes are nil because every predicate reachable through
-	// managedOverlayHookPaths decides from a version marker in the existing
-	// file alone. Only the .cursor/hooks.json predicate compares against the
-	// desired document, and that path is mergeable
-	// (overlay.IsMergeablePath), so the staging caller skips it before the
-	// preserve predicate is ever consulted — it is deliberately absent from
-	// the map above.
-	needsUpgrade := overlayManagedNeedsUpgrade(provider, filepath.Clean(relPath), nil)
+	// .cursor/hooks.json is deliberately absent from the map above: that path is
+	// mergeable (overlay.IsMergeablePath), so the staging caller skips it before
+	// the preserve predicate is ever consulted.
+	needsUpgrade := overlayManagedNeedsUpgrade(provider, cleanRelPath)
 	if needsUpgrade == nil {
 		return false
 	}

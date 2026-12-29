@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # scope_bd.sh — the bead-store front door for the core maintenance orders.
 #
-# Sourced by reaper.sh and jsonl-export.sh. Every bead scope (the city and each
-# rig) is reached only through `gc bd --city <city> [--rig <rig>] <verb>`; bd
-# picks the transport (proxied, direct server, embedded) for that scope. The
-# maintenance scripts therefore carry no Dolt ports, no SQL connections of
-# their own and no topology branches.
+# Sourced by reaper.sh, jsonl-export.sh and gate-sweep.sh. Every bead scope
+# (the city and each rig) is reached only through
+# `gc bd --city <city> [--rig <rig>] <verb>`; bd picks the transport (proxied,
+# direct server, embedded) for that scope. The maintenance scripts therefore
+# carry no Dolt ports, no SQL connections of their own and no topology
+# branches.
 #
 # Mutations go through gc bd verbs only (close, update, purge, prune, delete),
 # which own their commits in every bd mode. `gc bd sql` is used for read-only
@@ -27,13 +28,18 @@ SCOPE_LAST_ERROR=""
 # (a file- or exec-backed store): there is nothing for these orders to do
 # there, which is not a failure.
 SCOPE_NOT_BD=0
+# SCOPE_SQL_UNSUPPORTED is 1 when the scope's bd store is reachable but bd
+# refuses its sql verb there (a store in bd's embedded mode). Selections that need
+# SQL cannot run against it, which is a property of the store, not a failure.
+SCOPE_SQL_UNSUPPORTED=0
 
 # core_rig_names prints one configured rig name per line. Suspended rigs are
-# left out: gc does not touch a suspended scope, because any bd read restarts
-# its retired proxy and Dolt, and nothing writes to it while it is suspended,
-# so its maintenance waits for it to resume. Prints nothing and returns 1 when
-# the rig list cannot be read, so the caller can record that the rig scopes
-# were not visited.
+# left out: a run that starts while a rig is suspended does not visit it,
+# because any bd read restarts its retired proxy and Dolt, so its maintenance
+# waits for it to resume. The list is taken once, when the run starts: a rig
+# suspended after that can still be visited by this run until it ends (#10362).
+# Prints nothing and returns 1 when the rig list cannot be read, so the caller
+# can record that the rig scopes were not visited.
 core_rig_names() {
     local raw
     if ! raw=$(cd "$CITY_ABS" && gc rig list --json 2>/dev/null); then
@@ -106,6 +112,7 @@ scope_resolve_db() {
     SCOPE_DB=""
     SCOPE_LAST_ERROR=""
     SCOPE_NOT_BD=0
+    SCOPE_SQL_UNSUPPORTED=0
     local err_file
     err_file=$(mktemp)
     if ! out=$(scope_sql_read csv "SELECT DATABASE()" 2>"$err_file"); then
@@ -114,6 +121,7 @@ scope_resolve_db() {
         SCOPE_LAST_ERROR="$out"
         case "$out" in
             *"only supported for bd-backed beads providers"*) SCOPE_NOT_BD=1 ;;
+            *"sql' is not yet supported in embedded mode"*) SCOPE_SQL_UNSUPPORTED=1 ;;
         esac
         return 1
     fi
@@ -129,15 +137,20 @@ scope_resolve_db() {
 }
 
 # scope_bd_each_chunk <chunk-size> <ids-file> <verb> [flags...] runs
-# `bd <verb> <ids...> [flags...] --json` once per chunk of ids read from
-# <ids-file> (one id per line). bd's multi-id verbs (close, update) report
-# per-id failures on stderr and may still exit 0, so success is counted from
-# the ids bd returns in its --json array, not from the exit status.
-# SCOPE_CHUNK_OK / SCOPE_CHUNK_FAILED count ids bd did / did not apply the
-# verb to; SCOPE_CHUNK_FAILED_IDS and SCOPE_CHUNK_ERRORS carry the failed ids
-# and bd's diagnostics. When SCOPE_DEADLINE (epoch seconds) is set and has
-# passed, no further chunk is issued and the ids left over are counted in
-# SCOPE_CHUNK_DEFERRED.
+# `bd <verb> [flags...] --json -- <ids...>` once per chunk of ids read from
+# <ids-file> (one id per line). The ids follow --, so each is read as a bead
+# id and never as a flag or a gc scope flag; callers pass flags only. An id
+# that is not a bead id (one holding '/' or '@', or starting with '-'; bd does
+# not read it back as one, and gc bd can refuse the whole call over it) is
+# left out of every chunk with a one-line note on stderr and counted as
+# failed, so the rest of its chunk still runs. bd's multi-id verbs
+# (close, update) report per-id failures on stderr and may still exit 0, so
+# success is counted from the ids bd returns in its --json array, not from the
+# exit status. SCOPE_CHUNK_OK / SCOPE_CHUNK_FAILED count ids bd did / did not
+# apply the verb to; SCOPE_CHUNK_FAILED_IDS and SCOPE_CHUNK_ERRORS carry the
+# failed ids and the diagnostics. When SCOPE_DEADLINE (epoch seconds) is set
+# and has passed, no further chunk is issued and the ids left over are counted
+# in SCOPE_CHUNK_DEFERRED.
 SCOPE_DEADLINE="${SCOPE_DEADLINE:-}"
 SCOPE_CHUNK_DEFERRED=0
 SCOPE_CHUNK_OK=0
@@ -171,11 +184,14 @@ scope_bd_each_chunk() {
             chunk=()
             return 0
         fi
-        out=$(scope_bd "$verb" "${chunk[@]}" "$@" --json 2>"$err_file") || true
+        out=$(scope_bd "$verb" "$@" --json -- "${chunk[@]}" 2>"$err_file") || true
         applied=$(printf '%s' "$out" | jq -r 'if type == "array" then .[].id // empty elif type == "object" then .id // empty else empty end' 2>/dev/null || true)
         missing=""
         for id in "${chunk[@]}"; do
-            if printf '%s\n' "$applied" | grep -qxF -- "$id"; then
+            # A here-string, not a pipe: grep -q exits at its first match, and
+            # under a caller's pipefail a printf still writing to it would fail
+            # the pipeline with SIGPIPE and count an applied id as failed.
+            if grep -qxF -- "$id" <<<"$applied"; then
                 SCOPE_CHUNK_OK=$((SCOPE_CHUNK_OK + 1))
             else
                 SCOPE_CHUNK_FAILED=$((SCOPE_CHUNK_FAILED + 1))
@@ -193,6 +209,16 @@ scope_bd_each_chunk() {
     while IFS= read -r id; do
         id="${id%$'\r'}"
         [ -n "$id" ] || continue
+        case "$id" in
+            -* | */* | *@*)
+                printf 'scope_bd_each_chunk: skipping %q: not a bead id\n' "$id" >&2
+                SCOPE_CHUNK_FAILED=$((SCOPE_CHUNK_FAILED + 1))
+                SCOPE_CHUNK_FAILED_IDS="${SCOPE_CHUNK_FAILED_IDS:+$SCOPE_CHUNK_FAILED_IDS }$id"
+                SCOPE_CHUNK_ERRORS="${SCOPE_CHUNK_ERRORS}$id: not a bead id
+"
+                continue
+                ;;
+        esac
         chunk+=("$id")
         if [ "${#chunk[@]}" -ge "$size" ]; then
             flush_chunk "$@"

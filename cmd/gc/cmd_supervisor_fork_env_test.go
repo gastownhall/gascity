@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // TestSupervisorForkEnv exercises supervisorForkEnv, which derives the
@@ -38,6 +40,50 @@ func TestSupervisorForkEnv(t *testing.T) {
 				for _, kv := range got {
 					if strings.HasPrefix(kv, hookDeadlineEnv+"=") {
 						t.Fatalf("supervisorForkEnv result %v still carries %s", got, hookDeadlineEnv)
+					}
+				}
+			},
+		},
+		{
+			// Likewise the store-open deadline a hook or condition check
+			// handed its process: a supervisor would make no open retry.
+			name:   "drops the store-open deadline",
+			parent: []string{"PATH=/bin", beads.StoreOpenDeadlineEnv + "=2026-10-11T12:00:00Z", "HOME=/home/x"},
+			check: func(t *testing.T, got []string) {
+				for _, kv := range got {
+					if strings.HasPrefix(kv, beads.StoreOpenDeadlineEnv+"=") {
+						t.Fatalf("supervisorForkEnv result %v still carries %s", got, beads.StoreOpenDeadlineEnv)
+					}
+				}
+			},
+		},
+		{
+			// The launching pane's demand-spawn keys describe that pane's
+			// spawn. A supervisor carrying them would start a tmux server
+			// holding them, and every session it starts would inherit them
+			// (gastownhall/gascity#5738).
+			name: "drops the launching pane's demand-spawn keys",
+			parent: []string{
+				"PATH=/bin",
+				"GC_SPAWN_ORIGIN=demand",
+				"GC_TRIGGER_BEAD_ID=ga-pane",
+				"GC_TRIGGER_WORK_BEAD_ID=ga-pane",
+				"GC_TRIGGER_BEAD_STORE_REF=city",
+				"GC_TRIGGER_WORK_STORE_REF=city",
+				"GC_TRIGGER_EXTRA=kept",
+				"HOME=/home/x",
+			},
+			check: func(t *testing.T, got []string) {
+				for _, kv := range got {
+					key, _, _ := strings.Cut(kv, "=")
+					switch key {
+					case "GC_SPAWN_ORIGIN", "GC_TRIGGER_BEAD_ID", "GC_TRIGGER_WORK_BEAD_ID", "GC_TRIGGER_BEAD_STORE_REF", "GC_TRIGGER_WORK_STORE_REF":
+						t.Fatalf("supervisorForkEnv result %v still carries %s", got, kv)
+					}
+				}
+				for _, want := range []string{"PATH=/bin", "GC_TRIGGER_EXTRA=kept", "HOME=/home/x"} {
+					if !containsExactly(got, want) {
+						t.Fatalf("supervisorForkEnv result %v dropped %s (the exclusion must be by exact name)", got, want)
 					}
 				}
 			},

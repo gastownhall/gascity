@@ -16,10 +16,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/gchome"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/processenv"
 )
 
 // SafePATH is the fallback PATH for gate script execution.
@@ -42,8 +45,13 @@ var ErrConditionNotExecutable = errors.New("file is not executable")
 // conditionGCHome resolves the gc state directory for gate subprocesses. Gate
 // HOME is intentionally sandboxed to the city, so it cannot also be used for
 // gc's machine-level cache and registry state.
-func conditionGCHome() string {
-	return gchome.ResolveReadOnly().Path()
+func conditionGCHome() (string, error) {
+	path := gchome.ResolveReadOnly().Path()
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve GC_HOME %q: %w", path, err)
+	}
+	return absPath, nil
 }
 
 // conditionToolNames are the tools gate scripts call by name.
@@ -94,8 +102,10 @@ func conditionPATH() string {
 		seen[dir] = struct{}{}
 		dirs = append(dirs, dir)
 	}
-	if linkDir, err := conditionToolLinkDir(conditionGCHome(), tools); err == nil {
-		addDir(linkDir)
+	if gcHome, err := conditionGCHome(); err == nil {
+		if linkDir, err := conditionToolLinkDir(gcHome, tools); err == nil {
+			addDir(linkDir)
+		}
 	}
 	for _, name := range conditionToolNames {
 		if path, ok := tools[name]; ok {
@@ -169,6 +179,35 @@ func conditionToolLinksMatch(dir string, tools map[string]string) bool {
 	return true
 }
 
+// ConditionActor is the BEADS_ACTOR a condition script runs as when the
+// process that runs it sets none. It is the default the controller's own bd
+// calls use (applyControllerBdEnv and defaultSupervisorBeadsActor in cmd/gc).
+const ConditionActor = "controller"
+
+// conditionActor returns the BEADS_ACTOR a condition script runs as: that of
+// the process running the script when set, otherwise ConditionActor. Environ
+// passes no other session-scoped identity key (execenv.SessionScopedEnvKeys),
+// so gc's eventActor attributes the script's writes to this actor, and bd
+// checks the script's closes against it. The process that runs the script
+// decides which actor that is:
+//
+//   - The controller runs convergence gates and triggers. A supervisor sets
+//     its BEADS_ACTOR to "controller" unless an operator set another; a
+//     standalone controller (gc start --foreground) sets none, so its scripts
+//     get ConditionActor.
+//   - The control dispatcher runs ralph checks inside its own managed session,
+//     so a check script runs as that session's identity, the actor of the
+//     dispatcher's own writes, and bd lets it close what that session holds.
+//   - gc converge test-gate and test-trigger, and gc convoy control for one
+//     bead, run the script in the caller's process: it runs as the caller's
+//     BEADS_ACTOR, or as ConditionActor from a shell that sets none.
+func conditionActor() string {
+	if actor := strings.TrimSpace(os.Getenv("BEADS_ACTOR")); actor != "" {
+		return actor
+	}
+	return ConditionActor
+}
+
 // ConditionEnv builds the environment variables for a gate condition script.
 // All bead-derived values are passed as env vars — never interpolated into commands.
 type ConditionEnv struct {
@@ -204,27 +243,49 @@ type ConditionEnv struct {
 // backed up). An ambient BEADS_CREDENTIALS_FILE wins, because operators already
 // use it to select scoped stores. Otherwise the OS default resolved against the
 // controller's real home is used, and only when it exists — exporting a path
-// that does not resolve would mask bd's own fallback for no gain.
+// that does not resolve would mask bd's own fallback for no gain. Either way
+// the path is absolute (a relative override resolves against the controller's
+// working directory): the gate runs in another directory, and bd keeps its
+// client_credentials token cache beside the file only for an absolute path.
 func conditionBeadsCredentialsFile() string {
-	if path := strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE")); path != "" {
-		return path
+	return doltauth.ResolveCredentialsFile(os.Getenv("BEADS_CREDENTIALS_FILE"))
+}
+
+// conditionHTTPClientEnvKeys are the non-ladder settings the http client of a
+// `bd connect` store reads from env. A proxy URL can carry credentials; these
+// values reach only the gate child, never a log.
+var conditionHTTPClientEnvKeys = []string{
+	"BEADS_HTTP_ALLOW_INSECURE",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
+}
+
+// conditionStoreIsLibraryBackend reports whether scopeRoot's own metadata
+// names a backend the linked beads library registered as an extension ("http"
+// for a `bd connect` store). Unreadable metadata answers false.
+func conditionStoreIsLibraryBackend(scopeRoot string) bool {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return false
 	}
-	path := doltauth.DefaultCredentialsPath()
-	if path == "" {
-		return ""
+	meta, ok, err := contract.LoadMetadataState(fsys.OSFS{}, filepath.Join(scopeRoot, ".beads", "metadata.json"))
+	if err != nil || !ok {
+		return false
 	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return ""
-	}
-	return path
+	return contract.IsLibraryExtensionBackend(strings.TrimSpace(meta.Backend))
 }
 
 // Environ returns the environment variable slice for exec.Cmd.
 // Only whitelisted variables: PATH (safe default), HOME, TMPDIR, convergence
-// vars, Dolt/Beads connection env, the resolved beads credentials file, and
-// GC_INTEGRATION_REAL_BD when present for integration-test bd shims.
-func (ce ConditionEnv) Environ() []string {
+// vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the resolved
+// beads credentials file, the http store's token command and CA bundle (plus
+// BEADS_HTTP_ALLOW_INSECURE and the proxy keys for a gate on an http store), and
+// GC_INTEGRATION_REAL_BD when present for
+// integration-test bd shims.
+func (ce ConditionEnv) Environ() ([]string, error) {
 	// Use CityPath as HOME to sandbox gate scripts from the
 	// controller's home directory (which may contain .ssh, .gnupg, etc).
 	home := ce.CityPath
@@ -235,18 +296,26 @@ func (ce ConditionEnv) Environ() []string {
 	if storePath == "" {
 		storePath = ce.CityPath
 	}
+	gcHome, err := conditionGCHome()
+	if err != nil {
+		return nil, err
+	}
 	env := []string{
 		"PATH=" + conditionPATH(),
 		"HOME=" + home,
-		"GC_HOME=" + conditionGCHome(),
+		"GC_HOME=" + gcHome,
 		"TMPDIR=" + os.TempDir(),
 		"BEADS_DIR=" + filepath.Join(storePath, ".beads"),
+		"BEADS_ACTOR=" + conditionActor(),
 		"GC_BEAD_ID=" + ce.BeadID,
 		"GC_ITERATION=" + strconv.Itoa(ce.Iteration),
 		"GC_WISP_ID=" + ce.WispID,
 		"GC_ITERATION_DURATION_MS=" + strconv.FormatInt(ce.IterationDurationMs, 10),
 		"GC_CUMULATIVE_DURATION_MS=" + strconv.FormatInt(ce.CumulativeDurationMs, 10),
 		"GC_MAX_ITERATIONS=" + strconv.Itoa(ce.MaxIterations),
+		// bd's personal-remote opt-out: a gate's bd never selects a personal
+		// remote or sends a saved login (processenv.BeadsPersonalRemotesOptOutEnv).
+		processenv.BeadsPersonalRemotesOptOutEnv + "=1",
 	}
 	env = append(env, citylayout.CityRuntimeEnvForRuntimeDir(ce.CityPath, citylayout.TrustedAmbientCityRuntimeDir(ce.CityPath))...)
 
@@ -292,13 +361,33 @@ func (ce ConditionEnv) Environ() []string {
 		"GC_DOLT_PORT",
 		"GC_DOLT_USER",
 		"GC_DOLT_PASSWORD",
+		// An http (`bd connect`) store authenticates through bd's credential
+		// ladder: the token command (a helper reference, not a secret) and
+		// the credentials file threaded above. The raw BEADS_HTTP_TOKEN does
+		// not cross the sandbox. The command runs with this sandbox's HOME,
+		// so it must not rely on "~" or $HOME.
+		"BEADS_HTTP_TOKEN_COMMAND",
+		// The CA bundle bd trusts for an http store, passed through
+		// unchanged: bd refuses a relative path itself, and a gate must not
+		// accept what the operator's own bd refuses.
+		"BEADS_HTTP_CA_FILE",
 	} {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
 	}
+	// A gate on an http store also gets what the http client bd builds reads
+	// from env: plain-http consent and the proxy settings. Other gates keep
+	// their environment unchanged.
+	if conditionStoreIsLibraryBackend(storePath) || conditionStoreIsLibraryBackend(ce.CityPath) {
+		for _, key := range conditionHTTPClientEnvKeys {
+			if value := os.Getenv(key); value != "" {
+				env = append(env, key+"="+value)
+			}
+		}
+	}
 
-	return env
+	return env, nil
 }
 
 // containedIn reports whether absPath is the same as or nested under root.
@@ -512,7 +601,14 @@ func runOnceNoPreExecRetry(ctx context.Context, scriptPath string, env Condition
 	if env.WorkDir != "" {
 		cmd.Dir = env.WorkDir
 	}
-	cmd.Env = env.Environ()
+	cmdEnv, envErr := env.Environ()
+	if envErr != nil {
+		return GateResult{
+			Outcome: GateError,
+			Stderr:  fmt.Sprintf("build gate environment: %v", envErr),
+		}
+	}
+	cmd.Env = cmdEnv
 	// WaitDelay ensures cmd.Wait returns promptly after the context
 	// cancels and SIGKILL is sent, even if child I/O pipes are still open.
 	cmd.WaitDelay = time.Second

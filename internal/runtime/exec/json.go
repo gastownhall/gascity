@@ -44,10 +44,41 @@ type startConfig struct {
 	// state a runtime that copies work_dir elsewhere must leave behind.
 	// See [citylayout.MatchWorkDirExclude] for the pattern grammar.
 	WorkDirExclude []string `json:"work_dir_exclude,omitempty"`
+	// FreshOnly asks an observe.v1 script to refuse a name any box holds,
+	// live or dead (exit 73), and never to recycle, kill or reuse one. Only
+	// startFresh sets it.
+	FreshOnly bool `json:"fresh_only,omitempty"`
 }
 
-// marshalStartConfig converts a [runtime.Config] to JSON for the exec script.
-func marshalStartConfig(cfg runtime.Config) ([]byte, error) {
+// wiredConfig is a [runtime.Config] whose env is fit to leave the
+// controller for the pack's boxes (Provider.wireConfig). The marshalers take
+// nothing else, and outside tests only wire_env.go builds one, so every op
+// that sends a start config to the script goes through wireConfig.
+type wiredConfig struct {
+	runtime.Config
+}
+
+// marshalStartConfig converts a wired [runtime.Config] to JSON for the exec
+// script.
+func marshalStartConfig(cfg wiredConfig) ([]byte, error) {
+	return json.Marshal(newStartConfig(cfg.Config))
+}
+
+// marshalHostStagedStartConfig is marshalStartConfig for a pack sharing the
+// host filesystem whose host work gc did itself (Provider.startConfigFor):
+// the overlays and copied files it staged, the pre_start it ran, and the
+// session_setup it runs after the launch are left out, so the pack does
+// exactly what the config carries. work_dir_exclude stays: it is the floor
+// of what an export of the work dir skips, not work gc did.
+func marshalHostStagedStartConfig(cfg wiredConfig) ([]byte, error) {
+	sc := newStartConfig(cfg.Config)
+	sc.PackOverlayDirs, sc.OverlayDir, sc.CopyFiles = nil, "", nil
+	sc.PreStart, sc.SessionSetup, sc.SessionSetupScript = nil, nil, ""
+	return json.Marshal(sc)
+}
+
+// newStartConfig is cfg's full start config.
+func newStartConfig(cfg runtime.Config) startConfig {
 	var cfs []copyEntry
 	for _, ce := range cfg.CopyFiles {
 		cfs = append(cfs, copyEntry{Src: ce.Src, RelDst: ce.RelDst})
@@ -68,9 +99,10 @@ func marshalStartConfig(cfg runtime.Config) ([]byte, error) {
 		PackOverlayDirs:    cfg.PackOverlayDirs,
 		OverlayDir:         cfg.OverlayDir,
 		CopyFiles:          cfs,
+		FreshOnly:          cfg.FreshOnly,
 	}
 	if cfg.WorkDir != "" {
 		sc.WorkDirExclude = citylayout.WorkDirExportExcludes()
 	}
-	return json.Marshal(sc)
+	return sc
 }

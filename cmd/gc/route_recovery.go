@@ -90,6 +90,22 @@ func (cr *CityRuntime) claimLoopGuardOf() *claimLoopGuard {
 	return cr.claimLoop
 }
 
+// claimStallGuardOf is the runtime's claims-stall guard, created on first use
+// and configured from the runtime's config. Its alerts go to the runtime's
+// recorder and stderr.
+func (cr *CityRuntime) claimStallGuardOf() *claimStallGuard {
+	cr.claimStallOnce.Do(func() {
+		record := func(e events.Event) {
+			if cr.rec != nil {
+				cr.rec.Record(e)
+			}
+		}
+		cr.claimStall = newClaimStallGuard(record, cr.stderr)
+		cr.claimStall.configure(cr.cfg)
+	})
+	return cr.claimStall
+}
+
 // routeRecoveryEventProvider is the journal the delta feed tails, or nil when
 // this runtime has no controller state (every one-shot and standalone runtime).
 // A nil provider leaves the lane backstop-only, loudly, rather than pretending a
@@ -249,6 +265,9 @@ func (cr *CityRuntime) recoverUnroutedWorkRoutesDelta() routeRecoveryReport {
 // tick's critical path, the same shape as the bead-event watcher and the
 // store-maintenance loop. A nil provider leaves every lane sweep-only, which the
 // feed records by declaring a gap.
+//
+// It also publishes, for the city's demand passes, the guards they find by city
+// path and the demand live-read backoff, until ctx ends.
 func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Provider) {
 	route := cr.routeRecoveryLaneOf()
 	completions := cr.completionsLaneOf()
@@ -259,6 +278,15 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	// change is covered by the hold's own expiry.
 	claimLoop := cr.claimLoopGuardOf()
 	registerClaimLoopGuard(ctx, cr.cityPath, claimLoop)
+	// So does the claims-stall guard: a missed event delays a stall by a
+	// seat at most, and its holds run out on their own.
+	claimStall := cr.claimStallGuardOf()
+	registerClaimStallGuard(ctx, cr.cityPath, claimStall)
+	// The demand live-read backoff is published the same way, before the
+	// first demand pass, and reads no feed: every demand pass of the city in
+	// this process skips a live read of a store that just failed it
+	// (demand_live_backoff.go).
+	registerDemandLiveBackoff(ctx, cr.cityPath, &demandLiveBackoff{})
 	watchJournalForDeltaLanes(ctx, prov,
 		func() {
 			route.force(backstopReasonCursorGap)
@@ -272,6 +300,7 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 			orphans.observe(evt)
 			cr.absorbCompletionFact(evt)
 			claimLoop.observe(evt)
+			claimStall.observe(evt)
 		})
 	go cr.runRouteRecoveryBackstopLoop(ctx, route)
 	// The cross-store gate lane reads work stores, so it polls off the tick

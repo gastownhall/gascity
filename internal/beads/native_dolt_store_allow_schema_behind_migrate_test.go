@@ -147,3 +147,81 @@ func TestDirectOpenProjectsBDAllowRemoteMigrateFromTheCallerEnv(t *testing.T) {
 		}
 	}
 }
+
+// TestDirectOpenWithholdsAmbientBDAllowMigrate pins the second half of the
+// migrate-consent withholding (PHASE3 P3-03, OD-P3-1): bd's
+// BD_ALLOW_MIGRATE is consent to a one-way schema migration of ANY existing
+// database (the linked library's MigrateUp reads it from the process
+// environment), and gc never gives it. An operator's exported
+// BD_ALLOW_MIGRATE=1 must therefore be unset for every direct native open
+// window, whether or not the caller carries the city's
+// beads.allow_schema_behind_migrate projection, and restored afterwards. The
+// window decides it alone: a caller env that carries BD_ALLOW_MIGRATE itself
+// is not projected either.
+func TestDirectOpenWithholdsAmbientBDAllowMigrate(t *testing.T) {
+	for _, opener := range []struct {
+		name string
+		open func(t *testing.T, scopeRoot string)
+	}{
+		{name: "env-carrying open, no opt-in", open: func(t *testing.T, scopeRoot string) {
+			t.Helper()
+			store, err := OpenNativeDoltStoreAt(context.Background(), scopeRoot, nil)
+			if err != nil {
+				t.Fatalf("OpenNativeDoltStoreAt: %v", err)
+			}
+			t.Cleanup(func() { _ = store.CloseStore() })
+		}},
+		{name: "caller env carrying BD_ALLOW_MIGRATE itself", open: func(t *testing.T, scopeRoot string) {
+			t.Helper()
+			store, err := OpenNativeDoltStoreAt(context.Background(), scopeRoot, map[string]string{"BD_ALLOW_MIGRATE": "caller-consent"})
+			if err != nil {
+				t.Fatalf("OpenNativeDoltStoreAt: %v", err)
+			}
+			t.Cleanup(func() { _ = store.CloseStore() })
+		}},
+		{name: "reopen carrying the opt-in projection", open: func(t *testing.T, scopeRoot string) {
+			t.Helper()
+			storage, err := OpenNativeStorage(context.Background(), scopeRoot, map[string]string{BDAllowRemoteMigrateEnvKey: "1"})
+			if err != nil {
+				t.Fatalf("OpenNativeStorage: %v", err)
+			}
+			t.Cleanup(func() { _ = storage.Close() })
+		}},
+		{name: "hosted open without ambient env", open: func(t *testing.T, scopeRoot string) {
+			t.Helper()
+			store, err := OpenNativeDoltStoreAtWithoutAmbientEnv(context.Background(), scopeRoot)
+			if err != nil {
+				t.Fatalf("OpenNativeDoltStoreAtWithoutAmbientEnv: %v", err)
+			}
+			t.Cleanup(func() { _ = store.CloseStore() })
+		}},
+	} {
+		t.Run(opener.name, func(t *testing.T) {
+			t.Setenv("BD_ALLOW_MIGRATE", "1")
+			oldOpen := nativeDoltOpenBestAvailable
+			t.Cleanup(func() { nativeDoltOpenBestAvailable = oldOpen })
+
+			var seen string
+			seenSet, ran := false, false
+			nativeDoltOpenBestAvailable = func(context.Context, string) (beadslib.Storage, error) {
+				seen, seenSet = os.LookupEnv("BD_ALLOW_MIGRATE")
+				ran = true
+				return &nativeDoltStorageSpy{
+					getConfig: func(context.Context, string) (string, error) { return "gc", nil },
+				}, nil
+			}
+
+			opener.open(t, filepath.Join(t.TempDir(), "scope"))
+
+			if !ran {
+				t.Fatal("the open seam never ran")
+			}
+			if seenSet {
+				t.Errorf("BD_ALLOW_MIGRATE during the open = %q, want unset: gc never consents to a migration on an operator's behalf, so an ambient BD_ALLOW_MIGRATE must not reach the linked library", seen)
+			}
+			if got := os.Getenv("BD_ALLOW_MIGRATE"); got != "1" {
+				t.Errorf("BD_ALLOW_MIGRATE after the open = %q, want the ambient value restored", got)
+			}
+		})
+	}
+}

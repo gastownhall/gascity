@@ -807,6 +807,45 @@ func (s *emittingClassStore) TransferIfCurrent(id, fromAssignee, toAssignee stri
 	return moved, err
 }
 
+// UpdateIfAssignment forwards the status/assignee-guarded update to the
+// backing capability and emits only when it landed: a guard miss wrote
+// nothing. Discovery (beads.AssignmentGuardedUpdaterFor) stops at this
+// wrapper, because it declares a mode source rather than a resolve target, so
+// without the method a release or reassign over the in-process native engine
+// finds no guarded update and refuses. A backing without the capability
+// answers beads.ErrConditionalWriteUnsupported, which callers treat as "take
+// the next fence"; AssignmentGuardedUpdaterHandle keeps discovery from
+// finding it there at all.
+//
+// A landed update proves the bead had expectedStatus beforehand, so that is
+// the pre-write status the close edge is judged against; no extra read.
+func (s *emittingClassStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	updater, ok := beads.AssignmentGuardedUpdaterFor(s.Store)
+	if !ok {
+		return false, beads.ErrConditionalWriteUnsupported
+	}
+	updated, err := updater.UpdateIfAssignment(id, expectedStatus, expectedAssignee, opts)
+	if err != nil || !updated {
+		return false, err
+	}
+	s.emitAfterUpdate(id, opts, beadStatusIsClosed(expectedStatus))
+	return true, nil
+}
+
+// AssignmentGuardedUpdaterHandle keeps beads.AssignmentGuardedUpdaterFor
+// honest over this wrapper, as AtomicConditionalCloserHandle does for the
+// atomic close: TestEmittingClassStoreKeepsEveryEngineCapability makes the
+// wrapper carry UpdateIfAssignment for every engine, so a bare type assertion
+// would find it over a backing (a SQLite binding, a mem store) that has none.
+// It answers yes only when the backing has the capability, and hands back
+// this wrapper, so the write it discovers still emits.
+func (s *emittingClassStore) AssignmentGuardedUpdaterHandle() (beads.AssignmentGuardedUpdater, bool) {
+	if _, ok := beads.AssignmentGuardedUpdaterFor(s.Store); !ok {
+		return nil, false
+	}
+	return s, true
+}
+
 func (s *emittingClassStore) DeleteBatch(ids []string) error {
 	deleter, ok := s.Store.(beads.BatchDeleter)
 	if !ok {
@@ -825,6 +864,13 @@ func (s *emittingClassStore) DeleteBatch(ids []string) error {
 // by-id verdict read (beads.GetMany) of a CLI-held binding one Get at a time.
 // An engine without one (SQLite) reports beads.ErrExactBatchGetUnsupported, and
 // the caller reads per id, as over a wrapper without the method.
+// ListFullScan forwards a full scan its caller names as one
+// (beads.ListFullScan) to the engine, so a census through the emitter keeps
+// the engine's full-scan read deadline.
+func (s *emittingClassStore) ListFullScan(query beads.ListQuery) ([]beads.Bead, error) {
+	return beads.ListFullScan(s.Store, query)
+}
+
 func (s *emittingClassStore) GetExactBatch(ids []string) (map[string]beads.Bead, []string, error) {
 	getter, ok := s.Store.(beads.ExactBatchGetter)
 	if !ok {
@@ -943,9 +989,16 @@ func (s *emittingClassStore) WaitForParentProjection(ctx context.Context, parent
 func (s *emittingClassStore) DepMetadata(issueID, dependsOnID string) (string, bool, error) {
 	reader, ok := s.Store.(beads.DepMetadataReader)
 	if !ok {
-		return "", false, fmt.Errorf("reading dependency metadata %s -> %s: emitting store %T exposes no edge-payload read", issueID, dependsOnID, s.Store)
+		return "", false, fmt.Errorf("reading dependency metadata %s -> %s: emitting store %T: %w", issueID, dependsOnID, s.Store, beads.ErrDepMetadataUnsupported)
 	}
 	return reader.DepMetadata(issueID, dependsOnID)
+}
+
+// DepMetadataAbsentByProtocol forwards what the inner store declares about
+// its protocol, as DepMetadata forwards its read and the bead-policy wrapper
+// forwards both.
+func (s *emittingClassStore) DepMetadataAbsentByProtocol() (string, bool) {
+	return beads.DepMetadataAbsent(s.Store)
 }
 
 // DepAddWithMetadata is DepAdd for an edge that carries a payload, and emits
@@ -968,6 +1021,98 @@ func (s *emittingClassStore) DepAddWithMetadata(issueID, dependsOnID, depType, m
 		return err
 	}
 	s.emitUpdated(issueID)
+	return nil
+}
+
+// CreateWithForeignIDBatch forwards the engine's batch create
+// (beads.ForeignIDBatchCreator) and emits bead.created for each row as the
+// engine stored it, as CreateWithForeignID does for one. An engine without
+// it reports beads.ErrBatchCopyUnsupported, and the copy refuses the binding.
+func (s *emittingClassStore) CreateWithForeignIDBatch(rows []beads.Bead) error {
+	creator, ok := beads.As[beads.ForeignIDBatchCreator](s.Store)
+	if !ok {
+		return beads.ErrBatchCopyUnsupported
+	}
+	if err := creator.CreateWithForeignIDBatch(rows); err != nil {
+		return err
+	}
+	for _, b := range rows {
+		s.emitCreated(s.Get(b.ID))
+	}
+	return nil
+}
+
+// CreatedForm forwards the engine's created form (beads.CreatedFormer). An
+// engine without one round-trips every field a bead carries, so b comes back
+// as it is: the answer its absence gives.
+func (s *emittingClassStore) CreatedForm(b beads.Bead) (beads.Bead, error) {
+	if former, ok := beads.As[beads.CreatedFormer](s.Store); ok {
+		return former.CreatedForm(b)
+	}
+	return b, nil
+}
+
+// AcceptsDanglingDep forwards the engine's dangling-edge rule
+// (beads.DanglingDepJudge). An engine without one keeps every edge, which is
+// the answer its absence gives.
+func (s *emittingClassStore) AcceptsDanglingDep(issueID, dependsOnID string) bool {
+	if judge, ok := beads.As[beads.DanglingDepJudge](s.Store); ok {
+		return judge.AcceptsDanglingDep(issueID, dependsOnID)
+	}
+	return true
+}
+
+// DepAddBatch forwards the engine's batch edge write (beads.DepBatchWriter)
+// and emits bead.updated once per issue side, as DepAddWithMetadata does per
+// edge. An engine without it reports beads.ErrBatchCopyUnsupported.
+func (s *emittingClassStore) DepAddBatch(edges []beads.DepWithPayload) error {
+	writer, ok := beads.As[beads.DepBatchWriter](s.Store)
+	if !ok {
+		return beads.ErrBatchCopyUnsupported
+	}
+	if err := writer.DepAddBatch(edges); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, e := range edges {
+		if !seen[e.IssueID] {
+			seen[e.IssueID] = true
+			s.emitUpdated(e.IssueID)
+		}
+	}
+	return nil
+}
+
+// DepMetadataBatch forwards the engine's batched payload read
+// (beads.DepMetadataBatchReader). An engine without it reports
+// beads.ErrDepMetadataUnsupported, and the caller reads per edge.
+func (s *emittingClassStore) DepMetadataBatch(ids []string) (map[beads.DepPair]string, error) {
+	reader, ok := beads.As[beads.DepMetadataBatchReader](s.Store)
+	if !ok {
+		return nil, beads.ErrDepMetadataUnsupported
+	}
+	return reader.DepMetadataBatch(ids)
+}
+
+// DepRemoveBatch forwards the engine's batched edge removal
+// (beads.DepBatchRemover) and emits an update for each dependent, as DepRemove
+// does. An engine without it reports beads.ErrDepRemoveBatchUnsupported, and
+// the caller removes per edge.
+func (s *emittingClassStore) DepRemoveBatch(pairs []beads.DepPair) error {
+	remover, ok := beads.As[beads.DepBatchRemover](s.Store)
+	if !ok {
+		return beads.ErrDepRemoveBatchUnsupported
+	}
+	if err := remover.DepRemoveBatch(pairs); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, p := range pairs {
+		if !seen[p.IssueID] {
+			seen[p.IssueID] = true
+			s.emitUpdated(p.IssueID)
+		}
+	}
 	return nil
 }
 

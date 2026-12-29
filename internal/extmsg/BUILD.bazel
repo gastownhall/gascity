@@ -38,11 +38,13 @@ go_test(
     name = "extmsg_test",
     srcs = [
         "agent_binding_test.go",
+        "binding_lock_pool_test.go",
         "binding_survival_test.go",
         "default_route_test.go",
         "extmsg_test.go",
         "helpers_test.go",
         "http_adapter_test.go",
+        "inbound_membership_repair_test.go",
         "outbound_test.go",
         "rebind_test.go",
         "session_directory_test.go",
@@ -54,9 +56,11 @@ go_test(
     embed = [":extmsg"],
     deps = [
         "//internal/beads",
+        "//internal/beads/beadstest",
         "//internal/events",
         "//internal/session",
         "//internal/testenv",
+        "//internal/testutil",
     ],
 )
 

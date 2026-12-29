@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -20,7 +21,10 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/readywork"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -30,6 +34,8 @@ func newHookCmd(stdout, stderr io.Writer) *cobra.Command {
 	var claim bool
 	var drainAck bool
 	var jsonOut bool
+	var rootID string
+	var worktree bool
 	cmd := &cobra.Command{
 		Use:   "hook [agent]",
 		Short: "Find routed work for an agent",
@@ -43,7 +49,35 @@ and an error before the work query is built (no agent named, a city or config
 that cannot be loaded, an unknown agent), also exit 1.
 With --inject: silent legacy Stop-hook compatibility; skips the work query and always exits 0.
 With --claim: runs the standard startup claim protocol for one work item. A
-failed work query is an error (nothing on stdout), never a drain result.
+failed work query is an error (nothing on stdout), never a drain result. A
+pool session does not claim unassigned routed work whose managed worktree
+(gc.work_dir with complete gc worktree ownership metadata) is a directory
+other than its own: the controller starts a session inside that worktree for
+it. A pool session running inside a managed worktree also leaves unassigned
+routed work that names no managed worktree, unless it runs in the pool's own
+directory for that work: the controller starts a session there for it. When
+that leaves the session nothing to claim, each such bead is named on stderr
+with where its session runs. Without --claim, that session's output leaves
+the same work out. A claim whose write fails is settled by reading the bead
+back, because a write whose answer was lost (a hosted gateway's 502
+outcome_unknown, a timeout) may still have landed: a claim that landed is
+handed out as claimed, and when the bead cannot be read back either, --claim
+exits 1 without claiming other work or writing a drain result; the next run
+adopts the bead if the claim did land.
+
+With --claim --root <root-bead-id>: continue only that workflow, using the
+canonical ready frontier with the root predicate applied before selection.
+Pass root_bead_id from the prior claim result explicitly. With --json, this
+returns schema_version "2": action "work" names an owned same-root step;
+"wait" means the root is live with no eligible work; "complete" means the
+root is terminal. Every result echoes root_bead_id. Wait reasons are
+workflow_blocked, workflow_no_ready, or different_workflow_assignment when
+this session already owns work in another workflow. Wait never acquires other
+work or acknowledges a drain. A missing root or failed store read exits
+nonzero. --root requires --claim and refuses --drain-ack and --worktree
+(--worktree provisions a separate checkout per claimed bead). Without --root,
+generic acquisition retains schema_version "1". After continuation completes
+or is released, the caller may explicitly invoke generic acquisition.
 
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
@@ -78,15 +112,32 @@ nothing is claimed or served, GC_HOOK_STORE_UNAVAILABLE is printed on stderr
 with the refusal, the hook exits 2, and the event says the fence failed
 closed.
 
+A bead whose gc.exclude_claimants metadata names this session is never
+claimed, adopted or pre-assigned by it, even when the bead is routed to its
+pool. The value is a comma-separated list of fully qualified identities,
+matched exactly against $GC_ALIAS, $GC_AGENT and the session's own
+identities, so an eligible session in the same pool claims the bead instead.
+--claim enforces this on every claim tier and again on the store's canonical
+readback, so a custom work_query cannot bypass it. The default work query
+also drops excluded beads before it picks one to serve, so an excluded bead
+at the head of the queue never hides the work behind it. An exclusion does
+not take back a claim the session already started: with --drain-ack it is
+still the started claim the session must finish.
+
 The agent is determined from $GC_AGENT or a positional argument.`,
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("root") && strings.TrimSpace(rootID) == "" {
+				return fmt.Errorf("--root requires a non-empty workflow root bead ID")
+			}
 			opts := hookCommandOptions{
 				Inject:     inject,
 				HookFormat: hookFormat,
 				Claim:      claim,
 				DrainAck:   drainAck,
 				JSON:       jsonOut,
+				Worktree:   worktree,
+				RootBeadID: strings.TrimSpace(rootID),
 			}
 			// exitForCode, not `!= 0 → errExit`: the store-unavailable
 			// contract is exit 2 (reportWorkQueryFailure), and folding it
@@ -98,8 +149,10 @@ The agent is determined from $GC_AGENT or a positional argument.`,
 	cmd.Flags().BoolVar(&inject, "inject", false, "silent legacy Stop-hook compatibility; skip work query and exit 0")
 	cmd.Flags().StringVar(&hookFormat, "hook-format", "", "format hook output for a provider")
 	cmd.Flags().BoolVar(&claim, "claim", false, "atomically claim one routed work item for the current session")
+	cmd.Flags().StringVar(&rootID, "root", "", "with --claim, continue only this workflow root; emit v2 work/wait/complete results")
 	cmd.Flags().BoolVar(&drainAck, "drain-ack", false, "with --claim, acknowledge runtime drain when no work is available")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit a JSON protocol result (always with --claim; on the discovery door only for a drain refusal)")
+	cmd.Flags().BoolVar(&worktree, "worktree", false, "with --claim, create or verify a gc-owned git worktree for the claimed work (Git LFS content is not smudged)")
 	if flag := cmd.Flags().Lookup("hook-format"); flag != nil {
 		flag.Hidden = true
 	}
@@ -173,9 +226,13 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	//
 	// The child also gets the deadline its output must beat (hookDeadlineEnv),
 	// so it can skip a destructive step it would not finish in time
-	// (childHookDeadline).
-	cmd.Env = append(removeEnvKey(os.Environ(), hookDeadlineEnv),
-		"GC_HOOK_CALLBACK_LANE=1", hookDeadlineEnv+"="+hookDeadlineEnvValue(childHookDeadline(ctx)))
+	// (childHookDeadline), and the same deadline as its store-open deadline
+	// (beads.StoreOpenDeadlineEnv), so an http store open makes no extra
+	// attempt after a transient refusal that it could not finish in time.
+	childDeadline := childHookDeadline(ctx)
+	cmd.Env = append(removeEnvKey(removeEnvKey(os.Environ(), hookDeadlineEnv), beads.StoreOpenDeadlineEnv),
+		"GC_HOOK_CALLBACK_LANE=1", hookDeadlineEnv+"="+hookDeadlineEnvValue(childDeadline),
+		beads.StoreOpenDeadlineEnvEntry(childDeadline))
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
@@ -281,7 +338,9 @@ type hookCommandOptions struct {
 	Claim      bool
 	DrainAck   bool
 	JSON       bool
+	Worktree   bool
 	DrainAckFn hookDrainAckFunc
+	RootBeadID string
 }
 
 // cmdHook is the CLI entry point for gc hook. Resolves the agent from
@@ -296,9 +355,23 @@ func cmdHookWithFormat(args []string, inject bool, hookFormat string, stdout, st
 }
 
 func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr io.Writer) int {
+	if opts.RootBeadID != "" && (!opts.Claim || opts.DrainAck || opts.Inject) {
+		fmt.Fprintln(stderr, "gc hook: --root requires --claim and cannot be combined with --drain-ack or --inject") //nolint:errcheck
+		return 1
+	}
+	// --worktree provisions a fresh checkout per claimed bead ID, so each step
+	// of a continued workflow would land in its own tree without the earlier
+	// steps' changes. Refuse the pair before any store is read.
+	if opts.RootBeadID != "" && opts.Worktree {
+		fmt.Fprintln(stderr, "gc hook: --root cannot be combined with --worktree: --worktree provisions a separate checkout per claimed bead, so workflow steps would not share one") //nolint:errcheck
+		return 1
+	}
 	if opts.Inject {
 		return 0
 	}
+	// The claim window opens here: a stall resolving the city, loading its config
+	// or in the session fence's store open spends the window too.
+	invokedAt := hookClaimClock()
 	// One composed city config for the whole invocation. The front door loads
 	// it, and the claim's helpers and the drain-ack load it again on their own;
 	// each composition walks city.toml and every pack include, ~0.15-0.2 s on
@@ -309,6 +382,10 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	_ = opts.HookFormat
 	if opts.DrainAck && !opts.Claim {
 		fmt.Fprintln(stderr, "gc hook: --drain-ack requires --claim") //nolint:errcheck
+		return 1
+	}
+	if opts.Worktree && !opts.Claim {
+		fmt.Fprintln(stderr, "gc hook: --worktree requires --claim") //nolint:errcheck
 		return 1
 	}
 
@@ -353,6 +430,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// do the same immediately after loadCityConfig.
 	resolveRigPaths(cityPath, cfg.Rigs)
 	city := newHookCity(cityPath, cfg)
+	city.invokedAt = invokedAt
 
 	// Fence a stale/superseded/unregistered runtime session BEFORE the
 	// city-suspension, agent-resolution, and agent-suspension early returns
@@ -382,7 +460,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		// makes its refusal something the provider actually receives rather than
 		// something its timeout truncates.
 		if marker := hookClaimNonTurnMarker(os.Environ()); marker != "" {
-			return writeHookClaimNonTurnDrain(marker, hookClaimOptions{JSON: opts.JSON}, stdout, stderr)
+			return writeHookClaimNonTurnDrain(marker, hookClaimOptions{JSON: opts.JSON, RootBeadID: opts.RootBeadID}, stdout, stderr)
 		}
 		code, handled, info := fenceHookClaimSession(city, strings.TrimSpace(os.Getenv("GC_SESSION_ID")), opts, stdout, stderr)
 		if handled {
@@ -517,7 +595,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// maintainer-city) the claim would discard. No-op on a single-store city and
 	// for a custom work_query, where both forms are the same string.
 	var stores []hookStore
-	if singleStore := singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr); hookStoresScopeToPrimary(workQuery, singleStore) {
+	if singleStore := singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr); opts.RootBeadID == "" && hookStoresScopeToPrimary(workQuery, singleStore) {
 		stores = []hookStore{hookWorkQueryPrimaryStore(cityPath, cfg, &a, agentForQuery, workDir, queryEnv, overrides)}
 	} else {
 		stores = hookWorkQueryStores(cityPath, cfg, &a, agentForQuery, workDir, queryEnv, overrides, buildEffectiveSuspendedRigNames(cfg, st))
@@ -534,7 +612,6 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		emitCityWorkQueryFailure(cityPath, stderr,
 			os.Getenv("GC_SESSION_ID"), failureTemplate, command, err)
 	}
-	runner := hookDiscoveryRunner(stores, hookRigLegRunner(cityPath, cfg, stores, shellWorkQueryWithEnv), emitQueryFailure, stderr)
 	// The stale-session fence already ran before agent resolution above; this
 	// sessionID feeds only the claim/visibility assignee identity.
 	sessionID := strings.TrimSpace(overrides["GC_SESSION_ID"])
@@ -543,7 +620,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// a collapsed identity the query env may carry), so liveness readers keep
 	// resolving the assignee to this exact session.
 	alias := strings.TrimSpace(runtimeAlias)
-	assignee := hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName)
+	assignee := hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName, overrides["GC_SESSION_ORIGIN"])
 	// IdentityCandidates governs ADOPTION of already-owned in_progress/open
 	// work (hookClaimExistingAssignment, claimFirstReadyHookAssignment, and
 	// the display path's hookCandidateVisible own-work check); it must be
@@ -573,6 +650,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	strictDrainAck := func() bool { return cityRunsV2(cityPath, cfg) }
 	if opts.Claim {
 		claimOpts := hookClaimOptions{
+			RootBeadID:         opts.RootBeadID,
 			Assignee:           assignee,
 			SessionID:          sessionID,
 			IdentityCandidates: identityCandidates,
@@ -585,15 +663,84 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			// The process env, as the pre-claim fence reads the token:
 			// queryEnv has GC_INSTANCE_TOKEN filtered out.
 			StartedFence: hookStartedFenceOf(os.Environ()),
+			// The fenced row, so the worktree check costs no extra read.
+			PoolSeat: hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
 		}
-		return claimHookWork(city, workQuery, workDir, queryEnv, stores, claimOpts, emitQueryFailure, stdout, stderr)
+		var provisionWorktree hookProvisionWorktreeFunc
+		if opts.Worktree {
+			resolved, err := config.ResolveProvider(&a, &cfg.Workspace, cfg.Providers, exec.LookPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "gc hook: resolving provider for worktree staging: %v\n", err) //nolint:errcheck
+				return 1
+			}
+			provisionWorktree, err = newHookClaimWorktreeProvisioner(cityPath, cityName, cfg, &a, resolvedAgentName, resolved)
+			if err != nil {
+				fmt.Fprintf(stderr, "gc hook: %v\n", err) //nolint:errcheck
+				return 1
+			}
+			for i := range stores {
+				if stores[i].storeRef == "" {
+					stores[i].storeRef = primaryHookStoreRef(cityPath, cfg, agentForQuery, stores[i].dir, stores[i].env)
+				}
+			}
+		}
+		return claimHookWorkProvisioning(city, workQuery, workDir, queryEnv, stores, claimOpts, provisionWorktree, emitQueryFailure, stdout, stderr)
 	}
 	// The discovery door is fenced too: a draining seat must not be handed its
 	// preassigned continuation sibling by the packs' post-close `gc hook`.
-	return hookDiscover(workQuery, workDir, false, hookDiscoveryOptions(assignee, identityCandidates, queryEnv, opts, strictDrainAck), city.claimOps(), runner, stdout, stderr, hookVisibility{
-		Identities:   identityCandidates,
-		RouteTargets: routeTargets,
+	visibility := hookDiscoveryVisibility(city, cityName, &a, identityCandidates, routeTargets, stderr)
+	runner := hookDiscoveryRunner(stores, hookRigLegRunner(cityPath, cfg, stores, shellWorkQueryWithEnv), visibility, emitQueryFailure, stderr)
+	return hookDiscover(workQuery, workDir, false, hookDiscoveryOptions(assignee, identityCandidates, queryEnv, opts, strictDrainAck), city.claimOps(), runner, stdout, stderr, visibility)
+}
+
+// hookDiscoveryVisibility is what plain `gc hook` may list for the session of
+// agent a: work assigned to its identities or routed to its route targets and,
+// for a pool seat, only the unassigned work the claim door's seat checks would
+// not leave to another session. The seat's row is read, and its directory
+// probed, at most once and only when a candidate needs them, so a listing of
+// assigned work costs nothing.
+func hookDiscoveryVisibility(city *hookCity, cityName string, a *config.Agent, identities, routeTargets []string, stderr io.Writer) hookVisibility {
+	seat := sync.OnceValue(func() hookPoolSeat {
+		return hookDiscoveryPoolSeat(city.sessionFront, city.path, cityName, city.cfg.Rigs, a, stderr)
 	})
+	return hookVisibility{
+		Identities:   identities,
+		RouteTargets: routeTargets,
+		PoolSeat:     seat,
+		SeatInManagedWorktree: sync.OnceValue(func() bool {
+			return hookSeatManaged(hookDiscoveryLabel, seat().WorkDir, hookClaimSeatInManagedWorktree, stderr)
+		}),
+	}
+}
+
+// hookDiscoveryPoolSeat is the discovery door's hookClaimPoolSeatFor. It reads
+// the row the claim door's fence verifies (fenceHookClaimSession: the process
+// env's GC_SESSION_ID, matched by GC_INSTANCE_TOKEN), so both doors turn the
+// seat checks on for the same sessions, and returns the zero hookPoolSeat
+// whenever the claim door would have no fenced row: no session id or token, a
+// row that is not claim-eligible, or a read that failed. A failed read is named
+// on stderr, because the listing then includes work the claim door may leave
+// to another session. A session the controller started as named or manual
+// (GC_SESSION_ORIGIN) is never a pool seat, so its row is not read: plain
+// `gc hook` runs on every status-line refresh.
+func hookDiscoveryPoolSeat(front sessionFrontGetter, cityPath, cityName string, rigs []config.Rig, a *config.Agent, stderr io.Writer) hookPoolSeat {
+	switch strings.TrimSpace(os.Getenv("GC_SESSION_ORIGIN")) {
+	case "named", "manual":
+		return hookPoolSeat{}
+	}
+	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	token := strings.TrimSpace(os.Getenv("GC_INSTANCE_TOKEN"))
+	if sessionID == "" || token == "" {
+		return hookPoolSeat{}
+	}
+	verdict, reason, info := classifyHookClaimSessionVia(front, sessionID, token)
+	if verdict == hookClaimSessionStoreUnavailable {
+		fmt.Fprintf(stderr, "gc hook: session row unavailable for %s: %s; listing work the claim would leave to another session unfiltered\n", sessionID, reason) //nolint:errcheck
+	}
+	if verdict != hookClaimSessionEligible {
+		return hookPoolSeat{}
+	}
+	return hookClaimPoolSeatFor(cityPath, cityName, rigs, info, a)
 }
 
 // hookClaimSessionVerdict classifies a runtime session's fitness to claim routed
@@ -664,6 +811,9 @@ func fenceHookClaimSession(city *hookCity, sessionID string, opts hookCommandOpt
 		fmt.Fprintf(stderr, "gc hook --claim: refusing stale session %s: %s\n", sessionID, reason) //nolint:errcheck
 		return writeHookClaimStaleSessionDrain(opts, stdout, stderr), true, nil
 	case hookClaimSessionStoreUnavailable:
+		if opts.RootBeadID != "" {
+			return reportClaimWorkQueryFailure(fmt.Errorf("scoped session fence: %s", reason), stderr), true, nil
+		}
 		// Fail open: let the claim path run and surface/escalate its own store
 		// error rather than reporting a false stale session. Name the fault
 		// without the alarming "stale session" wording.
@@ -821,6 +971,13 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 // city that relocates nothing the route is nil and the ops are the work-store
 // ops alone.
 func claimHookWork(city *hookCity, workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
+	return claimHookWorkProvisioning(city, workQuery, workDir, queryEnv, stores, claimOpts, nil, emitFailure, stdout, stderr)
+}
+
+// claimHookWorkProvisioning is claimHookWork with the claimed bead's worktree
+// provisioned before its receipt is delivered (gc hook --claim --worktree).
+// A nil provisionWorktree is the plain claim.
+func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, provisionWorktree hookProvisionWorktreeFunc, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	// The city relocates a class and its front door could not be projected.
 	// Claiming through the work store anyway would write ownership into a
 	// ledger that does not hold the bead, which is the wrong-answer lane this
@@ -831,7 +988,9 @@ func claimHookWork(city *hookCity, workQuery, workDir string, queryEnv []string,
 	// Work-store writes announce themselves to the city's event log so the run
 	// views see a claim within a poll (hook_claim_bead_events.go). They are
 	// wrapped before the class route, whose binding writes announce themselves.
-	ops, proceed := routedHookClaimOps(withHookClaimBeadEvents(city.claimOps(), city.path), opened, err, city.recorder, stderr)
+	base := city.claimOps()
+	base.ProvisionWorktree = provisionWorktree
+	ops, proceed := routedHookClaimOps(withHookClaimBeadEvents(base, city.path), opened, err, city.recorder, stderr)
 	if !proceed {
 		return 1
 	}
@@ -886,6 +1045,9 @@ func routedHookClaimOps(base hookClaimOps, opened *hookClaimClassRoute, err erro
 // writes ownership into the binding (claim_class_route.go). Nil on a city that
 // relocates nothing.
 func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, stores []hookStore, claimOpts hookClaimOptions, ops hookClaimOps, run hookStoreRunner, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
+	if claimOpts.RootBeadID != "" {
+		return claimRootHookWorkWithRunner(workDir, queryEnv, stores, claimOpts, ops, run, stdout, stderr)
+	}
 	ops.applyDefaults()
 	ops.ClassRoute.observeWorkLegs(stores)
 	// primary is the agent's own store (the first entry). It is captured once
@@ -910,6 +1072,10 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// work but every eligible claim mutation errored, so the shared drain below can
 	// report claims_errored instead of laundering a write failure into no_work.
 	claimsErrored := false
+	// left gathers the work each store's fresh-claim tier left to a session in
+	// another directory. It is named once, on the shared drain, so a later
+	// store's claim keeps the invocation quiet about it.
+	var left []beads.Bead
 	for len(remaining) > 0 {
 		discovered, selected, err := selectStoreWithWorkRetrying(workQuery, remaining, primary, run, &ops, noteStoreFailure)
 		if err != nil {
@@ -936,6 +1102,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if len(claimStore.env) > 0 {
 			storeOpts.Env = claimStore.env
 		}
+		storeOpts.StoreRef = claimStore.storeRef
 		storeDir := workDir
 		if dir := strings.TrimSpace(claimStore.dir); dir != "" {
 			storeDir = dir
@@ -949,6 +1116,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if res.claimsErrored {
 			claimsErrored = true
 		}
+		left = append(left, res.left...)
 		// This store reported ready work but the claim acquired nothing — every
 		// claimable row was lost to another claimant, none matched this session, or
 		// every claimable row's claim mutation errored and was skipped. Drop it and
@@ -957,6 +1125,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		// signal to the shared drain.
 		remaining = removeHookStore(remaining, claimStore)
 	}
+	reportHookClaimLeftToAnotherSession(left, claimOpts.PoolSeat, stderr)
 	return writeHookClaimNoWork(claimOpts, ops, claimsErrored, workDir, stdout, stderr)
 }
 
@@ -1157,7 +1326,23 @@ func hookSessionAgentForQuery() string {
 // Everything after sessionID is the pre-existing fallback chain, reached only
 // when the environment carries no session bead id (a bare shell, an explicit
 // target outside a session).
-func hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName string) string {
+//
+// One origin is the exception: an unaliased MANUAL session (sessionOrigin ==
+// "manual", GC_SESSION_ORIGIN) claims under its session_name. A manual
+// session's session_name is not a chair: it is minted per session, and
+// session.AssigneeIdentifier — the source of its BEADS_ACTOR and GC_AGENT —
+// gives it the raw session_name, reserving the bead id for pool-managed and
+// ephemeral sessions. Recording the claim under the bead id would leave the
+// session's own bd close/unclaim/heartbeat (actored by BEADS_ACTOR) unable to
+// match the assignee. A pool or ephemeral origin, an unknown origin, and any
+// aliased session keep the order above, so the pool-worker contract does not
+// move. The manual branch follows the actor-carrying agentForQuery ahead of
+// GC_SESSION_NAME, because a record with no stored session_name projects a
+// derived runtime name while its actor is the session bead id.
+func hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName, sessionOrigin string) string {
+	if strings.TrimSpace(sessionOrigin) == "manual" {
+		return firstNonEmptyHookValue(alias, agentForQuery, sessionName, sessionID, resolvedAgentName)
+	}
 	return firstNonEmptyHookValue(alias, sessionID, agentForQuery, resolvedAgentName, sessionName)
 }
 
@@ -1226,16 +1411,33 @@ type WorkQueryRunner func(command, dir string) (string, error)
 // the real cure remains ga-4qdfn (fewer round-trips, faster reader).
 var hookWorkQueryTimeout = 150 * time.Second
 
-// shellWorkQueryWithEnv runs a work query command via sh -c and returns
-// stdout. If env is non-nil it is used as the subprocess environment
-// (including any rig-scoped BEADS_DIR / GC_RIG_ROOT overrides); otherwise
-// the child inherits the parent process environment. Times out after a
-// short bounded interval so startup hooks cannot strand sessions behind a
+// shellWorkQueryWithEnv runs a work query command through the platform's
+// command interpreter (runtime.ShellCommandContext: `sh -c` on Unix,
+// PowerShell on Windows) and returns stdout. A command the platform refuses
+// (runtime.ShellCommandUnavailable) starts nothing, but on Windows a program
+// this process generated runs in gc's embedded interpreter instead
+// (generatedProgram). If env is non-nil it is used as the subprocess
+// environment (including any rig-scoped BEADS_DIR / GC_RIG_ROOT overrides);
+// otherwise the child inherits the parent process environment. Times out after
+// a short bounded interval so startup hooks cannot strand sessions behind a
 // wedged data-plane command.
 func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
+	if generated := generatedProgram(command); generated != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
+		defer cancel()
+		var stderr bytes.Buffer
+		out, err := generated(ctx, dir, execenv.WithUsageMetricsDisabled(workQueryEnvForDir(env, dir)), &stderr)
+		return workQueryResult(ctx, command, out, &stderr, err)
+	}
+	if reason := runtime.ShellCommandUnavailable(command); reason != "" {
+		return "", fmt.Errorf("work query refused: %s", reason)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd, err := runtime.ShellCommandContext(ctx, command)
+	if err != nil {
+		return "", fmt.Errorf("running work query %q: %w", command, err)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	prepareProviderOpCommand(cmd)
 	if dir != "" {
@@ -1245,7 +1447,14 @@ func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
 	disableProductMetricsForChild(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, err := runWorkQueryCommand(cmd)
+	return workQueryResult(ctx, command, out, &stderr, err)
+}
+
+// workQueryResult turns a finished work query's output and error into
+// shellWorkQueryWithEnv's result. ctx is the query's own, bounded by
+// hookWorkQueryTimeout.
+func workQueryResult(ctx context.Context, command string, out []byte, stderr *bytes.Buffer, err error) (string, error) {
 	if ctx.Err() == context.DeadlineExceeded {
 		// Wrap context.DeadlineExceeded so callers can classify the timeout as
 		// transient (dispatch.IsTransientControllerError / errors.Is). Without
@@ -1266,7 +1475,68 @@ func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
 		}
 		return "", fmt.Errorf("running work query %q: %w", command, err)
 	}
+	forwardWorkQueryWarnings(stderr.String(), workQueryWarningSink)
 	return string(out), nil
+}
+
+// workQueryWarningSink receives the warning lines a SUCCESSFUL work query wrote
+// to stderr (forwardWorkQueryWarnings). It is this process's stderr — the
+// hook's own — and a package var so tests can capture it.
+var workQueryWarningSink io.Writer = os.Stderr
+
+// forwardWorkQueryWarnings writes to w each line of a successful work query's
+// stderr that carries a warning prefix the hook forwards:
+//
+//   - config.WorkQueryFilterWarningPrefix, the generated query's note that the
+//     bead store returned rows outside a requested metadata filter and the
+//     query dropped them, forwarded every time;
+//   - readywork.WarningPrefix, `gc ready`'s note that it read a store as empty
+//     because the store refused a metadata-filtered read, forwarded once per
+//     process: the hook may run the query, and so `gc ready`, several times,
+//     and the condition is the same each time (forwardedReadyWarnings).
+//
+// The rest of a successful query's stderr is not part of the answer and stays
+// dropped. Nothing is forwarded to stdout.
+func forwardWorkQueryWarnings(stderr string, w io.Writer) {
+	if w == nil || (!strings.Contains(stderr, config.WorkQueryFilterWarningPrefix) && !strings.Contains(stderr, readywork.WarningPrefix)) {
+		return
+	}
+	for _, line := range strings.Split(stderr, "\n") {
+		switch {
+		case strings.HasPrefix(line, config.WorkQueryFilterWarningPrefix):
+		case strings.HasPrefix(line, readywork.WarningPrefix):
+			if !forwardedReadyWarnings.first(line) {
+				continue
+			}
+		default:
+			continue
+		}
+		fmt.Fprintln(w, line) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// forwardedReadyWarnings is the set of `gc ready` warning lines this process
+// has forwarded (forwardWorkQueryWarnings).
+var forwardedReadyWarnings = &lineSet{}
+
+// lineSet is a concurrency-safe set of lines.
+type lineSet struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+// first adds line and reports whether it was not in the set yet.
+func (s *lineSet) first(line string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen[line] {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = make(map[string]bool)
+	}
+	s.seen[line] = true
+	return true
 }
 
 // workQueryEnvForDir ensures the subprocess environment does not carry a
@@ -1297,6 +1567,32 @@ func workQueryEnvForDir(env []string, dir string) []string {
 type hookVisibility struct {
 	Identities   []string
 	RouteTargets []string
+	// PoolSeat returns where the controller placed this pool session
+	// (hookDiscoveryPoolSeat), or the zero hookPoolSeat for any other
+	// claimant. Nil or the zero value turns the seat checks of the claim door
+	// (hookClaimSeatLeaves) off. It is called only for an unassigned candidate.
+	PoolSeat func() hookPoolSeat
+	// SeatInManagedWorktree reports whether the seat's work dir is a managed
+	// worktree (hookClaimSeatInManagedWorktree). It is called only for an
+	// unassigned candidate bound to no worktree whose session the controller
+	// starts in another directory, and nil answers false.
+	SeatInManagedWorktree func() bool
+}
+
+// leavesToAnotherSession reports whether a pool session's listing leaves
+// candidate out because `gc hook --claim` would leave it to a session the
+// controller starts in another directory (hookClaimSeatLeaves). Assigned
+// candidates stay: this filter keeps them visible only for this session's own
+// identities, and the claim's assigned tiers serve them.
+func (v hookVisibility) leavesToAnotherSession(candidate beads.Bead) bool {
+	if v.PoolSeat == nil || strings.TrimSpace(candidate.Assignee) != "" {
+		return false
+	}
+	seatManaged := v.SeatInManagedWorktree
+	if seatManaged == nil {
+		seatManaged = func() bool { return false }
+	}
+	return hookClaimSeatLeaves(candidate, v.PoolSeat(), seatManaged)
 }
 
 // hookStoreUnavailableToken is the stderr token gc hook prints, with exit code
@@ -1502,15 +1798,28 @@ func doHookDiscovery(workQuery, dir string, inject bool, opts hookClaimOptions, 
 }
 
 // hookDiscoveryRunner is plain `gc hook`'s work-query runner: the best answer
-// across the agent's stores (bestStoreWithWork). A failed query is returned as
+// across the agent's stores (bestStoreWithWork), read as the claim loop reads
+// them (claimHookWorkWithRunner). A selected store that lists nothing this
+// session may see (hookListing over visibility) is dropped and the rest are
+// selected from again, as the claim drops a store it claimed nothing from and
+// claims from a later one; so the listing names the work the claim would take
+// from a later store instead of reporting none. A failed query is returned as
 // its error and recorded through emitFailure, and a store whose failed read the
 // answer did not stop on is named on stderr (hookStoreFailureReport).
-func hookDiscoveryRunner(stores []hookStore, run hookStoreRunner, emitFailure func(command string, err error), stderr io.Writer) WorkQueryRunner {
+func hookDiscoveryRunner(stores []hookStore, run hookStoreRunner, visibility hookVisibility, emitFailure func(command string, err error), stderr io.Writer) WorkQueryRunner {
 	report := newHookStoreFailureReport("gc hook", stderr, emitFailure)
 	return func(command, _ string) (string, error) {
-		out, _, err := bestStoreWithWork(command, stores, stores[0], run, report.note)
-		report.failed(command, err)
-		return out, err
+		// The primary is the agent's own store, matched by identity, so a later
+		// store never inherits its semantics once it is dropped.
+		remaining := stores
+		for {
+			out, selected, err := bestStoreWithWork(command, remaining, stores[0], run, report.note)
+			report.failed(command, err)
+			if err != nil || isZeroHookStore(selected) || len(remaining) == 1 || workQueryHasReadyWork(hookListing(out, time.Now(), visibility)) {
+				return out, err
+			}
+			remaining = removeHookStore(remaining, selected)
+		}
 	}
 }
 
@@ -1553,10 +1862,7 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 		return hookExitWorkQueryFailed
 	}
 
-	trimmed := strings.TrimSpace(output)
-	normalized := normalizeWorkQueryOutput(trimmed)
-	normalized = filterUnreadyHookCandidates(normalized, time.Now())
-	normalized = filterForeignHookCandidates(normalized, visibility)
+	normalized := hookListing(output, time.Now(), visibility)
 	hasWork := workQueryHasReadyWork(normalized)
 
 	// Non-inject mode: print normalized, ready-only output. Return 0 only when work exists.
@@ -1568,6 +1874,15 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 	}
 	fmt.Fprint(stdout, normalized) //nolint:errcheck // best-effort stdout
 	return 0
+}
+
+// hookListing is what plain `gc hook` lists from one work-query answer: the
+// normalized rows that are ready (filterUnreadyHookCandidates) and that this
+// session may see (filterForeignHookCandidates).
+func hookListing(output string, now time.Time, visibility hookVisibility) string {
+	normalized := normalizeWorkQueryOutput(strings.TrimSpace(output))
+	normalized = filterUnreadyHookCandidates(normalized, now)
+	return filterForeignHookCandidates(normalized, visibility)
 }
 
 func workQueryHasReadyWork(output string) bool {
@@ -1594,11 +1909,12 @@ func workQueryHasReadyWork(output string) bool {
 }
 
 // filterUnreadyHookCandidates strips beads from work_query output that fail
-// bd ready semantics: future defer_until, any open blocking dep in the row's
-// blocked_by array, the row's own is_blocked / status=="blocked" marker, or a
-// canonical dispatch hold label. The work_query is expected to gate these, but
-// defensive filtering here prevents a single broken query from cascading into
-// agent action on a bead it cannot progress.
+// bd ready semantics: bd's deferred status (dated or not) or a future
+// defer_until, any open blocking dep in the row's blocked_by array, the row's
+// own is_blocked / status=="blocked" marker, or a canonical dispatch hold
+// label. The work_query is expected to gate these, but defensive filtering
+// here prevents a single broken query from cascading into agent action on a
+// bead it cannot progress.
 // Pure function over JSON; takes time.Time so tests stay deterministic.
 func filterUnreadyHookCandidates(output string, now time.Time) string {
 	if output == "" {
@@ -1622,7 +1938,7 @@ func filterUnreadyHookCandidates(output string, now time.Time) string {
 		if isClosedHookCandidate(obj) {
 			continue
 		}
-		if isFutureDeferredHookCandidate(obj, now) {
+		if isStoreDeferredHookCandidate(obj) || isFutureDeferredHookCandidate(obj, now) {
 			continue
 		}
 		if isDepBlockedHookCandidate(obj) {
@@ -1659,12 +1975,15 @@ func filterUnreadyHookCandidates(output string, now time.Time) string {
 // foreign work at, so under native-store schema skew (gc.routed_to's own
 // store-side predicate silently no-ops - ga-lmy6yj) it would otherwise
 // display another agent's in-flight or routed work as if it were this
-// session's own (ga-1xaqgo.2). Fails open at every decode step -
-// unparseable output, non-array output, non-object items, and items that
-// fail to decode as a beads.Bead all pass through unchanged - and is a
-// no-op entirely when visibility carries no identity/route context, since a
-// filter that can silently empty an agent's queue is a worse outage than
-// the over-serving it replaces.
+// session's own (ga-1xaqgo.2). For a pool session it also drops unassigned
+// work the claim's seat checks leave to a session in another directory
+// (hookVisibility.leavesToAnotherSession), so a prompt that lists work and
+// then claims it by id cannot run it in the wrong checkout. Fails open at
+// every decode step - unparseable output, non-array output, non-object items,
+// and items that fail to decode as a beads.Bead all pass through unchanged -
+// and is a no-op entirely when visibility carries no identity/route context,
+// since a filter that can silently empty an agent's queue is a worse outage
+// than the over-serving it replaces.
 func filterForeignHookCandidates(output string, visibility hookVisibility) string {
 	if output == "" {
 		return output
@@ -1695,6 +2014,9 @@ func filterForeignHookCandidates(output string, visibility hookVisibility) strin
 		if !hookCandidateVisible(candidate, visibility.Identities, visibility.RouteTargets) {
 			continue
 		}
+		if visibility.leavesToAnotherSession(candidate) {
+			continue
+		}
 		filtered = append(filtered, obj)
 	}
 	reencoded, err := json.Marshal(filtered)
@@ -1720,6 +2042,16 @@ func decodeHookCandidateBead(obj map[string]any) (beads.Bead, bool) {
 		return beads.Bead{}, false
 	}
 	return candidate, true
+}
+
+// isStoreDeferredHookCandidate reports whether item is a row bd records
+// deferred. bd's ready query filters on the raw status, so such a row is not
+// work whatever its defer_until says: an elapsed date only means bd's own
+// sweep may lift the deferral, and the row is work once the store records
+// that (#6207).
+func isStoreDeferredHookCandidate(item map[string]any) bool {
+	status, ok := item["status"].(string)
+	return ok && strings.EqualFold(strings.TrimSpace(status), "deferred")
 }
 
 func isFutureDeferredHookCandidate(item map[string]any, now time.Time) bool {

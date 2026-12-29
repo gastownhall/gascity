@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/processenv"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/telemetry"
@@ -57,6 +58,7 @@ var startSections = append(slices.Clone(recycleSections),
 type launchRow struct {
 	w     *World
 	row   session.Info
+	bound session.Info // row as the PreWake binds it (boundRow); the verb section's
 	tp    TemplateParams
 	agent *config.Agent // whose side effects the launch installs
 }
@@ -64,16 +66,20 @@ type launchRow struct {
 // startTicket is the endpoint ticket the admit Call took, the verdict the
 // launch leaves for it, and the verb section's row and template, on which
 // the Launch's later sections key (a PreWake binding changes the row's
-// template memo key).
+// template memo key). work are the options the launch takes from the session's
+// work, or workErr why it is refused: read once, before the PreWake that records
+// the permission options among them.
 type startTicket struct {
 	t       *capacityTicket
 	verdict startVerdict
 	launch  launchRow
+	work    workOptions
+	workErr error
 }
 
 // admitTicket admits the endpoint ticket at the intent's endpoint, the one
 // the planner gated it on, and resolves it at every exit: success once the
-// commit lands.
+// commit lands. With it, it reads the options of the session's work.
 func admitTicket(_ context.Context, c txCaps, in launchRow) (*startTicket, error) {
 	t, ok := c.start.capacity.Admit(c.it.Endpoint, in.row.ID, startCandidate{info: in.row, tp: in.tp}.logicalTemplate(in.w.Env.Cfg))
 	if !ok {
@@ -89,10 +95,22 @@ func admitTicket(_ context.Context, c txCaps, in launchRow) (*startTicket, error
 			t.guard.flush(c.start.rec, c.start.stderr)
 		}
 	})
+	st.work, st.workErr = launchWorkOptions(c.reads, in)
 	return st, nil
 }
 
-// preWakeFold is what the PreWake's Probe read or minted.
+// launchWorkOptions reads the options a launch of in takes from its session's work,
+// as legacy's prepare does.
+func launchWorkOptions(r effectReads, in launchRow) (workOptions, error) {
+	overrides, err := parseSessionTemplateOverridesForLaunch(in.bound)
+	if err != nil {
+		return workOptions{}, err // the prepare refuses the launch over them
+	}
+	return resolveDispatchOptionOverrides(startCandidate{info: in.bound, tp: in.tp}, in.w.CityPath, in.w.Env.Cfg, r.city, in.tp.ResolvedProvider, overrides, rowOptionSources(r, in.w, in.bound))
+}
+
+// preWakeFold is what the PreWake's Probe read or minted. notResumed is why
+// the binding re-derived the work dir a parked seat's resume kept.
 type preWakeFold struct {
 	token, key string
 	bind       session.MetadataPatch
@@ -100,6 +118,7 @@ type preWakeFold struct {
 	repair     session.MetadataPatch
 	reset      session.MetadataPatch
 	transcript sessTranscriptState
+	notResumed error
 }
 
 // verifyWorktree is worktree.Verify; a test injects its own.
@@ -107,8 +126,10 @@ var verifyWorktree = worktree.Verify
 
 // foldPreWake is the PreWake's Probe on the expected row, which the premise
 // holds the fresh one to: the binding's worktree verified (POOL-055, #34),
-// the concrete-pool repair, the key's transcript probed in the launch's work
-// dir (S-1), and a fresh token and key.
+// the recorded work dir a parked seat's resume keeps verified
+// (parkedWorkDirUsable; one that cannot host the resume is re-derived), the
+// concrete-pool repair, the key's transcript probed in the launch's work dir
+// (S-1), and a fresh token and key.
 func foldPreWake(_ context.Context, r effectReads, v txView) (preWakeFold, error) {
 	ticket, err := callResult[*startTicket](v)
 	if err != nil {
@@ -121,6 +142,11 @@ func foldPreWake(_ context.Context, r effectReads, v txView) (preWakeFold, error
 	}
 	if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.Binding != nil {
 		f.bind = maps.Clone(e.Binding.Patch)
+		if kept := e.Binding.KeptWorkDir; kept != "" {
+			if err := parkedWorkDirUsable(v.World.Env.Cfg, v.World.CityPath, ticket.launch.agent, kept, e.Binding.WorkDir); err != nil {
+				f.bind, f.notResumed = withRederivedWorkDir(f.bind, v.Row, e.Binding.WorkDir), err
+			}
+		}
 		if spec := e.Binding.WorktreeSpec; spec != nil {
 			report, err := verifyWorktree(*spec)
 			f.work = &workVerdict{BeadID: spec.BeadID, Fingerprint: specFingerprint(*spec), Refused: err != nil}
@@ -161,6 +187,7 @@ type launchPass struct {
 	ticket     *startTicket
 	undo       preWakeUndo // what the PreWake wrote, for a capacity refusal's restore (S3)
 	relaunched bool        // the PreWake found the row creating (#7570)
+	notResumed error       // why the PreWake re-derived a parked resume's kept work dir
 }
 
 // preWakeStep is the PreWake's Decide: the ticket admitted, START-012's
@@ -213,8 +240,13 @@ func preWakeStep(v txView, f preWakeFold, probeErr error) txStep {
 		next = foldInfo(next, session.MetadataPatch{"session_key": f.key})
 	}
 	launch := launchRow{w: v.World, row: next, tp: boundTemplate(tp, next), agent: ticket.launch.agent}
-	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), transcript: transcript, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0)}
+	pass := launchPass{launchRow: launch, bound: foldInfo(base, f.bind), transcript: transcript, ticket: ticket, undo: preWakeUndoOf(v, foldClass(patch, class), len(f.reset) > 0), notResumed: f.notResumed}
 	pass.undo.token, pass.relaunched = f.token, creating(v.Row)
+	// Not undone with the rest when the start fails: whoever starts the session
+	// next still has to hold to them.
+	if recorded := session.EncodeWorkPermissions(ticket.work.permissions); ticket.workErr == nil && recorded != v.Row.WorkPermissions {
+		patch[session.WorkPermissionsMetadataKey] = recorded
+	}
 	facts := effectFacts{Work: f.work}
 	if heal := v.It.Heal; heal != nil && heal.Reason == decideDeadRuntimeHeal && heal.Event != nil { // the death's record, its write folded into this one
 		facts.Events = append(facts.Events, *heal.Event)
@@ -264,24 +296,22 @@ func preWakeRefuses(d session.Disposition, reason string, now time.Time) bool {
 	return d.RefusesPreWake(now)
 }
 
-// triggerEnvKeys are the template env keys a row's trigger stamps
-// (resolveTemplateForSessionBeadInfo, sessionTriggerBeadEnv).
-var triggerEnvKeys = []string{"GC_SPAWN_ORIGIN", "GC_TRIGGER_BEAD_ID", "GC_TRIGGER_WORK_BEAD_ID", "GC_TRIGGER_BEAD_STORE_REF", "GC_TRIGGER_WORK_STORE_REF"}
-
-// boundTemplate is tp with its trigger env derived from row, as legacy binds
-// and then resolves: none when the row has no trigger.
+// boundTemplate is tp with its demand env derived from row, as legacy binds
+// and then resolves: the presence-only demand marker when the row is
+// stamped, and every other demand-spawn key (processenv.DemandSpawnEnvKeys)
+// withheld, including a trigger id an older template still carries. It pins
+// them empty rather than deleting them: the launch env is an overlay on the
+// environment the session already inherits, so a deleted key would let the
+// controller's own copy through (gastownhall/gascity#5738).
 func boundTemplate(tp TemplateParams, row session.Info) TemplateParams {
 	env := maps.Clone(tp.Env)
-	for _, k := range triggerEnvKeys {
-		delete(env, k)
+	if env == nil {
+		env = make(map[string]string, len(processenv.DemandSpawnEnvKeys))
 	}
-	if trigger := sessionTriggerBeadEnv(row); trigger != nil {
-		if env == nil {
-			env = make(map[string]string, len(trigger)+1)
-		}
-		env["GC_SPAWN_ORIGIN"] = "demand"
-		maps.Copy(env, trigger)
+	for _, k := range processenv.DemandSpawnEnvKeys {
+		env[k] = ""
 	}
+	maps.Copy(env, sessionDemandSpawnEnv(row))
 	tp.Env = env
 	return tp
 }
@@ -312,6 +342,9 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 	case res.Err != nil && c.start.stderr != nil:
 		fmt.Fprintf(c.start.stderr, "v2 start %s: resolving its template at launch: %v; launching the pass's\n", in.row.ID, res.Err) //nolint:errcheck // best-effort stderr
 	}
+	if in.notResumed != nil && c.start.stderr != nil {
+		fmt.Fprintf(c.start.stderr, "v2 start %s: not resuming in its recorded work dir: %v; starting fresh in the derived one\n", in.row.ID, in.notResumed) //nolint:errcheck // best-effort stderr
+	}
 	// session.woke once the commit has landed, as legacy records it after
 	// its commit: at the effect's end, whether or not afterCommit ran.
 	woke := events.Event{Type: events.SessionWoke, Actor: "gc", Subject: in.tp.DisplayName(), SessionID: in.row.ID}
@@ -320,7 +353,9 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 			c.start.rec.Record(woke)
 		}
 	})
-	prepared, err := prepareRow(c.reads, in.w, in.row, in.tp, in.transcript)
+	sources := rowOptionSources(c.reads, in.w, in.row)
+	sources.read = func() (workOptions, error) { return in.ticket.work, in.ticket.workErr }
+	prepared, err := prepareRowWith(c.reads, in.w, in.row, in.tp, in.transcript, sources)
 	if err != nil {
 		return startOutcome{prepErr: err, undo: in.undo, relaunched: in.relaunched, tp: in.tp}, nil
 	}
@@ -340,6 +375,12 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 	startCtx, stop := c.start.clock.WithDeadline(ctx, c.it.Deadline.Add(-startDeadlineSlack-startFailureSlack))
 	out := startOutcome{err: leaf.Start(startCtx, name, prepared.cfg), undo: in.undo, relaunched: in.relaunched, tp: in.tp, prepared: prepared}
 	stop()
+	// A startup nudge the runtime handed back (one held behind a dialog
+	// under program_status = "on", row A20, or an un-welded exec launch's
+	// first turn) is queued, never typed or failed.
+	if err := queueStartupNudgeHandback(in.w.CityPath, launchCityConfig(in.w), leaf, launchHandbackRow(in), name, prepared.cfg.Env[runtime.InstanceTokenEnv], out.err == nil, c.start.clock.Now()); err != nil && c.start.stderr != nil {
+		fmt.Fprintf(c.start.stderr, "v2 start %s: %v\n", in.row.ID, err) //nolint:errcheck // best-effort stderr
+	}
 	// The commit lands on a runtime alive with the PreWake token whatever the
 	// Start returned (commitStep), so the binding is read whatever it returned.
 	prepared.runtimeBinding = startedRuntimeBinding(ctx, prepared.cfg.Env["GC_CITY_PATH"], leaf, name)
@@ -365,6 +406,24 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 	out.health = startupHealthEpisodeKey(in.row, name)
 	out.accrued = startupHealthRecord{store: c.reads.city}.accrued(out.health)
 	return out, nil
+}
+
+// launchCityConfig is w's city config, nil when the pass carries none.
+func launchCityConfig(w *World) *config.City {
+	if w == nil || w.Env == nil {
+		return nil
+	}
+	return w.Env.Cfg
+}
+
+// launchHandbackRow is the row a launch's handed-back startup nudge is
+// queued for: the PreWake's bound row, which carries the continuation the
+// started runtime serves, else the pass's.
+func launchHandbackRow(in launchPass) session.Info {
+	if in.bound.ID != "" {
+		return in.bound
+	}
+	return in.row
 }
 
 // outlivesShutdown is ctx for a start's Call (callWatched, before its lease

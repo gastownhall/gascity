@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -170,7 +171,10 @@ type relaunched struct {
 	Named bool
 	Hash  runtime.Config
 	Err   error
-	Held  string // L3, re-read just before Relaunch, holds it: no relaunch and no fallback
+	Held  string // L3, re-read just before Relaunch, or work that cannot be read holds it: no relaunch and no fallback
+	// WorkPermissions are the permission options of the seat's work
+	// (preparedStart.workPermissions).
+	WorkPermissions string
 }
 
 // relaunchCall is legacy's relaunchAgentForLaunchDrift past its guards: the
@@ -188,6 +192,9 @@ func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, er
 	}
 	prepared, err := prepareRow(c.reads, p.w, p.row, p.tp, transcriptOf(c.reads, p.w, p.row, p.tp))
 	switch {
+	case errors.Is(err, errWorkUnread): // the fallback's start could not read it either
+		out.Held = causeWorkUnread
+		return out, nil
 	case err != nil:
 		out.Err = err
 	case prepared.coreHash != runtime.CoreFingerprint(p.hash) || !prepared.provisionMatches(p.row.StartedProvisionHash) ||
@@ -199,7 +206,16 @@ func relaunchCall(ctx context.Context, c txCaps, p relaunchPlan) (relaunched, er
 		if out.Held, _ = attachLeg(ctx, p.leaf, p.name, false, p.now); out.Held != "" {
 			return out, nil
 		}
+		out.WorkPermissions = prepared.workPermissions
 		out.Err = r.Relaunch(ctx, p.name, prepared.cfg)
+		// A startup nudge the runtime handed back (one held behind a dialog
+		// under program_status = "on", row A20, or an un-welded exec launch's
+		// first turn) is queued, never typed or failed.
+		// A warm relaunch keeps the box's token, never the config's, so the
+		// turn binds to the live token alone (else it is queued untagged).
+		if err := queueStartupNudgeHandback(p.w.CityPath, launchCityConfig(p.w), p.leaf, p.row, p.name, "", out.Err == nil, p.now); err != nil {
+			log.Printf("v2 relaunch %s: %v", p.row.ID, err)
+		}
 	}
 	out.OK = out.Err == nil
 	return out, nil
@@ -219,6 +235,9 @@ func relaunchResultStep(v txView) txStep {
 		return txStep{Refuse: out.Held}
 	case out.OK:
 		step := txStep{Write: baselinePatch(out.Hash, baselineRelaunch), Done: true}
+		if out.WorkPermissions != v.Row.WorkPermissions {
+			step.Write[session.WorkPermissionsMetadataKey] = out.WorkPermissions
+		}
 		step.Facts.Events = []events.Event{{Type: events.SessionUpdated, Actor: "gc", Subject: res.TP.DisplayName(), Message: "agent relaunched (launch-only config change)"}}
 		return step
 	case out.Named:
@@ -241,8 +260,10 @@ func relaunchResultStep(v txView) txStep {
 	return drainBeginChecks(v, drainConfigDrift, step)
 }
 
-// causeStopActive: a stop request stands; the fallback drain begins none.
-const causeStopActive = "stop-active"
+const (
+	causeStopActive = "stop-active" // a stop request stands; the fallback drain begins none
+	causeWorkUnread = "work-unread" // the seat's work cannot be read now, nor the options it asks for
+)
 
 // driftRestartStep, on a confirmed stop that its own runtime read still
 // finds gone (goneNow), resets the row to start-pending for its restart,
@@ -283,7 +304,7 @@ func driftRestartPatch(tp TemplateParams, row session.Info, now time.Time) sessi
 	if preserve {
 		patch["started_config_hash"] = hash
 	}
-	for _, k := range []string{namedSessionConfigDriftDeferredAtMetadata, namedSessionConfigDriftDeferredKeyMetadata, sessionAttachedConfigDriftDeferredAtMetadata, sessionAttachedConfigDriftDeferredKeyMetadata} {
+	for _, k := range []string{namedSessionConfigDriftDeferredAtMetadata, namedSessionConfigDriftDeferredKeyMetadata, sessionAttachedConfigDriftDeferredAtMetadata, sessionAttachedConfigDriftDeferredKeyMetadata, configDriftEscalatedAtMetadata} {
 		patch[k] = ""
 	}
 	return patch

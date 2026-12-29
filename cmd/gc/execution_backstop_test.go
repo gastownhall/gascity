@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -245,6 +247,27 @@ func TestExecutionBackstopNudgesAnIdleClaimHolderExactlyOnce(t *testing.T) {
 	}
 }
 
+// An unstarted claim on a template that configures a nudge is reminded with
+// the built-in claim line, not the configured text: that is the agent's
+// startup text, which can be a work procedure that never tells the seat to
+// claim (issue #9196).
+func TestExecutionBackstopNudgesAnUnstartedClaimWithTheClaimLine(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.cfg.Agents[0].Nudge = idleClaimProcedureNudge
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t) // first sighting: start the grace clock
+
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if got := f.nudgesDelivered(); len(got) != 1 || got[0] != ladderClaimedNudge {
+		t.Fatalf("nudges delivered = %q, want exactly [%q]; stdout=%s", got, ladderClaimedNudge, f.stdout.String())
+	}
+	if len(f.drained) != 0 {
+		t.Fatalf("drain requests = %v, want none while attempts remain", f.drained)
+	}
+}
+
 // Control A: a WORKING agent. The provider reports recent activity, so the
 // predicate holds — zero nudges and, just as importantly, zero writes, because a
 // backstop that marks a busy session is a backstop that will eventually nudge it
@@ -382,26 +405,34 @@ func TestExecutionBackstopKeepsTheActivityClockWhenTheSnapshotIsIndeterminate(t 
 	}
 }
 
-// The scan is known to read only some families' busy indicators. For any other
-// session, and for any session over ACP, a snapshot is evidence of nothing, so
-// those sessions keep the activity clock: the backstop nudges, exhausts its
-// attempts and escalates, without paying for a snapshot.
-func TestExecutionBackstopKeepsTheActivityClockWhereTheSnapshotCannotReadBusy(t *testing.T) {
+// Which families' busy readings count is the runtime leaf's policy, not
+// cmd/gc's: the tmux leaf answers runtime.ErrIdleIndeterminate for a family
+// whose busy indicator it does not trust. So the backstop takes the snapshot
+// for every non-ACP session, and a family the leaf does not trust keeps the
+// activity clock: the backstop nudges, exhausts its attempts and escalates. A
+// session over ACP pays for no snapshot at all, even one that would read busy.
+func TestExecutionBackstopKeepsTheActivityClockWhereTheLeafCannotReadBusy(t *testing.T) {
+	indeterminate := fmt.Errorf("untrusted family: %w", runtime.ErrIdleIndeterminate)
 	for _, tc := range []struct {
 		name string
 		meta map[string]string
+		acp  bool
 	}{
 		{name: "no recorded provider"},
 		{name: "grok", meta: map[string]string{"provider": "grok"}},
 		{name: "kimi", meta: map[string]string{"provider": "kimi"}},
-		{name: "claude over ACP", meta: map[string]string{"provider": "claude", "transport": "acp"}},
+		{name: "gemini", meta: map[string]string{"provider": "gemini"}},
+		{name: "claude over ACP", meta: map[string]string{"provider": "claude", "transport": "acp"}, acp: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newExecutionBackstopFixture(t)
 			if tc.meta != nil {
 				f.setSessionMeta(t, tc.meta)
 			}
-			snap := &executionBackstopIdleSnapshotProvider{Fake: f.sp, idle: false}
+			snap := &executionBackstopIdleSnapshotProvider{Fake: f.sp, err: indeterminate}
+			if tc.acp {
+				snap.err = nil // a busy reading: it must never be taken
+			}
 			f.provider = snap
 
 			f.tickStale(t)
@@ -412,10 +443,70 @@ func TestExecutionBackstopKeepsTheActivityClockWhereTheSnapshotCannotReadBusy(t 
 			if len(f.drained) != 1 || f.drained[0] != f.sessName {
 				t.Fatalf("drain requests = %v, want exactly one for %s", f.drained, f.sessName)
 			}
-			if snap.calls != 0 {
-				t.Fatalf("idle snapshots taken = %d, want 0 for a session the snapshot cannot read as busy", snap.calls)
+			if taken := snap.calls != 0; taken == tc.acp {
+				t.Fatalf("idle snapshots taken = %d, want them taken only off ACP (acp=%t)", snap.calls, tc.acp)
 			}
 		})
+	}
+}
+
+// Regression for moving the busy-trust policy into the runtime leaf: for the
+// families the leaf trusts (claude, codex, and an alias built on one) the
+// backstop's snapshot veto reads exactly as it did when cmd/gc gated on the
+// family itself. A busy reading holds, a failed snapshot holds, an
+// indeterminate one keeps the activity clock, an idle one advances, and over
+// ACP no snapshot is taken.
+func TestExecutionBackstopVetoForTrustedFamiliesIsUnchanged(t *testing.T) {
+	indeterminate := fmt.Errorf("scan: %w", runtime.ErrIdleIndeterminate)
+	for _, family := range []map[string]string{
+		{"provider": "claude"},
+		{"provider": "codex"},
+		{"provider": "team-claude", "builtin_ancestor": "claude"},
+	} {
+		for _, tc := range []struct {
+			name   string
+			acp    bool
+			idle   bool
+			err    error
+			hold   string // the breadcrumb's gate; "" when the clock decides
+			snaps  bool
+			nudges int
+		}{
+			{name: "busy", hold: executionHoldSnapshotNotIdle, snaps: true},
+			{name: "snapshot failed", err: errors.New("capture failed"), hold: executionHoldSnapshotError, snaps: true},
+			{name: "indeterminate", err: indeterminate, snaps: true, nudges: idleClaimNudgeMaxAttempts},
+			{name: "idle", idle: true, snaps: true, nudges: idleClaimNudgeMaxAttempts},
+			{name: "busy over ACP", acp: true, nudges: idleClaimNudgeMaxAttempts},
+		} {
+			t.Run(family["provider"]+"/"+tc.name, func(t *testing.T) {
+				f := newExecutionBackstopFixture(t)
+				meta := maps.Clone(family)
+				if tc.acp {
+					meta["transport"] = "acp"
+				}
+				f.setSessionMeta(t, meta)
+				snap := &executionBackstopIdleSnapshotProvider{Fake: f.sp, idle: tc.idle, err: tc.err}
+				f.provider = snap
+
+				f.tickStale(t)
+
+				if got := f.nudgeCount(); got != tc.nudges {
+					t.Fatalf("delivered nudges = %d, want %d; stdout=%s", got, tc.nudges, f.stdout.String())
+				}
+				if taken := snap.calls != 0; taken != tc.snaps {
+					t.Fatalf("idle snapshots taken = %d, want taken=%t", snap.calls, tc.snaps)
+				}
+				if tc.hold == "" {
+					return
+				}
+				if len(f.drained) != 0 {
+					t.Fatalf("drain requests = %v, want none while the veto holds", f.drained)
+				}
+				if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, tc.hold+" ") {
+					t.Fatalf("hold breadcrumb = %q, want %s", got, tc.hold)
+				}
+			})
+		}
 	}
 }
 
@@ -544,7 +635,19 @@ func TestExecutionBackstopClearsWhenTheClaimCompletes(t *testing.T) {
 // replaying the sequence from zero — the #312/test-5il regression, which is what
 // a purely in-memory grace map produced on every restart.
 func TestExecutionBackstopDoesNotReplayAfterAControllerRestart(t *testing.T) {
+	for _, tc := range []struct{ name, nudge string }{
+		{name: "a configured nudge", nudge: "gc hook --claim --drain-ack --json"},
+		{name: "no nudge configured", nudge: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testExecutionBackstopDoesNotReplayAfterAControllerRestart(t, tc.nudge)
+		})
+	}
+}
+
+func testExecutionBackstopDoesNotReplayAfterAControllerRestart(t *testing.T, nudge string) {
 	f := newExecutionBackstopFixture(t)
+	f.cfg.Agents[0].Nudge = nudge
 	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
 	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
@@ -623,70 +726,135 @@ func TestExecutionStepStalledStaysOffTheExportAllowlist(t *testing.T) {
 	}
 }
 
-// TestExecutionBackstopEscalatesWhenTheAgentHasNoNudgeConfigured is the
-// production row this backstop was missing. `agent.Nudge` is optional, and in a
-// real city every workflow pool template leaves it unset — maintainer-city had
-// it on 18 of 260 agents and on none of its four pool roles. The shared engine
-// skipped empty content with a bare `continue`, so the state machine parked on
-// its observe marker forever: it never reserved an attempt, never reached the
-// attempt cap, and so never ran the drain that is the ONLY thing that releases
-// the claim. A seat holding an in-progress bead still satisfies poolDesired, so
-// no replacement spawns and the whole pool starves behind it. Observed: 20 of 21
-// live markers frozen at count=0, the oldest claim held 3.5 days.
+// TestExecutionBackstopAsksASeatWithNoNudgeConfiguredBeforeDraining (#6748).
+// `agent.Nudge` is optional, and many pool templates leave it unset (an
+// implicit provider agent has none). A recovery nudge never sends that text
+// (#9196), so a blank nudge gates nothing here: a quiet seat holding a claim
+// with no started evidence is asked with the built-in claim line, which
+// carries no --drain-ack, up to the attempt cap before it is drained.
 //
-// With nothing to deliver there is nothing to wait for — the bounded attempts
-// exist to give the agent a chance to ANSWER a nudge. The grace window still
-// applies, and then it escalates.
-func TestExecutionBackstopEscalatesWhenTheAgentHasNoNudgeConfigured(t *testing.T) {
-	f := newExecutionBackstopFixture(t)
-	f.cfg.Agents[0].Nudge = "" // the maintainer-city pool templates, verbatim
-	f.idleFor(t, 10*time.Minute)
+// The row is the reported case: a seat waits out a silent seven-minute
+// command, its pane quiet from the moment the command starts, while the
+// controller ticks at the default 30 s patrol interval. The seat is nudged
+// once its pane has read quiet for the grace and its window's grace has run,
+// then once per backoff. It still holds its claim when the command ends, and
+// left unanswered it is drained once, at 3/3, after the last nudge's backoff.
+func TestExecutionBackstopAsksASeatWithNoNudgeConfiguredBeforeDraining(t *testing.T) {
+	const (
+		patrol  = 30 * time.Second // the default [daemon] patrol_interval
+		command = 7 * time.Minute  // the reported silent command
+	)
+	for _, nudge := range []string{"", " \t "} {
+		t.Run(fmt.Sprintf("nudge %q", nudge), func(t *testing.T) {
+			f := newExecutionBackstopFixture(t)
+			f.cfg.Agents[0].Nudge = nudge
+			quietSince := f.now // the silent command starts
+			var nudgedAt []time.Duration
+			drainedAt := time.Duration(-1)
+			for end := quietSince.Add(15 * time.Minute); !f.now.After(end); f.now = f.now.Add(patrol) {
+				f.sp.SetActivity(f.sessName, quietSince)
+				nudges, drains := len(f.nudgesDelivered()), len(f.drained)
+				f.tick(t)
+				if len(f.nudgesDelivered()) > nudges {
+					nudgedAt = append(nudgedAt, f.now.Sub(quietSince))
+				}
+				if len(f.drained) > drains && drainedAt < 0 {
+					drainedAt = f.now.Sub(quietSince)
+				}
+			}
+			t.Logf("quiet from +0s: nudged at %v, drain requested at %v", nudgedAt, drainedAt)
 
-	f.tick(t) // first sighting: start the grace clock, escalate nothing yet
-	if got := f.sessionMeta(t, executionClaimNudgeWorkKey); got != f.work.ID {
-		t.Fatalf("observed work marker = %q, want %q", got, f.work.ID)
-	}
-	if len(f.drained) != 0 {
-		t.Fatalf("drain requests inside the grace window = %v, want none", f.drained)
-	}
-
-	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
-	f.idleFor(t, 10*time.Minute)
-	f.tick(t)
-
-	if got := f.nudgeCount(); got != 0 {
-		t.Fatalf("delivered nudges with no configured nudge = %d, want 0", got)
-	}
-	if len(f.drained) != 1 || f.drained[0] != f.sessName {
-		t.Fatalf("drain requests = %v, want exactly one for %s; stdout=%s", f.drained, f.sessName, f.stdout.String())
-	}
-	if f.sessionMeta(t, executionClaimNudgeStalledKey) == "" {
-		t.Fatal("escalation was not latched; a later tick would drain the session all over again")
-	}
-
-	// Latched: however many ticks follow, exactly one drain and one event.
-	for i := 0; i < 3; i++ {
-		f.now = f.now.Add(idleClaimNudgeBackoff)
-		f.idleFor(t, 10*time.Minute)
-		f.tick(t)
-	}
-	if len(f.drained) != 1 {
-		t.Fatalf("drain requests after further ticks = %v, want exactly one", f.drained)
-	}
-	stalled := 0
-	for _, e := range f.rec.Events {
-		if e.Type == events.ExecutionStepStalled {
-			stalled++
-		}
-	}
-	if stalled != 1 {
-		t.Fatalf("execution.step_stalled events = %d, want exactly 1", stalled)
+			switch {
+			case drainedAt < 0:
+				t.Fatalf("no drain requested in 15 quiet minutes (nudged at %v), want one once the attempts are spent; stdout=%s", nudgedAt, f.stdout.String())
+			case drainedAt <= command:
+				t.Fatalf("drain requested %s into the %s silent command (nudged at %v), want the claim held through it; stdout=%s",
+					drainedAt, command, nudgedAt, f.stdout.String())
+			}
+			delivered := f.nudgesDelivered()
+			if len(delivered) != idleClaimNudgeMaxAttempts {
+				t.Fatalf("nudges delivered = %q, want the attempt cap %d before any drain", delivered, idleClaimNudgeMaxAttempts)
+			}
+			for _, got := range delivered {
+				if got != ladderClaimedNudge || strings.Contains(got, "--drain-ack") {
+					t.Fatalf("nudge delivered = %q, want the built-in claim line %q, with no --drain-ack", got, ladderClaimedNudge)
+				}
+			}
+			if last := nudgedAt[len(nudgedAt)-1]; drainedAt < last+idleClaimNudgeBackoff {
+				t.Fatalf("drain requested at %s, want it once the last nudge (at %s) has had its %s backoff", drainedAt, last, idleClaimNudgeBackoff)
+			}
+			if len(f.drained) != 1 || f.drained[0] != f.sessName {
+				t.Fatalf("drain requests %v, want exactly one for %s", f.drained, f.sessName)
+			}
+			if got := f.stalledAttempts(t); len(got) != 1 || got[0] != idleClaimNudgeMaxAttempts {
+				t.Fatalf("execution.step_stalled attempts = %v, want one event reporting %d delivered nudges", got, idleClaimNudgeMaxAttempts)
+			}
+		})
 	}
 }
 
-// driveToEscalation spends the attempt budget on the fixture's claim and
-// confirms the escalation drained the session exactly once.
-func driveToEscalation(t *testing.T, f *executionBackstopFixture) {
+// TestExecutionBackstopActsAtTheGraceWithNothingToSend owns the seats the
+// claim line does not reach: a seat whose template the config no longer names
+// (the backstop fails closed rather than type into a session it cannot vouch
+// for) and a one-shot agent's with no nudge, which runs its process rather
+// than answering a prompt (#8176). With nothing to send, the engine acts once
+// the window's grace has run (escalatesNext mirrors that shortcut): a seat
+// with started evidence is held as executing, and any other is drained at
+// 0/3. A one-shot agent that configures a nudge is asked like any seat.
+func TestExecutionBackstopActsAtTheGraceWithNothingToSend(t *testing.T) {
+	removed := func(f *executionBackstopFixture) { f.cfg.Agents[0].Name = "renamed" }
+	oneShot := func(f *executionBackstopFixture) { f.cfg.Agents[0].Lifecycle = config.AgentLifecycleOneShot }
+	for _, tc := range []struct {
+		name    string
+		nudge   string
+		setup   func(f *executionBackstopFixture)
+		started bool
+		nudges  int // claim lines delivered before the drain
+		drained bool
+	}{
+		{name: "a removed template, started", setup: removed, started: true},
+		{name: "a removed template, unstarted", setup: removed, drained: true},
+		{name: "a one-shot agent with no nudge", setup: oneShot, drained: true},
+		{name: "a one-shot agent with a nudge", nudge: "Check your hook for work.", setup: oneShot, nudges: idleClaimNudgeMaxAttempts, drained: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExecutionBackstopFixture(t)
+			f.cfg.Agents[0].Nudge = tc.nudge
+			if tc.started {
+				f.startedSinceWake(t)
+			}
+			tc.setup(f)
+
+			f.tickStale(t)
+
+			got := f.nudgesDelivered()
+			if len(got) != tc.nudges {
+				t.Fatalf("nudges delivered = %q, want %d; stdout=%s", got, tc.nudges, f.stdout.String())
+			}
+			for _, n := range got {
+				if n != ladderClaimedNudge {
+					t.Fatalf("nudge delivered = %q, want the claim line %q", n, ladderClaimedNudge)
+				}
+			}
+			if !tc.drained {
+				if len(f.drained) != 0 || f.stalledEvents() != 0 || !strings.HasPrefix(f.sessionMeta(t, executionClaimHoldKey), executionHoldExecuting+" ") {
+					t.Fatalf("drains %v, step_stalled %d, hold %q; want no drain and the executing hold", f.drained, f.stalledEvents(), f.sessionMeta(t, executionClaimHoldKey))
+				}
+				return
+			}
+			if len(f.drained) != 1 {
+				t.Fatalf("drain requests = %v, want exactly one; stdout=%s", f.drained, f.stdout.String())
+			}
+			if attempts := f.stalledAttempts(t); len(attempts) != 1 || attempts[0] != tc.nudges {
+				t.Fatalf("execution.step_stalled attempts = %v, want one event reporting %d", attempts, tc.nudges)
+			}
+		})
+	}
+}
+
+// driveToLastNudge observes the fixture's claim and spends every attempt on
+// it, leaving f.now at the pass that reserved the last one.
+func driveToLastNudge(t *testing.T, f *executionBackstopFixture) {
 	t.Helper()
 	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
@@ -695,6 +863,16 @@ func driveToEscalation(t *testing.T, f *executionBackstopFixture) {
 		f.idleFor(t, 10*time.Minute)
 		f.tick(t)
 	}
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("last-nudge precondition: delivered nudges = %d, want %d; stdout=%s", got, idleClaimNudgeMaxAttempts, f.stdout.String())
+	}
+}
+
+// driveToEscalation spends the attempt budget on the fixture's claim and
+// confirms the escalation drained the session exactly once.
+func driveToEscalation(t *testing.T, f *executionBackstopFixture) {
+	t.Helper()
+	driveToLastNudge(t, f)
 	f.now = f.now.Add(idleClaimNudgeBackoff)
 	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
@@ -718,6 +896,24 @@ func (f *executionBackstopFixture) stalledEvents() int {
 		}
 	}
 	return n
+}
+
+// stalledAttempts returns the delivered-nudge count each execution.step_stalled
+// event reports.
+func (f *executionBackstopFixture) stalledAttempts(t *testing.T) []int {
+	t.Helper()
+	var out []int
+	for _, e := range f.rec.Events {
+		if e.Type != events.ExecutionStepStalled {
+			continue
+		}
+		var payload events.ExecutionStepStalledPayload
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("decoding the execution.step_stalled payload: %v", err)
+		}
+		out = append(out, payload.Attempts)
+	}
+	return out
 }
 
 // TestExecutionBackstopReEscalatesForANewIncarnation: the stalled latch
@@ -1016,10 +1212,11 @@ func TestExecutionBackstopNeverDrainsASeatExecutingSinceItsWake(t *testing.T) {
 }
 
 // TestExecutionBackstopNewIncarnationInheritsNoSpentWindow (v5.10x, the
-// maintainer-city loop's row). Kills a new incarnation escalating on its
-// first quiet tick because the marker its predecessor left (same claim,
-// observed hours ago, no token) reads as an expired window: it is observed
-// afresh for the current incarnation, and only its own window escalates it.
+// maintainer-city loop's row). Kills a new incarnation acting on its first
+// quiet tick because the marker its predecessor left (same claim, observed
+// hours ago, no token) reads as an expired window: it is observed afresh for
+// the current incarnation, and only its own window's grace brings its first
+// nudge.
 func TestExecutionBackstopNewIncarnationInheritsNoSpentWindow(t *testing.T) {
 	f := newExecutionBackstopFixture(t)
 	f.cfg.Agents[0].Nudge = ""
@@ -1032,14 +1229,15 @@ func TestExecutionBackstopNewIncarnationInheritsNoSpentWindow(t *testing.T) {
 	}
 	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
-	if len(f.drained) != 0 || f.sessionMeta(t, executionClaimNudgeTokenKey) != "incarnation-117" {
-		t.Fatalf("first quiet tick of the incarnation: drains %v, marker token %q; want no drain and a fresh observation", f.drained, f.sessionMeta(t, executionClaimNudgeTokenKey))
+	if len(f.drained) != 0 || len(f.nudgesDelivered()) != 0 || f.sessionMeta(t, executionClaimNudgeTokenKey) != "incarnation-117" {
+		t.Fatalf("first quiet tick of the incarnation: drains %v, nudges %q, marker token %q; want neither and a fresh observation",
+			f.drained, f.nudgesDelivered(), f.sessionMeta(t, executionClaimNudgeTokenKey))
 	}
 	f.now = f.now.Add(idleClaimNudgeGrace)
 	f.idleFor(t, 10*time.Minute)
 	f.tick(t)
-	if len(f.drained) != 1 {
-		t.Fatalf("after the incarnation's own grace with no nudge to send: drains %v, want one escalation", f.drained)
+	if got := f.nudgesDelivered(); len(got) != 1 || got[0] != ladderClaimedNudge || len(f.drained) != 0 {
+		t.Fatalf("after the incarnation's own grace: nudges %q, drains %v; want exactly the claim line [%q] and no drain", got, f.drained, ladderClaimedNudge)
 	}
 }
 
@@ -1119,8 +1317,9 @@ func TestExecutionBackstopKeepsTheStampAcrossAOnePassClaimGap(t *testing.T) {
 // TestExecutionBackstopIgnoresAnotherIncarnationsStartedStamp (mc-muv2x).
 // Kills a stamp outliving the incarnation or claim it names: a stamp of the
 // previous incarnation, or of this incarnation's earlier claim, with no step
-// started for the current one, is no evidence. It earns no pool default nudge,
-// and the seat escalates.
+// started for the current one, is no evidence. It earns no held-claim text:
+// the seat is asked with the unstarted claim line, and escalates once those
+// nudges are spent.
 func TestExecutionBackstopIgnoresAnotherIncarnationsStartedStamp(t *testing.T) {
 	for name, stamp := range map[string]func(f *executionBackstopFixture) string{
 		"another incarnation": func(f *executionBackstopFixture) string { return "incarnation-1|" + f.work.ID },
@@ -1137,8 +1336,14 @@ func TestExecutionBackstopIgnoresAnotherIncarnationsStartedStamp(t *testing.T) {
 			if len(f.drained) != 1 {
 				t.Fatalf("with only a stamp of %s: drains %v, want one escalation", name, f.drained)
 			}
-			if got := f.nudgesDelivered(); len(got) != 0 {
-				t.Fatalf("with only a stamp of %s: nudges %q, want none", name, got)
+			got := f.nudgesDelivered()
+			if len(got) != idleClaimNudgeMaxAttempts {
+				t.Fatalf("with only a stamp of %s: nudges %q, want the attempt cap %d of the claim line", name, got, idleClaimNudgeMaxAttempts)
+			}
+			for _, n := range got {
+				if n != ladderClaimedNudge {
+					t.Fatalf("with only a stamp of %s: nudge %q, want the unstarted claim line %q", name, n, ladderClaimedNudge)
+				}
 			}
 		})
 	}
@@ -1252,12 +1457,13 @@ func (f *executionBackstopFixture) nudgesDelivered() []string {
 // stall). Kills execution evidence vetoing the nudge: the seat started its
 // step, its turn then died on an API error, and it sits at its prompt holding
 // the claim. Once the pane has read quiet past the window it gets one claim
-// nudge: the configured one, or the pool default when its template configures
-// none, as no maintainer-city pool template does (the stamp vetoes the drain,
-// so the nudge is the seat's only way back). The hook hands the seat its own
-// claim, so the nudge is idempotent; a seat that answers is left alone. The
-// default carries no --drain-ack (mc-ilr3b): a started seat must never ack a
-// drain on the nudge's no-work answer.
+// nudge, the built-in held-claim text naming the claim, whatever its template
+// configures as its nudge (a procedure, a claim line, or none, as no
+// maintainer-city pool template does): the stamp vetoes the drain, so the
+// nudge is the seat's only way back. The hook hands the seat its own claim, so
+// the nudge is idempotent; a seat that answers is left alone. The text carries
+// no --drain-ack (mc-ilr3b): a started seat must never ack a drain on the
+// nudge's no-work answer.
 func TestExecutionBackstopNudgesAStartedSeatWhoseTurnDied(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1267,9 +1473,8 @@ func TestExecutionBackstopNudgesAStartedSeatWhoseTurnDied(t *testing.T) {
 		want  string
 	}{
 		{name: "no nudge configured", want: defaultHeldClaimNudge},
-		{name: "a configured nudge", nudge: "gc hook --claim --json", want: "gc hook --claim --json"},
-		// A configured nudge that would ack the drain is replaced by the
-		// default: the started rung never carries --drain-ack.
+		{name: "a configured claim nudge", nudge: "gc hook --claim --json", want: defaultHeldClaimNudge},
+		{name: "a configured procedure nudge", nudge: idleClaimProcedureNudge, want: defaultHeldClaimNudge},
 		{name: "a configured --drain-ack nudge", nudge: "gc hook --claim --drain-ack --json", want: defaultHeldClaimNudge},
 		// The production pane: broadcasts have scrolled the idle prompt
 		// away, so the snapshot can read neither a prompt nor a busy line.
@@ -1497,12 +1702,12 @@ func (s stampRefusingStore) SetMetadataBatch(id string, kvs map[string]string) e
 }
 
 // TestExecutionBackstopNeverDrainsAStartedSeatWhoseStampDidNotPersist
-// (ga-ba7k1f). Kills the drain reaching a started seat through the
-// nothing-to-send shortcut: the seat's step_started is in the tail, so each
-// pass sees it started, but the stamp never lands, and the pool default nudge
-// is chosen from the stamp. With no nudge configured there is then nothing to
-// send, and the engine would escalate on the spot. Execution evidence vetoes
-// that escalation like any other: the seat is held, never drained.
+// (ga-ba7k1f). Kills the drain reaching a started seat whose stamp never
+// lands: the seat's step_started is in the tail, so each pass sees it
+// started, but the held-claim text is chosen from the stamp, so it is asked
+// with the unstarted claim line. Once those nudges are spent, execution
+// evidence vetoes the escalation like any other: the seat is held, never
+// drained.
 func TestExecutionBackstopNeverDrainsAStartedSeatWhoseStampDidNotPersist(t *testing.T) {
 	f := newExecutionBackstopFixture(t)
 	f.cfg.Agents[0].Nudge = ""
@@ -1519,10 +1724,329 @@ func TestExecutionBackstopNeverDrainsAStartedSeatWhoseStampDidNotPersist(t *test
 	if got := f.sessionMeta(t, executionClaimStartedKey); got != "" {
 		t.Fatalf("%s = %q, want the stamp never persisted", executionClaimStartedKey, got)
 	}
+	if got := f.nudgesDelivered(); len(got) != idleClaimNudgeMaxAttempts || got[0] != ladderClaimedNudge {
+		t.Fatalf("nudges %q, want the attempt cap %d of the claim line %q", got, idleClaimNudgeMaxAttempts, ladderClaimedNudge)
+	}
 	if len(f.drained) != 0 || f.stalledEvents() != 0 {
 		t.Fatalf("drains %v, step_stalled %d; want neither for a seat seen started", f.drained, f.stalledEvents())
 	}
 	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting+" ") {
 		t.Fatalf("hold breadcrumb = %q, want %s", got, executionHoldExecuting)
+	}
+}
+
+// holdUntil stamps held_until on the session bead the way `gc runtime
+// heartbeat` does: an RFC3339 deadline.
+func (f *executionBackstopFixture) holdUntil(t *testing.T, until time.Time) {
+	t.Helper()
+	f.setSessionMeta(t, map[string]string{"held_until": until.UTC().Format(time.RFC3339)})
+}
+
+// TestExecutionBackstopHonorsAHeartbeatHold: a seat that called `gc runtime
+// heartbeat` declared a long silent operation. Its pane is quiet for far longer
+// than the grace, yet the backstop neither marks it, nudges it, nor drains it
+// while the hold stands, and the breadcrumb names the heartbeat as the gate.
+func TestExecutionBackstopHonorsAHeartbeatHold(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.holdUntil(t, f.now.Add(2*time.Hour))
+
+	f.tickStale(t)
+
+	if got := f.nudgeCount(); got != 0 {
+		t.Fatalf("nudges to a seat under a heartbeat hold = %d, want 0; stdout=%s", got, f.stdout.String())
+	}
+	if len(f.drained) != 0 {
+		t.Fatalf("drain requests for a seat under a heartbeat hold = %v, want none", f.drained)
+	}
+	for _, e := range f.rec.Events {
+		if e.Type == events.ExecutionStepStalled {
+			t.Fatalf("execution.step_stalled emitted for a seat under a heartbeat hold: %+v", e)
+		}
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeWorkKey); got != "" {
+		t.Fatalf("persisted work marker = %q, want no pacing write under a heartbeat hold", got)
+	}
+	if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldHeartbeat+" ") {
+		t.Fatalf("hold breadcrumb = %q, want %s", got, executionHoldHeartbeat)
+	}
+}
+
+// TestExecutionBackstopIgnoresAHeartbeatThatIsNotInForce: an absent, empty or
+// expired held_until leaves the backstop exactly as it was: the attempts are
+// spent and the seat is drained once.
+func TestExecutionBackstopIgnoresAHeartbeatThatIsNotInForce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta func(f *executionBackstopFixture) map[string]string
+	}{
+		{"absent", func(*executionBackstopFixture) map[string]string { return nil }},
+		{"empty", func(*executionBackstopFixture) map[string]string { return map[string]string{"held_until": ""} }},
+		{"expired", func(f *executionBackstopFixture) map[string]string {
+			return map[string]string{"held_until": f.now.Add(-time.Hour).UTC().Format(time.RFC3339)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExecutionBackstopFixture(t)
+			if meta := tc.meta(f); meta != nil {
+				f.setSessionMeta(t, meta)
+			}
+
+			f.tickStale(t)
+
+			if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+				t.Fatalf("delivered nudges = %d, want the attempt cap %d; stdout=%s", got, idleClaimNudgeMaxAttempts, f.stdout.String())
+			}
+			if len(f.drained) != 1 || f.drained[0] != f.sessName {
+				t.Fatalf("drain requests = %v, want exactly one for %s", f.drained, f.sessName)
+			}
+			if got := f.sessionMeta(t, executionClaimHoldKey); strings.HasPrefix(got, executionHoldHeartbeat) {
+				t.Fatalf("hold breadcrumb = %q, want no heartbeat hold", got)
+			}
+		})
+	}
+}
+
+// holdThenLapse drives a seat that was nudged once through three ticks held by
+// hold, each a full backoff apart (so a nudge is due on every one), then
+// releases the hold and ticks once more. A hold skips the tick; it must not
+// erase the pacing state, so the first tick after the release delivers the
+// second nudge at once rather than re-observing the claim and restarting the
+// grace window.
+func holdThenLapse(t *testing.T, f *executionBackstopFixture, hold, release func()) {
+	t.Helper()
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t) // first sighting
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t) // first nudge
+	if got := f.nudgeCount(); got != 1 {
+		t.Fatalf("nudges before the hold = %d, want 1; stdout=%s", got, f.stdout.String())
+	}
+	wantAt := f.sessionMeta(t, executionClaimNudgeAtKey)
+
+	hold()
+	for i := 0; i < 3; i++ {
+		f.now = f.now.Add(idleClaimNudgeBackoff)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+		if got := f.nudgeCount(); got != 1 {
+			t.Fatalf("nudges on held tick %d = %d, want still 1; stdout=%s", i+1, got, f.stdout.String())
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeWorkKey); got != f.work.ID {
+			t.Fatalf("work marker on held tick %d = %q, want %q kept", i+1, got, f.work.ID)
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "1" {
+			t.Fatalf("attempt count on held tick %d = %q, want 1 kept", i+1, got)
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeAtKey); got != wantAt {
+			t.Fatalf("nudge time on held tick %d = %q, want %q kept", i+1, got, wantAt)
+		}
+	}
+
+	release()
+	f.now = f.now.Add(idleClaimNudgeBackoff)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if got := f.nudgeCount(); got != 2 {
+		t.Fatalf("nudges on the first tick after the hold = %d, want 2 (pacing resumed, not restarted); stdout=%s", got, f.stdout.String())
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "2" {
+		t.Fatalf("attempt count after the hold = %q, want 2", got)
+	}
+}
+
+// TestExecutionBackstopHeartbeatHoldKeepsThePacingState: a heartbeat that
+// lapses with the seat still quiet resumes the escalation where it left off.
+func TestExecutionBackstopHeartbeatHoldKeepsThePacingState(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	var until time.Time
+	holdThenLapse(t, f,
+		func() {
+			until = f.now.Add(idleClaimNudgeBackoff*3 + time.Minute)
+			f.holdUntil(t, until)
+		},
+		func() { f.now = until },
+	)
+}
+
+// TestExecutionBackstopMultiClaimHoldKeepsThePacingState is the same property
+// for the multi-claim hold: a transient second claim must not reset a window
+// already running.
+func TestExecutionBackstopMultiClaimHoldKeepsThePacingState(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	second, err := f.store.Create(beads.Bead{Title: "second claimed step", Type: "task"})
+	if err != nil {
+		t.Fatalf("seeding the second work bead: %v", err)
+	}
+	holdThenLapse(t, f,
+		func() {
+			inProgress := "in_progress"
+			if err := f.store.Update(second.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &f.sessName}); err != nil {
+				t.Fatalf("claiming the second work bead: %v", err)
+			}
+		},
+		func() {
+			closed := "closed"
+			if err := f.store.Update(second.ID, beads.UpdateOpts{Status: &closed}); err != nil {
+				t.Fatalf("closing the second work bead: %v", err)
+			}
+		},
+	)
+}
+
+// TestExecutionBackstopTheLastNudgeGetsItsFullBackoff (ga-uns4sw): every
+// earlier nudge gets idleClaimNudgeBackoff to be answered before the next
+// step, and so does the last. A pass inside its backoff latches nothing,
+// reports nothing, drains nothing and nudges no more: a seat answering it by
+// running its claim hook gets the time to do so.
+func TestExecutionBackstopTheLastNudgeGetsItsFullBackoff(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	driveToLastNudge(t, f)
+	lastNudge := f.now
+
+	for _, after := range []time.Duration{10 * time.Second, idleClaimNudgeBackoff - time.Second} {
+		f.now = lastNudge.Add(after)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+		if len(f.drained) != 0 {
+			t.Fatalf("drain requests %s after the last nudge (inside its %s backoff) = %v, want none; stdout=%s",
+				after, idleClaimNudgeBackoff, f.drained, f.stdout.String())
+		}
+		if got := f.stalledEvents(); got != 0 {
+			t.Fatalf("execution.step_stalled events %s after the last nudge = %d, want 0", after, got)
+		}
+		if got := f.sessionMeta(t, executionClaimNudgeStalledKey); got != "" {
+			t.Fatalf("stalled latch %s after the last nudge = %q, want none", after, got)
+		}
+		if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+			t.Fatalf("delivered nudges %s after the last nudge = %d, want still %d", after, got, idleClaimNudgeMaxAttempts)
+		}
+	}
+}
+
+// TestExecutionBackstopEscalatesOnceTheLastBackoffHasPassed (ga-uns4sw): the
+// last nudge's backoff is the whole answer window, not a grace on top of it.
+// The first pass at or after it records exactly one latch, one
+// execution.step_stalled event and one drain request, and later passes inside
+// executionStalledLatchRetryAfter add none.
+func TestExecutionBackstopEscalatesOnceTheLastBackoffHasPassed(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	driveToLastNudge(t, f)
+	lastNudge := f.now
+
+	f.now = lastNudge.Add(idleClaimNudgeBackoff - time.Second)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if len(f.drained) != 0 || f.stalledEvents() != 0 {
+		t.Fatalf("one second before the last backoff ends: drains %v, events %d; want neither yet", f.drained, f.stalledEvents())
+	}
+
+	f.now = lastNudge.Add(idleClaimNudgeBackoff)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if len(f.drained) != 1 || f.drained[0] != f.sessName {
+		t.Fatalf("drain requests once the last backoff passed = %v, want exactly one for %s; stdout=%s", f.drained, f.sessName, f.stdout.String())
+	}
+	if got := f.stalledEvents(); got != 1 {
+		t.Fatalf("execution.step_stalled events once the last backoff passed = %d, want 1", got)
+	}
+	latchedAt := f.sessionMeta(t, executionClaimNudgeStalledKey)
+	if latchedAt != f.now.UTC().Format(time.RFC3339) {
+		t.Fatalf("stalled latch = %q, want the escalating pass %s", latchedAt, f.now.UTC().Format(time.RFC3339))
+	}
+
+	escalatedAt := f.now
+	for _, after := range []time.Duration{time.Second, idleClaimNudgeBackoff, executionStalledLatchRetryAfter - time.Second} {
+		f.now = escalatedAt.Add(after)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+	}
+	if len(f.drained) != 1 || f.stalledEvents() != 1 {
+		t.Fatalf("inside the latch window: drains %v, events %d; want still one of each", f.drained, f.stalledEvents())
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeStalledKey); got != latchedAt {
+		t.Fatalf("stalled latch inside its window = %q, want unchanged %q", got, latchedAt)
+	}
+	if got := f.nudgeCount(); got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("delivered nudges = %d, want still %d", got, idleClaimNudgeMaxAttempts)
+	}
+}
+
+// TestExecutionBackstopANewClaimStartsWithoutTheOldLatch (ga-uns4sw): a seat
+// that escalated claim A and then, in the same incarnation, holds only claim
+// B opens B's window without A's latch. B gets its own grace, nudges and last
+// backoff, then its own escalation, though A's latch is still inside
+// executionStalledLatchRetryAfter.
+func TestExecutionBackstopANewClaimStartsWithoutTheOldLatch(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.setInstanceToken(t, "incarnation-1")
+	driveToEscalation(t, f)
+	latchedA := f.now
+
+	closed := "closed"
+	if err := f.store.Update(f.work.ID, beads.UpdateOpts{Status: &closed}); err != nil {
+		t.Fatalf("closing claim A: %v", err)
+	}
+	claimB, err := f.store.Create(beads.Bead{
+		Title: "claimed step B",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey:  "root-1",
+			beadmeta.StepIDMetadataKey:      "step-2",
+			beadmeta.SessionIDMetadataKey:   f.session.ID,
+			beadmeta.SessionNameMetadataKey: f.sessName,
+		},
+	})
+	if err != nil {
+		t.Fatalf("seeding claim B: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := f.store.Update(claimB.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &f.sessName}); err != nil {
+		t.Fatalf("claiming B: %v", err)
+	}
+
+	// One pass sees the same incarnation holding only B: a fresh window.
+	f.now = f.now.Add(time.Minute)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if got := f.sessionMeta(t, executionClaimNudgeWorkKey); got != claimB.ID {
+		t.Fatalf("marker work after B's first pass = %q, want %q", got, claimB.ID)
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeCountKey); got != "0" {
+		t.Fatalf("marker count after B's first pass = %q, want 0", got)
+	}
+	for _, key := range []string{executionClaimNudgeStalledKey, executionClaimNudgeStalledTokenKey} {
+		if got := f.sessionMeta(t, key); got != "" {
+			t.Fatalf("%s after the fresh window = %q, want A's latch cleared", key, got)
+		}
+	}
+
+	// B, quiet and unstarted, spends its own budget and then escalates.
+	nudgesBefore := f.nudgeCount()
+	for i := 0; i < idleClaimNudgeMaxAttempts; i++ {
+		f.now = f.now.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+		f.idleFor(t, 10*time.Minute)
+		f.tick(t)
+		if len(f.drained) != 1 {
+			t.Fatalf("drain requests during B's nudge %d = %v, want only A's", i+1, f.drained)
+		}
+	}
+	if got := f.nudgeCount() - nudgesBefore; got != idleClaimNudgeMaxAttempts {
+		t.Fatalf("nudges delivered for B = %d, want its own %d", got, idleClaimNudgeMaxAttempts)
+	}
+	f.now = f.now.Add(idleClaimNudgeBackoff)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if !f.now.Before(latchedA.Add(executionStalledLatchRetryAfter)) {
+		t.Fatalf("B escalated at %s, not inside A's latch window ending %s", f.now, latchedA.Add(executionStalledLatchRetryAfter))
+	}
+	if len(f.drained) != 2 {
+		t.Fatalf("drain requests once B's budget is spent = %v, want a second escalation; stdout=%s", f.drained, f.stdout.String())
+	}
+	if got := f.stalledEvents(); got != 2 {
+		t.Fatalf("execution.step_stalled events = %d, want one per escalated claim", got)
+	}
+	if got := f.sessionMeta(t, executionClaimNudgeStalledTokenKey); got != "incarnation-1" {
+		t.Fatalf("latch token after B's escalation = %q, want incarnation-1", got)
 	}
 }

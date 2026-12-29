@@ -62,10 +62,39 @@ var defaultWorkDirExportExcludes = []string{
 	".gc/emergency/**",
 	".gc/storage-served-binding.json",
 	".gc/storage-infra-cleared.json",
+	// S5-A: storage attestations, the reconciler's v2 fallback record, and a
+	// remote stage's record (written by the staging gc init, never shipped).
+	".gc/storage-attestations.log",
+	".gc/reconciler-v2-fallback.json",
+	".gc/remote-stage.toml",
+	// S5-B: the maintenance window's record of a provider it started.
+	".gc/storage-window.json",
+	// S5-E: storage snapshots (binding copies, JSONL, manifests); a copy of
+	// a city's stores is not part of its work dir.
+	".gc/snapshots/**",
+	// S5-G: the reverse migration's journal, and the guided split's (S5-H),
+	// which the reverse reads.
+	".gc/storage-reverse.json",
+	".gc/storage-split.journal.json",
+	// The city restore's journal (gc storage snapshot restore --city), and
+	// what it keeps aside as *.pre-restore-<ts>: the stores, the managed
+	// Dolt's data directory, the storage records and the binding root it
+	// replaced.
+	".gc/storage-city-restore.json",
+	".gc/*.pre-restore-*/**",
+	"**/.gc/beads.json.pre-restore-*",
+	"**/.beads/dolt.pre-restore-*/**",
 	".gc/scope-ownership.json",
+	".gc/dolt-database-id",
+	// The city's identity in its stores' presence records: a work dir copied
+	// to another box must not bring this city's id along, or two live cities
+	// would share one identity there.
+	".gc/city-id",
 	// gc bd's trust state for this host's bd binaries: the verdict cache,
-	// its lock, the walks' scratch dirs, and the operator's vouches.
+	// its lock, the walks' scratch dirs, and the operator's vouches and
+	// overrides.
 	".gc/bd-inventory-vouch.json",
+	".gc/bd-inventory-override.json",
 	".gc/cache/bd-inventory.json",
 	".gc/cache/bd-inventory.json.lock",
 	".gc/cache/tmp/**",

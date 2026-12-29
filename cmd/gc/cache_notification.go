@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/citypresence"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/opjournal"
 )
@@ -51,10 +53,15 @@ func isCacheActor(actor string) bool {
 // (class_store_emit_oprows.go). Every other
 // journal row, the runtime row and DES-BX's event-fact and projector rows
 // included, records nothing.
+//
+// City presence records record nothing either (isCityPresenceRow).
 func cacheChangeRecorder(recorder events.Recorder) func(source beads.ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage) {
 	dedup := newBeadUpdateDedup(beadUpdateDedupCap)
 	return func(source beads.ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage) {
 		if recorder == nil {
+			return
+		}
+		if isCityPresenceRow(payload) {
 			return
 		}
 		if derived, journal := journalRowEvent(eventType, payload); journal {
@@ -81,6 +88,27 @@ func cacheChangeRecorder(recorder events.Recorder) func(source beads.ChangeSourc
 			Payload:          payload,
 		})
 	}
+}
+
+// cityPresenceMarker is how a city presence record's notification payload
+// spells its record's metadata key; a payload without it is not one, which
+// spares every other bead's notification a decode. The key, not the label:
+// a cache scan that skips labels still carries the metadata.
+var cityPresenceMarker = []byte(`"` + beadmeta.CityPresenceMetadataKey + `"`)
+
+// isCityPresenceRow reports whether a cache notification is a city presence
+// record's (internal/citypresence): its type and its record key. Such a row
+// records no bead.* event: a running city rewrites it every refresh, in each
+// of its stores, and another city's refresh of its own row in a shared store
+// reaches the cache as a scan. Recorded, each would wake every
+// event-triggered order and reset the control dispatcher's deep-idle backoff,
+// in every city, for a row nothing acts on.
+func isCityPresenceRow(payload json.RawMessage) bool {
+	if !bytes.Contains(payload, cityPresenceMarker) {
+		return false
+	}
+	b, ok := beads.DecodeBeadEventPayload(payload)
+	return ok && b.Type == citypresence.BeadType && b.Metadata[beadmeta.CityPresenceMetadataKey] != ""
 }
 
 // journalTypeMarker is how a journal row's notification payload spells its

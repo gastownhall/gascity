@@ -3,17 +3,17 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/extmsg"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // wispStepInjectionContent resolves the agent's current in-progress formula
@@ -53,8 +53,7 @@ func wispStepInjectionContentInProcess(effective string) string {
 	if store == nil {
 		return ""
 	}
-	routeCfg, _ := loadCityConfigWithoutBuiltinPackRefresh(effective, io.Discard)
-	b, err := resolveActiveWispStep(store, cliGraphStore(store, routeCfg, effective).Store, assignees)
+	b, err := resolveActiveWispStep(store, cliStores(effective, store), assignees)
 	if err != nil || b == nil {
 		return ""
 	}
@@ -105,10 +104,11 @@ func wispStepAssignees() []string {
 // resolveActiveWispStep returns the agent's current formula step bead.
 //
 // Resolution order:
-//  1. Find the agent's in-progress molecule bead (type=molecule or type=wisp).
+//  1. Find the agent's in-progress molecule bead (type=molecule).
 //  2. Find that molecule's in-progress type=step child — the current step.
 //  3. If no in-progress step child exists, fall back to the entry step: the
-//     first open type=step child (deterministic formula start position).
+//     first open type=step child, in created order, whose ready-blocking
+//     dependencies are all satisfied (the step bd mol current calls ready).
 //  4. If no molecule bead is assigned to the agent, follow the molecule_id
 //     bridge: an attached (v1) formula routes only the source work bead and
 //     stamps its molecule_id with the (unrouted, unassigned) root, so resolve
@@ -118,8 +118,10 @@ func wispStepAssignees() []string {
 //     it; (b) the source bead is still open+unassigned but carries
 //     gc.routed_to for one of the agent's identities — the state that exists
 //     at the exact wake (gc prime / nudge) the bridge is meant to serve,
-//     before any claim has happened. Trying (a) first prefers an
-//     already-claimed molecule over a merely-routed one when both exist.
+//     before any claim has happened. (b) is tried only when the agent has
+//     claimed nothing at all, and only for a source bead a claim could take
+//     now: claimed work, molecule or not, is the agent's assignment, and a
+//     routed bead bd ready would not offer is not (ga-qi3glw4).
 //  5. If no molecule_id bridge exists either, fall back to any in-progress bead
 //     with a non-empty Description (legacy behavior for agents not running a
 //     formula).
@@ -130,15 +132,46 @@ func wispStepAssignees() []string {
 // Both stores, because the resolution spans two classes: roots and type=step
 // children are ClassGraph, the assignee-owned beads it starts from are work.
 // Ambiguities are logged to the process log, which is the hook's stderr.
-func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string) (*beads.Bead, error) {
+//
+// stores is the one-shot epoch over workStore (cliStores): its graph handle is
+// the graph store, and the molecule readers are its Molecule{Active} plan:
+// the graph store, then workStore when it is another store.
+func resolveActiveWispStep(workStore beads.Store, stores storeref.Stores, assignees []string) (*beads.Bead, error) {
 	if workStore == nil || len(assignees) == 0 {
 		return nil, nil
 	}
-	if graphStore == nil {
-		graphStore = workStore
+	plan, err := stores.Plan(storeref.Molecule{Kind: storeref.MoleculeActive, Scope: storeref.WorkRef, Near: workStore, NearRef: stepWorkStoreRef})
+	if err != nil {
+		return nil, fmt.Errorf("planning the step reminder's molecule readers: %w", err)
 	}
-	r := stepResolution{work: workStore, graph: graphStore, logf: log.Printf}
-	return r.activeStep(sameStoreHandle(workStore, graphStore), assignees)
+	// The graph reader is the plan's graph leg, strict: the graph store, or
+	// workStore when the epoch has none (the plan drops a missing leg).
+	r := stepResolution{work: workStore, logf: log.Printf}
+	storeref.EachTypedLeg(plan, func(leg storeref.TypedLeg) { r.molecules = append(r.molecules, stepMoleculeLegOf(leg, false)) })
+	r.graph = r.molecules[0].strict
+	return r.activeStep(len(plan.Legs) == 1, assignees)
+}
+
+// stepWorkStoreRef names the reminder's work store in its molecule plan.
+const stepWorkStoreRef = storeref.StoreRef("the step reminder's work store")
+
+// stepMoleculeLeg is one molecule reader of the step resolution: list reads
+// the in-progress molecule listing through the plan's federated leg (graph
+// roots in the graph store, v1 poured molecules on the work ledger), and
+// strict every other read of that store (a root by id, its step children),
+// which today's readers make unmarked and the gate polices (F6).
+type stepMoleculeLeg struct {
+	list   activeStepReader
+	strict activeStepReader
+}
+
+// stepMoleculeLegOf is a plan leg as a molecule reader, read live (past any
+// cache) when live is set: the controller's, over its request-bound clones.
+func stepMoleculeLegOf(leg storeref.TypedLeg, live bool) stepMoleculeLeg {
+	if live {
+		return stepMoleculeLeg{list: beads.LiveFor(leg.Reader), strict: beads.LiveFor(leg.Strict)}
+	}
+	return stepMoleculeLeg{list: leg.Reader, strict: leg.Strict}
 }
 
 // activeStepReader is the read surface the step resolution needs from a store.
@@ -147,6 +180,7 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 type activeStepReader interface {
 	Get(id string) (beads.Bead, error)
 	List(query beads.ListQuery) ([]beads.Bead, error)
+	DepList(id, direction string) ([]beads.Dep, error)
 }
 
 // stepResolution is one step resolution: the work store the identities' beads
@@ -159,17 +193,18 @@ type stepResolution struct {
 	// molecules are the readers a molecule root and its steps are looked up
 	// in, in order: the graph store, then — when the two are distinct stores —
 	// the work store, because a v1 POURED molecule is work class and lives on
-	// the work ledger. activeStep sets it; nil means the graph store alone.
-	molecules []activeStepReader
+	// the work ledger (the Molecule{Active} plan's legs). nil means the graph
+	// store alone.
+	molecules []stepMoleculeLeg
 }
 
 // moleculeReaders returns the readers a molecule root and its steps may live
 // in (see stepResolution.molecules).
-func (r stepResolution) moleculeReaders() []activeStepReader {
+func (r stepResolution) moleculeReaders() []stepMoleculeLeg {
 	if len(r.molecules) > 0 {
 		return r.molecules
 	}
-	return []activeStepReader{r.graph}
+	return []stepMoleculeLeg{{list: r.graph, strict: r.graph}}
 }
 
 // activeStep is resolveActiveWispStep over r. oneStore says whether the work
@@ -177,10 +212,6 @@ func (r stepResolution) moleculeReaders() []activeStepReader {
 // in-progress question; it is decided by the caller, which holds the stores
 // themselves rather than readers over them.
 func (r stepResolution) activeStep(oneStore bool, assignees []string) (*beads.Bead, error) {
-	r.molecules = []activeStepReader{r.graph}
-	if !oneStore && r.work != nil {
-		r.molecules = append(r.molecules, r.work)
-	}
 	// One store holding both classes answers every "what is in progress for
 	// these identities" question below from one listing; split classes ask
 	// each store their own.
@@ -211,7 +242,7 @@ func (r stepResolution) activeStep(oneStore bool, assignees []string) (*beads.Be
 		var rootReader activeStepReader
 		if claimed != nil {
 			root, rootReader = r.firstMoleculeRootIn(claimed.newest(claimedBridgeSample))
-			if root == nil {
+			if root == nil && len(claimed.rows) == 0 {
 				root, rootReader = r.rootViaRoutedBridgeIn(assignees)
 			}
 		} else {
@@ -265,8 +296,10 @@ const (
 )
 
 // activeMoleculeTypes are the root types searched for an active molecule, in
-// preference order.
-var activeMoleculeTypes = []string{"molecule", "wisp"}
+// preference order. Every entry must be in beads.RequiredCustomTypes: a store
+// that validates types (bd) refuses a typed listing of one that is not
+// registered, and gc writes no roots of a type outside that list.
+var activeMoleculeTypes = []string{"molecule"}
 
 // claimedWork is every in-progress bead assigned to the hook's identities,
 // newest created first: the one listing the step reminder's in-progress
@@ -316,15 +349,6 @@ func (c *claimedWork) activeMolecule(logf func(format string, args ...any)) *bea
 	return nil
 }
 
-// sameStoreHandle reports whether a and b are the same store handle.
-func sameStoreHandle(a, b beads.Store) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	ta := reflect.TypeOf(a)
-	return ta == reflect.TypeOf(b) && ta.Kind() == reflect.Pointer && a == b
-}
-
 // activeMolecule returns the agent's in-progress molecule bead.
 // When multiple molecules are found, the most recently updated of the five
 // newest is returned and the ambiguity is logged. The sample is cut in created
@@ -339,24 +363,22 @@ func (r stepResolution) activeMolecule(assignees []string) (*beads.Bead, error) 
 // the reader that holds the molecule it picked. The sample per type is the
 // newest activeMoleculeSample roots across the readers.
 func (r stepResolution) activeMoleculeIn(assignees []string) (*beads.Bead, activeStepReader, error) {
-	readers := r.moleculeReaders()
+	legs := r.moleculeReaders()
 	for _, molType := range activeMoleculeTypes {
 		var sample []beads.Bead
 		owner := map[string]activeStepReader{}
-		for _, reader := range readers {
-			// One leg of the molecule union (S3a): graph roots in the graph
-			// store, v1 poured molecules (work class) on the work legs.
-			var results []beads.Bead
-			err := beads.FederatedRead(func() (err error) {
-				results, err = reader.List(beads.ListQuery{
-					Status:    "in_progress",
-					Type:      molType,
-					Assignees: assignees,
-					TierMode:  beads.TierBoth,
-					Limit:     activeMoleculeSample,
-					Sort:      beads.SortCreatedDesc,
-				})
-				return err
+		for _, leg := range legs {
+			// One leg of the molecule union (Molecule{Active}): graph roots in
+			// the graph store, v1 poured molecules (work class) on the work
+			// leg. The listing reads through the leg; the owner the reads that
+			// follow take is its strict reader.
+			results, err := leg.list.List(beads.ListQuery{
+				Status:    "in_progress",
+				Type:      molType,
+				Assignees: assignees,
+				TierMode:  beads.TierBoth,
+				Limit:     activeMoleculeSample,
+				Sort:      beads.SortCreatedDesc,
 			})
 			if err != nil {
 				return nil, nil, fmt.Errorf("listing in-progress %s beads: %w", molType, err)
@@ -365,11 +387,11 @@ func (r stepResolution) activeMoleculeIn(assignees []string) (*beads.Bead, activ
 				if _, dup := owner[b.ID]; dup {
 					continue
 				}
-				owner[b.ID] = reader
+				owner[b.ID] = leg.strict
 				sample = append(sample, b)
 			}
 		}
-		if len(readers) > 1 {
+		if len(legs) > 1 {
 			sort.SliceStable(sample, func(i, j int) bool { return sample[i].CreatedAt.After(sample[j].CreatedAt) })
 			if len(sample) > activeMoleculeSample {
 				sample = sample[:activeMoleculeSample]
@@ -412,7 +434,8 @@ func mostRecentlyUpdatedMolecule(results []beads.Bead, molType string, logf func
 // This bridges from the source bead to its root via the molecule_id metadata
 // key, trying the claimed (in_progress+assigned) source state first and
 // falling back to the pre-claim (open, gc.routed_to) state — see
-// resolveActiveWispStep's doc comment, step 4.
+// resolveActiveWispStep's doc comment, step 4. The routed state is tried only
+// when the agent has claimed nothing at all.
 //
 // Returns nil on any error or when no bridge bead is found — callers treat nil
 // as "no bridge available" and fall through to the legacy path.
@@ -436,10 +459,14 @@ func (r stepResolution) rootViaBridgeIn(assignees []string) (*beads.Bead, active
 		Limit:     claimedBridgeSample,
 		Sort:      beads.SortCreatedDesc,
 	})
-	if err == nil {
-		if root, reader := r.firstMoleculeRootIn(results); root != nil {
-			return root, reader
-		}
+	if err != nil {
+		return nil, nil
+	}
+	if root, reader := r.firstMoleculeRootIn(results); root != nil {
+		return root, reader
+	}
+	if len(results) > 0 {
+		return nil, nil
 	}
 	return r.rootViaRoutedBridgeIn(assignees)
 }
@@ -452,6 +479,11 @@ func (r stepResolution) rootViaBridgeIn(assignees []string) (*beads.Bead, active
 // query can select on --unassigned — this is the bridge source's state at the
 // exact wake (gc prime / nudge) that is supposed to carry the agent into the
 // molecule, before any claim has happened.
+//
+// Only a source bead a claim could take now bridges (claimableBridgeSources).
+// The work query hands out no other routed bead, so a routed bead still
+// waiting on a dependency is not the agent's assignment, and no step of its
+// molecule is either.
 //
 // ListQuery.Metadata is single-valued, so each identity is its own listing, and
 // on a native store each is a scan of the open beads (about 0.37 s on
@@ -494,11 +526,33 @@ func (r stepResolution) rootViaRoutedBridgeIn(assignees []string) (*beads.Bead, 
 		if candidates.err != nil {
 			continue
 		}
-		if root, reader := r.firstMoleculeRootIn(candidates.rows); root != nil {
+		if root, reader := r.firstMoleculeRootIn(r.claimableBridgeSources(candidates.rows)); root != nil {
 			return root, reader
 		}
 	}
 	return nil, nil
+}
+
+// claimableBridgeSources returns, in order, the open routed candidates that
+// carry a molecule_id and that a claim could take now: unassigned, not deferred
+// (including gc.budget_deferred_until, hookCandidateBudgetDeferred), not on a
+// dispatch hold (beadmeta.HasDispatchHold, the hook's isHeldHookCandidate), and
+// with every ready-blocking dependency satisfied. Readiness is read only for
+// the candidates that would bridge, from the work store they live in.
+func (r stepResolution) claimableBridgeSources(candidates []beads.Bead) []beads.Bead {
+	now := time.Now()
+	var sources []beads.Bead
+	for _, c := range candidates {
+		if strings.TrimSpace(c.Metadata[beadmeta.MoleculeIDMetadataKey]) == "" ||
+			strings.TrimSpace(c.Assignee) != "" ||
+			beads.IsDeferred(c, now) ||
+			hookCandidateBudgetDeferred(c, now) ||
+			beadmeta.HasDispatchHold(c.Labels) {
+			continue
+		}
+		sources = append(sources, c)
+	}
+	return r.unblockedBeads(r.work, sources, 0)
 }
 
 // firstMoleculeRootIn returns the molecule root reachable via molecule_id from
@@ -512,10 +566,10 @@ func (r stepResolution) firstMoleculeRootIn(candidates []beads.Bead) (*beads.Bea
 			continue
 		}
 		var lastErr error
-		for _, reader := range r.moleculeReaders() {
-			root, err := reader.Get(rootID)
+		for _, leg := range r.moleculeReaders() {
+			root, err := leg.strict.Get(rootID)
 			if err == nil {
-				return &root, reader
+				return &root, leg.strict
 			}
 			lastErr = err
 			if !errors.Is(err, beads.ErrNotFound) {
@@ -563,10 +617,15 @@ func (r stepResolution) inProgressStepChildIn(reader activeStepReader, moleculeI
 	return &best, nil
 }
 
-// entryStepChildIn returns the first open type=step child of moleculeID, read
-// from reader, the store that holds the molecule. This is the deterministic
+// entryStepChildIn returns the entry step of moleculeID, read from reader, the
+// store that holds the molecule: the first open type=step child, in created
+// order, whose ready-blocking dependencies are all satisfied. This is the
 // fallback when no step is in-progress: the formula's entry position — where
-// execution should (re)start.
+// execution should (re)start, and the step bd mol current calls ready. Created
+// order alone does not find it: a molecule's steps are created together,
+// created_at is stored to the second, and a tie breaks by id, so the first open
+// step in created order can be one still waiting on an earlier step
+// (ga-qi3glw4). Returns nil when every open step is blocked.
 func (r stepResolution) entryStepChildIn(reader activeStepReader, moleculeID string) (*beads.Bead, error) {
 	if reader == nil {
 		reader = r.graph
@@ -576,17 +635,117 @@ func (r stepResolution) entryStepChildIn(reader activeStepReader, moleculeID str
 		Type:     "step",
 		ParentID: moleculeID,
 		TierMode: beads.TierBoth,
-		Limit:    1,
 		Sort:     beads.SortCreatedAsc,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("resolving entry step for molecule %s: %w", moleculeID, err)
 	}
-	if len(results) == 0 {
+	ready := r.unblockedBeads(reader, results, 1)
+	if len(ready) == 0 {
 		return nil, nil
 	}
-	b := results[0]
-	return &b, nil
+	return &ready[0], nil
+}
+
+// unblockedBeads returns, in order, the open candidates whose ready-blocking
+// dependencies are all satisfied (beads.DependencySatisfied) — the dependency
+// half of bd ready's readiness — stopping after limit of them when limit > 0.
+// A blocker that is itself a candidate is open, so it blocks without a read;
+// any other is read once from store, and only while a candidate still needs its
+// verdict. A read that fails counts as unsatisfied: the reminder is advisory,
+// and naming work the agent cannot start as its assignment is what this check
+// prevents.
+func (r stepResolution) unblockedBeads(store activeStepReader, candidates []beads.Bead, limit int) []beads.Bead {
+	if len(candidates) == 0 {
+		return nil
+	}
+	ids := make([]string, len(candidates))
+	satisfied := make(map[string]bool, len(candidates))
+	for i, c := range candidates {
+		ids[i] = c.ID
+		satisfied[c.ID] = false
+	}
+	edges, err := downEdges(store, ids)
+	if err != nil {
+		r.logf("wisp step inject: reading the dependencies of %s: %v", strings.Join(ids, ", "), err)
+		return nil
+	}
+	var out []beads.Bead
+	for _, c := range candidates {
+		if !blockersSatisfied(store, edges[c.ID], satisfied) {
+			continue
+		}
+		out = append(out, c)
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	return out
+}
+
+// blockersSatisfied reports whether every ready-blocking edge in deps points at
+// a bead that satisfies it. satisfied holds the verdicts known so far; a
+// blocker it does not hold yet is read, and its verdict recorded.
+func blockersSatisfied(store activeStepReader, deps []beads.Dep, satisfied map[string]bool) bool {
+	for _, dep := range deps {
+		if !beads.IsReadyBlockingDependencyType(dep.Type) {
+			continue
+		}
+		ok, known := satisfied[dep.DependsOnID]
+		if !known {
+			blocker, err := store.Get(dep.DependsOnID)
+			ok = err == nil && beads.DependencySatisfied(blocker.Status, beads.ReadinessWorkOutcome(blocker.Metadata))
+			satisfied[dep.DependsOnID] = ok
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// downEdges reads the DOWN edges of every id. It reads them in one batch
+// whenever the reader supports it, even for a single id: BdStore.DepList on one
+// id prints the depended-on beads' rows, a join that drops edges to dangling or
+// cross-store targets, while DepListBatch returns the raw edge records. An id
+// the batch answer leaves out is re-read on its own, because an absent anchor
+// is not proof of no edges: some stores omit an edge-free anchor, and bd
+// answers a batch it refuses with an empty map (sourceDepReader.prefetch).
+func downEdges(store activeStepReader, ids []string) (map[string][]beads.Dep, error) {
+	edges := make(map[string][]beads.Dep, len(ids))
+	if batch, ok := depBatchOf(store); ok && len(ids) > 0 {
+		got, err := batch.DepListBatch(ids)
+		if err != nil && !errors.Is(err, beads.ErrDepListBatchUnsupported) {
+			return nil, err
+		}
+		for id, deps := range got {
+			edges[id] = deps
+		}
+	}
+	for _, id := range ids {
+		if _, ok := edges[id]; ok {
+			continue
+		}
+		deps, err := store.DepList(id, "down")
+		if err != nil {
+			return nil, err
+		}
+		edges[id] = deps
+	}
+	return edges, nil
+}
+
+// depBatchOf is store's batched dependency read, when it has one. A live reader
+// carries the batch itself; a plan leg (beads.FederatedReader) hands it out
+// through beads.ReaderAs, which reads below the leg layer.
+func depBatchOf(store activeStepReader) (beads.DependencyBatchLister, bool) {
+	if batch, ok := store.(beads.DependencyBatchLister); ok {
+		return batch, true
+	}
+	if leg, ok := store.(beads.FederatedReader); ok {
+		return beads.ReaderAs[beads.DependencyBatchLister](leg)
+	}
+	return nil, false
 }
 
 // beadWithDescription returns the first in-progress bead assigned to any of

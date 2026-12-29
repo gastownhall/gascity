@@ -40,6 +40,15 @@ const (
 	// on this value, so the factory owns it and they read it.
 	BeadsGateProxiedProvider = "proxied_provider"
 
+	// BeadsGateForceFallback is the gate of the BdStore fallback
+	// GC_BEADS_FORCE_FALLBACK=1 forces. It and BeadsGateBdHooks are exported
+	// for a caller that must not take that lane (the storage migration) and
+	// names the gate in its refusal.
+	BeadsGateForceFallback = nativeForceFallbackGate
+	// BeadsGateBdHooks is the gate of the BdStore fallback executable bd hooks
+	// force: only the bd CLI runs them.
+	BeadsGateBdHooks = nativeHooksGate
+
 	storeNameBdStore         = BeadsStoreNameBdStore
 	storeNameFileStore       = BeadsStoreNameFileStore
 	storeNameExecStore       = BeadsStoreNameExecStore
@@ -286,7 +295,8 @@ type StoreOpenOptions struct {
 	// OpenProxiedStore opens the split store for a proxied-server scope:
 	// reads on a native handle over bd's proxy data port, mutations on the bd
 	// leaf. It is consulted ONLY when the persisted topology is
-	// proxied-server, GC_BEADS_PROXIED_NATIVE is on, and it is non-nil — so a
+	// proxied-server, GC_BEADS_PROXIED_NATIVE is on (or ForceProxiedNative),
+	// and it is non-nil — so a
 	// composition root that has not been taught about the lane, and every
 	// binary with the flag off, take exactly the path they take today.
 	//
@@ -299,6 +309,12 @@ type StoreOpenOptions struct {
 	// that names the generation it was looking at is a diagnostic and one that
 	// names only a verdict is a mystery.
 	OpenProxiedStore func(ctx context.Context, longLived bool) (Store, ProxiedOpenReport, error)
+
+	// ForceProxiedNative turns the proxied-native lane on for this open alone,
+	// as GC_BEADS_PROXIED_NATIVE does for the whole process. The storage
+	// migration's maintenance window sets it: it needs the lane that reads
+	// edge payloads, and nothing else in the process should change lanes.
+	ForceProxiedNative bool
 
 	// LongLived says whether the store this open produces will be held for the
 	// process lifetime (a controller or rig store) rather than used once and
@@ -581,7 +597,9 @@ func libraryExtensionBackend(scopeRoot string) (string, bool) {
 // its credentials itself. A failed open is returned rather than answered with
 // the bd front door, because nothing vetted that fallback for this scope and
 // the operator needs the backend's own reason. Executable bd hooks still route
-// to the bd front door exactly as they do for a Dolt scope.
+// to the bd front door exactly as they do for a Dolt scope. A transient
+// refusal of the open (a 503 from bd serve or a gateway in front of it) earns
+// at most one extra attempt first; see openLibraryExtensionNative.
 //
 // The open runs in a direct native open's env window, not the proxied lane's
 // hermetic one, and that is deliberate parity with the bd CLI door for the
@@ -591,6 +609,12 @@ func libraryExtensionBackend(scopeRoot string) (string, bool) {
 // BD_SMART_GATE) reach the library as they reach bd. A backend that cannot
 // record a journal the env or workspace enables fails the open rather than
 // return a handle whose writes would go unrecorded.
+//
+// The store it returns is marked as a library-extension store
+// (markLibraryExtensionStore): it offers no conditional (revision-fenced)
+// writes, so they resolve as not offered (auto degrades to the legacy write
+// path, require refuses), and it promises no atomic Tx until a batch apply has
+// succeeded on it.
 func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, provider, backend string) (StoreOpenResult, error) {
 	if scopeHasExecutableBdHooks(opts.ScopeRoot) {
 		diag := BeadsDiagnostic{
@@ -602,9 +626,15 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		return opts.openBdFallback(provider, diag)
 	}
-	native, err := opts.openNativeStore(ctx)
+	native, note, err := opts.openLibraryExtensionNative(ctx, backend)
 	if err != nil {
-		return StoreOpenResult{}, fmt.Errorf("opening beads backend %q for scope %s through the linked beads library: %w", backend, opts.ScopeRoot, err)
+		if note != "" {
+			note = " (" + note + ")"
+		}
+		return StoreOpenResult{}, fmt.Errorf("opening beads backend %q for scope %s through the linked beads library%s: %w", backend, opts.ScopeRoot, note, err)
+	}
+	if marker, ok := native.(libraryExtensionStoreMarker); ok {
+		marker.markLibraryExtensionStore()
 	}
 	return opts.stampedResult(StoreOpenResult{
 		Store: native,
@@ -613,6 +643,14 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 			NativeStoreEligible: true,
 		},
 	}, nil)
+}
+
+// libraryExtensionStoreMarker is implemented by a store that can be told it
+// was opened through the library-extension arm (NativeDoltStore): it then
+// offers no conditional writes and promises no atomic Tx until a batch apply
+// succeeds. See NativeDoltStore.markLibraryExtensionStore.
+type libraryExtensionStoreMarker interface {
+	markLibraryExtensionStore()
 }
 
 // openProxiedNative is the proxied-server arm.
@@ -630,7 +668,7 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 // topology (the caller's condition). Nothing else in this function can turn
 // the lane on.
 func (opts StoreOpenOptions) openProxiedNative(ctx context.Context, diag *BeadsDiagnostic) (bool, StoreOpenResult, error) {
-	if !proxiedNativeEnabled() || opts.OpenProxiedStore == nil {
+	if (!proxiedNativeEnabled() && !opts.ForceProxiedNative) || opts.OpenProxiedStore == nil {
 		return false, StoreOpenResult{}, nil
 	}
 	store, report, err := opts.OpenProxiedStore(ctx, opts.LongLived)

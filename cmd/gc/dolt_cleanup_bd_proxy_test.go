@@ -368,8 +368,8 @@ func TestClassifyDoltProcess_ProtectsVersionedBdDBProxyChild(t *testing.T) {
 // (B5b §8). It does not have to. The reaper classifies processes from argv
 // alone, and the shared root has exactly one sql-server, launched with
 // --config <city>/.beads/dolt/config.yaml — the city's root, where the live
-// proxy.pid is. Resolving each scope's provider root would add a mapping with
-// no process on the other end of it.
+// proxy.pid is. The rig's provider root, which follows its dolt_data_dir as bd
+// does, is that same root: one process for every scope on it.
 func TestClassifyDoltProcess_ProtectsSharedRootRigChild(t *testing.T) {
 	city := filepath.Join(t.TempDir(), "city")
 	configPath := writeBdProxyRoot(t, city, 4254)
@@ -381,7 +381,7 @@ func TestClassifyDoltProcess_ProtectsSharedRootRigChild(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(rig, ".beads"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	metadata := `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"app","dolt_data_dir":"../../.beads/dolt"}`
+	metadata := `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"app","dolt_data_dir":"../../../.beads/dolt"}`
 	if err := os.WriteFile(filepath.Join(rig, ".beads", "metadata.json"), []byte(metadata), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -390,8 +390,8 @@ func TestClassifyDoltProcess_ProtectsSharedRootRigChild(t *testing.T) {
 	}
 	if root, err := proxiedScopeProviderRoot(rig); err != nil {
 		t.Fatal(err)
-	} else if _, err := os.Stat(filepath.Join(root, "proxy.pid")); !os.IsNotExist(err) {
-		t.Fatalf("per-scope provider root %q unexpectedly has a proxy.pid", root)
+	} else if !samePath(root, filepath.Dir(configPath)) {
+		t.Fatalf("rig provider root = %q, want the city's root %q its dolt_data_dir names", root, filepath.Dir(configPath))
 	}
 
 	// bd runs one child for the shared root, and it names the city's config.
@@ -422,6 +422,149 @@ func TestBdOwnedProxyDoltConfigAcceptsEquivalentRootSpellings(t *testing.T) {
 		stubBdProxyProcesses(t, map[int][]string{4252: argv})
 		if _, ok := bdOwnedProxyDoltConfig(configPath); !ok {
 			t.Fatalf("bdOwnedProxyDoltConfig rejected argv %v", argv)
+		}
+	}
+}
+
+// TestClassifyDoltProcess_ProtectsBdOwnedProxyOnRuntimePort is the bd v1.3.3
+// (beads#7184) shape: when another process takes the Beads-chosen Dolt port
+// before dolt binds it, bd's proxy relaunches dolt on a free port from
+// <root>/proxy-child.runtime-config.yaml instead of config.yaml. That child is
+// still bd's, supervised by the same live proxy, so the reaper must protect it
+// exactly as it protects the config.yaml child, including under a test temp
+// root whose path is on the test-config-path allowlist.
+func TestClassifyDoltProcess_ProtectsBdOwnedProxyOnRuntimePort(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "city")
+	configPath := writeBdProxyRoot(t, scope, 4251)
+	runtimePath := filepath.Join(filepath.Dir(configPath), "proxy-child.runtime-config.yaml")
+	if err := os.WriteFile(runtimePath, []byte("listener:\n  host: 127.0.0.1\n  port: 40001\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubLiveBdProxy(t, 4251, configPath)
+	if !isTestConfigPath(runtimePath, "/home/u", os.TempDir()) {
+		t.Fatalf("fixture %q is not on the test-config-path allowlist; the test would pass vacuously", runtimePath)
+	}
+
+	p := DoltProcInfo{PID: 9051, Argv: []string{"dolt", "sql-server", "--config", runtimePath}}
+	got := classifyDoltProcess(p, nil, "/home/u", os.TempDir(), nil)
+
+	if got.Action != "protect" {
+		t.Fatalf("Action = %q, want protect for bd's port-moved dolt child; reason = %q", got.Action, got.Reason)
+	}
+	if !strings.Contains(got.Reason, "bd-owned proxied dolt server") || !strings.Contains(got.Reason, "4251") {
+		t.Errorf("Reason = %q, want the bd-ownership reason naming the live proxy pid", got.Reason)
+	}
+	if got.ConfigPath != runtimePath {
+		t.Errorf("ConfigPath = %q, want %q", got.ConfigPath, runtimePath)
+	}
+}
+
+// TestBdOwnedProxyDoltConfigRuntimeConfigNeedsTheSameProof: the runtime config
+// name earns no trust by itself. Without a live bd proxy for that root it is
+// not bd's, so the pre-existing verdicts stand.
+func TestBdOwnedProxyDoltConfigRuntimeConfigNeedsTheSameProof(t *testing.T) {
+	scope := t.TempDir()
+	configPath := writeBdProxyRoot(t, scope, 4252)
+	runtimePath := filepath.Join(filepath.Dir(configPath), "proxy-child.runtime-config.yaml")
+	stubNoBdProxyProcesses(t)
+	if _, ok := bdOwnedProxyDoltConfig(runtimePath); ok {
+		t.Fatal("a runtime config with a dead proxy.pid beside it claimed bd ownership")
+	}
+	stubLiveBdProxy(t, 4252, configPath)
+	if _, ok := bdOwnedProxyDoltConfig(filepath.Join(scope, "unrelated", "proxy-child.runtime-config.yaml")); ok {
+		t.Fatal("a runtime config with no proxy.pid sibling claimed bd ownership")
+	}
+	if _, ok := bdOwnedProxyDoltConfig(runtimePath); !ok {
+		t.Fatal("bdOwnedProxyDoltConfig rejected bd's runtime config beside a live proxy")
+	}
+}
+
+// writeBdProxyChildConfig writes one of the config files beads v1.4.0 launches
+// its Dolt child with (beads internal/storage/dbproxy/server/doltserver.go:
+// LaunchConfigFileName, RuntimeConfigFileName) beside the root's config.yaml,
+// and returns its path.
+func writeBdProxyChildConfig(t *testing.T, configPath, name string) string {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(configPath), name)
+	if err := os.WriteFile(path, []byte("listener:\n  host: 127.0.0.1\n  port: 32970\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestBdOwnedProxyDoltConfigAcceptsBd14ChildConfigs is R11: beads v1.4.0
+// launches its proxy's Dolt child with --config
+// <root>/proxy-child.launch-config.yaml, or proxy-child.runtime-config.yaml
+// after a port move, never <root>/config.yaml. A rule that knew only
+// config.yaml read that live child as an ordinary server, so the reaper could
+// kill it through the test allowlist or a deleted working directory.
+func TestBdOwnedProxyDoltConfigAcceptsBd14ChildConfigs(t *testing.T) {
+	for _, name := range []string{
+		"config.yaml",
+		"proxy-child.launch-config.yaml",
+		"proxy-child.runtime-config.yaml",
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := writeBdProxyRoot(t, t.TempDir(), 4260)
+			stubLiveBdProxy(t, 4260, configPath)
+			childConfig := writeBdProxyChildConfig(t, configPath, name)
+			pid, ok := bdOwnedProxyDoltConfig(childConfig)
+			if !ok || pid != 4260 {
+				t.Fatalf("bdOwnedProxyDoltConfig(%q) = %d, %v; want 4260, true", childConfig, pid, ok)
+			}
+		})
+	}
+}
+
+// TestBdOwnedProxyDoltConfigRejectsOtherNamesBesideALiveProxy pins that the
+// bd 1.4 names widen the rule by exactly two files: another yaml in a live
+// proxy root is still not proof of bd ownership.
+func TestBdOwnedProxyDoltConfigRejectsOtherNamesBesideALiveProxy(t *testing.T) {
+	configPath := writeBdProxyRoot(t, t.TempDir(), 4261)
+	stubLiveBdProxy(t, 4261, configPath)
+	for _, name := range []string{
+		"proxy-child.yaml",
+		"runtime-config.yaml",
+		"proxy-child.launch-config.yml",
+		"proxy-child.pid",
+		"dolt-config.yaml",
+	} {
+		t.Run(name, func(t *testing.T) {
+			other := writeBdProxyChildConfig(t, configPath, name)
+			if _, ok := bdOwnedProxyDoltConfig(other); ok {
+				t.Fatalf("bdOwnedProxyDoltConfig(%q) claimed bd ownership", other)
+			}
+		})
+	}
+}
+
+// TestClassifyDoltProcess_ProtectsBd14ProxyChild is R11 end to end: a live
+// beads v1.4.0 proxy's Dolt child, launched with the launch or runtime config,
+// is protected even where the reaper would otherwise reap — under a test temp
+// root, and with its working directory deleted.
+func TestClassifyDoltProcess_ProtectsBd14ProxyChild(t *testing.T) {
+	for _, name := range []string{"proxy-child.launch-config.yaml", "proxy-child.runtime-config.yaml"} {
+		for _, deletedCWD := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deleted-cwd=%v", name, deletedCWD), func(t *testing.T) {
+				scope := filepath.Join(t.TempDir(), "city")
+				configPath := writeBdProxyRoot(t, scope, 4262)
+				stubLiveBdProxy(t, 4262, configPath)
+				childConfig := writeBdProxyChildConfig(t, configPath, name)
+				if !isTestConfigPath(childConfig, "/home/u", os.TempDir()) {
+					t.Fatalf("fixture %q is not on the test-config-path allowlist; the test would pass vacuously", childConfig)
+				}
+				p := DoltProcInfo{PID: 9101, Argv: []string{"dolt", "sql-server", "--config", childConfig}}
+				if deletedCWD {
+					p.CWDState = procPathStateDeleted
+				}
+				got := classifyDoltProcess(p, nil, "/home/u", os.TempDir(), nil)
+				if got.Action != "protect" {
+					t.Fatalf("Action = %q, want protect for a live bd 1.4 proxy child; reason = %q", got.Action, got.Reason)
+				}
+				if !strings.Contains(got.Reason, "4262") {
+					t.Errorf("Reason = %q, want it to name the live proxy pid", got.Reason)
+				}
+			})
 		}
 	}
 }

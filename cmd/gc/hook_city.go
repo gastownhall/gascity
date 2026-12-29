@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -34,6 +36,9 @@ import (
 type hookCity struct {
 	path string
 	cfg  *config.City
+	// invokedAt is when the invocation started, the start of its claim window
+	// (hookClaimOps.InvokedAt). Zero leaves applyDefaults to stamp it.
+	invokedAt time.Time
 
 	mu    sync.Mutex
 	front *session.Store
@@ -75,11 +80,14 @@ func (h *hookCity) recorder() events.Recorder {
 // claimOps returns claim ops whose session seams (the drain-pending probe, the
 // session work-dir lookup, the current-claim stamp and its clear, and the
 // work_started write, removal and read) answer through the invocation's one
-// session front door, whose claim store refs are read off its loaded config, and whose events and continuation
-// nudge reach the invocation's city without resolving it again. Every other
+// session front door, whose claim store refs are read off its loaded config, whose
+// workflow input absence proof reads the stores of its city that could hold the
+// input (proveInputAbsentAcrossCity), and whose events
+// and continuation nudge reach the invocation's city without resolving it again. Every other
 // seam is left to its default (hookClaimOps.applyDefaults).
 func (h *hookCity) claimOps() hookClaimOps {
 	var ops hookClaimOps
+	ops.InvokedAt = h.invokedAt
 	ops.DrainPending = func(sessionID string) (bool, error) {
 		return sessionDrainPendingVia(h.sessionFront, sessionID)
 	}
@@ -119,11 +127,17 @@ func (h *hookCity) claimOps() hookClaimOps {
 	ops.ReadWorkStarted = func(sessionID string) (string, error) {
 		return sessionWorkStartedVia(h.sessionFront, sessionID)
 	}
+	ops.ReadSessionTrigger = func(sessionID string) (string, error) {
+		return sessionTriggerBeadVia(h.sessionFront, sessionID)
+	}
 	ops.StoreRef = func(dir string) string {
 		return claimStoreRefAt(h.path, h.cfg, dir)
 	}
 	ops.EmitWorkStartedUnrecorded = func(sessionID, template, beadID string, cause error) {
 		emitWorkStartedUnrecordedTo(h.recorder(), sessionID, template, beadID, cause)
+	}
+	ops.ProveInputAbsent = func(ctx context.Context, ids []string) (bool, error) {
+		return proveInputAbsentAcrossCity(ctx, h.path, h.cfg, ids)
 	}
 	return ops
 }

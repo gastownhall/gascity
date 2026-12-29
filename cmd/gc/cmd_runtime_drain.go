@@ -122,13 +122,22 @@ func (o *providerDrainOps) setDrainAck(sessionName string) error {
 	// accident. Stamp-first, the only stamp state a source-keyed reader can
 	// observe is this ack's own: its digest, or empty and therefore unprovable.
 	requesterInstanceToken := drainAckRequesterInstanceToken(sessionName)
-	return joinDrainAckMutationErrors(
+	writeErrs := []error{
 		o.sp.RemoveMeta(sessionName, reconcilerDrainAckReasonKey),
 		o.sp.RemoveMeta(sessionName, reconcilerDrainAckGenerationKey),
 		o.sp.SetMeta(sessionName, drainAckRequesterInstanceTokenKey, requesterInstanceToken),
 		o.sp.SetMeta(sessionName, reconcilerDrainAckSourceKey, drainAckSourceAgentValue),
-		o.sp.SetMeta(sessionName, "GC_DRAIN_ACK", "1"),
-	)
+	}
+	flagErr := o.sp.SetMeta(sessionName, "GC_DRAIN_ACK", "1")
+	if err := joinDrainAckMutationErrors(append(writeErrs, flagErr)...); err != nil {
+		return err
+	}
+	// The join dropped the flag's own session-gone answer. A mirror failure is
+	// not that: its value landed, and only the runtime's view of it lags.
+	if flagErr != nil && !runtime.OnlyMetadataNotMirrored(flagErr) {
+		return fmt.Errorf("%w: %w", errDrainAckFoundNoSession, flagErr)
+	}
+	return nil
 }
 
 // drainAckRequesterInstanceToken returns the binding stamp for the acking pane's
@@ -241,6 +250,13 @@ func joinDrainAckMutationErrors(errs ...error) error {
 func drainAckMissingSessionBeadError(err error) bool {
 	return runtime.IsSessionGone(err) || errors.Is(err, beads.ErrNotFound)
 }
+
+// errDrainAckFoundNoSession is setDrainAck's error when the GC_DRAIN_ACK write
+// itself was answered session-gone, the answer the write join drops for the
+// other mutations: the flag did not land. A reaped session answers that, and
+// so does a tmux server that does not host the session, or no server at all
+// (#8116). Under v2 the row is the ack either way; the legacy ack is the flag.
+var errDrainAckFoundNoSession = errors.New("the GC_DRAIN_ACK write found no session")
 
 // newDrainOps creates a drainOps from a runtime.Provider.
 func newDrainOps(sp runtime.Provider) drainOps {
@@ -671,7 +687,7 @@ func resolveDrainCheckNamedTarget(identifier string, stderr io.Writer) (sessionR
 	if err != nil {
 		return sessionRuntimeTarget{}, nil, fmt.Errorf("loading the city config: %w", err)
 	}
-	target, err := resolveSessionRuntimeTargetInCity(cityPath, cfg, identifier)
+	target, err := resolveSessionRuntimeTargetInCity(cityPath, cfg, identifier, stderr)
 	if err != nil {
 		return sessionRuntimeTarget{}, nil, err
 	}
@@ -688,11 +704,7 @@ func currentDrainCheckTarget() (sessionRuntimeTarget, string, error) {
 		return sessionRuntimeTarget{}, "", err
 	}
 	target.sessionID = strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
-	rowName := strings.TrimSpace(os.Getenv("GC_SESSION_NAME"))
-	if rowName == "" {
-		rowName = target.display
-	}
-	return target, rowName, nil
+	return target, target.durableRowName(), nil
 }
 
 // drainCheckOpenSessionLeg is a mutable global test seam over
@@ -858,7 +870,10 @@ carry a GC_INSTANCE_TOKEN that matches the row; an operator acking a
 session from outside it passes --operator and a target, and the ack binds
 to the incarnation the command read. A missing or stale token, or a store
 that is unreachable or keeps changing, exits 1 with nothing acknowledged.
-Under the legacy reconciler the ack behaves as it always has.`,
+Under the legacy reconciler the runtime flag is the ack, and it is read
+back after the write. A write that finds no session, or a flag that did
+not persist, exits 1 with nothing acknowledged. A read-back that fails
+exits 1 too, but the ack may still take effect; re-running is safe.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if cmdRuntimeDrainAck(args, jsonOutput, operator, stdout, stderr) != 0 {
@@ -940,13 +955,13 @@ func runtimeDrainAck(dops drainOps, target sessionRuntimeTarget, operator bool, 
 	}
 	cfg, strict := drainAckCityMode(target.cityPath)
 	if !strict {
-		return doRuntimeDrainAck(dops, target.cityPath, target.display, target.sessionName, target.sessionID, caller, jsonOutput, stdout, stderr)
+		return doRuntimeDrainAck(dops, target.cityPath, target, caller, jsonOutput, stdout, stderr)
 	}
-	commit, code := checkDrainAckRowAt(target.cityPath, cfg, target.sessionName, target.sessionID, operator, envToken, stderr)
+	commit, code := checkDrainAckRowAt(target.cityPath, cfg, target.durableRowName(), target.sessionID, operator, envToken, stderr)
 	if code != 0 {
 		return code
 	}
-	if refusal := drainAckReleaseHeldClaims(target.cityPath, target.sessionName, caller, stderr); refusal != "" {
+	if refusal := drainAckReleaseHeldClaims(target.cityPath, target.durableRowName(), caller, stderr); refusal != "" {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %s\n", refusal) //nolint:errcheck // best-effort stderr
 		return drainAckRefused
 	}
@@ -956,7 +971,7 @@ func runtimeDrainAck(dops drainOps, target sessionRuntimeTarget, operator bool, 
 			return drainAckRefused
 		}
 	}
-	return finishRuntimeDrainAck(rowAckedDrainOps{drainOps: dops, stderr: stderr}, target.cityPath, target.display, target.sessionName, target.sessionID, jsonOutput, stdout, stderr)
+	return finishRuntimeDrainAck(rowAckedDrainOps{drainOps: dops, stderr: stderr}, target.cityPath, target, jsonOutput, stdout, stderr)
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,17 +1354,18 @@ const drainAckReleaseBudget = 15 * time.Second
 // tells the controller it may stop this session, so acknowledging first opens a
 // window in which the session dies still holding exactly the claim this release
 // exists to clear.
-func doRuntimeDrainAck(dops drainOps, cityPath, targetName, sn, sessionID string, caller drainAckCaller, jsonOutput bool, stdout, stderr io.Writer) int {
-	if refusal := drainAckReleaseHeldClaims(cityPath, sn, caller, stderr); refusal != "" {
+func doRuntimeDrainAck(dops drainOps, cityPath string, target sessionRuntimeTarget, caller drainAckCaller, jsonOutput bool, stdout, stderr io.Writer) int {
+	if refusal := drainAckReleaseHeldClaims(cityPath, target.durableRowName(), caller, stderr); refusal != "" {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %s\n", refusal) //nolint:errcheck // best-effort stderr
 		return drainAckRefused
 	}
-	return finishRuntimeDrainAck(dops, cityPath, targetName, sn, sessionID, jsonOutput, stdout, stderr)
+	return finishRuntimeDrainAck(persistedAckDrainOps{drainOps: dops}, cityPath, target, jsonOutput, stdout, stderr)
 }
 
 // finishRuntimeDrainAck is the ack after the release: the env flag, the poke
 // and the report.
-func finishRuntimeDrainAck(dops drainOps, cityPath, targetName, sn, sessionID string, jsonOutput bool, stdout, stderr io.Writer) int {
+func finishRuntimeDrainAck(dops drainOps, cityPath string, target sessionRuntimeTarget, jsonOutput bool, stdout, stderr io.Writer) int {
+	sn := target.sessionName
 	if err := dops.setDrainAck(sn); err != nil {
 		if !runtime.OnlyMetadataNotMirrored(err) {
 			fmt.Fprintf(stderr, "gc runtime drain-ack: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1359,7 +1375,9 @@ func finishRuntimeDrainAck(dops drainOps, cityPath, targetName, sn, sessionID st
 		fmt.Fprintf(stderr, "gc runtime drain-ack: warning: %v\n", err) //nolint:errcheck // best-effort stderr
 	}
 	workerSite := false
-	if err := drainAckPokeController(cityPath, reconcilekey.SessionRef(sessionID, sn)); err != nil {
+	// The poke names the row the controller stops: the durable name, with
+	// the runtime session name kept for metadata and reporting above.
+	if err := drainAckPokeController(cityPath, reconcilekey.SessionRef(target.sessionID, target.durableRowName())); err != nil {
 		if workerSite = noteWorkerSitePoke(stderr, "gc runtime drain-ack", err); !workerSite {
 			fmt.Fprintf(stderr, "gc runtime drain-ack: warning: poke failed: %v\n", err) //nolint:errcheck // best-effort stderr
 		}
@@ -1371,7 +1389,7 @@ func finishRuntimeDrainAck(dops drainOps, cityPath, targetName, sn, sessionID st
 			Command:       "runtime drain-ack",
 			Action:        "drain-ack",
 			Session:       sn,
-			Target:        targetName,
+			Target:        target.display,
 			Status:        "acknowledged",
 		}); err != nil {
 			fmt.Fprintf(stderr, "gc runtime drain-ack: writing JSON: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1391,7 +1409,8 @@ func finishRuntimeDrainAck(dops drainOps, cityPath, targetName, sn, sessionID st
 // The row is the ack there; the env flag only mirrors it into the runtime. A
 // worker site's guard holds no runtime to mirror into, so its
 // ErrControllerOwnedRuntime is "not applicable" (a warning), as drain-check
-// reads it, rather than failing an ack that is already in force.
+// reads it, rather than failing an ack that is already in force. A flag write
+// that found no session has nothing to mirror into either.
 type rowAckedDrainOps struct {
 	drainOps
 	stderr io.Writer
@@ -1403,7 +1422,40 @@ func (o rowAckedDrainOps) setDrainAck(sessionName string) error {
 		fmt.Fprintf(o.stderr, "gc runtime drain-ack: warning: the row ack is in force; no runtime here to mirror it into: %v\n", err) //nolint:errcheck // best-effort stderr
 		return nil
 	}
+	if errors.Is(err, errDrainAckFoundNoSession) {
+		return nil
+	}
 	return err
+}
+
+// persistedAckDrainOps is the legacy path's drainOps: the runtime flag is the
+// ack there, so a flag write that found no session fails the ack. That is how
+// a write to the wrong tmux server, or to none, is answered (#8116). A write
+// that reported success is read back: a flag that is unset, or a read that
+// fails, fails the ack too. A read-back that finds the session gone is the
+// benign reap race and passes.
+type persistedAckDrainOps struct {
+	drainOps
+}
+
+func (o persistedAckDrainOps) setDrainAck(sessionName string) error {
+	if err := o.drainOps.setDrainAck(sessionName); err != nil {
+		if errors.Is(err, errDrainAckFoundNoSession) {
+			return fmt.Errorf("drain ack did not land on session %q; held claims released, nothing acknowledged (safe to re-run): %w", sessionName, err)
+		}
+		return err
+	}
+	acked, err := o.isDrainAcked(sessionName)
+	if err != nil {
+		if runtime.IsSessionGone(err) {
+			return nil
+		}
+		return fmt.Errorf("drain ack on session %q could not be verified and may still take effect; held claims released (safe to re-run): %w", sessionName, err)
+	}
+	if !acked {
+		return fmt.Errorf("drain ack did not persist on session %q: GC_DRAIN_ACK is unset after the write; held claims released, nothing acknowledged (safe to re-run)", sessionName)
+	}
+	return nil
 }
 
 // drainAckRefused is runtimeDrainAck's status for a seat's own ack refused
@@ -1443,13 +1495,13 @@ func cityRunsV2(cityPath string, cfg *config.City) bool {
 	if mode, ok := controllerLatchedReconcilerMode(cityPath, cfg); ok {
 		return mode == reconcilerV2
 	}
-	return cfg != nil && drainAckStrictConfig(cfg)
+	return cfg != nil && drainAckStrictConfig(cfg, cityPath)
 }
 
 // drainAckStrictConfig reports whether cfg latches the v2 reconciler, as the
 // controller latches it; a mode it would refuse to latch is legacy.
-func drainAckStrictConfig(cfg *config.City) bool {
-	mode, err := latchReconcilerMode(cfg, reconcilerModeLookupEnv)
+func drainAckStrictConfig(cfg *config.City, cityPath string) bool {
+	mode, err := latchReconcilerMode(cfg, cityPath, reconcilerModeLookupEnv)
 	return err == nil && mode == reconcilerV2
 }
 

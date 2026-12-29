@@ -1630,8 +1630,8 @@ func TestCachingStoreSparseUpdatedEventFallsBackWhenCompleteCoverageIsMissingDep
 	if depsComplete {
 		t.Fatal("depsComplete = true, want incomplete coverage after missing deps invariant break")
 	}
-	if !strings.Contains(lastProblem, "missing deps for "+bead.ID) {
-		t.Fatalf("LastProblem = %q, want missing deps diagnostic for %s", lastProblem, bead.ID)
+	if !strings.Contains(lastProblem, "marked complete but missing deps") {
+		t.Fatalf("LastProblem = %q, want missing deps diagnostic", lastProblem)
 	}
 	if _, ok := cache.CachedReady(); ok {
 		t.Fatal("CachedReady answered from cache after dependency coverage became incomplete")
@@ -3326,7 +3326,7 @@ func TestCachingStoreApplyEventRejectsStaleProjectedIsBlockedConflict(t *testing
 			t.Parallel()
 
 			currentBlocked := tc.currentBlocked
-			backing := NewMemStore()
+			backing := unprojectedMemStore{NewMemStore()}
 			bead, err := backing.Create(Bead{
 				Title:     "before event",
 				Status:    "open",
@@ -3992,6 +3992,71 @@ func TestCachingStoreBdPrimeExcludesIndefinitelyDeferredRowsFromReady(t *testing
 	}
 }
 
+// TestCachingStoreBdPrimeExcludesElapsedDatedDeferredRowsFromReady is the
+// elapsed-date sibling of TestCachingStoreBdPrimeExcludesIndefinitelyDeferredRowsFromReady.
+// bd records the row status=deferred with a defer_until that has already
+// elapsed (#6207): bd ready never serves it whatever its date, and the sweep
+// that would flip it back to open is advisory, so the read model must not
+// surface it as ready work until the store itself records the wake.
+func TestCachingStoreBdPrimeExcludesElapsedDatedDeferredRowsFromReady(t *testing.T) {
+	t.Parallel()
+
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		if name != "bd" {
+			t.Fatalf("command name = %q, want bd", name)
+		}
+		if len(args) == 0 {
+			t.Fatal("empty bd command")
+		}
+		switch args[0] {
+		case "version":
+			return []byte("bd version 1.0.5 (test)\n"), nil
+		case "sql":
+			return []byte(`[{"id":"bd-deferred","is_blocked":0}]`), nil
+		case "list":
+			return []byte(`[
+				{"id":"bd-deferred","title":"parked","status":"deferred","defer_until":"2020-01-01T00:00:00Z","issue_type":"task","created_at":"2026-01-01T00:00:00Z","labels":["task"],"metadata":{}}
+			]`), nil
+		case "query":
+			return []byte(`[]`), nil
+		case "dep":
+			t.Fatalf("unexpected dep scan command: %v", args)
+		}
+		return []byte(`[]`), nil
+	}
+
+	cache := NewCachingStoreForTest(NewBdStore("/city", runner), nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+
+	got, err := cache.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want elapsed dated deferred row excluded", got)
+	}
+	cached, ok := cache.CachedReady()
+	if !ok {
+		t.Fatal("CachedReady reported cache unavailable")
+	}
+	if len(cached) != 0 {
+		t.Fatalf("CachedReady() = %+v, want elapsed dated deferred row excluded", cached)
+	}
+
+	stored, err := cache.Get("bd-deferred")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if stored.Status != "open" {
+		t.Fatalf("Status = %q, want normalized open", stored.Status)
+	}
+	if !IsDeferred(stored, time.Now()) {
+		t.Fatal("elapsed dated deferral read as ready; bd still records status=deferred")
+	}
+}
+
 func TestCachingStoreStatusBasedDeferralCanReopen(t *testing.T) {
 	for _, reopen := range []string{"event", "local-update"} {
 		t.Run(reopen, func(t *testing.T) {
@@ -4445,24 +4510,26 @@ func (r *cachingStoreBdDepRunner) runDep(args ...string) ([]byte, error) {
 	if len(args) == 0 {
 		r.t.Fatal("empty bd dep command")
 	}
+	// BdStore passes its ids after "--": dep list --json -- <id>,
+	// dep add --type <t> -- <issue> <dependsOn>, dep remove -- <issue> <dependsOn>.
 	switch args[0] {
 	case "list":
-		if len(args) > 1 && args[1] == "bd-1" {
+		if len(args) == 4 && args[1] == "--json" && args[2] == "--" && args[3] == "bd-1" {
 			return r.depListOutput("bd-1"), nil
 		}
 		r.depScanCalls++
 		r.t.Fatalf("unexpected dep scan command: %v", args)
 	case "add":
-		if len(args) < 5 || args[3] != "--type" {
+		if len(args) != 6 || args[1] != "--type" || args[3] != "--" {
 			r.t.Fatalf("unexpected dep add args: %v", args)
 		}
-		r.addDep(args[1], args[2], args[4])
+		r.addDep(args[4], args[5], args[2])
 		return []byte(`[]`), nil
 	case "remove":
-		if len(args) < 3 {
+		if len(args) != 4 || args[1] != "--" {
 			r.t.Fatalf("unexpected dep remove args: %v", args)
 		}
-		r.removeDep(args[1], args[2])
+		r.removeDep(args[2], args[3])
 		return []byte(`[]`), nil
 	}
 	r.t.Fatalf("unexpected dep command: %v", args)

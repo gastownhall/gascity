@@ -43,7 +43,7 @@ import (
 //
 // Gates exist only on a split city, and only in the store the drain's item
 // workflow lives in — the class binding (a SQLite or workspace engine). A drain
-// on a city with no binding names no member stores, never classifies a blocker
+// on a city with no binding names no member tail, never classifies a blocker
 // as unprojectable, and so never mints one. A gate must never land in a bd
 // work store: bd would read the gate's own edges by its prefix rules, not ours.
 //
@@ -169,8 +169,8 @@ func crossStoreGateRoot(control beads.Bead) string {
 
 // crossStoreGateID is the deterministic id of control's gate for blockerID in
 // store, or "" when store declares no mint prefix to pin it under.
-func crossStoreGateID(store beads.Store, control beads.Bead, blockerID string) string {
-	prefixed, ok := store.(interface{ IDPrefix() string })
+func crossStoreGateID(store beads.GraphStore, control beads.Bead, blockerID string) string {
+	prefixed, ok := beads.As[interface{ IDPrefix() string }](store)
 	if !ok {
 		return ""
 	}
@@ -197,20 +197,22 @@ func crossStoreGateID(store beads.Store, control beads.Bead, blockerID string) s
 //     pass or fail (WorkflowSkippedCloseReason);
 //   - the finalizer's sweep of a canceled run (workflowCanceledMemberCloseReason);
 //   - POST /runs/{id}/cancel (sourceworkflow.RunCanceledCloseReason);
-//   - gc hook --claim's skip of a workflow whose input is already done, and
-//     the order-tracking sweep of stale order wisp subtrees (both close by
-//     gc.root_bead_id).
+//   - gc hook --claim's skip of a workflow whose input is already done, its
+//     retirement of a workflow whose input was purged
+//     (HookInputPurgedWorkflowCloseReason), and the order-tracking sweep of
+//     stale order wisp subtrees (all close by gc.root_bead_id).
 //
 // A scope abort (scopeAbortSkippedCloseReason) closes only the members of one
 // scope, which a gate never is.
 var controllerCloseReasons = map[string]bool{
-	molecule.SubtreeClosedReason:                   true,
-	sourceworkflow.WorkflowSubtreeClosedReason:     true,
-	sourceworkflow.WorkflowSkippedCloseReason:      true,
-	sourceworkflow.RunCanceledCloseReason:          true,
-	workflowCanceledMemberCloseReason:              true,
-	sourceworkflow.HookSkipDoneWorkflowCloseReason: true,
-	sourceworkflow.StaleOrderWispCloseReason:       true,
+	molecule.SubtreeClosedReason:                      true,
+	sourceworkflow.WorkflowSubtreeClosedReason:        true,
+	sourceworkflow.WorkflowSkippedCloseReason:         true,
+	sourceworkflow.RunCanceledCloseReason:             true,
+	workflowCanceledMemberCloseReason:                 true,
+	sourceworkflow.HookSkipDoneWorkflowCloseReason:    true,
+	sourceworkflow.HookInputPurgedWorkflowCloseReason: true,
+	sourceworkflow.StaleOrderWispCloseReason:          true,
 }
 
 // IsControllerClosedCrossStoreGate reports whether gate is a closed
@@ -244,7 +246,7 @@ func controllerClosed(gate beads.Bead) bool {
 // operator-closed gate is final, and its override is recorded the first time
 // it is seen. It returns the gate's id when it holds the item, "" when it does
 // not.
-func gateAnswer(store beads.Store, gate beads.Bead, foundOpen bool) (string, error) {
+func gateAnswer(store beads.GraphStore, gate beads.Bead, foundOpen bool) (string, error) {
 	if gate.Status != "closed" {
 		live, err := clearLeftoverGateMarker(store, gate)
 		if err != nil {
@@ -323,7 +325,7 @@ func classifyHandBack(b beads.Bead) gateHandBack {
 // reopened with its state cleared (it holds the item until the pass judges it
 // afresh). The release pass lists only open and released gates, so a gate
 // left closed any other way would let the item run on a judgement nobody made.
-func handBackGate(store beads.Store, gate beads.Bead) (string, error) {
+func handBackGate(store beads.GraphStore, gate beads.Bead) (string, error) {
 	kind := classifyHandBack(gate)
 	still := func(b beads.Bead) bool { return classifyHandBack(b) == kind }
 	switch kind {
@@ -382,7 +384,7 @@ func leftoverOpenGateMarker(b beads.Bead) bool {
 // caller cleared it), or both revision checks were lost and the marker stays
 // for a later pass. That row may be closed, and is judged as the closed gate
 // it is, never as the caller's open copy with the marker deleted.
-func clearLeftoverGateMarker(store beads.Store, gate beads.Bead) (beads.Bead, error) {
+func clearLeftoverGateMarker(store beads.GraphStore, gate beads.Bead) (beads.Bead, error) {
 	if !leftoverOpenGateMarker(gate) {
 		return gate, nil
 	}
@@ -397,7 +399,7 @@ func clearLeftoverGateMarker(store beads.Store, gate beads.Bead) (beads.Bead, er
 		return gate, fmt.Errorf("clearing the leftover marker of reopened cross-store gate %s: %w", gate.ID, err)
 	}
 	if !wrote {
-		live, err := beads.HandlesFor(store).Live.Get(gate.ID)
+		live, err := beads.LiveFor(store).Get(gate.ID)
 		if err != nil {
 			return gate, fmt.Errorf("re-reading cross-store gate %s after its leftover marker was not cleared: %w", gate.ID, err)
 		}
@@ -416,8 +418,8 @@ func clearLeftoverGateMarker(store beads.Store, gate beads.Bead) (beads.Bead, er
 
 // reReadGateAnswer answers from the gate's live row after a write whose
 // premise moved under it: an open gate holds, a closed one does not.
-func reReadGateAnswer(store beads.Store, id string) (string, error) {
-	fresh, err := beads.HandlesFor(store).Live.Get(id)
+func reReadGateAnswer(store beads.GraphStore, id string) (string, error) {
+	fresh, err := beads.LiveFor(store).Get(id)
 	if err != nil {
 		return "", fmt.Errorf("re-reading cross-store gate %s: %w", id, err)
 	}
@@ -437,9 +439,9 @@ func reReadGateAnswer(store beads.Store, id string) (string, error) {
 // city's beads.conditional_writes, or a store with none) the live re-check is
 // the guard, as for every other controller close (autocloseCloseIfStill). It
 // reports whether it wrote.
-func writeGateIfStill(store beads.Store, id string, still func(beads.Bead) bool, opts beads.UpdateOpts, closing bool) (bool, error) {
+func writeGateIfStill(store beads.GraphStore, id string, still func(beads.Bead) bool, opts beads.UpdateOpts, closing bool) (bool, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		fresh, err := beads.HandlesFor(store).Live.Get(id)
+		fresh, err := beads.LiveFor(store).Get(id)
 		if err != nil {
 			return false, err
 		}
@@ -470,7 +472,7 @@ func writeGateIfStill(store beads.Store, id string, still func(beads.Bead) bool,
 // also clears its state marker and close reason (set empty: every engine
 // takes that in the same write, where removing a key is refused by some), so
 // it holds its items again and reads as an ordinary open gate.
-func reopenCrossStoreGate(store beads.Store, id string) (bool, error) {
+func reopenCrossStoreGate(store beads.GraphStore, id string) (bool, error) {
 	wrote, err := writeGateIfStill(store, id, func(b beads.Bead) bool {
 		return b.Status == "closed" && controllerClosed(b)
 	}, reopenGateOpts(), false)
@@ -498,7 +500,7 @@ func reopenGateOpts() beads.UpdateOpts {
 // closeCrossStoreGate closes an open gate in ONE write carrying its
 // controller state (released or retired) and why. A gate retired while open
 // records it, so a reopened drain hands it back to be judged afresh.
-func closeCrossStoreGate(store beads.Store, id, state, reason string) (bool, error) {
+func closeCrossStoreGate(store beads.GraphStore, id, state, reason string) (bool, error) {
 	closed := "closed"
 	meta := map[string]string{
 		beadmeta.CrossStoreGateStateMetadataKey: state,
@@ -522,10 +524,10 @@ func closeCrossStoreGate(store beads.Store, id, state, reason string) (bool, err
 // whether the caller FOUND the blocker holding its dependents (open, or closed
 // blocked), rather than not finding it at all: only then is a controller-closed
 // gate reopened (gateAnswer). It returns "" when no gate holds the item.
-func ensureCrossStoreGate(store beads.Store, control beads.Bead, blockerID string, foundOpen bool) (string, error) {
+func ensureCrossStoreGate(store beads.GraphStore, control beads.Bead, blockerID string, foundOpen bool) (string, error) {
 	pinned := crossStoreGateID(store, control, blockerID)
 	if pinned != "" {
-		if gate, err := beads.HandlesFor(store).Live.Get(pinned); err == nil {
+		if gate, err := beads.LiveFor(store).Get(pinned); err == nil {
 			return gateAnswer(store, gate, foundOpen)
 		} else if !errors.Is(err, beads.ErrNotFound) {
 			return "", fmt.Errorf("reading cross-store gate %s: %w", pinned, err)
@@ -558,7 +560,7 @@ func ensureCrossStoreGate(store beads.Store, control beads.Bead, blockerID strin
 		if pinned != "" {
 			// A racing minter won the pinned id: settle its gate exactly as
 			// one found up front.
-			if raced, getErr := beads.HandlesFor(store).Live.Get(pinned); getErr == nil {
+			if raced, getErr := beads.LiveFor(store).Get(pinned); getErr == nil {
 				return gateAnswer(store, raced, foundOpen)
 			}
 		}
@@ -576,7 +578,7 @@ func ensureCrossStoreGate(store beads.Store, control beads.Bead, blockerID strin
 // cmd/gc rig_import.go) creates exactly this bead and adds the same-store edge
 // owner -> gate itself. The gate retires when owner closes (judgeCrossStoreGate
 // reads the owner as its drain control).
-func NewCrossStoreGate(store beads.Store, owner beads.Bead, blockerID string) beads.Bead {
+func NewCrossStoreGate(store beads.GraphStore, owner beads.Bead, blockerID string) beads.Bead {
 	return beads.Bead{
 		ID:     crossStoreGateID(store, owner, blockerID),
 		Title:  fmt.Sprintf("Waits for %s, held in another store", blockerID),
@@ -595,8 +597,8 @@ func NewCrossStoreGate(store beads.Store, owner beads.Bead, blockerID string) be
 // first: deleting a bead an open gate names makes that gate's blocker
 // unresolvable, which holds its drain items forever (the delete guard's half
 // of the contract; the guard lives with the delete, not here).
-func OpenCrossStoreGatesNaming(store beads.Store, blockerID string) ([]beads.Bead, error) {
-	if store == nil || strings.TrimSpace(blockerID) == "" {
+func OpenCrossStoreGatesNaming(store beads.GraphStore, blockerID string) ([]beads.Bead, error) {
+	if store == (beads.GraphStore{}) || strings.TrimSpace(blockerID) == "" {
 		return nil, nil
 	}
 	return store.List(beads.ListQuery{
@@ -608,8 +610,10 @@ func OpenCrossStoreGatesNaming(store beads.Store, blockerID string) ([]beads.Bea
 	})
 }
 
-// CrossStoreBlockerResolver reads every blocker in ids from the stores other
-// than the gates' own, in ONE batched read per store, and returns what it read.
+// CrossStoreBlockerResolver reads every blocker in ids from every store that
+// may hold it, in ONE batched read per store, and returns what it read. The
+// gates' own store is one of them: a migration can move a gate's blocker into
+// it after the gate was minted.
 //
 // A store it cannot read does not fail the pass: the resolver marks every id
 // that store may hold undecided and names the store in Unreadable, so the pass
@@ -664,7 +668,9 @@ type CrossStoreGateReport struct {
 // ReleaseCrossStoreGates closes every open cross-store gate in store whose
 // blocker is satisfied in every store that holds it, and every gate whose
 // drain control is closed or gone. The blockers of all open gates are read in
-// one resolver call, deduplicated by blocker.
+// one resolver call, deduplicated by blocker, but for a ':'-holding one bd
+// files as external to every row its gate may stand in for (gateBlockerIDs),
+// which is never read and is held as a blocker no store holds.
 //
 // A pass with no open gate and no released gate reads nothing but the two gate
 // listings (open, and released-of-a-live-drain — retired gates leave it). A
@@ -673,9 +679,9 @@ type CrossStoreGateReport struct {
 // nothing: the gates whose blocker it may hold are left as they are, and the
 // report names the store (Unreadable) and the gates held only on it
 // (Undecided).
-func ReleaseCrossStoreGates(store beads.Store, resolve CrossStoreBlockerResolver) (CrossStoreGateReport, error) {
+func ReleaseCrossStoreGates(store beads.GraphStore, resolve CrossStoreBlockerResolver) (CrossStoreGateReport, error) {
 	var report CrossStoreGateReport
-	if store == nil || resolve == nil {
+	if store == (beads.GraphStore{}) || resolve == nil {
 		return report, nil
 	}
 	open, err := store.List(beads.ListQuery{
@@ -725,7 +731,7 @@ func ReleaseCrossStoreGates(store beads.Store, resolve CrossStoreBlockerResolver
 		// Nothing gated and nothing released: the two listings are the pass.
 		return report, nil
 	}
-	controls, err := gateControls(store, append(slices.Clone(open), released...))
+	controls, owners, err := gateControls(store, append(slices.Clone(open), released...))
 	if err != nil {
 		return report, errors.Join(append(errs, err)...)
 	}
@@ -752,7 +758,7 @@ func ReleaseCrossStoreGates(store beads.Store, resolve CrossStoreBlockerResolver
 		}
 	}
 	var resolved CrossStoreBlockerResolution
-	if blockers := gateBlockerIDs(append(slices.Clone(open), reopenable...)); len(blockers) > 0 {
+	if blockers := gateBlockerIDs(append(slices.Clone(open), reopenable...), owners); len(blockers) > 0 {
 		resolved, err = resolve(blockers)
 		if err != nil {
 			return report, errors.Join(append(errs, fmt.Errorf("resolving %d cross-store blocker(s): %w", len(blockers), err))...)
@@ -837,18 +843,23 @@ func ReleaseCrossStoreGates(store beads.Store, resolve CrossStoreBlockerResolver
 // leaves holding their drain items only because a store that may hold their
 // blocker was not read (CrossStoreGateReport.Undecided), and the stores
 // resolve could not read. gc doctor reports them.
-func CrossStoreGatesHeldUndecided(store beads.Store, open []beads.Bead, resolve CrossStoreBlockerResolver) ([]beads.Bead, []error, error) {
-	if store == nil || resolve == nil {
+func CrossStoreGatesHeldUndecided(store beads.GraphStore, open []beads.Bead, resolve CrossStoreBlockerResolver) ([]beads.Bead, []error, error) {
+	if store == (beads.GraphStore{}) || resolve == nil {
 		return nil, nil, nil
 	}
 	open = slices.DeleteFunc(slices.Clone(open), func(g beads.Bead) bool { return g.Status == "closed" })
-	blockers := gateBlockerIDs(open)
-	if len(blockers) == 0 {
+	if !slices.ContainsFunc(open, func(g beads.Bead) bool { return gateBlocker(g) != "" }) {
 		return nil, nil, nil
 	}
-	controls, err := gateControls(store, open)
+	controls, owners, err := gateControls(store, open)
 	if err != nil {
 		return nil, nil, err
+	}
+	blockers := gateBlockerIDs(open, owners)
+	if len(blockers) == 0 {
+		// Every blocker is one no read is sent for (gateBlockerIDs): each gate
+		// is held unresolved, none undecided.
+		return nil, nil, nil
 	}
 	resolved, err := resolve(blockers)
 	if err != nil {
@@ -864,6 +875,25 @@ func CrossStoreGatesHeldUndecided(store beads.Store, open []beads.Bead, resolve 
 	return held, resolved.Unreadable, nil
 }
 
+// CrossStoreGatesOnExternalLiterals returns, by id, the gates of gates whose
+// blocker the release pass judges without reading it: a ':'-holding blocker
+// bd files as external to every row the gate may stand in for (a typed
+// literal such as "discovered-from:<id>"; gateBlockerIsExternalLiteral). Such
+// a gate is held unresolved because bd files its blocker as external, not
+// because every store was asked for it, and gc doctor says so. owners are the
+// gates' owners their store holds, by id; an owner it does not hold is judged
+// by its id alone, as the pass judges one that is gone.
+func CrossStoreGatesOnExternalLiterals(gates []beads.Bead, owners map[string]beads.Bead) map[string]bool {
+	dependents := gateEdgeDependents(owners)
+	out := make(map[string]bool)
+	for _, gate := range gates {
+		if id := gateBlocker(gate); id != "" && gateBlockerIsExternalLiteral(gate, id, dependents) {
+			out[gate.ID] = true
+		}
+	}
+	return out
+}
+
 // gateBlocker is the bead a gate waits on, external: marker stripped; "" for a
 // gate that names no bead.
 func gateBlocker(gate beads.Bead) string {
@@ -874,19 +904,96 @@ func gateBlocker(gate beads.Bead) string {
 	return target
 }
 
-// gateBlockerIDs is every distinct bead the gates wait on, sorted: what one
-// resolver call reads.
-func gateBlockerIDs(gates []beads.Bead) []string {
+// gateBlockerIDs is every distinct bead the gates wait on that one resolver
+// call reads, sorted. owners are the gates' owners the store holds, by id
+// (gateControls).
+//
+// A blocker no gate needs read is left out: one that holds a ':' and that bd
+// files as external (beads.BlockingTargetIsExternalLiteral) to every row its
+// gate may stand in for (gateEdgeDependents) — a typed literal such as
+// "discovered-from:<id>", which the drain gates as a blocker no store holds
+// (classifyDrainBlocker). Its gate gets the answer a blocker no store holds
+// gets: it stays open, marked unresolved. A store that refuses an id holding
+// a ':' would otherwise fail its read of every blocker in the pass, holding
+// every gate it may decide, on every pass. A blocker one gate needs read is
+// read for every gate that waits on it.
+func gateBlockerIDs(gates []beads.Bead, owners map[string]beads.Bead) []string {
 	seen := make(map[string]bool, len(gates))
+	dependents := gateEdgeDependents(owners)
 	var ids []string
 	for _, gate := range gates {
-		if id := gateBlocker(gate); id != "" && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
+		id := gateBlocker(gate)
+		if id == "" || seen[id] || gateBlockerIsExternalLiteral(gate, id, dependents) {
+			continue
 		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// gateBlockerIsExternalLiteral reports whether blocker, the bead gate waits
+// on, is a target bd files as external to every row whose blocking edge the
+// gate may stand in for (beads.BlockingTargetIsExternalLiteral), so no read
+// is sent for it. A gate whose owner it cannot name those rows for, or that
+// names no owner, has its blocker read.
+func gateBlockerIsExternalLiteral(gate beads.Bead, blocker string, dependents func(owner string) ([]string, bool)) bool {
+	if !strings.Contains(blocker, ":") {
+		// The rule names no such blocker: no manifest is parsed for it.
+		return false
+	}
+	owner := strings.TrimSpace(gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey])
+	if owner == "" {
+		return false
+	}
+	rows, ok := dependents(owner)
+	if !ok {
+		return false
+	}
+	for _, row := range rows {
+		if !beads.BlockingTargetIsExternalLiteral(row, blocker) {
+			return false
+		}
+	}
+	return true
+}
+
+// gateEdgeDependents returns, for a gate owner's id, the rows whose blocking
+// edges the owner's gates may stand in for, and whether it can name them. A
+// gate does not record the row whose edge it stands for, so these are every
+// row it may be: the owner itself, which is that row for a gate a migration
+// minted on a carried row's edge (NewCrossStoreGate), and, for a drain
+// control, every member its manifest names, since one gate serves every
+// member of the drain that waits on its blocker. An owner the store does not
+// hold is named alone. An owner whose manifest does not parse cannot be
+// judged. owners are the owners the store holds, by id; each manifest is
+// parsed once.
+func gateEdgeDependents(owners map[string]beads.Bead) func(owner string) ([]string, bool) {
+	type answer struct {
+		rows []string
+		ok   bool
+	}
+	memo := make(map[string]answer)
+	return func(owner string) ([]string, bool) {
+		if a, done := memo[owner]; done {
+			return a.rows, a.ok
+		}
+		a := answer{rows: []string{owner}, ok: true}
+		if raw := strings.TrimSpace(owners[owner].Metadata[drainManifestMetadataKey]); raw != "" {
+			if manifest, err := parseDrainManifest(raw); err != nil {
+				a = answer{}
+			} else {
+				for _, row := range manifest.Rows {
+					if member := strings.TrimSpace(row.MemberID); member != "" {
+						a.rows = append(a.rows, member)
+					}
+				}
+			}
+		}
+		memo[owner] = a
+		return a.rows, a.ok
+	}
 }
 
 // gateControlState is what a pass knows about a gate's drain control.
@@ -898,8 +1005,10 @@ const (
 )
 
 // gateControls reads the drain control of every gate, one read per distinct
-// control in the gates' own store (the binding, which is local).
-func gateControls(store beads.Store, gates []beads.Bead) (map[string]gateControlState, error) {
+// control in the gates' own store (the binding, which is local), and returns
+// each control's state and the controls the store holds, by id. A control id
+// is a bead id like any other and is read whatever it holds.
+func gateControls(store beads.GraphStore, gates []beads.Bead) (map[string]gateControlState, map[string]beads.Bead, error) {
 	out := make(map[string]gateControlState)
 	var ids []string
 	for _, gate := range gates {
@@ -915,14 +1024,14 @@ func gateControls(store beads.Store, gates []beads.Bead) (map[string]gateControl
 	}
 	found, err := beads.GetMany(store, ids)
 	if err != nil {
-		return nil, fmt.Errorf("reading the drain controls of cross-store gates: %w", err)
+		return nil, nil, fmt.Errorf("reading the drain controls of cross-store gates: %w", err)
 	}
 	for _, id := range ids {
 		if control, ok := found[id]; ok && !convoycore.IsTerminalStatus(control.Status) {
 			out[id] = gateControlLive
 		}
 	}
-	return out, nil
+	return out, found, nil
 }
 
 // judgeCrossStoreGate decides one open gate: close it into state (retired

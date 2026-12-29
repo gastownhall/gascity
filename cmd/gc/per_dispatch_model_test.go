@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"reflect"
 	"strings"
@@ -158,17 +157,36 @@ func TestBuildPreparedStart_ExplicitOverrideWinsPerKey(t *testing.T) {
 	}
 }
 
-func TestAssignedTaskOptionOverridesReadsAssignedWorkBead(t *testing.T) {
+// Options go behind a command that gc does not read. Those of the work replace what the
+// options of the session put there, and stand there once.
+func TestBuildPreparedStart_OptionsBehindAnOpaqueCommand(t *testing.T) {
+	base := "builtin:claude"
+	providers := map[string]config.ProviderSpec{"p": {Base: &base, Command: "claude 2>>log", PathCheck: "claude"}}
+	resolved, err := config.ResolveProvider(&config.Agent{Name: "worker", Provider: "p"}, nil, providers, presentOnPath)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
 	store := beads.NewMemStore()
-	work, err := store.Create(beads.Bead{
-		Title:    "active step",
-		Type:     "task",
-		Assignee: "worker-session",
-		Metadata: map[string]string{
-			"opt_model":  "sonnet",
-			"opt_effort": "high",
-		},
-	})
+	candidate := newOptionSessionCandidate(t, store, map[string]string{"model": "opus"}, map[string]string{"effort": "low"})
+	candidate.tp.ResolvedProvider = resolved
+	if candidate.tp.Command, err = config.ProviderTemplateCommand(resolved, "", nil, providers); err != nil {
+		t.Fatalf("ProviderTemplateCommand: %v", err)
+	}
+	prepared, _, err := buildPreparedStart(candidate, &config.City{}, store)
+	if err != nil {
+		t.Fatalf("buildPreparedStart: %v", err)
+	}
+	got := prepared.cfg.Command
+	if !strings.HasPrefix(got, "claude 2>>log ") || strings.Count(got, "--effort") != 1 || !strings.Contains(got, "--effort low") ||
+		strings.Count(got, "--model") != 1 || strings.Count(got, "--dangerously-skip-permissions") != 1 {
+		t.Errorf("prepared command = %q, want the text of the command, and behind it the default mode, the effort of the session and the model of the work once each", got)
+	}
+}
+
+func TestAssignedTasksReadsInProgressWork(t *testing.T) {
+	store := beads.NewMemStore()
+	sessions := beads.SessionStore{Store: store}
+	work, err := store.Create(beads.Bead{Title: "active step", Type: "task", Assignee: "worker-session"})
 	if err != nil {
 		t.Fatalf("Create(work): %v", err)
 	}
@@ -176,40 +194,40 @@ func TestAssignedTaskOptionOverridesReadsAssignedWorkBead(t *testing.T) {
 	if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
 		t.Fatalf("mark in_progress: %v", err)
 	}
-
-	want := map[string]string{"model": "sonnet", "effort": "high"}
-	if got, holds, err := assignedTaskOptionOverrides(store, optionSchemaProvider(), "worker-session"); err != nil || !holds || !reflect.DeepEqual(got, want) {
-		t.Fatalf("assignedTaskOptionOverrides = (%v, %v, %v), want (%v, true, nil)", got, holds, err, want)
+	if got, err := assignedTasks(sessions, "nobody", "worker-session", "worker-session"); err != nil || len(got) != 1 || got[0].ID != work.ID {
+		t.Fatalf("assignedTasks = (%+v, %v), want %s once", got, err, work.ID)
 	}
+
 	open := "open"
 	if err := store.Update(work.ID, beads.UpdateOpts{Status: &open}); err != nil {
 		t.Fatalf("reopen work: %v", err)
 	}
-	if got, holds, err := assignedTaskOptionOverrides(store, optionSchemaProvider(), "worker-session"); err != nil || holds || len(got) != 0 {
-		t.Fatalf("assignedTaskOptionOverrides(open work) = (%v, %v, %v), want (empty, false, nil)", got, holds, err)
+	if got, err := assignedTasks(sessions, "worker-session"); err != nil || len(got) != 0 {
+		t.Fatalf("assignedTasks(open work) = (%+v, %v), want none", got, err)
+	}
+	if got, err := assignedTasks(beads.SessionStore{Store: &listErrorStore{Store: store}}, "worker-session"); err == nil || !strings.Contains(err.Error(), `"worker-session"`) {
+		t.Fatalf("assignedTasks(List error) = (%+v, %v), want an error naming the assignee", got, err)
 	}
 }
 
-func TestAssignedTaskOptionOverrides_InvalidValueIgnoredPerKey(t *testing.T) {
+// resolvedDispatchOptions is resolveDispatchOptionOverrides for a launch that no
+// option refuses and no session override narrows.
+func resolvedDispatchOptions(t *testing.T, candidate startCandidate, store beads.Store, sources dispatchOptionSources) map[string]string {
+	t.Helper()
+	got, err := resolveDispatchOptionOverrides(candidate, "", &config.City{}, store, optionSchemaProvider(), nil, sources)
+	if err != nil {
+		t.Fatalf("resolveDispatchOptionOverrides: %v", err)
+	}
+	return got.values
+}
+
+func TestResolveDispatchOptionOverrides_InvalidValueIgnoredPerKey(t *testing.T) {
 	store := beads.NewMemStore()
 	candidate := newOptionSessionCandidate(t, store, map[string]string{"model": "definitely-not-a-choice", "effort": "high"}, nil)
 
 	want := map[string]string{"effort": "high"}
-	if got, _, err := assignedTaskOptionOverrides(store, optionSchemaProvider(), taskWorkDirAssignees(candidate, &config.City{})...); err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("assignedTaskOptionOverrides = (%v, %v), want (%v, nil)", got, err, want)
-	}
-}
-
-func TestAssignedTaskOptionOverrides_ListErrorIsReported(t *testing.T) {
-	store := beads.NewMemStore()
-	assignInProgressWork(t, store, "worker-session", map[string]string{"effort": "high"})
-
-	got, holds, err := assignedTaskOptionOverrides(&listErrorStore{Store: store}, optionSchemaProvider(), "worker-session")
-	if err == nil || !strings.Contains(err.Error(), `"worker-session"`) {
-		t.Fatalf("assignedTaskOptionOverrides(List error) err = %v, want an error naming the assignee", err)
-	}
-	if holds || got != nil {
-		t.Fatalf("assignedTaskOptionOverrides(List error) = (%v, %v), want (nil, false)", got, holds)
+	if got := resolvedDispatchOptions(t, candidate, store, dispatchOptionSources{}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("resolveDispatchOptionOverrides = %v, want %v", got, want)
 	}
 }
 
@@ -417,29 +435,17 @@ func TestBuildPreparedStart_AssignedWorkBeadOptionsBeatTriggerBead(t *testing.T)
 }
 
 // TestBuildPreparedStart_ClaimedWorkWithoutOptionsSuppressesTriggerBead pins
-// that claimed work beats the trigger on every leg the session can claim from,
-// and that a claimed-work read that fails keeps the launch on provider defaults
-// instead of reading as "holds nothing".
+// that claimed work beats the trigger on every leg the session can claim from.
 func TestBuildPreparedStart_ClaimedWorkWithoutOptionsSuppressesTriggerBead(t *testing.T) {
-	reachable := func(sessionStore, rigStore beads.Store) claimedWorkProbe {
-		return reachableClaimedWorkProbe(testSeatWork("", declaredRigsConfig("frontend"), sessionStore, map[string]beads.Store{"frontend": rigStore}))
-	}
-	failing := func(beads.Store, beads.Store) claimedWorkProbe {
-		return func(sessionpkg.Info) (bool, error) { return false, errors.New("rig store unavailable") }
-	}
 	for _, tc := range []struct {
 		name         string
 		sessionClaim bool // in-progress work assigned to the session in the session store
 		rigClaim     bool // in-progress work assigned to the session in a rig store
-		listError    bool // the session store's List fails
-		probe        func(sessionStore, rigStore beads.Store) claimedWorkProbe
 		wantPins     bool
 	}{
 		{name: "session-store claim", sessionClaim: true},
-		{name: "claimed-work list error", sessionClaim: true, listError: true},
-		{name: "rig-store claim", rigClaim: true, probe: reachable},
-		{name: "claimed-work probe error", probe: failing},
-		{name: "no claimed work", probe: reachable, wantPins: true},
+		{name: "rig-store claim", rigClaim: true},
+		{name: "no claimed work", wantPins: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := beads.NewMemStore()
@@ -451,16 +457,9 @@ func TestBuildPreparedStart_ClaimedWorkWithoutOptionsSuppressesTriggerBead(t *te
 			if tc.rigClaim {
 				assignInProgressWork(t, rigStore, "worker", nil)
 			}
-			var prepareStore beads.Store = store
-			if tc.listError {
-				prepareStore = &listErrorStore{Store: store}
-			}
-			var sources dispatchOptionSources
-			if tc.probe != nil {
-				sources.claimedWork = tc.probe(store, rigStore)
-			}
+			sources := dispatchOptionSources{claimedWork: reachableClaimedWorkProbe(testSeatWork("", declaredRigsConfig("frontend"), store, map[string]beads.Store{"frontend": rigStore}))}
 
-			prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, "", &config.City{}, prepareStore, nil, sources)
+			prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, "", &config.City{}, store, nil, sources)
 			if err != nil {
 				t.Fatalf("buildPreparedStartWithWorkDirResolver: %v", err)
 			}
@@ -482,8 +481,8 @@ func TestBuildPreparedStart_TriggerClaimedBySessionKeepsItsPins(t *testing.T) {
 		t.Fatalf("claim trigger: %v", err)
 	}
 	probe := reachableClaimedWorkProbe(testSeatWork("", declaredRigsConfig("frontend"), sessionStore, map[string]beads.Store{"frontend": rigStore}))
-	if claimed, err := probe(candidate.info); err != nil || !claimed {
-		t.Fatalf("claimed-work probe = (%v, %v), want the rig-resident claim visible", claimed, err)
+	if claimed, err := probe(candidate.info); err != nil || len(claimed.beads) != 1 {
+		t.Fatalf("claimed-work probe = (%+v, %v), want the rig-resident claim visible", claimed, err)
 	}
 
 	prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, "", &config.City{}, sessionStore, nil,
@@ -523,7 +522,7 @@ func TestResolveDispatchOptionOverrides_TriggerInvalidValueSkippedPerKey(t *test
 		map[string]string{"model": "definitely-not-a-choice", "effort": "low"}, nil, "")
 
 	want := map[string]string{"effort": "low"}
-	if got := resolveDispatchOptionOverrides(candidate, "", &config.City{}, store, optionSchemaProvider(), dispatchOptionSources{}); !reflect.DeepEqual(got, want) {
+	if got := resolvedDispatchOptions(t, candidate, store, dispatchOptionSources{}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("resolveDispatchOptionOverrides = %v, want %v", got, want)
 	}
 }
@@ -534,18 +533,25 @@ func TestResolveDispatchOptionOverrides_TriggerStepGate(t *testing.T) {
 		name     string
 		status   string
 		assignee string
+		label    string
 		want     map[string]string
 	}{
 		{name: "closed", status: "closed", want: nil},
 		{name: "claimed by another session", status: "in_progress", assignee: "other-session", want: nil},
 		{name: "open assigned to this session", status: "open", assignee: "worker", want: want},
 		{name: "open unassigned", status: "open", want: want},
+		{name: "waiting for a person", status: "open", label: beadmeta.HumanLabel, want: nil},
+		{name: "held", status: "open", label: beadmeta.HoldMayorLabel, want: nil},
+		{name: "held but assigned to this session", status: "open", assignee: "worker", label: beadmeta.HoldMayorLabel, want: want},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := beads.NewMemStore()
 			candidate, trigger := newTriggerOptionSessionCandidate(t, store, map[string]string{"effort": "low"}, nil, "")
 			opts := beads.UpdateOpts{}
+			if tc.label != "" {
+				opts.Labels = []string{tc.label}
+			}
 			if tc.assignee != "" {
 				assignee := tc.assignee
 				opts.Assignee = &assignee
@@ -557,7 +563,7 @@ func TestResolveDispatchOptionOverrides_TriggerStepGate(t *testing.T) {
 			if err := store.Update(trigger.ID, opts); err != nil {
 				t.Fatalf("Update(trigger): %v", err)
 			}
-			got := resolveDispatchOptionOverrides(candidate, "", &config.City{}, store, optionSchemaProvider(), dispatchOptionSources{})
+			got := resolvedDispatchOptions(t, candidate, store, dispatchOptionSources{})
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("resolveDispatchOptionOverrides = %v, want %v", got, tc.want)
 			}
@@ -582,19 +588,19 @@ func TestResolveDispatchOptionOverrides_UsesTriggerResolver(t *testing.T) {
 	sessionStore, rigStore, candidate := rigResidentTrigger(t)
 
 	want := map[string]string{"effort": "low"}
-	if got := resolveDispatchOptionOverrides(candidate, "", &config.City{}, sessionStore, optionSchemaProvider(), dispatchOptionSources{trigger: rigStore.Get}); !reflect.DeepEqual(got, want) {
+	if got := resolvedDispatchOptions(t, candidate, sessionStore, dispatchOptionSources{trigger: rigStore.Get}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("resolveDispatchOptionOverrides(resolver) = %v, want %v", got, want)
 	}
 
 	missing := func(string) (beads.Bead, error) { return beads.Bead{}, beads.ErrNotFound }
-	if got := resolveDispatchOptionOverrides(candidate, "", &config.City{}, sessionStore, optionSchemaProvider(), dispatchOptionSources{trigger: missing}); got != nil {
+	if got := resolvedDispatchOptions(t, candidate, sessionStore, dispatchOptionSources{trigger: missing}); got != nil {
 		t.Fatalf("resolveDispatchOptionOverrides(resolver miss) = %v, want nil without session-store fallback", got)
 	}
 }
 
 func TestResolveDispatchOptionOverrides_NoResolverSkipsForeignStoreStamp(t *testing.T) {
 	sessionStore, _, candidate := rigResidentTrigger(t)
-	if got := resolveDispatchOptionOverrides(candidate, "", &config.City{}, sessionStore, optionSchemaProvider(), dispatchOptionSources{}); got != nil {
+	if got := resolvedDispatchOptions(t, candidate, sessionStore, dispatchOptionSources{}); got != nil {
 		t.Fatalf("resolveDispatchOptionOverrides(rig stamp, no resolver) = %v, want nil", got)
 	}
 
@@ -602,8 +608,11 @@ func TestResolveDispatchOptionOverrides_NoResolverSkipsForeignStoreStamp(t *test
 		store := beads.NewMemStore()
 		candidate, _ := newTriggerOptionSessionCandidate(t, store, map[string]string{"effort": "low"}, nil, ref)
 		want := map[string]string{"effort": "low"}
-		if got := resolveDispatchOptionOverrides(candidate, "", &config.City{}, store, optionSchemaProvider(), dispatchOptionSources{}); !reflect.DeepEqual(got, want) {
+		if got := resolvedDispatchOptions(t, candidate, store, dispatchOptionSources{}); !reflect.DeepEqual(got, want) {
 			t.Fatalf("resolveDispatchOptionOverrides(ref %q) = %v, want %v", ref, got, want)
+		}
+		if got := resolvedDispatchOptions(t, candidate, nil, dispatchOptionSources{}); got != nil {
+			t.Fatalf("resolveDispatchOptionOverrides(ref %q, no session store) = %v, want nil", ref, got)
 		}
 	}
 }
@@ -801,6 +810,12 @@ func TestCityRuntimeBeadReconcileTick_AppliesTriggerPinsThroughResidencyReader(t
 				stdout:              io.Discard,
 				stderr:              io.Discard,
 			}
+			if routes != nil {
+				// The controller registers the routes it opened at boot, which
+				// the pass's work legs resolve the class binding from.
+				registerResidencyRoutes(cr.cityPath, routes, cr.cityBeadStore)
+				t.Cleanup(func() { unregisterResidencyRoutes(cr.cityPath, routes) })
+			}
 
 			cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), DesiredStateResult{
 				State: map[string]TemplateParams{"worker-1": {
@@ -849,4 +864,159 @@ func (s *readCountingStore) Get(id string) (beads.Bead, error) {
 func (s *readCountingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.reads.Add(1)
 	return s.Store.List(query)
+}
+
+// staleTriggerPinStore is a CachingStore over backing, primed while the
+// trigger id carried no pin, after which the pin landed on backing alone: a
+// write made out of process (a worker's `gc bd update`), which reaches the
+// cache only at its next re-scan, while demand reads ready work live.
+func staleTriggerPinStore(t *testing.T, id string) (*beads.CachingStore, beads.Bead) {
+	t.Helper()
+	backing := &beads.MemStore{HonorExplicitIDs: true}
+	trigger := newTriggerOptionBead(t, backing, id, nil)
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if err := backing.SetMetadata(trigger.ID, dispatchOptionMetadataKey("effort"), "low"); err != nil {
+		t.Fatalf("SetMetadata(backing): %v", err)
+	}
+	if cached, err := cache.Get(trigger.ID); err != nil || cached.Metadata[dispatchOptionMetadataKey("effort")] != "" {
+		t.Fatalf("precondition: cached trigger = %+v, %v; want the pre-pin row", cached.Metadata, err)
+	}
+	return cache, trigger
+}
+
+// TestCityRuntimeBeadReconcileTick_ReadsTriggerPinsPastAStaleCache pins that a
+// pool seat's launch reads its trigger bead's opt_* pins from the store that
+// owns it, not from the controller's bead cache: on a single-store city with
+// the trigger in a rig, and on a split city with the trigger in the class
+// binding.
+func TestCityRuntimeBeadReconcileTick_ReadsTriggerPinsPastAStaleCache(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		triggerID string
+		split     bool
+	}{
+		{name: "rig-resident trigger", triggerID: "ra-1"},
+		{name: "binding-resident graph-class trigger on a split city", triggerID: "gcg-1", split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := beads.NewMemStore()
+			cache, trigger := staleTriggerPinStore(t, tc.triggerID)
+			rigStores := map[string]beads.Store{"alpha": cache}
+			sessions := beads.Store(work)
+			var routes *storageRoutes
+			if tc.split {
+				rigStores = map[string]beads.Store{"alpha": &beads.MemStore{HonorExplicitIDs: true}}
+				routes = splitRoutes(cache)
+				sessions = cache
+			}
+			if _, err := sessions.Create(beads.Bead{
+				Title:  "worker",
+				Type:   sessionBeadType,
+				Labels: []string{sessionBeadLabel, "agent:worker"},
+				Metadata: map[string]string{
+					"session_name":                          "worker-1",
+					"template":                              "worker",
+					"agent_name":                            "worker",
+					"pool_slot":                             "1",
+					poolManagedMetadataKey:                  boolMetadata(true),
+					"state":                                 string(sessionpkg.StateStartPending),
+					"pending_create_claim":                  "true",
+					"generation":                            "1",
+					beadmeta.TriggerBeadIDMetadataKey:       trigger.ID,
+					beadmeta.TriggerBeadStoreRefMetadataKey: "rig:alpha",
+				},
+			}); err != nil {
+				t.Fatalf("Create session bead: %v", err)
+			}
+			cfg := residencyTestConfig()
+			cfg.Agents = []config.Agent{{Name: "worker", Scope: "city", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)}}
+			sp := runtime.NewFake()
+			cr := &CityRuntime{
+				cityPath:            t.TempDir(),
+				cityName:            "test-city",
+				cfg:                 cfg,
+				sp:                  sp,
+				standaloneCityStore: work,
+				standaloneRigStores: rigStores,
+				storageRoutes:       routes,
+				sessionDrains:       newDrainTracker(),
+				rec:                 events.Discard,
+				stdout:              io.Discard,
+				stderr:              io.Discard,
+			}
+			if routes != nil {
+				registerResidencyRoutes(cr.cityPath, routes, cr.cityBeadStore)
+				t.Cleanup(func() { unregisterResidencyRoutes(cr.cityPath, routes) })
+			}
+
+			cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), DesiredStateResult{
+				State: map[string]TemplateParams{"worker-1": {
+					TemplateName:     "worker",
+					SessionName:      "worker-1",
+					Command:          "claude",
+					ResolvedProvider: optionSchemaProvider(),
+				}},
+				PoolDesiredCounts: map[string]int{"worker": 1},
+			}, cr.loadSessionBeadSnapshot(), nil, true)
+			if !cr.waitForAsyncStarts() {
+				t.Fatal("async starts did not settle after the tick")
+			}
+
+			var starts []runtime.Call
+			for _, call := range sp.SnapshotCalls() {
+				if call.Method == "Start" {
+					starts = append(starts, call)
+				}
+			}
+			if len(starts) != 1 {
+				t.Fatalf("runtime Start calls = %#v, want one start of the bound pool seat", starts)
+			}
+			if got, want := starts[0].Config.Command, "claude --effort low"; got != want {
+				t.Fatalf("started command = %q, want %q (the trigger's pin as its store holds it, not the cache's pre-pin row)", got, want)
+			}
+		})
+	}
+}
+
+// TestV2PrepareRowReadsTriggerPinsPastAStaleCache is the v2 start effect's
+// half of the same contract: prepareRow reads the trigger through the city
+// work legs (legsTriggerResolver), live, on both topologies.
+func TestV2PrepareRowReadsTriggerPinsPastAStaleCache(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		triggerID string
+		split     bool
+	}{
+		{name: "rig-resident trigger", triggerID: "ra-1"},
+		{name: "binding-resident graph-class trigger on a split city", triggerID: "gcg-1", split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			cfg := residencyTestConfig()
+			work := beads.NewMemStore()
+			cache, trigger := staleTriggerPinStore(t, tc.triggerID)
+			rigStores := map[string]beads.Store{"alpha": cache}
+			sessions := beads.Store(work)
+			if tc.split {
+				rigStores = nil
+				routes := splitRoutes(cache)
+				registerResidencyRoutes(cityPath, routes, func() beads.Store { return work })
+				t.Cleanup(func() { unregisterResidencyRoutes(cityPath, routes) })
+				sessions = cache
+			}
+			candidate := newTriggerSessionCandidate(t, sessions, trigger.ID, nil, "rig:alpha")
+			r := effectReads{legs: testWorkLegs(cityPath, cfg, work, rigStores).readOnly(), city: sessions, cityPath: cityPath}
+			w := &World{CityPath: cityPath, Env: &reconcileEnv{Cfg: cfg}}
+			prepared, err := prepareRow(r, w, candidate.info, candidate.tp, sessTranscriptUnknown)
+			if err != nil {
+				t.Fatalf("prepareRow: %v", err)
+			}
+			if !strings.Contains(prepared.cfg.Command, "--effort low") {
+				t.Fatalf("v2 prepared command = %q, want the trigger's pin --effort low as its store holds it", prepared.cfg.Command)
+			}
+		})
+	}
 }

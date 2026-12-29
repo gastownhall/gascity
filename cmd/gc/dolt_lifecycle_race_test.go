@@ -1,11 +1,18 @@
+//go:build unix
+
+// Every case drives managed dolt's lock/SIGKILL race through a shell shim
+// that ignores SIGTERM, and asserts on signal-delivery outcomes. Managed dolt
+// is gated off on Windows, and the signal semantics under test do not exist
+// there.
+
 package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -279,9 +286,6 @@ func TestStopManagedDoltWaitsForLockReleaseAfterExit(t *testing.T) {
 // process that is not our managed dolt server is not — that is exactly the
 // reused-PID case the escalation must skip.
 func TestManagedDoltProcessControllableGatesForcedStopByOwnership(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX process semantics required")
-	}
 	city, _ := raceTestCity(t, "")
 	layout, err := resolveManagedDoltRuntimeLayout(city)
 	if err != nil {
@@ -292,7 +296,11 @@ func TestManagedDoltProcessControllableGatesForcedStopByOwnership(t *testing.T) 
 	// Owned: cwd is the managed data dir, so the ownership inspection
 	// (processCWDMatches) attributes it to our server.
 	owned := startSigtermIgnoringProcess(t, dataDir)
-	if !managedDoltProcessControllable(owned, layout) {
+	ownedControllable, err := managedDoltProcessControllable(owned, layout)
+	if err != nil {
+		t.Fatalf("ownership inspection for pid %d: %v", owned, err)
+	}
+	if !ownedControllable {
 		t.Fatalf("owned managed dolt process pid %d reported not controllable; a genuine forced stop would be skipped", owned)
 	}
 
@@ -301,7 +309,145 @@ func TestManagedDoltProcessControllableGatesForcedStopByOwnership(t *testing.T) 
 	// kill must skip it.
 	unownedDir := t.TempDir()
 	unowned := startSigtermIgnoringProcess(t, unownedDir)
-	if managedDoltProcessControllable(unowned, layout) {
+	unownedControllable, err := managedDoltProcessControllable(unowned, layout)
+	if err != nil {
+		t.Fatalf("ownership inspection for pid %d: %v", unowned, err)
+	}
+	if unownedControllable {
 		t.Fatalf("unrelated process pid %d (cwd %s) reported controllable; forced stop would SIGKILL a reused PID", unowned, unownedDir)
+	}
+}
+
+// TestStopManagedDoltRefusesToClearStateWhenOwnershipUnreadableAfterSIGTERM
+// pins that an ownership read failing after SIGTERM is not mistaken for a
+// reused PID. The process is still alive and may still be our server, so stop
+// must fail with the identity error and leave the PID and runtime-state
+// records in place instead of clearing them.
+func TestStopManagedDoltRefusesToClearStateWhenOwnershipUnreadableAfterSIGTERM(t *testing.T) {
+	city, _ := raceTestCity(t, "[workspace]\nname = \"race-test\"\n\n[daemon]\ndolt_stop_timeout = \"0s\"\n")
+	shimLockReleaseTimeout(t, 150*time.Millisecond)
+
+	dataDir := filepath.Join(city, ".beads", "dolt")
+	pid := startSigtermIgnoringProcess(t, dataDir)
+	pidFile := os.Getenv("GC_DOLT_PID_FILE")
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+	stateFile := os.Getenv("GC_DOLT_STATE_FILE")
+	if err := writeDoltRuntimeStateFile(stateFile, doltRuntimeState{Running: true, PID: pid, DataDir: dataDir}); err != nil {
+		t.Fatalf("write runtime state: %v", err)
+	}
+
+	orig := managedDoltProcessControllableFn
+	t.Cleanup(func() { managedDoltProcessControllableFn = orig })
+	calls := 0
+	managedDoltProcessControllableFn = func(int, managedDoltRuntimeLayout) (bool, error) {
+		calls++
+		if calls == 1 {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: test", errManagedDoltIdentityUnavailable)
+	}
+
+	_, err := stopManagedDoltProcessWithOptions(city, "", false)
+	if !errors.Is(err, errManagedDoltIdentityUnavailable) {
+		t.Fatalf("stop with ownership unreadable after SIGTERM = %v, want errManagedDoltIdentityUnavailable", err)
+	}
+	if calls < 2 {
+		t.Fatalf("ownership check ran %d times; the test did not reach the post-SIGTERM re-check", calls)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Errorf("pid file was removed despite undecided ownership: %v", err)
+	}
+	state, err := readDoltRuntimeStateFile(stateFile)
+	if err != nil {
+		t.Fatalf("read runtime state: %v", err)
+	}
+	if !state.Running || state.PID != pid {
+		t.Errorf("runtime state was cleared despite undecided ownership: %+v", state)
+	}
+	if !pidAlive(pid) {
+		t.Error("process was killed despite undecided ownership")
+	}
+}
+
+// TestStopManagedDoltReportCarriesStartIdentity pins that the stop report
+// records the stopped process's start identity, snapshotted when the target is
+// chosen: a read after the SIGTERM lands finds the process gone and yields
+// nothing, which would leave recovery's pre-start cleanup unguarded.
+func TestStopManagedDoltReportCarriesStartIdentity(t *testing.T) {
+	city, _ := raceTestCity(t, "[workspace]\nname = \"stop-identity\"\n\n[daemon]\ndolt_stop_timeout = \"2s\"\n")
+	child := exec.Command("sleep", "60")
+	child.Dir = filepath.Join(city, ".beads", "dolt")
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	pid := child.Process.Pid
+	go func() { _ = child.Wait() }()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := os.WriteFile(os.Getenv("GC_DOLT_PID_FILE"), []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+
+	// Only a live process has a start identity: a snapshot taken after the
+	// SIGTERM (process gone) reads zero.
+	oldTicks := managedDoltTestReadStartTimeTicks
+	managedDoltTestReadStartTimeTicks = func(p int) uint64 {
+		if p == pid && syscall.Kill(p, 0) == nil {
+			return 4444
+		}
+		return 0
+	}
+	t.Cleanup(func() { managedDoltTestReadStartTimeTicks = oldTicks })
+
+	report, err := stopManagedDoltProcessWithOptions(city, "", false)
+	if err != nil {
+		t.Fatalf("stop error = %v, want nil", err)
+	}
+	if report.PID != pid || report.StartTimeTicks != 4444 {
+		t.Fatalf("stop report pid/ticks = %d/%d, want %d/4444 (identity must be snapshotted before the SIGTERM)", report.PID, report.StartTimeTicks, pid)
+	}
+	if report.StartIdentity != "" {
+		t.Fatalf("stop report StartIdentity = %q, want empty when ticks were read (ticks and ps-lstart identity are either/or)", report.StartIdentity)
+	}
+}
+
+// TestStopManagedDoltReportCarriesPsStartIdentityWithoutProc pins the no-/proc
+// route: when the start-ticks read yields zero, the stop report falls back to
+// the ps-lstart identity, snapshotted while the process is still alive, so
+// recovery's pre-start cleanup stays guarded on hosts without /proc.
+func TestStopManagedDoltReportCarriesPsStartIdentityWithoutProc(t *testing.T) {
+	city, _ := raceTestCity(t, "[workspace]\nname = \"stop-identity-ps\"\n\n[daemon]\ndolt_stop_timeout = \"2s\"\n")
+	child := exec.Command("sleep", "60")
+	child.Dir = filepath.Join(city, ".beads", "dolt")
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	pid := child.Process.Pid
+	go func() { _ = child.Wait() }()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := os.WriteFile(os.Getenv("GC_DOLT_PID_FILE"), []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+
+	oldTicks := managedDoltTestReadStartTimeTicks
+	managedDoltTestReadStartTimeTicks = func(int) uint64 { return 0 }
+	t.Cleanup(func() { managedDoltTestReadStartTimeTicks = oldTicks })
+	// Only a live process has a start identity, as above.
+	oldIdentity := managedDoltTestReadStartIdentity
+	managedDoltTestReadStartIdentity = func(p int) string {
+		if p == pid && syscall.Kill(p, 0) == nil {
+			return "lstart-4444"
+		}
+		return ""
+	}
+	t.Cleanup(func() { managedDoltTestReadStartIdentity = oldIdentity })
+
+	report, err := stopManagedDoltProcessWithOptions(city, "", false)
+	if err != nil {
+		t.Fatalf("stop error = %v, want nil", err)
+	}
+	if report.PID != pid || report.StartTimeTicks != 0 || report.StartIdentity != "lstart-4444" {
+		t.Fatalf("stop report pid/ticks/identity = %d/%d/%q, want %d/0/%q (identity must be snapshotted before the SIGTERM)", report.PID, report.StartTimeTicks, report.StartIdentity, pid, "lstart-4444")
 	}
 }

@@ -29,14 +29,15 @@ func cliGraphrouteDeps(cityPath string) graphroute.Deps {
 	return graphroute.Deps{
 		CityPath:              cityPath,
 		Resolver:              cliAgentResolver{},
-		DirectSessionResolver: cliDirectSessionResolver,
+		DirectSessionResolver: cliDirectSessionResolver(nil),
 	}
 }
 
 // applyGraphRouting delegates to graphroute.ApplyGraphRouting with CLI
 // dependencies.
 func applyGraphRouting(recipe *formula.Recipe, a *config.Agent, routedTo string, vars map[string]string, scopeKind, scopeRef, storeRef string, store beads.Store, cityName, cityPath string, cfg *config.City) error {
-	return graphroute.ApplyGraphRouting(recipe, a, routedTo, vars, "", scopeKind, scopeRef, storeRef, store, cityName, cfg, cliGraphrouteDeps(cityPath))
+	// store is the caller's graph/scope store, not the sessions class: graphroute resolves session targets through it, as it always has (typed-store T9(d)).
+	return graphroute.ApplyGraphRouting(recipe, a, routedTo, vars, "", scopeKind, scopeRef, storeRef, beads.SessionStore{Store: store}, cityName, cfg, cliGraphrouteDeps(cityPath))
 }
 
 var (
@@ -58,11 +59,54 @@ var (
 	// At the former 30s cap each graph hop could wait up to ~30s, so a
 	// multi-step workflow accumulated minutes of pure wake latency (the bulk of
 	// the TestGraphWorkflowSuccessPath flake). 5s keeps the loop responsive
-	// across hops while still backing off from the 1s base; the cost is one
-	// serve loop polling every 5s rather than 30s when a city is fully idle.
+	// across hops while still backing off from the 1s base. This is the
+	// responsive-tier cap; once the loop has been continuously empty for
+	// workflowServeDeepIdleThreshold sweeps and no workflow is in progress, it
+	// relaxes further to workflowServeDeepIdleSleep (see below), so a fully idle
+	// city eventually polls every 30s rather than every 5s.
 	// (Complementary to the wake-debounce coalescing below, which only helps
 	// the event-arrival path; a raw-bd-write close publishes no event.)
 	workflowServeMaxIdleSleep = 5 * time.Second
+	// workflowServeDeepIdleSleep is the sleep cap once the loop has been
+	// continuously empty for workflowServeDeepIdleThreshold consecutive sweeps
+	// and no workflow is in progress in the ledgers this dispatcher reads
+	// (workflowServeWorkflowInProgress). A running workflow keeps the 5s cap,
+	// however long one of its steps takes: an empty queue alone cannot tell a
+	// long worker step from an idle city.
+	//
+	// Each sweep costs one Ready read per ledger leg (one `bd ready` call on a
+	// bd leg). At the 5s cap a fully idle city pays that ~12x/min per dispatcher
+	// forever; on a multi-dispatcher city this idle polling was the dominant
+	// residual store load behind gastownhall/gascity#2463 (~50 serve events/min
+	// per dispatcher, dolt pegged while the city was otherwise quiescent,
+	// measured when each sweep still forked several `bd` subprocesses). The deep
+	// cap only engages after ~52s of continuous emptiness (the 1s/2s/4s ramp
+	// plus nine 5s sweeps), and any relevant event or non-empty drain resets
+	// idleSweeps to 0, restoring the responsive 1s→5s ladder. The only cost is
+	// worst-case pickup latency for a workflow started without a city event (raw
+	// `bd` writes, see workflowServeMaxIdleSleep comment above) after a
+	// sustained quiet period: ≤30s for its first hop.
+	//
+	// Sustained transient work-query failures count as empty sweeps: a
+	// timed-out/saturated-store drain is downgraded to an empty sweep in
+	// runWorkflowServeFollow (it must not kill the long-running dispatcher), and
+	// the SessionWorkQueryFailed event it publishes is not workflowEventRelevant,
+	// so it does not reset idleSweeps. After 12 failed sweeps the cap stretches
+	// to 30s only if the in-progress check succeeds and finds no workflow, which
+	// sheds load from a struggling store. If the check fails too, whether a
+	// workflow is running is unknown and the cap stays at 5s.
+	workflowServeDeepIdleSleep = 30 * time.Second
+	// workflowServeDeepIdleThreshold is the consecutive-empty-sweep count at
+	// which the deep-idle cap engages. ≤0 disables deep idle entirely.
+	workflowServeDeepIdleThreshold = 12
+	// workflowServeWorkflowInProgress reports whether a workflow is in progress
+	// in the ledgers the dispatcher for a store path reads. Injectable for tests.
+	workflowServeWorkflowInProgress = controlWorkflowInProgress
+	// workflowServeDeepIdleRecheckSweeps is how many sweeps to wait after the
+	// in-progress check answers "yes" or fails before asking again (about 5
+	// minutes at the 5s cap), so a running workflow does not pay for the check
+	// on every sweep.
+	workflowServeDeepIdleRecheckSweeps = 60
 	// workflowServeWakeDebounce is the coalescing window opened once the first
 	// relevant event wakes the --follow loop. Additional buffered events that
 	// arrive during the window are drained and folded into the same wake so a
@@ -100,10 +144,21 @@ var (
 // followSleepDuration returns the sleep interval the --follow loop should use
 // before its next drain, given how many consecutive idle sweeps have passed.
 // The idle sweep count doubles the base interval on each step, capped at
-// workflowServeMaxIdleSleep. Fixes gastownhall/gascity#1028.
+// workflowServeMaxIdleSleep. Fixes gastownhall/gascity#1028. From
+// workflowServeDeepIdleThreshold sweeps on it returns the deep-idle cap,
+// workflowServeDeepIdleSleep; the count alone cannot show that no workflow is
+// running, so the caller gates that tier (gatedFollowSleepDuration).
 func followSleepDuration(idleSweeps int) time.Duration {
 	if idleSweeps <= 0 {
 		return workflowServeWakeSweepInterval
+	}
+	if workflowServeDeepIdleThreshold > 0 && idleSweeps >= workflowServeDeepIdleThreshold {
+		// Sustained emptiness: back off to the deep-idle cap (never below the
+		// responsive cap, in case a test or override inverts the two).
+		if workflowServeDeepIdleSleep > workflowServeMaxIdleSleep {
+			return workflowServeDeepIdleSleep
+		}
+		return workflowServeMaxIdleSleep
 	}
 	const maxShift = 30
 	shift := idleSweeps
@@ -115,6 +170,34 @@ func followSleepDuration(idleSweeps int) time.Duration {
 		return workflowServeMaxIdleSleep
 	}
 	return d
+}
+
+// gatedFollowSleepDuration is followSleepDuration with the deep-idle tier held
+// back to the responsive cap unless no workflow is in progress for storePath.
+// recheckAt is the idle sweep count before which a held answer is not asked
+// again; the caller passes back the value the previous sweep returned.
+func gatedFollowSleepDuration(agentName, storePath string, idleSweeps, recheckAt int) (sleepDur time.Duration, nextRecheckAt int) {
+	if idleSweeps == 0 {
+		recheckAt = 0
+	}
+	sleepDur = followSleepDuration(idleSweeps)
+	if sleepDur <= workflowServeMaxIdleSleep {
+		return sleepDur, recheckAt
+	}
+	// The deep tier is only for a city with no workflow in progress. "No" is
+	// asked again before every deep sleep; "yes" and "unknown" hold the
+	// responsive cap.
+	if idleSweeps < recheckAt {
+		return workflowServeMaxIdleSleep, recheckAt
+	}
+	inProgress, err := workflowServeWorkflowInProgress(storePath)
+	if err != nil {
+		workflowTracef("serve deep-idle-check agent=%s err=%v", agentName, err)
+	}
+	if inProgress || err != nil {
+		return workflowServeMaxIdleSleep, idleSweeps + workflowServeDeepIdleRecheckSweeps
+	}
+	return sleepDur, recheckAt
 }
 
 const workflowServeScanLimit = 20
@@ -288,6 +371,9 @@ func runWorkflowServe(agentName string, follow bool, _ io.Writer, stderr io.Writ
 	}
 	resolveRigPaths(cityPath, cfg.Rigs)
 	warnLegacyWorkflowTracePath(cityPath, cfg.Rigs, stderr)
+	if follow {
+		applyManagedWorkflowTraceDefault(cityPath)
+	}
 	if agentName == "" {
 		agentName = os.Getenv("GC_ALIAS")
 	}
@@ -348,6 +434,24 @@ func requireWorkflowServeFollowSessionEnv() error {
 		return fmt.Errorf("control dispatcher follow mode requires managed session env (%s not set)", strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// applyManagedWorkflowTraceDefault gives a managed control dispatcher its
+// workflow trace: GC_WORKFLOW_TRACE when set, else the
+// GC_CONTROL_DISPATCHER_TRACE_DEFAULT the session was launched with, else the
+// city default under .gc/runtime/. The result is exported so the processes the
+// dispatcher runs trace to the same file, and its directory is created; when
+// that fails, opening the trace reports it.
+func applyManagedWorkflowTraceDefault(cityPath string) {
+	path := strings.TrimSpace(os.Getenv("GC_WORKFLOW_TRACE"))
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("GC_CONTROL_DISPATCHER_TRACE_DEFAULT"))
+	}
+	if path == "" {
+		path = citylayout.ControlDispatcherTraceDefaultPath(cityPath)
+	}
+	_ = os.Setenv("GC_WORKFLOW_TRACE", path)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 }
 
 func legacyWorkflowTracePaths(cityPath string, rigs []config.Rig) []string {
@@ -455,34 +559,27 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 				os.Getenv("GC_SESSION_ID"), os.Getenv("GC_TEMPLATE"), serveQuery, err)
 			return result, fmt.Errorf("querying control work for %s: %w", agentCfg.QualifiedName(), err)
 		}
-		if len(queue) == 0 {
-			if result.processedAny && idlePolls < workflowServeIdlePollAttempts {
-				idlePolls++
-				workflowTracef("serve idle-retry agent=%s attempt=%d", agentCfg.QualifiedName(), idlePolls)
-				time.Sleep(workflowServeIdlePollInterval)
-				continue
-			}
-			workflowTracef("serve idle-exit agent=%s", agentCfg.QualifiedName())
-			return result, nil
-		}
-		idlePolls = 0
 		processedThisCycle := false
 		pendingCount := 0
+		skippedCount := 0
 		for _, candidate := range queue {
 			beadID := candidate.ID
 			kind := strings.TrimSpace(candidate.Metadata[beadmeta.KindMetadataKey])
 			workflowTracef("serve process bead=%s kind=%s store=%s", beadID, kind, storePath)
-			// controlDispatcherServe currently returns nil both when it
-			// successfully advanced a control bead AND when ProcessControl
-			// chose to no-op (e.g., status != "open"). The caller cannot
-			// tell those apart without cross-referencing the store, so the
-			// trace line just below was previously identical in both
-			// cases. That masked a 20-minute stall on ga-ttn5z's retry
-			// control ga-fw2fm. The silent no-op now emits a separate
-			// `process-control ... skip reason=bead_not_open` line inside
-			// ProcessControl itself; see runtime.go.
+			// controlDispatcherServe returns nil only when the control bead
+			// advanced. A dispatch ProcessControl made no change to (status
+			// not open, a spawned fanout waiting on its finalize) arrives as
+			// errControlNotProcessed: a skip, which is neither progress nor
+			// pending, so it writes no wake file and does not hold the
+			// --follow backoff at its floor.
 			callsBefore, started := snapshotControlBdCalls(), time.Now()
 			if err := controlDispatcherServe(cityPath, storePath, beadID, io.Discard, stderr, emits); err != nil {
+				if errors.Is(err, errControlNotProcessed) {
+					skippedCount++
+					calls := snapshotControlBdCalls().since(callsBefore)
+					workflowTracef("serve skipped bead=%s kind=%s bd_reads=%d bd_writes=%d dur=%s", beadID, kind, calls.reads, calls.writes, time.Since(started).Round(time.Millisecond))
+					continue
+				}
 				if errors.Is(err, dispatch.ErrControlPending) {
 					pendingCount++
 					// Same rule as the transient arm below: a pending bead
@@ -528,6 +625,10 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 			processedThisCycle = true
 		}
 		if processedThisCycle {
+			// Only progress restarts the idle re-polls: a stale row that keeps
+			// the queue non-empty must not, or a skip-only pass after real
+			// progress would re-poll forever.
+			idlePolls = 0
 			// Signal workers to skip their poll sleep: new step beads may be ready.
 			writeDispatchWakeFile(cityPath)
 			continue
@@ -536,6 +637,19 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 			workflowTracef("serve pending-queue agent=%s count=%d", agentCfg.QualifiedName(), pendingCount)
 			return result, nil
 		}
+		// Nothing advanced and nothing is pending: the queue was empty or
+		// held only skips. Either way this is the idle path.
+		if skippedCount > 0 {
+			workflowTracef("serve skip-queue agent=%s count=%d", agentCfg.QualifiedName(), skippedCount)
+		}
+		if result.processedAny && idlePolls < workflowServeIdlePollAttempts {
+			idlePolls++
+			workflowTracef("serve idle-retry agent=%s attempt=%d", agentCfg.QualifiedName(), idlePolls)
+			time.Sleep(workflowServeIdlePollInterval)
+			continue
+		}
+		workflowTracef("serve idle-exit agent=%s", agentCfg.QualifiedName())
+		return result, nil
 	}
 }
 
@@ -562,6 +676,7 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 	go pumpWorkflowEvents(done, watcher, eventCh)
 
 	idleSweeps := 0
+	deepIdleRecheckAt := 0
 	var pendingWakeErr error
 	for {
 		drainResult, err := drainWorkflowServeWork(agentCfg, cityPath, storePath, workQuery, workEnv, stderr)
@@ -591,7 +706,8 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 		if drainResult.processedAny || drainResult.pendingAny {
 			idleSweeps = 0
 		}
-		sleepDur := followSleepDuration(idleSweeps)
+		var sleepDur time.Duration
+		sleepDur, deepIdleRecheckAt = gatedFollowSleepDuration(agentCfg.QualifiedName(), storePath, idleSweeps, deepIdleRecheckAt)
 		workflowTracef(
 			"serve wait agent=%s idle_sweeps=%d sleep=%s processed=%t pending=%t",
 			agentCfg.QualifiedName(),
@@ -805,6 +921,12 @@ func controlReadyRoutedDemandArgs() string {
 	return config.PoolDemandServeRulesForQuery().ShellArgs()
 }
 
+// workflowServeControlReadyQueryForBeads renders the control dispatcher's work
+// query. In production the text is a protocol marker answered in-process by
+// tryControlReadyScan (dispatch_control_ready.go) and never executed: the
+// emit_ready lines below are exercised only by tests that run the script
+// directly, and an external `bd ready` is blind to the gc.work_outcome=blocked
+// veto.
 func workflowServeControlReadyQueryForBeads(agentCfg config.Agent, beadsCfg config.BeadsConfig, controlSessionNames ...string) string {
 	target := strings.TrimSpace(agentCfg.QualifiedName())
 	if target == "" {

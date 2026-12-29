@@ -99,6 +99,20 @@ func funnelSkipCity(t *testing.T, stranded bool) (cityPath string, relic beads.B
 	return cityPath, relic
 }
 
+// forgetSharedContainmentVerdict removes the city's shared containment
+// verdict (storage_containment_shared_verdict.go), so the next gate runs the
+// full check instead of accepting the verdict an earlier one left.
+func forgetSharedContainmentVerdict(t *testing.T, cityPath string) {
+	t.Helper()
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	if err != nil {
+		t.Fatalf("loading the split city config: %v", err)
+	}
+	if err := os.Remove(containmentVerdictPath(mustResolveInfraTarget(t, cityPath, cfg))); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("removing the shared containment verdict: %v", err)
+	}
+}
+
 // freshByIDProcess drops every per-process memo the by-id door reads, as a new
 // `gc bd` process starts with none.
 func freshByIDProcess(t *testing.T) {
@@ -146,6 +160,11 @@ func TestGcBdShowOfAWorkIDMakesNoWorkStoreListing(t *testing.T) {
 	}
 
 	freshByIDProcess(t)
+	// Serving the fixture left the one-shot fallback's shared verdict at the
+	// binding root, which a gate inside its freshness accepts without listing
+	// the work store; dropped here, so the control's gate takes the census
+	// this test needs to see.
+	forgetSharedContainmentVerdict(t, cityPath)
 	stdout.Reset()
 	stderr.Reset()
 	if code := doBd([]string{"show", relic.ID, "--json"}, &stdout, &stderr); code != 0 {
@@ -206,7 +225,10 @@ func TestByIDFunnelSkipChangesNoAnswer(t *testing.T) {
 		manifest funnelSkipManifest
 	}{
 		{name: "served", stranded: false, manifest: skipManifestRead},
-		{name: "refused", stranded: true, manifest: skipManifestRead},
+		// A stranded city whose manifest reads serves degraded
+		// (infraMigrationReport.servesDegraded): served answers, with the
+		// gate's diagnostics and warning as its boot output.
+		{name: "stranded, served degraded", stranded: true, manifest: skipManifestRead},
 		{name: "served without a manifest", stranded: false, manifest: skipManifestMissing},
 		{name: "refused without a manifest", stranded: true, manifest: skipManifestMissing},
 		{name: "served with an unreadable manifest", stranded: false, manifest: skipManifestUnreadable},
@@ -218,7 +240,7 @@ func TestByIDFunnelSkipChangesNoAnswer(t *testing.T) {
 			shapeFunnelSkipManifest(t, bindingTargetOf(t, cityPath), tc.manifest, collected)
 			maySkip := tc.manifest == skipManifestRead
 			bootStderr := captureCLIStorageStderr(t)
-			funnelBoot, refused := funnelBootStderr(t, cityPath, bootStderr)
+			funnelBoot, noisy := funnelBootStderr(t, cityPath, bootStderr)
 			droppedBoot := false
 			for _, row := range []struct {
 				argv    []string
@@ -237,10 +259,10 @@ func TestByIDFunnelSkipChangesNoAnswer(t *testing.T) {
 				if skipped != row.maySkip {
 					t.Errorf("%v: skipped the funnel = %v, want %v", row.argv, skipped, row.maySkip)
 				}
-				droppedBoot = droppedBoot || (skipped && refused)
+				droppedBoot = droppedBoot || (skipped && noisy)
 			}
-			if refused && maySkip && !droppedBoot {
-				t.Error("no skipped read on the refused city dropped the funnel's boot output, so the stderr rows compared nothing")
+			if noisy && maySkip && !droppedBoot {
+				t.Error("no skipped read on the refused or degraded city dropped the funnel's boot output, so the stderr rows compared nothing")
 			}
 		})
 	}
@@ -282,19 +304,22 @@ func shapeFunnelSkipManifest(t *testing.T, target infraBindingTarget, shape funn
 }
 
 // funnelBootStderr resolves the funnel in a fresh process and returns what its
-// boot gate printed to bootStderr, and whether it refused the city. It must
-// print exactly when it refuses.
-func funnelBootStderr(t *testing.T, cityPath string, bootStderr *bytes.Buffer) (out string, refused bool) {
+// boot gate printed to bootStderr, and whether it printed anything. It must
+// print exactly when it refuses the city or serves it degraded.
+func funnelBootStderr(t *testing.T, cityPath string, bootStderr *bytes.Buffer) (out string, noisy bool) {
 	t.Helper()
 	freshByIDProcess(t)
 	bootStderr.Reset()
-	sessions, _ := cliStorageRoutes(cityPath).storeFor(coordclass.ClassSessions)
-	_, refused = sessions.(refusedClassStore)
+	routes := cliStorageRoutes(cityPath)
+	sessions, _ := routes.storeFor(coordclass.ClassSessions)
+	_, refused := sessions.(refusedClassStore)
+	degraded := !refused && routes.bootVerdict.servesDegraded()
+	noisy = refused || degraded
 	out = bootStderr.String()
-	if (out != "") != refused {
-		t.Fatalf("the funnel's own boot stderr is %q (refused=%v); want boot output exactly when it refuses", out, refused)
+	if (out != "") != noisy {
+		t.Fatalf("the funnel's own boot stderr is %q (refused=%v, degraded=%v); want boot output exactly when it refuses or serves degraded", out, refused, degraded)
 	}
-	return out, refused
+	return out, noisy
 }
 
 // compareFunnelSkipRow asks the door for argv twice from a fresh process: once
