@@ -1828,6 +1828,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes command names only on a split city: any flag on it other than a bare
   `-h` or `--help` is refused. Single-store cities are unchanged.
 
+- **A short-lived gc process no longer starts a storage containment check it
+  cannot finish on a Beads Cloud work store.** A process whose parent handed it
+  a deadline under a minute away (`GC_HOOK_DEADLINE` or
+  `GC_STORE_OPEN_DEADLINE`, as `gc hook run` and an order's condition check
+  do) waits for the controller's check or one another process left, until
+  just before its deadline, and otherwise refuses with the same "retry
+  shortly" error. Before, such a process took the check over, was killed
+  partway through it, and left nothing for the next process. After a failed
+  check of a Beads Cloud work store, the controller retries on its normal
+  schedule instead of waiting ten times as long as the failed check took.
+  Both of these apply only to Beads Cloud work stores. On every work store, a
+  command waiting on another process's check now picks up the controller's
+  check as soon as the controller publishes it, instead of waiting out 45
+  seconds and refusing. A command that already waited 45 seconds for another
+  process's check no longer waits again each time it resolves its storage:
+  it accepts a check that has landed meanwhile, takes the check over if the
+  other process has finished without leaving one, or refuses at once.
+
 - **A work bead whose blocker is open in another store is no longer served as
   ready when its work store is served over http.** The controller's cache took
   that store's rows, which carry no dependency edges, as each bead's whole edge
