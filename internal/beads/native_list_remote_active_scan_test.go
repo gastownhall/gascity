@@ -41,9 +41,11 @@ func activeScanLedger() []*beadslib.Issue {
 
 // TestActiveScanPlan: the cache's scan of a library-extension store carries
 // the exclusion and the active-scan bound; the census keeps the whole-ledger
-// request; a plain List, a local store and the kill switch send what they
-// sent; a store whose server refused the exclusion sends the cache's scan as
-// the whole-ledger scan.
+// request; a plain List and the kill switch send what they sent; a store whose
+// server refused the exclusion sends the cache's scan as the whole-ledger scan.
+// A local store's full scan carries the exclusion, named as one or not, unless
+// it wants closed rows, and never the bound; its other listings send what they
+// sent.
 func TestActiveScanPlan(t *testing.T) {
 	census := ListQuery{IncludeClosed: true, TierMode: TierBoth, AllowScan: true}
 	remote := (&recordingListReader{}).store(true)
@@ -60,7 +62,11 @@ func TestActiveScanPlan(t *testing.T) {
 		{name: "an issues-tier scan of active rows", store: remote, query: ListQuery{AllowScan: true}, fullScan: true, exclude: []string{"closed"}, limit: nativeListRemoteActiveScanOneReadLimit},
 		{name: "the census", store: remote, query: census, fullScan: true, limit: nativeListRemoteFullScanOneReadLimit},
 		{name: "the cache's scan as a plain List", store: remote, query: cacheFullScanQuery()},
-		{name: "the cache's scan of a local store", store: local, query: cacheFullScanQuery(), fullScan: true},
+		{name: "the cache's scan of a local store", store: local, query: cacheFullScanQuery(), fullScan: true, exclude: []string{"closed"}},
+		{name: "a plain List scan of a local store", store: local, query: ListQuery{AllowScan: true}, exclude: []string{"closed"}},
+		{name: "the census of a local store", store: local, query: census, fullScan: true},
+		{name: "a label on a local store", store: local, query: ListQuery{Label: "gc:session"}},
+		{name: "a limited scan of a local store", store: local, query: ListQuery{AllowScan: true, Limit: 3}},
 		{name: "a limited active scan", store: remote, query: ListQuery{AllowScan: true, Limit: 3}, fullScan: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -851,11 +851,9 @@ func TestNativeDoltStorePreservesNonStringMetadataAsJSONText(t *testing.T) {
 
 // A default listing converts the upstream row and returns no closed bead.
 //
-// The closed exclusion used to be asserted on the backing FILTER, and after the
-// read re-point there is no filter here to assert on: issueops.ListRequest has
-// no ExcludeStatus member and the request deliberately drops every status
-// exclusion (nativeListReadRequest), so gc's own three-value status projection
-// is the whole of it. The protection is therefore re-pinned where it is now
+// The closed exclusion used to be asserted on the backing FILTER. The one a full
+// scan's request names (listPlan) only saves the read: gc's own three-value
+// status projection decides. The protection is therefore re-pinned where it is
 // decided — on the ANSWER, with a closed row in the backing's reply.
 func TestNativeDoltStoreListDelegatesAndConvertsIssues(t *testing.T) {
 	createdAt := time.Date(2026, 5, 17, 11, 0, 0, 0, time.UTC)

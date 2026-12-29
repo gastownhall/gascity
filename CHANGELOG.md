@@ -45,6 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-reads such a store's Ready itself; a store served from an exact cache
   (SQLite) is read as before.
 
+- **A full scan of a Dolt store gc reads itself leaves closed beads out
+  again.** The bead cache's prime and reconcile, the order dispatcher's
+  open-work index, the worktree reaper and several `gc doctor` checks scan a
+  store for every bead that is not closed. gc 1.5.3 left the closed ones out
+  in the query. Since the native store moved to the beads library's read role,
+  gc read the whole ledger and dropped them itself, so each scan grew with the
+  store's closed history. The query names the exclusion again, on a store gc
+  opens itself through the linked beads library. The beads and their order are
+  unchanged. Beside 16,000 closed beads, a scan of 500 active ones takes about
+  18 ms instead of 340 ms (Dolt 2.6.0). Listings that filter by a key, name a
+  status or carry a limit read as before, and so do stores read through the bd
+  CLI, DoltLite and SQLite stores.
+
 - **Each v2 demand repairs run reads a store's open list once.** Its two
   collections each read the live open list of every store they share, so a
   store both of them read was read twice per run. The second collection now
