@@ -1894,8 +1894,13 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 			if !cityOwnsInitializedBdStore(cityPath) {
 				return out, err
 			}
+			// A deferred restart left the server running, so the retry below
+			// can still reach it. Any other recovery failure ends here.
 			if recErr := recoverManagedBDCommand(cityPath); recErr != nil {
-				return out, err
+				var deferred *providerRecoverDeferredError
+				if !errors.As(recErr, &deferred) {
+					return out, err
+				}
 			}
 		}
 		bdCommandRetrySleep(bdCommandRetryBaseDelay)

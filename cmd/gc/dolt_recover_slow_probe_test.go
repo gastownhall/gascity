@@ -148,26 +148,45 @@ func recoveryOpsRefusingStart(counts *countedRecoveryOps) managedDoltRecoveryOps
 
 func TestRecoverManagedDoltDoesNotStopServerWhenPortHolderIsUnknown(t *testing.T) {
 	skipSlowCmdGCTest(t, "runs recovery against a listening dolt stand-in")
-	cityPath := setupRecoveryTestCity(t)
-	server := startRecordedSilentDolt(t, cityPath, unknowableHolderSilentMode(t))
-	port := strconv.Itoa(server.port)
-	if holder := findPortHolderPID(port, server.pid); holder != 0 {
-		t.Fatalf("precondition: findPortHolderPID(%s) = %d, want 0 (holder unknown)", port, holder)
+	tests := []struct {
+		name string
+		// hide makes the holder lookup inconclusive and returns how the
+		// stand-in server must run for it.
+		hide func(t *testing.T) string
+	}{
+		{name: "this platform's inspection", hide: unknowableHolderSilentMode},
+		{name: "lsof times out on a host without kernel socket tables", hide: func(t *testing.T) string {
+			previous := managedDoltKernelListenerPID
+			managedDoltKernelListenerPID = func(int, ...int) (int, bool) { return 0, false }
+			t.Cleanup(func() { managedDoltKernelListenerPID = previous })
+			installStalledLsof(t)
+			return silentDoltInspectable
+		}},
 	}
-	var counts countedRecoveryOps
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath := setupRecoveryTestCity(t)
+			server := startRecordedSilentDolt(t, cityPath, tt.hide(t))
+			port := strconv.Itoa(server.port)
+			if holder := findPortHolderPID(port, server.pid); holder != 0 {
+				t.Fatalf("precondition: findPortHolderPID(%s) = %d, want 0 (holder unknown)", port, holder)
+			}
+			var counts countedRecoveryOps
 
-	_, err := recoverManagedDoltProcessWithOps(cityPath, "127.0.0.1", port, "root", "warning", 2*time.Second, recoveryOpsRefusingStart(&counts))
+			_, err := recoverManagedDoltProcessWithOps(cityPath, "127.0.0.1", port, "root", "warning", 2*time.Second, recoveryOpsRefusingStart(&counts))
 
-	var deferred *managedDoltRecoveryDeferredError
-	if !errors.As(err, &deferred) {
-		t.Errorf("recover error = %v, want *managedDoltRecoveryDeferredError", err)
-	}
-	if counts.stops != 0 || counts.starts != 0 {
-		t.Errorf("stop calls = %d, start calls = %d, want none", counts.stops, counts.starts)
-	}
-	server.requireRunning(t)
-	if !t.Failed() {
-		requireRecoveryStreakPID(t, cityPath, server.pid)
+			var deferred *managedDoltRecoveryDeferredError
+			if !errors.As(err, &deferred) {
+				t.Errorf("recover error = %v, want *managedDoltRecoveryDeferredError", err)
+			}
+			if counts.stops != 0 || counts.starts != 0 {
+				t.Errorf("stop calls = %d, start calls = %d, want none", counts.stops, counts.starts)
+			}
+			server.requireRunning(t)
+			if !t.Failed() {
+				requireRecoveryStreakPID(t, cityPath, server.pid)
+			}
+		})
 	}
 }
 

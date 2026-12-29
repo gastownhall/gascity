@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -37,9 +38,10 @@ func resolveManagedDoltUnresponsiveRestartAfter(cityPath string) (time.Duration,
 	return cfg.Daemon.DoltUnresponsiveRestartAfterDuration(), diagnostics
 }
 
-// managedDoltRecoveryDeferredError reports that recovery left an owned, live,
-// listening managed dolt running because it has failed SQL observations for
-// less than the configured unresponsive window.
+// managedDoltRecoveryDeferredError reports that recovery left a listening
+// managed dolt running: an owned one that has failed SQL observations for less
+// than the configured unresponsive window, or one whose listener could not be
+// inspected (Identity.PID is 0).
 type managedDoltRecoveryDeferredError struct {
 	Identity managedDoltServerIdentity
 	Elapsed  time.Duration
@@ -48,6 +50,10 @@ type managedDoltRecoveryDeferredError struct {
 }
 
 func (e *managedDoltRecoveryDeferredError) Error() string {
+	if e.Identity.PID == 0 {
+		return fmt.Sprintf("managed dolt failed its SQL check (%v) and the listener on port %d could not be inspected; not restarting it",
+			e.Cause, e.Identity.Port)
+	}
 	return fmt.Sprintf("managed dolt (pid %d, port %d) is live and listening but failed its SQL check (%v); deferring restart until it has been unresponsive for %s (so far %s)",
 		e.Identity.PID, e.Identity.Port, e.Cause, e.Window, e.Elapsed.Round(time.Second))
 }
@@ -61,7 +67,8 @@ func (e *managedDoltRecoveryDeferredError) Unwrap() error {
 // port the city's runtime state reports after a rebind. Ownership is proven
 // either by the process arguments/working directory or by this city's runtime
 // state recording that PID on that port; a process with deleted data inodes
-// or an unreadable start time is not eligible.
+// is not eligible. An identity with PID 0 means a listener may be there but
+// could not be inspected, which is no proof that the server is gone.
 func managedDoltLiveListenerIdentity(cityPath string, layout managedDoltRuntimeLayout, port string) (managedDoltServerIdentity, bool) {
 	ports := []string{strings.TrimSpace(port)}
 	if observed := recoverManagedDoltObservedPort(cityPath, port); observed != "" {
@@ -82,17 +89,31 @@ func managedDoltOwnedListenerIdentity(cityPath string, layout managedDoltRuntime
 	}
 	recorded := managedDoltRecordedPIDForPort(cityPath, layout, portNum)
 	holder := findPortHolderPID(port, recorded)
-	if holder <= 0 || !pidAlive(holder) {
-		return managedDoltServerIdentity{}, false
+	// The record proves ownership only of a holder the inspection named.
+	named := holder > 0 && pidAlive(holder)
+	if !named {
+		// The holder lookup also comes back empty when it cannot read or
+		// finish, so only a refused connection shows that nothing listens.
+		if errors.Is(managedDoltTCPProbe("127.0.0.1", port), syscall.ECONNREFUSED) {
+			return managedDoltServerIdentity{}, false
+		}
+		holder = recorded
+		if holder <= 0 || !pidAlive(holder) {
+			holder = managedPIDFromPSByConfig(layout.ConfigFile)
+		}
+		if holder <= 0 {
+			return managedDoltServerIdentity{}, false
+		}
 	}
+	unidentified := managedDoltServerIdentity{Port: portNum}
 	var owned, deleted bool
-	if holder == recorded {
+	if named && holder == recorded {
 		owned, deleted = true, processHasDeletedDataInodes(holder, layout.DataDir)
 	} else {
 		var inspectErr error
 		owned, deleted, inspectErr = inspectManagedDoltOwnership(holder, layout)
 		if inspectErr != nil {
-			return managedDoltServerIdentity{}, false
+			return unidentified, true
 		}
 	}
 	if !owned || deleted {
@@ -100,7 +121,7 @@ func managedDoltOwnedListenerIdentity(cityPath string, layout managedDoltRuntime
 	}
 	startTime, err := pidutil.StartTime(holder)
 	if err != nil || strings.TrimSpace(startTime) == "" {
-		return managedDoltServerIdentity{}, false
+		return unidentified, pidAlive(holder)
 	}
 	return managedDoltServerIdentity{PID: holder, StartTime: startTime, Port: portNum}, true
 }
@@ -147,6 +168,9 @@ func gateManagedDoltUnresponsiveRestart(cityPath, port string, layout managedDol
 	if !live {
 		return stop, nil
 	}
+	if identity.PID == 0 {
+		return stop, deferUninspectedManagedDoltRestart(layout, identity, window, cause, ops)
+	}
 	path := managedDoltRecoveryStatePath(layout)
 	state, diagnostic, err := readManagedDoltRecoveryState(path)
 	if err != nil {
@@ -172,6 +196,9 @@ func gateManagedDoltUnresponsiveRestart(cityPath, port string, layout managedDol
 		return stop, fmt.Errorf("managed dolt (pid %d, port %d) failed its SQL check (%w); not restarting without recovery history: %w", identity.PID, identity.Port, cause, err)
 	}
 	current, stillLive := ops.liveListener(cityPath, layout, port)
+	if stillLive && current.PID == 0 {
+		return stop, deferUninspectedManagedDoltRestart(layout, current, window, cause, ops)
+	}
 	if stillLive && current != identity {
 		fresh := managedDoltUnresponsiveStreak{managedDoltServerIdentity: current, FirstFailedAt: now, LastFailedAt: now, Failures: 1}
 		return stop, deferManagedDoltRestart(layout, state, fresh, window, cause, ops, report)
@@ -179,6 +206,46 @@ func gateManagedDoltUnresponsiveRestart(cityPath, port string, layout managedDol
 	stop.Elapsed = elapsed
 	stop.Identity = identity
 	return stop, nil
+}
+
+// deferUninspectedManagedDoltRestart records and returns the deferral for a
+// listener that could not be inspected. Without an identity there is nothing to
+// count the window against, so the history is left alone.
+func deferUninspectedManagedDoltRestart(layout managedDoltRuntimeLayout, identity managedDoltServerIdentity, window time.Duration, cause error, ops managedDoltRecoveryOps) error {
+	deferred := &managedDoltRecoveryDeferredError{Identity: identity, Window: window, Cause: cause}
+	entry := managedDoltRecoveryJournalEntry{
+		Action:  managedDoltJournalDefer,
+		Reason:  deferred.Error(),
+		Elapsed: managedDoltJournalNotApplicable,
+		Window:  window,
+		Port:    strconv.Itoa(identity.Port),
+	}
+	if err := appendManagedDoltRecoveryJournal(layout.LogFile, ops.now(), entry, ops.caller); err != nil {
+		return errors.Join(deferred, err)
+	}
+	return deferred
+}
+
+// retainOrCleanUpStartedManagedDolt handles a just-started server whose first
+// health check failed with cause. A check that could not be completed proves
+// nothing about a listening server, so the started process is kept inside the
+// unresponsive window: its streak begins here, its runtime state is published
+// and the deferral is returned. Otherwise it is cleaned up as a failed start.
+// Callers hold the managed dolt lifecycle lock.
+func retainOrCleanUpStartedManagedDolt(cityPath string, layout managedDoltRuntimeLayout, ops managedDoltRecoveryOps, target managedDoltCleanupTarget, cause error, report *managedDoltRecoverReport) error {
+	port := strconv.Itoa(report.Port)
+	// Another holder of the port is not the process this recovery started.
+	identity, live := ops.liveListener(cityPath, layout, port)
+	if live && (identity.PID == 0 || target.PID <= 0 || identity.PID == target.PID) {
+		if _, err := gateManagedDoltUnresponsiveRestart(cityPath, port, layout, ops, cause, report); err != nil {
+			report.Ready = false
+			if pubErr := ops.publish(cityPath); pubErr != nil {
+				return errors.Join(err, fmt.Errorf("publish managed dolt runtime state: %w", pubErr))
+			}
+			return err
+		}
+	}
+	return ops.failedCleanup(cityPath, target, report.Port, cause)
 }
 
 // deferManagedDoltRestart persists streak, records the deferral in the

@@ -51,6 +51,12 @@ func managedDoltRedirectRefusal(cityPath string) error {
 // helper, and so does not fall back to launching dolt itself.
 const managedDoltRefusedExitCode = 3
 
+// managedDoltDeferredExitCode is the process exit code of a recovery that left
+// a live server running because its restart is deferred
+// (managedDoltRecoveryDeferredError). Nothing was recovered, so it is still a
+// failure; the code lets a caller tell that the server was kept.
+const managedDoltDeferredExitCode = 4
+
 // managedDoltRefusal marks an admission refusal, as opposed to an I/O or lock
 // failure met after admission, so the command that reports it can give it
 // managedDoltRefusedExitCode.
@@ -60,12 +66,16 @@ func (e *managedDoltRefusal) Error() string { return e.err.Error() }
 func (e *managedDoltRefusal) Unwrap() error { return e.err }
 
 // managedDoltFailureExit maps a failed start, recover or admit command to its
-// process exit: managedDoltRefusedExitCode for an admission refusal, 1 for
-// anything else.
+// process exit: managedDoltRefusedExitCode for an admission refusal,
+// managedDoltDeferredExitCode for a deferred restart, 1 for anything else.
 func managedDoltFailureExit(err error) error {
 	var refusal *managedDoltRefusal
 	if errors.As(err, &refusal) {
 		return exitForCode(managedDoltRefusedExitCode)
+	}
+	var deferred *managedDoltRecoveryDeferredError
+	if errors.As(err, &deferred) {
+		return exitForCode(managedDoltDeferredExitCode)
 	}
 	return errExit
 }

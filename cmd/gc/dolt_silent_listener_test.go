@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"testing"
 )
 
 // A silent dolt listener is the fake dolt sql-server holding a listening TCP
@@ -49,4 +51,14 @@ func serveSilentDoltListener(mode string) {
 		}
 		held = append(held, conn)
 	}
+}
+
+// installStalledLsof puts an lsof that never answers first on PATH.
+func installStalledLsof(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "lsof"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write stalled lsof: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

@@ -4391,10 +4391,20 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 		if msg == "" {
 			msg = err.Error()
 		}
+		if args[0] == "recover" && exitErr != nil && exitErr.ExitCode() == managedDoltDeferredExitCode {
+			return &providerRecoverDeferredError{msg: fmt.Sprintf("exec beads %s: %s", args[0], msg)}
+		}
 		return fmt.Errorf("exec beads %s: %s", args[0], msg)
 	}
 	return nil
 }
+
+// providerRecoverDeferredError is a provider recover that failed only because
+// the restart of a live server is deferred (managedDoltDeferredExitCode). The
+// server was not stopped, so a command against it may still be retried.
+type providerRecoverDeferredError struct{ msg string }
+
+func (e *providerRecoverDeferredError) Error() string { return e.msg }
 
 // providerInitBaseEnvWithoutCity is the env a provider's bd init runs with when
 // no city path is known: gc's process env without bd's migrate consent or a bd

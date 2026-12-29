@@ -383,6 +383,7 @@ func writeRecoveryProcessState(t *testing.T, cityPath string, layout managedDolt
 func newRecoveryProcessCity(t *testing.T) (string, managedDoltRuntimeLayout) {
 	t.Helper()
 	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
 		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)

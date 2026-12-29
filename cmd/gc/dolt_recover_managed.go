@@ -40,7 +40,8 @@ type managedDoltRecoveryOps struct {
 	// deferral), plus diagnostics for any fallback to the default.
 	unresponsiveWindow func(cityPath string) (time.Duration, []string)
 	// liveListener reports the identity of an owned, live managed dolt that
-	// holds a kernel listener for the requested (or rebound) port.
+	// holds a kernel listener for the requested (or rebound) port, or PID 0
+	// when a listener there could not be inspected.
 	liveListener func(cityPath string, layout managedDoltRuntimeLayout, port string) (managedDoltServerIdentity, bool)
 	// writeHistory persists the cross-invocation recovery history.
 	writeHistory func(path string, state managedDoltRecoveryState) error
@@ -267,7 +268,8 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 
 	health, err := ops.healthCheck(host, strconv.Itoa(report.Port), user)
 	if err != nil {
-		return report, ops.failedCleanup(cityPath, target, report.Port, err)
+		err = retainOrCleanUpStartedManagedDolt(cityPath, layout, ops, target, err, &report)
+		return report, err
 	}
 	if health.ReadOnly == "true" {
 		report.Healthy = false
