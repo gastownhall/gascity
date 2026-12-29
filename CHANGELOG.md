@@ -1834,6 +1834,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc bd` reads the `--assignee`, `--set-metadata` and `--metadata` values
+  bd's command parses wherever they are written.** bd's command parses flags
+  written before the verb as well as after it, so `gc bd --assignee cairn/
+  update <id>` sets the same assignee as `gc bd update <id> --assignee
+  cairn/`. The assignee-shape, rig-qualified metadata and dropped-pair checks
+  now read those values in either position, and refuse the pre-verb spelling
+  exactly as the post-verb one. With the pinned inventory of the bd about to
+  run, its resolution of the argv decides; without one, a flag gc does not
+  know is read both ways. The write guard and the close gate also read a
+  single-dash token of several letters as bd does, as shorthand letters:
+  `close <a> -reason <b>` sets the reason to `eason` and closes both, and the
+  write guard reads both.
+
 - **`gc bd` on a split city reads a leading `-h` or `--help` as bd's command
   lookup does.** bd adds its help flag only to the command its lookup found,
   so during the lookup a leading `-h` or `--help` takes the next word:

@@ -585,7 +585,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer unpinMetadata()
-	if msg, refused := bdRigQualifiedMetadataRefusal(cfg, target.ScopeRoot, bdArgs); refused {
+	// The flag guards (the dropped-pair and assignee-shape refusals above,
+	// and the rig-qualified metadata refusal) read the argv as bd does as
+	// well, now that the inventory of the bd about to run is known: a flag
+	// written before the verb is read as it is after it
+	// (bd_flag_guards.go).
+	if msg, refused := bdFlagGuardRefusal(cfg, target.ScopeRoot, bdArgs, scopeInventory); refused {
 		fmt.Fprint(stderr, msg) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -1104,6 +1109,25 @@ func bdScanPositionalIDs(rest []string, valueFlags, boolFlags, idValueFlags map[
 			continue
 		}
 		// Flag token.
+		// A single-dash token of several letters (-qv, -reason) is
+		// shorthand letters, as pflag reads it: -reason is -r with the value
+		// "eason", which takes no argument. A letter neither set names is
+		// ambiguous, and so is a last letter that takes the next argument:
+		// the guard's argv keeps a root flag's value with the flag before the
+		// verb (bdGuardArgvAt), where pflag gives this letter the next
+		// argument instead.
+		if bdIsShortCluster(arg) {
+			short, known := bdReadShortFlags(arg, valueFlags, boolFlags)
+			if !known || short[len(short)-1].valueNext {
+				return nil, true
+			}
+			for _, f := range short {
+				if idValueFlags[f.short] && f.value != "" {
+					ids = append(ids, f.value)
+				}
+			}
+			continue
+		}
 		// --flag=value form: value is embedded, no next-arg consumed.
 		if name, value, inline := strings.Cut(arg, "="); inline {
 			if idValueFlags[name] && value != "" {

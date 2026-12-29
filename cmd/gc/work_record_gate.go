@@ -218,6 +218,28 @@ func bdUpdateClosesStatus(bdArgs []string) bool {
 		if arg == "--" {
 			break
 		}
+		if bdIsShortCluster(arg) {
+			// Shorthand letters, as pflag reads them: -qsclosed sets -s.
+			short, known := bdReadShortFlags(arg, valueFlags, bdSubcmdBoolFlags("update"))
+			if !known {
+				continue
+			}
+			last := short[len(short)-1]
+			if last.valueNext {
+				if i+1 >= len(bdArgs) {
+					return false
+				}
+				i++
+				last.value = bdArgs[i]
+				short[len(short)-1] = last
+			}
+			for _, f := range short {
+				if f.short == "-s" {
+					status, seen = f.value, true
+				}
+			}
+			continue
+		}
 		if v, ok := strings.CutPrefix(arg, "--status="); ok {
 			status, seen = v, true
 			continue
