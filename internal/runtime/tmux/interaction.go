@@ -146,13 +146,15 @@ const dialogFooterMaxRows = 5
 // footer: hints joined by " · ", one of them "esc to cancel". Releases
 // reorder, recase and reword the hints, a dialog changes them with its focus,
 // and a narrow pane drops the others, so only that one identifies a footer.
+// Each names a key and what it does, but for the plan file a plan approval
+// names.
 func footerHints(text string) []string {
 	hints := strings.Split(strings.ToLower(strings.TrimSpace(text)), " · ")
 	if !slices.Contains(hints, "esc to cancel") {
 		return nil
 	}
 	for _, hint := range hints {
-		if !strings.Contains(hint, " to ") {
+		if !strings.Contains(hint, " to ") && !strings.HasSuffix(hint, ".md") {
 			return nil
 		}
 	}
