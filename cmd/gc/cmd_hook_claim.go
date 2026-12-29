@@ -419,13 +419,14 @@ type hookClaimOps struct {
 	// its result is written. Nil — the default — announces nothing; only
 	// claimHookWork installs it. Best-effort.
 	AnnounceBeadEvents func()
-	// ReadWorkOutcomeVeto reads whether the gc.work_outcome=blocked veto
-	// withholds beadID in the store at dir (beads.BdStore.ReadyWorkOutcomeVeto):
-	// the blocker that withholds it, or "". Consulted only under
+	// ReadWorkOutcomeVetoes reads, in one read, which of beadIDs the
+	// gc.work_outcome=blocked veto withholds in the store at dir
+	// (beads.BdStore.ReadyWorkOutcomeVetoes): each withheld id mapped to the
+	// blocker that withholds it. Consulted only under
 	// hookClaimOptions.WorkOutcomeVeto, at most once per candidate per
 	// invocation (workOutcomeVerdicts).
-	ReadWorkOutcomeVeto hookReadWorkOutcomeVetoFunc
-	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVeto answers.
+	ReadWorkOutcomeVetoes hookReadWorkOutcomeVetoesFunc
+	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVetoes answers.
 	// It is a pointer so every copy of the ops, each tier's and each
 	// fan-out leg's, shares one; applyDefaults creates it.
 	workOutcomeVerdicts *hookWorkOutcomeVerdicts
@@ -467,9 +468,9 @@ type (
 	// hookWorkflowStoreFunc (ctx, dir, env, beadID, actor) opens the store
 	// that holds beadID's workflow, writing as actor.
 	hookWorkflowStoreFunc func(ctx context.Context, dir string, env []string, beadID, actor string) beads.Store
-	// hookReadWorkOutcomeVetoFunc (ctx, dir, env, beadID) reads the blocker
-	// that withholds beadID under the gc.work_outcome=blocked veto, or "".
-	hookReadWorkOutcomeVetoFunc func(ctx context.Context, dir string, env []string, beadID string) (string, error)
+	// hookReadWorkOutcomeVetoesFunc (ctx, dir, env, beadIDs) maps each of
+	// beadIDs the gc.work_outcome=blocked veto withholds to its blocker.
+	hookReadWorkOutcomeVetoesFunc func(ctx context.Context, dir string, env []string, beadIDs []string) (map[string]string, error)
 )
 
 type hookClaimJSONResult struct {
@@ -882,8 +883,8 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.EmitWorkStartedUnrecorded == nil {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
 	}
-	if ops.ReadWorkOutcomeVeto == nil {
-		ops.ReadWorkOutcomeVeto = hookReadWorkOutcomeVetoWithBdStore
+	if ops.ReadWorkOutcomeVetoes == nil {
+		ops.ReadWorkOutcomeVetoes = hookReadWorkOutcomeVetoesWithBdStore
 	}
 	if ops.workOutcomeVerdicts == nil {
 		ops.workOutcomeVerdicts = &hookWorkOutcomeVerdicts{}
@@ -1113,7 +1114,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// An assigned row bd ready served is promoted only if the
 		// gc.work_outcome=blocked veto does not withhold it. One that cannot be
 		// judged is not promoted either; the error decides the drain.
-		if skip, err := hookClaimWorkOutcomeVetoed(candidate, opts, ops, dir, stderr); skip {
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, stderr); skip {
 			if vetoUnread == nil {
 				vetoUnread = err
 			}
@@ -1329,7 +1330,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// reason the seat check above is: a stale lease is never reverted on a
 		// bead this seat would then skip. One that cannot be judged is skipped
 		// too; the error decides the drain.
-		if skip, err := hookClaimWorkOutcomeVetoed(candidate, opts, ops, dir, stderr); skip {
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, stderr); skip {
 			if vetoUnread == nil {
 				vetoUnread = err
 			}

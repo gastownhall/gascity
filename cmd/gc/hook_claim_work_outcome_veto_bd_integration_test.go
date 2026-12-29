@@ -180,7 +180,9 @@ func (w *vetoRealBd) claim(query, identity string) hookClaimJSONResult {
 // closed, gc.work_outcome=blocked or not. The worker claims only the ones gc's
 // own readiness serves: the dependent of a normal close, and the dependent of a
 // step that passed. The dependents of a blocks, waits-for and
-// conditional-blocks blocker that closed blocked stay open and unassigned.
+// conditional-blocks blocker that closed blocked stay open and unassigned, and
+// though all three sit ahead of the work in the queue, no claim spends more
+// than four veto reads on them.
 func TestHookClaimWorkOutcomeVetoAgainstRealBd(t *testing.T) {
 	w := newVetoRealBd(t)
 	t.Logf("bd: %s", strings.TrimSpace(w.run("bd", "version")))
@@ -253,6 +255,12 @@ func TestHookClaimWorkOutcomeVetoAgainstRealBd(t *testing.T) {
 		before := len(vetoReads)
 		result := w.claim(query, identity)
 		t.Logf("claim %d made %d veto reads: %q", i+1, len(vetoReads)-before, vetoReads[before:])
+		// The first row is read alone and the rest together once it is
+		// withheld: two dependency reads and two blocker reads at most, with
+		// every blocker here held in the issues table.
+		if n := len(vetoReads) - before; n > 4 {
+			t.Fatalf("claim %d made %d veto reads, want at most 4: %q", i+1, n, vetoReads[before:])
+		}
 		if result.Action == "work" {
 			claimed = append(claimed, result.BeadID)
 			continue

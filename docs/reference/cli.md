@@ -2354,11 +2354,13 @@ dependency is a formula step whose gc.outcome is pass. bd's ready does not
 know the key, so where bd serves the work query (the default query on a city
 that relocates no class reads bd ready), --claim checks each candidate just
 before claiming it: one read of its dependencies, and one of its blockers
-when it has a blocking one. A candidate whose check cannot be read is not
-claimed; when nothing is then claimed, --claim exits as a failed work query
-(2 with GC_HOOK_STORE_UNAVAILABLE when the store did not answer, else 1) and
-writes no drain result. Work the session already holds in progress is
-resumed without the check.
+when it has a blocking one. Once a candidate is passed over, the rest of the
+store's rows are checked together, in one more read of each kind, so a claim
+costs at most two dependency reads and two blocker reads. A candidate whose
+check cannot be read is not claimed; when nothing is then claimed, --claim
+exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when the
+store did not answer, else 1) and writes no drain result. Work the session
+already holds in progress is resumed without the check.
 
 The agent is determined from $GC_AGENT or a positional argument.
 

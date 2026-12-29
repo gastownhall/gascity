@@ -18,14 +18,17 @@ import (
 )
 
 // vetoLedger is the bd a claim's work-outcome veto read reaches through the
-// production seam (hookReadWorkOutcomeVetoWithBdStore, then
+// production seam (hookReadWorkOutcomeVetoesWithBdStore, then
 // hookClaimCommandRunnerWithEnvContext): each dependent's down edges, each
-// blocker's metadata (every blocker is closed), and the dependency reads that
-// fail. reads records the veto's bd requests in order.
+// blocker's metadata (every blocker is closed), the dependency reads that fail
+// (a read naming any anchor in fail) and the blocker reads that fail (a read
+// naming any blocker in failShow). reads records the veto's bd requests in
+// order.
 type vetoLedger struct {
 	edges    map[string][]beads.Dep
 	blockers map[string]string
 	fail     map[string]error
+	failShow map[string]error
 	reads    []string
 }
 
@@ -33,7 +36,7 @@ type vetoLedger struct {
 // the test reaches.
 func newVetoLedger(t *testing.T) *vetoLedger {
 	t.Helper()
-	l := &vetoLedger{edges: map[string][]beads.Dep{}, blockers: map[string]string{}, fail: map[string]error{}}
+	l := &vetoLedger{edges: map[string][]beads.Dep{}, blockers: map[string]string{}, fail: map[string]error{}, failShow: map[string]error{}}
 	original := hookClaimCommandRunnerWithEnvContext
 	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = original })
 	hookClaimCommandRunnerWithEnvContext = func(context.Context, map[string]string) beads.CommandRunner { return l.run }
@@ -55,12 +58,19 @@ func (l *vetoLedger) run(_, name string, args ...string) ([]byte, error) {
 	case args[0] == "dep" && args[1] == "list" && args[2] == "--json" && args[3] == "--":
 		ids := args[4:]
 		l.reads = append(l.reads, "dep list "+strings.Join(ids, " "))
-		if err := l.fail[ids[0]]; err != nil {
-			return nil, err
-		}
 		records := []map[string]string{}
-		for _, d := range l.edges[ids[0]] {
-			records = append(records, map[string]string{"issue_id": d.IssueID, "depends_on_id": d.DependsOnID, "type": d.Type})
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if err := l.fail[id]; err != nil {
+				return nil, err
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			for _, d := range l.edges[id] {
+				records = append(records, map[string]string{"issue_id": d.IssueID, "depends_on_id": d.DependsOnID, "type": d.Type})
+			}
 		}
 		return json.Marshal(records)
 	case args[0] == "show" && args[1] == "--json" && args[2] == "--":
@@ -68,6 +78,9 @@ func (l *vetoLedger) run(_, name string, args ...string) ([]byte, error) {
 		l.reads = append(l.reads, "show "+strings.Join(ids, " "))
 		rows := make([]string, 0, len(ids))
 		for _, id := range ids {
+			if err := l.failShow[id]; err != nil {
+				return nil, err
+			}
 			if metadata, ok := l.blockers[id]; ok {
 				rows = append(rows, fmt.Sprintf(`{"id":%q,"title":"blocker","status":"closed","issue_type":"task","created_at":"2026-01-01T00:00:00Z","metadata":%s}`, id, metadata))
 			}
@@ -104,8 +117,8 @@ type vetoClaim struct {
 	claims     []string
 	reclaims   []string
 	drainAcked bool
-	// readVeto, when set, replaces the production veto read seam.
-	readVeto hookReadWorkOutcomeVetoFunc
+	// readVetoes, when set, replaces the production veto read seam.
+	readVetoes hookReadWorkOutcomeVetoesFunc
 	// claimDeadlineAt is when the last claim CAS's context ends.
 	claimDeadlineAt time.Time
 }
@@ -124,7 +137,7 @@ func (c *vetoClaim) ops() hookClaimOps {
 			c.reclaims = append(c.reclaims, id)
 			return false, "", nil
 		},
-		ReadWorkOutcomeVeto: c.readVeto,
+		ReadWorkOutcomeVetoes: c.readVetoes,
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, error) {
 			return beads.Bead{ID: id, Status: "in_progress", Assignee: "worker-1"}, nil
 		},
@@ -378,8 +391,7 @@ func TestHookClaimWaitsForAndConditionalBlocksVetoed(t *testing.T) {
 	}
 	want := []string{
 		"dep list gc-waits gc-waits", "show gc-gate",
-		"dep list gc-cond gc-cond", "show gc-check",
-		"dep list gc-ready gc-ready",
+		"dep list gc-cond gc-ready", "show gc-check",
 	}
 	if !reflect.DeepEqual(ledger.reads, want) {
 		t.Fatalf("veto reads = %q, want %q", ledger.reads, want)
@@ -500,9 +512,9 @@ func TestHookClaimVetoReadSpendsNoClaimBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var readReturnedAt time.Time
 			c := &vetoClaim{t: t, rows: vetoRows(tc.row)}
-			c.readVeto = func(context.Context, string, []string, string) (string, error) {
+			c.readVetoes = func(context.Context, string, []string, []string) (map[string]string, error) {
 				readReturnedAt = time.Now()
-				return "", nil
+				return nil, nil
 			}
 
 			if code, result, stderr := c.run(vetoClaimOptions()); code != 0 || result.BeadID != "gc-ready" {
@@ -566,9 +578,9 @@ func TestHookClaimCommandJudgesWorkOutcomeOnASingleStoreCity(t *testing.T) {
 func TestHookClaimVetoReadEndsWithTheClaimWindow(t *testing.T) {
 	var readDeadline time.Time
 	c := &vetoClaim{t: t, rows: vetoRows(routedVetoRow("gc-ready"))}
-	c.readVeto = func(ctx context.Context, _ string, _ []string, _ string) (string, error) {
+	c.readVetoes = func(ctx context.Context, _ string, _ []string, _ []string) (map[string]string, error) {
 		readDeadline, _ = ctx.Deadline()
-		return "", nil
+		return nil, nil
 	}
 	ops := c.ops()
 	ops.InvokedAt = time.Now().Add(-time.Second)
@@ -581,5 +593,119 @@ func TestHookClaimVetoReadEndsWithTheClaimWindow(t *testing.T) {
 	}
 	if readDeadline.IsZero() || readDeadline.After(windowEnd.Add(100*time.Millisecond)) {
 		t.Fatalf("the veto read's deadline = %v, want no later than the claim window's end %v", readDeadline, windowEnd)
+	}
+}
+
+// TestHookClaimVetoReadsCapAtFourRequestsPerClaim pins the claim's cost with k
+// withheld rows ahead of the row it takes. With none, only that row is read:
+// its dependency read and its blocker read. The first withheld row then has the
+// rest of the store's rows judged together, in one dependency read and one
+// blocker read, so the claim costs four requests whether one or ten withheld
+// rows sit ahead. Rows behind the claimed one ride along in that read, and are
+// never named on stderr, because no tier reached them.
+func TestHookClaimVetoReadsCapAtFourRequestsPerClaim(t *testing.T) {
+	for _, k := range []int{0, 1, 3, 10} {
+		t.Run(fmt.Sprintf("%d withheld ahead", k), func(t *testing.T) {
+			ledger := newVetoLedger(t)
+			var rows, vetoed, blockers []string
+			for i := 1; i <= k; i++ {
+				id, blocker := fmt.Sprintf("gc-v%02d", i), fmt.Sprintf("gc-b%02d", i)
+				ledger.blockedBy(id, blocker, "blocks", `{"gc.work_outcome":"blocked"}`)
+				rows, vetoed, blockers = append(rows, routedVetoRow(id)), append(vetoed, id), append(blockers, blocker)
+			}
+			ledger.blockedBy("gc-ready", "gc-done", "blocks", `{}`)
+			ledger.blockedBy("gc-w1", "gc-x1", "blocks", `{"gc.work_outcome":"blocked"}`)
+			ledger.blockedBy("gc-w2", "gc-x2", "waits-for", `{"gc.work_outcome":"blocked"}`)
+			rows = append(rows, routedVetoRow("gc-ready"), routedVetoRow("gc-w1"), routedVetoRow("gc-w2"))
+			c := &vetoClaim{t: t, rows: vetoRows(rows...)}
+
+			code, result, stderr := c.run(vetoClaimOptions())
+			if code != 0 || result.BeadID != "gc-ready" || !reflect.DeepEqual(c.claims, []string{"gc-ready"}) {
+				t.Fatalf("claim = exit %d %+v after CAS %v, want gc-ready claimed alone; stderr=%s", code, result, c.claims, stderr)
+			}
+			want := []string{"dep list gc-ready gc-ready", "show gc-done"}
+			if k > 0 {
+				rest := append(append([]string{}, vetoed[1:]...), "gc-ready", "gc-w1", "gc-w2")
+				restBlockers := append(append([]string{}, blockers[1:]...), "gc-done", "gc-x1", "gc-x2")
+				want = []string{
+					"dep list gc-v01 gc-v01", "show gc-b01",
+					"dep list " + strings.Join(rest, " "), "show " + strings.Join(restBlockers, " "),
+				}
+			}
+			if !reflect.DeepEqual(ledger.reads, want) {
+				t.Fatalf("veto reads (%d) = %q, want (%d) %q", len(ledger.reads), ledger.reads, len(want), want)
+			}
+			for _, id := range vetoed {
+				if n := strings.Count(stderr, "skipping "+id+":"); n != 1 {
+					t.Fatalf("stderr names %s %d times, want once: %s", id, n, stderr)
+				}
+			}
+			if strings.Contains(stderr, "gc-w1") || strings.Contains(stderr, "gc-w2") {
+				t.Fatalf("stderr names a row behind the claimed one, which no tier reached: %s", stderr)
+			}
+		})
+	}
+}
+
+// TestHookClaimVetoBatchReadFailureFailsClosed: when the read of the rest of
+// the store's rows fails, at its dependency read or its blocker read, every row
+// in it is left unjudged. None is claimed, nothing is read again, and the
+// invocation fails as a store read without a drain.
+func TestHookClaimVetoBatchReadFailureFailsClosed(t *testing.T) {
+	refused := errors.New("exit status 1: Error: dial tcp 127.0.0.1:3307: connect: connection refused")
+	for _, tc := range []struct {
+		name string
+		fail func(*vetoLedger)
+		want []string
+	}{
+		{"dependency read fails", func(l *vetoLedger) { l.fail["gc-a"] = refused },
+			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b"}},
+		{"blocker read fails", func(l *vetoLedger) { l.failShow["gc-ba"] = refused },
+			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b", "show gc-ba gc-bb"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ledger := newVetoLedger(t)
+			ledger.blockedBy("gc-v01", "gc-b01", "blocks", `{"gc.work_outcome":"blocked"}`)
+			ledger.blockedBy("gc-a", "gc-ba", "blocks", `{}`)
+			ledger.blockedBy("gc-b", "gc-bb", "blocks", `{}`)
+			tc.fail(ledger)
+			c := &vetoClaim{t: t, rows: vetoRows(routedVetoRow("gc-v01"), routedVetoRow("gc-a"), routedVetoRow("gc-b"))}
+
+			code, result, stderr := c.run(vetoClaimOptions())
+			if code != 2 || !strings.Contains(stderr, hookStoreUnavailableToken) {
+				t.Fatalf("claim exit = %d, want 2 with %s; result=%+v stderr=%s", code, hookStoreUnavailableToken, result, stderr)
+			}
+			if len(c.claims) != 0 || result.Action != "" || c.drainAcked {
+				t.Fatalf("claim CAS ran for %v, result %+v, drain acknowledged %t: want no claim and no drain", c.claims, result, c.drainAcked)
+			}
+			if !reflect.DeepEqual(ledger.reads, tc.want) {
+				t.Fatalf("veto reads = %q, want %q: a failed read is not retried row by row", ledger.reads, tc.want)
+			}
+			for _, id := range []string{"gc-a", "gc-b"} {
+				if !strings.Contains(stderr, "skipping "+id+": judging "+id+" against the gc.work_outcome=blocked veto") {
+					t.Fatalf("stderr = %q, want %s named unjudged", stderr, id)
+				}
+			}
+		})
+	}
+}
+
+// TestHookClaimUnjudgeableRowJudgesTheRestTogether: a row whose own read fails
+// is passed over like a withheld one, and the rest of the store's rows are
+// judged together. The claim takes the first row that read lets through,
+// without reading row by row past a failing store.
+func TestHookClaimUnjudgeableRowJudgesTheRestTogether(t *testing.T) {
+	ledger := newVetoLedger(t)
+	ledger.fail["gc-u"] = errors.New("exit status 1: Error: dial tcp 127.0.0.1:3307: connect: connection refused")
+	ledger.blockedBy("gc-v01", "gc-b01", "blocks", `{"gc.work_outcome":"blocked"}`)
+	ledger.blockedBy("gc-ready", "gc-done", "blocks", `{}`)
+	c := &vetoClaim{t: t, rows: vetoRows(routedVetoRow("gc-u"), routedVetoRow("gc-v01"), routedVetoRow("gc-ready"))}
+
+	code, result, stderr := c.run(vetoClaimOptions())
+	if code != 0 || result.BeadID != "gc-ready" || !reflect.DeepEqual(c.claims, []string{"gc-ready"}) {
+		t.Fatalf("claim = exit %d %+v after CAS %v, want gc-ready claimed alone; stderr=%s", code, result, c.claims, stderr)
+	}
+	if want := []string{"dep list gc-u gc-u", "dep list gc-v01 gc-ready", "show gc-b01 gc-done"}; !reflect.DeepEqual(ledger.reads, want) {
+		t.Fatalf("veto reads = %q, want %q", ledger.reads, want)
 	}
 }
