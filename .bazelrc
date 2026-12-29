@@ -57,6 +57,11 @@ test --test_env=PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 # unconditional: local, fork-cache and remote runs hash alike.
 build --extra_execution_platforms=//platforms:rbe_worker
 
+# cmd/gc's compile and nogo actions declare 12 GB through target tags. Test
+# shards inherit those tags too, but need only their ordinary test resources:
+# keep them parallel when a caller supplies --local_resources=memory=20000.
+build --modify_execution_info=TestRunner=-resources:memory:12000
+
 # Remote execution on the NativeLink farm (CI, and maintainers who opt in with
 # a client certificate: TESTING.md "Bazel cache tiers"). The executor endpoint
 # and credentials are environment-specific and deliberately NOT hardcoded here

@@ -44,6 +44,10 @@ INTEGRATION_SOLO_SPLIT_TESTS = {
     },
 }
 
+# Compiling or running nogo over this package takes 9-12 GB per action.
+# Declare memory through tags (not exec_properties, which change the remote
+# platform and its cache keys). A caller can bound local concurrency with
+# --local_resources=memory=20000; the repo does not impose a memory budget.
 go_library(
     name = "gc_lib",
     srcs = [
@@ -898,6 +902,7 @@ go_library(
         "prompts/meta-agent-author.template.md",
     ],
     importpath = "github.com/gastownhall/gascity/cmd/gc",
+    tags = ["resources:memory:12000"],
     visibility = ["//visibility:private"],
     deps = [
         "//:gascity",
@@ -1117,6 +1122,7 @@ go_library(
 go_binary(
     name = "gc",
     embed = [":gc_lib"],
+    tags = ["resources:memory:12000"],
     visibility = ["//visibility:public"],
 )
 
@@ -1132,7 +1138,10 @@ go_binary(
     name = "gc_testhooks",
     testonly = True,
     embed = [":gc_lib"],
-    tags = ["manual"],
+    tags = [
+        "manual",
+        "resources:memory:12000",
+    ],
     visibility = [
         "//test/acceptance:__pkg__",
         "//test/conversationlane:__pkg__",
@@ -1153,7 +1162,10 @@ go_binary(
     testonly = True,
     embed = [":gc_lib"],
     # Built only as data of //test/integration:integration_test, never by //...
-    tags = ["manual"],
+    tags = [
+        "manual",
+        "resources:memory:12000",
+    ],
     visibility = ["//test/integration:__pkg__"],
     x_defs = {"main.commit": "deadbeefcafe1111"},
 )
@@ -1164,7 +1176,10 @@ go_binary(
     testonly = True,
     embed = [":gc_lib"],
     # Built only as data of //test/integration:integration_test, never by //...
-    tags = ["manual"],
+    tags = [
+        "manual",
+        "resources:memory:12000",
+    ],
     visibility = ["//test/integration:__pkg__"],
     x_defs = {"main.commit": "facefeed02222222"},
 )
@@ -2997,6 +3012,9 @@ go_test(
         "//:gotags_integration": 24,
         "//conditions:default": 32,
     }),
+    # Covers the compile in every go_variant_test configuration as well.
+    # .bazelrc removes this declaration from TestRunner so shards stay parallel.
+    tags = ["resources:memory:12000"],
     deps = [
         "//:gascity",
         "//examples/bd",
