@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/bazeltest"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -126,14 +127,75 @@ func (w *vetoRealBd) store(actor string) *beads.BdStore {
 	return beads.NewBdStore(w.dir, beads.ExecCommandRunnerWithExactEnvContext(context.Background(), m))
 }
 
-// claim runs one `gc hook --claim` for identity through doHookClaim, with the
-// default single-store work query run by the production runner, the work-query
-// decision cmdHook makes, the production veto read, and the production claim
-// write (`bd update --claim`). Only the best-effort side seams are stubbed.
-func (w *vetoRealBd) claim(query, identity string) hookClaimJSONResult {
+// vetoRequests counts the requests the claims' veto reads make, and times
+// them: every dependency read, blocker read and blocker confirmation goes
+// through the claim-path runner. The work query, the claim write and its
+// readback do not.
+type vetoRequests struct {
+	log  []string
+	took []time.Duration
+}
+
+func countVetoRequests(t *testing.T) *vetoRequests {
+	t.Helper()
+	r := &vetoRequests{}
+	original := hookClaimCommandRunnerWithEnvContext
+	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = original })
+	hookClaimCommandRunnerWithEnvContext = func(ctx context.Context, env map[string]string) beads.CommandRunner {
+		inner := original(ctx, env)
+		return func(dir, name string, args ...string) ([]byte, error) {
+			if name != "bd" || len(args) == 0 || (args[0] != "dep" && args[0] != "show" && args[0] != "query") {
+				return inner(dir, name, args...)
+			}
+			started := time.Now()
+			out, err := inner(dir, name, args...)
+			r.log = append(r.log, strings.Join(args, " "))
+			r.took = append(r.took, time.Since(started))
+			return out, err
+		}
+	}
+	return r
+}
+
+// spent is the time the requests after the first n took, in all.
+func (r *vetoRequests) spent(n int) time.Duration {
+	var total time.Duration
+	for _, d := range r.took[n:] {
+		total += d
+	}
+	return total
+}
+
+// since returns the requests logged after the first n, and whether any of them
+// read dependencies.
+func (r *vetoRequests) since(n int) ([]string, bool) {
+	reads := r.log[n:]
+	for _, read := range reads {
+		if strings.HasPrefix(read, "dep ") {
+			return reads, true
+		}
+	}
+	return reads, false
+}
+
+// workerQueries are the worker pool agent's generated single-store work query
+// and its withheld continuation.
+func workerQueries() (string, string) {
+	agent := config.Agent{Name: "worker"}
+	return agent.EffectiveWorkQueryFor(config.QueryTopology{}), agent.EffectiveWorkQueryFor(config.QueryTopology{WithheldContinuation: true})
+}
+
+// claim runs one `gc hook --claim` for identity through the claim fan-out
+// (claimHookWorkWithRunner) over the workspace's one store, with the work
+// query run by the production runner, the work-query decisions cmdHook makes
+// (the veto, the generated rows, the withheld continuation), the production
+// veto read, and the production claim write (`bd update --claim`). Only the
+// best-effort side seams are stubbed. extraEnv joins the work query's
+// environment.
+func (w *vetoRealBd) claim(query, identity string, extraEnv ...string) hookClaimJSONResult {
 	w.t.Helper()
+	env := append(slices.Clone(w.env), extraEnv...)
 	ops := hookClaimOps{
-		Runner: func(command, dir string) (string, error) { return shellWorkQueryWithEnv(command, dir, w.env) },
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			s := w.store(assignee)
 			return hookClaimThroughStore(beadID, assignee, func() (beads.Bead, bool, error) { return s.Claim(beadID) }, s.Get)
@@ -155,24 +217,58 @@ func (w *vetoRealBd) claim(query, identity string) hookClaimJSONResult {
 		EmitExecutionStepStarted: func(beads.Bead, string, []string, string) {},
 		ConfirmBlocked:           func(context.Context, string, []string, string, string) (bool, error) { return false, nil },
 		ReadSessionTrigger:       func(string) (string, error) { return "", nil },
+		CallerDeadline:           func() (time.Time, bool) { return time.Time{}, false },
 	}
+	generated, _ := workerQueries()
 	opts := hookClaimOptions{
 		Assignee:           identity,
 		IdentityCandidates: hookClaimIdentityCandidates(identity),
 		RouteTargets:       hookClaimRouteTargets("worker"),
-		Env:                w.env,
 		JSON:               true,
 		DrainAck:           true,
 		WorkOutcomeVeto:    hookClaimWorkQueryNeedsWorkOutcomeVeto(config.QueryTopology{}, query),
+		WorkQueryGenerated: query == generated,
+	}
+	if opts.WorkQueryGenerated {
+		agent := config.Agent{Name: "worker"}
+		opts.WithheldContinuation = hookClaimWithheldContinuationQuery(w.dir, "city", &config.City{}, &agent, config.QueryTopology{}, opts.WorkOutcomeVeto, io.Discard)
 	}
 	var stdout, stderr bytes.Buffer
-	code := doHookClaim(query, w.dir, opts, ops, &stdout, &stderr)
+	started := time.Now()
+	code := claimHookWorkWithRunner(query, w.dir, env, []hookStore{{dir: w.dir, env: env}}, opts, ops, shellWorkQueryWithEnv, nil, &stdout, &stderr)
 	var result hookClaimJSONResult
 	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &result); err != nil {
 		w.t.Fatalf("claim as %s: exit %d, stdout %q, stderr %q: %v", identity, code, stdout.String(), stderr.String(), err)
 	}
-	w.t.Logf("gc hook --claim as %s: exit=%d action=%s bead=%s reason=%s\n%s", identity, code, result.Action, result.BeadID, result.Reason, strings.TrimSpace(stderr.String()))
+	w.t.Logf("gc hook --claim as %s: exit=%d action=%s bead=%s reason=%s in %s\n%s", identity, code, result.Action, result.BeadID, result.Reason, time.Since(started).Round(time.Millisecond), strings.TrimSpace(stderr.String()))
 	return result
+}
+
+// readyIDs is BdStore.Ready over a fresh store, as gc ready and the
+// control-dispatcher scan read it.
+func (w *vetoRealBd) readyIDs(query ...beads.ReadyQuery) []string {
+	w.t.Helper()
+	ready, err := w.store("").Ready(query...)
+	if err != nil {
+		w.t.Fatalf("BdStore.Ready: %v", err)
+	}
+	ids := make([]string, 0, len(ready))
+	for _, r := range ready {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// demand is what the controller's default scale check counts for the worker
+// pool over a fresh store.
+func (w *vetoRealBd) demand() []string {
+	w.t.Helper()
+	counts, demand, _, errs := defaultScaleCheckCountsAndDemand(nil, []defaultScaleCheckTarget{{template: "worker", storeKey: "city", store: w.store("")}})
+	if len(errs) > 0 {
+		w.t.Fatalf("default scale check: %v", errs)
+	}
+	w.t.Logf("controller counts %d for worker: %v", counts["worker"], demand["worker"].WorkBeadIDs)
+	return demand["worker"].WorkBeadIDs
 }
 
 // TestHookClaimWorkOutcomeVetoAgainstRealBd drives a single-store pool worker
@@ -180,9 +276,10 @@ func (w *vetoRealBd) claim(query, identity string) hookClaimJSONResult {
 // closed, gc.work_outcome=blocked or not. The worker claims only the ones gc's
 // own readiness serves: the dependent of a normal close, and the dependent of a
 // step that passed. The dependents of a blocks, waits-for and
-// conditional-blocks blocker that closed blocked stay open and unassigned, and
-// though all three sit ahead of the work in the queue, no claim spends more
-// than four veto reads on them.
+// conditional-blocks blocker that closed blocked stay open and unassigned. On
+// bd's own Dolt engine the generated query's rows carry their edges, so no
+// claim reads a dependency: each costs at most two blocker reads, however many
+// withheld rows sit ahead of the work.
 func TestHookClaimWorkOutcomeVetoAgainstRealBd(t *testing.T) {
 	w := newVetoRealBd(t)
 	t.Logf("bd: %s", strings.TrimSpace(w.run("bd", "version")))
@@ -216,50 +313,26 @@ func TestHookClaimWorkOutcomeVetoAgainstRealBd(t *testing.T) {
 	}
 	t.Logf("bd ready serves %v; the veto withholds %v", bdReady, vetoed)
 
-	ready, err := w.store("").Ready()
-	if err != nil {
-		t.Fatalf("BdStore.Ready: %v", err)
-	}
-	var gcReady []string
-	for _, r := range ready {
-		gcReady = append(gcReady, r.ID)
-	}
+	gcReady := w.readyIDs()
 	slices.Sort(gcReady)
 	if want := slices.Sorted(slices.Values(served)); !slices.Equal(gcReady, want) {
 		t.Fatalf("gc's readiness serves %v, want %v", gcReady, want)
 	}
 
-	agent := config.Agent{Name: "worker"}
-	query := agent.EffectiveWorkQueryFor(config.QueryTopology{})
+	query, _ := workerQueries()
 	if !strings.Contains(query, "bd ready") || !hookClaimWorkQueryNeedsWorkOutcomeVeto(config.QueryTopology{}, query) {
 		t.Fatal("the single-store work query does not read through bd ready under the veto")
 	}
 
-	// Count the veto's own bd requests: every dependency read and blocker
-	// read the claims make goes through the claim-path runner.
-	original := hookClaimCommandRunnerWithEnvContext
-	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = original })
-	var vetoReads []string
-	hookClaimCommandRunnerWithEnvContext = func(ctx context.Context, env map[string]string) beads.CommandRunner {
-		inner := original(ctx, env)
-		return func(dir, name string, args ...string) ([]byte, error) {
-			if name == "bd" && len(args) > 0 && (args[0] == "dep" || args[0] == "show" || args[0] == "query") {
-				vetoReads = append(vetoReads, strings.Join(args, " "))
-			}
-			return inner(dir, name, args...)
-		}
-	}
-
+	requests := countVetoRequests(t)
 	var claimed []string
 	for i, identity := range []string{"worker-1", "worker-2", "worker-3"} {
-		before := len(vetoReads)
+		before := len(requests.log)
 		result := w.claim(query, identity)
-		t.Logf("claim %d made %d veto reads: %q", i+1, len(vetoReads)-before, vetoReads[before:])
-		// The first row is read alone and the rest together once it is
-		// withheld: two dependency reads and two blocker reads at most, with
-		// every blocker here held in the issues table.
-		if n := len(vetoReads) - before; n > 4 {
-			t.Fatalf("claim %d made %d veto reads, want at most 4: %q", i+1, n, vetoReads[before:])
+		reads, readDeps := requests.since(before)
+		t.Logf("claim %d made %d veto requests in %s: %q", i+1, len(reads), requests.spent(before).Round(time.Millisecond), reads)
+		if readDeps || len(reads) > 2 {
+			t.Fatalf("claim %d made %d veto requests %q, want at most two blocker reads and no dependency read: the rows vouch for their edges", i+1, len(reads), reads)
 		}
 		if result.Action == "work" {
 			claimed = append(claimed, result.BeadID)
@@ -281,5 +354,101 @@ func TestHookClaimWorkOutcomeVetoAgainstRealBd(t *testing.T) {
 		if got.Status != "open" || got.Assignee != "" {
 			t.Fatalf("%s is %s assigned to %q, want open and unassigned: its blocker closed gc.work_outcome=blocked", id, got.Status, got.Assignee)
 		}
+	}
+}
+
+// TestHookClaimReadsPastAWindowOfWithheldRowsAgainstRealBd is the window
+// repro: twenty routed dependents of a blocker closed blocked fill the
+// generated query's routed window, and the claimable row behind them is what
+// the controller counts. The claim reads the store past the twenty and claims
+// it, for two blocker reads and no dependency read.
+func TestHookClaimReadsPastAWindowOfWithheldRowsAgainstRealBd(t *testing.T) {
+	w := newVetoRealBd(t)
+	t.Logf("bd: %s", strings.TrimSpace(w.run("bd", "version")))
+	b := w.create("blocker closed blocked", "--metadata", `{"gc.work_outcome":"blocked"}`)
+	for i := 0; i < config.RoutedReadyClaimWindow; i++ {
+		w.routedDependent("withheld dependent", "blocked-by", b)
+	}
+	w.run("bd", "close", "--reason", "closed", "--json", b)
+	// A lower priority than the withheld rows' default sorts it behind them
+	// in every ready read, whatever bd breaks a created-at tie by.
+	free := w.create("claimable routed work", "--priority", "4", "--metadata", `{"gc.routed_to":"worker"}`)
+
+	if got := w.readyIDs(); !slices.Equal(got, []string{free}) {
+		t.Fatalf("gc's readiness serves %v, want [%s]", got, free)
+	}
+	if got := w.demand(); !slices.Equal(got, []string{free}) {
+		t.Fatalf("the controller counts %v, want [%s]", got, free)
+	}
+	query, _ := workerQueries()
+	window, err := shellWorkQueryWithEnv(query, w.dir, w.env)
+	if err != nil {
+		t.Fatalf("work query: %v", err)
+	}
+	if strings.Contains(window, free) {
+		t.Fatalf("the first read's window serves %s; the repro needs it hidden behind the withheld rows", free)
+	}
+
+	requests := countVetoRequests(t)
+	result := w.claim(query, "worker-1")
+	reads, readDeps := requests.since(0)
+	t.Logf("the claim made %d veto requests in %s: %q", len(reads), requests.spent(0).Round(time.Millisecond), reads)
+	if result.Action != "work" || result.BeadID != free {
+		t.Fatalf("claim = %+v, want %s claimed past the withheld window", result, free)
+	}
+	if readDeps || len(reads) > 2 {
+		t.Fatalf("the claim made %d veto requests %q, want at most two blocker reads and no dependency read", len(reads), reads)
+	}
+}
+
+// TestHookClaimReadsPastAWithheldAssignedHeadAgainstRealBd is the assigned
+// repro: the assigned-ready tier serves one row, and the withheld assignment
+// at its head hid the ready one behind it. The claim reads past it and
+// promotes the ready assignment.
+func TestHookClaimReadsPastAWithheldAssignedHeadAgainstRealBd(t *testing.T) {
+	w := newVetoRealBd(t)
+	b := w.create("blocker closed blocked", "--metadata", `{"gc.work_outcome":"blocked"}`)
+	head := w.create("withheld assignment", "--deps", "blocked-by:"+b, "--assignee", "worker-1")
+	w.run("bd", "close", "--reason", "closed", "--json", b)
+	next := w.create("ready assignment", "--priority", "4", "--assignee", "worker-1")
+	w.create("claimable routed work", "--metadata", `{"gc.routed_to":"worker"}`)
+
+	if got := w.readyIDs(beads.ReadyQuery{Assignee: "worker-1"}); !slices.Equal(got, []string{next}) {
+		t.Fatalf("gc's readiness for worker-1 serves %v, want [%s] (%s is withheld)", got, next, head)
+	}
+	query, _ := workerQueries()
+	first, err := shellWorkQueryWithEnv(query, w.dir, append(slices.Clone(w.env), "GC_SESSION_NAME=worker-1"))
+	if err != nil {
+		t.Fatalf("work query: %v", err)
+	}
+	if !strings.Contains(first, head) || strings.Contains(first, next) {
+		t.Fatalf("the first read serves %s; the repro needs the withheld %s at the assigned tier's head", strings.TrimSpace(first), head)
+	}
+	result := w.claim(query, "worker-1", "GC_SESSION_NAME=worker-1")
+	if result.Action != "work" || result.BeadID != next || result.Reason != "ready_assignment" {
+		t.Fatalf("claim = %+v, want %s promoted past the withheld head", result, next)
+	}
+}
+
+// TestBdStoreReadyVetoesAWaitsForOnlyLedgerAgainstRealBd is the controller
+// repro: a ledger whose only blocking edge is a waits-for. A fresh store's
+// Ready used to skip the veto there, so the controller counted the dependent
+// the claim refuses: a seat spawned and drained, again and again. Ready now
+// withholds it, the controller counts nothing, and the claim drains no_work.
+func TestBdStoreReadyVetoesAWaitsForOnlyLedgerAgainstRealBd(t *testing.T) {
+	w := newVetoRealBd(t)
+	gate := w.create("waits-for blocker closed blocked", "--metadata", `{"gc.work_outcome":"blocked"}`)
+	dependent := w.routedDependent("waits-for dependent", "waits-for", gate)
+	w.run("bd", "close", "--reason", "closed", "--json", gate)
+
+	if got := w.readyIDs(); slices.Contains(got, dependent) {
+		t.Fatalf("gc's readiness serves %v, want %s withheld", got, dependent)
+	}
+	if got := w.demand(); len(got) != 0 {
+		t.Fatalf("the controller counts %v, want nothing", got)
+	}
+	query, _ := workerQueries()
+	if result := w.claim(query, "worker-1"); result.Action != "drain" || result.Reason != hookClaimReasonNoWork {
+		t.Fatalf("claim = %+v, want a no_work drain, agreeing with the controller", result)
 	}
 }

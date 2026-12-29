@@ -231,9 +231,17 @@ type hookClaimOptions struct {
 	// one, not a custom work_query, so its rows are bd's own and may vouch for
 	// their edges (hookClaimWorkOutcomeRows).
 	WorkQueryGenerated bool
+	// WithheldContinuation is the generated query's withheld continuation
+	// (config.QueryTopology.WithheldContinuation), which reads a store past the
+	// rows the veto withheld there (hook_claim_withheld_continuation.go). Empty
+	// for a custom work_query, which has none, and wherever the veto is off.
+	WithheldContinuation string
 	// workOutcomeRows is what the rows of the store being claimed from say
 	// about their own edges, set by tryHookClaim for the veto's reads.
 	workOutcomeRows beads.ListingRows
+	// continuationRound is the round of a read past withheld rows these
+	// options claim from, and 0 for a store's first read.
+	continuationRound int
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -442,6 +450,11 @@ type hookClaimOps struct {
 	// (hookClaimCallerDeadline). It bounds the veto's reads, their retries,
 	// and the claim budget they extend (claimCeiling).
 	CallerDeadline func() (time.Time, bool)
+	// WithheldMemo remembers, per store and session, a read past withheld rows
+	// that found nothing to claim, so the next claim does not repeat it while
+	// nothing changed (hookWithheldMemo). Nil remembers nothing; claimHookWork
+	// installs the city's.
+	WithheldMemo hookWithheldMemo
 }
 
 type (
@@ -540,6 +553,11 @@ type hookClaimResult struct {
 	// that then claims nothing reports it as a failed store read, never as no
 	// work (reportHookClaimVetoUnread).
 	vetoUnread error
+	// lostRace is set on a NON-terminal result when a claim was lost to
+	// another claimant: a rejected CAS, or a re-stamp that found the bead had
+	// changed hands. A store that lost a race is not read past its withheld
+	// rows (claimPastWithheldRows): what it served was taken, not hidden.
+	lostRace bool
 }
 
 func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
@@ -627,7 +645,9 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	// both already reports stale_session from F-A, which classifies `draining`
 	// through the default arm of hookClaimSessionEligibility; here F-D is
 	// redundant defense in depth.
-	if sessionID := hookClaimSessionID(opts.Env); sessionID != "" {
+	// A continuation round (claimPastWithheldRows) re-reads a store this
+	// invocation has already fenced, moments ago, so it does not probe again.
+	if sessionID := hookClaimSessionID(opts.Env); sessionID != "" && opts.continuationRound == 0 {
 		pending, err := ops.DrainPending(sessionID)
 		switch {
 		case hookDrainProbeFailsClosed(err):
@@ -721,6 +741,9 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	if len(candidates) == 0 {
 		return hookClaimResult{}
 	}
+	if opts.continuationRound > 0 {
+		hookClaimPrefetchWorkOutcomes(candidates, *opts, *ops, dir)
+	}
 
 	if result, bead, ok := hookClaimExistingAssignment(candidates, *opts); ok {
 		var verdict hookAdoptionVerdict
@@ -794,6 +817,11 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	// drain is not written for a store that could not be judged.
 	if !eligibleResult.terminal && eligibleResult.vetoUnread == nil {
 		eligibleResult.vetoUnread = readyResult.vetoUnread
+	}
+	// And a race the assigned tier lost: the store's answer was taken, not
+	// hidden by withheld rows.
+	if !eligibleResult.terminal && readyResult.lostRace {
+		eligibleResult.lostRace = true
 	}
 	return eligibleResult
 }
@@ -1158,6 +1186,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 	var budget hookClaimMutationBudget
 	defer budget.release()
 	claimsErrored := false
+	lostRace := false
 	var vetoUnread error
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
@@ -1248,6 +1277,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// unresolved, so that branch fails closed instead.
 		if !ok {
 			reportHookClaimRejected(candidate, claimed, opts, ops)
+			lostRace = true
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(claimed.Status), "in_progress") ||
@@ -1278,6 +1308,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// claim, and refusing would strand it) with the manual recovery on stderr.
 		restamped, keep := restampHookAdoption(claimed, claimed.Assignee, hookClaimMinted, opts, ops, dir, stderr)
 		if !keep {
+			lostRace = true
 			continue
 		}
 		claimed = restamped
@@ -1310,7 +1341,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		}
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
-	return hookClaimResult{claimsErrored: claimsErrored, vetoUnread: vetoUnread}
+	return hookClaimResult{claimsErrored: claimsErrored, vetoUnread: vetoUnread, lostRace: lostRace}
 }
 
 // hookClaimBeadIsElsewhere reports whether a failed claim proves the bead is not
@@ -1345,6 +1376,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 	var budget hookClaimMutationBudget
 	defer budget.release()
 	claimsErrored := false
+	lostRace := false
 	var vetoUnread error
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
@@ -1482,6 +1514,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		}
 		if !ok {
 			reportHookClaimRejected(candidate, claimed, opts, ops)
+			lostRace = true
 			continue
 		}
 		// Ownership readback, the same invariant the ready tier asserts one
@@ -1553,7 +1586,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
 
-	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession, vetoUnread: vetoUnread}
+	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession, vetoUnread: vetoUnread, lostRace: lostRace}
 }
 
 // mergeHookClaimCandidateMetadata retains work-query metadata when bd update

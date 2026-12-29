@@ -31,6 +31,11 @@ package main
 // A veto read never spends the claim CAS's reserved budget: the time it takes
 // after the budget started is excused (hookClaimMutationBudget.excuse), up to
 // the claim's ceiling (claimCeiling).
+//
+// Rows the veto withholds can fill the windows the generated query cuts each
+// tier to, hiding the work behind them that the controller counts. A store
+// whose read claimed nothing because of them is read past them, in bounded
+// rounds (hook_claim_withheld_continuation.go).
 
 import (
 	"context"
@@ -38,6 +43,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -214,6 +220,21 @@ func (v *hookWorkOutcomeVerdicts) spendRetry(store hookWorkOutcomeStore) bool {
 	return true
 }
 
+// withheld returns, sorted, every candidate of store the veto withheld.
+func (v *hookWorkOutcomeVerdicts) withheld(store hookWorkOutcomeStore) []string {
+	if v == nil {
+		return nil
+	}
+	var ids []string
+	for key, verdict := range v.byKey {
+		if key.store.dir == store.dir && key.store.beadsDir == store.beadsDir && verdict.blocker != "" {
+			ids = append(ids, key.id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 // hookClaimWorkOutcomeVetoed reports whether a claim tier must pass over
 // candidate, one of the rows window the store at dir served: the
 // gc.work_outcome=blocked veto withholds it, or its veto could not be read (err
@@ -336,6 +357,21 @@ func hookClaimWindowIDs(store hookWorkOutcomeStore, current string, window []bea
 		}
 	}
 	return ids
+}
+
+// hookClaimPrefetchWorkOutcomes judges every row of window without a verdict
+// in one read, ahead of the claim tiers. A store read past withheld rows
+// (hook_claim_withheld_continuation.go) takes it: its rows are the ones behind
+// a window the veto filled, so judging them lazily, one alone and then the
+// rest, would only add a read.
+func hookClaimPrefetchWorkOutcomes(window []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string) {
+	if !opts.WorkOutcomeVeto || ops.claimWindowSpent() {
+		return
+	}
+	store := hookWorkOutcomeStoreAt(dir, opts)
+	if ids := hookClaimUnreadWindow(store, "", window, ops); len(ids) > 0 {
+		hookClaimWorkOutcomeVerdictsRead(store, ids, opts, ops)
+	}
 }
 
 // hookClaimWorkOutcomeRows is what the rows output, the work query's answer

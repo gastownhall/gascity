@@ -1840,7 +1840,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`gc hook --claim` no longer claims work whose blocker closed with
   `gc.work_outcome=blocked` when its work query reads through bd**, as the
   default query on a single-store city does: it judges each candidate just
-  before claiming it, and a candidate it cannot judge is not claimed.
+  before claiming it, and a candidate it cannot judge is not claimed. Where
+  withheld beads fill the default query's windows, the claim reads the store
+  again past them, in at most three bounded reads, so the work the controller
+  counts behind them is claimed. A custom `work_query` is not read again, so
+  the controller can still count work behind withheld beads that such a query
+  never serves. Scope: the veto applies to gc hook claims and gc dispatch;
+  explicit sling and raw bd claims are operator-directed and not vetoed.
 
 - **gc's ready read applies the `gc.work_outcome=blocked` check from its first
   read of a bd store.** It skipped the check until a listed row carried a

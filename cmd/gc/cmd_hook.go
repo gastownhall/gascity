@@ -134,12 +134,22 @@ its own Dolt engine the default query's rows carry their dependencies, so a
 candidate costs one read of its blockers when it has a blocking one;
 elsewhere, and for a custom work_query, its dependencies are read first.
 Once a candidate is passed over, the rest of the store's rows are checked
-together, so a claim makes at most two reads of each kind per store. A
-candidate whose check cannot be read is not claimed, and only it; when
-nothing is then claimed, --claim exits as a failed work query (2 with
-GC_HOOK_STORE_UNAVAILABLE when the store did not answer, else 1) and writes
-no drain result. Work the session already holds in progress is resumed
-without the check.
+together, so a claim makes at most two reads of each kind per store, and a
+read that fails is retried as the work query is. A candidate whose check
+cannot be read is not claimed, and only it; when nothing is then claimed,
+--claim exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when
+the store did not answer, else 1) and writes no drain result. Work the
+session already holds in progress is resumed without the check.
+
+The default query cuts each tier to a window before the check runs, so
+withheld beads can fill a window and hide the work behind it. A store whose
+read claimed nothing because of them is read again past them, with every
+window grown by the withheld beads and one page, up to three times; then
+--claim drains no_work and says why. A read past them that found nothing is
+not repeated for one patrol interval while the store's answer is unchanged.
+A custom work_query is not read again. The check applies to gc hook claims
+and to gc's dispatch; explicit sling and raw bd claims are operator-directed
+and not checked.
 
 The agent is determined from $GC_AGENT or a positional argument.`,
 		Args: cobra.MaximumNArgs(1),
@@ -687,6 +697,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			// A custom work_query is returned verbatim (EffectiveWorkQueryFor).
 			WorkQueryGenerated: a.WorkQuery == "",
 		}
+		claimOpts.WithheldContinuation = hookClaimWithheldContinuationQuery(cityPath, cityName, cfg, &a, topo, claimOpts.WorkOutcomeVeto, stderr)
 		var provisionWorktree hookProvisionWorktreeFunc
 		if opts.Worktree {
 			resolved, err := config.ResolveProvider(&a, &cfg.Workspace, cfg.Providers, exec.LookPath)
@@ -1015,6 +1026,11 @@ func claimHookWorkProvisioning(city *hookCity, workQuery, workDir string, queryE
 	if !proceed {
 		return 1
 	}
+	// A read past withheld rows that found nothing is not repeated for one
+	// patrol interval while nothing changed (hookWithheldMemo).
+	if city.cfg != nil {
+		ops.WithheldMemo = newHookWithheldMemoFile(city.path, city.cfg.Daemon.PatrolIntervalDuration())
+	}
 	// A kept claim is announced before its result is written; this announces
 	// whatever is left on the way out (a release, a reclaim, a claim that
 	// stopped on an error).
@@ -1136,6 +1152,12 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		storeOps := ops
 		storeOps.Runner = func(string, string) (string, error) { return claimOutput, nil }
 		res := tryHookClaim(workQuery, storeDir, &storeOpts, &storeOps, stdout, stderr)
+		if res.terminal {
+			return res.code
+		}
+		// Rows the veto withheld may have filled the windows this read was
+		// cut to: read the store past them (claimPastWithheldRows).
+		res = claimPastWithheldRows(res, claimOutput, claimStore, storeDir, storeOpts, storeOps, run, stdout, stderr)
 		if res.terminal {
 			return res.code
 		}
