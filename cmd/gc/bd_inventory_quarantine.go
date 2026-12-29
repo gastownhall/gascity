@@ -368,11 +368,27 @@ func (q *bdQuarantine) hitArgv(inv *bdflags.Inventory, argv []string) (label, wh
 	if err != nil {
 		return strings.Join(argv, " "), "gc cannot resolve it against the pinned " + bdPinnedBuildLabel(inv), true
 	}
+	// The flags bd itself reads (Resolve: cobra's lookup, then pflag's
+	// parse of the found command's arguments), then a whole-argv parse,
+	// which a short-flag run before the command word reads differently.
+	if label, why, ok := q.hit(inv, res.Path, bdResolvedFlags(res)); ok {
+		return label, why, true
+	}
 	parsed, err := bdflags.ParseArgs(inv.FlagSpecs(res.Path), argv)
 	if err != nil {
 		return strings.Join(argv, " "), "gc cannot parse it against the pinned " + bdPinnedBuildLabel(inv), true
 	}
 	return q.hit(inv, res.Path, parsed)
+}
+
+// bdResolvedFlags is the flags Resolve read, as ParsedArgs: each by its long
+// name, which hit also matches by the pinned shorthand.
+func bdResolvedFlags(res bdflags.Resolved) bdflags.ParsedArgs {
+	var out bdflags.ParsedArgs
+	for _, long := range slices.Sorted(maps.Keys(res.Flags)) {
+		out.Flags = append(out.Flags, bdflags.ParsedFlag{Long: long, Spelling: long})
+	}
+	return out
 }
 
 // bdQuarantineRefusal is gc bd's one-line refusal of a quarantined element,

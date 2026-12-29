@@ -597,15 +597,30 @@ func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot s
 			return refuse("gc bd %s --help: refused on this split city: on this bd build gc forwards help only as `gc bd <command> --help`, with no argument after the command (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdPinnedBuildLabel(inv))
 		}
 		// Under an override, help is refused for an argv that carries a
-		// quarantined flag or route-node name, as the command itself is; an
-		// argv gc cannot parse against the pin is refused too.
+		// quarantined flag or route-node name in any way bd reads it, as the
+		// command itself is: in the flags bd's own lookup and parse read
+		// (Resolve), in a whole-argv parse, and in a short-flag run whose
+		// last flag takes the next argument (which the two read
+		// differently, and the non-help path refuses too).
 		if !adm.quarantine.empty() {
-			parsed, err := bdflags.ParseArgs(inv.FlagSpecs(path), bdArgs)
+			if quarantined, why, hit := adm.quarantine.hit(inv, path, bdResolvedFlags(res)); hit {
+				return refuse("%s", bdQuarantineRefusal(quarantined, why))
+			}
+			specs := inv.FlagSpecs(path)
+			parsed, err := bdflags.ParseArgs(specs, bdArgs)
 			if err != nil {
 				return refuse("gc bd %s --help: refused on this split city: %v, and this bd build has a quarantine, so gc forwards only an argv it can read. Nothing was written.", label, err)
 			}
 			if quarantined, why, hit := adm.quarantine.hit(inv, path, parsed); hit {
 				return refuse("%s", bdQuarantineRefusal(quarantined, why))
+			}
+			for _, tok := range bdArgs {
+				if tok == "--" {
+					break
+				}
+				if bdflags.ClusterTakesNextToken(specs, tok) {
+					return refuse("gc bd %s --help: refused on this split city: the short-flag run %q ends in a flag that takes the next argument, which bd's command lookup and its flag parser read differently, and this bd build has a quarantine. Spell the value flag on its own (-X value). Nothing was written.", label, tok)
+				}
 			}
 		}
 		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}

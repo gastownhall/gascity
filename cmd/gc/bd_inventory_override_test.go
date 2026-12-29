@@ -1377,3 +1377,50 @@ func TestBdOverrideRefusesHelpCarryingAQuarantinedFlag(t *testing.T) {
 		}
 	}
 }
+
+// TestBdOverrideReadsHelpAsBdDoes: under an override, a short-flag run that
+// ends in a value flag before the command word is read by bd's lookup and
+// parse (Resolve) differently from a whole-argv parse. Help is refused for
+// a quarantined flag in bd's reading, for an argv gc cannot parse whole,
+// and for such a run at all; the guards' read-through-pin falls back for
+// such an argv too. Plain help, and help under an exact or subset
+// admission, are unchanged.
+func TestBdOverrideReadsHelpAsBdDoes(t *testing.T) {
+	inv := rc2(t)
+	forceTakesValue := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		replaceFlags(cmds["close"], func(f *pflag.Flag) bool { return f.Name != "force" }, func(fs *pflag.FlagSet) {
+			fs.StringP("force", "f", "", "Force close pinned issues or unsatisfied gates")
+		})
+	}
+	o, a := overrideAdmissionFor(t, inv, combine(mutRootAsOf, forceTakesValue), nil)
+	refuse := func(argv, want string) {
+		t.Helper()
+		if got := resolveBdSplitCommandFor(a, strings.Fields(argv), o.city.city); !strings.Contains(got.refusal, want) {
+			t.Errorf("%q under the override: %q; want %q", argv, got.refusal, want)
+		}
+	}
+	// bd reads --force here: -r takes --reason, then --force.
+	refuse("-qr close --reason --force --help", "is quarantined for this bd build")
+	// A whole-argv parse fails: -C takes comments, and --as-of is then
+	// close's unknown flag.
+	refuse("-qC comments add --as-of --help", "this bd build has a quarantine, so gc forwards only an argv it can read")
+	// No quarantined flag in either reading, but a run whose last flag
+	// takes the next argument.
+	refuse("-qr close x --help", "ends in a flag that takes the next argument")
+	for _, argv := range []string{"show --help", "close --help", "--help", "close -r x --help"} {
+		if got := resolveBdSplitCommandFor(a, strings.Fields(argv), o.city.city); got.refusal != "" {
+			t.Errorf("%q under the override: refused: %s", argv, got.refusal)
+		}
+	}
+	for name, adm := range map[string]bdSplitAdmission{"exact": bdExactAdmission(inv), "subset": {inv: inv, match: bdMatchSubset, verified: a.verified, rootRunnable: true}} {
+		for _, argv := range []string{"-qr close x --help", "show --help"} {
+			if got := resolveBdSplitCommandFor(adm, strings.Fields(argv), o.city.city); got.refusal != "" {
+				t.Errorf("%s: %q refused: %s", name, argv, got.refusal)
+			}
+		}
+	}
+	// The guards read such an argv without the pin.
+	if got, err := bdGuardInventory(a, nil, strings.Fields("-qr close --reason --force")); got != nil || !errors.Is(err, errBdArgvQuarantined) {
+		t.Errorf("the guards' inventory for a run hiding --force: %v, %v", got, err)
+	}
+}
