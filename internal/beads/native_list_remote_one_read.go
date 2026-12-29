@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -73,15 +74,20 @@ import (
 // next read is bounded again.
 //
 // NOR IS IT RE-SENT BY GC. The beads client already re-sends a read whose
-// response broke off, once. gc's own read retry would re-send it again until
-// the 90 s read budget ran out, each send a full open-set read on a cell plus
-// up to 32 MiB relayed, and a deterministic size abort would become a retry
-// storm. So a failed bounded request whose failure starts the cool-down is
-// marked not replayable (errNativeListOneReadNotReplayable, which
-// classifyNativeDoltReadError honors): withReadRetry returns it at once, and
-// the List fails with at most the client's own sends. The plan is also made
-// once per List call, in listPlan, so no retry inside the call turns a
-// bounded request into a walk.
+// response broke off, once: an attempt whose connection was reset, or whose
+// headers missed its 15s response-header timer, is abandoned and the request
+// sent again on another connection, with no header timer and only what is
+// left of its 60s overall timeout from the first send. That retry's answer is
+// the request's, so a slow server costs an abandoned attempt, not the
+// one-request read, and gc sees a failure only when both attempts miss. gc's
+// own read retry would re-send it again until the 90 s read budget ran out,
+// each send a full open-set read on a cell plus up to 32 MiB relayed, and a
+// deterministic size abort would become a retry storm. So a failed bounded
+// request whose failure starts the cool-down is marked not replayable
+// (errNativeListOneReadNotReplayable, which classifyNativeDoltReadError
+// honors): withReadRetry returns it at once, and the List fails with at most
+// the client's own sends. The plan is also made once per List call, in
+// listPlan, so no retry inside the call turns a bounded request into a walk.
 //
 // Two more failures start nothing. A dial failure (a
 // *net.OpError whose Op is "dial") sent nothing and says nothing about the
@@ -102,14 +108,53 @@ import (
 // lengthens it by the step, which is harmless (the store walks a little
 // longer). No monotonic clock is needed.
 //
-// GATED. Only the raw-open shape (nativeListRemoteOneReadShape) on a
-// library-extension store takes it; every other listing, and every local
-// Dolt, proxied, DoltLite, SQLite or bd-backed store, sends what it sent.
-// GC_REMOTE_LIST_ONE_READ=off restores the walk for the process
-// (nativeListRemoteOneReadEnabled): for a supervised city, in the
-// supervisor's environment, which `gc start` persists into the service file,
-// and the supervisor must be restarted with it. beads.native_transport="off"
-// remains the whole-city escape, since it opens no native store at all.
+// THE FULL SCAN IS ONE REQUEST TOO. Two readers list a remote store's whole
+// ledger, closed rows included, and name the read a full scan
+// (ListFullScan): the infrastructure snapshot the storage-class containment
+// census and the storage commands read (cmd/gc readInfraSnapshotRows:
+// ListQuery{IncludeClosed, TierBoth, AllowScan}), and the cache's prime and
+// reconcile (cacheFullScanQuery). Their requests are byte-identical: no
+// predicate, every status (AllFlag), every type and both planes, no limit.
+// The cache's IncludeClosed:false is applied in Go over the answer, so both
+// read every row of the ledger, and on a server that re-reads the whole
+// ledger for every page both pay that read once per 200 rows. Measured on an
+// otherwise idle hosted 2-vCPU cell with a 4,867-row ledger, one request cost
+// about 3.3 vCPU-s against about 78 for the 25-page walk: each page of the
+// walk cost 75-95% of a full read, because the server reads the whole set for
+// every page, so the walk's cost grows with pages times rows. Such a scan
+// (nativeListRemoteFullScanShape) is bounded the same way, at
+// nativeListRemoteFullScanOneReadLimit, under every rule above: the same rows
+// in the same order, never a cut page, a cool-down after an overflow or a
+// failure, no walk after a failed bounded request in the same call, and no
+// re-send by gc. Only a scan its caller names as one takes it, as only such a
+// scan runs to RemoteLedgerScanDeadline: a plain List of the same query sends
+// what it sent.
+//
+// ONE COOL-DOWN PER SHAPE. The two listings bound different sets, the open
+// rows and the whole ledger, so an overflow or a failure of one says nothing
+// about the other, and each keeps its own cool-down: a ledger past the
+// full-scan bound leaves the raw-open request bounded, and an open set past
+// its bound leaves the full scan bounded. The raw-open cool-down is the
+// store's own (its reader, the controller's demand pass, holds one store for
+// the process's life). The full scan's is the process's, one per remote
+// ledger (nativeListRemoteFullScanStateFor, keyed by the server URL and
+// project the scope names): the census opens a fresh store for every census,
+// so a cool-down kept on the store would be gone by the next one, and every
+// census of an over-bound ledger would pay the bounded read and the walk. The
+// census and the cache of one ledger also share it, because they read the
+// same rows. A store opened without a key (one built directly over a storage
+// value) keeps its own. A one-shot process starts with no memory, so its
+// first full scan of an over-bound ledger sends the bounded request once
+// before it walks.
+//
+// GATED. Only those two shapes on a library-extension store take it; every
+// other listing, and every local Dolt, proxied, DoltLite, SQLite or bd-backed
+// store, sends what it sent. GC_REMOTE_LIST_ONE_READ=off restores the walk for
+// both shapes in the process (nativeListRemoteOneReadEnabled): for a
+// supervised city, in the supervisor's environment, which `gc start` persists
+// into the service file, and the supervisor must be restarted with it.
+// beads.native_transport="off" remains the whole-city escape, since it opens
+// no native store at all.
 
 // nativeListRemoteOneReadLimit is the row limit the raw-open request carries on
 // a library-extension store: one past the largest open set it answers in one
@@ -121,24 +166,40 @@ import (
 // 10,001-row page would not.
 const nativeListRemoteOneReadLimit = 4001
 
-// nativeListRemoteOneReadCooldown is how long a store sends its raw-open
-// listing unlimited after the bounded request overflowed, or failed other
-// than with a server refusal.
+// nativeListRemoteFullScanOneReadLimit is the row limit a full scan carries on
+// a library-extension store: one past the largest ledger it answers in one
+// request (7,500 rows). Like the raw-open bound it is set by the 32 MiB
+// response cap (33.55 MB), and a full scan's response is the whole ledger,
+// closed rows included, so its size is the ledger's row count times its
+// average row. A hosted ledger of 4,867 rows answered 15.44 MB (decimal) in
+// one request, about 3.17 KB a row across all statuses; three ledgers served
+// by bd serve averaged 1.4 to 2.8 KB. At 3.17 KB a row the bound's 7,501 rows
+// are about 23.8 MB, 1.41x under the cap, and the cap itself is reached near
+// 10,500 rows. A ledger with heavier rows reaches the cap sooner: its one
+// request then fails (the client refuses a body past the cap, or the gateway
+// aborts it), and like any failed bounded request it is answered by no rows,
+// starts the cool-down, and the next full scan walks; never a cut set. A
+// ledger past the bound overflows to the walk in the same call. Re-measure the
+// row size before raising it.
+const nativeListRemoteFullScanOneReadLimit = 7501
+
+// nativeListRemoteOneReadCooldown is how long a listing is sent unlimited after
+// its bounded request overflowed, or failed other than with a server refusal.
 const nativeListRemoteOneReadCooldown = 10 * time.Minute
 
 // RemoteListOneReadEnv names the kill switch: set to "off", a library-extension
-// store sends its raw-open listing unlimited again, which the beads http
-// client walks in 200-row pages.
+// store sends its raw-open listing and its full scans unlimited again, which
+// the beads http client walks in 200-row pages.
 const RemoteListOneReadEnv = "GC_REMOTE_LIST_ONE_READ"
 
-// nativeListRemoteOneReadState is a store's one-request cool-down: the instant
-// (UnixNano) until which the raw-open listing is sent unlimited, zero for
-// none. It is atomic because List runs concurrently; two calls that both
-// start a cool-down store nearly the same instant, and either is correct.
+// nativeListRemoteOneReadState is one listing's one-request cool-down: the
+// instant (UnixNano) until which the listing is sent unlimited, zero for none.
+// It is atomic because List runs concurrently; two calls that both start a
+// cool-down store nearly the same instant, and either is correct.
 type nativeListRemoteOneReadState struct {
 	until atomic.Int64
 	// now is the clock the cool-down runs on; nil is time.Now. Tests set it
-	// before the store is shared.
+	// before the state is shared.
 	now func() time.Time
 }
 
@@ -149,21 +210,36 @@ func (st *nativeListRemoteOneReadState) clock() time.Time {
 	return time.Now()
 }
 
-// coolingDown reports whether the raw-open listing is to be sent unlimited.
+// coolingDown reports whether the listing is to be sent unlimited.
 func (st *nativeListRemoteOneReadState) coolingDown() bool {
 	until := st.until.Load()
 	return until != 0 && st.clock().UnixNano() < until
 }
 
-// startCooldown sends the raw-open listing unlimited for the cool-down.
+// startCooldown sends the listing unlimited for the cool-down.
 func (st *nativeListRemoteOneReadState) startCooldown() {
 	st.until.Store(st.clock().Add(nativeListRemoteOneReadCooldown).UnixNano())
 }
 
+// nativeListRemoteFullScanStates is the process's full-scan cool-downs, one
+// per remote ledger key (see NativeDoltStore.remoteLedgerKey). It only grows
+// by one entry per remote ledger the process reads.
+var nativeListRemoteFullScanStates sync.Map // string -> *nativeListRemoteOneReadState
+
+// nativeListRemoteFullScanStateFor is the process's full-scan cool-down for the
+// remote ledger keyed key.
+func nativeListRemoteFullScanStateFor(key string) *nativeListRemoteOneReadState {
+	if state, ok := nativeListRemoteFullScanStates.Load(key); ok {
+		return state.(*nativeListRemoteOneReadState)
+	}
+	state, _ := nativeListRemoteFullScanStates.LoadOrStore(key, &nativeListRemoteOneReadState{})
+	return state.(*nativeListRemoteOneReadState)
+}
+
 // nativeListRemoteOneReadEnabled reports whether the kill switch leaves the
-// one-request raw-open listing on. It is read from the process environment on
-// each listing; a supervised city's controller sees it only when the
-// supervisor was started with it.
+// one-request listings on. It is read from the process environment on each
+// listing; a supervised city's controller sees it only when the supervisor
+// was started with it.
 func nativeListRemoteOneReadEnabled() bool {
 	return !strings.EqualFold(strings.TrimSpace(os.Getenv(RemoteListOneReadEnv)), "off")
 }
@@ -191,35 +267,97 @@ func nativeListRemoteOneReadShape(query ListQuery) bool {
 	return !rest.HasFilter()
 }
 
-// listPlan is the plan NativeDoltStore.List sends for query: nativeListPlan,
-// with the raw-open request bounded at nativeListRemoteOneReadLimit on a
-// library-extension store, unless the kill switch is off or the store is in
-// its cool-down. oneRead reports that it bounded the plan's one request.
-func (s *NativeDoltStore) listPlan(query ListQuery, pushableTypes map[string]bool) (plan []issueops.ListRequest, oneRead bool) {
-	plan = nativeListPlan(query, pushableTypes)
-	if !s.libraryExtension || len(plan) != 1 || !nativeListRemoteOneReadShape(query) || !nativeListRemoteOneReadEnabled() {
-		return plan, false
-	}
-	if s.remoteOneRead.coolingDown() {
-		return plan, false
-	}
-	if plan[0].Limit != nil && *plan[0].Limit != 0 {
-		return plan, false
-	}
-	limit := nativeListRemoteOneReadLimit
-	plan[0].Limit = &limit
-	return plan, true
+// nativeListRemoteFullScanShape reports whether query is a full scan the
+// one-request read serves: IsFullScan (no filter, no parents, no caller
+// limit) in the default order. Its plan is one request with no predicate at
+// all. The tier mode, the closed-row exclusion and SkipLabels are applied in
+// Go over the whole answer, so none of them changes the request.
+func nativeListRemoteFullScanShape(query ListQuery) bool {
+	return IsFullScan(query) && query.Sort == SortDefault
 }
 
-// nativeListRemoteOneReadOverflowed reports whether a one-request raw-open
-// page may be missing rows: it holds the whole limit, or the server says
+// nativeListOneRead is the one-request read a List call's plan carries: the
+// limit its one request was sent with, and the cool-down it reports to. The
+// zero value is none: every request is sent as nativeListPlan made it.
+type nativeListOneRead struct {
+	limit int
+	state *nativeListRemoteOneReadState
+	// failed and overflowed are the log lines for a failed and an
+	// overflowing bounded request.
+	failed, overflowed string
+}
+
+func (o nativeListOneRead) active() bool { return o.limit > 0 }
+
+// rawOpenOneRead is the raw-open listing's one-request read, on the store's
+// own cool-down.
+func (s *NativeDoltStore) rawOpenOneRead() nativeListOneRead {
+	return nativeListOneRead{
+		limit:      nativeListRemoteOneReadLimit,
+		state:      &s.remoteOneRead,
+		failed:     "native bead store: the one-request open listing failed; the store walks it for the cool-down",
+		overflowed: "native bead store: the open set fills the one-request listing; walking it instead, and for the cool-down",
+	}
+}
+
+// fullScanOneRead is a full scan's one-request read, on the process's
+// cool-down for the store's remote ledger, or the store's own when it was
+// opened without a key.
+func (s *NativeDoltStore) fullScanOneRead() nativeListOneRead {
+	limit := nativeListRemoteFullScanOneReadLimit
+	if s.fullScanOneReadLimitOverride > 0 {
+		limit = s.fullScanOneReadLimitOverride
+	}
+	state := &s.remoteFullScanOneRead
+	if s.remoteLedgerKey != "" {
+		state = nativeListRemoteFullScanStateFor(s.remoteLedgerKey)
+	}
+	return nativeListOneRead{
+		limit:      limit,
+		state:      state,
+		failed:     "native bead store: the one-request full scan failed; the ledger is walked for the cool-down",
+		overflowed: "native bead store: the ledger fills the one-request full scan; walking it instead, and for the cool-down",
+	}
+}
+
+// listPlan is the plan NativeDoltStore.List sends for query: nativeListPlan,
+// with its one request bounded on a library-extension store when it is the
+// raw-open listing, or a full scan its caller named as one (fullScan), unless
+// the kill switch is off or that listing is in its cool-down. one is the
+// one-request read it bounded the plan with, if any.
+func (s *NativeDoltStore) listPlan(query ListQuery, pushableTypes map[string]bool, fullScan bool) (plan []issueops.ListRequest, one nativeListOneRead) {
+	plan = nativeListPlan(query, pushableTypes)
+	if !s.libraryExtension || len(plan) != 1 || !nativeListRemoteOneReadEnabled() {
+		return plan, nativeListOneRead{}
+	}
+	switch {
+	case nativeListRemoteOneReadShape(query):
+		one = s.rawOpenOneRead()
+	case fullScan && nativeListRemoteFullScanShape(query):
+		one = s.fullScanOneRead()
+	default:
+		return plan, nativeListOneRead{}
+	}
+	if one.state.coolingDown() {
+		return plan, nativeListOneRead{}
+	}
+	if plan[0].Limit != nil && *plan[0].Limit != 0 {
+		return plan, nativeListOneRead{}
+	}
+	limit := one.limit
+	plan[0].Limit = &limit
+	return plan, one
+}
+
+// nativeListRemoteOneReadOverflowed reports whether a one-request page sent
+// with limit may be missing rows: it holds the whole limit, or the server says
 // there are more.
-func nativeListRemoteOneReadOverflowed(page issueops.IssuePage) bool {
-	return page.HasMore || len(page.Items) >= nativeListRemoteOneReadLimit
+func nativeListRemoteOneReadOverflowed(page issueops.IssuePage, limit int) bool {
+	return page.HasMore || len(page.Items) >= limit
 }
 
 // nativeListRemoteOneReadCoolsDown reports whether a failed bounded request's
-// error sends the store's next reads to the walk:
+// error sends the listing's next reads to the walk:
 //
 //   - a refusal the server described (*bdhttp.ProblemError) only when it
 //     refuses the request's shape: 400, 422 or 501. The walk is always
@@ -244,12 +382,12 @@ func nativeListRemoteOneReadCoolsDown(err error) bool {
 	return !errors.As(err, &op) || op.Op != "dial"
 }
 
-// errNativeListOneReadNotReplayable marks a failed bounded raw-open request
-// that withReadRetry must not re-send (classifyNativeDoltReadError).
+// errNativeListOneReadNotReplayable marks a failed bounded request that
+// withReadRetry must not re-send (classifyNativeDoltReadError).
 var errNativeListOneReadNotReplayable = errors.New("native list: one-request read is not re-sent")
 
-// nativeListOneReadFailure is a failed bounded raw-open request's error,
-// marked not replayable. Its text and its chain are the failure's own.
+// nativeListOneReadFailure is a failed bounded request's error, marked not
+// replayable. Its text and its chain are the failure's own.
 type nativeListOneReadFailure struct{ err error }
 
 func (e *nativeListOneReadFailure) Error() string { return e.err.Error() }
@@ -261,15 +399,15 @@ func (e *nativeListOneReadFailure) Is(target error) bool {
 }
 
 // listPlanRequestWhole sends one plan request and returns every row it
-// selects. oneRead marks the request listPlan bounded. A bounded page that may
-// be cut is answered by the unlimited request, the walk, in the same call,
-// and starts the cool-down; a whole bounded page clears it. A bounded request
-// that fails returns its error with no walk; a failure that
-// nativeListRemoteOneReadCoolsDown counts starts the cool-down, so the
-// store's next read walks, and is returned not replayable. Every send is
-// counted. Every other request is listPlanRequest.
-func (s *NativeDoltStore) listPlanRequestWhole(ctx context.Context, reader issueops.Reader, req issueops.ListRequest, oneRead bool, tally *nativeListTally) (issueops.IssuePage, error) {
-	if !oneRead {
+// selects. one is the one-request read listPlan bounded it with, if any. A
+// bounded page that may be cut is answered by the unlimited request, the
+// walk, in the same call, and starts that listing's cool-down; a whole
+// bounded page clears it. A bounded request that fails returns its error with
+// no walk; a failure that nativeListRemoteOneReadCoolsDown counts starts the
+// cool-down, so the listing's next read walks, and is returned not
+// replayable. Every send is counted. Every other request is listPlanRequest.
+func (s *NativeDoltStore) listPlanRequestWhole(ctx context.Context, reader issueops.Reader, req issueops.ListRequest, one nativeListOneRead, tally *nativeListTally) (issueops.IssuePage, error) {
+	if !one.active() {
 		return s.listPlanRequest(ctx, reader, req, tally)
 	}
 	page, err := s.listPlanRequest(ctx, reader, req, tally)
@@ -277,17 +415,17 @@ func (s *NativeDoltStore) listPlanRequestWhole(ctx context.Context, reader issue
 	case err != nil && (ctx.Err() != nil || !nativeListRemoteOneReadCoolsDown(err)):
 		return page, err
 	case err != nil:
-		s.remoteOneRead.startCooldown()
-		s.listLogger().Warn("native bead store: the one-request open listing failed; the store walks it for the cool-down",
-			"prefix", s.idPrefix, "limit", nativeListRemoteOneReadLimit, "cooldown", nativeListRemoteOneReadCooldown, "err", err)
+		one.state.startCooldown()
+		s.listLogger().Warn(one.failed,
+			"prefix", s.idPrefix, "limit", one.limit, "cooldown", nativeListRemoteOneReadCooldown, "err", err)
 		return page, &nativeListOneReadFailure{err: err}
-	case !nativeListRemoteOneReadOverflowed(page):
-		s.remoteOneRead.until.Store(0)
+	case !nativeListRemoteOneReadOverflowed(page, one.limit):
+		one.state.until.Store(0)
 		return page, nil
 	}
-	s.remoteOneRead.startCooldown()
-	s.listLogger().Debug("native bead store: the open set fills the one-request listing; walking it instead, and for the cool-down",
-		"prefix", s.idPrefix, "rows", len(page.Items), "limit", nativeListRemoteOneReadLimit, "cooldown", nativeListRemoteOneReadCooldown)
+	one.state.startCooldown()
+	s.listLogger().Debug(one.overflowed,
+		"prefix", s.idPrefix, "rows", len(page.Items), "limit", one.limit, "cooldown", nativeListRemoteOneReadCooldown)
 	unlimited := req
 	zero := 0
 	unlimited.Limit = &zero

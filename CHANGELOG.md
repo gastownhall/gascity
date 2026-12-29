@@ -1616,6 +1616,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which writes it into the supervisor's service file, and restart the
   supervisor; unset it the same way. In delegated supervisor mode, where the
   operator owns the unit and gc writes no service file, set it in that unit.
+- **A full scan of a hosted (http) work store is one request.** The storage
+  containment census, the storage commands' infrastructure snapshot and the
+  bead cache's prime and reconcile each read a work store's whole ledger,
+  closed beads included. On a hosted HTTP bead store opened in process, that
+  read was fetched in 200-row pages, and a server that re-reads the whole
+  ledger to answer each page read it about once per 200 beads. gc now asks for
+  up to 7,501 rows at once, which a server advertising `issues.list.sort`
+  answers with one request; the rows and their order are unchanged. At the
+  measured 3.17 KB a bead that response stays near 23.8 MB, 1.41x under the
+  32 MiB response cap. A ledger of more than 7,500 beads is read in pages as
+  before, and every full scan of that ledger in the process then reads in
+  pages for the next 10 minutes; a ledger whose beads are heavier can reach
+  the cap first, and then fails that one read and reads in pages for the next
+  10 minutes, never answering from part of the ledger. The open-work listing
+  keeps its own 4,001-row bound and its own 10 minutes, so one overflowing
+  does not send the other to pages. A large-page full scan that fails follows
+  the open-work listing's rules: it is not followed by a paged read in the
+  same call and gc does not retry it unless it failed to connect.
+  `GC_REMOTE_LIST_ONE_READ=off` restores the paged read for both.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city

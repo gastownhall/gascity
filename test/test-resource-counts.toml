@@ -2242,6 +2242,18 @@ resource = "fixed_sleep"
 calls = 4
 
 [[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "fixed_sleep"
+calls = 1
+tagged = true
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
+
+[[count]]
 path = "internal/beads/native_list_remote_one_read_test.go"
 resource = "http_test_server"
 calls = 1
