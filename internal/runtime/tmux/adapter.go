@@ -2731,6 +2731,11 @@ func buildLaunchCommand(name string, cfg runtime.Config) (fullCommand, promptFil
 	return wrapInteractiveColorEnv(fullCommand, unsetColorEnv), promptFile, nil
 }
 
+// maxPromptArgumentBytes is Linux MAX_ARG_STRLEN, including the terminating NUL.
+// A prompt file avoids the shell command limit, but its expansion is still one
+// argument to the agent and must fit this limit.
+const maxPromptArgumentBytes = 128 * 1024
+
 // codexInitialPrompt folds the startup nudge into Codex's positional startup
 // prompt. A positional prompt is Codex's first user turn; sending cfg.Nudge as
 // tmux keystrokes immediately after process launch can interrupt that turn while
@@ -2750,6 +2755,12 @@ func codexInitialPrompt(cfg runtime.Config) (string, bool) {
 		// PromptSuffix is expected to be one shell-quoted argv element. If a
 		// custom provider violates that contract, preserve the old delivery
 		// path instead of rewriting ambiguous shell input.
+		return cfg.PromptSuffix, false
+	}
+	// Count the unquoted bytes, including the separator and the terminating NUL.
+	// Keep both consumers of this decision on the separate-nudge path when the
+	// combined argument cannot be passed to exec.
+	if len(prime[0]) > maxPromptArgumentBytes-3 || len(cfg.Nudge) > maxPromptArgumentBytes-3-len(prime[0]) {
 		return cfg.PromptSuffix, false
 	}
 	return shellquote.Quote(prime[0] + "\n\n" + cfg.Nudge), true

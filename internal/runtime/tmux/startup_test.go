@@ -3250,6 +3250,62 @@ func TestCodexStartupLongFoldedPromptUsesFile(t *testing.T) {
 	}
 }
 
+func TestCodexStartupArgumentLimit(t *testing.T) {
+	// Linux MAX_ARG_STRLEN includes the terminating NUL. Include a multibyte
+	// character and a quote to check unquoted byte length, not runes or shell text.
+	const maxTextBytes = 131071
+	prime := "role's π"
+	for _, tc := range []struct {
+		name        string
+		foldedBytes int
+		fold        bool
+	}{
+		{"last fits", maxTextBytes, true},
+		{"first too large", maxTextBytes + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nudge := strings.Repeat("n", tc.foldedBytes-len(prime)-2)
+			cfg := runtime.Config{WorkDir: t.TempDir(), Command: "codex", ProviderName: "codex", PromptSuffix: shellquote.Quote(prime), Nudge: nudge}
+			command, path, err := buildLaunchCommand("limit", cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			if path != "" {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = string(data)
+			} else {
+				args := shellquote.Split(command)
+				got = args[len(args)-1]
+			}
+			want := prime
+			if tc.fold {
+				want += "\n\n" + nudge
+			}
+			if got != want {
+				t.Fatalf("launch prompt length = %d, want %d", len(got), len(want))
+			}
+			ops := &fakeStartOps{hasSessionResult: true}
+			if err := doStartSession(context.Background(), ops, "limit", cfg, DefaultConfig().SetupTimeout); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fold {
+				if containsMethod(ops.callMethods(), "sendKeys") {
+					t.Fatal("folded nudge sent separately")
+				}
+			} else {
+				sends := callsByMethod(t, ops, "sendKeys", 1)
+				if sends[0].command != nudge {
+					t.Fatal("separate nudge differs")
+				}
+			}
+		})
+	}
+}
+
 // A one-shot launch never delivers its startup nudge (finishLaunch returns
 // before that step), so folding must not add it to the command line either.
 func TestCodexOneShotLaunchLeavesPromptUnchanged(t *testing.T) {
