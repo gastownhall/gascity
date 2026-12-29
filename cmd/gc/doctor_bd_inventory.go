@@ -76,18 +76,40 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 		r.Message = "single-store city: gc bd forwards every command, whatever the bd build"
 		return r
 	}
-	var bad, warn, subset, pending []string
-	badScopes, subsetScopes := 0, 0
+	var bad, warn, subset, overridden, pending []string
+	badScopes, subsetScopes, overrideScopes := 0, 0, 0
 	fail := func(lines ...string) {
 		badScopes++
 		bad = append(bad, lines...)
 	}
-	// judge files a verdict: a refusal fails, a subset admission warns.
-	judge := func(scopeRoot, bdPath string, v bdTrustVerdict) {
+	// judged is each judged binary's resolved path and digest, which the
+	// override records are checked against.
+	judged := map[string]string{}
+	// resolved is every scope binary's resolved path, judged or not.
+	resolved := map[string]bool{}
+	// judge files a verdict: a refusal fails, a subset admission and an
+	// override admission warn (never OK: neither is a reviewed build).
+	judge := func(target execStoreTarget, bdPath string, v bdTrustVerdict) {
+		scopeRoot := target.ScopeRoot
+		if id, err := statBdBinary(bdPath); err == nil {
+			judged[id.Path] = v.SHA256
+		}
+		if v.Match == bdMatchOverride {
+			if a, ok := bdOverrideAdmission(c.cityPath, bdPath, v); ok {
+				overrideScopes++
+				overridden = append(overridden, bdDoctorOverrideDetails(c.cityPath, scopeRoot, bdPath, v, a, verbose)...)
+				return
+			}
+			v = bdOverrideVerdictAsRefusal(v)
+		}
 		a, ok := bdAdmissionFromVerdict(v)
 		switch {
 		case !ok:
-			fail(bdDoctorRefusalDetails(scopeRoot, bdPath, v)...)
+			lines := bdDoctorRefusalDetails(scopeRoot, bdPath, v)
+			if bdSubsetRuleRefused(v) && v.Subset.Overridable {
+				lines = append(lines, "  an override may admit this exact build: "+bdOverrideCommand(v.SHA256, target.RigName)+" (with --dry-run first), from a terminal")
+			}
+			fail(lines...)
 		case !a.exact():
 			subsetScopes++
 			subset = append(subset, bdDoctorSubsetDetails(scopeRoot, bdPath, v, verbose)...)
@@ -95,6 +117,10 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	}
 	if _, err := loadBdVouches(c.cityPath); err != nil {
 		warn = append(warn, fmt.Sprintf("the vouch file is ignored: %v (gc storage vouch-bd rewrites it)", err))
+	}
+	overrides, overrideErr := loadBdOverrides(c.cityPath)
+	if overrideErr != nil {
+		warn = append(warn, fmt.Sprintf("the override file is ignored, so no override applies: %v", overrideErr))
 	}
 	// One check per resolved binary: a city whose rigs share one bd walks it
 	// once.
@@ -112,6 +138,9 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 		if seen[key] {
 			continue
 		}
+		if id, err := statBdBinary(bdPath); err == nil {
+			resolved[id.Path] = true
+		}
 		seen[key] = true
 		if c.cacheOnly {
 			v, err := c.resolve(c.cityPath, bdPath, bdTrustOpts{cacheOnly: true})
@@ -121,13 +150,19 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 			case err != nil:
 				fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
 			default:
-				judge(target.ScopeRoot, bdPath, v)
+				judge(target, bdPath, v)
 			}
 			continue
 		}
 		// What the cache or a vouch claims, then (in gc doctor) a real walk,
 		// unless the claim was itself one.
 		claimed, claimErr := c.resolve(c.cityPath, bdPath, bdTrustOpts{})
+		if claimErr == nil && claimed.Match == bdMatchOverride {
+			if _, ok := bdOverrideAdmission(c.cityPath, bdPath, claimed); !ok {
+				// Its record is gone: the cache claims the refusal it was.
+				claimed = bdOverrideVerdictAsRefusal(claimed)
+			}
+		}
 		v, err := claimed, claimErr
 		if !c.cachedOnce && (claimErr != nil || claimed.Source != "walk") {
 			v, err = c.resolve(c.cityPath, bdPath, bdTrustOpts{forceWalk: true})
@@ -153,16 +188,38 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 		case err != nil:
 			fail(fmt.Sprintf("%s: %v", target.ScopeRoot, err))
 		default:
-			judge(target.ScopeRoot, bdPath, v)
+			judge(target, bdPath, v)
+		}
+	}
+	// An override record that names no judged binary as it is now is
+	// stale: the binary at its path has other bytes (another digest), or no
+	// scope runs it. It admits nothing; it is shown so it can be removed.
+	if !c.cacheOnly {
+		for _, o := range overrides {
+			if sum, ok := judged[o.BinaryPath]; ok && sum == o.SHA256 || !ok && resolved[o.BinaryPath] {
+				continue // in use, or a scope's binary gc could not judge this run
+			}
+			warn = append(warn, bdDoctorStaleOverrideLine(c.cityPath, o, judged))
 		}
 	}
 	if len(bad) > 0 {
 		r.Status = doctor.StatusError
 		r.Message = fmt.Sprintf("%d scope(s) run a bd whose command tree matches no pinned gc bd inventory, so gc bd refuses every command there", badScopes)
+		bad = append(bad, overridden...)
 		bad = append(bad, subset...)
 		bad = append(bad, warn...)
 		r.Details = bad
 		r.FixHint = fmt.Sprintf("install a bd build gc supports: %s (each scope's details name the build its differences are from), or have the gc maintainers inventory this build", bdPinnedVersionList())
+		return r
+	}
+	if len(overridden) > 0 {
+		r.Status = doctor.StatusWarning
+		r.Message = fmt.Sprintf("%d scope(s) run a bd build admitted only by an operator override; gc bd resolves against the series' pinned build and refuses the commands and flags the build changed", overrideScopes)
+		if subsetScopes > 0 {
+			r.Message += fmt.Sprintf("; %d more run a later build the pinned-subset rule admits", subsetScopes)
+		}
+		r.Details = append(append(append([]string(nil), overridden...), subset...), warn...)
+		r.FixHint = fmt.Sprintf("an override admits one exact build: install %s for an exact match, or remove its entry from %s to revoke it", bdPinnedVersionList(), bdOverridePath(c.cityPath))
 		return r
 	}
 	if len(subset) > 0 {
@@ -174,9 +231,9 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	}
 	if len(warn) > 0 {
 		r.Status = doctor.StatusWarning
-		r.Message = "every scope's bd matches a pinned gc bd inventory, but the vouch file is unreadable"
+		r.Message = "every scope's bd matches a pinned gc bd inventory, but the vouch or override file needs attention"
 		r.Details = warn
-		r.FixHint = "`gc storage vouch-bd` walks the city's bd and rewrites the vouch file"
+		r.FixHint = "`gc storage vouch-bd` walks the city's bd and rewrites the vouch file; remove a stale override's entry from " + bdOverridePath(c.cityPath)
 		return r
 	}
 	r.Status = doctor.StatusOK
@@ -188,8 +245,12 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 }
 
 // bdAdmissionLabel names how a verdict admitted its binary: "bd 1.4.2",
-// or "a later build of bd 1.5.0-rc.2" for a subset admission.
+// "a later build of bd 1.5.0-rc.2" for a subset admission, or "an operator
+// override of bd 1.5.0-rc.2".
 func bdAdmissionLabel(v bdTrustVerdict) string {
+	if v.Match == bdMatchOverride {
+		return "an operator override of bd " + bdInventoryLabel(v.AdmittedInventory)
+	}
 	if v.Match == bdMatchSubset {
 		return "a later build of bd " + bdInventoryLabel(v.AdmittedInventory)
 	}
@@ -243,6 +304,66 @@ func bdDoctorSubsetDetails(scopeRoot, bdPath string, v bdTrustVerdict, verbose b
 		out = append(out, fmt.Sprintf("  (and %d more%s)", more, hint))
 	}
 	return out
+}
+
+// bdDoctorOverrideDetails are an override admission's doctor details: one
+// line naming the scope, the binary, the pinned build gc bd resolves
+// against, and when, by whom and with what note the override was written;
+// then the quarantine as this admission computed it (a changed default
+// quarantines its whole command, which the line says), up to
+// bdDoctorDiffLimit lines (every one when verbose), then "(and N more)";
+// then what the tripwire saw, and the reasons recorded with the override.
+func bdDoctorOverrideDetails(cityPath, scopeRoot, bdPath string, v bdTrustVerdict, a bdSplitAdmission, verbose bool) []string {
+	written := ""
+	if id, err := statBdBinary(bdPath); err == nil {
+		if o, ok := findBdOverride(cityPath, id.Path, v.SHA256); ok {
+			written = fmt.Sprintf(" (written %s by %s", o.WrittenAt.UTC().Format(time.RFC3339), o.WrittenBy)
+			if o.Note != "" {
+				written += fmt.Sprintf(", note %q", o.Note)
+			}
+			written += ")"
+		}
+	}
+	lines := a.quarantine.lines()
+	head := fmt.Sprintf("%s: %s is admitted by an operator override%s against bd %s; gc bd resolves argv against that pinned build and refuses %d command(s) and flag(s) the build changed:", scopeRoot, bdBinaryLabel(v.Version, bdPath, v.SHA256), written, bdInventoryLabel(v.AdmittedInventory), len(lines))
+	out := []string{head}
+	limit := bdDoctorDiffLimit
+	if verbose {
+		limit = len(lines)
+	}
+	for i, l := range lines {
+		if i >= limit {
+			break
+		}
+		out = append(out, "  "+l)
+	}
+	if len(lines) == 0 {
+		out = append(out, "  (nothing: every difference is outside what gc bd forwards)")
+	}
+	if more := len(lines) - min(limit, len(lines)); more > 0 {
+		out = append(out, fmt.Sprintf("  (and %d more; gc doctor --verbose lists them)", more))
+	}
+	if v.Subset != nil {
+		for _, t := range v.Subset.Tripped {
+			out = append(out, "  tripwire: "+t)
+		}
+		var reasons []string
+		for _, f := range v.Subset.Failures {
+			reasons = append(reasons, f.String())
+		}
+		out = append(out, "  why the pinned-subset rule refuses it: "+bdDiffSummary(reasons, len(reasons), bdRefusalDiffLimit))
+	}
+	return out
+}
+
+// bdDoctorStaleOverrideLine is a doctor warning for an override record that
+// admits nothing: its path now holds another build (judged maps each judged
+// binary's resolved path to its digest), or no scope of the city runs it.
+func bdDoctorStaleOverrideLine(cityPath string, o bdOverride, judged map[string]string) string {
+	if sum, ok := judged[o.BinaryPath]; ok {
+		return fmt.Sprintf("the override for %s is for another build (sha256 %s, now %s): the bd at that path has other bytes now, so it no longer applies; remove its entry from %s, or judge the new build with gc storage vouch-bd --override --dry-run --sha256 %s", o.BinaryPath, shortSHA(o.SHA256), shortSHA(sum), bdOverridePath(cityPath), sum)
+	}
+	return fmt.Sprintf("the override for %s (sha256 %s) names a binary no scope of this city runs, so it applies to nothing; remove its entry from %s", o.BinaryPath, shortSHA(o.SHA256), bdOverridePath(cityPath))
 }
 
 // bdDoctorRefusalDetails are a refused binary's doctor details: one line

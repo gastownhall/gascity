@@ -222,10 +222,36 @@ type bdUninventoriedError struct {
 // reported version, path and short sha256, then at most
 // bdRefusalDiffLimit differences from the closest pinned build.
 func newBdUninventoriedError(path string, v bdTrustVerdict) *bdUninventoriedError {
+	return newBdUninventoriedErrorFor(path, "", v)
+}
+
+// newBdUninventoriedErrorFor is newBdUninventoriedError for the scope of
+// rig ("" for the city), which the override command a remedy offers names.
+func newBdUninventoriedErrorFor(path, rig string, v bdTrustVerdict) *bdUninventoriedError {
 	if bdSubsetRuleRefused(v) {
-		return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdSubsetRefusalRemedy(path, v)}
+		return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdSubsetRefusalRemedy(path, rig, v)}
 	}
 	return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdInstallRemedy(v.Version)}
+}
+
+// newBdUninventoriedErrorForScope is gc bd's refusal of the scope's bd: the
+// refusal (newBdUninventoriedErrorFor), saying, after its key facts, when
+// an override no longer admits the binary: its record was removed
+// (revoked), or it names the path under another digest, because the bytes
+// at that path have changed since.
+func newBdUninventoriedErrorForScope(cityPath, bdPath, rig string, v bdTrustVerdict, revoked bool) *bdUninventoriedError {
+	e := newBdUninventoriedErrorFor(bdPath, rig, v)
+	switch {
+	case revoked:
+		e.msg += "; its override is no longer recorded, so gc bd no longer admits it"
+	default:
+		if id, err := statBdBinary(bdPath); err == nil {
+			if o, stale := bdStaleOverrideFor(cityPath, id.Path, v.SHA256); stale {
+				e.msg += fmt.Sprintf("; the override recorded for %s is for another build (sha256 %s): the bd at that path has other bytes now, so the override no longer applies", id.Path, shortSHA(o.SHA256))
+			}
+		}
+	}
+	return e
 }
 
 // bdSubsetRuleRefused reports a refusal the pinned-subset rule judged: a
@@ -237,11 +263,30 @@ func bdSubsetRuleRefused(v bdTrustVerdict) bool {
 }
 
 // bdSubsetRefusalRemedy is what to do about a binary the pinned-subset rule
-// refused (bdSubsetRuleRefused): install the series' pinned build. It is
-// the one place the remedy for that case is chosen, so a remedy that
-// admits such a build by its exact digest plugs in here.
-func bdSubsetRefusalRemedy(_ string, v bdTrustVerdict) string {
-	return bdInstallRemedy(v.Version)
+// refused (bdSubsetRuleRefused): install the series' pinned build, or, for a
+// build an override may admit (a supported OSS series at or above its pin,
+// built with gc's cobra and pflag, not Enterprise: bdSubsetRecord's
+// Overridable), accept it by its full digest with the copy-paste override
+// command, after its --dry-run. It is the one place an override is offered:
+// never for parser drift, another series, a version below the pin or
+// unreadable, or an Enterprise build. rig is the scope's rig, "" for the
+// city.
+func bdSubsetRefusalRemedy(_, rig string, v bdTrustVerdict) string {
+	remedy := bdInstallRemedy(v.Version)
+	if v.Subset == nil || !v.Subset.Overridable || len(v.SHA256) != 64 {
+		return remedy
+	}
+	return remedy + ", accept this exact build from a terminal with `" + bdOverrideCommand(v.SHA256, rig) + "` (run it with --dry-run first to see what gc bd would still refuse)"
+}
+
+// bdOverrideCommand is the override command for the build with digest sum,
+// on the scope of rig ("" for the city).
+func bdOverrideCommand(sum, rig string) string {
+	cmd := "gc storage vouch-bd --override --sha256 " + sum
+	if rig != "" {
+		cmd += " --rig " + rig
+	}
+	return cmd
 }
 
 // bdRefusalSummary names a refused binary and why it is refused, then its

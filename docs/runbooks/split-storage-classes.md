@@ -834,6 +834,81 @@ How a command gets through:
   letters, digits and `-`; no section headers or flag-entry-shaped lines in
   a command's Long or Example text; cobra's default help flag is never
   hidden or redefined; and no visible allowlisted flag becomes hidden.
+- **An operator override admits one exact build the rule refuses.** For a
+  build in a supported pinned series, at or above that series' pin, that
+  the pinned-subset rule refused, the refusal prints the command to run
+  from a terminal:
+
+  ```
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] --dry-run
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] [--note <text>]
+  ```
+
+  - **Who can be overridden.** Only a Go build of bd's `cmd/bd`, not an
+    Enterprise build, with exactly gc's cobra (v1.10.2) and pflag (v1.0.10) as released modules,
+    reporting a version in a supported pinned OSS series at or above that
+    series' pin (bd 1.5.0-rc.2 or later, or 1.4.2 or later). There is no
+    override for a cobra or pflag difference, another series, a version
+    below the pin or one gc cannot read, an Enterprise build, or any bd
+    1.3.x. An exact or subset match needs none, and the command says so.
+    `--sha256` must be the full digest of the binary gc runs for that scope.
+  - **Who can write one.** Only a terminal: the command refuses when
+    `GC_AGENT`, `GC_SESSION_ID` or `GC_ALIAS` is set, or when stdin is not
+    a terminal. `--dry-run` writes no record and no event, so it runs anywhere.
+  - **What it records.** `.gc/bd-inventory-override.json` (never the vouch
+    file, which holds exact matches only, and in a shape no older gc reads
+    as a vouch) gets the binary's path and sha256, the version it reports,
+    the pinned build of its series, your note, the time, who wrote it (from
+    the environment, so advisory), and the reasons the rule refused it
+    (for display only). A `gc_bd.override_written` event records it.
+    `--dry-run` prints the quarantine the override would apply now and the
+    reasons, and writes no record and no event.
+  - **Admission.** `gc bd` admits the build only while a record names
+    exactly that path and digest, checked at every admission, and only on a
+    fresh verdict under this gc's trust policy from a walk that read every
+    pinned path (a binary a record names is always walked in full). argv
+    still resolves against the series' pinned build. An override verdict is
+    cached for its own path and never reused for the same bytes elsewhere.
+  - **The quarantine.** On top of the pinned allowlist, `gc bd` refuses what
+    the build changed, recomputed at every admission from the current
+    verdict (never read from the record), so a gc that forwards more
+    commands quarantines a changed command it has just started forwarding:
+    - a forwarded or routing command that no longer answers as itself, with
+      every command below it, and the whole parent when it is a child of a
+      command whose subcommands `gc bd` forwards; for a word listed twice,
+      the pinned command it names (and that whole parent);
+    - the whole forwarding parent when it lists a new subcommand or a child
+      gains or loses an alias;
+    - each pinned flag whose shorthand, value name, no-value default or
+      type changed, that was removed or newly deprecated, or whose name or
+      shorthand a new flag reuses, on that command; every pinned flag of a
+      flag block gc cannot read;
+    - the whole command when a pinned flag's default changed (or gc cannot
+      read it), since every argv that omits the flag gets the new default;
+      when that flag is persistent there or inherited, every command below
+      it too;
+    - each flag name a command on the way changed so bd's lookup reads it
+      differently, wherever an argv carries it.
+
+    A quarantined flag is refused in every spelling (`--name`,
+    `--name=value`, `-x`, inside a run such as `-fx`, `-xVALUE`, `-x=value`);
+    after `--` everything is a positional. A judged verb whose own check
+    reads something quarantined (`mol burn` reads `list --parent ... --json`
+    and `dep list --direction=up --json`; `mol wisp gc` reads its own
+    `--dry-run --json`) is refused. `--help` is forwarded only for a
+    command the walk proved that the quarantine leaves alone. The refusal is
+    one line, for example:
+    ``gc bd: `close -m` is quarantined for this bd build (flag changed from
+    the pinned 1.5.0-rc.2); run `gc doctor` for the list.``
+  - **Revoking it.** Remove the binary's entry from
+    `.gc/bd-inventory-override.json` (or the file). The next `gc bd` call
+    refuses the build. A bd with other bytes at that path has another
+    digest, so the override no longer applies, and the refusal says so.
+  - **Doctor.** `bd-command-inventory` reports every override as a warning,
+    never OK and never an error: when and by whom it was written, the note,
+    the current quarantine (20 lines; `--verbose` shows every one) and the
+    reasons. A record whose binary has since changed, or that no scope
+    runs, is a warning with the remedy.
 - **Every command must answer as itself.** gc credits a `--help` output to
   a command only when it has cobra's shape for the pinned command: one
   Usage section, every line of it starting `bd `, holding a use line naming
@@ -918,8 +993,9 @@ How a command gets through:
   or an existing vouch, and, only if its tree matches, records the binary's
   path, its bytes (sha256), the inventory and this gc's inventory set in
   `.gc/bd-inventory-vouch.json`. That binary is then admitted without a walk.
-  A later build admitted by the pinned-subset rule is never vouched for
-  (`gc bd` admits it from its cached verdict).
+  A later build admitted by the pinned-subset rule, or by an operator
+  override, is never vouched for (`gc bd` admits it from its cached
+  verdict, and an override from its own file).
   The first admission by a vouch in each gc process (from the vouch or from
   the cached verdict it produced) records a `gc_bd.vouch_used` event. A
   binary that matches nothing is refused and nothing is written. A gc whose
