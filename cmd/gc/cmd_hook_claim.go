@@ -227,6 +227,13 @@ type hookClaimOptions struct {
 	// (hookClaimWorkOutcomeVetoed). It is false where the rows are already
 	// vetoed, and adoption never consults it.
 	WorkOutcomeVeto bool
+	// WorkQueryGenerated reports that the work query is the agent's generated
+	// one, not a custom work_query, so its rows are bd's own and may vouch for
+	// their edges (hookClaimWorkOutcomeRows).
+	WorkQueryGenerated bool
+	// workOutcomeRows is what the rows of the store being claimed from say
+	// about their own edges, set by tryHookClaim for the veto's reads.
+	workOutcomeRows beads.ListingRows
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -419,15 +426,15 @@ type hookClaimOps struct {
 	// its result is written. Nil — the default — announces nothing; only
 	// claimHookWork installs it. Best-effort.
 	AnnounceBeadEvents func()
-	// ReadWorkOutcomeVetoes reads, in one read, which of beadIDs the
-	// gc.work_outcome=blocked veto withholds in the store at dir
-	// (beads.BdStore.ReadyWorkOutcomeVetoes): each withheld id mapped to the
-	// blocker that withholds it. Consulted only under
+	// ReadWorkOutcomeVerdicts judges, in one read, beadIDs the store at dir
+	// served against the gc.work_outcome=blocked veto
+	// (beads.BdStore.ReadyWorkOutcomeVerdicts): each withheld id with its
+	// blocker, and each id it could not judge with why. Consulted only under
 	// hookClaimOptions.WorkOutcomeVeto, at most once per candidate per
 	// invocation (workOutcomeVerdicts).
-	ReadWorkOutcomeVetoes hookReadWorkOutcomeVetoesFunc
-	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVetoes answers.
-	// It is a pointer so every copy of the ops, each tier's and each
+	ReadWorkOutcomeVerdicts hookReadWorkOutcomeVerdictsFunc
+	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVerdicts
+	// answers. It is a pointer so every copy of the ops, each tier's and each
 	// fan-out leg's, shares one; applyDefaults creates it.
 	workOutcomeVerdicts *hookWorkOutcomeVerdicts
 }
@@ -468,11 +475,11 @@ type (
 	// hookWorkflowStoreFunc (ctx, dir, env, beadID, actor) opens the store
 	// that holds beadID's workflow, writing as actor.
 	hookWorkflowStoreFunc func(ctx context.Context, dir string, env []string, beadID, actor string) beads.Store
-	// hookReadWorkOutcomeVetoesFunc (ctx, dir, env, beadIDs, known) maps each
-	// of beadIDs the gc.work_outcome=blocked veto withholds to its blocker.
-	// known holds the edges of ids whose rows vouch for them, which cost no
-	// dependency read (beads.BdStore.ReadyWorkOutcomeVetoes).
-	hookReadWorkOutcomeVetoesFunc func(ctx context.Context, dir string, env []string, beadIDs []string, known map[string][]beads.Dep) (map[string]string, error)
+	// hookReadWorkOutcomeVerdictsFunc (ctx, dir, env, beadIDs, rows) judges
+	// beadIDs against the gc.work_outcome=blocked veto. rows is what the
+	// work query's rows say about their own edges; a row that vouches for its
+	// edges costs no dependency read (beads.BdStore.ReadyWorkOutcomeVerdicts).
+	hookReadWorkOutcomeVerdictsFunc func(ctx context.Context, dir string, env []string, beadIDs []string, rows beads.ListingRows) beads.WorkOutcomeVerdicts
 )
 
 type hookClaimJSONResult struct {
@@ -660,6 +667,7 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		fmt.Fprintf(stderr, "gc hook --claim: requires JSON work_query output to identify claim candidates: %v\n", err) //nolint:errcheck
 		return hookClaimResult{terminal: true, code: 1}
 	}
+	opts.workOutcomeRows = hookClaimWorkOutcomeRows(normalized, dir, *opts)
 	for _, skip := range skipped {
 		if opts.RootBeadID != "" {
 			return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(skip.Err, stderr)}
@@ -885,8 +893,8 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.EmitWorkStartedUnrecorded == nil {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
 	}
-	if ops.ReadWorkOutcomeVetoes == nil {
-		ops.ReadWorkOutcomeVetoes = hookReadWorkOutcomeVetoesWithBdStore
+	if ops.ReadWorkOutcomeVerdicts == nil {
+		ops.ReadWorkOutcomeVerdicts = hookReadWorkOutcomeVerdictsWithBdStore
 	}
 	if ops.workOutcomeVerdicts == nil {
 		ops.workOutcomeVerdicts = &hookWorkOutcomeVerdicts{}

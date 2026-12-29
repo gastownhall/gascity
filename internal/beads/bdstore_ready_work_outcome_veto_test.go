@@ -10,7 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
-// vetoReadRunner stands in for bd across one ReadyWorkOutcomeVetoes call and
+// vetoReadRunner stands in for bd across one ReadyWorkOutcomeVerdicts call and
 // records every argument vector it is handed, in order. depList answers
 // `bd dep list` and show answers `bd show`; any other command fails the test.
 func vetoReadRunner(t *testing.T, depList, show func(args []string) ([]byte, error)) (beads.CommandRunner, *[][]string) {
@@ -45,11 +45,20 @@ func depRecords(edges ...string) func([]string) ([]byte, error) {
 	}
 }
 
+// judge judges ids with no row vouching for its edges, as a claim judges the
+// rows of a work query gc did not shape, and returns the withheld ones, each
+// mapped to its blocker, and the first unjudged one's error.
+func judge(s *beads.BdStore, ids ...string) (map[string]string, error) {
+	verdicts := s.ReadyWorkOutcomeVerdicts(ids, beads.ListingRows{})
+	_, err := verdicts.FirstUnjudged(ids)
+	return verdicts.Withheld, err
+}
+
 // judgeOne judges bd-dependent alone, the read a claim pays for the one
 // candidate it is about to claim, and returns the blocker that withholds it.
 func judgeOne(s *beads.BdStore) (string, error) {
-	vetoedBy, err := s.ReadyWorkOutcomeVetoes([]string{"bd-dependent"}, nil)
-	return vetoedBy["bd-dependent"], err
+	withheld, err := judge(s, "bd-dependent")
+	return withheld["bd-dependent"], err
 }
 
 // closedBlocker answers `bd show` with bd-blocker, closed carrying metadata.
@@ -288,12 +297,12 @@ func TestBdStoreReadyWorkOutcomeVetoesJudgesManyCandidatesInTwoRequests(t *testi
 			"bd-y", `{}`,
 			"bd-z", `{"gc.work_outcome":"blocked"}`,
 		))
-	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b", "bd-c", "bd-d"}, nil)
+	got, err := judge(beads.NewBdStore("/city", runner), "bd-a", "bd-b", "bd-c", "bd-d")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := map[string]string{"bd-a": "bd-x", "bd-d": "bd-z"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ReadyWorkOutcomeVetoes = %v, want %v", got, want)
+		t.Fatalf("withheld = %v, want %v", got, want)
 	}
 	want := [][]string{
 		{"dep", "list", "--json", "--", "bd-a", "bd-b", "bd-c", "bd-d"},
@@ -310,10 +319,10 @@ func TestBdStoreReadyWorkOutcomeVetoesJudgesManyCandidatesInTwoRequests(t *testi
 func TestBdStoreReadyWorkOutcomeVetoesSkipsBlankAndRepeatedIDs(t *testing.T) {
 	runner, calls := vetoReadRunner(t, edgeRecords(), nil)
 	store := beads.NewBdStore("/city", runner)
-	if got, err := store.ReadyWorkOutcomeVetoes([]string{"", ""}, nil); err != nil || got != nil || len(*calls) != 0 {
-		t.Fatalf("ReadyWorkOutcomeVetoes(blanks) = %v, %v after %v, want nothing read", got, err, *calls)
+	if got, err := judge(store, "", ""); err != nil || len(got) != 0 || len(*calls) != 0 {
+		t.Fatalf("judging blanks = %v, %v after %v, want nothing read", got, err, *calls)
 	}
-	if _, err := store.ReadyWorkOutcomeVetoes([]string{"bd-a", "", "bd-a", "bd-b", "bd-a"}, nil); err != nil {
+	if _, err := judge(store, "bd-a", "", "bd-a", "bd-b", "bd-a"); err != nil {
 		t.Fatal(err)
 	}
 	if want := [][]string{{"dep", "list", "--json", "--", "bd-a", "bd-b"}}; !reflect.DeepEqual(*calls, want) {
@@ -337,12 +346,12 @@ func TestBdStoreReadyWorkOutcomeVetoesReadsEachAnchorWhenTheBatchIsUnsupported(t
 		}
 	}
 	runner, calls := vetoReadRunner(t, depList, closedBlockers("bd-x", `{}`, "bd-y", `{"gc.work_outcome":"blocked"}`))
-	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b"}, nil)
+	got, err := judge(beads.NewBdStore("/city", runner), "bd-a", "bd-b")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := map[string]string{"bd-b": "bd-y"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ReadyWorkOutcomeVetoes = %v, want %v", got, want)
+		t.Fatalf("withheld = %v, want %v", got, want)
 	}
 	want := [][]string{
 		{"dep", "list", "--json", "--", "bd-a", "bd-b"},
@@ -352,45 +361,6 @@ func TestBdStoreReadyWorkOutcomeVetoesReadsEachAnchorWhenTheBatchIsUnsupported(t
 	}
 	if !reflect.DeepEqual(*calls, want) {
 		t.Fatalf("bd calls = %v, want %v", *calls, want)
-	}
-}
-
-// TestBdStoreReadyWorkOutcomeVetoesTakesKnownEdgesWithoutADependencyRead: an id
-// whose edges the caller vouches for costs no dependency read. With every id
-// known the judgement is the blocker read alone, and a known edge-free id costs
-// nothing; ids without an entry are still read, together.
-func TestBdStoreReadyWorkOutcomeVetoesTakesKnownEdgesWithoutADependencyRead(t *testing.T) {
-	known := map[string][]beads.Dep{
-		"bd-a": {{IssueID: "bd-a", DependsOnID: "bd-x", Type: "waits-for"}},
-		"bd-b": nil,
-	}
-	for _, tc := range []struct {
-		name  string
-		ids   []string
-		want  map[string]string
-		calls [][]string
-	}{
-		{"every id known", []string{"bd-a", "bd-b"}, map[string]string{"bd-a": "bd-x"},
-			[][]string{{"show", "--json", "--", "bd-x"}}},
-		{"known and edge-free", []string{"bd-b"}, nil, [][]string{}},
-		{"known and unknown ids", []string{"bd-a", "bd-b", "bd-c", "bd-d"}, map[string]string{"bd-a": "bd-x", "bd-c": "bd-y"},
-			[][]string{{"dep", "list", "--json", "--", "bd-c", "bd-d"}, {"show", "--json", "--", "bd-x", "bd-y"}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			runner, calls := vetoReadRunner(t,
-				edgeRecords("bd-c", "bd-y", "blocks"),
-				closedBlockers("bd-x", `{"gc.work_outcome":"blocked"}`, "bd-y", `{"gc.work_outcome":"blocked"}`))
-			got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes(tc.ids, known)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got, tc.want) && (len(got) != 0 || len(tc.want) != 0) {
-				t.Fatalf("ReadyWorkOutcomeVetoes = %v, want %v", got, tc.want)
-			}
-			if !reflect.DeepEqual(*calls, tc.calls) {
-				t.Fatalf("bd calls = %v, want %v", *calls, tc.calls)
-			}
-		})
 	}
 }
 
@@ -440,12 +410,12 @@ func TestBdStoreConfirmsMissingBlockersTogether(t *testing.T) {
 		return nil, fmt.Errorf("unexpected query: %v", args)
 	}
 	runner, calls := confirmRunner(t, deps, shown, query)
-	got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a", "bd-b", "bd-c"}, nil)
+	got, err := judge(beads.NewBdStore("/city", runner), "bd-a", "bd-b", "bd-c")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := map[string]string{"bd-a": "bd-q", "bd-b": "bd-r"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("ReadyWorkOutcomeVetoes = %v, want %v: bd-s is absent from both tiers and withholds nothing", got, want)
+		t.Fatalf("withheld = %v, want %v: bd-s is absent from both tiers and withholds nothing", got, want)
 	}
 	want := [][]string{
 		{"dep", "list", "--json", "--", "bd-a", "bd-b", "bd-c"},
@@ -480,12 +450,12 @@ func TestBdStoreConfirmsEachBlockerWhenBdRefusesTheBatchedClause(t *testing.T) {
 			return []byte(`[]`), nil
 		}
 		runner, calls := confirmRunner(t, deps, shown, query)
-		got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a"}, nil)
+		got, err := judge(beads.NewBdStore("/city", runner), "bd-a")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got["bd-a"] != "bd-q" {
-			t.Fatalf("ReadyWorkOutcomeVetoes = %v, want bd-a withheld by bd-q", got)
+			t.Fatalf("withheld = %v, want bd-a withheld by bd-q", got)
 		}
 		var queries []string
 		for _, c := range *calls {
@@ -503,9 +473,9 @@ func TestBdStoreConfirmsEachBlockerWhenBdRefusesTheBatchedClause(t *testing.T) {
 			return nil, errors.New("exit status 1: Error: dial tcp 127.0.0.1:3307: connect: connection refused")
 		}
 		runner, calls := confirmRunner(t, deps, shown, query)
-		got, err := beads.NewBdStore("/city", runner).ReadyWorkOutcomeVetoes([]string{"bd-a"}, nil)
+		got, err := judge(beads.NewBdStore("/city", runner), "bd-a")
 		if err == nil {
-			t.Fatalf("ReadyWorkOutcomeVetoes = %v, nil error: a failed confirmation was served as a verdict", got)
+			t.Fatalf("withheld = %v, nil error: a failed confirmation was served as a verdict", got)
 		}
 		if n := len(*calls); n != 3 {
 			t.Fatalf("bd calls = %v, want the dependency read, bd show and the one failed batch query", *calls)

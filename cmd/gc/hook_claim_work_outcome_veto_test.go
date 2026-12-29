@@ -18,7 +18,7 @@ import (
 )
 
 // vetoLedger is the bd a claim's work-outcome veto read reaches through the
-// production seam (hookReadWorkOutcomeVetoesWithBdStore, then
+// production seam (hookReadWorkOutcomeVerdictsWithBdStore, then
 // hookClaimCommandRunnerWithEnvContext): each dependent's down edges, each
 // blocker's metadata (every blocker is closed), the dependency reads that fail
 // (a read naming any anchor in fail) and the blocker reads that fail (a read
@@ -117,10 +117,12 @@ type vetoClaim struct {
 	claims     []string
 	reclaims   []string
 	drainAcked bool
-	// readVetoes, when set, replaces the production veto read seam.
-	readVetoes hookReadWorkOutcomeVetoesFunc
+	// readVerdicts, when set, replaces the production veto read seam.
+	readVerdicts hookReadWorkOutcomeVerdictsFunc
 	// claimDeadlineAt is when the last claim CAS's context ends.
 	claimDeadlineAt time.Time
+	// dir is the store directory the claim reads, "/city" when empty.
+	dir string
 }
 
 func (c *vetoClaim) ops() hookClaimOps {
@@ -137,7 +139,7 @@ func (c *vetoClaim) ops() hookClaimOps {
 			c.reclaims = append(c.reclaims, id)
 			return false, "", nil
 		},
-		ReadWorkOutcomeVetoes: c.readVetoes,
+		ReadWorkOutcomeVerdicts: c.readVerdicts,
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, error) {
 			return beads.Bead{ID: id, Status: "in_progress", Assignee: "worker-1"}, nil
 		},
@@ -179,7 +181,11 @@ func vetoClaimOptions() hookClaimOptions {
 func (c *vetoClaim) run(opts hookClaimOptions) (int, hookClaimJSONResult, string) {
 	c.t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := doHookClaim("query", "/city", opts, c.ops(), &stdout, &stderr)
+	dir := c.dir
+	if dir == "" {
+		dir = "/city"
+	}
+	code := doHookClaim("query", dir, opts, c.ops(), &stdout, &stderr)
 	var result hookClaimJSONResult
 	if out := strings.TrimSpace(stdout.String()); out != "" {
 		if err := json.Unmarshal([]byte(out), &result); err != nil {
@@ -512,9 +518,9 @@ func TestHookClaimVetoReadSpendsNoClaimBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var readReturnedAt time.Time
 			c := &vetoClaim{t: t, rows: vetoRows(tc.row)}
-			c.readVetoes = func(context.Context, string, []string, []string, map[string][]beads.Dep) (map[string]string, error) {
+			c.readVerdicts = func(context.Context, string, []string, []string, beads.ListingRows) beads.WorkOutcomeVerdicts {
 				readReturnedAt = time.Now()
-				return nil, nil
+				return beads.WorkOutcomeVerdicts{}
 			}
 
 			if code, result, stderr := c.run(vetoClaimOptions()); code != 0 || result.BeadID != "gc-ready" {
@@ -578,9 +584,9 @@ func TestHookClaimCommandJudgesWorkOutcomeOnASingleStoreCity(t *testing.T) {
 func TestHookClaimVetoReadEndsWithTheClaimWindow(t *testing.T) {
 	var readDeadline time.Time
 	c := &vetoClaim{t: t, rows: vetoRows(routedVetoRow("gc-ready"))}
-	c.readVetoes = func(ctx context.Context, _ string, _ []string, _ []string, _ map[string][]beads.Dep) (map[string]string, error) {
+	c.readVerdicts = func(ctx context.Context, _ string, _ []string, _ []string, _ beads.ListingRows) beads.WorkOutcomeVerdicts {
 		readDeadline, _ = ctx.Deadline()
-		return nil, nil
+		return beads.WorkOutcomeVerdicts{}
 	}
 	ops := c.ops()
 	ops.InvokedAt = time.Now().Add(-time.Second)
@@ -596,13 +602,14 @@ func TestHookClaimVetoReadEndsWithTheClaimWindow(t *testing.T) {
 	}
 }
 
-// TestHookClaimVetoReadsCapAtFourRequestsPerClaim pins the claim's cost with k
-// withheld rows ahead of the row it takes. With none, only that row is read:
-// its dependency read and its blocker read. The first withheld row then has the
-// rest of the store's rows judged together, in one dependency read and one
-// blocker read, so the claim costs four requests whether one or ten withheld
-// rows sit ahead. Rows behind the claimed one ride along in that read, and are
-// never named on stderr, because no tier reached them.
+// TestHookClaimVetoReadsCapAtFourRequestsPerClaim pins the claim's cost in one
+// store with k withheld rows ahead of the row it takes, where the rows vouch
+// for no edges. With none, only that row is read: its dependency read and its
+// blocker read. The first withheld row then has the rest of the store's rows
+// judged together, in one dependency read and one blocker read, so the claim
+// costs the store four requests whether one or ten withheld rows sit ahead.
+// Rows behind the claimed one ride along in that read, and are never named on
+// stderr, because no tier reached them.
 func TestHookClaimVetoReadsCapAtFourRequestsPerClaim(t *testing.T) {
 	for _, k := range []int{0, 1, 3, 10} {
 		t.Run(fmt.Sprintf("%d withheld ahead", k), func(t *testing.T) {

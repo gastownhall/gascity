@@ -12,21 +12,25 @@ package main
 // city's reads through `gc ready`, which vetoes in-process.
 //
 // So where the rows are bd's, the claim judges each candidate just before
-// claiming it, and never the whole list up front: the candidate costs one
-// dependency read, plus one blocker read when it has an edge the veto judges
-// (beads.BdStore.ReadyWorkOutcomeVetoes). Once a candidate is passed over
-// (withheld, or unjudgeable), the store's remaining rows are judged together,
-// in one more dependency read and one more blocker read, so a claim costs at
-// most four requests however many withheld rows sit ahead of the one it takes.
-// A verdict is read at most once per invocation. A candidate whose veto cannot
-// be read is not claimed. When the invocation then claims nothing, it reports a
-// failed store read and writes no drain, so the counted demand the seat did not
-// claim stays visible.
+// claiming it, and never the whole list up front, by the judgement BdStore's
+// Ready applies to its own rows (beads.BdStore.ReadyWorkOutcomeVerdicts). The
+// rows of the generated query vouch for their own edges on bd's own Dolt
+// engine, so there a candidate costs the blocker read alone, and nothing when
+// it has no edge the veto judges; elsewhere, and for a custom work query, its
+// edges are read too. Once a candidate is passed over (withheld, or
+// unjudgeable), the store's remaining rows are judged together, in one more
+// read, so a claim costs at most two reads per store however many withheld
+// rows sit ahead of the one it takes. A verdict is read at most once per
+// invocation. A candidate whose veto cannot be read is not claimed, and only
+// it: the rest keep their verdicts. When the invocation then claims nothing,
+// it reports a failed store read and writes no drain, so the counted demand
+// the seat did not claim stays visible.
 
 import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -86,6 +90,11 @@ type hookWorkOutcomeStore struct {
 	dir, beadsDir string
 }
 
+// hookWorkOutcomeStoreAt is the store a claim with opts reads at dir.
+func hookWorkOutcomeStoreAt(dir string, opts hookClaimOptions) hookWorkOutcomeStore {
+	return hookWorkOutcomeStore{dir: dir, beadsDir: hookClaimEnvValue(opts.Env, "BEADS_DIR")}
+}
+
 // hookWorkOutcomeVerdictKey names one candidate in one store.
 type hookWorkOutcomeVerdictKey struct {
 	store hookWorkOutcomeStore
@@ -141,13 +150,12 @@ func (v *hookWorkOutcomeVerdicts) record(key hookWorkOutcomeVerdictKey, verdict 
 // passed over only the one about to be claimed is read. The first candidate
 // passed over, withheld or unjudgeable, then has the rest of window judged in
 // one read (hookClaimWorkOutcomeVerdictsRead): rows held behind it cost the
-// claim nothing more, and a read that fails leaves every one of them
-// unjudged, so none is claimed and nothing is read again.
+// claim nothing more, and a row that read fails for is left unjudged alone.
 func hookClaimWorkOutcomeVetoed(candidate beads.Bead, window []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (bool, error) {
 	if !opts.WorkOutcomeVeto || ops.claimWindowSpent() {
 		return false, nil
 	}
-	store := hookWorkOutcomeStore{dir: dir, beadsDir: hookClaimEnvValue(opts.Env, "BEADS_DIR")}
+	store := hookWorkOutcomeStoreAt(dir, opts)
 	verdict, read := ops.workOutcomeVerdicts.lookup(hookWorkOutcomeVerdictKey{store, candidate.ID})
 	if !read {
 		verdict = hookClaimWorkOutcomeVerdictsRead(store, []string{candidate.ID}, opts, ops)[candidate.ID]
@@ -155,7 +163,7 @@ func hookClaimWorkOutcomeVetoed(candidate beads.Bead, window []beads.Bead, opts 
 	if verdict.err == nil && verdict.blocker == "" {
 		return false, nil
 	}
-	if rest := hookClaimUnjudgedWindow(store, candidate.ID, window, ops); len(rest) > 0 && !ops.claimWindowSpent() {
+	if rest := hookClaimUnreadWindow(store, candidate.ID, window, ops); len(rest) > 0 && !ops.claimWindowSpent() {
 		hookClaimWorkOutcomeVerdictsRead(store, rest, opts, ops)
 	}
 	if !verdict.reported {
@@ -171,19 +179,20 @@ func hookClaimWorkOutcomeVetoed(candidate beads.Bead, window []beads.Bead, opts 
 
 // hookClaimWorkOutcomeVerdictsRead judges ids, rows the store served, in one
 // veto read, and records a verdict for each: the blocker that withholds it,
-// none, or the read's error when the read failed, for every id alike.
+// none, or why it could not be judged. A read that fails leaves unjudged only
+// the ids it could not judge (beads.WorkOutcomeVerdicts).
 func hookClaimWorkOutcomeVerdictsRead(store hookWorkOutcomeStore, ids []string, opts hookClaimOptions, ops hookClaimOps) map[string]*hookWorkOutcomeVerdict {
-	readVetoes := ops.ReadWorkOutcomeVetoes
-	if readVetoes == nil {
-		readVetoes = hookReadWorkOutcomeVetoesWithBdStore
+	readVerdicts := ops.ReadWorkOutcomeVerdicts
+	if readVerdicts == nil {
+		readVerdicts = hookReadWorkOutcomeVerdictsWithBdStore
 	}
 	ctx, cancel := ops.workOutcomeVetoContext()
-	vetoedBy, err := readVetoes(ctx, store.dir, opts.Env, ids, nil)
+	read := readVerdicts(ctx, store.dir, opts.Env, ids, opts.workOutcomeRows)
 	cancel()
 	verdicts := make(map[string]*hookWorkOutcomeVerdict, len(ids))
 	for _, id := range ids {
-		verdict := &hookWorkOutcomeVerdict{blocker: strings.TrimSpace(vetoedBy[id])}
-		if err != nil {
+		verdict := &hookWorkOutcomeVerdict{blocker: strings.TrimSpace(read.Withheld[id])}
+		if err := read.Unjudged[id]; err != nil {
 			verdict = &hookWorkOutcomeVerdict{err: fmt.Errorf("judging %s against the gc.work_outcome=blocked veto: %w", id, err)}
 		}
 		verdicts[id] = verdict
@@ -192,9 +201,9 @@ func hookClaimWorkOutcomeVerdictsRead(store hookWorkOutcomeStore, ids []string, 
 	return verdicts
 }
 
-// hookClaimUnjudgedWindow returns the ids of window, in order and once each,
+// hookClaimUnreadWindow returns the ids of window, in order and once each,
 // that have no verdict yet, leaving out current, the candidate just judged.
-func hookClaimUnjudgedWindow(store hookWorkOutcomeStore, current string, window []beads.Bead, ops hookClaimOps) []string {
+func hookClaimUnreadWindow(store hookWorkOutcomeStore, current string, window []beads.Bead, ops hookClaimOps) []string {
 	seen := map[string]bool{current: true}
 	var ids []string
 	for _, row := range window {
@@ -210,11 +219,32 @@ func hookClaimUnjudgedWindow(store hookWorkOutcomeStore, current string, window 
 	return ids
 }
 
-// hookReadWorkOutcomeVetoesWithBdStore is the default ReadWorkOutcomeVetoes
+// hookClaimWorkOutcomeRows is what the rows output, the work query's answer
+// for the store at dir, say about their own edges. Only the generated query's
+// rows are bd's own (opts.WorkQueryGenerated): a custom work query's rows
+// vouch for nothing, and every candidate's edges are read.
+func hookClaimWorkOutcomeRows(output, dir string, opts hookClaimOptions) beads.ListingRows {
+	if !opts.WorkOutcomeVeto || !opts.WorkQueryGenerated {
+		return beads.ListingRows{}
+	}
+	return beads.ParseListingRows([]byte(output), beads.ListingScopeCarriesEdges(dir, hookClaimScopeEnv(opts.Env)))
+}
+
+// hookClaimScopeEnv is the environment the claim's bd reads run in, for
+// deciding which scope they read: env, or the process's when the claim was
+// handed none (hookClaimEnvMap).
+func hookClaimScopeEnv(env []string) []string {
+	if env == nil {
+		return os.Environ()
+	}
+	return env
+}
+
+// hookReadWorkOutcomeVerdictsWithBdStore is the default ReadWorkOutcomeVerdicts
 // seam: the bd store at dir, read with the claim's own environment and bound
 // to ctx.
-func hookReadWorkOutcomeVetoesWithBdStore(ctx context.Context, dir string, env []string, beadIDs []string, known map[string][]beads.Dep) (map[string]string, error) {
-	return hookClaimBdStoreContext(ctx, dir, env, "").ReadyWorkOutcomeVetoes(beadIDs, known)
+func hookReadWorkOutcomeVerdictsWithBdStore(ctx context.Context, dir string, env []string, ids []string, rows beads.ListingRows) beads.WorkOutcomeVerdicts {
+	return hookClaimBdStoreContext(ctx, dir, env, "").ReadyWorkOutcomeVerdicts(ids, rows)
 }
 
 // reportHookClaimVetoUnread ends an invocation that claimed nothing while a

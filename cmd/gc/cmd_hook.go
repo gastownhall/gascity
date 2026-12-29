@@ -129,14 +129,17 @@ closed with gc.work_outcome=blocked is not ready to gc, unless that
 dependency is a formula step whose gc.outcome is pass. bd's ready does not
 know the key, so where bd serves the work query (the default query on a city
 that relocates no class reads bd ready), --claim checks each candidate just
-before claiming it: one read of its dependencies, and one of its blockers
-when it has a blocking one. Once a candidate is passed over, the rest of the
-store's rows are checked together, in one more read of each kind, so a claim
-costs at most two dependency reads and two blocker reads. A candidate whose
-check cannot be read is not claimed; when nothing is then claimed, --claim
-exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when the
-store did not answer, else 1) and writes no drain result. Work the session
-already holds in progress is resumed without the check.
+before claiming it, as gc's own ready read does. On a store bd serves from
+its own Dolt engine the default query's rows carry their dependencies, so a
+candidate costs one read of its blockers when it has a blocking one;
+elsewhere, and for a custom work_query, its dependencies are read first.
+Once a candidate is passed over, the rest of the store's rows are checked
+together, so a claim makes at most two reads of each kind per store. A
+candidate whose check cannot be read is not claimed, and only it; when
+nothing is then claimed, --claim exits as a failed work query (2 with
+GC_HOOK_STORE_UNAVAILABLE when the store did not answer, else 1) and writes
+no drain result. Work the session already holds in progress is resumed
+without the check.
 
 The agent is determined from $GC_AGENT or a positional argument.`,
 		Args: cobra.MaximumNArgs(1),
@@ -681,6 +684,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			PoolSeat: hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
 			// --root reads its frontier through `gc ready`, which vetoes.
 			WorkOutcomeVeto: opts.RootBeadID == "" && hookClaimWorkQueryNeedsWorkOutcomeVeto(topo, workQuery),
+			// A custom work_query is returned verbatim (EffectiveWorkQueryFor).
+			WorkQueryGenerated: a.WorkQuery == "",
 		}
 		var provisionWorktree hookProvisionWorktreeFunc
 		if opts.Worktree {
