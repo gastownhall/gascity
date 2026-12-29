@@ -1923,8 +1923,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or did not answer in time, a gc command still accepts the controller's last
   serving check, for up to the same ten minutes from when that check ran.
   Before, such a command ran the whole check itself against the same
-  struggling store. Any other recheck failure, a local work store, and
-  `GC_STORAGE_CONTAINMENT_LEASE=off` behave as before.
+  struggling store. Any other recheck failure, including a refused or reset
+  connection or a cut-off reply that gc retried until it gave up, a local
+  work store, and `GC_STORAGE_CONTAINMENT_LEASE=off` behave as before.
 
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes

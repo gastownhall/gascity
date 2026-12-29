@@ -14,13 +14,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	bdhttp "github.com/steveyegge/beads/backend/http"
 )
+
+// readRetryBudgetExhausted is the error the native work store's census
+// returns when a read it kept re-sending was still failing when its retry
+// window ran out: the window's own deadline wrapped beside the last cause.
+// It is internal/beads nativeReadRetryBudgetError's exact shape, which
+// TestListFullScanRetryBudgetErrorShape pins on the real census read.
+func readRetryBudgetExhausted(last error) error {
+	return fmt.Errorf("native Dolt read retry budget exhausted (%w), last error: %w", context.DeadlineExceeded, last)
+}
 
 // noAnswerRecheckFailures are reads of a remote work store that got no answer.
 var noAnswerRecheckFailures = map[string]error{
@@ -30,6 +42,12 @@ var noAnswerRecheckFailures = map[string]error{
 	"typed 429":             fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 429, Code: "RATE_LIMITED"}),
 	"deadline":              fmt.Errorf("list: %w", context.DeadlineExceeded),
 	"i/o timeout":           errors.New(`Get "https://hosted-bd/v1/issues": dial tcp 10.0.0.1:443: i/o timeout`),
+	"typed net timeout":     fmt.Errorf("list: %w", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}),
+	// The retry window's deadline beside a cause that is itself a no-answer.
+	"i/o timeout, retried past the window": readRetryBudgetExhausted(errors.New(`dial tcp 10.0.0.1:443: i/o timeout`)),
+	"slow walk, retried past the window":   readRetryBudgetExhausted(fmt.Errorf("listIssues page 24 of 25: %w", context.DeadlineExceeded)),
+	"503, retried past the window":         readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 503, Code: "UNAVAILABLE"})),
+	"429, retried past the window":         readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 429, Code: "RATE_LIMITED"})),
 }
 
 // otherRecheckFailures are reads of the work store that failed some other way.
@@ -40,7 +58,29 @@ var otherRecheckFailures = map[string]error{
 	"typed 500":             fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 500, Code: "INTERNAL"}),
 	"refused credential":    errors.New(`list: bd serve at https://hosted-bd answered 401 UNAUTHENTICATED`),
 	"503 behind a bad cert": errors.New(`cannot reach bd serve: answered 503: tls: certificate expired`),
+	// A refused, reset or cut-off read the native store retried until its
+	// window's deadline: the cause decides, not the deadline.
+	"refused, retried past the window": readRetryBudgetExhausted(fmt.Errorf("listIssues: %w",
+		&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)})),
+	"reset, retried past the window": readRetryBudgetExhausted(fmt.Errorf("listIssues: %w",
+		&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)})),
+	"broken pipe, retried past the window": readRetryBudgetExhausted(fmt.Errorf("listIssues: %w",
+		&net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)})),
+	"truncated, retried past the window": readRetryBudgetExhausted(fmt.Errorf("decode page: %w", io.ErrUnexpectedEOF)),
+	// Each half of the refused/reset/truncated check on its own: a cause
+	// whose text does not say so but whose chain does, and a rendered cause
+	// that lost its typed error on the way.
+	"refused, typed only, retried past the window":  readRetryBudgetExhausted(opaqueCause{err: syscall.ECONNREFUSED}),
+	"reset, rendered only, retried past the window": readRetryBudgetExhausted(errors.New(`listIssues: read tcp 10.0.0.1:443: read: connection reset by peer`)),
+	// An answer's own status decides before any deadline beside it.
+	"500, retried past the window": readRetryBudgetExhausted(fmt.Errorf("list: %w", &bdhttp.ProblemError{Status: 500, Code: "INTERNAL"})),
 }
+
+// opaqueCause wraps err under text that names none of it.
+type opaqueCause struct{ err error }
+
+func (opaqueCause) Error() string   { return "listIssues: transport failure" }
+func (c opaqueCause) Unwrap() error { return c.err }
 
 // failWorkStoreListWith makes every work-store List fail with err for the
 // rest of the test (or until it is set again).

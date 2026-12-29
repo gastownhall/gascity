@@ -20,6 +20,12 @@ import (
 // not an empty queue) and the storage gate's transient faults
 // (isTransientStoreFault: the drain fence fails open, the CLI does not
 // memoize). A marker added for one classifies for the other.
+//
+// A third reader, workStoreGaveNoAnswer, is deliberately different and does
+// not share these tables. It decides whether a failed containment recheck of
+// the work store says anything about the ledger, so it counts a 429, which
+// both consumers above treat as an answer, and does not count a refused or
+// reset connection or a truncated reply, which both treat as no answer.
 
 // storeNoAnswerMarkers extends the bd tables (bdTransportRetryableMarkers,
 // bdConnectionErrorMarkers) with answers that mean "try again" rather than
@@ -82,13 +88,18 @@ var workStoreNoAnswerMarkers = []string{
 
 // workStoreGaveNoAnswer reports whether err is a read of the WORK STORE
 // (faultFromWorkStore) that got no answer about its contents: a 503 or 429
-// admission refusal, or a deadline or timeout. It is narrower than
-// storeGotNoAnswer: a connection refused or reset, a truncated reply, a
-// killed process or any other failure is not one, and neither is any error
-// that also carries a standing marker (storeStandingMarkers). A containment
-// recheck that failed this way learned nothing about the ledger, so the lease
-// it could not refresh may still be accepted within its cap
-// (containmentLease.RecheckFailureNoAnswer).
+// admission refusal, or a deadline or timeout. It is not storeGotNoAnswer:
+// it counts a 429, which that does not, and it does not count a refused or
+// reset connection, a broken pipe, a truncated reply, a killed process or any
+// other failure, even when the read was retried until a retry window's
+// deadline ran out. Nor does it count any error that also carries a standing
+// marker (storeStandingMarkers). It decides in this order: a standing marker;
+// then an answer's own status (a 503 or 429 problem counts, any other does
+// not); then a refused, reset or truncated read anywhere in the chain
+// (workStoreReadBrokeOff), which does not count; then a deadline or timeout,
+// which does. A containment recheck that failed with a no-answer learned
+// nothing about the ledger, so the lease it could not refresh may still be
+// accepted within its cap (containmentLease.RecheckFailureNoAnswer).
 func workStoreGaveNoAnswer(err error) bool {
 	if err == nil || !faultFromWorkStore(err) {
 		return false
@@ -101,6 +112,14 @@ func workStoreGaveNoAnswer(err error) bool {
 	if errors.As(err, &prob) {
 		return prob.Status == 503 || prob.Status == 429
 	}
+	// The native store re-sends a read whose connection was refused or reset,
+	// or whose reply was cut short, until its retry window runs out, and then
+	// returns that window's own deadline wrapped beside the last cause
+	// (internal/beads nativeReadRetryBudgetError). The deadline is the retry
+	// loop's, not the store's answer, so the cause decides.
+	if workStoreReadBrokeOff(err, text) {
+		return false
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, syscall.ETIMEDOUT) {
 		return true
 	}
@@ -109,6 +128,28 @@ func workStoreGaveNoAnswer(err error) bool {
 		return true
 	}
 	return messageHasMarker(text, workStoreNoAnswerMarkers)
+}
+
+// workStoreBrokeOffMarkers are the renderings of a read whose connection was
+// refused, reset or cut short (workStoreReadBrokeOff).
+var workStoreBrokeOffMarkers = []string{
+	"connection refused",
+	"connection reset",
+	"broken pipe",
+	"unexpected eof",
+}
+
+// workStoreReadBrokeOff reports whether err carries a refused, reset or
+// truncated read anywhere in its chain, typed or rendered: the store was
+// reached, or meant to be, and the exchange broke off. Such a failure is not a
+// no-answer (workStoreGaveNoAnswer), whatever deadline it also carries.
+func workStoreReadBrokeOff(err error, lowerText string) bool {
+	for _, sentinel := range []error{io.ErrUnexpectedEOF, syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EPIPE} {
+		if errors.Is(err, sentinel) {
+			return true
+		}
+	}
+	return messageHasMarker(lowerText, workStoreBrokeOffMarkers)
 }
 
 // storeStandingMarkers are answers that hold until an operator acts, even when

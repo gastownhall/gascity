@@ -1312,7 +1312,7 @@ func (s *strandRecheck) tick() {
 			// to strandRecheckFreshCap past its own TakenAt (owner decision
 			// Q3): a lease never outlives that cap no matter how long the
 			// recheck keeps failing.
-			s.extendLeaseOnTransientFailure(takenAt, report.FaultFromWorkStore || noAnswer, noAnswer)
+			s.extendLeaseOnTransientFailure(takenAt, report.FaultFromWorkStore, noAnswer)
 			return
 		}
 		// A standing (non-transient) fault is not a lease to keep stale: it

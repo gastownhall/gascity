@@ -146,7 +146,9 @@ type containmentLease struct {
 	// when every attempt in the failing streak that failed reading the work
 	// store got no answer from a remote work store
 	// (workStoreGaveNoAnswer: a 503 or 429 admission refusal, a deadline or
-	// timeout). A no-answer failure says nothing about the ledger, so a
+	// timeout; never a refused or reset connection or a truncated reply,
+	// even one retried until its retry window ran out). A no-answer failure
+	// says nothing about the ledger, so a
 	// caller may accept such a lease within its cap, as it accepts one whose
 	// failure was elsewhere. This changes the earlier rule that any
 	// work-store failure made a recheck_failing lease unacceptable; every
