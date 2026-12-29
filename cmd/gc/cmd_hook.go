@@ -588,29 +588,14 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	}
 	overrides["GC_AGENT"] = agentForQuery
 	overrides["GC_SESSION_NAME"] = sessionForQuery
-	collapsedIdentity := ""
-	runtimeAlias := ""
-	if sessionTemplateContext {
-		overrides["GC_ALIAS"] = os.Getenv("GC_ALIAS")
-		runtimeAlias = overrides["GC_ALIAS"]
-		// The work query's assigned tiers walk $GC_SESSION_ID $GC_SESSION_NAME
-		// $GC_ALIAS; a session serving a collapsed identity must look up that
-		// identity's assignments too. The recorded claim assignee below still
-		// comes from the runtime's own env (runtimeAlias).
-		if collapsedIdentity = hookClaimCollapsedIdentity(&a, fencedSession, overrides["GC_ALIAS"]); collapsedIdentity != "" {
-			fmt.Fprintf(stderr, "gc hook --claim: session %s serves collapsed identity %q\n", strings.TrimSpace(os.Getenv("GC_SESSION_ID")), collapsedIdentity) //nolint:errcheck
-			overrides["GC_ALIAS"] = collapsedIdentity
-		}
-		overrides["GC_SESSION_ID"] = os.Getenv("GC_SESSION_ID")
-		overrides["GC_SESSION_ORIGIN"] = os.Getenv("GC_SESSION_ORIGIN")
-		overrides["GC_TEMPLATE"] = os.Getenv("GC_TEMPLATE")
-	} else {
-		overrides["GC_ALIAS"] = resolvedAgentName
-		runtimeAlias = resolvedAgentName
-		overrides["GC_SESSION_ID"] = ""
-		overrides["GC_SESSION_ORIGIN"] = ""
-		overrides["GC_TEMPLATE"] = ""
+	// The session's identity is read from its own sources and only written into
+	// overrides, never read back out: overrides also carries the store's
+	// credentials (hookSessionIdentity).
+	identity := hookSessionIdentityFor(&a, sessionTemplateContext, fencedSession, resolvedAgentName, os.Getenv)
+	if identity.collapsed != "" {
+		fmt.Fprintf(stderr, "gc hook --claim: session %s serves collapsed identity %q\n", strings.TrimSpace(os.Getenv("GC_SESSION_ID")), identity.collapsed) //nolint:errcheck
 	}
+	identity.writeQueryEnv(overrides)
 	queryEnv := mergeRuntimeEnv(os.Environ(), overrides)
 	failureTemplate, emitFailureEvent := hookWorkQueryFailureTemplate(len(args) > 0, sessionTemplateContext, a.QualifiedName())
 
@@ -639,41 +624,10 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		emitCityWorkQueryFailure(cityPath, stderr,
 			os.Getenv("GC_SESSION_ID"), failureTemplate, command, err)
 	}
-	// The stale-session fence already ran before agent resolution above; this
-	// sessionID feeds only the claim/visibility assignee identity.
-	sessionID := strings.TrimSpace(overrides["GC_SESSION_ID"])
-	sessionName := strings.TrimSpace(sessionForQuery)
-	// The claim is RECORDED under the runtime's own identity (runtimeAlias, not
-	// a collapsed identity the query env may carry), so liveness readers keep
-	// resolving the assignee to this exact session.
-	alias := strings.TrimSpace(runtimeAlias)
-	assignee := hookClaimAssigneeIdentity(alias, sessionID, agentForQuery, resolvedAgentName, sessionName, overrides["GC_SESSION_ORIGIN"])
-	// IdentityCandidates governs ADOPTION of already-owned in_progress/open
-	// work (hookClaimExistingAssignment, claimFirstReadyHookAssignment, and
-	// the display path's hookCandidateVisible own-work check); it must be
-	// scoped to this session's OWN runtime identity, never the bare pool
-	// template. A suffixed pool worker resolves config via the GC_TEMPLATE
-	// fallback, so resolvedAgentName == a.QualifiedName() is the bare
-	// template, which is ALSO the [[named_session]] holder's identity —
-	// including it let a suffixed worker adopt the holder's in_progress bead
-	// (ga-80pen8). The bare template stays in RouteTargets, which governs
-	// FRESH claims of UNASSIGNED routed work. The canonical slot / named
-	// holder keep it via `alias` (GC_ALIAS == qualified bare name); only
-	// suffixed workers drop it. A single-slot pool session the supervisor
-	// collapsed onto the canonical identity serves that identity, so it adopts
-	// its assignments too (hookClaimCollapsedIdentity) — on the --claim door
-	// only: fencedSession is loaded inside opts.Claim, so on the discovery door
-	// collapsedIdentity is "" and neither the query env nor these candidates
-	// carry the collapsed identity.
-	identityCandidates := hookClaimIdentityCandidates(
-		assignee,
-		sessionID,
-		sessionName,
-		alias,
-		agentForQuery,
-		collapsedIdentity,
-	)
-	routeTargets := hookClaimRouteTargets(hookClaimPrimaryRouteTarget(&a), resolvedAgentName, strings.TrimSpace(overrides["GC_TEMPLATE"]))
+	// Who the claim is recorded and matched as, derived from the identity
+	// itself (hookSessionIdentity.claimant).
+	claimant := identity.claimant(&a, agentForQuery, resolvedAgentName, sessionForQuery)
+	sessionID, assignee, identityCandidates, routeTargets := claimant.sessionID, claimant.assignee, claimant.identities, claimant.routes
 	strictDrainAck := func() bool { return cityRunsV2(cityPath, cfg) }
 	if opts.Claim {
 		claimOpts := hookClaimOptions{
