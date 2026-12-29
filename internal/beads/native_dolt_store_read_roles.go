@@ -120,8 +120,13 @@ func nativeListReadRequest() issueops.ListRequest {
 // comments, and both are the expensive row lists the detail view exists to
 // avoid materializing.
 func (s *NativeDoltStore) Get(id string) (Bead, error) {
+	return s.get(s.withReadRetry, id)
+}
+
+// get is Get with the read's retry chain supplied (nativeReadRunner).
+func (s *NativeDoltStore) get(retry nativeReadRunner, id string) (Bead, error) {
 	var out Bead
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		reader, err := storage.IssueReader()
 		if err != nil {
 			return nativeStoreError(id, err)
@@ -382,9 +387,14 @@ func sortBeadsNativeListDefaultOrder(items []Bead) {
 // which admits the children of a future-deferred parent — rows carrying no
 // defer_until of their own, that no Go-side filter here can identify.
 func (s *NativeDoltStore) Ready(queries ...ReadyQuery) ([]Bead, error) {
+	return s.ready(s.withReadRetry, queries...)
+}
+
+// ready is Ready with the read's retry chain supplied (nativeReadRunner).
+func (s *NativeDoltStore) ready(retry nativeReadRunner, queries ...ReadyQuery) ([]Bead, error) {
 	q := readyQueryFromArgs(queries)
 	var out []Bead
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		beads, _, err := s.readyPage(ctx, storage, q, nativeReadyRequestFromReadyQuery(q))
 		if err != nil {
 			return err
@@ -462,20 +472,26 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 // again four times as large, from the start, so the answer is one consistent
 // read rather than pages stitched across concurrent writes.
 func (s *NativeDoltStore) ReadyOrdered(query ReadyQuery, order ReadyOrder) ([]Bead, bool, error) {
+	return s.readyOrdered(s.withReadRetry, query, order)
+}
+
+// readyOrdered is ReadyOrdered with the read's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) readyOrdered(retry nativeReadRunner, query ReadyQuery, order ReadyOrder) ([]Bead, bool, error) {
 	limit := query.Limit
 	if limit <= 0 {
 		query.Limit = 0
-		rows, err := s.Ready(query)
+		rows, err := s.ready(retry, query)
 		return rows, false, err
 	}
 	sort, ok := nativeReadySortFor(order)
 	if !ok {
 		query.Limit = 0
-		rows, err := s.Ready(query)
+		rows, err := s.ready(retry, query)
 		return rows, false, err
 	}
 	var out []Bead
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		for page := limit; ; page *= 4 {
 			req := nativeReadyRequestFromReadyQuery(query)
 			req.Sort = sort

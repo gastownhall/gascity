@@ -181,24 +181,36 @@ func (r cachedStoreReader) DepList(id, direction string) ([]Dep, error) {
 
 type liveStoreReader struct {
 	store *CachingStore
+	// backing, when set, is the store's backing bound to one caller's context
+	// (CachingStore.bindReadContext), read in place of the store's own.
+	backing Store
+}
+
+// live is the store this handle reads: the bound backing when there is one,
+// otherwise the cache's own backing store.
+func (r liveStoreReader) live() Store {
+	if r.backing != nil {
+		return r.backing
+	}
+	return r.store.backing
 }
 
 func (r liveStoreReader) Get(id string) (Bead, error) {
-	return r.store.backing.Get(id)
+	return r.live().Get(id)
 }
 
 func (r liveStoreReader) List(query ListQuery) ([]Bead, error) {
 	query.Live = true
 	query.TierMode = TierBoth
-	return r.store.backing.List(query)
+	return r.live().List(query)
 }
 
 func (r liveStoreReader) Ready(query ...ReadyQuery) ([]Bead, error) {
-	return r.store.backing.Ready(r.store.readyArgsTier(query)...)
+	return r.live().Ready(r.store.readyArgsTier(query)...)
 }
 
 func (r liveStoreReader) DepList(id, direction string) ([]Dep, error) {
-	return r.store.backing.DepList(id, direction)
+	return r.live().DepList(id, direction)
 }
 
 // GetExactBatch is the backing store's exact batch read, or
@@ -207,7 +219,7 @@ func (r liveStoreReader) DepList(id, direction string) ([]Dep, error) {
 // CachingStore, so a caller that reads by id through the cache itself
 // (PrefetchExact) keeps reading the cache.
 func (r liveStoreReader) GetExactBatch(ids []string) (map[string]Bead, []string, error) {
-	getter, ok := r.store.backing.(ExactBatchGetter)
+	getter, ok := r.live().(ExactBatchGetter)
 	if !ok {
 		return nil, nil, ErrExactBatchGetUnsupported
 	}
@@ -218,7 +230,7 @@ func (r liveStoreReader) GetExactBatch(ids []string) (map[string]Bead, []string,
 // ErrDepListBatchUnsupported for a backing without one: like the live handle's
 // DepList, it never consults the cache.
 func (r liveStoreReader) DepListBatch(ids []string) (map[string][]Dep, error) {
-	batch, ok := DepListBatchFor(r.store.backing)
+	batch, ok := DepListBatchFor(r.live())
 	if !ok {
 		return nil, ErrDepListBatchUnsupported
 	}

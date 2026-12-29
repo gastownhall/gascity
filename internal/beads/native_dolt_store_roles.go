@@ -137,8 +137,14 @@ func (s *NativeDoltStore) DepRemove(issueID, dependsOnID string) error {
 // ErrNotFound, which would invite the "no edges" reading this method
 // reserves for an anchor the store really does not hold.
 func (s *NativeDoltStore) DepList(id, direction string) ([]Dep, error) {
+	return s.depListWith(s.withReadRetry, id, direction)
+}
+
+// depListWith is DepList with the read's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) depListWith(retry nativeReadRunner, id, direction string) ([]Dep, error) {
 	var out []Dep
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		deps, err := s.depList(ctx, storage, id, direction)
 		if err != nil {
 			return err
@@ -303,11 +309,17 @@ const nativeDepListBatchChunk = nativeServerEdgeAnchorCap
 // caller does not answer it with one per-anchor read after another against the
 // same store.
 func (s *NativeDoltStore) DepListBatch(ids []string) (map[string][]Dep, error) {
+	return s.depListBatch(s.withReadRetry, ids)
+}
+
+// depListBatch is DepListBatch with each chunk's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) depListBatch(retry nativeReadRunner, ids []string) (map[string][]Dep, error) {
 	out := make(map[string][]Dep, len(ids))
 	for start := 0; start < len(ids); start += nativeDepListBatchChunk {
 		end := min(start+nativeDepListBatchChunk, len(ids))
 		chunk := ids[start:end]
-		err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+		err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 			reader, err := storage.EdgeReader()
 			if err != nil {
 				return err
