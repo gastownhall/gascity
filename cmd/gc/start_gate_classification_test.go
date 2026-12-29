@@ -684,6 +684,7 @@ func startGateNegativeDrivers() map[string]func(t *testing.T) {
 		"deferred_by_on_death_hook":     driveOnDeathHookRecordsNothing,
 		"deferred_by_runtime_lease":     driveRuntimeLeaseRecordsNothing,
 		"deferred_by_endpoint_capacity": driveEndpointCapacityRecordsNothing,
+		"skipped_session_busy":          driveSessionBusyRecordsNothing,
 	}
 }
 

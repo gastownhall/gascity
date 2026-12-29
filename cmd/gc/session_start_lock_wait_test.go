@@ -693,3 +693,47 @@ func TestSettleStartRefusal_BusySessionLockDefersTheSeatRollback(t *testing.T) {
 		}
 	})
 }
+
+// driveSessionBusyRecordsNothing drives both busy skips of a start, the one at
+// the gate and the one at prepare.
+// Kills: a busy skip that records in the start-deferral memo, which would hold
+// a never-started create past its pending-create lease for a reason that is the
+// session's own (clause (a) of the classification).
+func driveSessionBusyRecordsNothing(t *testing.T) {
+	t.Run("held at the gate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := newBusyStartEnv(t)
+			memo := newStartDeferralMemo()
+			e.startOptions = append(e.startOptions, withStartDeferralMemo(memo), withStartDeferralSeen(neverStartedSet()))
+			release := holdSessionMutationLock(t, e.s.info.ID)
+
+			res := runStartPass(e.capacityEnv, release, e.s)
+
+			if !res.finished || !strings.Contains(e.log.String(), testOutcomeSkippedSessionBusy) {
+				t.Fatalf("premise: finished=%v, the start was not skipped as busy:\n%s", res.finished, e.log.String())
+			}
+			requireCommitted(t, memo)
+		})
+	})
+	t.Run("taken between the gate and prepare", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			e := newBusyStartEnv(t)
+			hook := &takeLockOnFirstGet{Store: e.store, t: t, id: e.s.info.ID}
+			e.store = hook
+			memo := newStartDeferralMemo()
+			e.startOptions = append(e.startOptions, withStartDeferralMemo(memo), withStartDeferralSeen(neverStartedSet()))
+			hook.armed = true
+
+			res := runStartPass(e.capacityEnv, func() {
+				if hook.release != nil {
+					hook.release()
+				}
+			}, e.s)
+
+			if !res.finished || hook.release == nil || !strings.Contains(e.log.String(), testOutcomeSkippedSessionBusy) {
+				t.Fatalf("premise: finished=%v hookFired=%v, the start was not skipped as busy:\n%s", res.finished, hook.release != nil, e.log.String())
+			}
+			requireCommitted(t, memo)
+		})
+	})
+}
