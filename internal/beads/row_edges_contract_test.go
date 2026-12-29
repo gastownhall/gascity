@@ -24,9 +24,8 @@ func rowEdges(b beads.Bead) []string {
 	return out
 }
 
-// seedEdgeGraph writes beads with an edge of every type gc reads, and one onto
-// a target no store here holds, and returns their ids.
-func seedEdgeGraph(t *testing.T, store beads.Store) []string {
+// seedEdgeGraph writes beads with an edge of every type gc reads.
+func seedEdgeGraph(t *testing.T, store beads.Store) {
 	t.Helper()
 	create := func(title string) string {
 		t.Helper()
@@ -52,7 +51,6 @@ func seedEdgeGraph(t *testing.T, store beads.Store) []string {
 			t.Fatalf("DepAdd %s -%s-> %s: %v", e.from, e.typ, e.to, err)
 		}
 	}
-	return []string{parent, blocker, dependent, waiter, clean}
 }
 
 // assertRowsStateTheirDependencyRead fails unless every one of rows, which

@@ -18,8 +18,8 @@ func readyEdgesCell() *splittest.ServedCell {
 		cell.Add(id, "candidate", beadslib.StatusOpen, "")
 	}
 	cell.Add("bc-9", "closed parent", beadslib.StatusClosed, "")
-	cell.Dep("bc-1", "gcg-7", beadslib.DepBlocks)                         // a target another store holds
-	cell.Dep("bc-2", "gcg-8", beadslib.DependencyType("waits-for"))       // not judged by the cell's readiness
+	cell.Dep("bc-1", "gcg-7", beadslib.DepBlocks)                            // a target another store holds
+	cell.Dep("bc-2", "gcg-8", beadslib.DependencyType("waits-for"))          // not judged by the cell's readiness
 	cell.Dep("bc-3", "gcg-9", beadslib.DependencyType("conditional-blocks")) // a target the cell does not hold
 	cell.Dep("bc-4", "bc-9", beadslib.DepParentChild)
 	cell.Dep("bc-4", "external:other:capability", beadslib.DepBlocks)
