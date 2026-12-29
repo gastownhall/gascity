@@ -11,10 +11,11 @@ import (
 )
 
 // mirrorHelpRunner runs cobra's ExecuteC on a fresh mirror of inv for each
-// `bd <path> --help`: an in-process bd with cobra's routing, help and usage.
+// `bd <path> --help`: an in-process bd with cobra's routing, help and usage
+// (on the lookup tree, where ExecuteC adds the help flag, as in bd).
 func mirrorHelpRunner(inv *Inventory) func(path []string) (string, error) {
 	return func(path []string) (string, error) {
-		root, byCmd := inv.buildCobra()
+		root, byCmd := inv.buildCobraLookup()
 		for c, p := range byCmd {
 			if p == "help" {
 				root.SetHelpCommand(c)

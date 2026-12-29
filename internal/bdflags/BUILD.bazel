@@ -45,6 +45,7 @@ go_test(
         "helptree_test.go",
         "identity_test.go",
         "inventory_test.go",
+        "resolve_help_test.go",
         "testenv_import_test.go",
         "update_force_test.go",
         "verbs_test.go",

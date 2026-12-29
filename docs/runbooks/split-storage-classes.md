@@ -825,7 +825,9 @@ How a command gets through:
   warm-up reports from the cache only: a binary gc has not judged yet is
   "pending", not a failure.
 - **gc resolves the command exactly as bd does,** with a mirror of that tree
-  under the same cobra and pflag versions. It refuses any argv where cobra's
+  under the same cobra and pflag versions. Like bd, it adds the help flag only
+  to the command the lookup found, so a leading `-h` or `--help` takes the
+  next word during the lookup, as it does in bd. It refuses any argv where cobra's
   command lookup and pflag's flag parse disagree about which arguments name
   the command. It also refuses any short-flag run that ends in a flag taking
   the next argument (`-qC x`); spell such a flag on its own.
@@ -844,7 +846,8 @@ unchanged.
 `dep list`, `dep tree`, `dep cycles`, `mol current`, `mol show`,
 `mol progress`, `formula list`, `formula show`, `gate list`, `config get`,
 `config list`, `config show`, `backup status`, `dolt status`, `dolt show`.
-gc serves its own `release-if-current` itself.
+`help` takes command names only: any flag on it other than a bare `-h` or
+`--help` is refused. gc serves its own `release-if-current` itself.
 
 **Writes that change no field the class depends on:** `close`, `reopen`,
 `assign`, `priority`, `note`, `comment`, `comments add`,
