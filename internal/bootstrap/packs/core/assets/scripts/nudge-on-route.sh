@@ -10,9 +10,8 @@
 #
 # This order is exactly that workaround, shipped. It subscribes to
 # bead.updated events; whenever a bead carries a gc.routed_to target it
-# nudges that target, except a pool base with more than one active member,
-# which it leaves to the controller's idle-claim backstop (see
-# nudge_routed_target). A warm pool member can take about 90s to wake.
+# nudges one active member of that target, or the target itself when no
+# members can be resolved (see nudge_routed_target).
 # Idempotent: a given (bead, routed_to) pair is handled at most once.
 # Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
@@ -71,32 +70,12 @@ duration_to_seconds() {
     esac
 }
 
-# Nudge the session named by a routed_to target. A multi-session pool
-# routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
-# which is the members' `template`, not a session name — `gc session nudge`
-# resolves a single session and cannot target a pool base. Count the active
-# members once per target per run, and do not fan out:
-#   - more than one: send nothing and succeed, so the pair is recorded.
-#     The controller binds the work to one slot. Its idle-claim backstop
-#     (nudgeStalledPoolClaims: 90s grace, 3m backoff, 3 attempts) wakes
-#     that slot if it does not claim on its own. A warm pool member can
-#     take about 90s to wake.
-#   - exactly one: nudge that member.
-#   - none, or a failed or unreadable lookup: nudge the target itself.
-#     A failed lookup is never treated as a handled pool.
-# Returns 0 when the route was handled. A failed nudge returns non-zero
-# so the pair is not recorded and the next run retries it. _NUDGE_SENT is
-# 1 only when a nudge was actually delivered.
+# Resolve active pool members once per target per run, ordered by last activity
+# (unknown last activity last) and name. Each new routing picks the next member
+# cyclically. wait-idle requests a safe boundary; a queued nudge also counts as
+# handled. If no member can be resolved, try the target directly. A failed
+# nudge is not recorded, and no second member is tried for that pair.
 TARGET_LOOKUPS='{}'
-
-remember_target() {
-    _remember_target="$1"
-    _remember_kind="$2"
-    _remember_name="$3"
-    TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
-        --arg t "$_remember_target" --arg k "$_remember_kind" --arg n "$_remember_name" \
-        '.[$t] = {kind:$k, name:$n}')"
-}
 
 lookup_target() {
     _target="$1"
@@ -104,53 +83,31 @@ lookup_target() {
         return 0
     fi
     _raw=""
-    _list_rc=0
-    _raw="$(gc session list --json --state active --template "$_target" 2>/dev/null)" || _list_rc=$?
-    _member_count=""
-    _name=""
-    if [ "$_list_rc" -eq 0 ]; then
-        _member_count="$(printf '%s\n' "$_raw" | jq -r \
-            'if type == "object" then ((.sessions // []) | length | tostring) else empty end' 2>/dev/null)" || _member_count=""
-    fi
-    case "$_member_count" in
-        ''|*[!0-9]*|0)
-            remember_target "$_target" direct ""
-            ;;
-        1)
-            _name="$(printf '%s\n' "$_raw" | jq -r '(.sessions // [])[0] | .name // .id // empty' 2>/dev/null)" || _name=""
-            if [ -n "$_name" ]; then
-                remember_target "$_target" one "$_name"
-            else
-                remember_target "$_target" direct ""
-            fi
-            ;;
-        *)
-            if [ "$_member_count" -gt 1 ]; then
-                remember_target "$_target" pool ""
-            else
-                remember_target "$_target" direct ""
-            fi
-            ;;
-    esac
+    _raw="$(gc session list --json --state active --template "$_target" 2>/dev/null)" || _raw=""
+    _members="$(printf '%s\n' "$_raw" | jq -ce '
+        if type != "object" or (.sessions | type) != "array" then error("invalid session list") else
+          [.sessions[] | {name: (.name // .id // ""), last: (.last_active // "")}]
+          | if any(.[]; (.name | type) != "string" or .name == "" or (.last | type) != "string")
+            then error("invalid session") else . end
+          | sort_by([(.last == ""), .last, .name]) | map(.name)
+        end' 2>/dev/null)" || _members='[]'
+    TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
+        --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0}')"
 }
 
 nudge_routed_target() {
     _target="$1"
     _NUDGE_SENT=0
     lookup_target "$_target"
-    _kind="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" '.[$t].kind')"
-    if [ "$_kind" = "pool" ]; then
-        return 0
+    _member="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" \
+        '.[$t] | if (.members | length) == 0 then empty else .members[.next] end')"
+    if [ -n "$_member" ]; then
+        TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c --arg t "$_target" \
+            '.[$t].next = ((.[$t].next + 1) % (.[$t].members | length))')"
+    else
+        _member="$_target"
     fi
-    if [ "$_kind" = "one" ]; then
-        _members="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" '.[$t].name')"
-        if gc session nudge "$_members" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
-            _NUDGE_SENT=1
-            return 0
-        fi
-        return 1
-    fi
-    if gc session nudge "$_target" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
+    if gc session nudge "$_member" "$NUDGE_MESSAGE" --delivery=wait-idle >/dev/null 2>&1; then
         _NUDGE_SENT=1
         return 0
     fi
@@ -233,8 +190,7 @@ while IFS="$(printf '\t')" read -r bead_id routed_to; do
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
         continue
     fi
-    # A multi-member pool also returns 0. No nudge is sent; recording the
-    # pair is what lets this run move on. _NUDGE_SENT counts real nudges.
+    # Record only a successful delivery or queue operation.
     if nudge_routed_target "$routed_to"; then
         STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
         if [ "$_NUDGE_SENT" -eq 1 ]; then

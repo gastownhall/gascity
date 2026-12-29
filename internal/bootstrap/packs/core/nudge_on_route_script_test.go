@@ -272,17 +272,13 @@ func countGCPrefix(t *testing.T, logPath, prefix string) int {
 	return n
 }
 
-// TestNudgeOnRoutePoolBranches pins member-count routing. A pool with several
-// active members is recorded and left to the idle-claim backstop. One member
-// is nudged by name. A named target, and a failed or unreadable member lookup,
-// is nudged directly. Two routings to one target look that target up once.
+// TestNudgeOnRoutePoolBranches covers direct fallback and cached lookups.
 func TestNudgeOnRoutePoolBranches(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not available; nudge-on-route.sh requires it")
 	}
 
 	const target = "city/workers"
-	seven := []string{"m1", "m2", "m3", "m4", "m5", "m6", "m7"}
 
 	run := func(t *testing.T, events []string, sessions string, listFails bool) (logPath, stateDir string) {
 		t.Helper()
@@ -317,22 +313,6 @@ func TestNudgeOnRoutePoolBranches(t *testing.T) {
 		}
 		return strings.Contains(string(data), `"`+key+`"`)
 	}
-
-	t.Run("seven active members records the pair and the head without nudging", func(t *testing.T) {
-		logPath, stateDir := run(t, []string{routeEvent(9, "work-a", target)}, sessionsJSON(seven...), false)
-		if got, logged := countNudges(t, logPath); got != 0 {
-			t.Fatalf("nudges = %d, want 0; gc calls:\n%s", got, logged)
-		}
-		if got := countGCPrefix(t, logPath, "gc session list "); got != 1 {
-			t.Fatalf("session list calls = %d, want 1", got)
-		}
-		if !stateHas(t, stateDir, "work-a|"+target) {
-			t.Fatal("pair was not recorded")
-		}
-		if got := readSeq(t, stateDir); got != "9" {
-			t.Fatalf("seq mark = %q, want 9", got)
-		}
-	})
 
 	t.Run("one member is nudged by name", func(t *testing.T) {
 		logPath, stateDir := run(t, []string{routeEvent(4, "work-a", target)}, sessionsJSON("slot-1"), false)
@@ -397,4 +377,96 @@ func TestNudgeOnRoutePoolBranches(t *testing.T) {
 			t.Fatalf("nudges = %d, want 1 direct nudge to %s; gc calls:\n%s", got, target, logged)
 		}
 	})
+}
+
+func TestNudgeOnRouteOldestPoolMember(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	dir := t.TempDir()
+	events := filepath.Join(dir, "events")
+	if err := os.WriteFile(events, []byte(routeEvent(1, "work-a", "city/workers")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sessions := `{"sessions":[{"name":"new","last_active":"2026-12-29T10:00:00Z"},{"name":"old","last_active":"2026-12-29T09:00:00Z"}]}`
+	bin, log := fakeGCBin(t, gcSessionsFake(events, sessions, false))
+	out, err := runPackScript(t, nudgeOnRouteScriptPath, bin, nudgeOnRouteEnvKeys, []string{"GC_PACK_STATE_DIR=" + filepath.Join(dir, "state")})
+	if err != nil {
+		t.Fatalf("script: %v: %s", err, out)
+	}
+	if got, calls := countNudges(t, log); got != 1 || countNudgesTo(t, log, "old") != 1 || !strings.Contains(calls, "--delivery=wait-idle") {
+		t.Fatalf("want one wait-idle nudge to old, got %d: %s", got, calls)
+	}
+}
+
+func TestNudgeOnRoutePoolSelection(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	const target = "city/workers"
+	cases := []struct {
+		name, sessions string
+		events         []string
+		want           []string
+		fail           bool
+	}{
+		{"quiet before recent", `[{"name":"busy","last_active":"2026-12-29T16:00:00Z"},{"name":"quiet","last_active":"2026-12-29T15:00:00Z"}]`, []string{"a"}, []string{"quiet"}, false},
+		{"round robin and wrap", `[{"name":"b","last_active":"2026-12-29T15:00:00Z"},{"name":"a","last_active":"2026-12-29T15:00:00Z"}]`, []string{"a", "b", "c"}, []string{"a", "b", "a"}, false},
+		{"missing activity last", `[{"name":"missing"},{"name":"known","last_active":"2026-12-29T15:00:00Z"}]`, []string{"a", "b"}, []string{"known", "missing"}, false},
+		{"all recent", `[{"name":"a","last_active":"2026-12-29T16:00:01Z"},{"name":"b","last_active":"2026-12-29T16:00:02Z"}]`, []string{"a"}, []string{"a"}, false},
+		{"nudge fails", `[{"name":"a","last_active":"2026-12-29T15:00:00Z"},{"name":"b","last_active":"2026-12-29T16:00:00Z"}]`, []string{"a"}, []string{"a"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var events []string
+			for i, id := range tc.events {
+				events = append(events, routeEvent(i+1, id, target))
+			}
+			path := filepath.Join(dir, "events")
+			if err := os.WriteFile(path, []byte(strings.Join(events, "\n")+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			body := gcSessionsFake(path, `{"sessions":`+tc.sessions+`}`, false)
+			if tc.fail {
+				body = strings.Replace(body, "session)\n", "session)\n  if [ \"$2\" = nudge ]; then exit 1; fi\n", 1)
+			}
+			bin, log := fakeGCBin(t, body)
+			state := filepath.Join(dir, "state")
+			out, err := runPackScript(t, nudgeOnRouteScriptPath, bin, nudgeOnRouteEnvKeys, []string{"GC_PACK_STATE_DIR=" + state})
+			if err != nil {
+				t.Fatalf("script: %v: %s", err, out)
+			}
+			calls, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var nudges []string
+			for _, line := range strings.Split(string(calls), "\n") {
+				if strings.HasPrefix(line, "gc session nudge ") {
+					nudges = append(nudges, line)
+				}
+			}
+			if len(nudges) != len(tc.want) {
+				t.Fatalf("nudges: %v", nudges)
+			}
+			for i, name := range tc.want {
+				if !strings.HasPrefix(nudges[i], "gc session nudge "+name+" ") || !strings.Contains(nudges[i], "--delivery=wait-idle") {
+					t.Errorf("nudge %d: %s", i, nudges[i])
+				}
+			}
+			if countGCPrefix(t, log, "gc session list ") != 1 {
+				t.Errorf("expected one lookup: %s", calls)
+			}
+			data, err := os.ReadFile(filepath.Join(state, "nudge-on-route-state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tc.events {
+				if got := strings.Contains(string(data), `"`+id+"|"+target+`"`); got == tc.fail {
+					t.Errorf("pair %s recorded=%v, nudge failure=%v", id, got, tc.fail)
+				}
+			}
+		})
+	}
 }

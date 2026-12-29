@@ -46,22 +46,16 @@ carries a non-empty `metadata.gc.routed_to`, nudges that target with
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a
 pool-routed bead's `routed_to` is the members' `template`, not a name
-`gc session nudge` can resolve. The script counts active members via
-`gc session list --template <routed_to>` once per target per run:
+`gc session nudge` can resolve. The script reads active members via
+`gc session list --template <routed_to>` once per target per run. It orders
+them by `last_active`, oldest first, with missing timestamps last and ties by
+name, then sends one `--delivery=wait-idle` nudge. For multiple new routings
+to the same target it cycles through that order. When no members can be
+resolved, including a failed lookup, it nudges the target directly. A nudge
+is a wake-up, not an assignment: the selected member may have other work.
 
-- **More than one active member (a pool):** this order sends no nudge.
-  The controller binds the routed work to one eligible slot, and its
-  idle-claim backstop (`nudgeStalledPoolClaims`: 90s grace, 3m backoff,
-  at most 3 attempts) wakes that slot if it does not claim the work on
-  its own. Nudging every member would also wake busy siblings that
-  cannot claim it. A warm pool member can take about 90s to wake.
-- **Exactly one active member:** that member is nudged once.
-- **No members, or a failed or unreadable lookup:** the target itself is
-  nudged directly. A failed lookup is never treated as a handled pool.
-
-**Idempotence.** A `(bead, routed_to)` pair is handled at most once: either
-nudged, or — for a pool left to the backstop — recorded without a nudge.
-A failed nudge is not recorded, so the next run retries it. The
+**Idempotence.** A `(bead, routed_to)` pair is recorded only after its nudge
+is delivered or queued. A failed nudge is not recorded, so the next run retries it. The
 reconciler re-emits `bead.updated` for an actively-routed bead, so the dedup
 state's last-seen timestamp is refreshed on every sighting and the pair is
 never pruned-then-renudged while the routing is live.
