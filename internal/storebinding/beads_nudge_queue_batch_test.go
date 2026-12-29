@@ -80,6 +80,9 @@ func TestBeadsNudgeQueueClaimBatchReadsAreKeyed(t *testing.T) {
 	queue, recorder, backing := newRecordedNudgeQueue(t)
 	now := time.Now().UTC()
 	seedUnrelatedNudges(t, backing, 1000, now)
+	// Seeding can outlast the claim lease on a loaded host. ReleaseClaims reads
+	// the wall clock, so it would skip a claim taken at the time before seeding.
+	now = time.Now().UTC()
 	for _, id := range []string{"n-a", "n-b"} {
 		if err := queue.Enqueue(testNudgeItem(id, "", now)); err != nil {
 			t.Fatalf("Enqueue(%s): %v", id, err)
