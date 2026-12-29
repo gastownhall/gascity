@@ -1796,6 +1796,7 @@ go_test(
         "demand_pool_scale_check_leg_test.go",
         "demand_ready_watch_test.go",
         "demand_repairs_backoff_test.go",
+        "demand_repairs_one_read_test.go",
         "demand_serve_agreement_test.go",
         "demand_serve_cross_store_test.go",
         "demand_serve_passed_step_test.go",

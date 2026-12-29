@@ -41,9 +41,11 @@ func newRepairsHarness(t *testing.T, publish bool) *repairsHarness {
 }
 
 // repairsAt runs the repairs step at after and fails t unless the store has
-// then seen open live open Lists and ready live Readies in all. A run reads
-// the store's open List twice, once per collection, and its Ready once, in the
-// assigned collection after its open List.
+// then seen open live open Lists and ready live Readies in all. A run that
+// writes nothing reads the store's open List once, in the assigned
+// collection, whose answer the routed collection takes when it was good
+// (runRawOpenReads), and its Ready once, in the assigned collection after its
+// open List.
 func (h *repairsHarness) repairsAt(t *testing.T, after time.Duration, open, ready int) {
 	t.Helper()
 	h.at(after)
@@ -70,7 +72,7 @@ func TestDemandRepairsBackOffAFailedRead(t *testing.T) {
 // Kills: a successful repairs read that leaves the store held, and a backoff
 // that keeps doubling across a success. The open List fails, then after the
 // window answers: that clears the store's entry, so the next run, at once,
-// reads it live again in both collections; a later failure starts over at one
+// reads it live again; a later failure starts over at one
 // patrol, not at the doubled window. Ready, which answers, is read every run.
 func TestDemandRepairsSuccessClearsTheBackoff(t *testing.T) {
 	h := newRepairsHarness(t, true)
@@ -78,12 +80,12 @@ func TestDemandRepairsSuccessClearsTheBackoff(t *testing.T) {
 	h.repairsAt(t, 0, 1, 1)
 	h.repairsAt(t, 10*time.Second, 1, 2)
 	h.backing.fail(nil, nil)
-	h.repairsAt(t, backoffTestPatrol, 3, 3)             // window over: both collections read and answer
-	h.repairsAt(t, backoffTestPatrol+time.Second, 5, 4) // cleared: read live again at once
+	h.repairsAt(t, backoffTestPatrol, 2, 3)             // window over: read once, answers, both collections take it
+	h.repairsAt(t, backoffTestPatrol+time.Second, 3, 4) // cleared: read live again at once
 	h.backing.fail(errLiveDemandDown, nil)
-	h.repairsAt(t, backoffTestPatrol+2*time.Second, 6, 5)   // fails: a fresh first window
-	h.repairsAt(t, 2*backoffTestPatrol+time.Second, 6, 6)   // inside one patrol of it
-	h.repairsAt(t, 2*backoffTestPatrol+2*time.Second, 7, 7) // one patrol on, not two: read again
+	h.repairsAt(t, backoffTestPatrol+2*time.Second, 4, 5)   // fails: a fresh first window
+	h.repairsAt(t, 2*backoffTestPatrol+time.Second, 4, 6)   // inside one patrol of it
+	h.repairsAt(t, 2*backoffTestPatrol+2*time.Second, 5, 7) // one patrol on, not two: read again
 }
 
 // Kills: a repairs read failure that the lane's own reads of the store do not

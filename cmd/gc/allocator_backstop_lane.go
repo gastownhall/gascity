@@ -1168,16 +1168,23 @@ func (l *externalReadsLane) demandRepairs(ctx context.Context, env externalReads
 // between the halves once ctx ends (shutdown or the step deadline), and
 // returns the control dispatcher scope gaps it found. Both collections read
 // through reads; nil is legacy's reads, unchanged.
+//
+// The two collections read the same stores' open Lists. When the assigned
+// repairs write nothing, the steady state, the routed collection takes the
+// assigned collection's good open Lists of this run (rawOpenRunReads) instead
+// of reading them again; after any write, as each repair counts its own, it
+// reads them all live.
 func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, reads demandReads, stderr io.Writer) []ControlDispatcherScopeGap {
 	cfg := env.Cfg
-	assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCacheWithReads(reads))
-	repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
-	stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
-	canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
+	assignedReads, routedReads := rawOpenRunReads(reads)
+	assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCacheWithReads(assignedReads))
+	writes := repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
+	writes += stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
+	writes += canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
 	if ctx.Err() != nil {
 		return nil
 	}
-	routed, routedStores, routedRefs, _ := collectOpenUnassignedRoutedWork(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, reads)
+	routed, routedStores, routedRefs, _ := collectOpenUnassignedRoutedWork(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, routedReads(writes))
 	repairPoolSlotWorkDirClobber(cfg, routed, routedStores, stderr)
 	canonicalizeLegacyBoundUnassignedRoutedWork(cfg, routed, routedStores, stderr)
 	collapseSlotSuffixedRoutedWork(cfg, routed, routedStores, stderr)

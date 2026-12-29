@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -96,14 +97,29 @@ func newReadyDemandCacheWithReads(reads demandReads) *readyDemandCache {
 type legacyDemandReads struct {
 	backoff *demandLiveBackoff
 	patrol  time.Duration
+	// run, set by rawOpenRunReads, is one demand repairs run's memo of its
+	// good open Lists.
+	run *rawOpenRun
 }
 
 func (r legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
-	read := func() ([]beads.Bead, error) { return listOpenForControllerDemandLive(store) }
-	if r.backoff == nil {
-		return read()
+	var key rawOpenKey
+	if v := reflect.ValueOf(store); store != nil && v.Kind() == reflect.Pointer {
+		key = rawOpenKey{typ: v.Type(), ptr: v.Pointer()}
 	}
-	return r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadOpen, r.patrol, read)
+	if rows, ok := r.run.replayed(key); ok {
+		return rows, nil
+	}
+	read := func() ([]beads.Bead, error) { return listOpenForControllerDemandLive(store) }
+	var rows []beads.Bead
+	var err error
+	if r.backoff == nil {
+		rows, err = read()
+	} else {
+		rows, err = r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadOpen, r.patrol, read)
+	}
+	r.run.keep(key, rows, err)
+	return rows, err
 }
 
 func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
@@ -130,6 +146,72 @@ func (legacyDemandReads) ReadyLimit(cfg *config.City) int {
 
 func (legacyDemandReads) ClosedNamedIndex(store beads.Store) (session.ClosedNamedSessionBeadIndex, error) {
 	return session.BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: store})
+}
+
+// rawOpenRun is one demand repairs run's memo of the assigned collection's
+// good live open Lists (runBackstopDemandRepairs), keyed by store identity.
+// Until replay it keeps; from replay on, legacyDemandReads.RawOpen serves a
+// kept store's rows and reads any other store live. A failed read is never
+// kept, nor a read of a store with no pointer identity. A value lives for one
+// run.
+type rawOpenRun struct {
+	mu     sync.Mutex
+	kept   map[rawOpenKey][]beads.Bead
+	replay bool
+}
+
+// rawOpenKey is a store's identity: its dynamic type and pointer. The zero
+// key is a store with no pointer identity, which is never kept.
+type rawOpenKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// replayed returns a kept read once the run replays. A nil run has none.
+func (m *rawOpenRun) replayed(key rawOpenKey) ([]beads.Bead, bool) {
+	if m == nil || key == (rawOpenKey{}) {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows, ok := m.kept[key]
+	return rows, ok && m.replay
+}
+
+// keep keeps a good read until the run replays. A nil run keeps nothing.
+func (m *rawOpenRun) keep(key rawOpenKey, rows []beads.Bead, err error) {
+	if m == nil || key == (rawOpenKey{}) || err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.replay {
+		m.kept[key] = rows
+	}
+}
+
+// rawOpenRunReads splits reads for one demand repairs run: the assigned
+// collection's reads, which keep each good open List, and, given the writes
+// the assigned repairs made, the routed collection's. With no writes nothing
+// this run did can have moved a row into or out of a kept open List, so the
+// routed collection replays them; with any, it gets reads itself, which read
+// every store live, as before. Only legacy's reads keep; any other reads are
+// returned unchanged for both.
+func rawOpenRunReads(reads demandReads) (assigned demandReads, routed func(writes int) demandReads) {
+	legacy, ok := demandReadsOrLegacy(reads).(legacyDemandReads)
+	if !ok || legacy.run != nil {
+		return reads, func(int) demandReads { return reads }
+	}
+	legacy.run = &rawOpenRun{kept: make(map[rawOpenKey][]beads.Bead)}
+	return legacy, func(writes int) demandReads {
+		if writes != 0 {
+			return reads
+		}
+		legacy.run.mu.Lock()
+		legacy.run.replay = true
+		legacy.run.mu.Unlock()
+		return legacy
+	}
 }
 
 // demandLegCache classifies a demand leg: its CachingStore, behind the

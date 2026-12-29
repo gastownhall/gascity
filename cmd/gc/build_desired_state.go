@@ -6991,10 +6991,11 @@ func sessionBeadIdentifierInfo(info session.Info) string {
 // what is already on the bead, so steady-state reconciles perform no writes;
 // only a newly claimed (or reassigned) bead triggers a single write. A write
 // failure is logged and skipped — stamping is best-effort observability and
-// must never block reconciliation.
-func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) {
+// must never block reconciliation. It returns the writes it made, roots
+// included, a failed one too, since a failed write may still have landed.
+func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) (writes int) {
 	if sessionBeads == nil || len(workBeads) != len(workStores) {
-		return
+		return 0
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	// Roots stamped this pass, so a multi-step run's shared root is resolved
@@ -7032,6 +7033,7 @@ func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStore
 			patch[beadmeta.WorkDirMetadataKey] = workDir
 		}
 		if len(patch) > 0 {
+			writes++
 			if err := store.SetMetadataBatch(wb.ID, patch); err != nil && stderr != nil {
 				fmt.Fprintf(stderr, "stampRunSessionIdentity: %s: %v\n", wb.ID, err) //nolint:errcheck
 			}
@@ -7041,8 +7043,11 @@ func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStore
 		// workBeads and route-time stamping skips it for pool agents. The
 		// dashboard's root-only snapshot reads the root's own metadata, so a
 		// worked step back-fills its root via gc.root_bead_id. (#2843)
-		stampRunRootFromStep(cfg, store, wb, sessionName, workDir, !isPoolManagedSessionInfo(sbInfo), stampedRoots, stderr)
+		if stampRunRootFromStep(cfg, store, wb, sessionName, workDir, !isPoolManagedSessionInfo(sbInfo), stampedRoots, stderr) {
+			writes++
+		}
 	}
+	return writes
 }
 
 // workDirStampHasOwnershipEvidence reports whether existing bead metadata
@@ -7062,20 +7067,21 @@ func workDirStampHasOwnershipEvidence(metadata map[string]string, workDir string
 // workflow root (gc.root_bead_id), once per root per pass. Idempotent: it reads
 // the root and writes only the keys that differ. Best-effort — a root that is
 // in another store, already gone, or already stamped is silently skipped (a
-// cross-store root gets stamped on its own store's reconcile pass).
-func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, sessionName, workDir string, allowUnownedWorkDir bool, stampedRoots map[string]struct{}, stderr io.Writer) {
+// cross-store root gets stamped on its own store's reconcile pass). It
+// reports whether it wrote, a failed write included.
+func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, sessionName, workDir string, allowUnownedWorkDir bool, stampedRoots map[string]struct{}, stderr io.Writer) (wrote bool) {
 	rootID := strings.TrimSpace(step.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID == "" || rootID == step.ID {
-		return
+		return false
 	}
 	if _, done := stampedRoots[rootID]; done {
-		return
+		return false
 	}
 	root, err := store.Get(rootID)
 	if err != nil {
 		// Cross-store / missing / transient — do NOT mark stamped, so a later
 		// step this pass (or a later reconcile) can retry resolving the root.
-		return
+		return false
 	}
 	stampedRoots[rootID] = struct{}{}
 	patch := map[string]string{}
@@ -7088,11 +7094,12 @@ func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, 
 		patch[beadmeta.WorkDirMetadataKey] = workDir
 	}
 	if len(patch) == 0 {
-		return
+		return false
 	}
 	if err := store.SetMetadataBatch(rootID, patch); err != nil && stderr != nil {
 		fmt.Fprintf(stderr, "stampRunSessionIdentity root %s: %v\n", rootID, err) //nolint:errcheck
 	}
+	return true
 }
 
 // canonicalizeLegacyBoundAssignedWork re-homes the Assignee and gc.routed_to of
@@ -7128,16 +7135,17 @@ func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, 
 // Idempotent by design: it writes only when the canonical identity differs from
 // what is already on the bead, so steady-state reconciles perform no writes. A
 // write failure is logged and skipped — recovery is best-effort and must never
-// block reconciliation.
-func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) {
+// block reconciliation. It returns the writes it made, a failed one included,
+// since a failed write may still have landed.
+func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) (writes int) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return 0
 	}
 	// A nil or load-errored snapshot is incomplete: the live-session guard below
 	// cannot prove a legacy owner is gone, so re-homing could strand a live
 	// session's in-flight work. Skip and let a later complete tick converge it.
 	if sessionBeads == nil || sessionBeads.LoadError() != nil {
-		return
+		return 0
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	for i, wb := range workBeads {
@@ -7175,10 +7183,12 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 		if routedChanged {
 			opts.Metadata = map[string]string{beadmeta.RoutedToMetadataKey: canonicalRouted}
 		}
+		writes++
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "canonicalizeLegacyBoundAssignedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return writes
 }
 
 // canonicalizeLegacyBoundUnassignedRoutedWork rewrites the gc.routed_to of open,
