@@ -117,6 +117,9 @@ func TestEvaluatePoolDefaultScaleCheckCountsRoutedReadyWork(t *testing.T) {
 	}
 	pinTestOwnedBDHome(t)
 	t.Setenv("PATH", filepath.Dir(bdPath)+":"+filepath.Dir(jqPath)+":"+os.Getenv("PATH"))
+	// The default scale_check reads through `gc ready`; the harness's gc would
+	// otherwise default to the file store and not see the bd beads.
+	t.Setenv("GC_BEADS", "bd")
 
 	dir := beadstest.GuardedTempDir(t)
 	registerRealBDServerStop(t, dir)
