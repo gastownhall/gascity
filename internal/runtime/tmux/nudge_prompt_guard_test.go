@@ -267,7 +267,7 @@ func TestNudgeNowRefusesClaudeDialogsWithReworkedFooters(t *testing.T) {
 
 // The plan approval offers "enter to confirm", which gc leaves to its own
 // dismissers. A narrow pane wraps that footer, and the exception must hold
-// across the wrap (testdata is a 2.1.357 capture at 28 columns).
+// across the wrap (the pane is abridged from 2.1.357 at 28 columns).
 func TestParseUnrecognizedDialog_LeavesWrappedConfirmFooter(t *testing.T) {
 	pane := "   Exit plan mode?\n\n   \u276f 1. Yes, and switch\n        to default\n     2. No\n\n   enter to confirm \u00b7 esc\n   to cancel\n"
 	if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got != nil {

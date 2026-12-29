@@ -179,6 +179,9 @@ const unrecognizedDialogPane = `────────────────
 //   - question-*-2.1.357.txt, question-*-2.1.357-44x40.txt: live Claude Code
 //     2.1.357 captures at 80x24 and 44x40, taken for ga-7ggsiu0r. 2.1.355 and
 //     2.1.356 draw the same pages.
+//   - question-*-2.1.357-{20,28,34,44}x24.txt: live 2.1.357 captures at those
+//     widths, narrow enough to wrap or cut short the footer, taken for
+//     ga-7ggsiu0r.
 func TestParseQuestionDialog_Fixtures(t *testing.T) {
 	cases := []struct {
 		fixture string
