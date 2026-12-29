@@ -2348,6 +2348,18 @@ at the head of the queue never hides the work behind it. An exclusion does
 not take back a claim the session already started: with --drain-ack it is
 still the started claim the session must finish.
 
+A bead whose blocking dependency (blocks, waits-for or conditional-blocks)
+closed with gc.work_outcome=blocked is not ready to gc, unless that
+dependency is a formula step whose gc.outcome is pass. bd's ready does not
+know the key, so where bd serves the work query (the default query on a city
+that relocates no class reads bd ready), --claim checks each candidate just
+before claiming it: one read of its dependencies, and one of its blockers
+when it has a blocking one. A candidate whose check cannot be read is not
+claimed; when nothing is then claimed, --claim exits as a failed work query
+(2 with GC_HOOK_STORE_UNAVAILABLE when the store did not answer, else 1) and
+writes no drain result. Work the session already holds in progress is
+resumed without the check.
+
 The agent is determined from $GC_AGENT or a positional argument.
 
 ```

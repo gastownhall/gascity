@@ -4149,17 +4149,45 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		depsByID[c.ID] = c.Dependencies
 	}
-	// A ':'-holding target whose bd prefix is not its dependent's
-	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
-	// such as "discovered-from:<id>" stored as a blocks target) is one bd
-	// files as external and never blocks on, so bd's verdict never judged it
-	// closed and the veto has nothing to extend. It is not looked up, and
-	// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
-	// would read as absent at best, and at worst fail the whole lookup, and
-	// with it every Ready, on each read. A same-prefix target is looked up
-	// whatever it holds: bd accepts an explicit id with a ':'. A target holding
-	// '/' or '@' (isBdIDOperand) gets the same treatment from blockerStatuses,
-	// which never hands it to bd show.
+	vetoedBy, err := s.workOutcomeVetoes(depsByID)
+	if err != nil {
+		return nil, err
+	}
+	if vetoedBy == nil {
+		return candidates, nil
+	}
+	result := make([]Bead, 0, len(candidates))
+	for _, c := range candidates {
+		if _, vetoed := vetoedBy[c.ID]; !vetoed {
+			result = append(result, c)
+		}
+	}
+	return result, nil
+}
+
+// workOutcomeVetoes is the gc.work_outcome=blocked veto itself, shared by
+// filterReadyByWorkOutcome and ReadyWorkOutcomeVeto. Given each candidate's
+// dependency edges, it maps every candidate the veto withholds to the first
+// blocker, in its edge order, that withholds it: a dependency of a
+// ready-blocking type (IsReadyBlockingDependencyType: blocks, waits-for and
+// conditional-blocks alike) whose target is closed with the readiness work
+// outcome blocked (ReadinessWorkOutcome). The judged edges' targets cost one
+// blocker lookup (blockerStatuses) for every candidate together. A nil map
+// means no edge was judged and nothing was read; a non-nil one, possibly
+// empty, that the blockers were read.
+//
+// A ':'-holding target whose bd prefix is not its dependent's
+// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
+// such as "discovered-from:<id>" stored as a blocks target) is one bd
+// files as external and never blocks on, so bd's verdict never judged it
+// closed and the veto has nothing to extend. It is not looked up, and
+// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
+// would read as absent at best, and at worst fail the whole lookup, and
+// with it every Ready, on each read. A same-prefix target is looked up
+// whatever it holds: bd accepts an explicit id with a ':'. A target holding
+// '/' or '@' (isBdIDOperand) gets the same treatment from blockerStatuses,
+// which never hands it to bd show.
+func (s *BdStore) workOutcomeVetoes(depsByID map[string][]Dep) (map[string]string, error) {
 	vetoes := func(dependentID string, d Dep) bool {
 		return IsReadyBlockingDependencyType(d.Type) && !BlockingTargetIsExternalLiteral(dependentID, d.DependsOnID)
 	}
@@ -4172,33 +4200,30 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 		}
 	}
 	if len(blockerIDSet) == 0 {
-		return candidates, nil
+		return nil, nil
 	}
 	blockerIDs := make([]string, 0, len(blockerIDSet))
 	for id := range blockerIDSet {
 		blockerIDs = append(blockerIDs, id)
 	}
+	slices.Sort(blockerIDs)
 	statusByID, workOutcomeByID, err := s.blockerStatuses(blockerIDs)
 	if err != nil {
 		return nil, fmt.Errorf("checking blocking dependency outcomes: fetching blockers: %w", err)
 	}
-	result := make([]Bead, 0, len(candidates))
-	for _, c := range candidates {
-		blocked := false
-		for _, d := range depsByID[c.ID] {
-			if !vetoes(c.ID, d) {
+	vetoedBy := make(map[string]string)
+	for id, deps := range depsByID {
+		for _, d := range deps {
+			if !vetoes(id, d) {
 				continue
 			}
 			if statusByID[d.DependsOnID] == "closed" && workOutcomeByID[d.DependsOnID] == beadmeta.WorkOutcomeBlocked {
-				blocked = true
+				vetoedBy[id] = d.DependsOnID
 				break
 			}
 		}
-		if !blocked {
-			result = append(result, c)
-		}
 	}
-	return result, nil
+	return vetoedBy, nil
 }
 
 // blockerStatuses looks up status and gc.work_outcome for ids via a single

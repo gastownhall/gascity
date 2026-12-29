@@ -1837,6 +1837,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store, and the cross-store check judges a ready row by the edges the
   store's own ready read already fetched, so it sends no extra request.
 
+- **`gc hook --claim` no longer claims work whose blocker closed with
+  `gc.work_outcome=blocked` when its work query reads through bd**, as the
+  default query on a single-store city does: it judges each candidate just
+  before claiming it, and a candidate it cannot judge is not claimed.
+
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
   (the default for a new city) and scopes bd owns in direct mode. A proxy

@@ -124,6 +124,18 @@ at the head of the queue never hides the work behind it. An exclusion does
 not take back a claim the session already started: with --drain-ack it is
 still the started claim the session must finish.
 
+A bead whose blocking dependency (blocks, waits-for or conditional-blocks)
+closed with gc.work_outcome=blocked is not ready to gc, unless that
+dependency is a formula step whose gc.outcome is pass. bd's ready does not
+know the key, so where bd serves the work query (the default query on a city
+that relocates no class reads bd ready), --claim checks each candidate just
+before claiming it: one read of its dependencies, and one of its blockers
+when it has a blocking one. A candidate whose check cannot be read is not
+claimed; when nothing is then claimed, --claim exits as a failed work query
+(2 with GC_HOOK_STORE_UNAVAILABLE when the store did not answer, else 1) and
+writes no drain result. Work the session already holds in progress is
+resumed without the check.
+
 The agent is determined from $GC_AGENT or a positional argument.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -665,6 +677,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			StartedFence: hookStartedFenceOf(os.Environ()),
 			// The fenced row, so the worktree check costs no extra read.
 			PoolSeat: hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
+			// --root reads its frontier through `gc ready`, which vetoes.
+			WorkOutcomeVeto: opts.RootBeadID == "" && hookClaimWorkQueryNeedsWorkOutcomeVeto(topo, workQuery),
 		}
 		var provisionWorktree hookProvisionWorktreeFunc
 		if opts.Worktree {
@@ -1076,6 +1090,11 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// another directory. It is named once, on the shared drain, so a later
 	// store's claim keeps the invocation quiet about it.
 	var left []beads.Bead
+	// vetoUnread is the first candidate, in any store, whose
+	// gc.work_outcome=blocked veto could not be read. A later store's claim
+	// still stands; with no claim anywhere it ends the invocation as a failed
+	// read instead of the shared drain.
+	var vetoUnread error
 	for len(remaining) > 0 {
 		discovered, selected, err := selectStoreWithWorkRetrying(workQuery, remaining, primary, run, &ops, noteStoreFailure)
 		if err != nil {
@@ -1116,6 +1135,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if res.claimsErrored {
 			claimsErrored = true
 		}
+		if vetoUnread == nil {
+			vetoUnread = res.vetoUnread
+		}
 		left = append(left, res.left...)
 		// This store reported ready work but the claim acquired nothing — every
 		// claimable row was lost to another claimant, none matched this session, or
@@ -1126,6 +1148,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		remaining = removeHookStore(remaining, claimStore)
 	}
 	reportHookClaimLeftToAnotherSession(left, claimOpts.PoolSeat, stderr)
+	if vetoUnread != nil {
+		return reportHookClaimVetoUnread(vetoUnread, stderr)
+	}
 	return writeHookClaimNoWork(claimOpts, ops, claimsErrored, workDir, stdout, stderr)
 }
 

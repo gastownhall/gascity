@@ -220,6 +220,13 @@ type hookClaimOptions struct {
 	// fence did not read the row, which turns the seat checks of the
 	// fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
+	// WorkOutcomeVeto reports that the work query's rows carry no
+	// gc.work_outcome=blocked veto: bd serves them, and bd treats every closed
+	// blocker as satisfied (hookClaimWorkQueryNeedsWorkOutcomeVeto). Both claim
+	// tiers then judge each candidate just before claiming it
+	// (hookClaimWorkOutcomeVetoed). It is false where the rows are already
+	// vetoed, and adoption never consults it.
+	WorkOutcomeVeto bool
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -412,6 +419,16 @@ type hookClaimOps struct {
 	// its result is written. Nil — the default — announces nothing; only
 	// claimHookWork installs it. Best-effort.
 	AnnounceBeadEvents func()
+	// ReadWorkOutcomeVeto reads whether the gc.work_outcome=blocked veto
+	// withholds beadID in the store at dir (beads.BdStore.ReadyWorkOutcomeVeto):
+	// the blocker that withholds it, or "". Consulted only under
+	// hookClaimOptions.WorkOutcomeVeto, at most once per candidate per
+	// invocation (workOutcomeVerdicts).
+	ReadWorkOutcomeVeto hookReadWorkOutcomeVetoFunc
+	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVeto answers.
+	// It is a pointer so every copy of the ops, each tier's and each
+	// fan-out leg's, shares one; applyDefaults creates it.
+	workOutcomeVerdicts *hookWorkOutcomeVerdicts
 }
 
 type (
@@ -450,6 +467,9 @@ type (
 	// hookWorkflowStoreFunc (ctx, dir, env, beadID, actor) opens the store
 	// that holds beadID's workflow, writing as actor.
 	hookWorkflowStoreFunc func(ctx context.Context, dir string, env []string, beadID, actor string) beads.Store
+	// hookReadWorkOutcomeVetoFunc (ctx, dir, env, beadID) reads the blocker
+	// that withholds beadID under the gc.work_outcome=blocked veto, or "".
+	hookReadWorkOutcomeVetoFunc func(ctx context.Context, dir string, env []string, beadID string) (string, error)
 )
 
 type hookClaimJSONResult struct {
@@ -499,6 +519,12 @@ type hookClaimResult struct {
 	// it only when the whole invocation claims nothing
 	// (reportHookClaimLeftToAnotherSession).
 	left []beads.Bead
+	// vetoUnread is set on a NON-terminal result when a candidate was passed
+	// over because its gc.work_outcome=blocked veto could not be read
+	// (hookClaimWorkOutcomeVetoed): the first such read's error. An invocation
+	// that then claims nothing reports it as a failed store read, never as no
+	// work (reportHookClaimVetoUnread).
+	vetoUnread error
 }
 
 func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
@@ -514,6 +540,9 @@ func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps,
 		return res.code
 	}
 	reportHookClaimLeftToAnotherSession(res.left, opts.PoolSeat, stderr)
+	if res.vetoUnread != nil {
+		return reportHookClaimVetoUnread(res.vetoUnread, stderr)
+	}
 	return writeHookClaimNoWork(opts, ops, res.claimsErrored, dir, stdout, stderr)
 }
 
@@ -745,6 +774,11 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	if !eligibleResult.terminal && readyResult.claimsErrored {
 		eligibleResult.claimsErrored = true
 	}
+	// So must an assigned candidate whose veto could not be read: the shared
+	// drain is not written for a store that could not be judged.
+	if !eligibleResult.terminal && eligibleResult.vetoUnread == nil {
+		eligibleResult.vetoUnread = readyResult.vetoUnread
+	}
 	return eligibleResult
 }
 
@@ -847,6 +881,12 @@ func (ops *hookClaimOps) applyDefaults() {
 	}
 	if ops.EmitWorkStartedUnrecorded == nil {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
+	}
+	if ops.ReadWorkOutcomeVeto == nil {
+		ops.ReadWorkOutcomeVeto = hookReadWorkOutcomeVetoWithBdStore
+	}
+	if ops.workOutcomeVerdicts == nil {
+		ops.workOutcomeVerdicts = &hookWorkOutcomeVerdicts{}
 	}
 	if ops.Now == nil {
 		ops.Now = hookClaimClock
@@ -985,6 +1025,37 @@ func (ops *hookClaimOps) claimMutationContext() (context.Context, context.Cancel
 	return context.WithTimeout(context.Background(), hookClaimMutationTimeout)
 }
 
+// hookClaimMutationBudget is a claim tier's shared mutation budget
+// (claimMutationContext), started when the tier first reaches a claim
+// section rather than when the tier is entered.
+//
+// The work-outcome judgement (hookClaimWorkOutcomeVetoed) is a store read with
+// its own bound, and it runs before a candidate's claim section. Had the budget
+// started at the tier's entry, that read would spend the first claim's
+// reserved budget, which is the read/claim mixing claimMutationContext rules
+// out. Once started, the budget is shared by every later candidate of the
+// tier, as before.
+type hookClaimMutationBudget struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// context returns the tier's mutation context, starting the budget on the
+// first call.
+func (b *hookClaimMutationBudget) context(ops *hookClaimOps) context.Context {
+	if b.ctx == nil {
+		b.ctx, b.cancel = ops.claimMutationContext()
+	}
+	return b.ctx
+}
+
+// release cancels the budget's context, if it was ever started.
+func (b *hookClaimMutationBudget) release() {
+	if b.cancel != nil {
+		b.cancel()
+	}
+}
+
 // refuseExpiredHookClaimWindow reports the spent-window refusal and returns the
 // terminal result for it: exit 1, no claim, and deliberately NO drain record.
 //
@@ -1025,9 +1096,10 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 // bead this session already owns, and claiming unrelated fresh work would
 // strand it.
 func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
+	var budget hookClaimMutationBudget
+	defer budget.release()
 	claimsErrored := false
+	var vetoUnread error
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
 		if !hookRootContains(opts.RootBeadID, candidate) || strings.TrimSpace(candidate.ID) == "" ||
@@ -1038,6 +1110,15 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 			hookClaimExcludesSession(candidate, opts) {
 			continue
 		}
+		// An assigned row bd ready served is promoted only if the
+		// gc.work_outcome=blocked veto does not withhold it. One that cannot be
+		// judged is not promoted either; the error decides the drain.
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, opts, ops, dir, stderr); skip {
+			if vetoUnread == nil {
+				vetoUnread = err
+			}
+			continue
+		}
 		// F-B. Promoting a ready assignment is a status CAS — a mutation — so it
 		// is fenced like a fresh claim. Adoption of an ALREADY in_progress bead
 		// runs earlier, in hookClaimExistingAssignment, and is deliberately
@@ -1045,6 +1126,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if ops.claimWindowSpent() {
 			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
+		ctx := budget.context(&ops)
 		if ctx.Err() != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: ready assignment %s claim deadline exhausted: %v\n", candidate.ID, ctx.Err()) //nolint:errcheck
 			return hookClaimResult{terminal: true, code: 1}
@@ -1169,7 +1251,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		}
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
-	return hookClaimResult{claimsErrored: claimsErrored}
+	return hookClaimResult{claimsErrored: claimsErrored, vetoUnread: vetoUnread}
 }
 
 // hookClaimBeadIsElsewhere reports whether a failed claim proves the bead is not
@@ -1201,9 +1283,10 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // store before the shared no-work drain; the result's claimsErrored flag records
 // whether any skip was an error so that drain stays distinguishable from idle.
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
+	var budget hookClaimMutationBudget
+	defer budget.release()
 	claimsErrored := false
+	var vetoUnread error
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
 		return hookSeatManaged(hookClaimLabel, opts.PoolSeat.WorkDir, ops.SeatInManagedWorktree, stderr)
@@ -1231,16 +1314,29 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if hookClaimExcludesSession(candidate, opts) {
 			continue
 		}
-		if !hookCandidateClaimable(candidate, opts.RouteTargets, now) {
-			// ga-7rj87d FR1/FR2: a route-matched candidate whose ONLY claim
-			// blocker is an existing (possibly stale) assignee gets a scoped,
-			// opt-in reclaim attempt before being skipped. Off by default
-			// (NFR4/NFR5): the flag check short-circuits before
-			// hookCandidateReclaimEligible or ops.ReclaimStale ever run, so the
-			// flag-off path is byte-for-byte unchanged.
-			if !opts.AutoReclaimStaleClaims || !hookCandidateReclaimEligible(candidate, opts.RouteTargets, now) {
-				continue
+		claimable := hookCandidateClaimable(candidate, opts.RouteTargets, now)
+		// ga-7rj87d FR1/FR2: a route-matched candidate whose ONLY claim
+		// blocker is an existing (possibly stale) assignee gets a scoped,
+		// opt-in reclaim attempt before being skipped. Off by default
+		// (NFR4/NFR5): the flag check short-circuits before
+		// hookCandidateReclaimEligible or ops.ReclaimStale ever run, so the
+		// flag-off path is byte-for-byte unchanged.
+		if !claimable && (!opts.AutoReclaimStaleClaims || !hookCandidateReclaimEligible(candidate, opts.RouteTargets, now)) {
+			continue
+		}
+		// A row bd ready served is claimed only if the gc.work_outcome=blocked
+		// veto does not withhold it, and judged before the reclaim lane for the
+		// reason the seat check above is: a stale lease is never reverted on a
+		// bead this seat would then skip. One that cannot be judged is skipped
+		// too; the error decides the drain.
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, opts, ops, dir, stderr); skip {
+			if vetoUnread == nil {
+				vetoUnread = err
 			}
+			continue
+		}
+		ctx := budget.context(&ops)
+		if !claimable {
 			if ops.claimWindowSpent() {
 				return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 			}
@@ -1388,7 +1484,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
 
-	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession}
+	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession, vetoUnread: vetoUnread}
 }
 
 // mergeHookClaimCandidateMetadata retains work-query metadata when bd update
