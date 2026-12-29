@@ -593,10 +593,13 @@ func splitBdVouchStatus(cityPath string) (string, bool) {
 		if !bdTrustCacheEntrySame(e, id, set) || e.WalkError != "" {
 			continue
 		}
-		if inv := bdflags.InventoryByName(e.Inventory); e.Inventory != "" && inv != nil {
-			return fmt.Sprintf("%s matched pinned bd %s (cached verdict)", id.Path, bdPinnedBuildLabel(inv)), true
+		if adm, ok := bdAdmissionFromVerdict(e.bdTrustVerdict); ok {
+			if !adm.exact() {
+				return fmt.Sprintf("%s is admitted as a later build of pinned bd %s (cached verdict; gc doctor lists what differs)", id.Path, bdPinnedBuildLabel(adm.inv)), true
+			}
+			return fmt.Sprintf("%s matched pinned bd %s (cached verdict)", id.Path, bdPinnedBuildLabel(adm.inv)), true
 		}
-		return fmt.Sprintf("%s matches no pinned inventory (cached verdict), so the split city's gc bd refuses it: %s", bdBinaryLabel(e.Version, id.Path, e.SHA256), bdVerdictDiffSummary(e.bdTrustVerdict)), false
+		return fmt.Sprintf("%s (cached verdict), so the split city's gc bd refuses it", bdRefusalSummary(id.Path, e.bdTrustVerdict)), false
 	}
 	if sum, err := fileSHA256(id.Path); err == nil {
 		if v, ok := findBdVouch(cityPath, id.Path, sum, set); ok {

@@ -18,11 +18,11 @@ import (
 func pinBdQualifiedInventory(t *testing.T, inv *bdflags.Inventory) {
 	t.Helper()
 	prev := bdSplitInventoryResolver
-	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
 		if inv == nil {
-			return nil, errBdUninventoried
+			return bdSplitAdmission{}, errBdUninventoried
 		}
-		return inv, nil
+		return bdExactAdmission(inv), nil
 	}
 	t.Cleanup(func() { bdSplitInventoryResolver = prev })
 }

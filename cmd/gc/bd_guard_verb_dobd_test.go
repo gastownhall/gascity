@@ -28,11 +28,11 @@ func runBdGuardCase(t *testing.T, opts bdParityOpts, inv *bdflags.Inventory, enf
 	c := newBdParityCity(t, opts)
 	prev := bdSplitInventoryResolver
 	t.Cleanup(func() { bdSplitInventoryResolver = prev })
-	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
 		if inv == nil {
-			return nil, errBdUninventoried
+			return bdSplitAdmission{}, errBdUninventoried
 		}
-		return inv, nil
+		return bdExactAdmission(inv), nil
 	}
 	if enforce {
 		t.Setenv("GC_WORK_RECORD_ENFORCE", "1")
@@ -221,11 +221,11 @@ func pinBdGuardInventory(t *testing.T, inv *bdflags.Inventory) {
 	t.Helper()
 	prev := bdSplitInventoryResolver
 	t.Cleanup(func() { bdSplitInventoryResolver = prev })
-	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
 		if inv == nil {
-			return nil, errBdUninventoried
+			return bdSplitAdmission{}, errBdUninventoried
 		}
-		return inv, nil
+		return bdExactAdmission(inv), nil
 	}
 }
 

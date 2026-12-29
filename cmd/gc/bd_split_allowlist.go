@@ -390,7 +390,7 @@ var bdSplitRedirectFlags = map[string]string{
 // A qualified //NAME/ID operand (bd 1.5.0-rc.2, beads cmd/bd/qualified.go
 // planQualified) sends the command to the named remote NAME, as the global
 // -R/--remote does. doBd refuses one on every city before this gate runs
-// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommand also
+// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommandFor also
 // refuses a //-prefixed operand in any bead-id position of an allowlisted
 // command (bdSplitIDOperandPaths), after -- and under an alias too: a bead id
 // never starts with //. The bdp verbs planQualified also reads are refused outright
@@ -531,12 +531,24 @@ type bdSplitResolution struct {
 	refusal string
 }
 
-// resolveBdSplitCommand resolves bdArgs exactly as the bd build inv describes
-// would, and checks the result against the allowlist.
-func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot string) bdSplitResolution {
+// bdUnvettedHelpRefusal is the refusal of --help, under a non-exact
+// admission, for a command whose identity the walk did not prove.
+const bdUnvettedHelpRefusal = "help for a bd command gc has not vetted for this build"
+
+// resolveBdSplitCommandFor resolves bdArgs exactly as the admitted pinned
+// inventory describes (never the binary's own tree), and checks the result
+// against the allowlist. Under a non-exact admission (adm.exact() false)
+// bd's tree may differ from the pin outside what gc bd forwards and routes
+// through, so --help is forwarded only for a command whose identity the
+// walk proved (adm.verified), the help path's alias check is waived only
+// for such a command, and bare `gc bd` runs bd's root only when the root's
+// runnable state is the pinned one.
+func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot string) bdSplitResolution {
+	inv := adm.inv
 	refuse := func(format string, a ...any) bdSplitResolution {
 		return bdSplitResolution{refusal: fmt.Sprintf(format, a...)}
 	}
+	verified := func(path string) bool { return adm.exact() || adm.verified[path] }
 	res, err := inv.Resolve(bdArgs)
 	if err != nil {
 		return refuse("gc bd: refused on this split city: bd would reject this argv (%v), and gc forwards only vetted commands and flags here. Nothing was written.", err)
@@ -560,11 +572,30 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 			}
 		}
 	}
+	if !adm.exact() && bdSplitAllowlist[path].wordsOnly && len(res.Positionals) > 0 {
+		// bd's help command prints the help of the command its words name:
+		// under a non-exact admission, only a command whose identity the
+		// walk proved.
+		if named, err := inv.Resolve(res.Positionals); err != nil || !verified(named.Path) || len(named.Positionals) > 0 {
+			return refuse("gc bd %s: refused on this split city: %s (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", strings.Join(bdArgs, " "), bdUnvettedHelpRefusal, bdPinnedBuildLabel(inv))
+		}
+	}
 	if res.Help {
 		// bd prints the found command's help and runs nothing. Resolve
 		// looked the command up as bd does (a leading -h or --help takes
 		// the next word during the lookup), so pflag's reading of the
-		// command words need not match here.
+		// command words need not match here. Under a non-exact admission
+		// that is only a command whose identity the walk proved.
+		if !verified(path) {
+			return refuse("gc bd %s --help: refused on this split city: %s (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdUnvettedHelpRefusal, bdPinnedBuildLabel(inv))
+		}
+		// Under a non-exact admission gc vouches only for the pinned
+		// commands, and the build may list others below the command gc
+		// resolved (under a route node, new commands are allowed), so help
+		// is forwarded only with no word after the command.
+		if !adm.exact() && len(res.Positionals) > 0 {
+			return refuse("gc bd %s --help: refused on this split city: on this bd build gc forwards help only as `gc bd <command> --help`, with no argument after the command (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdPinnedBuildLabel(inv))
+		}
 		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 	}
 	tokens := strings.Fields(path)
@@ -613,6 +644,9 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 		if len(res.Positionals) > 0 {
 			return refuse("gc bd %s: refused on this split city: %q is not a bd command. Nothing was written.", res.Positionals[0], res.Positionals[0])
 		}
+		if !adm.exact() && !adm.rootRunnable {
+			return refuse("gc bd: refused on this split city: this bd build's root does not run as the pinned bd %s's does, so gc does not forward a bare gc bd to it. Nothing was written.", bdPinnedBuildLabel(inv))
+		}
 		cmd, allowed = bdSplitCommand{why: "bd's root prints its help or version"}, true
 	}
 	if !allowed {
@@ -658,9 +692,10 @@ const (
 type bdClassGuardDeps struct {
 	// stdin is what bd would read; the guard reads it for import - and batch.
 	stdin io.Reader
-	// inventory returns the pinned inventory the bd gc is about to run
-	// matches (bd_inventory_trust.go), or an error.
-	inventory func() (*bdflags.Inventory, error)
+	// admission returns how the bd gc is about to run is admitted: the
+	// pinned inventory argv resolves against, and whether it matched
+	// exactly (bd_inventory_trust.go); or an error.
+	admission func() (bdSplitAdmission, error)
 	// read returns the bead id resolves to in the work store, collision-aware.
 	read func(id string) (beads.Bead, bdReadResult)
 	// endpoints reads edge endpoints across the city's WORK stores (the
@@ -746,14 +781,15 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	if holds == nil {
 		return bdClassGuard{args: args}
 	}
-	if deps.inventory == nil {
+	if deps.admission == nil {
 		return bdClassGuard{kind: bdRefusalUninventoried, refusal: "gc bd: refused on this split city: gc could not determine which bd command tree it would run. Run `gc doctor` to check this city's bd. Nothing was written."}
 	}
-	inv, err := deps.inventory()
-	if err != nil || inv == nil {
+	adm, err := deps.admission()
+	if err != nil || adm.inv == nil {
 		return bdClassGuard{kind: bdRefusalUninventoried, refusal: bdUninventoriedRefusal(err)}
 	}
-	res := resolveBdSplitCommand(inv, args, scopeRoot)
+	inv := adm.inv
+	res := resolveBdSplitCommandFor(adm, args, scopeRoot)
 	if res.refusal != "" {
 		return bdClassGuard{kind: bdRefusalAllowlist, path: res.path, refusal: res.refusal}
 	}

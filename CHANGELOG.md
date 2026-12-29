@@ -148,8 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.6.0, including external servers gc does not manage: upgrade such a server
   to Dolt 2.6.0 or newer and restart it. A gc-managed server started by an
   older Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.2 (a later 1.5
-  whose command tree differs is refused until gc pins it). Until they are
+  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.2, and later
+  bd 1.5.x and 1.4.x builds as described below. Until they are
   vetted it refuses there bd 1.4's `versions`, 1.4.1's `dolt secure-root`,
   bd 1.5's new `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt`, `stdlib`,
   `remote` and `disconnect` commands, and both ways bd 1.5 sends one command
@@ -160,6 +160,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent session answers. bd 1.4.1 and later set a Dolt root password on each
   proxied-server workspace they create, and a bd older than 1.4.1 cannot open
   such a workspace; an existing one keeps its passwordless root.
+
+- **Split cities admit later bd 1.5.x builds (1.5.0-rc.2 or later) and
+  1.4.x builds (1.4.2 or later) that keep every command and flag `gc bd`
+  forwards, and every word and flag bd's
+  command lookup uses to reach them, unchanged.** Each command must answer
+  its own help, and additions must stay where they can't take over an
+  argument gc forwards. `gc bd` still refuses anything gc hasn't vetted, and
+  `gc doctor` warns about the additions. A build whose new flags or commands
+  look like store or remote selectors, or whose cobra or pflag version
+  differs, needs a gc update. An Enterprise build, and any bd 1.3.x, is
+  admitted on an exact match only. Every split city now also requires the
+  bd binary's cobra and pflag to be the released modules with their go.sum
+  checksums: a bd built with vendored or replaced cobra or pflag (which
+  some packaged builds are) is refused.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's

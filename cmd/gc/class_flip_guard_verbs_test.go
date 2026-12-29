@@ -68,11 +68,11 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 					if strings.TrimSpace(r.why) == "" || strings.TrimSpace(r.alt) == "" {
 						t.Errorf("refusal of %q states no reason or no alternative", path)
 					}
-					res := resolveBdSplitCommand(inv, strings.Fields(path), "/scope")
+					res := resolveBdSplitCommand(inv, strings.Fields(path))
 					if res.refusal == "" {
 						t.Errorf("refused %q resolved without a refusal", path)
 					}
-					if help := resolveBdSplitCommand(inv, append(strings.Fields(path), "--help"), "/scope"); help.refusal != "" && !inv.Command(path).DisableFlagParsing {
+					if help := resolveBdSplitCommand(inv, append(strings.Fields(path), "--help")); help.refusal != "" && !inv.Command(path).DisableFlagParsing {
 						t.Errorf("--help on refused %q was refused: %s", path, help.refusal)
 					}
 					continue
@@ -89,7 +89,7 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 						t.Errorf("allowlisted %q vets %s, which no inventory declares for it", path, f)
 					}
 				}
-				res := resolveBdSplitCommand(inv, strings.Fields(path), "/scope")
+				res := resolveBdSplitCommand(inv, strings.Fields(path))
 				if res.refusal != "" || res.path != path {
 					t.Errorf("allowlisted %q did not resolve to itself: path=%q refusal=%q", path, res.path, res.refusal)
 				}
@@ -105,7 +105,7 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 						argv = append(argv, bdFlagSampleValue(f))
 					}
 					vetted, _ := bdSplitVetted(cmd, local, long)
-					got := resolveBdSplitCommand(inv, argv, "/scope")
+					got := resolveBdSplitCommand(inv, argv)
 					if long == "--help" || long == "--version" {
 						continue
 					}
@@ -127,11 +127,11 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 					if mapped != target {
 						t.Errorf("alias %q maps to %q, but bd runs it as %q", alias, mapped, target)
 					}
-					if res := resolveBdSplitCommand(inv, strings.Fields(alias), "/scope"); res.refusal != "" || res.path != target {
+					if res := resolveBdSplitCommand(inv, strings.Fields(alias)); res.refusal != "" || res.path != target {
 						t.Errorf("allowed alias %q resolved to %q (%q)", alias, res.path, res.refusal)
 					}
 				case refused:
-					if res := resolveBdSplitCommand(inv, strings.Fields(alias), "/scope"); res.refusal == "" {
+					if res := resolveBdSplitCommand(inv, strings.Fields(alias)); res.refusal == "" {
 						t.Errorf("refused alias %q resolved to %q", alias, res.path)
 					}
 				default:
@@ -220,7 +220,7 @@ func TestGcBdSplitRefusesEveryRedirectFlag(t *testing.T) {
 				if f.TakesValue() {
 					argv = append(argv, "v")
 				}
-				if res := resolveBdSplitCommand(inv, argv, "/scope"); res.refusal == "" {
+				if res := resolveBdSplitCommand(inv, argv); res.refusal == "" {
 					t.Errorf("%s: redirect flag %s on %q was accepted", inv.Name, long, path)
 				}
 			}
@@ -228,7 +228,7 @@ func TestGcBdSplitRefusesEveryRedirectFlag(t *testing.T) {
 	}
 	for _, argv := range [][]string{{"-C", "/elsewhere", "update", "a", "--status", "open"}, {"create", "--repo", "x", "--title", "t"}, {"gate", "create", "--repo", "x", "--blocks", "a"}, {"dolt", "push", "--remote", "x"}, {"--db", "x", "list"}} {
 		for _, inv := range bdflags.Inventories() {
-			if res := resolveBdSplitCommand(inv, argv, "/scope"); res.refusal == "" {
+			if res := resolveBdSplitCommand(inv, argv); res.refusal == "" {
 				t.Errorf("%s: gc bd %s was accepted", inv.Name, strings.Join(argv, " "))
 			}
 		}
@@ -414,7 +414,7 @@ func slicesContainsString(xs []string, want string) bool {
 func splitTestDeps(stdin io.Reader, read func(string) (beads.Bead, bdReadResult)) bdClassGuardDeps {
 	return bdClassGuardDeps{
 		stdin:             stdin,
-		inventory:         func() (*bdflags.Inventory, error) { return bdflags.InventoryByName("bd-1.3.2"), nil },
+		admission:         func() (bdSplitAdmission, error) { return bdExactAdmission(bdflags.InventoryByName("bd-1.3.2")), nil },
 		read:              read,
 		held:              func([]string) (map[string]bool, error) { return map[string]bool{}, nil },
 		bindingDependents: func([]string) (map[string][]string, error) { return map[string][]string{}, nil },
@@ -456,6 +456,18 @@ func fakeBdRead(children, dependents map[string][]string, wisps []string) func(a
 	}
 }
 
+// resolveBdSplitCommand resolves bdArgs exactly as the bd build inv
+// describes would, and checks the result against the allowlist, for a
+// binary that matches inv exactly, in the scope "/scope".
+func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string) bdSplitResolution {
+	return resolveBdSplitCommandFor(bdExactAdmission(inv), bdArgs, "/scope")
+}
+
+// exactAdmissionOf is a guard dep admitting inv as an exact match.
+func exactAdmissionOf(inv *bdflags.Inventory) func() (bdSplitAdmission, error) {
+	return func() (bdSplitAdmission, error) { return bdExactAdmission(inv), nil }
+}
+
 // pinTestBdInventory makes doBd treat the scope's bd (a shell fake with no
 // real command tree) as the pinned bd 1.3.2 build, for tests of the
 // passthrough on a split city. The trust policy itself is tested on its own
@@ -463,8 +475,8 @@ func fakeBdRead(children, dependents map[string][]string, wisps []string) func(a
 func pinTestBdInventory(t testing.TB) {
 	t.Helper()
 	prev := bdSplitInventoryResolver
-	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
-		return bdflags.InventoryByName("bd-1.3.2"), nil
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
+		return bdExactAdmission(bdflags.InventoryByName("bd-1.3.2")), nil
 	}
 	t.Cleanup(func() { bdSplitInventoryResolver = prev })
 }
@@ -521,7 +533,7 @@ func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 		{"update", "//work/tst-1", "--status", "in_progress"},
 		{"delete", "//work/tst-1", "--force"},
 	} {
-		res := resolveBdSplitCommand(inv, argv, "/scope")
+		res := resolveBdSplitCommand(inv, argv)
 		if res.refusal == "" {
 			t.Errorf("gc bd %s was forwarded on a split city (path %q); want a refusal", strings.Join(argv, " "), res.path)
 		}
@@ -540,12 +552,12 @@ func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
 		{"update", "tst-1//x", "--status", "in_progress"},
 		{"comments", "add", "tst-1", "//literal text"},
 	} {
-		if res := resolveBdSplitCommand(inv, argv, "/scope"); res.refusal != "" {
+		if res := resolveBdSplitCommand(inv, argv); res.refusal != "" {
 			t.Errorf("gc bd %s was refused on a split city: %q; want it forwarded to its judge", strings.Join(argv, " "), res.refusal)
 		}
 	}
 	for _, argv := range [][]string{{"auth", "login"}, {"remote", "login"}} {
-		login := resolveBdSplitCommand(inv, argv, "/scope")
+		login := resolveBdSplitCommand(inv, argv)
 		if !strings.Contains(login.refusal, "no agent session answers") {
 			t.Errorf("gc bd %s refusal = %q, want it to say the login can wait on input no agent session answers", strings.Join(argv, " "), login.refusal)
 		}

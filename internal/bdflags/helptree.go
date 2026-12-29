@@ -49,6 +49,23 @@ type HelpView struct {
 	// own name (cobra's NameAndAliases), "" when the help lists no aliases.
 	// Identity evidence too, out of the fingerprint and the comparison.
 	Name string `json:"-"`
+	// Problems are what makes the help unreadable as cobra's (ParseHelp):
+	// a structural section twice or before Usage, or a command-listing line
+	// gc cannot read. CheckIdentity fails a help with any. Out of the
+	// fingerprint and the comparison.
+	Problems []string `json:"-"`
+	// Footers are the lines read as cobra's footer (`Use "bd <path>
+	// [command] --help" for more information about a command.`), which
+	// cobra prints once, for a command with visible subcommands, naming its
+	// own path; the identity check holds them to that. Out of the
+	// fingerprint and the comparison.
+	Footers []string `json:"-"`
+	// Topics are the command paths an "Additional help topics" section
+	// lists (cobra prints a help-topic child, one with no Run and no
+	// runnable descendant, there by its full path); each one's last word
+	// is in Subcommands too, and the identity check holds the rest of the
+	// path to the command's own. Out of the fingerprint and the comparison.
+	Topics []string `json:"-"`
 }
 
 // HelpTree is a bd binary's visible command tree, by command path ("" is
@@ -90,32 +107,57 @@ func (inv *Inventory) HelpTree() HelpTree {
 		if inv.byPath[p].DisableFlagParsing {
 			return
 		}
-		v := HelpView{Aliases: slices.Sorted(slices.Values(c.Aliases))}
-		var subs []*cobra.Command
+		tree[p] = helpViewOf(c)
 		for _, sub := range c.Commands() {
 			if sub.IsAvailableCommand() {
-				v.Subcommands = append(v.Subcommands, sub.Name())
-				subs = append(subs, sub)
+				walk(sub)
 			}
-		}
-		sort.Strings(v.Subcommands)
-		if c.HasAvailableLocalFlags() {
-			v.Flags = normalizeHelpBlock(c.LocalFlags().FlagUsages())
-		}
-		if c.HasAvailableInheritedFlags() {
-			v.GlobalFlags = normalizeHelpBlock(c.InheritedFlags().FlagUsages())
-		}
-		if len(v.Aliases) == 0 {
-			v.Aliases = nil
-		}
-		v.Usage = [][]string{usageLines(c)}
-		tree[p] = v
-		for _, sub := range subs {
-			walk(sub)
 		}
 	}
 	walk(root)
 	helpTreeOnce.Store(inv, tree)
+	return tree
+}
+
+// helpViewOf is what c's --help shows, as HelpTree renders it.
+func helpViewOf(c *cobra.Command) HelpView {
+	v := HelpView{Aliases: slices.Sorted(slices.Values(c.Aliases))}
+	for _, sub := range c.Commands() {
+		if sub.IsAvailableCommand() {
+			v.Subcommands = append(v.Subcommands, sub.Name())
+		}
+	}
+	sort.Strings(v.Subcommands)
+	if c.HasAvailableLocalFlags() {
+		v.Flags = normalizeHelpBlock(c.LocalFlags().FlagUsages())
+	}
+	if c.HasAvailableInheritedFlags() {
+		v.GlobalFlags = normalizeHelpBlock(c.InheritedFlags().FlagUsages())
+	}
+	if len(v.Aliases) == 0 {
+		v.Aliases = nil
+	}
+	v.Usage = [][]string{usageLines(c)}
+	return v
+}
+
+var fullHelpTreeOnce sync.Map // *Inventory → HelpTree
+
+// fullHelpTree is HelpTree with the hidden commands too: what `bd <path>
+// --help` shows for every command bd parses flags for, listed or not (a
+// hidden command still answers its own --help).
+func (inv *Inventory) fullHelpTree() HelpTree {
+	if cached, ok := fullHelpTreeOnce.Load(inv); ok {
+		return cached.(HelpTree)
+	}
+	_, byCmd := inv.buildCobra()
+	tree := HelpTree{}
+	for c, p := range byCmd {
+		if !inv.byPath[p].DisableFlagParsing {
+			tree[p] = helpViewOf(c)
+		}
+	}
+	fullHelpTreeOnce.Store(inv, tree)
 	return tree
 }
 
@@ -140,9 +182,38 @@ var helpSectionRE = regexp.MustCompile(`^[A-Za-z][^:]*:$`)
 // helpCommandLineRE matches one command line of a command listing.
 var helpCommandLineRE = regexp.MustCompile(`^  ([A-Za-z0-9_][A-Za-z0-9_-]*)(\s|$)`)
 
+// helpStructuralSections are the sections cobra's help template prints at
+// most once each, after the command's Long text: the ones gc reads the
+// command's identity, flags and children from.
+var helpStructuralSections = map[string]bool{
+	"Usage": true, "Aliases": true, "Flags": true, "Global Flags": true,
+	"Available Commands": true, "Additional Commands": true,
+}
+
+// helpFooterRE matches the shape of cobra's footer line, printed for a
+// command with subcommands: `Use "bd <path> [command] --help" for more
+// information about a command.`. The identity check holds the path to the
+// command's own (helpShapeFailure).
+var helpFooterRE = regexp.MustCompile(`^Use "[^"]*\[command\] --help" for more information about a command\.$`)
+
+// helpTopicLineRE matches the start of one line of an "Additional help
+// topics" section: the topic's full command path, starting at bd's root,
+// then its short description.
+var helpTopicLineRE = regexp.MustCompile(`^  bd [A-Za-z0-9_]`)
+
+// helpCommandNameRE matches a command name.
+var helpCommandNameRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
+
+// aliasesLineRE matches the one line of cobra's Aliases section: the
+// command's name and aliases, comma-separated.
+var aliasesLineRE = regexp.MustCompile(`^  [^\s,]+(, [^\s,]+)*$`)
+
 // ParseHelp reads one `bd <path> --help` output into its visible structure.
 // At the root, every section other than the known non-command ones lists
-// commands (bd groups its root commands under titled sections).
+// commands (bd groups its root commands under titled sections); below the
+// root, so does every section after Usage that is not one of cobra's own
+// (cobra prints a command's grouped children under each group's title,
+// verbatim, and the rest under "Additional Commands").
 //
 // A Flags or Global Flags block ends at a blank line only when the next
 // non-blank line is not indented. pflag indents every continuation line of a
@@ -153,19 +224,68 @@ var helpCommandLineRE = regexp.MustCompile(`^  ([A-Za-z0-9_][A-Za-z0-9_-]*)(\s|$
 // in the pinned projection and ParseFlagEntries reads it as a continuation.
 //
 // Every Usage section's lines are kept (HelpView.Usage), each section from
-// its "Usage:" header to the next blank line or header. A command's Long text
-// can hold a "Usage:" header of its own; CheckIdentity requires every
-// section to name the command, so such text can only fail the check.
+// its "Usage:" header to the next blank line or header. A help that is not
+// cobra's shape for gc's reading is recorded in Problems:
+//   - a structural section (Usage, Aliases, Flags, Global Flags, Available
+//     Commands, Additional Commands) twice, or one before Usage (bd prints a
+//     command's Long text first, and text there must not be read as the
+//     command's structure);
+//   - after Usage, an Examples section (no pinned bd build prints one, and
+//     its text must not be read as structure), an "Additional help topics"
+//     section before the flag blocks, an Aliases section that is not one
+//     comma-separated line, an indented line outside any section, and an
+//     unindented line that is neither a header gc reads nor cobra's footer
+//     (a command group's title gc cannot tell from text; the lines under it
+//     are still read as that group's listing);
+//   - a line of a command listing after Usage that is not a command line.
 func ParseHelp(out string, root bool) HelpView {
 	var v HelpView
 	section := ""
+	seen := map[string]bool{}
+	afterUsage, seenFlags := false, false
+	problem := func(format string, a ...any) { v.Problems = append(v.Problems, fmt.Sprintf(format, a...)) }
 	var flags, global []string
+	var topics [][]string
 	lines := strings.Split(out, "\n")
 	for i, line := range lines {
-		if helpSectionRE.MatchString(line) {
+		header := helpSectionRE.MatchString(line)
+		if !header && afterUsage && line != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && section != "Flags" && section != "Global Flags" {
+			if helpFooterRE.MatchString(line) {
+				v.Footers = append(v.Footers, line)
+				section = ""
+				continue
+			}
+			// A command group's title gc cannot read as a header.
+			problem("the line %q after the Usage section is neither a section header gc reads nor cobra's footer", line)
+			section = line
+			continue
+		}
+		if header {
 			section = strings.TrimSuffix(line, ":")
+			if helpStructuralSections[section] {
+				switch {
+				case seen[section]:
+					problem("the %q section appears twice", section)
+				case !afterUsage && section != "Usage":
+					problem("the %q section appears before the Usage section", section)
+				}
+				seen[section] = true
+			}
+			if afterUsage {
+				switch section {
+				case "Examples":
+					problem("the help prints an Examples section after its Usage section")
+				case "Additional help topics":
+					if !seenFlags {
+						problem("the %q section appears before the flag blocks", section)
+					}
+				case "Flags", "Global Flags":
+					seenFlags = true
+				}
+			}
 			if section == "Usage" {
 				v.Usage = append(v.Usage, []string{})
+				afterUsage = true
 			}
 			continue
 		}
@@ -188,6 +308,9 @@ func ParseHelp(out string, root bool) HelpView {
 		}
 		switch section {
 		case "Aliases":
+			if !aliasesLineRE.MatchString(line) {
+				problem("the Aliases section's line %q is not a comma-separated list of names", line)
+			}
 			names := strings.Split(strings.TrimSpace(line), ",")
 			v.Name = strings.TrimSpace(names[0])
 			for _, n := range names[1:] {
@@ -195,7 +318,9 @@ func ParseHelp(out string, root bool) HelpView {
 					v.Aliases = append(v.Aliases, n)
 				}
 			}
-			section = ""
+			section = "Aliases (read)"
+		case "Aliases (read)":
+			problem("the Aliases section has more than one line: %q", line)
 		case "Usage":
 			last := len(v.Usage) - 1
 			v.Usage[last] = append(v.Usage[last], strings.TrimSpace(line))
@@ -203,14 +328,51 @@ func ParseHelp(out string, root bool) HelpView {
 			flags = append(flags, line)
 		case "Global Flags":
 			global = append(global, line)
-		case "Examples", "Additional help topics", "":
+		case "Examples":
+		case "Additional help topics":
+			// cobra lists a help-topic child here by its full path:
+			// `  bd <path> <name>   <short>`. It is a child like any
+			// other, which bd's lookup routes a word to.
+			if helpTopicLineRE.MatchString(line) && (root || afterUsage) {
+				topics = append(topics, strings.Fields(line))
+			} else if afterUsage {
+				problem("a line of the %q listing is not a help topic line: %q", section, line)
+			}
+		case "":
+			if afterUsage {
+				problem("the line %q after the Usage section is in no section", line)
+			}
 		default:
-			if section == "Available Commands" || root {
-				if m := helpCommandLineRE.FindStringSubmatch(line); m != nil {
-					v.Subcommands = append(v.Subcommands, m[1])
-				}
+			listing := root || afterUsage
+			if !listing {
+				continue
+			}
+			if m := helpCommandLineRE.FindStringSubmatch(line); m != nil {
+				v.Subcommands = append(v.Subcommands, m[1])
+			} else if afterUsage {
+				problem("a line of the %q listing is not a command line: %q", section, line)
 			}
 		}
+	}
+	// A topic line is the topic's full path, padded, then its short text
+	// (one space apart when it is the only topic). The command's own path
+	// is the words the line shares with the first usage line; the next word
+	// is the topic's name.
+	var own []string
+	if len(v.Usage) > 0 && len(v.Usage[0]) > 0 {
+		own = strings.Fields(v.Usage[0][0])
+	}
+	for _, words := range topics {
+		n := 0
+		for n < len(words) && n < len(own) && words[n] == own[n] {
+			n++
+		}
+		if n == 0 || n >= len(words) || !helpCommandNameRE.MatchString(words[n]) {
+			problem("a help topic line %q does not name a child of this command", strings.Join(words, " "))
+			continue
+		}
+		v.Topics = append(v.Topics, strings.Join(words[:n+1], " "))
+		v.Subcommands = append(v.Subcommands, words[n])
 	}
 	sort.Strings(v.Aliases)
 	sort.Strings(v.Subcommands)

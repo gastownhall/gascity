@@ -146,6 +146,9 @@ func vouchBdForScope(cityPath string, target execStoreTarget) (bdVouch, error) {
 // sha256, inventory set and inventory with no further check, so a subset or
 // override admission (or a malformed verdict) is never written here.
 func bdVouchFromVerdict(binaryPath string, v bdTrustVerdict) (bdVouch, error) {
+	if adm, ok := bdAdmissionFromVerdict(v); ok && !adm.exact() {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s is admitted as a later build of bd %s, not an exact match, and the vouch file holds exact matches only; gc bd already admits it without a vouch, and gc doctor lists what differs", bdBinaryLabel(v.Version, binaryPath, v.SHA256), bdPinnedBuildLabel(adm.inv))
+	}
 	if inv, ok := v.judgedInventory(); !ok || inv == nil || v.Match != bdMatchExact || v.Inventory == "" {
 		return bdVouch{}, fmt.Errorf("refusing to vouch: %s (gc supports %s)", bdRefusalSummary(binaryPath, v), bdPinnedVersionList())
 	}
