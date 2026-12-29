@@ -5509,7 +5509,7 @@ func TestBdStoreListWispsUsesBdListWithClientTierFilter(t *testing.T) {
 			{"id":"bd-nh","title":"no-history","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:01Z","no_history":true,"labels":["order-tracking"]}
 		]`), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{Label: "order-tracking", TierMode: beads.TierWisps})
 	if err != nil {
 		t.Fatal(err)
@@ -5519,7 +5519,7 @@ func TestBdStoreListWispsUsesBdListWithClientTierFilter(t *testing.T) {
 		t.Fatalf("cmd = %q, want bd list prefix", gotCmd)
 	}
 	if strings.Contains(gotCmd, "--include-ephemeral") {
-		t.Fatalf("cmd = %q, bd list does not support --include-ephemeral", gotCmd)
+		t.Fatalf("cmd = %q, fallback must omit --include-ephemeral", gotCmd)
 	}
 	if !strings.Contains(gotCmd, "--include-templates") {
 		t.Fatalf("cmd = %q, want --include-templates for wisp-aware list", gotCmd)
@@ -5554,7 +5554,7 @@ func TestBdStoreListWispsRequestsUnlimitedResultsByDefault(t *testing.T) {
 		b.WriteByte(']')
 		return []byte(b.String()), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{Label: "order-tracking", TierMode: beads.TierWisps})
 	if err != nil {
 		t.Fatal(err)
@@ -5584,7 +5584,7 @@ func TestBdStoreListWispsAppliesMetadataBeforeClientLimit(t *testing.T) {
 			{"id":"bd-old","title":"matching metadata","status":"closed","issue_type":"task","created_at":"2026-05-01T00:00:00Z","ephemeral":true,"labels":["order-run:o"],"metadata":{"phase":"keep"}}
 		]`), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{
 		Label:         "order-run:o",
 		Metadata:      map[string]string{"phase": "keep"},
@@ -5617,7 +5617,7 @@ func TestBdStoreListWispsReturnsPartialRowsWithErrorOnCorruptEntries(t *testing.
 		},
 		`bd query --json ephemeral=true --limit 0`: {out: []byte(`[]`)},
 	})
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierWisps})
 	if len(got) != 1 || got[0].ID != "bd-good" {
 		t.Fatalf("List(wisps) = %v, want surviving row bd-good", got)
@@ -5640,7 +5640,7 @@ func TestBdStoreListBothTiersUnionsBdListAndEphemeralQuery(t *testing.T) {
 		calls = append(calls, full)
 		callsMu.Unlock()
 		if strings.Contains(full, "--include-ephemeral") {
-			t.Fatalf("bd list command = %q, --include-ephemeral is only valid for bd ready", full)
+			t.Fatalf("bd list command = %q, fallback must omit --include-ephemeral", full)
 		}
 		if strings.HasPrefix(full, "bd query ") {
 			return []byte(`[
@@ -5654,7 +5654,7 @@ func TestBdStoreListBothTiersUnionsBdListAndEphemeralQuery(t *testing.T) {
 			{"id":"bd-i","title":"issue","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["order-run:o"]}
 		]`), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{Label: "order-run:o", TierMode: beads.TierBoth, Sort: beads.SortCreatedDesc})
 	if err != nil {
 		t.Fatal(err)
@@ -5680,7 +5680,7 @@ func TestBdStoreListBothTiersAppliesCreatedBeforeBeforeMergedLimit(t *testing.T)
 		calls = append(calls, full)
 		callsMu.Unlock()
 		if strings.Contains(full, "--include-ephemeral") {
-			t.Fatalf("bd list command = %q, --include-ephemeral is only valid for bd ready", full)
+			t.Fatalf("bd list command = %q, fallback must omit --include-ephemeral", full)
 		}
 		if strings.HasPrefix(full, "bd query ") {
 			return []byte(`[]`), nil
@@ -5696,7 +5696,7 @@ func TestBdStoreListBothTiersAppliesCreatedBeforeBeforeMergedLimit(t *testing.T)
 			{"id":"bd-old","title":"older","status":"closed","issue_type":"task","created_at":"2026-05-01T00:00:00Z","ephemeral":true,"labels":["order-run:o"]}
 		]`), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{
 		Label:         "order-run:o",
 		CreatedBefore: before,
@@ -5733,7 +5733,7 @@ func TestBdStoreListBothTiersMessageUnionsEphemeralQueryWithoutTierFiltering(t *
 		}
 		return nil, fmt.Errorf("unexpected: %s", full)
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{Type: "message", Status: "open", TierMode: beads.TierBoth})
 	if err != nil {
 		t.Fatal(err)
@@ -6197,7 +6197,7 @@ func TestBdStoreListBothTiersAssigneesMultipleFansOutTheListLegOnly(t *testing.T
 		}
 		return nil, fmt.Errorf("unexpected command: %s", cmd)
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{
 		Assignees: []string{"route-a", "route-b"},
 		Type:      "message",
@@ -6234,7 +6234,7 @@ func TestBdStoreListWispsAssigneesSingleUsesAssigneeClause(t *testing.T) {
 		callsMu.Unlock()
 		return []byte(`[{"id":"bd-wisp-a","title":"message","status":"open","issue_type":"message","assignee":"route-a","created_at":"2026-05-01T00:00:00Z","ephemeral":true}]`), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{Assignees: []string{"route-a"}, Type: "message", Status: "open", TierMode: beads.TierWisps})
 	if err != nil {
 		t.Fatal(err)
@@ -6272,7 +6272,7 @@ func TestBdStoreListWispsAssigneesMultipleFallsBackToClientFilter(t *testing.T) 
 			{"id":"bd-wisp-a","title":"message","status":"open","issue_type":"message","assignee":"route-a","created_at":"2026-05-01T00:00:02Z","ephemeral":true}
 		]`), nil
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{
 		Assignees: []string{"route-a", "route-b"},
 		Type:      "message",
@@ -6335,11 +6335,11 @@ func TestBdStoreListBothTiersReturnsWholeReadError(t *testing.T) {
 		calls = append(calls, full)
 		callsMu.Unlock()
 		if strings.Contains(full, "--include-ephemeral") {
-			t.Fatalf("bd list command = %q, --include-ephemeral is only valid for bd ready", full)
+			t.Fatalf("bd list command = %q, fallback must omit --include-ephemeral", full)
 		}
 		return nil, fmt.Errorf("simulated bd list outage")
 	}
-	s := beads.NewBdStore("/city", runner)
+	s := legacyListStore(runner)
 	got, err := s.List(beads.ListQuery{Label: "order-run:o", TierMode: beads.TierBoth})
 	if err == nil {
 		t.Fatalf("err = nil, want bd list error")
@@ -6384,7 +6384,7 @@ func TestBdStoreListWispAwareTiersTolerateAdaptersWithoutBdQuery(t *testing.T) {
 					{"id":"bd-no-history","title":"no-history","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:01Z","no_history":true}
 				]`), nil
 			}
-			s := beads.NewBdStore("/city", runner)
+			s := legacyListStore(runner)
 			got, err := s.List(beads.ListQuery{Status: "open", TierMode: tc.tier})
 			if err != nil {
 				t.Fatalf("List: %v", err)
@@ -6445,7 +6445,7 @@ func TestBdStoreListWispsQuotesNonBareQueryValues(t *testing.T) {
 					{"id":"bd-other","title":"other","status":"open","issue_type":"task","assignee":"someone-else","created_at":"2026-05-01T00:00:00Z","ephemeral":true}
 				]`), nil
 			}
-			s := beads.NewBdStore("/city", runner)
+			s := legacyListStore(runner)
 			got, err := s.List(tc.query)
 			if err != nil {
 				t.Fatalf("List: %v", err)
@@ -6455,7 +6455,7 @@ func TestBdStoreListWispsQuotesNonBareQueryValues(t *testing.T) {
 				t.Fatalf("cmd = %q, want wisps bd list", gotCmd)
 			}
 			if strings.Contains(gotCmd, "--include-ephemeral") {
-				t.Fatalf("cmd = %q, bd list does not support --include-ephemeral", gotCmd)
+				t.Fatalf("cmd = %q, fallback must omit --include-ephemeral", gotCmd)
 			}
 			if !strings.Contains(gotCmd, "--include-templates") {
 				t.Fatalf("cmd = %q, want --include-templates for wisp-aware list", gotCmd)

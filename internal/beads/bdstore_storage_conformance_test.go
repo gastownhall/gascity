@@ -375,7 +375,7 @@ func TestBdStoreListStorageTierConformance(t *testing.T) {
 					return nil, fmt.Errorf("unexpected command: %s", cmd)
 				}
 			}
-			store := beads.NewBdStore("/city", runner)
+			store := legacyListStore(runner)
 			got, err := store.List(tc.query)
 			if err != nil {
 				t.Fatalf("List: %v", err)
@@ -408,7 +408,7 @@ func TestBdStoreListBothTiersUnionsEphemeralQueryConformance(t *testing.T) {
 		calls = append(calls, cmd)
 		callsMu.Unlock()
 		if strings.Contains(cmd, "--include-ephemeral") {
-			t.Fatalf("bd list command = %q, --include-ephemeral is only valid for bd ready", cmd)
+			t.Fatalf("bd list command = %q, fallback must omit --include-ephemeral", cmd)
 		}
 		switch {
 		case strings.HasPrefix(cmd, "bd list "):
@@ -424,7 +424,7 @@ func TestBdStoreListBothTiersUnionsEphemeralQueryConformance(t *testing.T) {
 			return nil, fmt.Errorf("unexpected command: %s", cmd)
 		}
 	}
-	store := beads.NewBdStore("/city", runner)
+	store := legacyListStore(runner)
 
 	got, err := store.List(beads.ListQuery{Label: "scope", TierMode: beads.TierBoth, Sort: beads.SortCreatedAsc})
 	if err != nil {

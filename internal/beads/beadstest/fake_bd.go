@@ -141,7 +141,7 @@ func (f *FakeBd) Run(_, name string, args ...string) ([]byte, error) {
 func parseFakeBdArgs(args []string) (map[string][]string, []string) {
 	boolean := map[string]bool{
 		"--json": true, "--force": true, "--all": true, "--ephemeral": true, "--no-history": true, "--flat": true,
-		"--include-infra": true, "--include-gates": true, "--include-templates": true, "--skip-labels": true,
+		"--include-ephemeral": true, "--include-infra": true, "--include-gates": true, "--include-templates": true, "--skip-labels": true,
 	}
 	flags := map[string][]string{}
 	var positional []string
@@ -243,6 +243,9 @@ func (f *FakeBd) show(ids []string) ([]byte, error) {
 
 func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 	query := beads.ListQuery{AllowScan: true}
+	if _, include := flags["--include-ephemeral"]; include {
+		query.TierMode = beads.TierBoth
+	}
 	if _, all := flags["--all"]; all {
 		query.IncludeClosed = true
 	}

@@ -12,7 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
-// TestBdStoreTwoTierListReadsBothTiersAtOnce pins that a List over two tiers
+// TestBdStoreTwoTierListReadsBothTiersAtOnce pins that the legacy two-command fallback
 // reads its halves at the same time. Each half is its own bd subprocess (bd list
 // for the issues tier, bd query for the wisps), and read one after the other a
 // two-tier List costs its caller two bd round trips in series instead of one: on
@@ -58,7 +58,7 @@ func TestBdStoreTwoTierListReadsBothTiersAtOnce(t *testing.T) {
 				}
 				return nil, errors.New("unexpected: " + full)
 			}
-			s := beads.NewBdStore("/city", runner)
+			s := legacyListStore(runner)
 			got, err := s.List(beads.ListQuery{Label: "order-run:o", TierMode: tc.tier, Sort: beads.SortCreatedDesc})
 			if err != nil {
 				t.Fatalf("List: %v", err)

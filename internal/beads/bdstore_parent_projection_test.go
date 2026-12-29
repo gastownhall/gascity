@@ -13,7 +13,7 @@ import (
 )
 
 // fakeBdProjection is a scripted bd that models the tier and status rules the
-// parent-projection wait depends on: `bd show` and `bd list` see only the
+// parent-projection wait depends on: `bd show` and plain `bd list` see only the
 // issues tier, `bd query ephemeral=true` sees only wisps, and both omit closed
 // rows unless passed --all. Its `bd show` is the legacy one that misses wisps
 // (newer bd returns them directly; see
@@ -57,7 +57,11 @@ func (f *fakeBdProjection) run(_, _ string, args ...string) ([]byte, error) {
 	case len(args) > 0 && args[0] == "list":
 		for i := range args[:len(args)-1] {
 			if args[i] == "--parent" {
-				return encodeFakeBdRows(f.children(args[i+1], "", false, all)), nil
+				rows := f.children(args[i+1], "", false, all)
+				if containsArg(args, "--include-ephemeral") {
+					rows = append(rows, f.children(args[i+1], "", true, all)...)
+				}
+				return encodeFakeBdRows(rows), nil
 			}
 		}
 	}
