@@ -250,6 +250,14 @@ func (s *NativeDoltStore) markLibraryExtensionStore() {
 	s.libraryExtension = true
 }
 
+// noteRemoteLedger records the remote ledger a library-extension store reads,
+// keyed as libraryOpenRetryKey keys it, so its full scans share the process's
+// one-request cool-down for that ledger (native_list_remote_one_read.go). The
+// factory calls it before handing the store out, so it needs no lock.
+func (s *NativeDoltStore) noteRemoteLedger(key string) {
+	s.remoteLedgerKey = key
+}
+
 // libraryExtensionConditionalWritesReason is the capability veto a
 // library-extension (http, `bd connect`) store answers with. It is worded as
 // the bd-CLI lane's veto for the same scope (BdStore over an http scope), so

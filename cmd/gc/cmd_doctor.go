@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -527,6 +528,17 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(newCrossStoreGatesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newStorageRigsCheck(cfg, cityPath))
 			registerCityStoreCheck(newStorageSplitCheck(cfg, cityPath))
+			registerCityStoreCheck(newFullScanHeadroomCheck(cityPath, func(ctx context.Context) (beads.FullScanHeadroom, bool, error) {
+				store, err := storeFactory(cityPath)
+				if err != nil {
+					return beads.FullScanHeadroom{}, false, fmt.Errorf("opening the city bead store: %w", err)
+				}
+				// The factory hands out the store under cmd/gc's bead-policy
+				// layer, which beads.As does not see through: count the engine
+				// below it.
+				base, _, _ := unwrapBeadPolicyStore(store)
+				return beads.FullScanHeadroomOf(ctx, base)
+			}))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newHoldLabelRoutedToCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newPoolIdleRoutedWorkCheck(cfg, cityPath, storeFactory))

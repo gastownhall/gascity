@@ -201,14 +201,16 @@ var _ FullScanLister = (*NativeDoltStore)(nil)
 
 // ListFullScan is List for a full scan its caller names as one: on a
 // library-extension store a query that IsFullScan runs to
-// RemoteLedgerScanDeadline, with the read budget still bounding its retries.
-// Any other query, or any other store, reads exactly as List does.
+// RemoteLedgerScanDeadline, with the read budget still bounding its retries,
+// and in the default order is bounded so the http client sends it as one
+// request (native_list_remote_one_read.go). Any other query, or any other
+// store, reads exactly as List does.
 func (s *NativeDoltStore) ListFullScan(query ListQuery) ([]Bead, error) {
 	if !s.libraryExtension || !IsFullScan(query) {
 		return s.List(query)
 	}
 	budget := s.readRetryBudget()
-	return s.list(query, func(fn func(context.Context, beadslib.Storage) error) error {
+	return s.list(query, true, func(fn func(context.Context, beadslib.Storage) error) error {
 		return s.withReadRetryWindow(context.Background(), max(RemoteLedgerScanDeadline, budget), budget, fn)
 	})
 }
@@ -219,12 +221,12 @@ func (s *NativeDoltStore) ListFullScan(query ListQuery) ([]Bead, error) {
 // store the raw-open listing is bounded so the http client sends it as one
 // request (native_list_remote_one_read.go).
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
-	return s.list(query, s.withReadRetry)
+	return s.list(query, false, s.withReadRetry)
 }
 
 // list is List with the read's retry chain supplied: withReadRetry for List,
-// the full-scan deadline for ListFullScan.
-func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context, beadslib.Storage) error) error) ([]Bead, error) {
+// the full-scan deadline for ListFullScan, which also says so (fullScan).
+func (s *NativeDoltStore) list(query ListQuery, fullScan bool, retry func(func(context.Context, beadslib.Storage) error) error) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
@@ -233,7 +235,7 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 	if s.typePushdownOff.Load() {
 		pushable = nil
 	}
-	plan, oneRead := s.listPlan(query, pushable)
+	plan, oneRead := s.listPlan(query, pushable, fullScan)
 	s.noteUnkeyedPlan(query, plan)
 	var (
 		out   []Bead
@@ -302,11 +304,22 @@ func (s *NativeDoltStore) list(query ListQuery, retry func(func(context.Context,
 
 // listPlanRequest sends one plan request. A pushed type the backend refuses is
 // sent again without it; type pushdown latches off only when that retry is
-// answered. A retry that fails too returns both errors joined: errors.Is still
-// finds the refusal, and withReadRetry classifies the retry's own failure, so
-// a connection lost on the retry reconnects. Both sends are counted.
+// answered. A type retry that fails too returns both errors joined: errors.Is
+// still finds the refusal, and withReadRetry classifies the retry's own
+// failure, so a connection lost on the retry reconnects. The cache scan's
+// exclusion, refused, is sent again without it too, and latches off at once:
+// the refusal is the client's own, made before anything was sent, so the
+// resend's own error is the call's. Every send is counted, and only a send:
+// the refused exclusion never reached the backend.
 func (s *NativeDoltStore) listPlanRequest(ctx context.Context, reader issueops.Reader, req issueops.ListRequest, tally *nativeListTally) (issueops.IssuePage, error) {
 	page, err := reader.List(ctx, req)
+	if err != nil && len(req.ExcludeStatus) > 0 && nativeListFiltersRefused(err) {
+		// The cache scan's exclusion, refused before anything was sent
+		// (native_list_remote_active_scan.go): the scan as it was before it.
+		s.disableClosedExclusion(err)
+		req.ExcludeStatus = nil
+		page, err = reader.List(ctx, req)
+	}
 	tally.noteRequest(req, len(page.Items))
 	if err == nil || req.IssueType == "" || !nativeListTypeRefused(err) {
 		return page, err

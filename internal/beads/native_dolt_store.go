@@ -433,9 +433,27 @@ type NativeDoltStore struct {
 	// engine. See listIncludesCompleteDependencies.
 	servedRows bool
 
-	// remoteOneRead is the one-request raw-open listing's cool-down; see
-	// native_list_remote_one_read.go.
-	remoteOneRead nativeListRemoteOneReadState
+	// remoteOneRead is the one-request raw-open listing's cool-down, and
+	// remoteFullScanOneRead a full scan's on a store opened without a
+	// remoteLedgerKey; see native_list_remote_one_read.go.
+	remoteOneRead         nativeListRemoteOneReadState
+	remoteFullScanOneRead nativeListRemoteOneReadState
+	// remoteActiveScanOneRead is the cache's full scan's, on a store opened
+	// without a remoteLedgerKey; see native_list_remote_active_scan.go.
+	remoteActiveScanOneRead nativeListRemoteOneReadState
+	// closedExclusionOff latches when the backend refused the cache scan's
+	// exclude_status (it does not serve issues.list.filters); the scan then
+	// reads the whole ledger for the store's lifetime.
+	closedExclusionOff atomic.Bool
+	// remoteLedgerKey names the remote ledger a library-extension store reads
+	// (libraryOpenRetryKey: the server URL and project its scope names). Its
+	// full scans share the process's one-request cool-down for that ledger
+	// with every other store of it. The factory sets it before the store is
+	// handed out (noteRemoteLedger); empty keeps the store's own.
+	remoteLedgerKey string
+	// fullScanOneReadLimitOverride, when positive, replaces
+	// nativeListRemoteFullScanOneReadLimit. Tests set it directly.
+	fullScanOneReadLimitOverride int
 
 	// poolStale marks a handle whose pooled connections point at a proxy
 	// generation that has already been replaced, so the next read must reconnect
