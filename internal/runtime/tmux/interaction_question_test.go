@@ -1293,6 +1293,103 @@ func TestNudgeSessionStillDismissesSessionLimitChooserAndDelivers(t *testing.T) 
 	}
 }
 
+// limitOptionsPane is a live 2.1.357 capture (80x24): the chooser that opens
+// by itself when a message hits the weekly limit.
+const limitOptionsPane = `❯ hello
+  ⎿  You've hit your weekly limit · resets Jan 2, 2027, 7:14am
+     (America/Los_Angeles)
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at Jan 2, 2027, 7:14am
+
+  enter to confirm · esc to cancel`
+
+// The usage-limit chooser of 2.1.357 is dismissed the same way, and the
+// message that met it is delivered. Unrecognized, it dropped the text and took
+// the Enter, and the message was lost.
+func TestNudgeSessionDismissesUsageLimitChooserAndDelivers(t *testing.T) {
+	pane := &dismissableDialogPane{fakeClaudePane: newFakeClaudePane(""), dialog: limitOptionsPane, dismissKeys: []string{"Enter"}}
+	tm := NewTmux()
+	tm.exec = pane
+	if err := tm.NudgeSession(pane.sessionName, "run the tests"); err != nil {
+		t.Fatalf("NudgeSession = %v; the chooser is dismissed, not refused", err)
+	}
+	if !slices.Equal(pane.received, []string{"Enter"}) {
+		t.Fatalf("the chooser received %q, want Enter", pane.received)
+	}
+	if submitted, _ := pane.state(); !slices.Equal(submitted, []string{"run the tests"}) {
+		t.Fatalf("submitted %q, want the message", submitted)
+	}
+}
+
+// A dialog that offers "enter to confirm" and that gc does not dismiss itself
+// gets no message: its Enter would confirm the highlighted option.
+func TestNudgeNowRefusesConfirmDialogsGCDoesNotDismiss(t *testing.T) {
+	for name, shown := range map[string]string{
+		"spend-limit modal": "What do you want to do?\nUsage credit balance: $573.37\n❯ Adjust monthly spend limit: $1503.19\n  Wait for limit to reset\nenter to confirm · esc to cancel",
+		"unknown dialog":    "────────────────────\n  Pick one\n\n  ❯ 1. Alpha\n    2. Beta\n\n  enter to confirm · esc to cancel",
+		// 2.1.357, captured: the highlighted option leaves plan mode.
+		"plan approval": planExitPane,
+		// A narrow pane wraps the footer, here and in the resume dialog,
+		// whose dismisser then does not see it.
+		"wrapped footer":        "  Pick one\n\n  ❯ 1. Alpha\n    2. Beta\n\n  enter to confirm ·\n  esc to cancel",
+		"wrapped resume footer": "Resume previous conversation?\n❯ Resume from summary\n  Resume full session as-is\n  enter to\n  confirm · esc to cancel",
+		// The chooser dismisser answers only with "Stop and wait" highlighted.
+		"usage-limit chooser, focus moved": strings.Replace(strings.Replace(limitOptionsPane, "❯ 1.", "  1.", 1), "  2.", "❯ 2.", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			pane := newFakeClaudePane("")
+			pane.prompt = shown
+			pane.promptOnCapture = 1
+			if err := nudgeNowText(t, pane, "run the tests"); !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Errorf("NudgeNow = %v, want runtime.ErrPendingInteraction", err)
+			}
+			if len(pane.promptKeys) != 0 {
+				t.Errorf("the dialog received %q, want nothing", pane.promptKeys)
+			}
+			// gc offers no way to answer it, so none is reported as pending.
+			tm, _ := questionTmux(shown)
+			if got, err := (&Provider{tm: tm}).Pending("auq"); err != nil || got != nil {
+				t.Errorf("Pending = %+v, %v, want nothing", got, err)
+			}
+		})
+	}
+}
+
+// planExitPane is a live 2.1.357 capture (80x24) of the plan approval Claude
+// Code shows for a plan it cannot read.
+const planExitPane = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Exit plan mode?
+
+   Claude wants to exit plan mode
+
+   ❯ 1. Yes, and switch to default (ask each time) for this session
+     2. No
+
+   enter to confirm · esc to cancel`
+
+// An answered or quoted confirm dialog above an idle composer holds nothing
+// back: the footer is not the last thing on screen.
+func TestNudgeNowDeliversUnderAStaleConfirmFooter(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.prompt = planExitPane + "\n\n────────────────────\n❯ \n────────────────────\n  ? for shortcuts"
+	pane.promptOnCapture = 1
+	err := nudgeNowText(t, pane, "run the tests")
+	if errors.Is(err, runtime.ErrPendingInteraction) {
+		t.Fatalf("NudgeNow = %v, want the stale dialog ignored", err)
+	}
+}
+
 // questionAnswerExecutor serves before to every capture until a typed key
 // (send-keys -l), and after from then on: the page the key moved the dialog
 // to, or the same page for a key that changed nothing. With afterErr set,

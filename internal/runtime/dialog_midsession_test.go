@@ -13,6 +13,34 @@ const (
   Resume full session as-is
 Enter to confirm · Esc to cancel`
 
+	// claudeResumeDialogLowerPane is the same dialog with the footer Claude
+	// Code draws from 2.1.355 on.
+	claudeResumeDialogLowerPane = `Resume previous conversation?
+❯ Resume from summary
+  Resume full session as-is
+enter to confirm · esc to cancel`
+
+	// claudeLimitOptionsPane is a live 2.1.357 capture (80x24): the chooser
+	// that opens by itself when a message hits the weekly limit.
+	claudeLimitOptionsPane = `❯ hello
+  ⎿  You've hit your weekly limit · resets Jan 2, 2027, 7:14am
+     (America/Los_Angeles)
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at Jan 2, 2027, 7:14am
+
+  enter to confirm · esc to cancel`
+
 	claudeSessionFeedbackPane = `How is Claude doing this session?
 ❯ 1: Bad    2: Fine    3: Great
   0: Dismiss`
@@ -46,6 +74,24 @@ func TestDismissMidSessionDialogsSendsExpectedKeys(t *testing.T) {
 			pane:          claudeResumeDialogPane,
 			wantKeys:      []string{"Enter"},
 			wantDismissed: true,
+		},
+		{
+			name:          "resume dialog with the 2.1.355 footer",
+			pane:          claudeResumeDialogLowerPane,
+			wantKeys:      []string{"Enter"},
+			wantDismissed: true,
+		},
+		{
+			name:          "2.1.357 usage-limit chooser stops and waits",
+			pane:          claudeLimitOptionsPane,
+			wantKeys:      []string{"Enter"},
+			wantDismissed: true,
+		},
+		{
+			name:          "stale 2.1.357 usage-limit chooser above idle prompt",
+			pane:          claudeLimitOptionsPane + "\n❯ ",
+			wantKeys:      nil,
+			wantDismissed: false,
 		},
 		{
 			name:          "feedback dialog skipped",

@@ -1065,6 +1065,31 @@ func TestDoStartSessionReturnsNudgeDeliveryError(t *testing.T) {
 		callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
 	})
 
+	// A dialog on screen holds the nudge back: nothing was typed. The session
+	// stays, and the nudge is handed back for the start's caller to queue.
+	t.Run("nudge held back by a dialog is not fatal and is handed back", func(t *testing.T) {
+		ops := &fakeStartOps{
+			hasSessionResult: true,
+			sendKeysErr:      fmt.Errorf("%w: session %q is showing a dialog", runtime.ErrPendingInteraction, "test"),
+		}
+		tm := NewTmux()
+
+		cfg := runtime.Config{
+			Command: "claude",
+			Nudge:   "startup prompt",
+		}
+
+		if err := doStartSession(context.Background(), decidedStartOps{fakeStartOps: ops, tm: tm}, "test", cfg, DefaultConfig().SetupTimeout); err != nil {
+			t.Fatalf("doStartSession = %v, want nil for a startup nudge a dialog held back", err)
+		}
+
+		callsByMethod(t, ops, "sendKeys", 1)
+		callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
+		if got, ok := (&Provider{tm: tm}).TakeStartupNudgeHandback("test"); !ok || got.Text != cfg.Nudge {
+			t.Fatalf("TakeStartupNudgeHandback = %+v, %v, want the startup nudge", got, ok)
+		}
+	})
+
 	// An auth-dead pane cannot recover in-process: unlike an unconfirmed
 	// submit, this must fail the start rather than warn, so the session never
 	// comes up reported active on an account that cannot answer. It is not

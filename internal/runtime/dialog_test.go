@@ -222,6 +222,33 @@ func TestAcceptStartupDialogsSelectsClaudeResumeAsIs(t *testing.T) {
 	}
 }
 
+// The footer Claude Code draws from 2.1.355 on is in lower case.
+func TestAcceptStartupDialogsSelectsClaudeResumeWithLowerCaseFooter(t *testing.T) {
+	withZeroDialogTimings(t)
+	dialogPollTimeout = time.Second
+
+	var sent []string
+	err := AcceptStartupDialogs(
+		context.Background(),
+		func(_ int) (string, error) {
+			if len(sent) == 0 {
+				return "❯ 1. Resume from summary (recommended)\n  2. Resume full session as-is\n\nenter to confirm · esc to cancel", nil
+			}
+			return "❯ ", nil
+		},
+		func(keys ...string) error {
+			sent = append(sent, keys...)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("AcceptStartupDialogs() error = %v", err)
+	}
+	if !reflect.DeepEqual(sent, []string{"Down", "Enter"}) {
+		t.Fatalf("sent keys = %v, want [Down Enter]", sent)
+	}
+}
+
 func TestAcceptStartupDialogsFromStreamSelectsClaudeResumeAsIs(t *testing.T) {
 	withZeroDialogTimings(t)
 
