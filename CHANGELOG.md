@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **After upgrading, make sure the supervisor's `PATH` finds the new gc
+  first.** If an older gc binary comes earlier on the supervisor's `PATH` (for
+  example a `~/.local/bin/gc` symlink; the supervisor service puts
+  `~/.local/bin` and `~/bin` ahead of your shell's `PATH`), the orders this
+  release runs call that older binary. They then fail with errors such as
+  `unknown flag: --check-budget`, and split-city `gc bd` commands are refused.
+  Point the symlink at the new gc, or remove it. Sessions that kept running
+  across the upgrade keep the `GC_BIN` and `BD_BIN` they started with until
+  they respawn.
+
+- **`dolt-remotes-patrol` now fails on proxied scopes whose remote had already
+  diverged.** `gc dolt sync`, which the `dolt-remotes-patrol` order runs, now
+  checks bd-owned proxied scopes instead of skipping them. Earlier builds
+  printed "nothing to do" for those scopes and reported success while their
+  remotes went stale. A database whose remote had already diverged now fails
+  the patrol with `diverged (N ahead / M behind) — manual reconcile`, on each
+  run until it is reconciled. This is existing divergence that is now visible,
+  not a regression. Decide which side to keep and reconcile it by hand; gc
+  never pushes a diverged database without `--force`.
+
 - **A config that writes both the unrestricted mode and a restriction no longer
   loads, and a restriction written alone replaces the unrestricted default.**
   This covers the claude, codex, gemini, grok and antigravity harnesses
