@@ -391,6 +391,9 @@ func (s *NativeDoltStore) Ready(queries ...ReadyQuery) ([]Bead, error) {
 // readyPage reads one ready page with req and applies everything gc layers over
 // the role's own readiness: the tier and excluded-bead filter, and the
 // work-outcome veto. hasMore is the role's verdict that req's limit cut the page.
+// Each row it returns carries the edges the veto read for it, every type, and
+// vouches for them (withReadEdges): on a served store, whose ready rows carry
+// none, those edges are the only ones a row of this read has.
 //
 // Work-outcome filtering must see the whole candidate page before any limit of
 // the caller's is applied: a candidate near the front can be vetoed, and
@@ -607,6 +610,11 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 			edges[anchor.ID] = anchor.Edges
 		}
 	}
+	// The read names no type, so each answered anchor's edges are its whole
+	// stored set, and every candidate leaves this filter carrying them
+	// (withReadEdges). A caller that judges the rows' edges again, such as the
+	// cross-store gate, then reads none of them a second time.
+	candidates = withReadEdges(candidates, edges)
 	// A ':'-holding target whose bd prefix is not its dependent's
 	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
 	// such as "discovered-from:<id>" stored as a blocks target) is one bd
@@ -678,6 +686,30 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 		}
 	}
 	return result, nil
+}
+
+// withReadEdges returns a copy of candidates in which every row whose anchor
+// edges holds carries those edges as Dependencies and vouches for them
+// (Bead.DependenciesComplete). edges holds only anchors the read answered, and
+// a request that names no type answers each with its whole stored set. A row
+// whose own edges are already that set keeps its slice and its order. A row the
+// read reported missing was removed between the ready read and the edge read,
+// and keeps what it carried, unvouched.
+func withReadEdges(candidates []Bead, edges map[string][]*beadslib.Dependency) []Bead {
+	out := make([]Bead, len(candidates))
+	copy(out, candidates)
+	for i := range out {
+		read, ok := edges[out[i].ID]
+		if !ok {
+			continue
+		}
+		deps := anchorDeps(out[i].ID, issueops.AnchorEdges{ID: out[i].ID, Edges: read})
+		if !depSetEqual(out[i].Dependencies, deps) {
+			out[i].Dependencies = deps
+		}
+		out[i].DependenciesComplete = true
+	}
+	return out
 }
 
 // filterReadyByWorkOutcomeListBlockers is filterReadyByWorkOutcome's

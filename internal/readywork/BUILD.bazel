@@ -31,6 +31,7 @@ go_test(
         "pushdown_probe_test.go",
         "pushdown_test.go",
         "query_test.go",
+        "served_store_edge_reuse_test.go",
         "served_store_test.go",
         "testenv_import_test.go",
         "unsupported_leg_http_test.go",
