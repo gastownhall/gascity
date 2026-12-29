@@ -456,6 +456,12 @@ func TestCorePackClaimTextTreatsFailedClaimAsHeld(t *testing.T) {
 		if !strings.Contains(flat, "do not work") {
 			t.Errorf("%s must tell the agent not to work a bead whose claim failed", name)
 		}
+		// gc says a claim "may still have landed" when the server lost its
+		// answer and the read-back failed too; re-running the claim, which is
+		// idempotent for the holder, settles it.
+		if !strings.Contains(flat, "may still have landed") || !strings.Contains(flat, "once more") || !strings.Contains(flat, "fails again") {
+			t.Errorf("%s must tell the agent to run a claim gc says may still have landed once more, and what a second failure means", name)
+		}
 		// mol-do-work claims the specific convoy child it derived, so only
 		// the routed-pickup texts must point at the one-step claim.
 		if name != doWorkName && !strings.Contains(flat, "gc hook --claim") {

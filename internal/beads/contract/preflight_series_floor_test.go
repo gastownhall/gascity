@@ -16,17 +16,20 @@ import (
 // a series, one-way, by the linked library; and a pinned bd of an older series
 // than the library's would then refuse the store the library migrated. Either
 // way the opt-in is inert and a behind schema FAILs, leaving the series
-// migration to the operator's own `bd migrate schema`.
+// migration to the operator's own `bd migrate schema`. A city that has not
+// opted in is offered the opt-in only where it could apply (wantOptInOffer):
+// never for a database the series rules refuse.
 func TestCheckSchemaCompatOptInNeverCrossesASeries(t *testing.T) {
 	tests := []struct {
-		name        string
-		main        int
-		floor       int
-		series      string
-		bdVersion   string
-		allowBehind bool
-		want        PreflightCheckState
-		wantSummary string
+		name           string
+		main           int
+		floor          int
+		series         string
+		bdVersion      string
+		allowBehind    bool
+		want           PreflightCheckState
+		wantSummary    string
+		wantOptInOffer bool
 	}{
 		{name: "behind within series + opt-in -> PASS", main: 65, floor: 64, series: "1.3", bdVersion: "1.3.4", allowBehind: true, want: PreflightCheckPass},
 		{name: "behind within series, bd version unknown + opt-in -> PASS", main: 65, floor: 64, series: "1.3", bdVersion: "", allowBehind: true, want: PreflightCheckPass},
@@ -37,7 +40,11 @@ func TestCheckSchemaCompatOptInNeverCrossesASeries(t *testing.T) {
 		{name: "older bd series (v-prefixed) + opt-in -> FAIL", main: 65, floor: 64, series: "1.3", bdVersion: "v1.2.2", allowBehind: true, want: PreflightCheckFail, wantSummary: "older beads series"},
 		{name: "unset floor fails closed + opt-in -> FAIL", main: 65, floor: 0, series: "1.3", bdVersion: "1.3.4", allowBehind: true, want: PreflightCheckFail, wantSummary: "below the linked beads series' floor 66"},
 		{name: "at ceiling, older bd series -> PASS (nothing to migrate)", main: 66, floor: 64, series: "1.3", bdVersion: "1.2.2", allowBehind: true, want: PreflightCheckPass},
-		{name: "behind across series without opt-in -> FAIL as before", main: 63, floor: 64, series: "1.3", bdVersion: "1.3.4", allowBehind: false, want: PreflightCheckFail, wantSummary: "needs an explicit opt-in"},
+		{name: "behind within series without opt-in -> FAIL offering the opt-in", main: 65, floor: 64, series: "1.3", bdVersion: "1.3.4", allowBehind: false, want: PreflightCheckFail, wantSummary: "needs an explicit opt-in", wantOptInOffer: true},
+		{name: "behind within series, bd version unknown, without opt-in -> FAIL offering the opt-in", main: 65, floor: 64, series: "1.3", bdVersion: "", allowBehind: false, want: PreflightCheckFail, wantSummary: "needs an explicit opt-in", wantOptInOffer: true},
+		{name: "behind across series without opt-in -> FAIL, never offering the opt-in", main: 63, floor: 64, series: "1.3", bdVersion: "1.3.4", allowBehind: false, want: PreflightCheckFail, wantSummary: "below the linked beads series' floor 64"},
+		{name: "older bd series without opt-in -> FAIL, never offering the opt-in", main: 65, floor: 64, series: "1.3", bdVersion: "1.2.2", allowBehind: false, want: PreflightCheckFail, wantSummary: "bd 1.2.2 is of an older beads series than the linked library's 1.3"},
+		{name: "unset floor fails closed without opt-in -> FAIL, never offering the opt-in", main: 65, floor: 0, series: "1.3", bdVersion: "1.3.4", allowBehind: false, want: PreflightCheckFail, wantSummary: "below the linked beads series' floor 66"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -57,10 +64,73 @@ func TestCheckSchemaCompatOptInNeverCrossesASeries(t *testing.T) {
 			if tt.wantSummary != "" && !strings.Contains(got.Summary, tt.wantSummary) {
 				t.Fatalf("summary = %q, want it to contain %q", got.Summary, tt.wantSummary)
 			}
-			if tt.allowBehind && got.State == PreflightCheckFail && !strings.Contains(got.Summary, "`bd migrate schema`") {
-				t.Errorf("summary = %q, want a refused opt-in to name the operator's `bd migrate schema`", got.Summary)
+			if got.State != PreflightCheckFail {
+				return
+			}
+			for _, remedy := range []string{"`bd migrate schema`", "`gc doctor --check bd-schema`"} {
+				if !strings.Contains(got.Summary, remedy) {
+					t.Errorf("summary = %q, want a behind verdict to name %s", got.Summary, remedy)
+				}
+			}
+			if offered := strings.Contains(got.Summary, "allow_schema_behind_migrate = true"); offered != tt.wantOptInOffer {
+				t.Errorf("summary offers the opt-in = %v, want %v: %q", offered, tt.wantOptInOffer, got.Summary)
 			}
 		})
+	}
+}
+
+// TestPreflightNeverOffersTheOptInToABdOneFourCityAfterTheOneFiveLink is the
+// shape every city still on bd 1.4 meets once gc links beads 1.5: its
+// databases are at the 1.4 schema (v74/31), below the 1.5 series' floor
+// (v75), and its pinned bd is of the 1.4 series. The native store stays off
+// (BdStore serves the scope), and the reason gc records must not tell the
+// operator to set beads.allow_schema_behind_migrate, which never migrates
+// across a series: it says why the opt-in does not apply and names bd's
+// consent step.
+func TestPreflightNeverOffersTheOptInToABdOneFourCityAfterTheOneFiveLink(t *testing.T) {
+	scope := "/city/rigs/legacy"
+	fs := fsys.NewFake()
+	fs.Dirs[filepath.Join(scope, ".beads")] = true
+	fs.Files[filepath.Join(scope, ".beads", "metadata.json")] = []byte(`{
+		"backend": "dolt",
+		"dolt_mode": "server",
+		"dolt_database": "legacy",
+		"project_id": "gc-local"
+	}`)
+	checker := PreflightChecker{
+		FS:                         fs,
+		Provider:                   "bd",
+		BeadsLibraryVersion:        "1.5.0-rc.1",
+		SchemaLatestVersion:        75,
+		SchemaLatestIgnoredVersion: 32,
+		SchemaSeriesFloor:          75,
+		SchemaSeries:               "1.5",
+		BDContext: func(string) (PreflightBDContext, error) {
+			return PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.4.2"}, nil
+		},
+		DatabaseProjectID: func(string) (string, bool, error) {
+			return "gc-local", true, nil
+		},
+		DatabaseSchemaCursors: func(string) (PreflightSchemaCursors, bool, error) {
+			return PreflightSchemaCursors{Main: 74, Ignored: 31, IgnoredChecked: true}, true, nil
+		},
+	}
+
+	result, err := checker.Check(scope)
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictBlocked, false)
+	assertCheckState(t, result, PreflightCheckVersionCompat, PreflightCheckFail)
+	for _, want := range []string{"below the linked beads series' floor 75", "never migrates a database across a beads series", "`bd migrate schema`", "`gc doctor --check bd-schema`"} {
+		if !strings.Contains(result.FallbackReason, want) {
+			t.Errorf("FallbackReason = %q, want it to contain %q", result.FallbackReason, want)
+		}
+	}
+	for _, offer := range []string{"allow_schema_behind_migrate = true", "GC_BEADS_ALLOW_SCHEMA_BEHIND_MIGRATE=1", "needs an explicit opt-in"} {
+		if strings.Contains(result.FallbackReason, offer) {
+			t.Errorf("FallbackReason = %q offers the opt-in (%q), which never migrates across a series", result.FallbackReason, offer)
+		}
 	}
 }
 

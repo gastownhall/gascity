@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,54 +226,84 @@ func TestLibraryExtensionNarrowedReadsKeepTheReadBudget(t *testing.T) {
 // deadline is for a read that keeps making progress, not for retrying one
 // that keeps failing. A remote store whose every listing fails transiently
 // is given up on once the read budget — the retry window — has passed, as
-// before, not retried until the whole-ledger deadline.
+// before, not retried until the whole-ledger deadline. It holds for the walk
+// (the kill switch off) and for the census's one bounded request, whose dial
+// failure is the one failure gc's read retry re-sends
+// (native_list_remote_one_read.go); any other failure of that request is not
+// re-sent at all (TestFullScanOneReadFailureIsNotResent).
 func TestLibraryExtensionWholeLedgerReadStillGivesUpOnAFailingStore(t *testing.T) {
-	var attempts atomic.Int32
-	failing := &nativeDoltStorageSpy{
-		searchIssues: func(context.Context, string, beadslib.IssueFilter) ([]*beadslib.Issue, error) {
-			attempts.Add(1)
-			return nil, errors.New("dial tcp 10.0.0.7:443: connect: connection refused")
-		},
-	}
-	store := newNativeDoltStoreForTest(failing)
-	store.markLibraryExtensionStore()
-	store.readRetryBudgetOverride = 50 * time.Millisecond
-	store.reopen = func(context.Context) (beadslib.Storage, error) { return failing, nil }
+	refused := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 7), Port: 443}, Err: errors.New("connect: connection refused")}
+	for _, tc := range []struct {
+		name    string
+		oneRead string
+		failure error
+		limit   int // the limit every send must carry
+	}{
+		{name: "the walk", oneRead: "off", failure: errors.New("dial tcp 10.0.0.7:443: connect: connection refused"), limit: 0},
+		{name: "the one bounded request", failure: fmt.Errorf("listIssues: %w", refused), limit: nativeListRemoteFullScanOneReadLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(RemoteListOneReadEnv, tc.oneRead)
+			var attempts atomic.Int32
+			var mu sync.Mutex
+			var limits []int
+			failing := closableReaderSpy{&nativeDoltReaderSpy{
+				list: func(_ context.Context, req issueops.ListRequest) (issueops.IssuePage, error) {
+					attempts.Add(1)
+					mu.Lock()
+					limits = append(limits, *req.Limit)
+					mu.Unlock()
+					return issueops.IssuePage{}, tc.failure
+				},
+			}}
+			store := newNativeDoltStoreForTest(failing)
+			store.markLibraryExtensionStore()
+			store.readRetryBudgetOverride = 50 * time.Millisecond
+			store.reopen = func(context.Context) (beadslib.Storage, error) { return failing, nil }
 
-	// The bound below is the assertion itself (the census is given up on
-	// soon after the read budget, not at the whole-ledger deadline), so the
-	// listing runs beside it rather than taking the whole package down with
-	// a timeout when the retry window is missing.
-	started := time.Now()
-	done := make(chan error, 1)
-	go func() {
-		_, err := ListFullScan(store, remoteScanCensusQuery)
-		done <- err
-	}()
-	var err error
-	select {
-	case err = <-done:
-	case <-time.After(3 * testutil.GoroutineRaceTimeout):
-		t.Fatalf("a census of a store whose every listing fails was still retrying after %s (%d attempts): the retry window does not bound it", 3*testutil.GoroutineRaceTimeout, attempts.Load())
-	}
-	elapsed := time.Since(started)
-	if err == nil {
-		t.Fatal("a census of a store whose every listing fails succeeded")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("census of a failing store = %v, want the read budget's exhaustion", err)
-	}
-	if !isNativeDoltTransientReadError(err) {
-		t.Fatalf("census of a failing store = %v, want the last transient cause kept", err)
-	}
-	// One retry fits the 50ms window before the 200ms backoff; the next
-	// failure lands past it. A deadline-only loop would keep retrying, every
-	// 200ms, until RemoteLedgerScanDeadline.
-	if n := attempts.Load(); n < 2 || n > 3 {
-		t.Fatalf("the failing census was attempted %d times, want a retry or two inside the read budget's window", n)
-	}
-	if elapsed > 3*testutil.GoroutineRaceTimeout {
-		t.Fatalf("the failing census took %s, want it given up on shortly after the read budget", elapsed)
+			// The bound below is the assertion itself (the census is given up on
+			// soon after the read budget, not at the whole-ledger deadline), so the
+			// listing runs beside it rather than taking the whole package down with
+			// a timeout when the retry window is missing.
+			started := time.Now()
+			done := make(chan error, 1)
+			go func() {
+				_, err := ListFullScan(store, remoteScanCensusQuery)
+				done <- err
+			}()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(3 * testutil.GoroutineRaceTimeout):
+				t.Fatalf("a census of a store whose every listing fails was still retrying after %s (%d attempts): the retry window does not bound it", 3*testutil.GoroutineRaceTimeout, attempts.Load())
+			}
+			elapsed := time.Since(started)
+			if err == nil {
+				t.Fatal("a census of a store whose every listing fails succeeded")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("census of a failing store = %v, want the read budget's exhaustion", err)
+			}
+			if !isNativeDoltTransientReadError(err) {
+				t.Fatalf("census of a failing store = %v, want the last transient cause kept", err)
+			}
+			// One retry fits the 50ms window before the 200ms backoff; the next
+			// failure lands past it. A deadline-only loop would keep retrying, every
+			// 200ms, until RemoteLedgerScanDeadline.
+			if n := attempts.Load(); n < 2 || n > 3 {
+				t.Fatalf("the failing census was attempted %d times, want a retry or two inside the read budget's window", n)
+			}
+			if elapsed > 3*testutil.GoroutineRaceTimeout {
+				t.Fatalf("the failing census took %s, want it given up on shortly after the read budget", elapsed)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, limit := range limits {
+				if limit != tc.limit {
+					t.Fatalf("sent limits %v, want every send at %d: a retry inside the call changed its plan", limits, tc.limit)
+				}
+			}
+		})
 	}
 }
 

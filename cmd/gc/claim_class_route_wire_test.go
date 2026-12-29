@@ -123,8 +123,8 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, wisp, map[string]string{"gc.routed_to": "bd.dog"})
 
-	claimCmd := "update " + wisp + " --claim --json"
-	showCmd := "show --json " + wisp
+	claimCmd := "update --claim --json -- " + wisp
+	showCmd := "show --json -- " + wisp
 	wispQueryCmd := "query --json ephemeral=true AND id=" + wisp + " --all --limit 1"
 	// The remote store's 404 on the claim, and bd show's miss: stderr naming the
 	// bead, the not-found envelope on stdout.
@@ -186,8 +186,8 @@ func TestClassRoutedClaimKeepsAWorkLegStatusRefusalAsALostClaim(t *testing.T) {
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, id, map[string]string{"gc.routed_to": "worker"})
 
-	claimCmd := "update " + id + " --claim --json"
-	showCmd := "show --json " + id
+	claimCmd := "update --claim --json -- " + id
+	showCmd := "show --json -- " + id
 	replies := map[string]struct{ out, err string }{
 		claimCmd: {err: "exit status 1: Error updating " + id + ": issue not claimable: status closed\n" +
 			`{"error":"1 of 1 issues failed to update","failed":[{"id":"` + id + `","error":"updating issue: issue not claimable: status closed"}],"schema_version":1}`},

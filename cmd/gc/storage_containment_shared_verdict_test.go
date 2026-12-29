@@ -66,6 +66,10 @@ func countWorkStoreCensuses(t *testing.T, source beads.Store, hold <-chan struct
 func trustSharedVerdictBuild(t *testing.T) {
 	t.Helper()
 	setGCBuildIdentity(t, "dev", "c91f5744a2", "(devel)")
+	// Every test starts as a fresh process that has not yet waited out a
+	// lock wait.
+	containmentVerdictWaitSpent.Store(false)
+	t.Cleanup(func() { containmentVerdictWaitSpent.Store(false) })
 	if !classifierBuildIdentityTrusted() {
 		t.Fatal("fixture: the build identity is not trusted, so no verdict could be shared")
 	}
@@ -125,9 +129,9 @@ func concurrentOneShotChecks(t *testing.T, cityPath string, cfg *config.City, so
 
 	reached := make(chan struct{}, checks)
 	prevLock := acquireContainmentVerdictLock
-	acquireContainmentVerdictLock = func(target infraBindingTarget, wait time.Duration) (func(), containmentVerdictLockOutcome) {
+	acquireContainmentVerdictLock = func(target infraBindingTarget, wait time.Duration, answered func() bool) (func(), containmentVerdictLockOutcome) {
 		reached <- struct{}{}
-		return prevLock(target, wait)
+		return prevLock(target, wait, answered)
 	}
 	t.Cleanup(func() { acquireContainmentVerdictLock = prevLock })
 
@@ -490,7 +494,7 @@ func TestSharedVerdictFailuresNeverFailTheCommand(t *testing.T) {
 		// the refusal is never memoized.
 		cityPath, cfg, source, target := sharedVerdictCity(t)
 		censuses := countWorkStoreCensuses(t, source, nil)
-		held, outcome := lockContainmentVerdict(target, time.Second)
+		held, outcome := lockContainmentVerdict(target, time.Second, nil)
 		if outcome != containmentVerdictLocked {
 			t.Fatal("fixture: could not take the verdict lock")
 		}

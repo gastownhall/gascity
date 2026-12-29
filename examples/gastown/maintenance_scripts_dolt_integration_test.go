@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -85,7 +86,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if !strings.Contains(string(bdData), " issue-close --reason stale inactive workflow root auto-closed by reaper") {
+	if !loggedCloseWithReason(string(bdData), "issue-close", "stale inactive workflow root auto-closed by reaper") {
 		t.Fatalf("reaper did not close city workflow issue root through bd close:\n%s", bdData)
 	}
 
@@ -547,11 +548,11 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v\nescalations:\n%s", err, escalateData)
 	}
-	if !strings.Contains(string(bdData), "close ord-stale --reason stale:auto-closed by reaper") {
+	if !loggedCloseWithReason(string(bdData), "ord-stale", "stale:auto-closed by reaper") {
 		t.Fatalf("reaper did not close the ordinary stale issue:\nbd calls:\n%s\nescalations:\n%s", bdData, escalateData)
 	}
 	for id := range durableLabels {
-		if strings.Contains(string(bdData), "close "+id+" ") {
+		if slices.Contains(loggedCloseIDs(string(bdData)), id) {
 			t.Fatalf("reaper closed durable extmsg record %s:\n%s", id, bdData)
 		}
 	}
@@ -648,4 +649,15 @@ func queryDoltServerUTCOffsetHours(t *testing.T, doltPath string, port int, db s
 		t.Fatalf("parse UTC offset %q: %v", lines[1], err)
 	}
 	return off
+}
+
+// loggedCloseWithReason reports whether a bd close call in the log passed
+// --reason reason (among the flags before --) with id among its operands.
+func loggedCloseWithReason(log, id, reason string) bool {
+	for _, call := range loggedVerbCalls(log, "close") {
+		if strings.Contains(" "+call.flags+" ", " --reason "+reason+" ") && slices.Contains(call.ids, id) {
+			return true
+		}
+	}
+	return false
 }

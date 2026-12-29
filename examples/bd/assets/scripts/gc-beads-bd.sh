@@ -93,6 +93,17 @@ set -e
 # verb is its own consent, given only for a database this init bootstraps.
 unset BD_ALLOW_MIGRATE BD_ALLOW_REMOTE_MIGRATE
 
+# Nor a bd remote selector (beads 1.5): BD_REMOTE names a saved remote that bd
+# follows for a call whose environment names no workspace (BEADS_DIR, BEADS_DB
+# or BD_DB). This script names the scope in BEADS_DIR for its store work, which
+# bd ranks ahead of BD_REMOTE; the unset keeps every other call off an
+# operator's exported remote too.
+unset BD_REMOTE
+# And bd's personal-remote opt-out (beads 1.5): with it set, bd neither selects
+# a personal remote nor sends the user's saved login for the store's URL, so
+# every bd call here authenticates through the credential ladder gc projects.
+export BD_NO_PERSONAL_REMOTES=1
+
 # --- Configuration ---
 
 # DOLT_PORT is set after derived paths are resolved (see allocate_port below).
@@ -4491,6 +4502,16 @@ dump_bd_init_forensics() {
     fi
 }
 
+# Every bd init this script runs carries BD_NO_REMOTE_ADOPT=1. No other bd
+# command needs it: bd dolt push and bd sync read it too, and this script runs
+# neither, so a shell that keeps a prefix assignment after the function
+# returns (macOS /bin/sh, bash 3.2) and hands it to later bd commands of the
+# same op changes nothing. Given no remote, bd 1.5
+# derives one from git origin and refuses a non-interactive init whose origin
+# already has Dolt history (gastownhall/beads#8353); a rig is often a clone of
+# a project that has some. gc's stores never adopt a remote: gc picks their
+# prefix and database and seeds their identity. It is the variable, not
+# --no-adopt, because bd 1.4.x init has no such flag and ignores the variable.
 run_bd_init_pinned() {
     local dir="$1"
     local prefix="$2"
@@ -4501,7 +4522,7 @@ run_bd_init_pinned() {
     if [ "$force_init" = "true" ]; then
         set -- "$@" --force
     fi
-    run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+    BD_NO_REMOTE_ADOPT=1 run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || {
             dump_bd_init_forensics "$dolt_database"
             die "bd init failed for $dir"
@@ -4534,7 +4555,7 @@ run_bd_init_pinned_over_verified_empty() {
     if [ -f "$metadata_path" ]; then
         mv -f "$metadata_path" "$stub_aside" || die "could not set aside metadata stub for $dir before a plain bd init over a verified-empty store"
     fi
-    if ! run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+    if ! BD_NO_REMOTE_ADOPT=1 run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&-; then
         if [ -f "$stub_aside" ]; then
             mv -f "$stub_aside" "$metadata_path" || die "bd init failed for $dir, and could not restore the metadata stub set aside at $stub_aside; restore it manually before retrying"
@@ -4565,6 +4586,8 @@ run_bd_init_proxied() {
         cd "$dir" || exit 1
         export BEADS_DIR="$dir/.beads"
         export BEADS_DOLT_PROXIED_SERVER=1
+        # This subshell runs only bd init (see run_bd_init_pinned).
+        export BD_NO_REMOTE_ADOPT=1
         pin_proxied_shared_server_off
         unset BEADS_DOLT_AUTO_START
         unset GC_DOLT GC_DOLT_HOST GC_DOLT_PORT GC_DOLT_USER GC_DOLT_PASSWORD
@@ -4623,10 +4646,10 @@ doltlite_bd_schema_ready() {
 run_bd_doltlite_init() {
     local dir="$1" prefix="$2" database="$3" reinit="${4:-false}"
     if [ "$reinit" = true ]; then
-        run_bd_doltlite "$dir" init --reinit-local --quiet -p "$prefix" --database "$database" --skip-hooks --skip-agents || die "bd doltlite init failed for $dir"
+        BD_NO_REMOTE_ADOPT=1 run_bd_doltlite "$dir" init --reinit-local --quiet -p "$prefix" --database "$database" --skip-hooks --skip-agents || die "bd doltlite init failed for $dir"
         return 0
     fi
-    run_bd_doltlite "$dir" init --quiet -p "$prefix" --database "$database" --skip-hooks --skip-agents || die "bd doltlite init failed for $dir"
+    BD_NO_REMOTE_ADOPT=1 run_bd_doltlite "$dir" init --quiet -p "$prefix" --database "$database" --skip-hooks --skip-agents || die "bd doltlite init failed for $dir"
 }
 
 ensure_doltlite_bd_schema() {
@@ -5797,7 +5820,8 @@ op_provider_owned_init() {
     if anchor_fresh_beads_dir "$dir"; then
         anchored=true
     fi
-    GC_BEADS_PROVIDER_INIT=1 run_provider_owned_bd "$dir" "$@" || status=$?
+    # BD_NO_REMOTE_ADOPT: see the note above run_bd_init_pinned.
+    GC_BEADS_PROVIDER_INIT=1 BD_NO_REMOTE_ADOPT=1 run_provider_owned_bd "$dir" "$@" || status=$?
     if [ "$status" -ne 0 ]; then
         if [ "$anchored" = true ]; then
             release_fresh_beads_dir_anchor "$dir"

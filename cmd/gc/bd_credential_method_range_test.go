@@ -319,4 +319,16 @@ func TestBDVersionRangeDoctorReportsACredentialMethodConflict(t *testing.T) {
 	if result.Status != doctor.StatusWarning {
 		t.Fatalf("doctor status under the guard override = %v, want a warning", result.Status)
 	}
+
+	// bd 1.5.x is inside the supported range and reads the method, so the
+	// same city is OK with no override.
+	for _, line := range []string{"bd version 1.5.0-rc.1", "bd version 1.5.0"} {
+		t.Setenv(bdVersionGuardEnv, "")
+		resetBDVersionCache()
+		s.set("bd", line, nil)
+		result = newBDVersionRangeDoctorCheck(cityPath).Run(&doctor.CheckContext{})
+		if result.Status != doctor.StatusOK {
+			t.Fatalf("doctor result for %q = %+v, want OK: a supported bd that reads the method", line, result)
+		}
+	}
 }

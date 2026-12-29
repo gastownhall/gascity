@@ -285,8 +285,13 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	// The demand live-read backoff is published the same way, before the
 	// first demand pass, and reads no feed: every demand pass of the city in
 	// this process skips a live read of a store that just failed it
-	// (demand_live_backoff.go).
-	registerDemandLiveBackoff(ctx, cr.cityPath, &demandLiveBackoff{})
+	// (demand_live_backoff.go). On a v2 controller it also watches the live
+	// Ready reads, and says when one keeps failing (demand_ready_watch.go).
+	backoff := &demandLiveBackoff{}
+	if cr.runsV2() {
+		backoff.watch = &demandReadyWatch{}
+	}
+	registerDemandLiveBackoff(ctx, cr.cityPath, backoff)
 	watchJournalForDeltaLanes(ctx, prov,
 		func() {
 			route.force(backstopReasonCursorGap)

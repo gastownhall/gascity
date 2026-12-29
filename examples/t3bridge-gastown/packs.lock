@@ -2,9 +2,9 @@ schema = 1
 
 [packs]
 [packs."https://github.com/gastownhall/gascity.git//internal/bootstrap/packs/core"]
-version = "sha:f5ced5344f4df3bc70f28bf25a84bce55191d5a2"
-commit = "f5ced5344f4df3bc70f28bf25a84bce55191d5a2"
+version = "sha:e38ce9cc55d15fa351199c042f0d07aba1a347af"
+commit = "e38ce9cc55d15fa351199c042f0d07aba1a347af"
 
 [packs."https://github.com/gastownhall/gascity.git//examples/bd"]
-version = "sha:f5ced5344f4df3bc70f28bf25a84bce55191d5a2"
-commit = "f5ced5344f4df3bc70f28bf25a84bce55191d5a2"
+version = "sha:e38ce9cc55d15fa351199c042f0d07aba1a347af"
+commit = "e38ce9cc55d15fa351199c042f0d07aba1a347af"

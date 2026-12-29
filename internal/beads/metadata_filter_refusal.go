@@ -21,13 +21,13 @@ import (
 // answers 400.
 //
 // Every beads library decodes that 501 into a *bdhttp.ProblemError carrying
-// those members: v1.4.2, linked today, wraps the generic server-fault sentinel
-// in it, and v1.5 wraps the portable *beadslib.ErrUnsupported instead, for
-// ANY 501. So the refusal is decided on the problem's own fields, never on the
-// unsupported type: a cell's own 501 (which the gateway re-mints with no param
-// or reason), a client-side refusal of a method or field, and a server that
-// does not advertise a capability all unwrap to that type too, and each of
-// them is a version or configuration gap that must keep failing.
+// those members: v1.4.2 wraps the generic server-fault sentinel in it, and
+// v1.5, which gc links, wraps the portable *beadslib.ErrUnsupported instead,
+// for ANY 501. So the refusal is decided on the problem's own fields, never
+// on the unsupported type: a cell's own 501 (which the gateway re-mints with
+// no param or reason), a client-side refusal of a method or field, and a
+// server that does not advertise a capability all unwrap to that type too,
+// and each of them is a version or configuration gap that must keep failing.
 const (
 	gatewayUnsupportedCode       = "unsupported"
 	gatewayRefusedBeforeWrite    = "refused_before_write"

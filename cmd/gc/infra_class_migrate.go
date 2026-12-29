@@ -2805,7 +2805,10 @@ func infraUnheldExternalBlockers(cityPath string, cfg *config.City, plan infraCo
 
 // infraCityElsewhereCandidates names the blockers the city plan looks for
 // outside the source and the binding: targets of an open moved row's
-// blocking or membership edge that the source does not hold.
+// blocking or membership edge that the source does not hold. A blocking
+// edge's ':'-holding target that bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral) is not looked for, as in the rig
+// import's elsewhereCandidates.
 func infraCityElsewhereCandidates(plan infraCopyPlan, all map[string]beads.Bead) []string {
 	want := map[string]bool{}
 	for _, b := range plan.rows {
@@ -2813,7 +2816,11 @@ func infraCityElsewhereCandidates(plan infraCopyPlan, all map[string]beads.Bead)
 			continue
 		}
 		for _, d := range plan.down[b.ID] {
-			if !beads.IsReadyBlockingDependencyType(d.Type) && !rigMembershipEdge(d.Type) {
+			blocking := beads.IsReadyBlockingDependencyType(d.Type)
+			if !blocking && !rigMembershipEdge(d.Type) {
+				continue
+			}
+			if blocking && beads.BlockingTargetIsExternalLiteral(b.ID, d.DependsOnID) {
 				continue
 			}
 			if _, ok := all[d.DependsOnID]; ok || strings.HasPrefix(d.DependsOnID, "external:") {

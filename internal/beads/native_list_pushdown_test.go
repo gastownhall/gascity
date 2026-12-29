@@ -611,6 +611,9 @@ func (r filteringReader) list(_ context.Context, req issueops.ListRequest) (issu
 		if req.Status != "" && string(issue.Status) != req.Status {
 			continue
 		}
+		if slices.Contains(req.ExcludeStatus, string(issue.Status)) {
+			continue
+		}
 		if req.IssueType != "" {
 			if string(issue.IssueType) != req.IssueType {
 				continue
@@ -727,13 +730,24 @@ func randomPushdownQuery(rng *rand.Rand) ListQuery {
 // ApplyListQuery answers over every row, including the pinned rows the request
 // must keep lifting and the durable infra-typed rows a pushed infra type would
 // lose. A Live "open" is answered over the rows whose RAW status is open
-// (nativeListPushesRawOpen).
+// (nativeListPushesRawOpen). It holds on a library-extension (http) store too,
+// whose raw-open listing is one bounded request (nativeListRemoteOneReadShape),
+// with the same answers.
 func TestNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("library_extension=%v", remote), func(t *testing.T) {
+			testNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t, remote)
+		})
+	}
+}
+
+func testNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t *testing.T, remote bool) {
 	rng := rand.New(rand.NewSource(20261010))
+	bounded := 0
 	for round := 0; round < 40; round++ {
 		rows := randomPushdownFixture(rng, 60)
-		reader := filteringReader{rows: rows}
-		store := newNativeDoltStoreForTest(&nativeDoltReaderSpy{list: reader.list})
+		reader := &recordingListReader{rows: rows}
+		store := reader.store(remote)
 
 		all := make([]Bead, 0, len(rows))
 		rawOpen := make(map[string]bool, len(rows))
@@ -771,6 +785,10 @@ func TestNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t *testing.T) {
 				t.Fatalf("List(%+v)\n got  %v\n want %v", query, gotIDs, wantIDs)
 			}
 		}
+		// The raw-open listing the controller's demand pass sends, in both tier
+		// modes, without touching the random stream.
+		check(demandRawOpenQuery)
+		check(ListQuery{Status: "open", AllowScan: true, Live: true})
 		for i := 0; i < 50; i++ {
 			query := randomPushdownQuery(rng)
 			check(query)
@@ -785,6 +803,15 @@ func TestNativeDoltStoreListPushdownAnswersTheUnpushedQuery(t *testing.T) {
 			}
 			check(withIDs)
 		}
+		for _, limit := range reader.sent() {
+			if limit == nativeListRemoteOneReadLimit {
+				bounded++
+			}
+		}
+	}
+	// Only a library-extension store bounds the raw-open listing, and it did.
+	if remote != (bounded > 0) {
+		t.Fatalf("library_extension=%v sent %d one-request raw-open listings", remote, bounded)
 	}
 }
 

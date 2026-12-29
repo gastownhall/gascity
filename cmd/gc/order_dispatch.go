@@ -383,6 +383,7 @@ type memoryOrderDispatcher struct {
 	maxTimeout           time.Duration
 	maxDispatchesPerTick int
 	nextDispatchStart    int
+	nextReservedStart    int // the reserved lane's own rotation cursor
 	cfg                  *config.City
 	cityName             string
 	cityPath             string
@@ -861,7 +862,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 
 	m.prefetchConditionResults(candidates, now)
 
-	// Phase 2: the fire loop, in two passes over the same rotation order.
+	// Phase 2: the fire loop, in three passes over the same candidates.
 	//
 	// A due condition order is not a sweep asking for its turn. Its check has
 	// just reported that work is pending right now, which is the order system's
@@ -878,18 +879,28 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	// event to show for it (ga-unaz7). Raising max_dispatches_per_tick only
 	// moves that cliff.
 	//
-	// Both passes run the identical per-candidate body; only the budget differs.
-	var unbudgeted, budgeted []*orderDispatchCandidate
+	// An order that declares reserved_dispatch fires in a lane of its own, so
+	// that saturating the budget cannot crowd out a city's health probes. With
+	// no budget there is nothing to reserve against, and the lane would only
+	// add a cap, so those orders stay with the others.
+	//
+	// All three passes run the identical per-candidate body; only the budget
+	// differs.
+	var unbudgeted, reserved, budgeted []*orderDispatchCandidate
 	for _, cand := range candidates {
-		if dueConditionCandidate(cand) {
+		switch {
+		case dueConditionCandidate(cand):
 			unbudgeted = append(unbudgeted, cand)
-		} else {
+		case cand.order.ReservedDispatch && m.maxDispatchesPerTick > 0:
+			reserved = append(reserved, cand)
+		default:
 			budgeted = append(budgeted, cand)
 		}
 	}
 	for _, cand := range unbudgeted {
 		m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now)
 	}
+	m.fireReserved(ctx, reserved, trackingIndex, &inFlight, cityPath, now)
 	for i, cand := range budgeted {
 		if !m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
 			continue
@@ -898,6 +909,32 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			m.logUnreachedCandidates(budgeted[i+1:])
 			return
 		}
+	}
+}
+
+// maxReservedDispatchesPerTick caps the reserved lane: the dispatches one tick
+// grants to reserved_dispatch orders on top of the ordinary budget.
+const maxReservedDispatchesPerTick = 3
+
+// fireReserved runs the reserved lane. It starts at the lane's own cursor, so
+// that more reserved orders than slots take turns across ticks. It neither
+// spends the ordinary budget nor moves its cursor, and slots it leaves unused
+// are not handed to ordinary orders.
+func (m *memoryOrderDispatcher) fireReserved(ctx context.Context, reserved []*orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, inFlight *sync.WaitGroup, cityPath string, now time.Time) {
+	total := len(m.aa)
+	turn := func(cand *orderDispatchCandidate) int { return (cand.idx - m.nextReservedStart + total) % total }
+	sort.Slice(reserved, func(i, j int) bool { return turn(reserved[i]) < turn(reserved[j]) })
+	last, spent := 0, 0
+	for _, cand := range reserved {
+		if spent == maxReservedDispatchesPerTick {
+			break
+		}
+		if m.fireCandidate(ctx, cand, trackingIndex, inFlight, cityPath, now) {
+			last, spent = cand.idx, spent+1
+		}
+	}
+	if spent > 0 {
+		m.nextReservedStart = (last + 1) % total
 	}
 }
 

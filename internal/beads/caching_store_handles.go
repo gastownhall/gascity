@@ -402,8 +402,10 @@ func (c *CachingStore) cachedReadyJudgment(ctx context.Context, query ReadyQuery
 }
 
 func (c *CachingStore) cachedReadyLocked(query ReadyQuery) ([]Bead, error) {
+	// Guessed entries are no dependency coverage: judged from them, a
+	// dependent of an open or blocked-outcome blocker reads as ready.
 	if (c.state != cacheLive && c.state != cachePartial) || c.primePartialErr != nil ||
-		len(c.dirty) > 0 || c.readyReadsMustGoLive() {
+		len(c.dirty) > 0 || c.readyReadsMustGoLive() || c.cachedEdgesAreGuessesLocked() {
 		return nil, fmt.Errorf("reading ready beads from cache: %w", ErrCacheUnavailable)
 	}
 
@@ -487,7 +489,7 @@ func (c *CachingStore) cachedDepListOnly(id, direction string) ([]Dep, error) {
 	}
 	if direction == "" || direction == "down" {
 		deps, ok := c.deps[id]
-		if ok || c.depsComplete {
+		if c.depsComplete || (ok && !c.cachedEdgesAreGuessesLocked()) {
 			return cloneDeps(deps), nil
 		}
 		return nil, fmt.Errorf("listing deps from cache: %w", ErrCacheUnavailable)

@@ -218,7 +218,7 @@ func TestGcBdCloseConfirmsEdgesWhileItReadsTheRowBack(t *testing.T) {
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		full := name + " " + strings.Join(args, " ")
 		switch {
-		case strings.HasPrefix(full, "bd show --json demo-abc"):
+		case strings.HasPrefix(full, "bd show --json -- demo-abc"):
 			showOnce.Do(func() { close(showArrived) })
 			if err := awaitOther(depArrived, "the read-back"); err != nil {
 				mu.Lock()
@@ -226,7 +226,7 @@ func TestGcBdCloseConfirmsEdgesWhileItReadsTheRowBack(t *testing.T) {
 				mu.Unlock()
 			}
 			return []byte(`[{"id":"demo-abc","title":"implement","status":"closed","issue_type":"task","close_reason":"Done: implemented","metadata":{"gc.root_bead_id":"demo-root"}}]`), nil
-		case strings.HasPrefix(full, "bd dep list demo-abc"):
+		case strings.HasPrefix(full, "bd dep list --json -- demo-abc"):
 			depOnce.Do(func() { close(depArrived) })
 			if err := awaitOther(showArrived, "the edge read"); err != nil {
 				mu.Lock()
@@ -276,9 +276,9 @@ func TestGcBdCloseFallsBackWhenTheSpeculativeEdgeReadFails(t *testing.T) {
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		full := name + " " + strings.Join(args, " ")
 		switch {
-		case strings.HasPrefix(full, "bd show --json demo-abc"):
+		case strings.HasPrefix(full, "bd show --json -- demo-abc"):
 			return []byte(`[{"id":"demo-abc","title":"implement","status":"closed","issue_type":"task","close_reason":"Done: implemented"}]`), nil
-		case strings.HasPrefix(full, "bd dep list demo-abc"):
+		case strings.HasPrefix(full, "bd dep list --json -- demo-abc"):
 			mu.Lock()
 			depReads++
 			first := depReads == 1
@@ -326,9 +326,9 @@ func TestGcBdCloseKeepsInlineEdgesOverTheSpeculativeRead(t *testing.T) {
 	runner := func(_, name string, args ...string) ([]byte, error) {
 		full := name + " " + strings.Join(args, " ")
 		switch {
-		case strings.HasPrefix(full, "bd show --json demo-abc"):
+		case strings.HasPrefix(full, "bd show --json -- demo-abc"):
 			return []byte(`[{"id":"demo-abc","title":"implement","status":"closed","issue_type":"task","close_reason":"Done: implemented","dependencies":[{"issue_id":"demo-abc","depends_on_id":"demo-x","type":"blocks"}]}]`), nil
-		case strings.HasPrefix(full, "bd dep list demo-abc"):
+		case strings.HasPrefix(full, "bd dep list --json -- demo-abc"):
 			return []byte(`[]`), nil
 		}
 		return nil, errors.New("unexpected: " + full)
