@@ -24,6 +24,7 @@ bd-command-inventory
 legacy-suspended-field
 daemon-session-reconciler
 beads-ledger-feed
+v2-demand-ready
 city-suspension
 rollout:beads.conditional_writes
 rollout:beads.guarded_release
