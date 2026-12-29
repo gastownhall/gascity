@@ -85,6 +85,15 @@ work_query = "gc ready --json --limit=0 --metadata-field gc.routed_to=custom"
 		t.Fatal(err)
 	}
 	t.Setenv("GC_CITY", c.cityDir)
+	// Without this layout a file-backed city and its rigs share one store.
+	if err := ensureScopedFileStoreLayout(c.cityDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{c.cityDir, c.rigDir} {
+		if err := ensurePersistedScopeLocalFileStore(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	bin := t.TempDir()
 	realGC := reexecGCTestBinaryForTests(t)
