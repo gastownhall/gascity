@@ -294,6 +294,9 @@ type extmsgNotifyReminder struct {
 	ExplicitTargetSessionID string
 	ProviderMessageID       string
 	Attribution             map[string]string
+	// AttributionOmitted replaces the attribution with a note that it was
+	// left out, for a notice it would not fit.
+	AttributionOmitted bool
 }
 
 // formatExtmsgNotifyReminder builds the inbound-message reminder body.
@@ -328,17 +331,7 @@ func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 		)
 	}
 	if len(r.Attribution) > 0 {
-		// JSON encoding preserves adapter-defined strings and escapes control
-		// characters and HTML, including reminder delimiter sequences.
-		attribution, err := json.Marshal(r.Attribution)
-		if err != nil {
-			// A string dictionary is always encodable. Preserve a diagnostic
-			// if that contract ever changes rather than silently dropping it.
-			log.Printf("extmsg: encode inbound attribution: %v", err)
-		} else {
-			fmt.Fprintf(&b, "Provider message ID: %q\nAdapter-asserted attribution (trusted only as far as the adapter): %s\n\n",
-				extmsg.SanitizeForSystemReminder(r.ProviderMessageID), attribution)
-		}
+		writeExtmsgAttribution(&b, r)
 	}
 	fmt.Fprintf(&b,
 		"To reply in %s, write your response to a file and run:\n"+
@@ -350,6 +343,27 @@ func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 		r.Handle,
 	)
 	return b.String()
+}
+
+// writeExtmsgAttribution writes the reminder's provider message ID and its
+// attribution, or the note that the attribution was omitted.
+func writeExtmsgAttribution(b *strings.Builder, r extmsgNotifyReminder) {
+	messageID := extmsg.SanitizeForSystemReminder(r.ProviderMessageID)
+	if r.AttributionOmitted {
+		fmt.Fprintf(b, "Provider message ID: %q\n%s\n\n", messageID, extmsgAttributionOmittedNote)
+		return
+	}
+	// JSON encoding preserves adapter-defined strings and escapes control
+	// characters and HTML, including reminder delimiter sequences.
+	attribution, err := json.Marshal(r.Attribution)
+	if err != nil {
+		// A string dictionary is always encodable. Preserve a diagnostic
+		// if that contract ever changes rather than silently dropping it.
+		log.Printf("extmsg: encode inbound attribution: %v", err)
+		return
+	}
+	fmt.Fprintf(b, "Provider message ID: %q\nAdapter-asserted attribution (trusted only as far as the adapter): %s\n\n",
+		messageID, attribution)
 }
 
 func extmsgNotifyReminderTargetsRecipient(r extmsgNotifyReminder, target string) bool {
