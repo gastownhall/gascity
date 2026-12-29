@@ -102,7 +102,7 @@ func wakeGateRefusal(info sessionpkg.Info, d wakeVerdictDeps, agent *config.Agen
 		return sessionpkg.DemandOnlySingletonExplanation(agent.QualifiedName())
 	case controllerPool && isDrainedSessionInfo(info):
 		return "it is a drained pool seat; the pool restarts seats only for demand"
-	case sessionWakeCreateAbandonedInfo(info, d.cfg.Session.StartupTimeoutDuration()):
+	case sessionWakeCreateAbandonedInfo(info, d.cfg.Session.StartupTimeoutDuration(), d.cfg):
 		return "its create never completed; use `gc session close` to release the slot"
 	case info.SessionCircuitState == sessionpkg.SessionCircuitStateOpen && (d.runsV2 == nil || !d.runsV2()):
 		return fmt.Sprintf("its respawn circuit breaker is open; `gc session reset %s` clears it", info.ID)

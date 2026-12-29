@@ -213,3 +213,28 @@ func TestWakeStartRefusalRefusesUnknownStateRows(t *testing.T) {
 		}
 	}
 }
+
+func TestWakeStartRefusalExpiredNamedCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		want       string
+	}{
+		{name: "removed", want: "create never completed"},
+		{name: "configured", configured: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := chatCity("on_demand")
+			if !tc.configured {
+				cfg.NamedSessions = nil
+			}
+			row := chatRow("gc-queued", "1", "state", "creating", "configured_named_mode", "on_demand", "pending_create_claim", "true", "pending_create_started_at", time.Now().Add(-15*time.Minute).UTC().Format(time.RFC3339), "wake_request", "explicit", "wake_requested_at", time.Now().UTC().Format(time.RFC3339))
+			info := sessionInfoFromBead(row)
+			cs := &controllerState{cityPath: t.TempDir(), cfg: cfg, cityBeadStore: beads.NewMemStore(), sp: runtime.NewFake()}
+			got, _ := cs.WakeStartRefusal(info)
+			if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
+				t.Fatalf("WakeStartRefusal = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

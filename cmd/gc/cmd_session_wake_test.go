@@ -1295,3 +1295,47 @@ func TestDoSessionWake_AcceptedWakeStatesRollbackDeadline(t *testing.T) {
 		t.Fatalf("stderr = %q, want it to contain %q", got, want)
 	}
 }
+
+// A wake recorded on an expired create only protects a named session that
+// still exists in config (or whose config could not be read).
+func TestDoSessionWake_ExpiredNamedCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		configured, unavailable, queued bool
+		want                            int
+	}{
+		{name: "removed", want: 1},
+		{name: "configured", configured: true, want: 0},
+		{name: "config unavailable", unavailable: true, want: 0},
+		{name: "removed with queued wake", queued: true, want: 1},
+		{name: "configured with queued wake", configured: true, queued: true, want: 0},
+		{name: "config unavailable with queued wake", unavailable: true, queued: true, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			b, err := store.Create(beads.Bead{Type: session.BeadType, Labels: []string{session.LabelSession}, Metadata: map[string]string{
+				"template": "chat", "state": "creating", "session_name": "chat", "configured_named_session": "true", "configured_named_identity": "chat", "configured_named_mode": "on_demand", "pending_create_claim": "true", "pending_create_started_at": time.Now().Add(-15 * time.Minute).UTC().Format(time.RFC3339),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.queued {
+				if err := store.SetMetadataBatch(b.ID, map[string]string{"wake_request": "explicit", "wake_requested_at": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := chatCity("on_demand")
+			if !tc.configured {
+				cfg.NamedSessions = nil
+			}
+			if tc.unavailable {
+				cfg = nil
+			}
+			var out, stderr bytes.Buffer
+			code := doSessionWake(b.ID, &out, &stderr, false, sessionWakeDeps{store: store, cfg: cfg, cityPath: t.TempDir(), now: time.Now})
+			if code != tc.want {
+				t.Fatalf("wake = %d, want %d; stdout=%s stderr=%s", code, tc.want, &out, &stderr)
+			}
+		})
+	}
+}
