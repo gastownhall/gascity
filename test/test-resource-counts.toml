@@ -875,6 +875,21 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "cmd/gc/dolt_recover_slow_probe_test.go"
+resource = "slow_process_gate"
+calls = 5
+
+[[count]]
+path = "cmd/gc/dolt_recover_slow_probe_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_slow_probe_test.go"
+resource = "syscall_listen"
+calls = 1
+
+[[count]]
 path = "cmd/gc/dolt_recover_unresponsive_reset_test.go"
 resource = "fixed_sleep"
 calls = 1
