@@ -3989,6 +3989,7 @@ func applyClientProviderChatStartupPrompt(bp *agentBuildParams, cfgAgent, resolv
 	}
 	beacon := runtime.FormatBeaconAt(bp.cityName, identity, false, bp.beaconTime)
 	tp.Prompt = composeStartupPrompt(beacon, "", suppressStartupPromptForAgent(resolveAgent))
+	tp.ClientProviderChat = true
 }
 
 // overlayVerdict is classifyOverlaySession's answer for one open session row.
