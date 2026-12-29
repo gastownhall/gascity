@@ -2542,6 +2542,7 @@ go_test(
         "session_exit_fresh_read_test.go",
         "session_failed_start_reap_test.go",
         "session_fields_runtime_test.go",
+        "session_fresh_cycle_same_pass_test.go",
         "session_hook_staging_drift_test.go",
         "session_identity_test.go",
         "session_idle_kill_wake_treadmill_test.go",

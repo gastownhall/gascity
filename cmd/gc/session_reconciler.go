@@ -4854,6 +4854,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			}
 		}
 
+	wakeCandidate:
 		if shouldWake && !target.alive {
 			// Session should be awake but isn't — wake it.
 			if isFailedCreateSessionInfo(info) {
@@ -5062,8 +5063,20 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
-					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), stdout, stderr, trace); ran && fold != nil {
+					cycleTime := clk.Now()
+					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, cycleTime, stdout, stderr, trace); ran && fold != nil {
 						tick.apply(target.info.ID, fold)
+						running, alive, err := observeRuntimeProviderLiveness(sp, name, target.tp.Hints.ProcessNames)
+						if err != nil {
+							fmt.Fprintf(stderr, "session reconciler: deferring fresh-cycle start for %s after liveness observation failure: %v\n", name, err) //nolint:errcheck
+						} else if !running && !alive {
+							// The durable handoff carries this timestamp, but its normal
+							// fold omits it. Include it for the wake fairness ordering.
+							tick.apply(target.info.ID, sessionpkg.MetadataPatch{sessionpkg.ResetCommittedAtKey: cycleTime.UTC().Format(time.RFC3339)})
+							info = infoByID[target.info.ID]
+							target.alive = false
+							goto wakeCandidate
+						}
 					}
 					// A refused or failed cycle must not reach the wake-stamp below: it would
 					// record the new bead as current and hide the divergence from the next tick.
