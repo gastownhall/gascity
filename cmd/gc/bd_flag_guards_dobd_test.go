@@ -245,9 +245,9 @@ func TestGcBdFlagGuardsResolveTheInventoryOnlyForAWriteNotNamedFirst(t *testing.
 			calls := 0
 			prev := bdSplitInventoryResolver
 			t.Cleanup(func() { bdSplitInventoryResolver = prev })
-			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
+			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
 				calls++
-				return bdflags.InventoryByName("bd-1.5.0"), nil
+				return bdExactAdmission(bdflags.InventoryByName("bd-1.5.0")), nil
 			}
 			var stdout, stderr bytes.Buffer
 			code := doBd(tc.argv, &stdout, &stderr)
