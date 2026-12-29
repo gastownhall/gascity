@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -274,7 +275,7 @@ func TestReaperVisitsEveryRigScopeAndClosesExpiredNudgesThere(t *testing.T) {
 
 	gcLog := f.read(t, f.gcLog)
 	for _, want := range []string{
-		"bd --city " + f.cityDir + " --rig api close api-nudge --reason ttl:expired by reaper",
+		"bd --city " + f.cityDir + " --rig api close --reason ttl:expired by reaper --json -- api-nudge",
 		"--rig web sql --csv",
 		"scopes:3",
 		"expired:1",
@@ -1192,7 +1193,7 @@ func TestReaperClosesAnOrphanedWispSubtreeLeafFirst(t *testing.T) {
 	if strings.Contains(gcLog, "ESCALATION") || !strings.Contains(gcLog, "closed_wisps:4") {
 		t.Fatalf("reaper did not close the whole subtree cleanly:\n%s", gcLog)
 	}
-	if !strings.Contains(f.read(t, f.bdLog), "args=close w-mid --force --reason") {
+	if !strings.Contains(f.read(t, f.bdLog), "args=close --force --reason stale wisp whose owning parent or root is closed, auto-closed by reaper --json -- w-mid\n") {
 		t.Fatalf("the assigned subtree root was not force-closed after its children:\n%s", f.read(t, f.bdLog))
 	}
 }
@@ -1269,7 +1270,7 @@ func TestReaperNeverClosesAnOwnerOverARejectedChildClose(t *testing.T) {
 	if v := f.read(t, closed+".violations"); v != "" {
 		t.Fatalf("reaper force-closed a bead over its open child:\n%s", v)
 	}
-	if strings.Contains(f.read(t, f.bdLog), "close w-mid") {
+	if slices.Contains(loggedCloseIDs(f.read(t, f.bdLog)), "w-mid") {
 		t.Fatalf("reaper tried to close w-mid after its child's close failed:\n%s", f.read(t, f.bdLog))
 	}
 	if !strings.Contains(f.read(t, f.gcLog), "w-leaf") {

@@ -9,6 +9,9 @@ Kiro hooks should already run these commands for you at the appropriate
 lifecycle points. If hooks are unavailable or stale, follow the protocols
 below manually.
 
+On Windows, run each `gc` command below as `gc.exe`: in PowerShell, `gc` is
+an alias for `Get-Content`.
+
 ## Startup
 
 Run `gc prime` at the start of every session to load your context
@@ -26,7 +29,9 @@ When you finish your current task or have no active work, run
 `gc hook --claim` to find and claim one routed work item in a single step.
 Plain `gc hook` only lists routed work; it claims nothing. If you instead
 claim a bead `gc hook` returned with `gc bd update <id> --claim`, a failed
-claim means another agent holds that bead: do not work it.
+claim means another agent holds that bead: do not work it. When gc says the
+claim "may still have landed", run the same claim once more; if it succeeds,
+the bead is yours, and if it fails again, it is a failed claim.
 
 ## Key commands
 

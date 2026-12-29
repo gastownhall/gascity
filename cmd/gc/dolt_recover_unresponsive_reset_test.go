@@ -355,7 +355,7 @@ func stubManagedDoltDirectProbesHealthy(t *testing.T) {
 	oldReadOnly := managedDoltReadOnlyStateDirectFn
 	oldConnections := managedDoltConnectionCountDirectFn
 	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
-	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) { return "false", nil }
+	managedDoltReadOnlyStateDirectFn = func(_, _, _, _ string) (string, error) { return "false", nil }
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "1", nil }
 	t.Cleanup(func() {
 		managedDoltQueryProbeDirectFn = oldQuery

@@ -119,7 +119,7 @@ func (f *unresponsiveRecoveryFixture) ops() managedDoltRecoveryOps {
 			return managedDoltStartReport{Ready: true, PID: f.identity.PID + 1, Port: f.identity.Port}, nil
 		},
 		publish: func(_ string) error { return nil },
-		failedCleanup: func(_ string, _, _ int, cause error) error {
+		failedCleanup: func(_ string, _ managedDoltCleanupTarget, _ int, cause error) error {
 			f.cleanupCalls++
 			return cause
 		},

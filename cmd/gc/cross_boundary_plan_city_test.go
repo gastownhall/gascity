@@ -246,6 +246,51 @@ func TestTheCityCopyPlansEveryBoundaryEdge(t *testing.T) {
 	}
 }
 
+// TestTheCityCopyDropsAnExternalLiteralBlockerWithoutProbingForIt: a moved row
+// blocks on a typed literal ("discovered-from:<id>"), which bd files as
+// external to the row. The copy does not look for it in the rigs: it is
+// dropped and recorded, the answer a blocker no store holds gets. The rig here
+// refuses such an id (a ':' in a URL path), which would otherwise read as a
+// store that could not be read, and refuse the copy.
+func TestTheCityCopyDropsAnExternalLiteralBlockerWithoutProbingForIt(t *testing.T) {
+	stubInfraControllerPing(t, 0)
+	const d, literal = "mc-d1", "discovered-from:mc-origin"
+	d9Rig(t, nil, false)
+	prevOpen := rigImportStoreOpener
+	rigImportStoreOpener = func(cityPath string, rig config.Rig) (beads.Store, error) {
+		store, err := prevOpen(cityPath, rig)
+		if err != nil {
+			return nil, err
+		}
+		return &refusesColonIDs{Store: store}, nil
+	}
+	t.Cleanup(func() { rigImportStoreOpener = prevOpen })
+	source := d9SQLiteSource(t,
+		[]beads.Bead{d9Row(d, true, ""), d9Row("mc-w9", false, "")},
+		[]beads.Dep{{IssueID: d, DependsOnID: literal, Type: "blocks"}})
+	prev := openInfraMigrationSource
+	openInfraMigrationSource = func(string) (beads.Store, error) { return source, nil }
+	t.Cleanup(func() { openInfraMigrationSource = prev })
+	cityPath := t.TempDir()
+	cfg := infraSplitConfig(filepath.Join(cityPath, ".gc", "store"))
+	var log bytes.Buffer
+	report := migrateInfraClasses(t, cityPath, cfg, &log)
+	if report.Outcome != infraMigrationConverged {
+		t.Fatalf("outcome = %s (%v), want the copy to converge: %s", report.Outcome, report.Fault, log.String())
+	}
+	binding := openMigratedDestination(t, mustResolveInfraTarget(t, cityPath, cfg))
+	moved, err := binding.Get(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs := d9Records(t, moved); len(recs) != 1 || recs[0].Other != literal || recs[0].Action != rigEdgeDropped {
+		t.Fatalf("%s records %+v, want the literal dropped", d, recs)
+	}
+	if deps, err := binding.DepList(d, "down"); err != nil || len(deps) != 0 {
+		t.Fatalf("%s's binding edges = %+v (%v), want none", d, deps, err)
+	}
+}
+
 // TestTheCityCopyResumesWithoutMintingAGateTwice: a copy killed after it
 // minted its gate (at the gate batch boundary, or after the verify) keeps the
 // gate and its owner (a gate's id is a function of its owner and blocker),
@@ -532,10 +577,12 @@ func TestTheCityCopyRewritesAGateEdgeChangedBetweenRuns(t *testing.T) {
 	}
 }
 
-// TestEveryHoldIsNamedInOneRefusal: a city with an edge hold the plan refuses
-// and a status hold the binding cannot record is refused once, naming both,
-// by migrate and by preflight alike, so the operator fixes them in one pass.
-func TestEveryHoldIsNamedInOneRefusal(t *testing.T) {
+// TestAnEdgeHoldRefusesAndAStatusHoldCrosses: a city with an edge hold the
+// plan refuses and a status hold the binding cannot record (owner decision
+// D-a) is refused over the edge alone, by migrate and by preflight alike.
+// Neither refusal names the status hold, which is no refusal: the copy
+// carries it (TestTheCopyCarriesStatusHolds).
+func TestAnEdgeHoldRefusesAndAStatusHoldCrosses(t *testing.T) {
 	request, _, _ := preflightReadyCity(t, 0)
 	source, err := openInfraMigrationSource(request.CityPath)
 	if err != nil {
@@ -550,24 +597,28 @@ func TestEveryHoldIsNamedInOneRefusal(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	if code := doStoragePreflight(request, &stdout, &stderr); code == 0 {
-		t.Fatalf("preflight cleared a city with two holds: %s", stdout.String())
+		t.Fatalf("preflight cleared a city with an edge hold: %s", stdout.String())
 	}
 	var log bytes.Buffer
 	report := migrateInfraClasses(t, request.CityPath, request.Cfg, &log)
 	if report.Outcome == infraMigrationConverged {
-		t.Fatalf("migrate converged over two holds: %s", log.String())
+		t.Fatalf("migrate converged over an edge hold: %s", log.String())
 	}
 	for name, out := range map[string]string{"preflight": stdout.String(), "migrate": log.String()} {
-		for _, id := range []string{waiting.ID, parked.ID} {
-			if !strings.Contains(out, id) {
-				t.Errorf("%s's refusal does not name %s: %s", name, id, out)
-			}
+		if !strings.Contains(out, waiting.ID) {
+			t.Errorf("%s's refusal does not name %s: %s", name, waiting.ID, out)
 		}
 	}
 	var boundary *infraBoundaryRefusal
-	var status *infraUncarriedHolds
-	if !errors.As(report.Fault, &boundary) || !errors.As(report.Fault, &status) {
-		t.Fatalf("the migrate refusal %v does not carry both holds", report.Fault)
+	if !errors.As(report.Fault, &boundary) || strings.Contains(report.Fault.Error(), parked.ID) {
+		t.Fatalf("the migrate refusal %v is not the edge hold alone", report.Fault)
+	}
+	holds := preflightRowText(stdout.String(), preflightBlockTag, "holds")
+	if holds == "" {
+		t.Fatalf("preflight has no %s holds row: %s", preflightBlockTag, stdout.String())
+	}
+	if strings.Contains(holds, parked.ID) {
+		t.Errorf("preflight's holds refusal names the status hold %s, which the copy carries: %s", parked.ID, holds)
 	}
 }
 

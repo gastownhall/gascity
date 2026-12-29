@@ -61,8 +61,8 @@ func readyPreferCacheFixture(t *testing.T) (*readyCountingStore, map[string]stri
 func rpcIntPtr(v int) *int { return &v }
 
 // canonicalReady is the backing's answer to q in the canonical ready order the
-// SQL-backed readers and the cache emit (MemStore emits creation order), with
-// q's limit cut after the sort, as the cache cuts it.
+// SQL-backed readers and the cache emit, with q's limit cut after the sort, as
+// the cache cuts it.
 func canonicalReady(t *testing.T, backing *readyCountingStore, q ReadyQuery) []Bead {
 	t.Helper()
 	unlimited := q

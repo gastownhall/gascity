@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -102,6 +103,10 @@ type LoadOptions struct {
 	// AllowMissingProviderReferences leaves provider-reference catalog errors
 	// non-fatal for repair tools that need to inspect broken configs.
 	AllowMissingProviderReferences bool
+	// AllowRefusedProviders loads a city with providers or agents no launch
+	// accepts, such as contradictory permission settings, for an edit that may
+	// correct them. ResolvedProviders stays nil then.
+	AllowRefusedProviders bool
 	// SkipRevisionSnapshot declines the load-time revision snapshot, which
 	// content-hashes every pack directory so that a later Revision() call can
 	// compare against the config as it was loaded.
@@ -143,8 +148,16 @@ func LoadWithIncludes(fs fsys.FS, path string, extraIncludes ...string) (*City, 
 	return LoadWithIncludesOptions(fs, path, LoadOptions{}, extraIncludes...)
 }
 
+var composedLoadCount atomic.Int64
+
+// ComposedLoadCount returns the process-wide number of full composition
+// attempts, including failed loads and callers that bypass CLI memoization.
+// Callers can take deltas to measure a serial operation; it is never reset.
+func ComposedLoadCount() int64 { return composedLoadCount.Load() }
+
 // LoadWithIncludesOptions loads a city.toml with the supplied load options.
 func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraIncludes ...string) (*City, *Provenance, error) {
+	composedLoadCount.Add(1)
 	// Convention trees are hashed before the load reads them so an edit that
 	// lands mid-load cannot be stamped with a revision newer than the
 	// content loaded (see conventionRevisionInputs).
@@ -732,6 +745,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := ValidateGitHubPRMonitors(root); err != nil {
 		return nil, nil, err
 	}
+	if err := ValidateK8sSecretProjection(root, path); err != nil {
+		return nil, nil, err
+	}
 
 	// Validate all duration strings in the fully-merged config.
 	prov.Warnings = append(prov.Warnings, ValidateDurations(root, path)...)
@@ -771,7 +787,7 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	// they fail at config load rather than at session spawn. If the
 	// cache cannot be built, emit a warning and leave the cache nil —
 	// callers can still fall back to ResolveProvider per lookup.
-	if err := BuildResolvedProviderCache(root); err != nil {
+	if err := BuildResolvedProviderCache(root); err != nil && !opts.AllowRefusedProviders {
 		return nil, nil, fmt.Errorf("%s: provider cache build failed: %w", path, err)
 	}
 
@@ -1209,7 +1225,7 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 		// itself set: a fragment defining any [beads] key would otherwise
 		// reset the whole struct and silently downgrade an explicit
 		// conditional_writes / guarded_release / allow_schema_behind_migrate
-		// opt-in, or turn an explicit native_transport = "off" back into the
+		// opt-in or migrate_command, or turn an explicit native_transport = "off" back into the
 		// "auto" default (mirror of the daemon.formula_v2 preservation below).
 		// Capture before the overwrite; a fragment that DOES set the field
 		// still wins.
@@ -1219,6 +1235,7 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 		proxiedIdleTimeout := base.Beads.ProxiedIdleTimeout
 		nativeTransport := base.Beads.NativeTransport
 		ledgerFeed := base.Beads.LedgerFeed
+		migrateCommand := base.Beads.MigrateCommand
 		base.Beads = fragment.Beads
 		if !fragMeta.IsDefined("beads", "conditional_writes") {
 			base.Beads.ConditionalWrites = conditionalWrites
@@ -1237,6 +1254,9 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 		}
 		if !fragMeta.IsDefined("beads", "ledger_feed") {
 			base.Beads.LedgerFeed = ledgerFeed
+		}
+		if !fragMeta.IsDefined("beads", "migrate_command") {
+			base.Beads.MigrateCommand = migrateCommand
 		}
 	}
 	// [ops] merges per key: each field is a rollout gate, so a fragment
@@ -1320,6 +1340,9 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 	}
 	if fragMeta.IsDefined("maintenance") {
 		base.Maintenance = fragment.Maintenance
+	}
+	if fragMeta.IsDefined("stalled_beads") {
+		base.StalledBeads = fragment.StalledBeads
 	}
 	if fragMeta.IsDefined("agent_defaults") || fragMeta.IsDefined("agents") {
 		mergeAgentDefaults(&base.AgentDefaults, fragment.AgentDefaults, fragPath, prov)
@@ -1539,6 +1562,13 @@ func deepMergeProvider(base, frag ProviderSpec, name string, fragMeta toml.MetaD
 		}
 		result.ProcessNames = make([]string, len(frag.ProcessNames))
 		copy(result.ProcessNames, frag.ProcessNames)
+	}
+	if fragMeta.IsDefined("providers", name, "not_ready_markers") {
+		if len(base.NotReadyMarkers) > 0 {
+			prov.Warnings = append(prov.Warnings,
+				fmt.Sprintf("provider %q.not_ready_markers redefined by %q", name, fragPath))
+		}
+		result.NotReadyMarkers = cloneStrings(frag.NotReadyMarkers)
 	}
 
 	// Env merges additively (individual keys override).

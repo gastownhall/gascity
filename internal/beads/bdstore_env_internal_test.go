@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -670,5 +671,138 @@ func TestBdStorePurgeEnvGatesLegacyOTELOnPathBd(t *testing.T) {
 				t.Errorf("bd version probes = %d, want 1 of the PATH bd", got)
 			}
 		})
+	}
+}
+
+// TestExecEnvForNeverCarriesMigrateConsent pins the bd store runner's choke
+// point (PHASE3 P3-03b, OD-P3-1 (c)): BD_ALLOW_MIGRATE and
+// BD_ALLOW_REMOTE_MIGRATE are bd's consent to a one-way schema migration of an
+// existing database, so a bd child gc runs for its own store work never
+// carries either, whether it was inherited from the operator's shell or named
+// in the overrides, and whatever the child is (bd itself, or a shell that runs
+// bd).
+func TestExecEnvForNeverCarriesMigrateConsent(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "BD_ALLOW_MIGRATE=1", "BD_ALLOW_REMOTE_MIGRATE=true"}
+	overrides := map[string]string{"BEADS_DIR": "/x/.beads", "BD_ALLOW_MIGRATE": "1", "BD_ALLOW_REMOTE_MIGRATE": "1"}
+	for _, name := range []string{"bd", "sh"} {
+		got := execEnvFor(name, base, overrides, otelProbeUnused(t))
+		for _, key := range []string{"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"} {
+			if v := envValues(got, key); len(v) != 0 {
+				t.Errorf("execEnvFor(%q) carries %s=%v, want it absent", name, key, v)
+			}
+		}
+		if v := envValues(got, "BEADS_DIR"); len(v) != 1 || v[0] != "/x/.beads" {
+			t.Errorf("execEnvFor(%q) BEADS_DIR = %v, want the override kept", name, v)
+		}
+	}
+}
+
+// TestExecCommandRunnerChildNeverSeesAmbientMigrateConsent runs a real child
+// through the runner with both variables exported in the process env.
+func TestExecCommandRunnerChildNeverSeesAmbientMigrateConsent(t *testing.T) {
+	t.Setenv("BD_ALLOW_MIGRATE", "1")
+	t.Setenv("BD_ALLOW_REMOTE_MIGRATE", "1")
+	for name, runner := range map[string]CommandRunner{
+		"with env":                ExecCommandRunnerWithEnv(map[string]string{"GC_TEST_MARKER": "1"}),
+		"without ambient beads":   ExecCommandRunnerWithEnvWithoutAmbientBeads(nil),
+		"context-bound":           ExecCommandRunnerWithEnvContext(context.Background(), nil),
+		"context, without beads":  ExecCommandRunnerWithEnvContextWithoutAmbientBeads(context.Background(), nil),
+		"exact env carrying them": ExecCommandRunnerWithExactEnvContext(context.Background(), map[string]string{"PATH": os.Getenv("PATH"), "BD_ALLOW_MIGRATE": "1", "BD_ALLOW_REMOTE_MIGRATE": "1"}),
+	} {
+		out, err := runner(t.TempDir(), "sh", "-c", "env")
+		if err != nil {
+			t.Fatalf("%s: running env: %v\n%s", name, err, out)
+		}
+		env := strings.Split(string(out), "\n")
+		if len(envValues(env, "PATH")) == 0 {
+			t.Fatalf("%s: child env has no PATH; the probe did not see the child's env:\n%s", name, out)
+		}
+		for _, key := range []string{"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"} {
+			if v := envValues(env, key); len(v) != 0 {
+				t.Errorf("%s: child env carries %s=%v, want it absent", name, key, v)
+			}
+		}
+	}
+}
+
+// TestExecEnvForNeverCarriesABDRemoteSelector pins the bd store runner's choke
+// point for bd's ambient remote selector (beads 1.5, BD_REMOTE): gc resolves
+// the scope's store itself, so a bd child it runs never carries one, inherited
+// or overridden, whatever the child is (bd itself, or a shell that runs bd).
+func TestExecEnvForNeverCarriesABDRemoteSelector(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "BD_REMOTE=work"}
+	overrides := map[string]string{"BEADS_DIR": "/x/.beads", "BD_REMOTE": "other"}
+	for _, name := range []string{"bd", "sh"} {
+		got := execEnvFor(name, base, overrides, otelProbeUnused(t))
+		if v := envValues(got, "BD_REMOTE"); len(v) != 0 {
+			t.Errorf("execEnvFor(%q) carries BD_REMOTE=%v, want it absent", name, v)
+		}
+		if v := envValues(got, "BEADS_DIR"); len(v) != 1 || v[0] != "/x/.beads" {
+			t.Errorf("execEnvFor(%q) BEADS_DIR = %v, want the override kept", name, v)
+		}
+	}
+}
+
+// The migrate-consent scrub follows each OS's rule for environment names on
+// any host: exact off Windows, and case-insensitive on Windows, whose native
+// CI lane does not run this package.
+func TestBDMigrateConsentEntryOnFollowsEachOSNameRule(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		windows := goos == "windows"
+		for entry, want := range map[string]bool{
+			"BD_ALLOW_MIGRATE=1":             true,
+			"BD_ALLOW_REMOTE_MIGRATE=true":   true,
+			"bd_allow_migrate=1":             windows,
+			"Bd_Allow_Remote_Migrate=1":      windows,
+			"BD_ALLOW_MIGRATE_LATER=1":       false,
+			"BD_ALLOW_MIGRATE":               true,
+			"GC_BEADS_ALLOW_SCHEMA_BEHIND=1": false,
+		} {
+			if got := isBDMigrateConsentEntryOn(goos, entry); got != want {
+				t.Errorf("isBDMigrateConsentEntryOn(%q, %q) = %v, want %v", goos, entry, got, want)
+			}
+		}
+	}
+}
+
+// The scrub gc's bd children run applies the host's rule: a lowercase
+// consent name is bd's on Windows only.
+func TestBDMigrateConsentEntryFollowsTheHostOSNameRule(t *testing.T) {
+	if got, want := isBDMigrateConsentEntry("bd_allow_migrate=1"), goruntime.GOOS == "windows"; got != want {
+		t.Fatalf(`isBDMigrateConsentEntry("bd_allow_migrate=1") = %v, want %v on %s`, got, want, goruntime.GOOS)
+	}
+	if !isBDMigrateConsentEntry("BD_ALLOW_MIGRATE=1") {
+		t.Fatal(`isBDMigrateConsentEntry("BD_ALLOW_MIGRATE=1") = false`)
+	}
+}
+
+// A bd child's env carries bd's personal-remote opt-out set to 1, exactly once
+// and last, whatever the inherited env or the overrides said, so gc's bd never
+// sends the user's saved login for the store's URL.
+func TestExecEnvForPinsBdPersonalRemotesOff(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "BD_NO_PERSONAL_REMOTES=0"}
+	overrides := map[string]string{"BEADS_DIR": "/x/.beads", "BD_NO_PERSONAL_REMOTES": "false"}
+	for _, name := range []string{"bd", "sh"} {
+		got := execEnvFor(name, base, overrides, otelProbeUnused(t))
+		if v := envValues(got, "BD_NO_PERSONAL_REMOTES"); len(v) != 1 || v[0] != "1" {
+			t.Errorf("execEnvFor(%q) BD_NO_PERSONAL_REMOTES = %v, want exactly one entry set to 1", name, v)
+		}
+		if last := got[len(got)-1]; last != "BD_NO_PERSONAL_REMOTES=1" {
+			t.Errorf("execEnvFor(%q) last entry = %q, want the opt-out last", name, last)
+		}
+	}
+}
+
+// WithoutBDAmbientRemotes drops the selectors and any inherited opt-out value,
+// keeps every other entry in order, and appends the opt-out on.
+func TestWithoutBDAmbientRemotesPinsTheOptOutLast(t *testing.T) {
+	in := []string{"A=1", "BD_REMOTE=work", "BD_NO_PERSONAL_REMOTES=0", "B=2", "BD_NO_PERSONAL_REMOTES=no"}
+	got := WithoutBDAmbientRemotes(in)
+	want := []string{"A=1", "B=2", "BD_NO_PERSONAL_REMOTES=1"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("WithoutBDAmbientRemotes(%q) = %q, want %q", in, got, want)
+	}
+	if in[2] != "BD_NO_PERSONAL_REMOTES=0" {
+		t.Fatal("WithoutBDAmbientRemotes modified its input")
 	}
 }

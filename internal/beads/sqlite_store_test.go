@@ -1463,12 +1463,12 @@ func TestUnsetMetadataOnPathsThatCannotRemoveAKey(t *testing.T) {
 // repeated `--unset-metadata <key>` per key, which bd applies after every
 // --set-metadata regardless of argv order.
 func TestBdUpdateArgsRenderUnsetMetadataAfterSets(t *testing.T) {
-	args := bdUpdateArgs("gc-1", UpdateOpts{
+	args, _ := bdUpdateArgs("gc-1", UpdateOpts{
 		Metadata:      map[string]string{"gc.outcome": "pass"},
 		UnsetMetadata: []string{"a", "b"},
 	})
 	got := strings.Join(args, " ")
-	want := "update --json gc-1 --set-metadata gc.outcome=pass --unset-metadata a --unset-metadata b"
+	want := "update --json --set-metadata gc.outcome=pass --unset-metadata a --unset-metadata b -- gc-1"
 	if got != want {
 		t.Errorf("bdUpdateArgs = %q, want %q", got, want)
 	}

@@ -44,6 +44,7 @@ go_test(
         "extmsg_test.go",
         "helpers_test.go",
         "http_adapter_test.go",
+        "inbound_membership_repair_test.go",
         "outbound_test.go",
         "rebind_test.go",
         "session_directory_test.go",

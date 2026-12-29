@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -17,6 +18,30 @@ type ResolvedRuntime struct {
 	SessionEnv map[string]string
 	Resume     sessionpkg.ProviderResume
 	Hints      runtime.Config
+	// StartRefusal is why an existing session must not be started or resumed,
+	// nil when it may be. A live one still takes input, and every session can be
+	// read, stopped and closed.
+	StartRefusal error
+}
+
+// RefusedRuntime is the runtime of an existing session that no provider resolves
+// for and that must not be started because of refusal: what the session stored,
+// for a handle that reaches a live one. Nil when nothing refuses.
+func RefusedRuntime(info sessionpkg.Info, refusal error) *ResolvedRuntime {
+	if refusal == nil {
+		return nil
+	}
+	return &ResolvedRuntime{
+		Command:  cmp.Or(info.Command, info.Provider, info.Template),
+		WorkDir:  info.WorkDir,
+		Provider: cmp.Or(info.Provider, info.Template),
+		Resume: sessionpkg.ProviderResume{
+			ResumeFlag:    info.ResumeFlag,
+			ResumeStyle:   info.ResumeStyle,
+			ResumeCommand: info.ResumeCommand,
+		},
+		StartRefusal: refusal,
+	}
 }
 
 // ResolvedSessionConfig describes a new session-backed worker handle whose
@@ -99,6 +124,7 @@ func SessionSpecForResolvedRuntime(cfg ResolvedSessionConfig) (SessionSpec, erro
 		Resume:       cfg.Runtime.Resume,
 		Hints:        cfg.Runtime.Hints,
 		Metadata:     cfg.Metadata,
+		StartRefusal: cfg.Runtime.StartRefusal,
 	}, nil
 }
 
@@ -121,6 +147,7 @@ func applyResolvedRuntimeToSessionSpec(spec *SessionSpec, runtime *ResolvedRunti
 	spec.Env = normalized.SessionEnv
 	spec.Resume = normalized.Resume
 	spec.Hints = normalized.Hints
+	spec.StartRefusal = normalized.StartRefusal
 	if strings.TrimSpace(spec.Hints.WorkDir) == "" {
 		spec.Hints.WorkDir = strings.TrimSpace(spec.WorkDir)
 	}

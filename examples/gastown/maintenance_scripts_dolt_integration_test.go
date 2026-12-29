@@ -5,14 +5,16 @@ package gastown_test
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/test/dolttest"
 )
 
 func TestReaperWorkflowRootCleanupRealDoltSemantics(t *testing.T) {
@@ -84,7 +86,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v", err)
 	}
-	if !strings.Contains(string(bdData), " issue-close --reason stale inactive workflow root auto-closed by reaper") {
+	if !loggedCloseWithReason(string(bdData), "issue-close", "stale inactive workflow root auto-closed by reaper") {
 		t.Fatalf("reaper did not close city workflow issue root through bd close:\n%s", bdData)
 	}
 
@@ -308,51 +310,25 @@ func runDoltSQLForMaintenanceTest(t *testing.T, doltPath, dir, query string) str
 
 func startDoltServerForMaintenanceTest(t *testing.T, doltPath, dataDir string, extraEnv ...string) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	if err := listener.Close(); err != nil {
-		t.Fatalf("Close listener: %v", err)
-	}
-
-	logPath := filepath.Join(dataDir, "sql-server.log")
-	logFile, err := os.Create(logPath)
-	if err != nil {
-		t.Fatalf("Create(%s): %v", logPath, err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, doltPath, "sql-server",
-		"-H", "127.0.0.1",
-		"-P", fmt.Sprintf("%d", port),
-		"--data-dir", dataDir,
-		"--loglevel", "warning",
-	)
-	cmd.Env = append(os.Environ(), extraEnv...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		t.Fatalf("Start dolt sql-server: %v", err)
-	}
-
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-waitCh:
-		case <-time.After(10 * time.Second):
-			_ = cmd.Process.Kill()
-			<-waitCh
-		}
-		_ = logFile.Close()
+	srv := dolttest.StartSQLServer(t, dolttest.SQLServerSpec{
+		Dolt: doltPath,
+		Args: func(port int) []string {
+			return []string{
+				"sql-server",
+				"-H", "127.0.0.1",
+				"-P", fmt.Sprintf("%d", port),
+				"--data-dir", dataDir,
+				"--loglevel", "warning",
+			}
+		},
+		Env:     append(os.Environ(), extraEnv...),
+		LogPath: filepath.Join(dataDir, "sql-server.log"),
 	})
-	return port
+	t.Cleanup(func() {
+		_ = srv.Process.Kill()
+		<-srv.Exited
+	})
+	return srv.Port
 }
 
 func waitForDoltServerForMaintenanceTest(t *testing.T, doltPath string, port int, db string) {
@@ -572,11 +548,11 @@ exit 0
 	if err != nil {
 		t.Fatalf("ReadFile(bd log): %v\nescalations:\n%s", err, escalateData)
 	}
-	if !strings.Contains(string(bdData), "close ord-stale --reason stale:auto-closed by reaper") {
+	if !loggedCloseWithReason(string(bdData), "ord-stale", "stale:auto-closed by reaper") {
 		t.Fatalf("reaper did not close the ordinary stale issue:\nbd calls:\n%s\nescalations:\n%s", bdData, escalateData)
 	}
 	for id := range durableLabels {
-		if strings.Contains(string(bdData), "close "+id+" ") {
+		if slices.Contains(loggedCloseIDs(string(bdData)), id) {
 			t.Fatalf("reaper closed durable extmsg record %s:\n%s", id, bdData)
 		}
 	}
@@ -673,4 +649,15 @@ func queryDoltServerUTCOffsetHours(t *testing.T, doltPath string, port int, db s
 		t.Fatalf("parse UTC offset %q: %v", lines[1], err)
 	}
 	return off
+}
+
+// loggedCloseWithReason reports whether a bd close call in the log passed
+// --reason reason (among the flags before --) with id among its operands.
+func loggedCloseWithReason(log, id, reason string) bool {
+	for _, call := range loggedVerbCalls(log, "close") {
+		if strings.Contains(" "+call.flags+" ", " --reason "+reason+" ") && slices.Contains(call.ids, id) {
+			return true
+		}
+	}
+	return false
 }

@@ -560,6 +560,34 @@ const (
 	StoreDiskWarn     = "gc.store.disk_warn"
 	StoreDiskCritical = "gc.store.disk_critical"
 
+	// Store-health events. Payloads and the degradation classes live in
+	// storehealth_payloads.go.
+	//
+	// StoreDegraded fires when the store health patrol trips a scope after
+	// a confirmed two-probe divergence (or a persistent write-path
+	// rejection). Its payload carries the degradation class, so subscribers
+	// can tell a wedged transport from a backend fault.
+	StoreDegraded = "store.degraded"
+	// StoreRecovered fires when a previously degraded scope's routed probe
+	// passes again.
+	StoreRecovered = "store.recovered"
+	// StoreProbeFailed fires for a single failed patrol probe before the
+	// consecutive-failure threshold is reached. It is the per-cycle
+	// forensic breadcrumb, not the degradation decision.
+	StoreProbeFailed = "store.probe_failed"
+	// BreakerStateChanged fires on every resilience breaker state
+	// transition (closed, open, half-open).
+	BreakerStateChanged = "breaker.state_changed"
+	// ControllerTickCompleted is the controller heartbeat, emitted once per
+	// completed reconcile tick. The stream is unsampled, so it is both a
+	// tick-age and slow-tick signal and a sound basis for tick-period
+	// arithmetic. One event per tick is patrol-cadence volume, not a hot
+	// path.
+	ControllerTickCompleted = "controller.tick_completed"
+	// DoctorAlert fires when a supervisor-cadence doctor check evaluates
+	// to red.
+	DoctorAlert = "doctor.alert"
+
 	// BackendCredentialResolved records that a credential for a storage
 	// backend was resolved for one scope. The payload names the backend,
 	// the scope and the resolution tier that supplied the value; it MUST
@@ -577,6 +605,15 @@ const (
 	// condition that should never happen, or that needs an operator. The
 	// payload's "alert" names it (cmd/gc reconcile_observe_v2.go).
 	ReconcilerAlert = "reconciler.alert"
+
+	// SessionStartupHealthAlert fires once per startup-health episode, when a
+	// session's consecutive cold-start failures cross the quarantine
+	// threshold. session.cold_start_timeout is emitted per attempt and is a
+	// raw datapoint; this is the escalation, carrying the consecutive count,
+	// the failure kind and how long starts are held back. AlertDisposition on
+	// the episode latches it to one alert per episode; a successful start
+	// clears the episode so the next one alerts independently (sr-xf2xj).
+	SessionStartupHealthAlert = "session.startup_health_alert"
 
 	// Emergency events are dolt-independent escalation records written to
 	// .gc/emergency and mirrored into the city event log.
@@ -762,6 +799,9 @@ var KnownEventTypes = []string{
 	EventsRotated,
 	StoreMaintenanceDone, StoreMaintenanceFailed,
 	StoreDiskWarn, StoreDiskCritical,
+	StoreDegraded, StoreRecovered, StoreProbeFailed,
+	BreakerStateChanged,
+	ControllerTickCompleted, DoctorAlert,
 	BackendCredentialResolved,
 	EmergencySignaled, EmergencyAcked,
 	BeadsConditionalWritesDegraded, BeadsBlockedRecomputed,
@@ -771,9 +811,10 @@ var KnownEventTypes = []string{
 	StorageBindingUnconverged, StorageBindingUncheckable,
 	StorageBindingNotConfigured, StorageBindingStranded,
 	StorageRigImport, StorageRigResidue,
-	// ProviderHealthGateAlert and ReconcilerAlert are intentionally omitted
-	// from KnownEventTypes. Each is emitted by the reconciler but its typed
-	// SSE payload is not yet registered in internal/api (the payload registration lives in a
+	// ProviderHealthGateAlert, ReconcilerAlert and SessionStartupHealthAlert
+	// are intentionally omitted from KnownEventTypes. Each is emitted by the
+	// reconciler but its typed SSE payload is not yet registered in
+	// internal/api (the payload registration lives in a
 	// follow-up that adds the full SSE projection). Until then, subscribers
 	// receive it via the custom-event envelope.
 }

@@ -89,7 +89,11 @@ func managedDoltOwnedListenerIdentity(cityPath string, layout managedDoltRuntime
 	if holder == recorded {
 		owned, deleted = true, processHasDeletedDataInodes(holder, layout.DataDir)
 	} else {
-		owned, deleted = inspectManagedDoltOwnership(holder, layout)
+		var inspectErr error
+		owned, deleted, inspectErr = inspectManagedDoltOwnership(holder, layout)
+		if inspectErr != nil {
+			return managedDoltServerIdentity{}, false
+		}
 	}
 	if !owned || deleted {
 		return managedDoltServerIdentity{}, false

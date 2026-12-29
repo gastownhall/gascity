@@ -209,6 +209,7 @@ var builtinAuthorship = map[string]Authorship{
 	SessionPendingCleared:                 AuthorController,
 	ReconcilerAlert:                       AuthorController,
 	ProviderHealthGateAlert:               AuthorController,
+	SessionStartupHealthAlert:             AuthorController,
 	ProviderSwapped:                       AuthorController,
 
 	// Controller: bead repairs and graph execution facts the controller
@@ -287,6 +288,12 @@ var builtinAuthorship = map[string]Authorship{
 	StoreMaintenanceFailed:          AuthorController,
 	StoreDiskWarn:                   AuthorController,
 	StoreDiskCritical:               AuthorController,
+	StoreDegraded:                   AuthorController,
+	StoreRecovered:                  AuthorController,
+	StoreProbeFailed:                AuthorController,
+	BreakerStateChanged:             AuthorController, // the reconciler's capacity breakers (cmd/gc/endpoint_capacity.go)
+	ControllerTickCompleted:         AuthorController,
+	DoctorAlert:                     AuthorController,
 	ProjectIdentityStamped:          AuthorController,
 	StorageBindingConverged:         AuthorController,
 	StorageBindingGenesis:           AuthorController,

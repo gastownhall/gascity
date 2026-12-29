@@ -101,7 +101,7 @@ func TestCompactScriptRunnerDoesNotBlockOnPipeHeldByLeakedChild(t *testing.T) {
 	// The script exits at once and leaves a background sleep that inherited
 	// its stdout and stderr, which is what keeps the pipe open.
 	script := "#!/bin/sh\nsleep 60 &\necho $! > '" + pidFile + "'\n"
-	if err := os.WriteFile(filepath.Join(scriptDir, "run.sh"), []byte(script), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(scriptDir, "run.sh"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake run.sh: %v", err)
 	}
 	t.Cleanup(func() { killLeakedChild(t, pidFile) })

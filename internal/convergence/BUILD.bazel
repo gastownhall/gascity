@@ -31,12 +31,14 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/beads",
+        "//internal/beads/contract",
         "//internal/citylayout",
         "//internal/doltauth",
         "//internal/events",
         "//internal/fsys",
         "//internal/gchome",
         "//internal/pathutil",
+        "//internal/processenv",
     ],
 )
 
@@ -44,6 +46,7 @@ go_test(
     name = "convergence_test",
     srcs = [
         "acl_test.go",
+        "artifact_fifo_unix_test.go",
         "artifact_test.go",
         "authorship_test.go",
         "capture_test.go",
@@ -85,6 +88,7 @@ go_test(
         "//internal/processenv",
         "//internal/testenv",
         "//internal/testutil",
+        "@com_github_steveyegge_beads//backend",
     ],
 )
 

@@ -23,10 +23,10 @@ func TestBdStoreChildrenOfAnyReadsAFrontierInTwoCalls(t *testing.T) {
   {"id":"gc-w1","status":"open","ephemeral":true,"dependency_type":"parent-child"},
   {"id":"gc-c2","status":"open","dependency_type":"parent-child"}
 ]`), nil
-		case args[0] == "show" && len(args) == 4:
+		case args[0] == "show" && len(args) == 5:
 			// The exact batch answers gc-c1 only; gc-c2 is resolved by Get.
 			return []byte(`[{"id":"gc-c1","status":"closed","issue_type":"task","parent":"gc-p1"}]`), nil
-		case args[0] == "show" && len(args) == 3 && args[2] == "gc-c2":
+		case args[0] == "show" && len(args) == 4 && args[3] == "gc-c2":
 			return []byte(`[{"id":"gc-c2","status":"open","issue_type":"task","parent":"gc-p2"}]`), nil
 		}
 		return nil, fmt.Errorf("unexpected bd %v", args)
@@ -43,10 +43,10 @@ func TestBdStoreChildrenOfAnyReadsAFrontierInTwoCalls(t *testing.T) {
 	if want := []string{"gc-c1<gc-p1", "gc-c2<gc-p2"}; !slices.Equal(got, want) {
 		t.Fatalf("children = %v, want %v (full rows, ephemeral dropped)", got, want)
 	}
-	if want := "dep list gc-p1 gc-p2 --direction=up --type=parent-child --json"; strings.Join(calls[0], " ") != want {
+	if want := "dep list --direction=up --type=parent-child --json -- gc-p1 gc-p2"; strings.Join(calls[0], " ") != want {
 		t.Fatalf("first call = %q, want %q", strings.Join(calls[0], " "), want)
 	}
-	if want := "show --json gc-c1 gc-c2"; strings.Join(calls[1], " ") != want {
+	if want := "show --json -- gc-c1 gc-c2"; strings.Join(calls[1], " ") != want {
 		t.Fatalf("second call = %q, want %q", strings.Join(calls[1], " "), want)
 	}
 	if len(calls) != 3 {

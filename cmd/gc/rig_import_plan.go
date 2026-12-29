@@ -265,7 +265,7 @@ func planRigImport(ctx rigPlanContext) rigImportPlan {
 				// rig minted it again after the import.
 				reused = append(reused, b.ID)
 				continue
-			case h.Metadata[infraMigrationStampKey] != "" && beadCopyDifference(b, h) == "":
+			case h.Metadata[infraMigrationStampKey] != "" && beadCopyDifference(infraCarryParkedHold(b), h) == "":
 				plan.Shared = append(plan.Shared, b.ID)
 				inBinding[b.ID] = true
 				continue
@@ -371,6 +371,13 @@ func rigScopeIsForeign(ref, rig, cityName string) bool {
 // elsewhereCandidates names the blockers the plan must look for outside the
 // rig and the binding: targets of an open infrastructure row's blocking or
 // membership edge that neither holds.
+//
+// A blocking edge's ':'-holding target that bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral: a typed literal such as
+// "discovered-from:<id>" stored as a blocks target) is not looked for: the
+// plan gives it the answer a target no store holds gets, and a store that
+// refuses such an id would otherwise read as one that could not be read,
+// refusing the import.
 func elsewhereCandidates(snap rigSnapshot, gen coordclass.Generation, held map[string]beads.Bead) []string {
 	want := map[string]bool{}
 	moves := infraClassMoves(gen)
@@ -380,7 +387,11 @@ func elsewhereCandidates(snap rigSnapshot, gen coordclass.Generation, held map[s
 		}
 		for _, d := range snap.down[b.ID] {
 			to := d.DependsOnID
-			if !beads.IsReadyBlockingDependencyType(d.Type) && !rigMembershipEdge(d.Type) {
+			blocking := beads.IsReadyBlockingDependencyType(d.Type)
+			if !blocking && !rigMembershipEdge(d.Type) {
+				continue
+			}
+			if blocking && beads.BlockingTargetIsExternalLiteral(b.ID, to) {
 				continue
 			}
 			if _, ok := snap.byID[to]; ok || strings.HasPrefix(to, "external:") {
@@ -415,7 +426,8 @@ func bindingIDsToProbe(snap rigSnapshot, gen coordclass.Generation) []string {
 
 // rigImportRow returns the form of b the import creates in the binding: the
 // import stamp, the scope when b carries none, the record of the boundary
-// edges not copied, and the create-time dependency shorthands stripped (as
+// edges not copied, a status hold the binding cannot record carried as a
+// parked hold, and the create-time dependency shorthands stripped (as
 // infraMigrationRow strips them).
 func rigImportRow(b beads.Bead, rig string, records []rigCrossEdgeRecord) beads.Bead {
 	metadata := make(beads.StringMap, len(b.Metadata)+3)
@@ -435,7 +447,9 @@ func rigImportRow(b beads.Bead, rig string, records []rigCrossEdgeRecord) beads.
 	b.Dependencies = nil
 	b.Needs = nil
 	b.IsBlocked = nil
-	return b
+	// A hold bd keeps in the status crosses as a parked hold, as the city
+	// copy carries it (ga-uv5rch).
+	return infraCarryParkedHold(b)
 }
 
 // rigImportHashFloor is the bd min_hash_length the rig needs once the

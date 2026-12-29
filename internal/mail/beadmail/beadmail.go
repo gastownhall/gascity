@@ -423,18 +423,32 @@ func (p *Provider) InboxRecipients(recipients []string) ([]mail.Message, error) 
 	return p.filterMessagesForRecipients(recipients, false)
 }
 
+// getMessageBead loads the bead at id and enforces the message-type boundary
+// and removed-message visibility that every ID-addressed mail operation
+// (Get, Read, MarkRead, MarkUnread, Reply) must honor identically. Factored
+// out so that boundary can't drift between callers the way it did before:
+// Get checked b.Type != messageBeadType but Read/MarkRead/MarkUnread did not,
+// letting a task/session/other bead be loaded and mutated as mail.
+func (p *Provider) getMessageBead(operation, id string) (beads.Bead, error) {
+	b, err := p.store.Get(id)
+	if err != nil {
+		return beads.Bead{}, beadmailError(operation, err)
+	}
+	if b.Type != messageBeadType {
+		return beads.Bead{}, fmt.Errorf("beadmail %s: bead %s is type %q, not message", operation, id, b.Type)
+	}
+	if isRemovedMessageBead(b) {
+		return beads.Bead{}, beadmailError(operation, beads.ErrNotFound)
+	}
+	return b, nil
+}
+
 // Get retrieves a message by ID without marking it read.
 // Returns an error if the bead is not a message type.
 func (p *Provider) Get(id string) (mail.Message, error) {
-	b, err := p.store.Get(id)
+	b, err := p.getMessageBead("get", id)
 	if err != nil {
-		return mail.Message{}, beadmailError("get", err)
-	}
-	if b.Type != messageBeadType {
-		return mail.Message{}, fmt.Errorf("beadmail get: bead %s is type %q, not message", id, b.Type)
-	}
-	if isRemovedMessageBead(b) {
-		return mail.Message{}, beadmailError("get", beads.ErrNotFound)
+		return mail.Message{}, err
 	}
 	return beadToMessage(b), nil
 }
@@ -442,12 +456,9 @@ func (p *Provider) Get(id string) (mail.Message, error) {
 // Read retrieves a message by ID and marks it as read (adds "read" label).
 // The message remains in the store (not closed).
 func (p *Provider) Read(id string) (mail.Message, error) {
-	b, err := p.store.Get(id)
+	b, err := p.getMessageBead("read", id)
 	if err != nil {
-		return mail.Message{}, beadmailError("read", err)
-	}
-	if isRemovedMessageBead(b) {
-		return mail.Message{}, beadmailError("read", beads.ErrNotFound)
+		return mail.Message{}, err
 	}
 	if !hasLabel(b.Labels, "read") {
 		if err := p.store.Update(id, beads.UpdateOpts{
@@ -465,12 +476,8 @@ func (p *Provider) Read(id string) (mail.Message, error) {
 
 // MarkRead marks a message as read (adds "read" label).
 func (p *Provider) MarkRead(id string) error {
-	b, err := p.store.Get(id)
-	if err != nil {
-		return beadmailError("mark-read", err)
-	}
-	if isRemovedMessageBead(b) {
-		return beadmailError("mark-read", beads.ErrNotFound)
+	if _, err := p.getMessageBead("mark-read", id); err != nil {
+		return err
 	}
 	if err := p.store.Update(id, beads.UpdateOpts{
 		Labels:   []string{"read"},
@@ -484,12 +491,8 @@ func (p *Provider) MarkRead(id string) error {
 
 // MarkUnread marks a message as unread (removes "read" label).
 func (p *Provider) MarkUnread(id string) error {
-	b, err := p.store.Get(id)
-	if err != nil {
-		return beadmailError("mark-unread", err)
-	}
-	if isRemovedMessageBead(b) {
-		return beadmailError("mark-unread", beads.ErrNotFound)
+	if _, err := p.getMessageBead("mark-unread", id); err != nil {
+		return err
 	}
 	return p.store.Update(id, beads.UpdateOpts{
 		RemoveLabels: []string{"read"},
@@ -551,8 +554,8 @@ func (p *Provider) Archive(id string) error {
 // closeArchived marks an unread message read, then closes it. Archive means
 // "dismissed", and a dismissed message left unread was lost twice over: it
 // kept reading as unread in any history view, and the read-gated retention
-// sweep (SweepReadMessagesBefore / PurgeReadMessageWisps) never reclaims an
-// unread message, so it lingered forever. Marking read first is the
+// sweep and mail arm (SweepReadMessagesBefore / PurgeReadMessageWisps) never
+// select an unread message, so it lingered unreclaimed. Marking read first is the
 // same order ArchiveInjectedAutoHandoffs already uses. alreadyRead skips the
 // write when the caller has seen the read label.
 func (p *Provider) closeArchived(id string, alreadyRead bool) error {
@@ -649,9 +652,10 @@ func (p *Provider) ArchiveMatching(filter ArchiveFilter) ([]mail.Message, []mail
 // handoff carries before a crash/race/re-cycle. Marking read stops re-injection
 // (CheckAutoHandoffs fetches only unread); closing with RetentionSweepCloseReason
 // keeps the bead addressable (isRemovedMessageBead treats it as system-aged, not
-// user-removed) so an unconsumed handoff stays recoverable, and the already-correct
-// read-gated TTL sweep (PurgeReadMessageWisps) reclaims it later — one unified
-// retention path, no special-case delete, no permanent data loss.
+// user-removed) so an unconsumed handoff stays recoverable, and a purge reclaims
+// it later (the opt-in wisp GC mail arm PurgeReadMessageWisps when enabled, or the
+// reaper's closed-wisp purge) — one unified retention path, no special-case
+// delete, no permanent data loss.
 func (p *Provider) ArchiveInjectedAutoHandoffs(ids []string) error {
 	var (
 		errs     []error
@@ -694,9 +698,9 @@ func isUnreadInjectedAutoHandoff(b beads.Bead) bool {
 // archiveInjectedAutoHandoffs marks each injected handoff read and closes it,
 // retain-addressable, mirroring SweepReadMessagesBefore: mail.read (so a later
 // SessionStart does not re-inject it, a read-back reports it read, and the
-// read-gated purge can reclaim it), the retention close_reason (so
+// read-gated mail arm can reclaim it), the retention close_reason (so
 // isRemovedMessageBead keeps the closed handoff addressable — recoverable —
-// until PurgeReadMessageWisps reclaims it) and the "read" label. Never a hard
+// until a purge reclaims it) and the "read" label. Never a hard
 // delete.
 //
 // It writes in two phases. First every handoff is closed, each by one
@@ -847,26 +851,13 @@ func (p *Provider) CheckAutoHandoffs(recipients []string) ([]mail.Message, error
 
 // Reply creates a reply to an existing message. Inherits ThreadID from the
 // original, sets ReplyTo to the original's ID. Reply is addressed to the
-// original sender.
+// original sender, except when the replier IS that sender: then the other
+// party on the thread is the original's recipient, and the reply goes there.
+// A reply is never addressed to its own sender.
 func (p *Provider) Reply(id, from, subject, body string) (mail.Message, error) {
-	original, err := p.store.Get(id)
+	original, err := p.getMessageBead("reply", id)
 	if err != nil {
-		return mail.Message{}, beadmailError("reply", err)
-	}
-	if isRemovedMessageBead(original) {
-		return mail.Message{}, beadmailError("reply", beads.ErrNotFound)
-	}
-	toSessionID := strings.TrimSpace(original.Metadata[fromSessionIDMetadataKey])
-	to := toSessionID
-	if to == "" {
-		to = strings.TrimSpace(original.From)
-	}
-	if to == "" {
-		return mail.Message{}, fmt.Errorf("beadmail reply: original message %s has no sender to reply to", id)
-	}
-	toDisplay := strings.TrimSpace(original.Metadata[fromDisplayMetadataKey])
-	if toDisplay == "" {
-		toDisplay = strings.TrimSpace(original.From)
+		return mail.Message{}, err
 	}
 	from, metadata, err := p.resolveSenderRoute(from)
 	if err != nil {
@@ -874,6 +865,10 @@ func (p *Provider) Reply(id, from, subject, body string) (mail.Message, error) {
 	}
 	if metadata == nil {
 		metadata = make(map[string]string)
+	}
+	to, toSessionID, toDisplay, err := replyRecipient(original, id, from, metadata[fromSessionIDMetadataKey])
+	if err != nil {
+		return mail.Message{}, err
 	}
 	if toSessionID != "" {
 		metadata[toSessionIDMetadataKey] = toSessionID
@@ -893,7 +888,7 @@ func (p *Provider) Reply(id, from, subject, body string) (mail.Message, error) {
 		Title:       deriveReplyTitle(subject, original.Title, body),
 		Description: body,
 		Type:        messageBeadType,
-		Assignee:    to, // reply goes back to sender
+		Assignee:    to, // the other party on the thread
 		From:        from,
 		Labels:      labels,
 		Metadata:    metadata,
@@ -903,6 +898,52 @@ func (p *Provider) Reply(id, from, subject, body string) (mail.Message, error) {
 		return mail.Message{}, fmt.Errorf("beadmail reply: %w", err)
 	}
 	return beadToMessage(b), nil
+}
+
+// replyRecipient picks the other party on the thread for a reply from from
+// (whose resolved session ID is replierSessionID) to original. It is the
+// original's sender unless the replier is that sender, in which case it is the
+// original's recipient. It errors rather than address a reply to its own sender.
+func replyRecipient(original beads.Bead, id, from, replierSessionID string) (to, toSessionID, toDisplay string, err error) {
+	parentSessionID := strings.TrimSpace(original.Metadata[fromSessionIDMetadataKey])
+	parentFrom := strings.TrimSpace(original.From)
+	parentDisplay := strings.TrimSpace(original.Metadata[fromDisplayMetadataKey])
+	if parentDisplay == "" {
+		parentDisplay = parentFrom
+	}
+
+	// Send stamps only the sender's identity, so the original's recipient is
+	// known only as its Assignee (plus any to_* metadata a reply carries). The
+	// replier owns the parent when both carry the same session ID, or, when
+	// either side lacks a session identity, the same address.
+	replyingToOwnMessage := (replierSessionID != "" && parentSessionID != "" && replierSessionID == parentSessionID) ||
+		((replierSessionID == "" || parentSessionID == "") && from != "" && from == parentDisplay)
+
+	if replyingToOwnMessage {
+		to = strings.TrimSpace(original.Assignee)
+		toSessionID = strings.TrimSpace(original.Metadata[toSessionIDMetadataKey])
+		toDisplay = strings.TrimSpace(original.Metadata[toDisplayMetadataKey])
+		if toDisplay == "" {
+			toDisplay = to
+		}
+		if to == "" {
+			return "", "", "", fmt.Errorf("beadmail reply: original message %s has no other party to reply to", id)
+		}
+	} else {
+		toSessionID = parentSessionID
+		to = toSessionID
+		if to == "" {
+			to = parentFrom
+		}
+		toDisplay = parentDisplay
+		if to == "" {
+			return "", "", "", fmt.Errorf("beadmail reply: original message %s has no sender to reply to", id)
+		}
+	}
+	if (replierSessionID != "" && (toSessionID == replierSessionID || to == replierSessionID)) || (from != "" && (to == from || toDisplay == from)) {
+		return "", "", "", fmt.Errorf("beadmail reply: reply to %s would address its own sender %q", id, from)
+	}
+	return to, toSessionID, toDisplay, nil
 }
 
 // beadmailError wraps a store error for the given mail operation, deliberately
@@ -928,8 +969,10 @@ func beadmailError(operation string, err error) error {
 //
 // Retention-swept read mail is NOT user-removed and must be excluded here. The
 // always-on nudge-mail watchdog closes read mail past its TTL (stamping
-// [RetentionSweepCloseReason]) and PurgeReadMessageWisps deletes it later;
-// between close and purge the message is only system-aged. Gating on bare
+// [RetentionSweepCloseReason]); the sweep never deletes it, and a purge
+// (the opt-in wisp GC mail arm PurgeReadMessageWisps, or the reaper's
+// closed-wisp purge) may delete it later. Until then the message is only
+// system-aged. Gating on bare
 // Status!="open" turned every retention-swept read message into a not-found the
 // moment the sweep ran — an always-on regression for any caller that holds a
 // message ID and re-reads or replies to it after the TTL (a long-latency human
@@ -940,10 +983,12 @@ func isRemovedMessageBead(b beads.Bead) bool {
 	if b.Type != messageBeadType || b.Status == "open" {
 		return false
 	}
-	// Retention-swept mail is system-aged, not user-removed. Read-swept mail
-	// stays addressable until PurgeReadMessageWisps deletes it; unread-swept
-	// mail stays addressable indefinitely (no purge arm collects it). Both
-	// reasons are system-aged, so neither is hidden here.
+	// Retention-swept mail is system-aged, not user-removed. A swept bead,
+	// read or unread, stays closed and addressable by ID until a purge
+	// deletes it: the reaper's closed-wisp purge (bd 1.3.1 or newer) reclaims
+	// either class, the opt-in wisp GC mail arm (PurgeReadMessageWisps) only
+	// read mail. On an older bd, unread-swept mail is retained indefinitely.
+	// Both reasons are system-aged, so neither is hidden here.
 	reason := b.Metadata["close_reason"]
 	return reason != RetentionSweepCloseReason && reason != UnreadRetentionSweepCloseReason
 }
@@ -1120,8 +1165,8 @@ func readMessagesBefore(store beads.MailStore, before time.Time, limit int) ([]b
 // RetentionSweepCloseReason is the canonical close_reason the read-mail
 // retention sweep stamps on a message bead before closing it. It is the marker
 // that tells isRemovedMessageBead a closed message bead is system-aged
-// (retention-swept, still addressable by direct ID until PurgeReadMessageWisps
-// deletes it) rather than user-removed. The production sweep — the always-on
+// (retention-swept, still addressable by direct ID until a purge deletes it)
+// rather than user-removed. The production sweep — the always-on
 // cmd/gc nudge-mail watchdog — passes this constant as SweepReadMessagesBefore's
 // closeReason, keeping the writer and the direct-ID reader in lockstep. The
 // 20-character floor satisfies validation.on-close=error.
@@ -1234,11 +1279,19 @@ func unreadMessagesBefore(store beads.MailStore, before time.Time) ([]beads.Bead
 // recognizes both reasons. The 20-character floor satisfies
 // validation.on-close=error.
 //
-// Unlike [RetentionSweepCloseReason], no purge arm reclaims unread-swept beads
-// today: PurgeReadMessageWisps selects on the mail.read metadata key, which
-// unread mail never carries, and reapOrphanedClosedWisps skips beads without
-// root_bead_id. Such a bead is closed-but-not-reclaimed. Extending reclamation
-// to unread mail is tracked separately.
+// Closing is not reclaiming: the sweep closes the bead and never deletes it,
+// so an unread-swept bead stays in the store, addressable by ID. Unlike
+// [RetentionSweepCloseReason], the wisp GC mail arm never selects it
+// (PurgeReadMessageWisps keys on the mail.read=true metadata, which unread
+// mail does not carry), reapOrphanedClosedWisps skips it (it has no
+// root_bead_id and is not a task), and wisp-compact never sees it. Its only
+// reclaim path is the reaper's closed-wisp purge (order Step 3, bd 1.3.1 or
+// newer), which purges a closed message wisp older than GC_REAPER_PURGE_AGE;
+// on an older supported bd it is retained indefinitely, which is accepted.
+// A later Read or MarkRead by ID writes mail.read=true on such a bead, which
+// makes it eligible for the read arm too: that is the price of keeping swept
+// beads addressable, not a bug. No purge arm for unread-swept mail is planned
+// (ga-vujfwq).
 const UnreadRetentionSweepCloseReason = "mail gc-swept: unread mail bead past gc retention window"
 
 // SweepUnreadMessagesBefore closes unread message beads created before
@@ -1307,6 +1360,11 @@ func CountUnreadMessagesBefore(store beads.MailStore, cutoff time.Time, limit in
 
 // PurgeReadMessageWisps deletes read message beads in the wisp tier (open or
 // closed) created before cutoff — the wisp-GC retention sweep for consumed mail.
+// It is the opt-in mail arm of the wisp GC: the controller runs it only when
+// wisp_gc_interval is positive and [mail] retention_ttl is explicitly positive,
+// and the clock is CreatedAt, not the time of the retention close. Beads that
+// do not carry mail.read=true (unread-swept mail) are never selected; the
+// reaper's closed-wisp purge is their only reclaim path.
 // The candidate query and the delete loop live here because wisp-tier delete is
 // bead-lifecycle behavior the mail.Message domain object omits. Each bead's
 // dependencies are stripped before it is deleted (dependency-free single-row
@@ -1314,22 +1372,34 @@ func CountUnreadMessagesBefore(store beads.MailStore, cutoff time.Time, limit in
 // retention delete semantics). Beads with a zero or not-yet-past CreatedAt are
 // skipped. Per-bead delete failures are joined and returned without aborting the
 // sweep; returns the number of beads purged.
-func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time) (int, error) {
+//
+// limit caps DELETE ATTEMPTS per call (pass 0 for no cap), oldest candidate
+// first, so a large backlog drains across calls instead of one tick. A delete
+// that ran (success or failure) and a live re-verify that failed with anything
+// but NotFound each use one attempt; skipped candidates (not yet aged, gone, or
+// no longer read) use none. The candidate list itself is unbounded: a
+// server-side limit would let skipped rows starve eligible ones behind them.
+// capped reports that the limit stopped the sweep with aged candidates left.
+func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time, limit int) (int, bool, error) {
 	entries, err := store.List(beads.ListQuery{
 		Type:          messageBeadType,
 		Metadata:      map[string]string{mail.ReadMetadataKey: "true"},
 		IncludeClosed: true,
 		TierMode:      beads.TierWisps,
+		Sort:          beads.SortCreatedAsc,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("listing read message wisps: %w", err)
+		return 0, false, fmt.Errorf("listing read message wisps: %w", err)
 	}
-	purged := 0
+	purged, attempts := 0, 0
 	var deleteErr error
 	live := beads.LiveFor(store)
 	for _, entry := range entries {
 		if entry.CreatedAt.IsZero() || !entry.CreatedAt.Before(cutoff) {
 			continue
+		}
+		if limit > 0 && attempts >= limit {
+			return purged, true, deleteErr
 		}
 		// The candidate list above can answer from the CachingStore's stale
 		// view. A message the user just un-read (or that vanished) inside the
@@ -1342,19 +1412,21 @@ func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time) (int, error)
 			continue
 		}
 		if err != nil {
+			attempts++
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("live re-verify of bead %q before delete: %w", entry.ID, err))
 			continue
 		}
 		if current.Metadata[mail.ReadMetadataKey] != "true" {
 			continue
 		}
+		attempts++
 		if err := deleteMessageWispBead(store, entry.ID); err != nil {
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting expired bead %q: %w", entry.ID, err))
 			continue
 		}
 		purged++
 	}
-	return purged, deleteErr
+	return purged, false, deleteErr
 }
 
 // deleteMessageWispBead removes a message wisp bead, stripping its dependencies

@@ -192,6 +192,15 @@ func rigNamespaceCollisionKey(name string) string {
 	return strings.ToLower(FoldIdentity(name))
 }
 
+// RigNamespacesCollide reports whether two rig names name one identity
+// namespace, or one inside the other, once folded like the bead store folds
+// actors and lowercased: the one-namespace rule the federation checks apply to
+// a city's own rigs. A cross-city check that two cities' rigs on one store would
+// claim each other's identities uses it too.
+func RigNamespacesCollide(a, b string) bool {
+	return rigNamespacesCollide(a, b)
+}
+
 // rigNamespacesCollide reports whether the namespaces of two rig names are
 // equal or one contains the other under rigNamespaceCollisionKey.
 func rigNamespacesCollide(a, b string) bool {
