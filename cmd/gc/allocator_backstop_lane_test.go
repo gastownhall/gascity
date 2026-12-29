@@ -2054,8 +2054,9 @@ func TestExternalReadsPacesALateReadBesideASkippedReadyAll(t *testing.T) {
 	})
 }
 
-// Kills: a release that ignores where the skipped read runs in the source.
-// The reverse order: RawOpen fails at once and is skipped; ReadyAll answers
+// Kills: a release offset applied to a skipped RawOpen, which runs first in
+// the source, so the source would be read again while RawOpen is still
+// skipped. The reverse order: RawOpen fails at once and is skipped; ReadyAll answers
 // in 20 s. RawOpen's real calls stay where the backoff puts them unpaced
 // (+0, +60, +180 s); ReadyAll is paced between them.
 func TestExternalReadsPacesALateReadyAllBesideASkippedRawOpen(t *testing.T) {
@@ -2107,6 +2108,102 @@ func TestExternalReadsPacingNeverHoldsAKeptResultPastItsFreshness(t *testing.T) 
 		}
 		if len(list) > 20 {
 			t.Errorf("%d RawOpen reads in 10 minutes: not paced beside the skips (back to back is about 26)", len(list))
+		}
+	})
+}
+
+// Kills: pacing only reads well past the deadline. A read that ends 2 s past
+// the 10 s deadline, the operating point of a loaded http store with a
+// bounded open-set read, is paced with the uncut gap, one patrol.
+func TestExternalReadsPacesAReadJustPastTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const d = 12 * time.Second
+		store := newPacedStore(d)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(d)
+		if p, ok := pacedOf(lane, store); !ok || p.took != d || !p.notBefore.Equal(t0.Add(d+pacedTestPatrol)) {
+			t.Fatalf("pacing %+v (paced=%t), want D %v and notBefore +%v", p, ok, d, d+pacedTestPatrol)
+		}
+		advanceBackstop(pacedTestPatrol - time.Second)
+		wantStarts(t, "inside the gap", store, t0, 0)
+		advanceBackstop(time.Second)
+		wantStarts(t, "at notBefore", store, t0, 0, d+pacedTestPatrol)
+	})
+}
+
+// Kills: a poke that shortens a later pacing. A poke at +25 s starts the read
+// at +40 s (D after the first late end); that read ends late at +60 s, and the
+// old poke, from before it started, does not shorten its pacing: the next
+// read waits for notBefore, +120 s, not +80 s.
+func TestExternalReadsOldPokeDoesNotShortenPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const d = 20 * time.Second
+		store := newPacedStore(d)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+		t0 := time.Now()
+		startBackstopLaneInBubble(t, lane)
+		advanceBackstop(25 * time.Second)
+		lane.poke()
+		advanceBackstop(time.Until(t0.Add(119 * time.Second)))
+		wantStarts(t, "before the second read's notBefore", store, t0, 0, 40*time.Second)
+		advanceBackstop(time.Second)
+		wantStarts(t, "the second read's notBefore", store, t0, 0, 40*time.Second, 120*time.Second)
+	})
+}
+
+// Kills: pacing a source that is not a demand leg, and the pacing of a source
+// no longer read kept for when it is read again.
+func TestExternalReadsPacesOnlyDemandSourcesStillRead(t *testing.T) {
+	lane, _ := newTestBackstopLane(externalReadsEnv{Cfg: demandReadsTestConfig(), CityStore: beads.NewMemStore()})
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	r := &sourceRead{started: t0, patrol: pacedTestPatrol, freshFor: externalReadsFreshPatrols * pacedTestPatrol, deadline: externalReadsSourceDeadline}
+	res := sourceResult{StartedAt: t0, EndedAt: t0.Add(20 * time.Second)}
+	store := beads.NewMemStore()
+	lane.mu.Lock()
+	for _, kind := range []sourceKind{sourceClosedNamed, sourceScaleCheck} {
+		key := keyOf(kind, store)
+		lane.results[key] = res
+		lane.paceLateRead(externalSource{key: key}, res, r)
+		if _, paced := lane.paced[key]; paced {
+			t.Errorf("a late %v source is paced; want only demand legs", kind)
+		}
+	}
+	demand := keyOf(sourceDemand, store)
+	lane.results[demand] = res
+	lane.paceLateRead(externalSource{key: demand}, res, r)
+	_, paced := lane.paced[demand]
+	lane.mu.Unlock()
+	if !paced {
+		t.Fatal("a late demand source is not paced")
+	}
+	lane.collect(nil)
+	if _, paced := pacedOf(lane, store); paced {
+		t.Error("a source no longer read keeps its pacing")
+	}
+}
+
+// Kills: a paced wake left pending once the lane stops.
+func TestExternalReadsStopClearsThePacedWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newPacedStore(20 * time.Second)
+		lane := newPacedTestLane(externalReadsEnv{CityStore: store})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := lane.start(ctx)
+		advanceBackstop(20 * time.Second)
+		lane.mu.Lock()
+		armed := lane.pacedWake != nil
+		lane.mu.Unlock()
+		cancel()
+		<-done
+		if err := lane.join(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		lane.mu.Lock()
+		defer lane.mu.Unlock()
+		if !armed || lane.pacedWake != nil || !lane.pacedWakeAt.IsZero() {
+			t.Fatalf("paced wake armed while running=%t, after stop %v at %v; want it stopped", armed, lane.pacedWake, lane.pacedWakeAt)
 		}
 	})
 }

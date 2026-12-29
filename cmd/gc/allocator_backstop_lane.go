@@ -523,13 +523,14 @@ func (l *externalReadsLane) signal() {
 func (l *externalReadsLane) recording() *externalReadsRecording { return l.rec.Load() }
 
 // start runs the lane until ctx ends and returns a channel closed when it
-// has. The first pass runs at once: until a recording exists every lane-fed
+// has, its paced wake stopped. The first pass runs at once: until a recording exists every lane-fed
 // leg reads partial. A pass that declines (held, no env, shutdown) does not
 // pace the next wake. start may run again once the
 // channel closed.
 func (l *externalReadsLane) start(ctx context.Context) <-chan struct{} {
 	l.wake()
-	return startGatedPacedLane(ctx, l.interval, externalReadsMinGap, l.wakeCh, func(woken bool) bool {
+	done := make(chan struct{})
+	loop := startGatedPacedLane(ctx, l.interval, externalReadsMinGap, l.wakeCh, func(woken bool) bool {
 		reads, steps := l.wantReads.Swap(false), l.wantSteps.Swap(false)
 		ran := false
 		panicked := l.safeTick(func() {
@@ -541,6 +542,23 @@ func (l *externalReadsLane) start(ctx context.Context) <-chan struct{} {
 		}, externalReadsSafeTickTrigger)
 		return ran || panicked
 	})
+	go func() {
+		<-loop
+		l.stopPacedWake()
+		close(done)
+	}()
+	return done
+}
+
+// stopPacedWake stops the wake set for a paced source once the lane has
+// stopped. A restart's first pass, which runs at once, sets it again.
+func (l *externalReadsLane) stopPacedWake() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pacedWake != nil {
+		l.pacedWake.Stop()
+	}
+	l.pacedWake, l.pacedWakeAt = nil, time.Time{}
 }
 
 // join waits until every read and step the lane started has ended, or ctx
@@ -783,8 +801,8 @@ func (l *externalReadsLane) paceLateRead(s externalSource, res sourceResult, r *
 // least one answered; a failure of either leaves the backoff's path unchanged.
 // release is zero, or, for a skipped read, its backoff window's end less where
 // that read runs in the source (ReadyAll after RawOpen, about took), so the
-// skipped read is tried again exactly when it would be unpaced, never later:
-// the two waits never stack.
+// skipped read is tried again no later than it would be unpaced (within the
+// lane's minimum wake gap): the two waits never stack.
 func lateReadRelease(res sourceResult, took time.Duration) (release time.Time, ok bool) {
 	answered := false
 	for _, read := range []struct {
