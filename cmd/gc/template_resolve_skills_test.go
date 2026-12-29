@@ -594,6 +594,56 @@ func TestResolveTemplateAppendsAssignedSkillsPrompt(t *testing.T) {
 		}
 	})
 
+	t.Run("opencode agent lists declared names", func(t *testing.T) {
+		// A skill imported under binding "core" is materialized at the
+		// sink leaf core.task-helper while its SKILL.md declares
+		// task-helper, the only name opencode 1.x registers it under.
+		packDir := t.TempDir()
+		importedSkill := filepath.Join(packDir, "skills", "task-helper")
+		if err := os.MkdirAll(importedSkill, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(importedSkill, "SKILL.md"),
+			[]byte("---\nname: task-helper\ndescription: Help with tasks\n---\nbody\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GC_HOME", t.TempDir())
+		importedCat, err := materialize.LoadCityCatalog(filepath.Join(cityPath, "skills"), config.DiscoveredSkillCatalog{
+			SourceDir:   filepath.Join(packDir, "skills"),
+			PackDir:     packDir,
+			PackName:    "core",
+			BindingName: "core",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := buildParams()
+		params.skillCatalog = &importedCat
+		params.providers["opencode"] = config.ProviderSpec{Command: "echo", PromptMode: "none"}
+		a := &config.Agent{Name: "coder", Scope: "city", Provider: "opencode"}
+		tp, err := resolveTemplate(params, a, a.QualifiedName(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range []string{
+			"## Skills available to this session",
+			"- `task-helper` (directory ID `core.task-helper`; file `.opencode/skills/core.task-helper/SKILL.md`) — Help with tasks *(core)*\n",
+			"- `plan` — Plan the work *(city)*\n",
+			"pass to the `skill` tool",
+			"if the `skill` tool lists skills by directory ID instead, use the labeled directory ID",
+			"read the listed SKILL.md file",
+		} {
+			if !strings.Contains(tp.Prompt, needle) {
+				t.Errorf("opencode prompt missing %q:\n%s", needle, tp.Prompt)
+			}
+		}
+		for _, banned := range []string{"- `core.task-helper`", "load automatically", "SKILL.md name:"} {
+			if strings.Contains(tp.Prompt, banned) {
+				t.Errorf("opencode prompt contains %q:\n%s", banned, tp.Prompt)
+			}
+		}
+	})
+
 	t.Run("opt out", func(t *testing.T) {
 		no := false
 		a := &config.Agent{Name: "quiet", Scope: "city", Provider: "claude", InjectAssignedSkills: &no}
