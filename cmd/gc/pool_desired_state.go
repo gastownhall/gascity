@@ -701,6 +701,60 @@ func computePoolDesiredStatesParkedAt(
 	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
 }
 
+// poolUnmetDemandTraceBeadLimit bounds how many demand bead ids an unmet-demand
+// trace decision names.
+const poolUnmetDemandTraceBeadLimit = 5
+
+// recordUnmetPoolDemand reports to the trace which pools' scale_check demand
+// the tick's desired states left without a session. A pool is unmet when it has
+// scale_check demand yet holds no "new" request in states: no session to
+// create, and none already being created or free to claim the work. Every
+// accepted "new" request, anonymous or bound to an in-flight or protected
+// session, means one is on its way.
+//
+// A template whose canonical singleton alias a live session holds is never
+// unmet: that session serves the demand, which the compute skips for the same
+// reason.
+//
+// It is the controller's observation of a finished compute, called with the
+// demand pass's trace and clock; the compute itself stays free of both.
+func recordUnmetPoolDemand(trace *sessionReconcilerTraceCycle, cfg *config.City, sessionInfos []sessionpkg.Info, states []PoolDesiredState, scaleCheckCounts map[string]int, demand map[string]scaleCheckDemand, now time.Time) {
+	if trace == nil || cfg == nil {
+		return
+	}
+	aliasHeld := canonicalSingletonAliasHeldTemplates(cfg, sessionInfos)
+	creating := make(map[string]bool, len(states))
+	for _, state := range states {
+		for _, req := range state.Requests {
+			if req.Tier == "new" {
+				creating[state.Template] = true
+				break
+			}
+		}
+	}
+	unmet := make(map[string]traceRecordPayload)
+	for i := range cfg.Agents {
+		agent := &cfg.Agents[i]
+		if agent.Suspended {
+			continue
+		}
+		template := agent.QualifiedName()
+		count := scaleCheckCounts[template]
+		if count <= 0 || creating[template] {
+			continue
+		}
+		if _, held := aliasHeld[template]; held {
+			continue
+		}
+		ids := demand[template].WorkBeadIDs
+		unmet[template] = traceRecordPayload{
+			"scale_check": count,
+			"work_beads":  slices.Clone(ids[:min(len(ids), poolUnmetDemandTraceBeadLimit)]),
+		}
+	}
+	trace.observeUnmetPoolDemand(now.UTC(), unmet)
+}
+
 // splitParkedRequests separates a parked seat's requests from the counted
 // ones, keeping each side's order.
 func splitParkedRequests(requests []SessionRequest) (counted, parked []SessionRequest) {
