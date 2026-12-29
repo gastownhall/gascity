@@ -283,6 +283,10 @@ func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bea
 	leg := cs.legs[own]
 	stranding := strands(leg)
 	var pending []string
+	// carried holds the edges of the pending rows whose read vouched for them
+	// (beads.Bead.DependenciesComplete): a native store's Ready read every
+	// candidate's edges for its work-outcome check, so they are not read again.
+	carried := make(map[string][]beads.Dep)
 	cs.mu.Lock()
 	for _, row := range rows {
 		if blocked, done := cs.blocked[legRow{own, row.ID}]; done {
@@ -290,12 +294,15 @@ func (cs *crossStore) blockedRows(ctx context.Context, own int, rows []beads.Bea
 			continue
 		}
 		pending = append(pending, row.ID)
+		if row.DependenciesComplete {
+			carried[row.ID] = row.Dependencies
+		}
 	}
 	cs.mu.Unlock()
 	if len(pending) == 0 {
 		return out, nil
 	}
-	deps, err := legDeps(ctx, leg, pending)
+	deps, err := pendingDeps(ctx, leg, pending, carried)
 	if err != nil {
 		return nil, err
 	}
@@ -537,6 +544,33 @@ func readCopies(ctx context.Context, legs []Leg, ids []string) (map[string][]hel
 				out[id] = append(out[id], heldCopy{label: legs[i].Label, bead: b})
 			}
 		}
+	}
+	return out, nil
+}
+
+// pendingDeps returns the down edges of ids: carried's for a row the read that
+// served it vouched for, and legDeps' for the rest, which it reads only when
+// one is left. A row's carried edges are the ones its own store judged it by,
+// read with the row.
+func pendingDeps(ctx context.Context, leg Leg, ids []string, carried map[string][]beads.Dep) (map[string][]beads.Dep, error) {
+	var unread []string
+	for _, id := range ids {
+		if _, ok := carried[id]; !ok {
+			unread = append(unread, id)
+		}
+	}
+	out := make(map[string][]beads.Dep, len(ids))
+	if len(unread) > 0 {
+		read, err := legDeps(ctx, leg, unread)
+		if err != nil {
+			return nil, err
+		}
+		for id, deps := range read {
+			out[id] = deps
+		}
+	}
+	for id, deps := range carried {
+		out[id] = deps
 	}
 	return out, nil
 }

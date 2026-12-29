@@ -1068,6 +1068,9 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 		previous, hadPrevious = *opts.evicted, true
 	}
 	bead = c.absorbReadyProjectionLocked(id, bead, opts)
+	// The copy does not vouch for its edges (cloneBead): the cache's own copy
+	// of them is c.deps[id], which writes, events and scans move without
+	// touching the row.
 	c.beads[id] = cloneBead(bead)
 	c.trackCloseTransitionLocked(id, previous, hadPrevious, bead, opts.closeAnnounced, opts.closeClaimed)
 	c.trackReadUpdateLocked(id, previous, hadPrevious, bead, opts.announceRead)
@@ -2283,6 +2286,32 @@ func (c *CachingStore) backingRowsCarryDependencies() bool {
 	return ok && backing.listIncludesCompleteDependencies()
 }
 
+// listDependencyOmissionStore is a backing whose listing rows may omit edges
+// the bead has, by design rather than by a projection not yet proven: a
+// NativeDoltStore whose storage a served backend opened. No listing of it will
+// ever vouch for its rows' edges.
+type listDependencyOmissionStore interface {
+	listOmitsDependencies() bool
+}
+
+// backingRowsOmitDependencies reports whether the backing's listing rows may
+// omit edges the bead has (listDependencyOmissionStore).
+func (c *CachingStore) backingRowsOmitDependencies() bool {
+	backing, ok := c.backing.(listDependencyOmissionStore)
+	return ok && backing.listOmitsDependencies()
+}
+
+// cachedEdgesAreGuessesLocked reports whether the deps entries this cache holds
+// are guesses: coverage is incomplete, and the backing's listing rows omit
+// edges by design (backingRowsOmitDependencies). An entry installed from such a
+// row reads as "no edges" whether or not the bead has any. Readiness and edge
+// reads take the backing while it holds (they need depsComplete), and the
+// strict cache-only reads decline rather than judge from such entries.
+// Caller must hold c.mu.
+func (c *CachingStore) cachedEdgesAreGuessesLocked() bool {
+	return !c.depsComplete && c.backingRowsOmitDependencies()
+}
+
 // rowAnswersEdges reports whether b, read from the backing, answers for its
 // edge set: it carries its edges, or the backing declares its rows complete.
 // A row that does not leaves the cached edges standing, which may predate a
@@ -2356,8 +2385,12 @@ func depsFromBeadFields(b Bead) []Dep {
 	return deps
 }
 
+// beadCarriesDependencyFields reports whether b states its edge set: it
+// carries edges, or the read that returned it vouches that it carries all of
+// them, none included (Bead.DependenciesComplete). A row that does neither may
+// omit edges it has.
 func beadCarriesDependencyFields(b Bead) bool {
-	return len(b.Dependencies) > 0 || len(b.Needs) > 0
+	return len(b.Dependencies) > 0 || len(b.Needs) > 0 || b.DependenciesComplete
 }
 
 func cloneDeps(deps []Dep) []Dep {

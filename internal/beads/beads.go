@@ -201,6 +201,17 @@ type Bead struct {
 	// marshaled wire form is unchanged (still string-valued).
 	Metadata     StringMap `json:"metadata,omitempty"`
 	Dependencies []Dep     `json:"dependencies,omitempty"`
+	// DependenciesComplete reports that Dependencies is this row's complete
+	// outgoing edge set, every type, as the read that returned the row took it
+	// from the store's own edge read: a row with none has none. Like Revision it
+	// is store-internal and json:"-", and it describes that one read. A store
+	// sets it only on a row whose edges it read beside the row (a native store's
+	// Get, and the rows of its Ready, whose work-outcome check reads every
+	// candidate's edges). A row that does not set it may omit edges it has.
+	// Every copy a store keeps or serves from its own state drops it
+	// (cloneBead): a CachingStore or MemStore keeps a row's edges beside the
+	// row, and moves them without touching it.
+	DependenciesComplete bool `json:"-"`
 	// Ephemeral routes the bead to the wisps tier on Create. Wisps live in
 	// a separate Dolt table, are not git-synced, and are eligible for TTL
 	// garbage collection. Reads must opt in via ListQuery.TierMode (or the

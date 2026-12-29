@@ -10,6 +10,7 @@ go_library(
         "projection.go",
         "ratchet.go",
         "semantics.go",
+        "served_cell.go",
         "split_stores.go",
         "split_violation.go",
         "strict_store.go",
@@ -21,6 +22,9 @@ go_library(
         "//internal/config",
         "//internal/coordclass",
         "//internal/storeref",
+        "@com_github_steveyegge_beads//:beads",
+        "@com_github_steveyegge_beads//backend/http",
+        "@com_github_steveyegge_beads//issueops",
     ],
 )
 

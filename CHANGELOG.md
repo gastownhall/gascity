@@ -1828,6 +1828,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes command names only on a split city: any flag on it other than a bare
   `-h` or `--help` is refused. Single-store cities are unchanged.
 
+- **A work bead whose blocker is open in another store is no longer served as
+  ready when its work store is served over http.** The controller's cache took
+  that store's rows, which carry no dependency edges, as each bead's whole edge
+  set, so `gc ready`, pool demand and the API's ready read could serve such a
+  bead, and the API's ready read could serve one whose blocker closed with
+  `gc.work_outcome=blocked`. The cache now reads those edges and readiness from
+  the store, and the cross-store check judges a ready row by the edges the
+  store's own ready read already fetched, so it sends no extra request.
+
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
   (the default for a new city) and scopes bd owns in direct mode. A proxy
