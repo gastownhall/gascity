@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	beadsbackend "github.com/steveyegge/beads/backend"
 	bdhttp "github.com/steveyegge/beads/backend/http"
@@ -38,7 +39,7 @@ func TestFullScanHeadroomCheckReportsTheLedgerAgainstTheBound(t *testing.T) {
 		status  doctor.CheckStatus
 		message string
 	}{
-		{name: "not an http store", status: doctor.StatusOK, message: "not a hosted (http) store"},
+		{name: "not an http store", status: doctor.StatusOK, message: "not read in process as an http store"},
 		{name: "a count that failed", ok: true, err: errors.New("counting the work store's ledger: no issues.count"), status: doctor.StatusWarning, message: "not checked: counting"},
 		{name: "a store that did not open", err: errors.New("opening the city bead store: refused"), status: doctor.StatusWarning, message: "not checked: opening the city bead store"},
 		{name: "under 80%", h: at(4867), ok: true, status: doctor.StatusOK, message: "holds 4867 beads of the 7500"},
@@ -161,5 +162,93 @@ func TestFullScanHeadroomCheckCountsAnHTTPWorkStore(t *testing.T) {
 	}
 	if counts != 1 {
 		t.Fatalf("the check sent %d count requests, want one: %v", counts, wire.requests)
+	}
+}
+
+// TestFullScanHeadroomCheckAsGcDoctorRegistersIt is the check as `gc doctor`
+// builds it: buildDoctorChecks over a city whose work store is an http scope,
+// opened by the production opener, which hands the store out under cmd/gc's
+// bead-policy layer. The registered check sees through that layer, sends one
+// count request and reports the ledger near the bound; a check that cannot
+// see the http store under the layer reports it as not read in process.
+func TestFullScanHeadroomCheckAsGcDoctorRegistersIt(t *testing.T) {
+	if !beadsbackend.Registered("http") {
+		t.Cleanup(func() { beadsbackend.Deregister("http") })
+	}
+	registerHTTPBackend()
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cityDir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"metadata.json":    `{"database":"dolt","backend":"http","dolt_database":"gascity","project_id":"proj-headroom"}`,
+		"http_target.json": `{"url":"http://127.0.0.1:1","expect_project_id":"proj-headroom","api":"v0"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(cityDir, ".beads", name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GC_DOLT", "skip")
+	oldPreflight := doctorBeadStorePreflight
+	doctorBeadStorePreflight = func(string, func(string) (beads.Store, error)) error { return nil }
+	t.Cleanup(func() { doctorBeadStorePreflight = oldPreflight })
+
+	wire := &countOnlyV0Transport{total: 6400}
+	base, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := openStoreFactoryForCity
+	openStoreFactoryForCity = func(ctx context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		opts.OpenNativeStore = func() (beads.Store, error) {
+			storage, err := bdhttp.Open(ctx, bdhttp.Target{BaseURL: base}, bdhttp.Options{HTTPClient: &http.Client{Transport: wire}})
+			if err != nil {
+				return nil, err
+			}
+			return beads.NewNativeDoltStoreOverStorageForTest(storage), nil
+		}
+		opts.OpenBdStore = func() (beads.Store, error) { return nil, errors.New("the bd CLI is not this test's store") }
+		return beads.OpenStoreAtForCity(ctx, opts)
+	}
+	t.Cleanup(func() { openStoreFactoryForCity = restore })
+
+	// The production opener wraps the store in the bead-policy layer, which
+	// is what the registered check must see through.
+	opened, err := openStoreForCity(cityDir)(cityDir)
+	if err != nil {
+		t.Fatalf("opening the city store as gc doctor does: %v", err)
+	}
+	if _, _, wrapped := unwrapBeadPolicyStore(opened); !wrapped {
+		t.Fatalf("the production opener returned %T, not a bead-policy store: the test no longer covers the layer", opened)
+	}
+
+	cfg := &config.City{Workspace: config.Workspace{Name: "demo"}}
+	checks := buildDoctorChecks(cityDir, cfg, nil, buildDoctorChecksOpts{SkipCityDoltCheck: true, SkipManagedDoltCheck: true})
+	var check doctor.Check
+	for _, c := range checks {
+		if c.Name() == "work-store-full-scan" {
+			check = c
+		}
+	}
+	if check == nil {
+		t.Fatal("buildDoctorChecks registered no work-store-full-scan check")
+	}
+	res := check.Run(&doctor.CheckContext{CityPath: cityDir})
+	if res.Status != doctor.StatusWarning || !strings.Contains(res.Message, "holds 6400 beads, 85% of the 7500") {
+		t.Fatalf("the registered check = %v %q, want the http city's 6400-row ledger reported near the bound", res.Status, res.Message)
+	}
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+	counts := 0
+	for _, req := range wire.requests {
+		if strings.HasPrefix(req, "/v0/beads/issues:count?") {
+			counts++
+		}
+	}
+	if counts != 1 {
+		t.Fatalf("the registered check sent %d count requests, want one: %v", counts, wire.requests)
 	}
 }

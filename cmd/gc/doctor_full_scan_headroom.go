@@ -79,7 +79,7 @@ func (c *fullScanHeadroomCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResul
 		return res
 	case !ok:
 		res.Status = doctor.StatusOK
-		res.Message = "the city work store is not a hosted (http) store; its full scans are not bounded"
+		res.Message = "the city work store is not read in process as an http store; its full scans are not bounded"
 		return res
 	}
 	res.Payload = fullScanHeadroomPayload{Rows: h.Rows, Bound: h.Bound, NearRows: h.NearRows}

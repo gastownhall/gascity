@@ -533,7 +533,11 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 				if err != nil {
 					return beads.FullScanHeadroom{}, false, fmt.Errorf("opening the city bead store: %w", err)
 				}
-				return beads.FullScanHeadroomOf(ctx, store)
+				// The factory hands out the store under cmd/gc's bead-policy
+				// layer, which beads.As does not see through: count the engine
+				// below it.
+				base, _, _ := unwrapBeadPolicyStore(store)
+				return beads.FullScanHeadroomOf(ctx, base)
 			}))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newHoldLabelRoutedToCheck(cfg, cityPath, storeFactory))
