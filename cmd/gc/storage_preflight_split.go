@@ -593,6 +593,12 @@ func splitBdVouchStatus(cityPath string) (string, bool) {
 		if !bdTrustCacheEntrySame(e, id, set) || e.WalkError != "" {
 			continue
 		}
+		if e.Match == bdMatchOverride {
+			if adm, ok := bdOverrideAdmission(cityPath, bdPath, e.bdTrustVerdict); ok {
+				return fmt.Sprintf("%s is admitted by an operator override against pinned bd %s (cached verdict; gc doctor lists what gc bd refuses on it)", id.Path, bdPinnedBuildLabel(adm.inv)), true
+			}
+			return fmt.Sprintf("%s (cached verdict; its override is no longer recorded), so the split city's gc bd refuses it", bdRefusalSummary(id.Path, bdOverrideVerdictAsRefusal(e.bdTrustVerdict))), false
+		}
 		if adm, ok := bdAdmissionFromVerdict(e.bdTrustVerdict); ok {
 			if !adm.exact() {
 				return fmt.Sprintf("%s is admitted as a later build of pinned bd %s (cached verdict; gc doctor lists what differs)", id.Path, bdPinnedBuildLabel(adm.inv)), true

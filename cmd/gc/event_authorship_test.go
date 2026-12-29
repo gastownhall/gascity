@@ -49,6 +49,21 @@ func TestEverySDKEventTypeHasAnAuthorship(t *testing.T) {
 	}
 }
 
+// TestGcBdEventAuthorship pins the classes of the event types gc bd and gc
+// storage vouch-bd declare (event_authorship.go).
+func TestGcBdEventAuthorship(t *testing.T) {
+	for eventType, want := range map[string]events.Authorship{
+		bdSplitRefusalEvent:    events.AuthorWorker,
+		bdVouchUsedEvent:       events.AuthorWorker,
+		bdOverrideWrittenEvent: events.AuthorController,
+		bdUninventoriedEvent:   events.AuthorController,
+	} {
+		if got, ok := events.RegisteredAuthorship(eventType); !ok || got != want {
+			t.Errorf("%s: authorship %q (registered %v); want %q", eventType, got, ok, want)
+		}
+	}
+}
+
 type constDecl struct {
 	expr ast.Expr
 	file *ast.File
