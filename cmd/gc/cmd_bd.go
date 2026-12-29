@@ -543,13 +543,19 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// city before any guard below reads an id or runs bd
 	// (bd_qualified_operand.go). A bead id never starts with // or -, so the
 	// write-id guard below never reads one that does.
-	if msg, refused := bdOtherServiceRefusal(bdArgs, workStoreClassHolds(cfg) != nil, func() (*bdflags.Inventory, error) {
+	scopeInventory := sync.OnceValues(func() (*bdflags.Inventory, error) {
 		return bdSplitInventoryResolver(cityPath, cfg, target)
-	}); refused {
+	})
+	if msg, refused := bdOtherServiceRefusal(bdArgs, workStoreClassHolds(cfg) != nil, scopeInventory); refused {
 		fmt.Fprintln(stderr, msg) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if ids, ok, _ := bdMutationWriteIDs(bdArgs); ok && slices.ContainsFunc(ids, bdNotABeadID) {
+	// The write guard and the close gate read argv through bdGuardArgsFor
+	// (bd_guard_verb.go): the canonical verb first, whatever alias, leading
+	// global flags or command flags before the verb argv uses. bd itself
+	// still runs bdArgs.
+	guardArgs := bdGuardArgsFor(bdArgs, scopeInventory)
+	if ids, ok, _ := bdMutationWriteIDs(guardArgs); ok && slices.ContainsFunc(ids, bdNotABeadID) {
 		fmt.Fprintln(stderr, bdQualifiedOperandRefusalMsg) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -706,6 +712,9 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, classGuard.notice) //nolint:errcheck // best-effort stderr
 	}
 	bdArgs = classGuard.args
+	// The class guard consumes gc's own flags (--gc-allow-dangling-edges) and
+	// may rewrite the argv: the guard and the gate read the argv bd runs.
+	guardArgs = bdGuardArgsFor(bdArgs, scopeInventory)
 
 	// Disclose which store answers a read-only passthrough, so a zero-row
 	// result is distinguishable from a true empty (gastownhall/gascity#5170).
@@ -767,12 +776,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		guardStore beads.Store
 		guardBeads map[string]beads.Bead
 	)
-	if writeIDs, writeOK, ambiguous := bdMutationWriteIDs(bdArgs); writeOK {
+	if writeIDs, writeOK, ambiguous := bdMutationWriteIDs(guardArgs); writeOK {
 		if ambiguous {
 			fmt.Fprintf(stderr, "gc bd: cannot safely verify bead IDs (unrecognized flag in args %v); aborting to prevent substring-resolution mutation of the wrong bead\n", bdArgs) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		if len(writeIDs) > 0 && bdWriteGuardNeedsRead(bdArgs, writeIDs, target.ScopeRoot) {
+		if len(writeIDs) > 0 && bdWriteGuardNeedsRead(guardArgs, writeIDs, target.ScopeRoot) {
 			store := bdWriteGuardStore(target.ScopeRoot, cityPath, cfg)
 			guardStore = store
 			guardBeads = make(map[string]beads.Bead, len(writeIDs))
@@ -816,7 +825,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// blocks the close only when GC_WORK_RECORD_ENFORCE is set. Reuses the
 	// store/beads the write-ID guard above already opened and read, and the
 	// config the caller already loaded.
-	if runWorkRecordCloseGate(bdArgs, target.ScopeRoot, cityPath, cfg, guardStore, guardBeads, stderr) {
+	if runWorkRecordCloseGate(guardArgs, target.ScopeRoot, cityPath, cfg, guardStore, guardBeads, stderr) {
 		return 1
 	}
 
@@ -861,7 +870,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	cmd.Env = workQueryEnvForDir(env, cmd.Dir)
 	// A session closing work it claimed closes it under the identity the claim
 	// recorded, so bd's assignee check passes without --force.
-	cmd.Env = ownClaimCloseEnv(cmd.Env, bdArgs, guardBeads, os.Getenv)
+	cmd.Env = ownClaimCloseEnv(cmd.Env, guardArgs, guardBeads, os.Getenv)
 
 	// bd refuses `show --watch` in proxied-server mode, the default transport
 	// for a new city, and bd cannot call back into gc. gc serves the watch
@@ -980,7 +989,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 
 	// A close the bd subprocess just made reaches the supervisor's run views
 	// only through the city event log, so announce it (bd_close_events.go).
-	announceBdPassthroughCloses(cityPath, guardStore, guardBeads, bdArgs)
+	announceBdPassthroughCloses(cityPath, guardStore, guardBeads, guardArgs)
 	return 0
 }
 
@@ -1026,6 +1035,9 @@ func invalidBdReleaseIfCurrentArg(value string) bool {
 // All returned IDs must be verified via BdStore.Get (exact-ID guard) before
 // the mutation is forwarded to the bd subprocess.
 func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
+	// An alias (close's done, heartbeat's hb) or a leading global flag does
+	// not hide the verb (bdGuardArgv).
+	args = bdGuardArgv(args, nil)
 	if len(args) == 0 {
 		return nil, false, false
 	}
