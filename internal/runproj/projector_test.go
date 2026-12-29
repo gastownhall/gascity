@@ -1,7 +1,11 @@
 package runproj
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -223,4 +227,175 @@ func equalIDs(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+const (
+	archive1to3      = "events.jsonl.archive-20260507T120000Z-seq-1-3.gz"
+	laterArchive1to3 = "events.jsonl.archive-20260507T130000Z-seq-1-3.gz"
+	rotating1to3     = "events.jsonl.rotating-20260507T120000Z-seq-1-3"
+	rotating4to6     = "events.jsonl.rotating-20260507T122000Z-seq-4-6"
+	activeLog        = "events.jsonl"
+)
+
+// writeEventLog writes evts as JSON lines, gzipped if name ends in .gz.
+func writeEventLog(t *testing.T, dir, name string, evts ...events.Event) {
+	t.Helper()
+	var plain bytes.Buffer
+	enc := json.NewEncoder(&plain)
+	for _, e := range evts {
+		if err := enc.Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := plain.Bytes()
+	if filepath.Ext(name) == ".gz" {
+		var packed bytes.Buffer
+		gz := gzip.NewWriter(&packed)
+		if _, err := gz.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data = packed.Bytes()
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestColdLoadMatchesCollectedReplay holds the streamed cold load to the result
+// of collecting the whole log and applying it: beads, order, cursor and misses.
+func TestColdLoadMatchesCollectedReplay(t *testing.T) {
+	bad := func(seq uint64) events.Event {
+		return events.Event{Seq: seq, Type: events.BeadUpdated, Payload: json.RawMessage(`"not a bead"`)}
+	}
+	other := func(seq uint64) events.Event { return events.Event{Seq: seq, Type: events.SessionWoke, Subject: "w"} }
+	first := []events.Event{
+		beadEvent(1, events.BeadCreated, "b", "open"),
+		beadEvent(2, events.BeadCreated, "a", "open"),
+		bad(3),
+	}
+	second := []events.Event{
+		beadEvent(4, events.BeadCreated, "c", "open"),
+		beadEvent(5, events.BeadUpdated, "b", "open"),
+		beadEvent(6, events.BeadUpdated, "a", "in_progress"),
+	}
+	tests := []struct {
+		name       string
+		files      map[string][]events.Event
+		wantIDs    []string
+		wantStatus map[string]string
+		wantSeq    uint64
+		wantMisses int
+	}{
+		{name: "no log"},
+		{
+			name: "active only", files: map[string][]events.Event{activeLog: first},
+			wantIDs: []string{"b", "a"}, wantSeq: 3, wantMisses: 1,
+		},
+		{
+			name:    "archive and active",
+			files:   map[string][]events.Event{archive1to3: first, activeLog: second},
+			wantIDs: []string{"b", "a", "c"}, wantSeq: 6, wantMisses: 1,
+			wantStatus: map[string]string{"a": "in_progress"},
+		},
+		{
+			name: "newer snapshots and deletion after a rotating file",
+			files: map[string][]events.Event{
+				archive1to3: first, rotating4to6: second,
+				activeLog: {
+					beadEvent(7, events.BeadClosed, "b", "closed"),
+					beadEvent(8, events.BeadDeleted, "c", "open"),
+					beadEvent(9, events.BeadCreated, "d", "open"),
+				},
+			},
+			wantIDs: []string{"b", "a", "d"}, wantSeq: 9, wantMisses: 1,
+			wantStatus: map[string]string{"b": "closed", "a": "in_progress"},
+		},
+		{
+			name: "bad payload in an archive and its rotating twin counts once",
+			files: map[string][]events.Event{
+				archive1to3: first, rotating1to3: first, activeLog: {beadEvent(4, events.BeadDeleted, "b", "open")},
+			},
+			wantIDs: []string{"a"}, wantSeq: 4, wantMisses: 1,
+		},
+		{
+			name:    "bad payload in two archives of one window counts twice",
+			files:   map[string][]events.Event{archive1to3: first, laterArchive1to3: first, activeLog: second},
+			wantIDs: []string{"b", "a", "c"}, wantSeq: 6, wantMisses: 2,
+			wantStatus: map[string]string{"a": "in_progress"},
+		},
+		{
+			name:    "log that ends with other events",
+			files:   map[string][]events.Event{archive1to3: first, activeLog: {other(4), other(5)}},
+			wantIDs: []string{"b", "a"}, wantSeq: 5, wantMisses: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, evts := range tt.files {
+				writeEventLog(t, dir, name, evts...)
+			}
+			path := filepath.Join(dir, activeLog)
+
+			evts, err := events.ReadFilteredWithInFlight(path, events.Filter{})
+			if err != nil {
+				t.Fatalf("ReadFilteredWithInFlight: %v", err)
+			}
+			collected := NewProjector()
+			collected.Apply(evts)
+
+			p := NewProjector()
+			if err := p.ColdLoad(path); err != nil {
+				t.Fatalf("ColdLoad: %v", err)
+			}
+			if !reflect.DeepEqual(p.Beads(), collected.Beads()) {
+				t.Errorf("beads = %+v, collected replay has %+v", p.Beads(), collected.Beads())
+			}
+			if p.LastSeq() != collected.LastSeq() || p.LastSeq() != tt.wantSeq {
+				t.Errorf("lastSeq = %d, want %d (collected replay: %d)", p.LastSeq(), tt.wantSeq, collected.LastSeq())
+			}
+			if p.DecodeMisses() != collected.DecodeMisses() || p.DecodeMisses() != tt.wantMisses {
+				t.Errorf("decodeMisses = %d, want %d (collected replay: %d)", p.DecodeMisses(), tt.wantMisses, collected.DecodeMisses())
+			}
+			if got := idsOf(p.Beads()); !equalIDs(got, tt.wantIDs) {
+				t.Errorf("order = %v, want %v", got, tt.wantIDs)
+			}
+			for _, b := range p.Beads() {
+				if want, ok := tt.wantStatus[b.ID]; ok && b.Status != want {
+					t.Errorf("%s.status = %q, want %q", b.ID, b.Status, want)
+				}
+			}
+		})
+	}
+}
+
+func TestColdLoadErrorLeavesProjectorUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	writeEventLog(t, dir, archive1to3,
+		beadEvent(1, events.BeadCreated, "a", "closed"),
+		beadEvent(2, events.BeadDeleted, "b", "open"),
+		beadEvent(3, events.BeadCreated, "c", "open"))
+	damaged := filepath.Join(dir, "events.jsonl.archive-20260507T120100Z-seq-4-6.gz")
+	if err := os.WriteFile(damaged, []byte("not gzip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	load := func(p *Projector) {
+		p.Apply([]events.Event{
+			beadEvent(1, events.BeadCreated, "a", "open"),
+			beadEvent(2, events.BeadCreated, "b", "open"),
+		})
+	}
+	p, want := NewProjector(), NewProjector()
+	load(p)
+	load(want)
+	if err := p.ColdLoad(filepath.Join(dir, activeLog)); err == nil {
+		t.Fatal("ColdLoad of a damaged archive returned no error")
+	}
+	if !reflect.DeepEqual(p, want) {
+		t.Errorf("projector after a failed load = %+v, want it unchanged: %+v", p, want)
+	}
 }
