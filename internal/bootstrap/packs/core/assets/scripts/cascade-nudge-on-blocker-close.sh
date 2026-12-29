@@ -154,8 +154,8 @@ MEMBERS
 # fails, or that cannot be parsed, proves nothing either: the nudge goes out,
 # as it always has. Uses the dependent's rig args.
 still_held() {
-    _down="$(gc bd dep list "$1" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
-            --direction=down --type=blocks --json 2>/dev/null)" || return 0
+    _down="$(gc bd dep list ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
+            --direction=down --type=blocks --json -- "$1" 2>/dev/null)" || return 0
     printf '%s' "$_down" | jq -r --arg b "$2" '
         def closed_blocked:
             (.metadata // {}) as $m

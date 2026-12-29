@@ -196,6 +196,7 @@ type CachingStore struct {
 	stats          CacheStats
 	onChange       func(source ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)
 	problemf       func(string)
+	logger         *log.Logger
 	problemLog     map[string]cacheProblemLogState
 
 	// lastReconcileLogAt rate-limits the per-reconcile success log line
@@ -235,6 +236,10 @@ type CachingStore struct {
 	eventCheckAfter               func(time.Duration) <-chan time.Time
 	applyEventBeforeCommitForTest func()
 
+	// dirtyRefreshRun is the latest refresh of the dirty rows that
+	// CachedListRefreshing starts (startDirtyRefresh), nil before the first.
+	dirtyRefreshRun atomic.Pointer[dirtyRefresh]
+
 	// ownEmits holds, per row, the snapshots this cache emitted within the
 	// recency window, so applyEvent tells its own echoes from other writers'
 	// events (ownEmission). ownEmitMu guards both and is never held while
@@ -270,9 +275,10 @@ func (o CacheObservation) CacheRev() CacheRevision {
 //
 // A census is admitted only while the whole store's dirty set is empty, so any
 // dirty row withholds a covering census from every consumer. A dirty row is
-// refreshed by its next Get, by a List or Ready that overlays dirty rows, or
-// by the next reconcile. Count and CachedList never refresh one: Count falls
-// back to the backing and CachedList declines. Rows go dirty after:
+// refreshed by its next Get, by a List or Ready that overlays dirty rows, by
+// the refresh CachedListRefreshing starts, or by the next reconcile. Count
+// and CachedList never refresh one: Count falls back to the backing and
+// CachedList declines. Rows go dirty after:
 //   - a conditional write that failed and evicted (precondition, exhausted
 //     retries, or a lost CAS);
 //   - an ambiguous failure of a conditional write or SetMetadataBatch, whose
@@ -685,6 +691,25 @@ func WithClock(now func() time.Time) CachingStoreOption {
 	}
 }
 
+// WithLogger sends the cache's log lines (its reconcile heartbeat, cadence
+// changes, stagger and problems) to logger instead of the standard logger.
+// A nil logger keeps the default. No production cache injects a logger.
+func WithLogger(logger *log.Logger) CachingStoreOption {
+	return func(c *CachingStore) {
+		c.logger = logger
+	}
+}
+
+// logf writes one log line to the cache's logger (WithLogger), the standard
+// logger by default.
+func (c *CachingStore) logf(format string, args ...any) {
+	if c.logger != nil {
+		c.logger.Printf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
 // NewCachingStoreForTest wraps any Store for testing without production prefix
 // validation. It keeps the legacy 3-param onChange (tests do not exercise the
 // typed correlation fields); adaptLegacyOnChange bridges it to production form.
@@ -739,7 +764,7 @@ func (c *CachingStore) SetPrimeRetryDelayForTest(fn func(attempt int) time.Durat
 }
 
 func newCachingStore(backing Store, idPrefix string, onChange func(source ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)) *CachingStore {
-	return &CachingStore{
+	c := &CachingStore{
 		backing:             backing,
 		idPrefix:            normalizeIDPrefix(idPrefix),
 		epoch:               cacheEpochs.Add(1),
@@ -755,13 +780,14 @@ func newCachingStore(backing Store, idPrefix string, onChange func(source Change
 		readyProjectionLost: make(map[string]struct{}),
 		problemLog:          make(map[string]cacheProblemLogState),
 		onChange:            onChange,
-		problemf: func(msg string) {
-			log.Printf("beads cache: %s", msg)
-		},
-		primeRetryDelay: defaultCachePrimeRetryDelay,
-		stopCh:          make(chan struct{}),
-		reconcileKick:   make(chan struct{}, 1),
+		primeRetryDelay:     defaultCachePrimeRetryDelay,
+		stopCh:              make(chan struct{}),
+		reconcileKick:       make(chan struct{}, 1),
 	}
+	c.problemf = func(msg string) {
+		c.logf("beads cache: %s", msg)
+	}
+	return c
 }
 
 // clockNow reads the cache's clock (WithClock), the real one by default.
@@ -771,6 +797,12 @@ func (c *CachingStore) clockNow() time.Time {
 	}
 	return c.now()
 }
+
+// cachePrimeRetryWindow is how long into a full prime its failed full scan
+// may still be retried at once: three attempts that each fail at the read
+// budget fit, as they always did, while a scan that ran longer before failing
+// is left to the reconciler's backoff (prime).
+const cachePrimeRetryWindow = 3 * nativeReadRetryBudget
 
 func defaultCachePrimeRetryDelay(attempt int) time.Duration {
 	return time.Duration(attempt*5) * time.Second
@@ -1101,7 +1133,7 @@ func (c *CachingStore) absorbReadyProjectionLocked(id string, bead Bead, opts ab
 		// Nothing was lost: a row that never carried a verdict keeps answering
 		// from the dependency-derived predicate, which is all the cache ever
 		// had for it. Marking these would decline readiness for every store
-		// with no projection at all (MemStore, DoltLite) and for the rows the
+		// with no projection at all (DoltLite) and for the rows the
 		// projection skips by design (message and gc:nudge rows).
 		return bead
 	}
@@ -1215,7 +1247,7 @@ func effectiveAbsorbDeps(cached []Dep, bead Bead, opts absorbOpts) []Dep {
 //
 // Two conditions, and both are needed. The row must have LOST a verdict this
 // cache held — deliberately narrower than "IsBlocked == nil", which is the
-// NORMAL state for a backing with no projection at all (MemStore, DoltLite) and
+// NORMAL state for a backing with no projection at all (DoltLite) and
 // for the rows every projection skips (closed, message, gc:nudge); declining
 // those would send every readiness read to a live backing scan, the
 // multi-second stall the projection exists to remove. And the row's own edges
@@ -1659,8 +1691,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	var all []Bead
 	var err error
 	var partialErr error
+	primeStart := c.clockNow()
 	for attempt := 1; attempt <= 3; attempt++ {
-		all, err = c.backing.List(cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
+		all, err = ListFullScan(c.backing, cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
 		if err == nil {
 			break
 		}
@@ -1671,6 +1704,14 @@ func (c *CachingStore) prime(ctx context.Context) error {
 			break
 		}
 		c.recordProblem(fmt.Sprintf("prime cache attempt %d/3", attempt), err)
+		if attempt < 3 && c.clockNow().Sub(primeStart) >= cachePrimeRetryWindow {
+			// A full scan that ran this long before failing — a remote store's
+			// may run to RemoteLedgerScanDeadline — is not read again at once:
+			// the reconciler, started once this returns, retries it on its own
+			// failure backoff. That bounds a failing prime to about one long
+			// attempt instead of three.
+			break
+		}
 		if attempt < 3 {
 			delay := defaultCachePrimeRetryDelay(attempt)
 			if c.primeRetryDelay != nil {
@@ -1930,6 +1971,13 @@ func (c *CachingStore) beginLazyFullPrime(now time.Time) (*fullPrimeCycle, bool,
 	if c.primeRunning {
 		return c.primeCycle, false, state != cacheUninitialized
 	}
+	if c.reconciling.Load() {
+		// A reconcile in flight reads the same full scan and installs the
+		// same snapshot (beginReconcile); starting a prime beside it would
+		// only read the store twice for one answer. Its caller takes the
+		// live backing, as for any suppressed prime.
+		return nil, false, true
+	}
 	if c.lastFullPrimeStartedAt.IsZero() {
 		return c.startFullPrimeLocked(), true, false
 	}
@@ -2018,7 +2066,7 @@ func (c *CachingStore) StartReconciler(ctx context.Context, stagger StaggerOptio
 	c.stats.StaggerOffsetMs = offset.Milliseconds()
 	c.mu.Unlock()
 
-	log.Printf("beads cache: stagger=%dms agent=%s", offset.Milliseconds(), agentID)
+	c.logf("beads cache: stagger=%dms agent=%s", offset.Milliseconds(), agentID)
 
 	go func() {
 		defer c.lifecycleWG.Done()

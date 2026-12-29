@@ -53,8 +53,11 @@ const doctorGateSandboxReadTimeout = 5 * time.Second
 // `gc init --beads-transport direct` writes) has no canonical target, so
 // applyGateSandboxLegacyCityManagedEnv projects the managed layout for it
 // instead. The result is sorted so the probe env has a stable order.
-func gateSandboxEnv(cityPath string) []string {
-	gateEnv := convergence.ConditionEnv{CityPath: cityPath, StorePath: cityPath}.Environ()
+func gateSandboxEnv(cityPath string) ([]string, error) {
+	gateEnv, err := convergence.ConditionEnv{CityPath: cityPath, StorePath: cityPath}.Environ()
+	if err != nil {
+		return nil, fmt.Errorf("build gate environment: %w", err)
+	}
 	env := make(map[string]string, len(gateEnv)+1)
 	for _, entry := range gateEnv {
 		if name, value, ok := strings.Cut(entry, "="); ok {
@@ -70,7 +73,7 @@ func gateSandboxEnv(cityPath string) []string {
 		result = append(result, name+"="+value)
 	}
 	slices.Sort(result)
-	return result
+	return result, nil
 }
 
 // applyGateSandboxLegacyCityManagedEnv pins the managed Dolt layout for a city
@@ -210,7 +213,12 @@ func (c *gateSandboxReadCheck) Name() string { return "gate-sandbox-reads" }
 // Run performs a bead read under the gate environment and reports the result.
 func (c *gateSandboxReadCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	res := &doctor.CheckResult{Name: c.Name(), Severity: doctor.SeverityAdvisory}
-	env := gateSandboxEnv(c.cityPath)
+	env, err := gateSandboxEnv(c.cityPath)
+	if err != nil {
+		res.Status = doctor.StatusError
+		res.Message = fmt.Sprintf("cannot build the gate sandbox environment: %v", err)
+		return res
+	}
 	if err := c.probe(c.cityPath, env); err != nil {
 		res.Status = doctor.StatusError
 		res.Message = fmt.Sprintf("bead read failed inside the gate sandbox (the same read succeeded for the controller): %v", err)
@@ -219,7 +227,9 @@ func (c *gateSandboxReadCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 			"check that BEADS_CREDENTIALS_FILE and GC_HOME in the details above point at real, readable paths " +
 			"(gc threads the resolved beads credentials file into the gate env; set BEADS_CREDENTIALS_FILE in the controller's environment to override). " +
 			"Those four are not the whole delta — the controller's read is built by bdRuntimeEnvWithErrorRecoveryContext, so if they look right, " +
-			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough)"
+			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough). " +
+			"For an http (`bd connect`) store, the gate runs BEADS_HTTP_TOKEN_COMMAND with HOME=<city> and a narrow PATH, and bd stops when a configured credential fails: " +
+			"name the helper by an absolute path and make sure it does not read $HOME or ~"
 		return res
 	}
 	res.Status = doctor.StatusOK

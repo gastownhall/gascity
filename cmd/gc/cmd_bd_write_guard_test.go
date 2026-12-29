@@ -77,7 +77,7 @@ func readBdCallLog(t *testing.T, path string) string {
 func TestGcBdWriteGuardAsksBdEvenWhenTheScopeOpensNative(t *testing.T) {
 	_, cityDir := bdSQLRefusalCityDir(t, "")
 	setCwd(t, cityDir)
-	calls := writeBatchGuardBdStub(t, `    "show --json demo-dv7")
+	calls := writeBatchGuardBdStub(t, `    "show --json -- demo-dv7")
       printf '[{"id":"demo-wisp-dv78","status":"open"}]\n' ;;`)
 	stubExactStoreFactory(t, beads.Bead{ID: "demo-wisp-dv78", Title: "matched by prefix", Status: "open", Type: "task"})
 
@@ -101,7 +101,7 @@ func TestGcBdWriteGuardAsksBdEvenWhenTheScopeOpensNative(t *testing.T) {
 func TestGcBdWriteGuardDoesNotOpenTheScopeStore(t *testing.T) {
 	_, cityDir := bdSQLRefusalCityDir(t, "")
 	setCwd(t, cityDir)
-	calls := writeBatchGuardBdStub(t, `    "show --json demo-abc")
+	calls := writeBatchGuardBdStub(t, `    "show --json -- demo-abc")
       printf '[{"id":"demo-abc","status":"open"}]\n' ;;`)
 	opens := stubExactStoreFactory(t, beads.Bead{ID: "demo-abc", Title: "t", Status: "open", Type: "task"})
 
@@ -113,7 +113,7 @@ func TestGcBdWriteGuardDoesNotOpenTheScopeStore(t *testing.T) {
 		t.Fatalf("store opens = %d, want 0: the guard reads through bd", got)
 	}
 	log := readBdCallLog(t, calls)
-	if got := strings.Count(log, "show --json demo-abc"); got != 1 {
+	if got := strings.Count(log, "show --json -- demo-abc"); got != 1 {
 		t.Fatalf("guard reads = %d, want 1:\n%s", got, log)
 	}
 	if !strings.Contains(log, "update demo-abc --status in_progress") {
@@ -159,7 +159,7 @@ func TestGcBdWriteGuardSkipsTheReadWhereBdResolvesIDsExactly(t *testing.T) {
 			writeBoundBackendMetadata(t, cityDir, "http")
 			// The bead reads open until the write is logged, then closed with no
 			// edges: a close's read-back confirms the transition.
-			calls := writeBatchGuardBdStub(t, `    "show --json demo-abc")
+			calls := writeBatchGuardBdStub(t, `    "show --json -- demo-abc")
       if grep -qE '^(close demo-abc|update demo-abc --status closed)' "$LOG"; then
         printf '[{"id":"demo-abc","status":"closed"}]\n'
       else
@@ -175,13 +175,13 @@ func TestGcBdWriteGuardSkipsTheReadWhereBdResolvesIDsExactly(t *testing.T) {
 			if write < 0 {
 				t.Fatalf("the write was not forwarded to bd:\n%s", log)
 			}
-			if got := strings.Count(log[:write], "show --json demo-abc"); got != tc.wantReads {
+			if got := strings.Count(log[:write], "show --json -- demo-abc"); got != tc.wantReads {
 				t.Fatalf("guard reads = %d, want %d:\n%s", got, tc.wantReads, log)
 			}
-			if got := strings.Count(log[write:], "show --json demo-abc"); got != tc.wantReadBacks {
+			if got := strings.Count(log[write:], "show --json -- demo-abc"); got != tc.wantReadBacks {
 				t.Fatalf("read-backs after the write = %d, want %d:\n%s", got, tc.wantReadBacks, log)
 			}
-			if got := strings.Count(log[write:], "dep list demo-abc"); got != tc.wantEdgeReads {
+			if got := strings.Count(log[write:], "dep list --json -- demo-abc"); got != tc.wantEdgeReads {
 				t.Fatalf("edge reads after the write = %d, want %d:\n%s", got, tc.wantEdgeReads, log)
 			}
 		})
@@ -203,9 +203,9 @@ func TestGcBdWriteGuardReadsAnUnprefixedIDWhereBdResolvesIDsExactly(t *testing.T
 			_, cityDir := bdSQLRefusalCityDir(t, "")
 			setCwd(t, cityDir)
 			writeBoundBackendMetadata(t, cityDir, "http")
-			calls := writeBatchGuardBdStub(t, `    "show --json demo-abc abc demo-def")
+			calls := writeBatchGuardBdStub(t, `    "show --json -- demo-abc abc demo-def")
       printf '[{"id":"demo-abc","status":"open"},{"id":"demo-def","status":"open"}]\n' ;;
-    "show --json abc")
+    "show --json -- abc")
       printf '[{"id":"demo-abc","status":"open"}]\n' ;;`)
 
 			var stdout, stderr bytes.Buffer
@@ -232,14 +232,14 @@ func TestGcBdWriteGuardKeepsTheReadWhereBdResolvesFuzzily(t *testing.T) {
 			_, cityDir := bdSQLRefusalCityDir(t, "")
 			setCwd(t, cityDir)
 			writeScopeBackendMetadata(t, cityDir, backend)
-			calls := writeBatchGuardBdStub(t, `    "show --json demo-abc")
+			calls := writeBatchGuardBdStub(t, `    "show --json -- demo-abc")
       printf '[{"id":"demo-abc","status":"open"}]\n' ;;`)
 
 			var stdout, stderr bytes.Buffer
 			if code := doBd([]string{"update", "demo-abc", "--status", "in_progress"}, &stdout, &stderr); code != 0 {
 				t.Fatalf("doBd update = %d, want 0; stderr=%q", code, stderr.String())
 			}
-			if got := strings.Count(readBdCallLog(t, calls), "show --json demo-abc"); got != 1 {
+			if got := strings.Count(readBdCallLog(t, calls), "show --json -- demo-abc"); got != 1 {
 				t.Fatalf("guard reads = %d, want 1", got)
 			}
 		})
@@ -355,7 +355,7 @@ func TestGcBdWriteGuardDecidesAndReadsAtTheRigItWrites(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cityDir, rigDir := guardRigCityDir(t, tc.cityBackend, tc.rigBackend)
 			setCwd(t, cityDir)
-			calls := writeScopeLoggingBdStub(t, `    "show --json rr-abc")
+			calls := writeScopeLoggingBdStub(t, `    "show --json -- rr-abc")
       printf '[{"id":"rr-abc","status":"open"}]\n' ;;`)
 
 			args := []string{"update", "rr-abc", "--status", "in_progress"}
@@ -372,7 +372,7 @@ func TestGcBdWriteGuardDecidesAndReadsAtTheRigItWrites(t *testing.T) {
 			if !samePath(write.cwd, rigDir) || write.rig != "r1" || !samePath(write.beadsDir, filepath.Join(rigDir, ".beads")) {
 				t.Fatalf("the write ran in %+v, want the rig's bd context (%s, GC_RIG=r1)", write, rigDir)
 			}
-			reads := bdCallContextsFor(log, "show --json rr-abc")
+			reads := bdCallContextsFor(log, "show --json -- rr-abc")
 			if len(reads) != tc.wantReads {
 				t.Fatalf("guard reads = %d, want %d:\n%s", len(reads), tc.wantReads, log)
 			}

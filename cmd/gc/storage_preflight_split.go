@@ -590,17 +590,17 @@ func splitBdVouchStatus(cityPath string) (string, bool) {
 	}
 	set := bdflags.InventorySetFingerprint()
 	for _, e := range loadBdTrustCache(cityPath).Entries {
-		if e.bdBinaryID != id || e.InventorySet != set || e.WalkError != "" {
+		if !bdTrustCacheEntrySame(e, id, set) || e.WalkError != "" {
 			continue
 		}
-		if e.Inventory != "" && bdflags.InventoryByName(e.Inventory) != nil {
-			return fmt.Sprintf("%s matched inventory %s (cached verdict)", id.Path, e.Inventory), true
+		if inv := bdflags.InventoryByName(e.Inventory); e.Inventory != "" && inv != nil {
+			return fmt.Sprintf("%s matched pinned bd %s (cached verdict)", id.Path, bdPinnedBuildLabel(inv)), true
 		}
-		return fmt.Sprintf("%s matches no pinned inventory (cached verdict), so the split city's gc bd refuses it: %s", id.Path, strings.Join(e.Diffs, "; ")), false
+		return fmt.Sprintf("%s matches no pinned inventory (cached verdict), so the split city's gc bd refuses it: %s", bdBinaryLabel(e.Version, id.Path, e.SHA256), bdVerdictDiffSummary(e.bdTrustVerdict)), false
 	}
 	if sum, err := fileSHA256(id.Path); err == nil {
 		if v, ok := findBdVouch(cityPath, id.Path, sum, set); ok {
-			return fmt.Sprintf("%s is vouched as inventory %s", id.Path, v.Inventory), true
+			return fmt.Sprintf("%s is vouched as pinned bd %s", id.Path, bdInventoryLabel(v.Inventory)), true
 		}
 	}
 	return fmt.Sprintf("not checked: no cached verdict or vouch for %s; `gc storage vouch-bd` walks it", id.Path), false

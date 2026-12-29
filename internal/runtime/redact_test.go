@@ -44,9 +44,9 @@ func TestSecretEnvValuesFollowsTheAllowList(t *testing.T) {
 func TestProcessSecretEnvValuesSkipsPOSIXNames(t *testing.T) {
 	inert := map[string]string{}
 	for name := range envRedactionInert {
-		// Distinct, above the substitution floor, and shaped like the paths
-		// these actually hold.
-		value := "/inert/" + strings.ToLower(name) + "/value"
+		// Distinct (NO_PROXY and no_proxy are both in the set), above the
+		// substitution floor, and shaped like the paths these actually hold.
+		value := "/inert/" + name + "/value"
 		t.Setenv(name, value)
 		inert[value] = name
 	}
@@ -288,5 +288,22 @@ func TestSetupCommandSecretsCoversBothEnvironments(t *testing.T) {
 	}
 	if !sawInherited {
 		t.Error("the inherited process credential is missing from the secret set")
+	}
+}
+
+// TestNoProxyIsRedactionInert: NO_PROXY lists hosts, not credentials, and its
+// entries (localhost, .internal) appear in nearly any network error, so
+// scrubbing it would blank the diagnostic. The proxy URLs themselves can carry
+// credentials and stay redactable.
+func TestNoProxyIsRedactionInert(t *testing.T) {
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		if redactableEnvValue(name, "localhost,127.0.0.1,.internal") {
+			t.Errorf("%s is being scrubbed out of rendered text", name)
+		}
+	}
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if !redactableEnvValue(name, "http://user:pass@proxy.example.test:3128") {
+			t.Errorf("%s must stay redactable: a proxy URL can carry credentials", name)
+		}
 	}
 }

@@ -199,7 +199,7 @@ The checks that most often stop a real cutover, and what each wants from you:
 | `shared store` | Another registered city uses this city's work store. Under `--force=shared-store:<identity>` it still blocks on rows that name another city's scope, and on an attestation that finds no registered city on the store. | If this city is the only writer of what it migrates, attest the identity the block prints. Move rows that name another city's scope first: no attestation covers them. Register an unregistered co-tenant again (`gc register <path>`). |
 | `rig scopes` | A rig's graph rows have a shape the rig import cannot move without a cross-store edge (an open `tracks`/`parent-child` edge between a graph row and rig work, open work blocked by an open graph row), or a rig store cannot be read. | Do what the named fix says (close the workflow or convoy, finish the work, or remove the edge), or restore access to the rig. Rig history, closed or suspended, no longer blocks: each rig is a `[note]` with what its import would move. |
 | `served binding` | This city already served its infrastructure classes from a different binding. | Verify or recover that binding first. Removing the note is your attestation that you have. |
-| `edge payloads` | The work store cannot be asked what its dependency edges carry — `waits_for` gates store a payload there. | Rehearse on the running city: preflight opens the work store as it finds it, and a stopped managed or proxied city has no server to read. The migration itself starts the provider for its run (Step 4). A store that stays on the bd CLI lane is refused there by the reason it stayed: executable bd hooks (remove or disable them for the window, or wait for ga-qcpgy), schema skew (`bd migrate`), or `GC_BEADS_FORCE_FALLBACK=1` (unset it). The migration probes every edge it and its clear read, cross-store edges included, before writing anything. A generic exec store (one not backed by bd: not `gc-beads-bd`, not `gc-beads-k8s`) is not refused: its protocol carries no payload, so its edges are copied carrying none and the manifest records `#gc:source-payload-blind exec`. A `gc-beads-k8s` store with an edge to read is refused: bd holds payloads the exec protocol cannot report, and no native lane serves it yet, so keep that city unsplit. |
+| `edge payloads` | The work store cannot be asked what its dependency edges carry — `waits_for` gates store a payload there. | Rehearse on the running city: preflight opens the work store as it finds it, and a stopped managed or proxied city has no server to read. The migration itself starts the provider for its run (Step 4). A store that stays on the bd CLI lane is refused there by the reason it stayed: executable bd hooks (remove or disable them for the window, or wait for ga-qcpgy), schema skew (once every bd that shares the work store runs this build's beads series, bd's consent to migrate it: `bd migrate schema`, or the form bd asks for, such as `bd migrate schema --force` with the city stopped on a proxied-server store), or `GC_BEADS_FORCE_FALLBACK=1` (unset it). The migration probes every edge it and its clear read, cross-store edges included, before writing anything. A generic exec store (one not backed by bd: not `gc-beads-bd`, not `gc-beads-k8s`) is not refused: its protocol carries no payload, so its edges are copied carrying none and the manifest records `#gc:source-payload-blind exec`. A `gc-beads-k8s` store with an edge to read is refused: bd holds payloads the exec protocol cannot report, and no native lane serves it yet, so keep that city unsplit. |
 | `destination` | The binding already holds beads this migration did not write. | Find out whose they are before letting a copy overwrite them. |
 
 The `shared store` row judges the city as the migration will, with the city
@@ -751,8 +751,9 @@ How a command gets through:
   tag's. Instead gc walks the binary's `--help` for every visible command and
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
-  inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), and the
-  bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
+  inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
+  (bd 1.4.1 has the same tree), bd 1.5.0-rc.2 (pinned as bd-1.5.0), and
+  the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
   matches one is judged against that inventory; any other is refused, with a `gc_bd.refused` event and a
   `gc doctor` error (check `bd-command-inventory`, which `gc start` also
   warns about). The inventory is bd's own command tree, hidden flags
@@ -760,12 +761,33 @@ How a command gets through:
   with its provenance (commit, build tags, Go, cobra and pflag versions).
   Hidden commands and flags are not in `--help`, so for those gc relies on
   the pinned inventory of the build whose visible tree matched.
+- **Every command must answer as itself.** gc credits a `--help` output to
+  a command only when every cobra Usage section in it names that command
+  (`bd <path>`) and, when it lists aliases, its `Aliases:` line starts with
+  that command's name; the help answering an alias must also list that alias.
+  This covers every walked command, every child of a
+  command whose subcommands gc forwards, and every pinned alias of a command
+  on the way to one `gc bd` forwards. bd 1.5.0-rc.2 has eight such aliases
+  (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
+  `view`), each run once more as `bd <alias> --help`. No listing may name a
+  word twice. The root's usage must also show the pinned root's runnable
+  state (`bd [flags]`), since `gc bd` alone runs bd's root. A command whose
+  alias another command captured, or that stopped parsing its flags, fails
+  this even when every flag block still matches, and the binary is refused.
+  A probe that fails to run (killed at its timeout, or exiting non-zero) is
+  a failed walk, not a refusal.
 - **The walk is isolated and must be conclusive.** gc runs each
   `bd <path> --help` in a scratch directory under `.gc/cache/tmp` that is
-  also bd's `HOME` and `TMPDIR`, with only `PATH` besides, so a caller's
+  also bd's `HOME` and `TMPDIR`, with a fixed `PATH`, a `BEADS_DIR` naming
+  an empty directory, and bd's metrics opt-outs (`BD_DISABLE_METRICS`,
+  `DO_NOT_TRACK`, `BD_DISABLE_EVENT_FLUSH`) and nothing else, so a caller's
   environment (`CLICOLOR_FORCE`, `BD_NAME`, `BEADS_DIR`, `TMPDIR`) cannot
   change what it reads. The walk stops at the first level of the tree that
-  no inventory matches, and never runs a command no inventory knows. On a
+  no inventory matches, and only ever runs `--help` for a path or alias that
+  a pinned inventory has and parses flags for. A build that stopped parsing
+  flags for such a command runs that command with `--help` as its argument.
+  That fails closed: either the identity check refuses the build or, when
+  the run exits non-zero, the walk fails and is retried after a minute. On a
   city whose `.gc` is read-only the cache is read but not written. Each run
   is killed with its process group after 20 seconds, and the whole walk
   after two minutes; stale scratch dirs are removed on the next walk. The
@@ -775,9 +797,12 @@ How a command gets through:
 - **Only conclusive verdicts are cached.** gc keys a verdict by the binary's
   resolved path, device, inode, size, modification time and change time, and
   by the set of inventories this gc embeds, in `.gc/cache/bd-inventory.json`
-  (locked across processes, so a cold cache costs one walk). Any replacement
-  (`cp`, `cp -p`, `install -p`, `rsync -t`, `tar`, a rename into place) and
-  any gc upgrade that changes the inventories re-judges the binary. A walk
+  (locked across processes, so a cold cache costs one walk), and records the
+  trust policy it was judged under: a hash of the rule version, the commands
+  `gc bd` forwards and their routes, the reads gc's own judges run, and the
+  cobra and pflag versions gc parses with. Any replacement (`cp`, `cp -p`,
+  `install -p`, `rsync -t`, `tar`, a rename into place) and any gc upgrade
+  that changes the inventories or the policy re-judges the binary. A walk
   that fails, times out or reads a root with no commands is reported as an
   error and remembered for a minute; it is never cached as a refusal.
 - **The vouch is a convenience.** `gc storage vouch-bd` (with `--rig <rig>`
@@ -788,9 +813,10 @@ How a command gets through:
   The first admission by a vouch in each gc process (from the vouch or from
   the cached verdict it produced) records a `gc_bd.vouch_used` event. A
   binary that matches nothing is refused and nothing is written. A gc whose
-  pinned inventories differ (an upgrade) ignores the vouch and walks the
-  binary again. The vouch never goes in `city.toml`, so every gc version
-  still loads the city, and you never edit a file to vouch.
+  pinned inventories or trust policy differ (an upgrade) ignores the vouch
+  and walks the binary again. The vouch only ever records an exact match.
+  The vouch never goes in `city.toml`, so every gc version still loads the
+  city, and you never edit a file to vouch.
 - **Neither the vouch nor the cache is a security boundary.** Anyone who can
   write `.gc` can forge either. `gc doctor` therefore walks each distinct bd
   binary for real once per run and reports a binary whose cached or vouched
@@ -975,7 +1001,8 @@ refused, `mol fart` and `protomolecule` included.
 | `dolt pull`, `vc`, `federation`, `sync`, `branch`, `conflicts`, `migrate`, `admin`, `init --db` | not available through `gc bd` on a split city: these maintain the store itself, and gc cannot judge what they write. Stop the city (`gc stop`) and have the store's operator carry out the maintenance under that operation's own runbook; then `gc start`, whose boot check refuses to serve if the work store holds an infrastructure row, and `gc doctor` |
 | `serve` | the gc API, which routes writes by class |
 | `create-form`, `edit` | `gc bd create` / `gc bd update` with flags |
-| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `create`/`gate create --repo`, `dolt push --remote`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `-R`/`--remote` (bd 1.5's named-service selector, and `dolt push --remote`), `create`/`gate create --repo`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| a qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete` (or their aliases) or of a `bdp` verb, which bd 1.5 sends to its named remote NAME (refused on every city, not only split ones), and any operand starting with `//` where an allowlisted command reads a bead id; the root `-R`/`--remote` is refused on every city too | the bead's own id, with `gc bd --rig <rig>` to pick a scope |
 
 There is no override flag for these. gc cannot verify a backup's age or a
 merged revision's contents against the split, so these commands stay refused.
@@ -1522,6 +1549,131 @@ work-class subset is genuinely the answer you want.
 Make sure the `gc` on every agent's `PATH` is the build that has `gc ready`:
 the generated work query shells out to it by name, and an older `gc` on `PATH`
 fails every hook with `running work query: exit status 1`.
+
+## Custom work queries on a split city
+
+An agent's `work_query` and `scale_check` are shell text that `gc` runs for you.
+A custom one written before the split may read only the work ledger, or may
+lose a reader failure, and nothing in the split boot check notices. After the
+split, `gc bd ready` and `gc bd list --ready` are refused on a split city. A
+query that hides that refusal (`2>/dev/null`, `|| printf '[]'`, a trailing
+pipeline stage) or sets `GC_BD_ALLOW_RELOCATED_CLASS_READ=1` gets a short or
+empty list instead of an error, so work in the relocated classes is never
+picked up.
+
+`gc config show --validate` reads each agent's resolved `work_query` and
+`scale_check` as text (imported packs, patches and overlays included) and prints
+an advisory for each unsafe shape. It never runs a query, never rewrites one,
+and never changes the exit status: an invalid config still exits 1, and a valid
+one with advisories still exits 0. The advisories are on stderr as
+`gc config show: warning: ...` and under `validation.warnings` with `--json`.
+Prompts and `start_command` are not scanned.
+
+```sh
+gc config show --validate
+gc config show --validate --json | jq -r '.validation.warnings[]'
+```
+
+Each advisory names the agent, the field and the shape:
+
+| Shape | Applies | Why it is unsafe |
+| --- | --- | --- |
+| `gc bd ... ready` or `gc bd list --ready` | Split cities only | bd reads the work ledger only. The relocated classes are not in the answer. |
+| A comma list in `--exclude-type` or `--exclude-label` | Every city | Each flag takes one value. A comma list is one literal and excludes nothing. |
+| `--rig` on `gc ready` | Split cities | `gc ready` selects by route and ignores `--rig`. |
+| `gc ready` with no `--limit` | Split cities | A converted reader states its bound. |
+| A `gc ready` reader whose exit status is lost | Split cities | A failed read looks like an empty queue. |
+
+The lint is advisory text matching, not a shell parser. A reader inside a
+double-quoted `$(...)` or one assembled at run time is not seen, so a clean
+`--validate` is not proof that a query is safe. Raw `bd ready` is not flagged:
+it is the deliberate city-ledger reader of the investigator and pack-author
+roles (S5), and it keeps its reopen triggers.
+
+### The route-keyed reader
+
+Replace a label reader with `gc ready` keyed on the agent's route. Copy the
+route from live routing evidence (`gc.routed_to` on the beads that agent
+claims), do not compose it by hand, and audit first: list the routes and labels
+in use, then compare what the old query returned with what the new one returns.
+Record each difference by bead ID. Expect deltas, such as work that is now
+eligible because the route is read across every store, label-only work the
+route no longer reaches, and ordering and limit changes. An empty queue is
+"not exercised", not a pass.
+
+```sh
+gc_out=$(gc ready --metadata-field "gc.routed_to=forge/worker" --unassigned \
+  --exclude-type step --exclude-type molecule --exclude-type convoy \
+  --exclude-label hold:mayor --exclude-label hold:external \
+  --exclude-label human --exclude-label parent-record \
+  --limit 100 --json) || {
+  gc_rc=$?
+  printf 'gc ready failed (exit %s)\n' "$gc_rc" >&2
+  exit "$gc_rc"
+}
+printf '%s\n' "$gc_out" | jq -c '[.[]|select((.metadata."gc.budget_deferred_until"//"")=="" and (.metadata."gc.rebuild_deferred_until"//"")=="")]' \
+  | if command -v quiet-window >/dev/null 2>&1; then quiet-window claim-filter; else cat; fi
+```
+
+What each part is for:
+
+- **Existing flags only.** `--metadata-field`, `--unassigned`, `--exclude-type`,
+  `--exclude-label`, `--limit` and `--json` are `gc ready` flags. Do not
+  reach for `--label`, `--label-any` or `--rig`: `gc ready` rejects the first
+  two and ignores the third.
+- **Repeated exclusions.** Give each excluded type and label its own flag.
+- **An explicit limit.** Name the bound. `--limit 0` is the explicit "no cap" for a
+  reader whose cap is applied later by a global filter.
+- **The capture exits at the top level.** `gc ready` exits non-zero naming the
+  leg it could not read. The guard turns that into the script's own exit
+  status. Do not put the reader at the end of a pipeline, behind `|| printf '[]'`,
+  inside `{ ...; } | cat`, or in an unguarded `$(...)`: each one reports a failed
+  read as an empty queue.
+- **Downstream stages stay after the reader.** Filters such as the `jq` deferral
+  filter and `quiet-window claim-filter` run on the captured text, in the same
+  order as before.
+
+A triager that keeps a global cap (S6) keeps its structure: the city-scope
+guard, a guarded `gc ready --limit 0 --json` capture, and the `jq` filter that
+applies the cap and the claim test.
+
+### Scans that are not dispatch
+
+`GC_BD_ALLOW_RELOCATED_CLASS_READ=1` makes `gc bd ready` run its one-ledger
+read on a split city anyway. It is a gate-blind work-class read: the answer is
+the work ledger's subset only, with the refusal that would have said so turned
+off. Use it for a one-off, non-dispatch scan whose answer is genuinely the
+work ledger. Never use it as a dispatch reader, in a `work_query` or a
+`scale_check`. The lint flags that form on purpose, because it is the same
+split-blind reader with its guard removed.
+
+Inventory the scans that are not hook queries (S7), and the ones in prompts or
+`start_command` (S8, which the lint does not scan). Convert each to a route
+reader or mark it split-exempt with the reason.
+
+### Evidence, in order
+
+Do the checks below in this order, and keep the output with the change:
+
+1. **E1.** The deployed binary identity at the controller and on the fresh
+   `PATH` of each agent class. The Graphviz `/usr/bin/gc` is not Gas City's.
+2. **E2.** A route probe in each E1 environment: exit 0, a JSON array, the
+   expected route and the exclusions.
+3. **E3.** Unsplit parity per converted role that has work, plus or minus the
+   recorded delta IDs.
+4. **E4.** The API route observed, and identical default-versus-local read IDs
+   from an environment the controller can reach.
+5. **P1.** The reviewed pack change has landed.
+6. **P2.** A hook tick selects a bead and a claim lands in the right ledger, per
+   converted rig and role that has work. Empty queues are not exercised.
+7. **T-A5.** The disposable split-fixture rehearsal succeeds. Only then is the
+   split itself an operator decision.
+
+The pack-side tests that run a converted query and fail loudly (the T-A6 cases:
+a failing `gc ready`, a comma list, an unguarded capture, a swallowed exit) are
+executable pack tests and belong to the pack suite, tracked at HQ bead
+`gm-0qegy3`. The lint's fixtures cover the same shapes as text. This runbook
+changes no selector, API, pack or runtime.
 
 ## Snapshots and restoring the binding
 

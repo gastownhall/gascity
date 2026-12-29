@@ -110,9 +110,11 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverAWireWorkStore(t *testing.T)
 // (hookClaimWithBdStore, hookReadClaimedBeadWithBdStore) over bd's real
 // replies. No sentinel crosses the subprocess boundary, so the claim's miss is
 // text the not-found predicate does not recognize, and it is the settling read
-// (`bd show`, legProvedAbsent) that proves the work leg holds no such row and
-// lands the claim in the binding. Without that read every seat spawned for the
-// wisp skips it and drains.
+// (`bd show`) that proves the work leg holds no such row and lands the claim in
+// the binding. hookClaimThroughStore makes that read for every failed claim
+// (settleFailedHookClaim) and returns its not-found with the claim's error, so
+// legProvedAbsent does not read the leg again. Without the read every seat
+// spawned for the wisp skips it and drains.
 func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *testing.T) {
 	const (
 		wisp     = "gcg--9223372036838841776"
@@ -121,8 +123,8 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, wisp, map[string]string{"gc.routed_to": "bd.dog"})
 
-	claimCmd := "update " + wisp + " --claim --json"
-	showCmd := "show --json " + wisp
+	claimCmd := "update --claim --json -- " + wisp
+	showCmd := "show --json -- " + wisp
 	wispQueryCmd := "query --json ephemeral=true AND id=" + wisp + " --all --limit 1"
 	// The remote store's 404 on the claim, and bd show's miss: stderr naming the
 	// bead, the not-found envelope on stdout.
@@ -150,7 +152,7 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 		}
 	}
 	cityDir := t.TempDir()
-	if _, _, err := hookClaimWithBdStore(context.Background(), cityDir, nil, wisp, "bd.dog-1"); err == nil || hookClaimBeadIsElsewhere(err) {
+	if _, _, err := hookClaimBdStoreContext(context.Background(), cityDir, nil, "bd.dog-1").Claim(wisp); err == nil || hookClaimBeadIsElsewhere(err) {
 		t.Fatalf("fixture: the subprocess claim answered %v, want an error that names no miss", err)
 	}
 	ran = nil
@@ -184,8 +186,8 @@ func TestClassRoutedClaimKeepsAWorkLegStatusRefusalAsALostClaim(t *testing.T) {
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, id, map[string]string{"gc.routed_to": "worker"})
 
-	claimCmd := "update " + id + " --claim --json"
-	showCmd := "show --json " + id
+	claimCmd := "update --claim --json -- " + id
+	showCmd := "show --json -- " + id
 	replies := map[string]struct{ out, err string }{
 		claimCmd: {err: "exit status 1: Error updating " + id + ": issue not claimable: status closed\n" +
 			`{"error":"1 of 1 issues failed to update","failed":[{"id":"` + id + `","error":"updating issue: issue not claimable: status closed"}],"schema_version":1}`},

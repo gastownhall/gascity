@@ -183,6 +183,7 @@ declaration as an error.
 | `extends` | []string | Parent formulas to compose from (section 1.7) |
 | `vars` | table | Template variable declarations (section 1.4) |
 | `steps` | []table | Work items to create (section 1.3) |
+| `scope` | []table | Scope membership declared by step id, resolved after `extends` (section 3.5) |
 | `type` | string | `workflow` (default), `expansion`, or `aspect` |
 | `phase` | string | Legacy v1 materialization mechanics, not a v2 authoring choice: `"liquid"` (pour) or `"vapor"`. `phase = "vapor"` without `pour` compiles a root-only recipe — steps are not materialized as beads. This selects how v1 stores a run's work (see the section 0.1 hedge: the storage shape is implementation, not part of the definition of a formula); it is accepted for compatibility and must not be used to design new formulas |
 | `pour` | bool | Materialize each step as a bead row (checkpoint recovery). Default `false`. Monotonic through `extends`: any ancestor's `pour = true` sticks |
@@ -583,23 +584,19 @@ compile-time routing intent: at dispatch the router resolves it into
 default for that step. Per-dispatch provider options ride `opt_<key>` step
 metadata, where `<key>` is any key of the provider's options schema (for
 example `opt_model`, `opt_effort`). They are validated against that schema,
-and invalid values are skipped per key. They apply when a session is
-launched, from the first of these cases that holds:
+and invalid values are skipped per key, except in a permission option (see
+below). They apply when a session is launched, from the first of these cases
+that holds:
 
-1. The session holds a claimed (in-progress) bead in the store its session
-   bead lives in. A claimed bead with `opt_*` metadata supplies the options;
-   if none has any, the launch keeps its default options and the trigger
-   bead is not consulted.
-2. The session's trigger bead (the bead it was spawned for — the routed
-   demand a pool slot starts on) is not claimed yet, and the session holds a
-   claimed bead in any store it can claim from, other than a suspended rig's
-   store, which is not read. The trigger is ignored and the launch keeps its
-   default options.
-3. Otherwise the trigger bead supplies the options while it is still the
-   session's step (not closed, and unassigned or assigned to the session),
-   including when the session has already claimed it. A trigger the session
-   has claimed skips the check of other stores, so a session holding several
-   claims launches with the options of one claimed bead.
+1. The session holds claimed (in-progress) beads in the stores it can claim
+   from. A suspended rig's store is not one of them and is not read. A claimed
+   bead with `opt_*` metadata supplies the options (one of them, when several
+   have some); if none has any, the launch keeps its default options. The
+   trigger bead is not consulted.
+2. Otherwise the session's trigger bead (the bead it was spawned for — the
+   routed demand a pool slot starts on) supplies the options while it is still
+   the session's step (not closed, and assigned to the session or, while
+   unassigned, not held back from dispatch by a label).
 
 An explicit session `template_overrides` value wins per key. Options are
 launch flags: a warm session reused for a later step keeps the flags it
@@ -607,6 +604,30 @@ launched with, and a pool slot keeps the options it launched with even if it
 later claims a different ready bead. `gc.model` is a deprecated spelling that
 the `gc doctor` check `work-option-metadata-migration` migrates to
 `opt_model`.
+
+A permission option (`opt_permission_mode`, `opt_sandbox`) counts from every
+bead the session has claimed, and a launch that cannot honor one is refused
+instead of starting without it: when the option does not take the value, when
+the provider has no such option, when the value differs from what the city's
+configuration writes (a bead may set a permission only where the configuration
+leaves it open), and when two claimed beads name different values for it. A bead
+that is refused on its own is labeled `human`, with the reason in its
+`gc.launch_refused` metadata, and gets no session until somebody corrects the
+option and removes the label. Between two beads that disagree none is labeled.
+
+Nobody knows what a bead asks for that cannot be read. A session is not started
+while its trigger bead, the city's store, a relocated class store or the store of
+its own rig cannot be read; such a start is tried again at the pace of failed
+starts. The store of any other rig holds nothing back. While it cannot be read,
+the controller logs that a claim the session may hold there was not checked, and
+the permission options the session's last launch took from its beads count as if
+one more claimed bead named them.
+
+This checks a launch; it does not contain a step. A session that already runs
+keeps the flags it was launched with, whichever bead it claims next and whatever
+permission that bead asks for. The controller alone reads beads for a launch. A
+session that is started again in another way (`gc session attach`, a message, the
+API) gets the permission options its last launch took from its beads.
 
 **Role target aliases.** In the *value* of `gc.run_target`, `gc.<role>` is a
 semantic role alias used by imported role packs. The resolver first treats the
@@ -1161,6 +1182,42 @@ without a diagnostic, so apply the rules above when you override or add steps.
 
 A formula that names no scope is unaffected, and so is one without
 `extends`: the check guards a merge.
+
+**Declaring membership by step id.** A formula can state a scope once, by step
+id, with a `[[scope]]` table instead of per-step metadata:
+
+```toml
+[[scope]]
+name     = "worktree"
+body     = "body"
+members  = ["workspace-setup", "implement", "submit"]
+teardown = ["cleanup-worktree"]
+on_fail  = "abort_scope"
+```
+
+Resolution runs after `extends` has produced the final step list, and before
+the compiler mints scope-checks. It stamps each member with
+`gc.scope_ref = <body>` and `gc.scope_role = member`, each teardown step with
+`gc.scope_ref = <body>` and `gc.scope_role = teardown`, each member with `gc.on_fail` when `on_fail` is
+set (teardown steps never get it), and the body with `gc.kind = "scope"`,
+`gc.scope_name = <name>` and `gc.scope_role = "body"`. Because it reads the
+final list, an overridden member and a terminal step the child lists both land
+in the scope, with no per-step metadata to redeclare (rules 2 and 3 above).
+
+- A child's `[[scope]]` with the same `name` as an inherited one replaces it
+  whole: its lists are not merged with the parent's. A name the child does not
+  redeclare is inherited unchanged. With several parents, an earlier parent's
+  declaration of a name wins, as for `vars`.
+- `body`, `members` and `teardown` name top-level steps. An id that matches no
+  step in the final list is a compile-time error, and so is an unknown
+  `on_fail` (the only value is `abort_scope`), a missing body or member list, a
+  step listed in two scopes, a step that is both body and member or both body
+  and teardown, a step that is both member and teardown, and a step listed twice.
+  Resolution reports every problem at once.
+- A step that already sets a key the declaration stamps to a different value
+  (including `gc.scope_ref = ""`) is an error, so a declaration is never
+  silently overridden by hand-written metadata. Remove the key from the step.
+- A formula that declares no `[[scope]]` resolves exactly as before.
 
 `[requires] formula_compiler` gates compiler capability, not the content of a
 base formula that an extender depends on, and a new `[requires]` axis would

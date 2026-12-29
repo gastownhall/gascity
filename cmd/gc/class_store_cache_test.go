@@ -167,6 +167,11 @@ var cacheOmittedCapabilities = map[string]func(beads.Store) bool{
 	// unwraps the cache and applies the activation predicate.
 	"EventsJournalActive":   nil,
 	"ReadEventsJournalPage": nil,
+	// The cache reads its own snapshot with the full-scan deadline (its prime
+	// and reconcile call beads.ListFullScan on the backing). A caller asking
+	// the cache itself for a full scan gets List, which serves that snapshot
+	// while it is live.
+	"ListFullScan": nil,
 }
 
 // TestControllerBindingCacheForwardsEveryEngineCapability holds the cache to
@@ -571,9 +576,9 @@ func TestControlReadyScanReadsTheBindingEngine(t *testing.T) {
 	installControlReadyLegSourcesFn(t, func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
 		return []beads.Store{leg}, nil, nil
 	})
-	ready, opened, err := controlReadyLegsReady(dir, t.TempDir(), &config.City{})
-	if err != nil || !opened {
-		t.Fatalf("controlReadyLegsReady = opened %t, err %v", opened, err)
+	ready, err := controlReadyLegsReady(dir, t.TempDir(), &config.City{})
+	if err != nil {
+		t.Fatalf("controlReadyLegsReady: %v", err)
 	}
 	if len(ready) != 1 || ready[0].ID != seeded.ID {
 		t.Fatalf("control-ready scan = %v, want the engine's ready bead %s", ready, seeded.ID)

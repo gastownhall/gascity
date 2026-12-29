@@ -73,8 +73,9 @@ func (p *Provider) LocalTranscripts() bool {
 }
 
 // startConfigFor returns the config a `start` or `provision` op sends for
-// name. With hostWork, it first stages cfg's work dir and runs its pre_start
-// on the host, a pre_start failure failing it, and leaves that work and the
+// name, its env fit for where the pack's boxes run (wireConfig). With
+// hostWork, it first stages cfg's work dir and runs its pre_start on the
+// host, a pre_start failure failing it, and leaves that work and the
 // session_setup gc runs after the launch out of the config.
 func (p *Provider) startConfigFor(ctx context.Context, name string, cfg runtime.Config, hostWork bool) ([]byte, error) {
 	marshal := marshalStartConfig
@@ -89,7 +90,7 @@ func (p *Provider) startConfigFor(ctx context.Context, name string, cfg runtime.
 		}
 		marshal = marshalHostStagedStartConfig
 	}
-	data, err := marshal(cfg)
+	data, err := marshal(p.wireConfig(name, cfg))
 	if err != nil {
 		return nil, fmt.Errorf("exec provider: marshaling start config: %w", err)
 	}

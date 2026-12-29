@@ -152,8 +152,10 @@ func TestDefaultRecoveryHooksReadFailures(t *testing.T) {
 	const (
 		deathListBead  = `[{"id":"d-list","metadata":{"gc.routed_to":"worker"}}]`
 		deathQueryBead = `[{"id":"d-query","assignee":"worker","metadata":{"gc.routed_to":"worker"}}]`
-		bootRoutedBead = `[{"id":"b-routed"}]`
-		bootRunBead    = `[{"id":"b-run","metadata":{}}]`
+		// The on_boot list rows carry the metadata their read asked for: the
+		// hook re-applies that predicate client-side (pushedReadFilter).
+		bootRoutedBead = `[{"id":"b-routed","metadata":{"gc.routed_to":"worker"}}]`
+		bootRunBead    = `[{"id":"b-run","metadata":{"gc.run_target":"worker","gc.kind":"workflow"}}]`
 		bootQueryBead  = `[{"id":"b-query","assignee":"","metadata":{"gc.routed_to":"worker"}}]`
 	)
 	death := (&Agent{Name: "worker"}).EffectiveOnDeathFor(QueryTopology{})

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -202,6 +203,8 @@ var bdSplitRefusedAliases = map[string]string{
 	"formula primitives": "an alias of formula schema, which is not allowlisted",
 	"backup add":         "an alias of backup init; use backup init",
 	"backup rm":          "an alias of backup remove, which is not allowlisted",
+	"bdp show":           "an alias of bdp get, which is refused",
+	"bdp patch":          "an alias of bdp update, which is refused",
 }
 
 // bdSplitRefusal is the decision for a command path that is not allowlisted.
@@ -306,6 +309,45 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	"migrate-issues":    {"a hidden spelling of migrate issues, which is not vetted", bdSplitAltBulk},
 	"__gw-credential":   {"a hidden enterprise credential helper", bdSplitAltRequest},
 	"observer":          {"enterprise observer administration is not vetted", bdSplitAltRequest},
+
+	// bd 1.4.0's versioned-history read, `versions <id>`. The by-id door does
+	// not route it (bdByIDSubjectTable takes a verb only when every pinned
+	// inventory resolves it alike, and bd 1.3.x has no versions), so for a
+	// bead the binding holds bd would answer from the work store. It fails
+	// closed until it is vetted.
+	"versions": {"not vetted on split cities yet", bdSplitAltRequest},
+
+	// bd 1.5.0's credential verbs for an HTTP server (bd serve, a hosted
+	// beads service). They read no bead store; they fail closed until vetted.
+	// auth login is refused with its own reason: for a credentials-file
+	// section with method = helper, bd runs the helper in its foreground
+	// process group with the terminal and no timeout, so a gc bd run inside
+	// an agent session would wait on a prompt (a device code, a browser)
+	// nobody answers.
+	"auth":       {"HTTP server credential administration is not vetted on split cities yet", bdSplitAltRequest},
+	"auth login": {"for a method = helper section bd runs the credential helper in the foreground with the terminal and no timeout, so it can wait on a prompt (a device code, a browser) that no agent session answers", bdSplitAltRequest},
+
+	// bd 1.5.0's experimental BDP client verbs. They talk to the BDP service
+	// the workspace is connected to (bd connect), never to a local store, and
+	// gc routes none of that service's reads or writes.
+	"bdp":     {"it runs BDP primitives against a BDP service gc does not route; its create, put, update and delete write there unjudged", bdSplitAltRequest},
+	"call":    {"it calls any operation of the connected BDP service, which gc does not route, so gc cannot judge what it writes", bdSplitAltRequest},
+	"pull":    {"it streams the connected BDP service's events, which gc does not route; not vetted", bdSplitAltRequest},
+	"reflect": {"it lists what the connected BDP service offers, which gc does not route; not vetted", bdSplitAltRequest},
+	"asbuilt": {"it runs the connected BDP service's own command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+	"stdlib":  {"it runs the BDP standard library's command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+
+	// bd 1.5.0-rc.2's personal HTTP and BDP services: `remote` names them,
+	// logs in to them and picks defaults (the global -R/--remote selects one
+	// for a command and is refused with the other redirect flags, and a
+	// qualified //NAME/ID operand is refused with it:
+	// bdQualifiedOperandRefusal), and
+	// `disconnect` undoes `connect`. None of it touches a store gc routes; it
+	// fails closed until vetted. remote login is refused with its own reason,
+	// as auth login is.
+	"remote":       {"personal HTTP and BDP service administration (named services, their logins and defaults) is not vetted on split cities yet", bdSplitAltRequest},
+	"remote login": {"it reads a token from stdin or runs a credential helper's login, which can wait on input that no agent session answers, and it stores the credential in the OS keychain", bdSplitAltRequest},
+	"disconnect":   {"it detaches the workspace from the HTTP or BDP service bd connect attached, which gc does not route", bdSplitAltRequest},
 }
 
 // bdSplitRedirectFlags are the flags, on any command, that point bd at a
@@ -341,6 +383,16 @@ var bdSplitRedirectFlags = map[string]string{
 	"--discard-remote": "it replaces remote history",
 	"--destroy-token":  "it authorizes destroying a store",
 }
+
+// A qualified //NAME/ID operand (bd 1.5.0-rc.2, beads cmd/bd/qualified.go
+// planQualified) sends the command to the named remote NAME, as the global
+// -R/--remote does. doBd refuses one on every city before this gate runs
+// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommand also
+// refuses a //-prefixed operand in any bead-id position of an allowlisted
+// command (bdSplitIDOperandPaths), after -- and under an alias too: a bead id
+// never starts with //. The bdp verbs planQualified also reads are refused outright
+// here. planQualified reads only positional operands: a show --id value is a
+// literal local id, and bd itself refuses a // line in delete --from-file.
 
 // bdSplitReviewedPathFlags are path-shaped flags that do NOT redirect the
 // store, and why. TestGcBdSplitRefusesEveryRedirectFlag requires every
@@ -559,6 +611,9 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 			return refuse("gc bd %s: refused on this split city: %s is not allowed here (%s). gc forwards only vetted flags for %s (%s). Nothing was written.", label, long, why, label, bdSplitAltRequest)
 		}
 	}
+	if bdSplitQualifiedIDOperand(path, res.Positionals) {
+		return refuse("%s", bdQualifiedOperandRefusalMsg)
+	}
 	return bdSplitResolution{path: path, cmd: cmd, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 }
 
@@ -640,6 +695,19 @@ func (in bdClassGuardInput) refuse(format string, a ...any) bdClassGuard {
 
 func (in bdClassGuardInput) pass() bdClassGuard { return bdClassGuard{args: in.bdArgs} }
 
+// bdUninventoriedRefusal is gc bd's refusal on a split city whose bd gc
+// cannot admit. The key facts come first (the gc_bd.refused event keeps 400
+// characters): the binary's reported version, path and short sha256, and at
+// most bdRefusalDiffLimit one-line differences from the closest pinned
+// build; then the pinned builds by version, and the closest one to install.
+func bdUninventoriedRefusal(err error) string {
+	var uerr *bdUninventoriedError
+	if errors.As(err, &uerr) {
+		return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins, because another build can have commands and flags gc has not vetted (supported: %s). %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", uerr, bdPinnedVersionList(), bdCapitalize(uerr.remedy))
+	}
+	return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins, because another build can have commands and flags gc has not vetted (supported: %s). Run `gc doctor` to check this city's bd, %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err, bdPinnedVersionList(), bdInstallRemedy(""))
+}
+
 // bdClassFlipGuard is gc bd's split-city gate: the bd build check, the
 // allowlist, then the allowlisted command's judge. It runs after the by-id
 // door (maybeRouteBdByID), which has served or refused every binding resident
@@ -663,7 +731,7 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	}
 	inv, err := deps.inventory()
 	if err != nil || inv == nil {
-		return bdClassGuard{kind: bdRefusalUninventoried, refusal: fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd whose command tree matches a pinned, vetted inventory, because a different tree can have commands and flags gc has not vetted. Run `gc doctor` to see the differences, install a pinned bd build, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err)}
+		return bdClassGuard{kind: bdRefusalUninventoried, refusal: bdUninventoriedRefusal(err)}
 	}
 	res := resolveBdSplitCommand(inv, args, scopeRoot)
 	if res.refusal != "" {

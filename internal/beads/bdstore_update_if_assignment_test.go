@@ -39,8 +39,9 @@ func TestUpdateIfAssignmentStatesBothGuardsOnOneUpdate(t *testing.T) {
 				t.Fatalf("UpdateIfAssignment = (%v, %v), want (true, nil)", updated, err)
 			}
 			want := []string{
-				"bd", "update", "--json", "bd-42", "--status", "open", "--assignee", "",
+				"bd", "update", "--json", "--status", "open", "--assignee", "",
 				"--set-metadata", "gc.session_affinity=", "--if-status", "in_progress", "--if-assignee", tc.assignee,
+				"--", "bd-42",
 			}
 			calls := runner.releaseVerbArgv()
 			if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {

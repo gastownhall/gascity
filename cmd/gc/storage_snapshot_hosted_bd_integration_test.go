@@ -20,6 +20,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/testutil/bdserve"
 )
 
 // hostedSnapshotForbiddenPorts are the ports a test must never bind or reach.
@@ -119,6 +120,9 @@ func TestStorageSnapshotHostedBdWorkStore(t *testing.T) {
 	// An explicit port, picked outside the reserved ones: bd's own ephemeral
 	// pick could land on one.
 	servePort := hostedSnapshotFreePort(t)
+	// bd serve (bd >= 1.5) starts a proxy child that outlives it; this stops
+	// it after bd serve is killed and fails the test if anything survives.
+	bdserve.StopProxyChildrenAtCleanup(t, filepath.Join(server, ".beads", "dolt"), server)
 	serve := exec.Command(bd, "serve", "--addr", "127.0.0.1:"+strconv.Itoa(servePort))
 	serve.Dir, serve.Env = server, bdEnv(server)
 	stdout, err := serve.StdoutPipe()
@@ -153,13 +157,14 @@ func TestStorageSnapshotHostedBdWorkStore(t *testing.T) {
 	// The test binary puts its own bd shim first on PATH (TestMain); the
 	// city's bd runner must reach the real bd that `bd connect` configured.
 	t.Setenv("PATH", filepath.Dir(bd)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	// This (OSS) build links no HTTP client for the beads library: the
-	// enterprise build's bdhttp.Register wires one. So gc itself cannot open
-	// the hosted store here, and the JSONL's read is the one stubbed seam: the
-	// http name is registered as the distribution would (with an opener that
-	// refuses), so the window and the lane checks see the city as it ships,
-	// and the JSONL reads a store holding the rows bd serves. The exact copy,
-	// `bd export` over HTTP through the city's own bd runner, is real.
+	// This test does not run gc's startup path, and the tests that do run it
+	// in-process deregister the beads library's http backend
+	// (registerHTTPBackend) when they finish, so it is not registered here.
+	// The JSONL's read is the one stubbed seam: the http name is registered
+	// as the startup path would (with an opener that refuses), so the window
+	// and the lane checks see the city as it ships, and the JSONL reads a
+	// store holding the rows bd serves. The exact copy, `bd export` over HTTP
+	// through the city's own bd runner, is real.
 	registerLibraryBackendForTest(t, "http")
 	served := stubInfraMigrationSource(t)
 	mustCreateInfraBead(t, served, beads.Bead{Title: "hosted one", Type: "task"})

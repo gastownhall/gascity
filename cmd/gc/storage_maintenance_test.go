@@ -139,7 +139,7 @@ func TestMigrationSourceLaneRefusalNamesTheGate(t *testing.T) {
 		// that does is backed by bd, and no native lane serves it.
 		{name: "bd-backed exec", diag: beads.BeadsDiagnostic{Store: beads.BeadsStoreNameExecStore}, want: []string{"ExecStore", "gc-beads-k8s", "No native lane serves", "Nothing was written"}},
 		{name: "bd hooks", diag: bd(beads.BeadsGateBdHooks, "bd hooks are installed"), want: []string{"gate bd_hooks", ".beads/hooks", "ga-qcpgy"}},
-		{name: "schema skew", diag: bd(string(contract.PreflightCheckVersionCompat), "schema behind"), want: []string{"gate version_compat", "`bd migrate`"}},
+		{name: "schema skew", diag: bd(string(contract.PreflightCheckVersionCompat), "schema behind"), want: []string{"gate version_compat", "`bd migrate schema`", "`bd migrate schema --force`"}},
 		{name: "forced fallback", diag: bd(beads.BeadsGateForceFallback, "GC_BEADS_FORCE_FALLBACK=1"), want: []string{"Unset it"}},
 		{name: "metadata backend", diag: bd(string(contract.PreflightCheckMetadataBackend), "backend http"), want: []string{"gate metadata_backend", "not one the native store serves", "Nothing was written"}},
 		{name: "proxied lane refused", diag: beads.BeadsDiagnostic{Store: beads.BeadsStoreNameBdStore, PreflightGate: beads.BeadsGateProxiedProvider, Proxied: &beads.ProxiedDiagnostic{Verdict: beads.ProxiedVerdict("cursor_skew")}}, want: []string{"verdict cursor_skew", "`gc doctor`"}},
