@@ -782,6 +782,15 @@ func TestParseApprovalPrompt_ClippedRequestIsDenyOnly(t *testing.T) {
 		t.Errorf("approvalOptionKey(deny) = %q, %v, want 4", key, err)
 	}
 
+	// The same row also counts options that are off screen.
+	counted := parseApprovalPrompt(strings.Replace(clipped, "more lines", "more lines \u00b7 +2 more options", 1))
+	if counted == nil {
+		t.Fatal("row counting options: expected an approval prompt, got nil")
+	}
+	if err := approvalDenyOnly(counted, "approve"); !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+		t.Errorf("row counting options: approvalDenyOnly(approve) = %v, want runtime.ErrInteractionActionUnavailable", err)
+	}
+
 	// The rows an unattended session's prompt adds under the request, and the
 	// longer footer. The countdown changes every second; the request does not.
 	unattended := func(left string) string {
