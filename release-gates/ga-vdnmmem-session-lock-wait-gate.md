@@ -1,220 +1,193 @@
-# Session mutation lock wait release gate — ga-vdnmmem
+# Session mutation lock wait release gate
 
 **Verdict:** **PASS**
 
-## Coordinates and scope
+- Gate bead: ga-5wntgx4j; review: ga-9qwst470 (closed PASS).
+- Evaluated: 2026-12-29T17:14:44.644203+00:00.
+- Reviewed source: `e7f7efc0a8e451f03e249ea89bf639b031dd69f1`. Source branch is provenance only.
+- Publication: existing gastownhall/gascity PR #8506 only, `deploy/ga-vdnmmem-gate`, ordinary fast-forward; mayor binding verified on this gate bead.
+- gate_base: `855bfe3943f192a978ced80163142fbc3f5c0012`
+- gate_head: `e7f7efc0a8e451f03e249ea89bf639b031dd69f1`
+- gate_base_kind: current-tip
+- merge_head: `4e6e68cd8cf94dcb45cab1ab42d29a076ba53fea`
+- merge_tree: `ef7622baead05c83557865efd8ebef51c95e2c9a`
+- merge_state: clean (origin/main@855bfe3943f192a978ced80163142fbc3f5c0012)
+- merge_validation: clean merge built and tested; MPR verifies current PR-head CI and settles any later base movement at merge time.
+- reviewer_tests_verified: 73da19a47b6bf8e19d1cbe516db28b0f50f0132d -> e7f7efc0a8e451f03e249ea89bf639b031dd69f1 files=cmd/gc/session_start_lock_wait_test.go,cmd/gc/start_gate_classification_test.go.
 
-- Reviewed source: `5bd312f069e056f08d906cb8c2b13e0fb2b6045f`; review ga-1abfkfk PASS, build ga-15ylcii. Every consumed SHA was resolved against Git.
-- reviewer_tests_verified: `cc3bc5b6c4f6e0aff81cce23c044e6924be65a68` -> `5bd312f069e056f08d906cb8c2b13e0fb2b6045f` files=cmd/gc/session_start_lock_wait_test.go. The canonical helper returned reviewer-tests, rc0; the source is exactly one additive reviewer test commit above its reviewed parent.
-- Provenance only: builder/ga-l4p6x27. Deploy branch deploy/ga-vdnmmem-gate is cut from that exact source; no builder branch is a push target.
-- DEPLOY_MODE: remote; repository gastownhall/gascity; BASE_REF origin/main.
-- merge_state: clean (origin/main@5b416c773dc10fbf7c0863fdf4281968cdde6be8).
-- gate_base_kind: current-tip; gate_base_sha: `5b416c773dc10fbf7c0863fdf4281968cdde6be8`.
-- Synthetic gated head: `308b2ec7056e0bb18b597361ba7e8cfa3856ba7b`; tree `add15d284ef03dd7bb3dbc252ddbc48fdc2ed498` equals the read-only predicted merge tree.
-- merge_validation: full clean merged tree built, vetted and freshly tested. Normal merge hooks ran. No source rebase, reset or conflict resolution by the deployer; MPR owns merge-time freshness.
-- Already-merged preflight: unpublished reviewer source was not found on GitHub (commit/pulls HTTP422, retained in source-prs.json.stderr); this is not recorded as a successful empty PR list. Source is not an ancestor of frozen main.
-- Evidence root: `/var/tmp/deploy-ga-vdnmmem.91qd52ef`. Original logs, BEPs and XMLs are retained. No reviewer, previous publication or historical focused result substitutes for criterion3.
-
-## Criteria
-
-| # | Criterion | Result | Evidence |
+| # | Criterion | Verdict | Evidence |
 |---|---|---|---|
-| 1 | Review PASS present | PASS | ga-1abfkfk reviewed the exact source, including its own additive gate-order test; canonical reviewer-added-tests check verified independently. No carryover shortcut. |
-| 2 | Acceptance met | PASS | Independent static path audit, historical four-case RED/GREEN, and all 26 owned tests in the fresh complete gate; see acceptance map below. PR text explicitly includes before/after output, bounded/unbounded scope, earlier writes and Refs #7170. |
-| 3 | Tests pass | PASS | Five fresh remote phases, native floor and SKIP reconciliation complete; all 26 owned tests PASS by name, no cache credit, failure or waiver. |
-| 4 | No HIGH finding open | PASS | Review PASS; zero unresolved HIGH/blocker/major findings. Surviving M13 outcome-token mutation and untested standalone helper guards remain disclosed limits. |
-| 5 | Final branch clean | PASS | Gated scratch clean after all checks, at the predicted tree. Publication commits only this record above the reviewed source and requires a clean resulting branch. |
-| 6 | Merge state/build/vet | PASS | Clean frozen current-tip merge, complete bazel build //... and make vet/nogo PASS, normal hooks active. |
-| 7 | One feature theme | PASS | Ten cmd/gc paths, +784/-76: bounded tick lock waits, preserved busy decisions and their tests. Four production files +160/-53. Same-theme ancestry check PASS with ga-15ylcii, ga-8pzm5d, ga-2kepv7u, ga-bmhjjhp; no stack. |
+| 1 | Review PASS present | PASS | ga-9qwst470; reviewer-added-tests.sh independently verified the direct test-only commit and exact two-file list. |
+| 2 | Acceptance criteria met | PASS | All 27 diff-owned tests PASS by name; the two new non-recording driver subcases also PASS in unit and integration. Bounded acquisition, healthy-candidate progress, resource release and pending-create residue folding are covered. Same-PR binding pins publication to #8506. |
+| 3 | Tests pass | PASS | Fresh complete five-phase farm chain, native floor, required split-strict verdict and all six CI-required leaf accounts below. No waiver. |
+| 4 | No open HIGH findings | PASS | Closed review PASS; no unresolved HIGH finding in that review. Current PR engagement is our account and recognized automation. |
+| 5 | Final branch clean | PASS | Gate scratch and publication worktree checked clean before the record is written. Publication adds only this record; clean committed status is checked before push. |
+| 6 | Merge state recorded and build/vet pass | PASS | Clean merge at 4e6e68cd8cf94dcb45cab1ab42d29a076ba53fea; bazel build --config=remote-exec --noremote_local_fallback //... exited 0 in 235.928s, including nogo/vet. |
+| 7 | Single feature theme | PASS | Tick-side session-mutation lock waits, their resource accounting and recovery residue. Net source changes are cmd/gc plus this gate record. Ancestry scope check passed for the reviewed build lineage and live PR #8506. |
 
-## Acceptance and review boundaries
+## Acceptance and scope
 
-The implementation bounds acquisition waits at 250 ms in the pre-start gate and preparation, pending-create rollback in the tick, and running pending-create recovery. It does not bound lock hold time or store IO. Gate placement precedes the limiter slot and endpoint probe; preparation rechecks with the same bound if the lock is taken after the gate. Busy candidates defer and healthy candidates proceed; release within the bound and next-tick success are tested. The race path releases its slot/probe, keeps its in-flight marker and records no failed wake; an already counted breaker restart remains counted.
+The three bounded acquisitions are start preparation, pending-create rollback and running-pending-create recovery. Busy acquisition leaves work for a later tick; healthy candidates progress in the same pass. The start gate precedes slot/probe/breaker accounting. A lock taken after the gate releases the acquired slot and probe and preserves the in-flight marker. Recovery folds preparation-persisted residue into the snapshot when commit is busy.
 
-The reviewer-added sync/async test observes both limiter and half-open probe while waiting; reviewer M16/M18 placement mutants fail it. No claim that tracker-slot or runtime-lease ordering alone, M13's exact outcome token, or blank-ID/nil-store/other-error helper guards are individually tested.
+The bound concerns these acquisitions. Existing commit completion, asynchronous/CLI rollback and other lifecycle paths retain their established behavior. The reviewer-added driver verifies both skipped-session-busy sites record no failed wake or deferral. Its exact subcases `held_at_the_gate` and `taken_between_the_gate_and_prepare` PASS in unit and integration logs.
 
-Planner write audit (static-acceptance-path-audit.json): early expired-create rollback precedes advisory healing, and a stability check that writes continues first. The foreign-runtime and later expired-create sites read the post-heal/post-zombie snapshot. A successful provider-terminal-error patch clears pending_create_claim, preventing a rollback call. Earlier advisory healing is outside rollback's transaction. The rollback helper may release a row-owned runtime under its runtime-name lease before the bounded mutation-lock acquisition; busy does not undo that cleanup.
+## Criterion 3 evidence
 
-Recovery obtains a runtime lease and builds preparation before its bounded commit. Preparation may persist an instance token or clear stale resume configuration. Busy returns unapplied but folds that persisted residue into the current snapshot, as the commit-error path does, so the same-tick config-drift gate and drain scan see what the store holds; only the commit is deferred to the next tick.
+- test_cmd_scope: full-suite
+- test_exec_mode: remote-exec
+- test_log_dir: /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/logs
+- test_counts: {"PASS": 176157, "FAIL": 0, "SKIP": 629} (result lines summed across jobs, not distinct tests)
+- split_strict_test_counts: PASS=21761 FAIL=386 SKIP=156
+- split_strict: PASS under the workflow's own ratchet/known-failure verdict. The strict raw FAIL lines are known baseline failures: 0 new failing tests, 0 failed shard ratchets and 0 package line-cap failures. Its baseline and known-failure files are unmodified. The main five-phase chain has 0 FAIL.
+- heavy_mode: none (classifier verified before launch).
+- waiver_ref: none
+- failure_attribution: none; the strict lane is judged by its explicit workflow contract.
+- farm_test_seconds: 15250.269; split-strict farm seconds: 1574.93.
+- owned_topup: [] (all 27 owned tests already have PASS results).
+- floor_topup: complete, 14/14 steps exited 0; remote slot released before the native floor.
+- latency_leg: measured, clear probe, both budget tests PASS; max_load1=47.66, threshold=50, readings=6, over_threshold=0.
+- delta_gate: shadow, full run, no narrowing.
 
-Unbounded by design: commitStartResultTraced, restorePreWakeState, background rollback callers, session_async_start_drift's background context, and chat auto-suspend. No new exported API, configuration, command, persisted field or dependency. No live gc build/deploy performed. PR names main (origin/main), says Refs #7170 rather than closing the larger issue, and includes the independently executed historical excerpts.
+Canonical launch: gate-criterion3.sh --repo /var/tmp/gc-merge-validate.ga-5wntgx4j.Jh9Efh --base 855bfe3943f192a978ced80163142fbc3f5c0012 --bead-json /var/tmp/gc-gate-ga-5wntgx4j.AxElot/bead.json --owned /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/diff-owned.txt --run-dir /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence, through gate-detached-run.sh, remote admission and isolated-test-run.sh --rbe. GATE_RUN_EXIT rc=0 state=complete; execution.json criterion3_valid=true. Source selection used the unmodified internal reviewed-builder record; PR #8506 was the publication destination.
 
-Historical AC1: builder RED `cdaee997e788f9043e3968ecc75efdd6b716ff3d`, implementation `e87aa325b9c3e063768306818d76660abaf510b5`, implementation plus BUILD registration `9c1f46042977fcdbaf716c170c14d313ee887d52`, all resolved ancestors of source. Deployer independently executed the same four cases at RED and GREEN with identical test bytes; RED required ONLY the exact later one-line BUILD registration in its disposable view, with no production edit. All four assertion-FAIL at RED, all four PASS at GREEN, both first-attempt uncached remote executions. The assertion clocks are Go synctest time. Records, original log/XML hashes and exact excerpts: historical-red-green.json, historical-pair-excerpts.json and red-only-build-registration.patch. Expected historical FAILs are separate from criterion3 counts. The reviewer did not reproduce RED.
+The pinned bd is v1.5.0-rc.2 (441f485f2). Rootless podman socket preflight returned OK. The farm's five phases forced no cached test results and no local fallback; all 594 phase results and 30 split-strict results executed remotely, with 0 cache-credited results and 0 retries. The native floor is recorded separately.
 
-Deferred review requirements now independently satisfied: integration-packages actually executes TestCityRuntimeTick_RefreshesManualSessionOverlayAfterSync; TestTutorial01 and its tutorial subcases PASS. required-integration-evidence.json identifies the retained actual log lines. Reviewer evidence never supplies these passes.
+Exact phase flags retained from the runner:
 
-## Build and fast lanes
+```text
+test_cmd: phase=acceptance BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/acceptance.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
+test_cmd: phase=integration-full BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/integration-full.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
+test_cmd: phase=integration-latency BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/integration-latency.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
+test_cmd: phase=integration-packages BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/integration-packages.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
+test_cmd: phase=unit BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/unit.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
+```
 
-C6 complete bazel build //... (1395 targets) and make vet/nogo PASS in c6-recovery-run, with normal merge hooks. Initial admission/setup attempts returned 98 before any test/build: first the default 40 GiB preflight lacked space, then an admitted 25 GiB remote run's nested wrapper retained 40 GiB. Forwarding the standard remote provisional 25 GiB to that wrapper allowed one fresh setup retry; no failed test was rerun, no native/downgrade floor was waived. Original refusal logs retained.
+Fresh fast lanes, before suite launch:
 
-fast_lane: PASS before suite launch; each lane used fresh-tree-run.sh plus gate-base.sh run, so no generator wrote the suite scratch.
+- Format: bazel test --config=remote-exec --noremote_local_fallback --test_output=errors //:go_format_test, rc=0; executed 1/1, PASS in 16.6s. This is the repository's pinned gofumpt/goimports gate.
+- Policy: make lint with NOGO_BUILD_FLAGS='--config=remote-exec --noremote_local_fallback --keep_going --output_groups=nogo_fix', rc=0, 264.328s.
+- Generated drift: make bazel-sync BAZEL_SYNC_FLAGS='--config=remote-exec --noremote_local_fallback', followed by git diff --exit-code, both rc=0.
+- Each lane ran in its own fresh view. An earlier native format attempt ended before a verdict; it supplies no PASS/FAIL evidence.
+- Fast-lane proofs: /var/tmp/gc-gate-ga-5wntgx4j.AxElot/proof/format, /var/tmp/gc-gate-ga-5wntgx4j.AxElot/proof/policy, /var/tmp/gc-gate-ga-5wntgx4j.AxElot/proof/drift.
+- Build proof: /var/tmp/gc-gate-ga-5wntgx4j.AxElot/proof/c6-build/result.json.
 
-- policy_lane: pinned golangci-lint 2.14.0 fmt-check and full nogo/lint; check-hooks, four shell guards and ten explicit required Bazel policy targets PASS.
-- drift_lane: make bazel-sync, git diff --exit-code and empty tracked/untracked status PASS.
-- generated_lane: all seven required schema/spec/client/dashboard/lockfile checks PASS. Combined fast manifests retain 34 original log/XML artifacts, independently rehashed.
-- The unchanged Openclaw lockfile check runs three Python subtests with one optional TypeScript-pin SKIP (no --rules-ts-typescript; this JavaScript bridge does not enable that macro option). Both required lockfile comparisons run. generated-python-skip-audit.json records original output, unchanged owner/macro/body and exact guard; this Python SKIP is separate from Go result-line counts.
-- complexity: PASS under zero-growth form(ii), not a raw make complexity-check PASS. Both pinned base and merged tree return 2 with identical 118-row reports, byte-identical hash 59db1f060abb843c1df1280dee2195af62bc056e88bb8335e905ee101ef2a581; complexity-diff returns 0/no threshold changes; baseline unchanged. Older literal 94/625 caps are not claimed at a base already 96/630. complexity-verdict.json records comparisons.
-- ci_lane_run: n/a — no workflow job, matrix, timeout or required-check list changed.
-- heavy_mode: none; classify verified. No heavy-path exception or hand-picked full-suite substitution.
+Native-floor load: load_threshold=15, load_waited_seconds=601, load_wait_timed_out=1, run_start_load=97.95, run_max_load=123.41, run_mean_load=114.19, run_readings=16. The bounded wait timed out under the documented ordinary-gate policy.
 
-## Fresh criterion3
+### Diff-owned results
 
-test_cmd_scope: full-suite.
-test_exec_mode: remote-exec, derived from actual BEP; native checks are the canonical supplemental floor.
-waiver_ref: none. failure_attribution: none.
+```text
+GATE_TEST_EVIDENCE logs_dir=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/logs logs=608 logs_with_results=534
+test_counts: PASS=176157 FAIL=0 SKIP=629
+  (top-level result lines, column 0, summed over the 608 logs; a test that several jobs run counts once per job; sub-tests are not counted)
+logs_without_results: floor-11.log floor-12.log floor-13.log unit-02e0324f1ef05430d7e4.log unit-04c4f9e4335a6f1c2dfa.log unit-0787047af2c4dad6aebc.log unit-0eb92a6bd00590d91db6.log unit-0eded8e058b22af3c47d.log unit-0f39cb7e4c03399a72c4.log unit-1a34395a607c0208a005.log unit-1e67f201b300dc5f9e78.log unit-21372f682c4033d14a80.log (+62 more)
+diff_tests_executed:
+  TestAsyncStartFinalCommitStaleCleanup PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-abd97d2cb9b450225d57.log)
+  TestCommitAsyncStart_StaleResultStopsUnattributedBeadScopedPoolRuntime PASS (integration-packages-18745ddf7d62465654f5.log, unit-cd6930bb0d0da8646500.log)
+  TestExecutePlannedStarts_BusySessionHoldsNoSlotOrProbeWhileItWaitsAtTheGate PASS (integration-packages-509ef0a6cd81866833cc.log, unit-423c6a0da1986b90e9a7.log)
+  TestExecutePlannedStarts_BusySessionLockSkipsAtTheGate PASS (integration-packages-e4245ddf6a37030111bc.log, unit-4d20b3d28497f844aa39.log)
+  TestExecutePlannedStarts_BusySessionStartsOnTheNextPassAfterRelease PASS (integration-packages-821a75e4a503601af052.log, unit-2ef13e1b6898c5544764.log)
+  TestExecutePlannedStarts_HolderReleasingWithinTheBoundStartsTheSessionInThePass PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-3d6d3036a2f5902472b5.log)
+  TestExecutePlannedStarts_LockTakenBetweenGateAndPrepareIsASkippedStart PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-64014bc0bb3833bc198c.log)
+  TestExecutePlannedStarts_LockTakenBetweenGateAndPrepareReleasesTheProbeAndKeepsTheMarker PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-27b23e708b477fce4dad.log)
+  TestPoolSessionCreate_TeardownFailureHoldsTheSlot PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-baf91b347b5e19e9c902.log)
+  TestReconcileSessionBeads_BusySessionLockDefersPendingCreateRollback PASS (integration-packages-074fc6c34a1fb2577127.log, unit-493754ea2d5b4d8858c8.log)
+  TestReconcileSessionBeads_BusySessionLockOverAtomicCloseStoreLeavesRowAndWaitsUntouched PASS (integration-packages-c2ab4e7d4735e1bd66a7.log, unit-637c74c578a2b17fc654.log)
+  TestRecoverRunningPendingCreate_BusySessionLockIsAnUnappliedRecovery PASS (integration-packages-75af79934639abaae69c.log, unit-0e1499ad8e8a0a6b9d81.log)
+  TestRollbackPendingCreateClearingClaimIsNoopOnAlreadyClosedBead PASS (integration-packages-074fc6c34a1fb2577127.log, unit-493754ea2d5b4d8858c8.log)
+  TestRollbackPendingCreateClearingClaimKeepsSessionNameWhenCloseFails PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-3d6d3036a2f5902472b5.log)
+  TestRollbackPendingCreateClearingClaimReturnsNilWhenTxFails PASS (integration-packages-75af79934639abaae69c.log, unit-0e1499ad8e8a0a6b9d81.log)
+  TestRollbackPendingCreateClearingClaimRunsRetiredCleanupWhenPostCloseFails PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-27b23e708b477fce4dad.log)
+  TestRollbackPendingCreateClearingClaimUsesSingleTransactionForAllWrites PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-64014bc0bb3833bc198c.log)
+  TestRollbackPendingCreateFallsBackToTheTxWhenTheCloseIsRefused PASS (integration-packages-bc482d2ae768251ad47f.log, unit-1cc8c8ab55e59a9e03a9.log)
+  TestRollbackPendingCreateIsNoopOnAlreadyClosedBead PASS (integration-packages-821a75e4a503601af052.log, unit-2ef13e1b6898c5544764.log)
+  TestRollbackPendingCreateLeavesAReopenedRowItsName PASS (integration-packages-568812e4d525bdd1f974.log, unit-d9e667428f972d067bd3.log)
+  TestRollbackPendingCreateRefusesAStaleObservationBeforeWriting PASS (integration-packages-cb110414c557c0928e82.log, unit-752a0bf25b15b465517a.log)
+  TestRollbackPendingCreateRejectsStaleSnapshot PASS (integration-packages-074fc6c34a1fb2577127.log, unit-fd986cf5bab8709b8d45.log)
+  TestRollbackPendingCreateReleasesTheNameOnlyAfterTheClose PASS (integration-packages-509ef0a6cd81866833cc.log, unit-423c6a0da1986b90e9a7.log)
+  TestRollbackPendingCreateUnderRealConcurrentWritersNeverRestsClosedAwake PASS (integration-packages-18745ddf7d62465654f5.log, unit-abd97d2cb9b450225d57.log)
+  TestRollbackPendingCreateUsesSingleTransactionForAllWrites PASS (integration-packages-e4245ddf6a37030111bc.log, unit-4d20b3d28497f844aa39.log)
+  TestSettleStartRefusal_BusySessionLockDefersTheSeatRollback PASS (integration-packages-251f1cf8cede4438b2d5.log, unit-1ab526405ace21879f85.log)
+  TestStartCompletionRejectsRolledBackSnapshot PASS (integration-packages-75af79934639abaae69c.log, unit-752a0bf25b15b465517a.log)
+GATE_TEST_EVIDENCE_RESULT ok: 27 diff-owned tests verified by name
+```
 
-Canonical gate-criterion3.sh ran under a persistent gate-detached-run.sh systemd service. Its five phase commands cover make check, complete acceptance (sharded and solo), integration packages, full integration minus the latency inventory, and only the latency inventory under the clear farm probe. Every phase forces --nocache_test_results and --noremote_local_fallback; no local/remote suite stitching. Canonical phase cases (latency regex and probe come from the retained inventory/runner):
+The split-strict retained reader also verifies the same 27 owned tests by name. Its official verdict is preserved separately from its raw known-failure counts.
+
+### Skip justification
+
+The complete inventories retain names, printed reasons and log paths, including subtests and native-floor skips. Every recorded skip site is outside a changed hunk. The diff owns no skipped test. Forty other packages' integration-tagged test import closures contain none of the changed cmd/gc shared-helper package; the read-only go list command exited 0 (169 module directories). Their guards are unchanged platform/tool/opt-in/provider capability or fixture-shape checks.
+
+For cmd/gc, the required measured base is 855bfe3943f192a978ced80163142fbc3f5c0012. Separate retained comparisons show 196/196 unit, 73/73 integration, 4/4 exec simulation and 196/196 split-strict skips pre-existing with the same full name and reason. The native-floor live-herdr skip is also pre-existing in a fresh local base run: BEP strategy=local, no cached result, comparison rc=0. Its opt-in guard remains off. These auxiliary named base runs do not replace or narrow the full-suite evidence.
+
+SHARED-HUNKS: session_rollback_pending_create_atomic_test.go (4 hunks in rollbackVariants context-bearing callbacks); session_start_lock_wait_test.go (new test-local helper definitions); start_gate_classification_test.go (2 driver-table/registration hunks). They supply the new lock/rollback and classification tests, with no change to the untouched skip guards. Every cmd/gc skip is measured independently at the pinned base. HELPER-HUNKS in non-test files: none. Earlier unusable baseline setup/remote attempts are retained and not credited as host evidence.
+
+## CI-required accounting
+
+ci_required_closure: ci_required_triggers.py /var/tmp/gc-merge-validate.ga-5wntgx4j.Jh9Efh 855bfe3943f192a978ced80163142fbc3f5c0012 e7f7efc0a8e451f03e249ea89bf639b031dd69f1 origin; rc=0; workflow blob 3e3d862bca69271ddf02df0848da25899b5a3293; 6 LEAF jobs. `check` is an AGGREGATOR and takes no status.
+
+| Leaf | Status | Command and evidence |
+|---|---|---|
+| runner-policy | LOCAL-PASS | EVENT_NAME=pull_request PR_AUTHOR=quad341 FORCE_BLACKSMITH= GITHUB_OUTPUT=/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.ci-required/runner-policy.out python3 .github/workflows/scripts/runner_policy.py; rc=0; /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.ci-required/runner-policy.log |
+| changes | LOCAL-PASS | Closure tool above, rc=0; /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.ci-required/closure.txt |
+| credential-provider-windows | NOT-TRIGGERED | Tool row: credential_provider and shared filters both no match. |
+| pack-gate | NOT-TRIGGERED | Tool row: packs and shared filters both no match. |
+| windows-lane | LOCAL-PASS | Exact job commands below; rc=0, detached fresh view + load gate + isolation; /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.ci-required/proof/windows-lane/output.txt |
+| windows-lane-test | DEFERRED-TO-PR-CI reason=non-linux-runner | Runner policy resolves to blacksmith-4vcpu-windows-2025. Own Windows build/import closure: no changed path reached; /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.ci-required/windows-native-reach.json |
+
+Exact cross-compile job (job/workflow env and defaults are empty; working directories preserved):
 
 ```bash
-make check
-bazel test $BAZEL_FLAGS --config=acceptance //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests
-bazel test $BAZEL_FLAGS --config=integration //test:integration_packages
-bazel test $BAZEL_FLAGS --config=integration --test_arg=-test.v "--test_arg=-test.skip=$latency_re" //test/integration:integration_test
-bazel test $BAZEL_FLAGS --config=integration --test_arg=-test.v "--test_filter=$latency_re" --test_sharding_strategy=disabled "--run_under=$probe" //test/integration:integration_test
+GOOS=windows go build ./...
+GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true ./...
+# tools/nogo:
+GOOS=windows go build ./analyzers/... && GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true ./analyzers/...
+# repository root:
+GOOS=darwin go build ./... && GOOS=darwin go test -count=1 -vet=off -run '^$' -exec /bin/true ./...
 ```
 
-Exact per-phase flag expansions:
+Cross-compile load: threshold=15, waited_seconds=1801, wait_timed_out=1, run_start_load=53.72, run_max_load=77.60, run_mean_load=70.39, run_readings=16. The job's Go commands are the literal CI job, permitted by ga-f4hzfz5, and preserve workspace mode.
 
-```text
-test_cmd: phase=unit BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/unit.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=acceptance BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/acceptance.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=integration-packages BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/integration-packages.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=integration-full BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/integration-full.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-test_cmd: phase=integration-latency BAZEL_FLAGS=--config=remote-exec --keep_going --config=ci --nocache_test_results --noremote_local_fallback --rewind_lost_inputs --remote_download_outputs=toplevel --test_env=GO_TEST_WRAP_TESTV=1 --build_event_json_file=/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/integration-latency.bep.json NOGO_BUILD_FLAGS=--keep_going --output_groups=nogo_fix --config=remote-exec
-```
+windows_reach: none (computed for windows-lane-test's own allowlists, explicit herdr test package and selector tool, GOOS=windows GOARCH=amd64 CGO_ENABLED=0; go list rc=0).
 
-| Phase | Result | BEP results | Remote executions | Cached local / remote / retry |
-|---|---|---:|---:|---|
-| unit | PASS | 375 | 375 | 0 / 0 / 0 |
-| acceptance | PASS | 24 | 24 | 0 / 0 / 0 |
-| integration-packages | PASS | 85 | 85 | 0 / 0 / 0 |
-| integration-full | PASS | 14 | 14 | 0 / 0 / 0 |
-| integration-latency | PASS | 1 | 1 | 0 / 0 / 0 |
+deferred_to_pr_ci: windows-lane-test (non-linux-runner)
 
-All 499 terminal results are PASS, attempt 1, strategy remote, neither cache flag, start inside the phase window, other strategy 0, transport_failure false. The remote-integrity-audit independently rehashed all 998 original log/XML artifacts. Normalized logs preserve originals alongside them; no outcome rewriting.
+not_covered: none
 
-test_counts: {"FAIL": 0, "PASS": 133740, "SKIP": 375}. These are retained Go result lines, not distinct tests or targets; the optional Python SKIP is disclosed above.
-test_log_dir: `/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/logs`.
-test_exec_bep: `/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote` (one original BEP and predicate report per phase).
-farm_test_seconds: 12186.671 (sum of farm time, not wall time).
-fallback_reason: none. owned_topup: [].
+host_gaps: none
 
-```text
-GATE_TEST_EVIDENCE logs_dir=/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/logs logs=515 logs_with_results=449
-test_counts: PASS=133740 FAIL=0 SKIP=375
-  (top-level result lines, column 0, summed over the 515 logs; a test that several jobs run counts once per job; sub-tests are not counted)
-logs_without_results: floor-13.log floor-14.log floor-15.log unit-02e0324f1ef05430d7e4.log unit-04c4f9e4335a6f1c2dfa.log unit-0787047af2c4dad6aebc.log unit-0eb92a6bd00590d91db6.log unit-0f39cb7e4c03399a72c4.log unit-1a34395a607c0208a005.log unit-1e67f201b300dc5f9e78.log unit-21372f682c4033d14a80.log unit-22d5121476fcaa40b586.log (+54 more)
-diff_tests_executed:
-  TestAsyncStartFinalCommitStaleCleanup PASS (integration-packages-509ef0a6cd81866833cc.log, unit-637c74c578a2b17fc654.log)
-  TestCommitAsyncStart_StaleResultStopsUnattributedBeadScopedPoolRuntime PASS (integration-packages-f7fba3a97bc02cffff0b.log, unit-f679cd2551fcc64525aa.log)
-  TestExecutePlannedStarts_BusySessionHoldsNoSlotOrProbeWhileItWaitsAtTheGate PASS (integration-packages-830685c60d0c2dd88567.log, unit-f93a0ca96ccc61d0cae9.log)
-  TestExecutePlannedStarts_BusySessionLockSkipsAtTheGate PASS (integration-packages-509ef0a6cd81866833cc.log, unit-637c74c578a2b17fc654.log)
-  TestExecutePlannedStarts_BusySessionStartsOnTheNextPassAfterRelease PASS (integration-packages-251f1cf8cede4438b2d5.log, unit-423c6a0da1986b90e9a7.log)
-  TestExecutePlannedStarts_HolderReleasingWithinTheBoundStartsTheSessionInThePass PASS (integration-packages-bc482d2ae768251ad47f.log, unit-752a0bf25b15b465517a.log)
-  TestExecutePlannedStarts_LockTakenBetweenGateAndPrepareIsASkippedStart PASS (integration-packages-568812e4d525bdd1f974.log, unit-1ab526405ace21879f85.log)
-  TestExecutePlannedStarts_LockTakenBetweenGateAndPrepareReleasesTheProbeAndKeepsTheMarker PASS (integration-packages-18745ddf7d62465654f5.log, unit-1cc8c8ab55e59a9e03a9.log)
-  TestPoolSessionCreate_TeardownFailureHoldsTheSlot PASS (integration-packages-251f1cf8cede4438b2d5.log, unit-752a0bf25b15b465517a.log)
-  TestReconcileSessionBeads_BusySessionLockDefersPendingCreateRollback PASS (integration-packages-75f7330b9b673df65e4f.log, unit-d9e667428f972d067bd3.log)
-  TestReconcileSessionBeads_BusySessionLockOverAtomicCloseStoreLeavesRowAndWaitsUntouched PASS (integration-packages-9c8cd94da10f0dd04b00.log, unit-abd97d2cb9b450225d57.log)
-  TestRecoverRunningPendingCreate_BusySessionLockIsAnUnappliedRecovery PASS (integration-packages-cb110414c557c0928e82.log, unit-fd986cf5bab8709b8d45.log)
-  TestRollbackPendingCreateClearingClaimIsNoopOnAlreadyClosedBead PASS (integration-packages-12697e2ea0d32c278115.log, unit-10cc7795c0ec199a5530.log)
-  TestRollbackPendingCreateClearingClaimKeepsSessionNameWhenCloseFails PASS (integration-packages-56f04454dd9158a9ee8a.log, unit-23e7d9fc763496dd8095.log)
-  TestRollbackPendingCreateClearingClaimReturnsNilWhenTxFails PASS (integration-packages-9326181a736eb30b71ca.log, unit-f679cd2551fcc64525aa.log)
-  TestRollbackPendingCreateClearingClaimRunsRetiredCleanupWhenPostCloseFails PASS (integration-packages-e4245ddf6a37030111bc.log, unit-2bde55fab377f50b4739.log)
-  TestRollbackPendingCreateClearingClaimUsesSingleTransactionForAllWrites PASS (integration-packages-aa6cf5c138f0b61b866a.log, unit-5a9df316125cd0aeff2e.log)
-  TestRollbackPendingCreateFallsBackToTheTxWhenTheCloseIsRefused PASS (integration-packages-b72a67a2f9444af705e3.log, unit-912ab643330b35bd0b6b.log)
-  TestRollbackPendingCreateIsNoopOnAlreadyClosedBead PASS (integration-packages-e5330b8c981927473156.log, unit-cd6930bb0d0da8646500.log)
-  TestRollbackPendingCreateLeavesAReopenedRowItsName PASS (integration-packages-18745ddf7d62465654f5.log, unit-1cc8c8ab55e59a9e03a9.log)
-  TestRollbackPendingCreateRefusesAStaleObservationBeforeWriting PASS (integration-packages-830685c60d0c2dd88567.log, unit-f93a0ca96ccc61d0cae9.log)
-  TestRollbackPendingCreateRejectsStaleSnapshot PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-0e1499ad8e8a0a6b9d81.log)
-  TestRollbackPendingCreateReleasesTheNameOnlyAfterTheClose PASS (integration-packages-cb110414c557c0928e82.log, unit-fd986cf5bab8709b8d45.log)
-  TestRollbackPendingCreateUnderRealConcurrentWritersNeverRestsClosedAwake PASS (integration-packages-f7fba3a97bc02cffff0b.log, unit-088cc38d26d094729229.log)
-  TestRollbackPendingCreateUsesSingleTransactionForAllWrites PASS (integration-packages-f7fba3a97bc02cffff0b.log, unit-088cc38d26d094729229.log)
-  TestStartCompletionRejectsRolledBackSnapshot PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-3d6d3036a2f5902472b5.log)
-GATE_TEST_EVIDENCE_RESULT ok: 26 diff-owned tests verified by name
-```
+Merge requires CI / required green on the published head and the deferred native Windows job successful there. Gate PASS covers publication; MPR owns merge and its existing hold/blocked-on-deploy-gate label.
 
-latency_leg: measured under a clear probe on the first attempt, unchanged thresholds/budgets; neither budget test ran in the main integration leg. Both separate-lane tests PASS; actual names/regex come from the canonical inventory. Original probe record:
-
-```text
-GATE_FARM_PROBE verdict=clear waited=0s load1=1.13 load5=4.76 load15=8.01 cpus=32 threshold=50 max_wait=600s
-```
-
-## Native floor and SKIPs
-
-floor_topup: complete; all 16 steps exited 0, including beadstest, Darwin fsys compile, runner self-tests and every environment-absence selection by package/root. Native residual non-owned SKIPs remain inventoried; no owned SKIP/FAIL/MISSING.
-
-| Package/check | Result | Selection |
-|---|---|---|
-| cmd/gc | PASS | 5 selected roots |
-| examples/gastown | PASS | 2 selected roots |
-| internal/beads | PASS | 2 selected roots |
-| internal/beads/beadstest | PASS | 1 selected roots |
-| internal/beads/contract | PASS | 1 selected roots |
-| internal/beads/exec | PASS | 1 selected roots |
-| internal/doctor | PASS | 3 selected roots |
-| internal/mail/exec | PASS | 5 selected roots |
-| internal/runtime/herdr | PASS | 6 selected roots |
-| internal/runtime/runtimetest | PASS | 1 selected roots |
-| internal/runtime/tmux | PASS | 4 selected roots |
-| test/acceptance/helpers | PASS | 3 selected roots |
-| test/integration | PASS | 1 selected roots |
-| fsys-darwin-compile | PASS | 0 selected roots |
-| push-gate-lock-selftest | PASS | 0 selected roots |
-| local-concurrency-selftest | PASS | 0 selected roots |
-
-Original native logs retained and hashed in native-log-hashes.json. Darwin evidence is fsys compilation, not execution of changed tests on macOS.
-
-skip_inventory: {"counts_by_reason_class": {"environment-absence": 71, "other": 290}, "top_level_counts_by_reason_class": {"environment-absence": 42, "other": 218}}. Original per-test inventory: `/var/tmp/deploy-ga-vdnmmem.91qd52ef/c3-run/evidence/remote/skip-inventory.json`.
-skip_justification: 400 farm/native inventory entries mapped to 271 actual unchanged source sites; unresolved 0. Explicit opt-in, platform, lane and optional tool/provider guards are outside this change. Canonical native rechecks cover environment absence; residual unrelated native SKIPs are not passes. skip-ownership-audit.json and skip-sites-proof.txt retain each original reason, source context and mechanical --site UNCHANGED proof. Shared hunks in the two changed test files are context plumbing and test-local helpers with callers confined to those files, no init/TestMain/new skip; no actual SKIP site points into either file. Parallel-log reason recovery, where necessary, cites the single literal original message, not an inferred substitute.
-
-## Runtime, admission and load
-
-Before C3, rootless Podman socket active and pinned deps.env Dolt image verified: 26231139a79b236ac21586766c88190d8278f111fe3a7537c856d87207fbd189. Wrapper supplied bd 1.3.2, pinned ref 9b65b9e19; host ICU74 loader/hash check PASS with no overlay or library-path alteration. Wrapper truthfully reports PASS-THROUGH / NOT ISOLATED for this owned throwaway scratch, with two unstripped ambient names GC_GATE_REMOTE_ENABLED and BEADS_ALLOW_UNREAPED_TESTCONTAINERS. Remote actions run in farm sandboxes; native commands use the canonical scrubbed environment. No claim of wrapper-created clean isolation.
-
-admission: {"cap": 2, "class": "remote", "floor_gib": 25.0, "free_gib": 41.9681282043457, "waited_seconds": 0.001}.
-rbe_state: {"cert_notAfter": "notAfter=Jan  9 20:13:22 2027 GMT", "kill_switch_absent": true, "rc_marker_present": true, "worker_env_origin_main": "sha256:1c13f58eb37a36d4961b8db0e37825d1ddc39ebce86a33bd58b50abb495bfd98", "worker_env_tree": "sha256:1c13f58eb37a36d4961b8db0e37825d1ddc39ebce86a33bd58b50abb495bfd98"}.
-
-Remote admission uses 25 GiB, cap 2 and no host-load/heavy wait. The native floor keeps its ordinary bounded soft load wait, threshold 15 on five-minute host load. Timeout proceeds by the standing rule, with no threshold override. Full original wait/run records (including run_start_load/run_max_load/run_mean_load/run_readings; wait_* is separate):
-
-```text
-LOAD_GATE_SUMMARY threshold=15 waited_seconds=0 wait_timed_out=0 run_start_load=17.81 run_max_load=104.99 run_mean_load=60.86 run_readings=111 wait_first_load=17.81 wait_max_load=17.81 wait_mean_load=17.81 wait_readings=1 read_errors=0
-LOAD_GATE_SUMMARY threshold=15 waited_seconds=1801 wait_timed_out=1 run_start_load=78.25 run_max_load=77.12 run_mean_load=65.34 run_readings=8 wait_first_load=52.34 wait_max_load=105.09 wait_mean_load=75.26 wait_readings=61 read_errors=0
-```
-
-Named load fields (remote outer run, then native floor):
+## Compact execution record
 
 ```json
-[
-  {
-    "run_start_load": "17.81",
-    "run_max_load": "104.99",
-    "run_mean_load": "60.86",
-    "run_readings": "111",
-    "wait_first_load": "17.81",
-    "wait_max_load": "17.81",
-    "wait_mean_load": "17.81",
-    "wait_readings": "1",
-    "read_errors": "0",
-    "load_threshold": "15",
-    "load_waited_seconds": "0",
-    "load_wait_timed_out": "0"
-  },
-  {
-    "run_start_load": "78.25",
-    "run_max_load": "77.12",
-    "run_mean_load": "65.34",
-    "run_readings": "8",
-    "wait_first_load": "52.34",
-    "wait_max_load": "105.09",
-    "wait_mean_load": "75.26",
-    "wait_readings": "61",
-    "read_errors": "0",
-    "load_threshold": "15",
-    "load_waited_seconds": "1801",
-    "load_wait_timed_out": "1"
-  }
-]
+{"test_exec_mode":"remote-exec","fallback_reason":null,"exit_code":0,"test_cmd_scope":"full-suite","evidence_dir":"/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote","gate_base":"855bfe3943f192a978ced80163142fbc3f5c0012","gate_head":"e7f7efc0a8e451f03e249ea89bf639b031dd69f1","admission":{"class":"remote","floor_gib":25.0,"free_gib":52.91777801513672,"waited_seconds":0.002,"cap":2},"rbe_state":{"rc_marker_present":true,"kill_switch_absent":true,"cert_notAfter":"notAfter=Jan  9 20:13:22 2027 GMT","worker_env_tree":"sha256:8c348277dff9e5cb0c48da6cfc98b8541b51a718499e5fd562ce9cf9e89fa021","worker_env_origin_main":"sha256:8c348277dff9e5cb0c48da6cfc98b8541b51a718499e5fd562ce9cf9e89fa021"},"delta_gate":{"mode":"shadow","decision":"full","reason":"not-gate-pr","detail":"no PR record (pr.json)","applied":false,"base":"855bfe3943f192a978ced80163142fbc3f5c0012","head":"e7f7efc0a8e451f03e249ea89bf639b031dd69f1","merge":"4e6e68cd8cf94dcb45cab1ab42d29a076ba53fea","prior":null,"delta":{},"changed_labels":[],"changed_label_count":0,"tests":{},"phases":{},"plan_sha256":"a3462f62d4cc934128521f0e6caee04397fd69a42f8db8f66e442c427ccdf9d9"},"test_exec_bep":{"unit":{"results":454,"remote_executed":454,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"acceptance":{"results":26,"remote_executed":26,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-packages":{"results":96,"remote_executed":96,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-full":{"results":17,"remote_executed":17,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true},"integration-latency":{"results":1,"remote_executed":1,"cached_remotely":0,"cached_locally":0,"other_strategy":0,"retried":0,"window_ok":true}},"split_strict":{"decision":"required","reason":"the change touches cmd/gc/BUILD.bazel","owed":true,"ok":true,"result":"pass","result_reason":"the workflow's Split-strict verdicts step exited 0","shards":30,"targets":["//cmd/gc:gc_split_strict_test","//internal/api:api_split_strict_test"],"evidence_errors":[],"farm_test_seconds":1574.93},"farm_test_seconds":15250.269,"criterion3_valid":true,"latency_leg":{"complete":true,"phase":"integration-latency","tests":["TestGcBdLatencyBudget","TestGcSeatHookLatencyBudget"],"attempts_allowed":2,"attempts":[{"attempt":1,"rc":0,"probe_verdict":"clear","phase":["GATE_LATENCY phase=integration-latency tests=TestGcBdLatencyBudget,TestGcSeatHookLatencyBudget regex=^(TestGcBdLatencyBudget|TestGcSeatHookLatencyBudget)$","GATE_LATENCY threshold=50 hold_max=600 poll=10 probe_text_sha256=7041e58bf7cf14360855d1b0246f923ff113bebe9eed60df14d6696752707b27"],"results":{"TestGcBdLatencyBudget":{"PASS":1},"TestGcSeatHookLatencyBudget":{"PASS":1}},"farm_test_seconds":52.091,"evidence_errors":[],"probe":["GATE_FARM_PROBE waiting waited=0s load1=56.32 load5=75.47 load15=41.04 cpus=32 threshold=50 max_wait=600s","GATE_FARM_PROBE verdict=clear waited=10s load1=47.66 load5=72.98 load15=40.60 cpus=32 threshold=50 max_wait=600s","GATE_FARM_PROBE window readings=6 max_load1=47.66 over_threshold=0 threshold=50"],"test":["stores: city proxied-server, rig proxied-server; cpus 32; loadavg 35.71 68.16 39.86 10/908 43271"],"window":{"readings":6,"max_load1":"47.66","over_threshold":0,"threshold":50}}],"retired_farm_test_seconds":0.0,"main_leg":["GATE_LATENCY phase=integration-full tests=TestGcBdLatencyBudget,TestGcSeatHookLatencyBudget regex=^(TestGcBdLatencyBudget|TestGcSeatHookLatencyBudget)$"],"main_leg_verdicts":{"TestGcBdLatencyBudget":{},"TestGcSeatHookLatencyBudget":{}},"verdicts":{"TestGcBdLatencyBudget":{"PASS":1},"TestGcSeatHookLatencyBudget":{"PASS":1}},"verdict":"measured","message":"measured under probe clear: TestGcBdLatencyBudget=PASS TestGcSeatHookLatencyBudget=PASS","rc":0},"owned_topup":[],"floor_topup":{"complete":true,"steps":{"elided_array":{"items":14,"bytes":44792}},"log_dir":"/var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/remote/floor-logs","load":{"threshold":15,"waited_seconds":601,"wait_timed_out":1,"run_start_load":97.95,"run_max_load":123.41,"run_mean_load":114.19,"run_readings":16,"wait_first_load":98.66,"wait_max_load":103.48,"wait_mean_load":100.64,"wait_readings":21,"read_errors":0},"remote_slot":{"released":true,"outcome":"released"}},"skip_inventory":{"counts_by_reason_class":{"other":510,"environment-absence":103},"top_level_counts_by_reason_class":{"other":253,"environment-absence":56},"tests":{"elided_array":{"items":613,"bytes":223768}}},"test_cmd":{"elided_array":{"items":5,"bytes":2099}},"test_counts":{"PASS":176157,"FAIL":0,"SKIP":629},"diff_tests_executed":"diff_tests_executed:\n  TestAsyncStartFinalCommitStaleCleanup PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-abd97d2cb9b450225d57.log)\n  TestCommitAsyncStart_StaleResultStopsUnattributedBeadScopedPoolRuntime PASS (integration-packages-18745ddf7d62465654f5.log, unit-cd6930bb0d0da8646500.log)\n  TestExecutePlannedStarts_BusySessionHoldsNoSlotOrProbeWhileItWaitsAtTheGate PASS (integration-packages-509ef0a6cd81866833cc.log, unit-423c6a0da1986b90e9a7.log)\n  TestExecutePlannedStarts_BusySessionLockSkipsAtTheGate PASS (integration-packages-e4245ddf6a37030111bc.log, unit-4d20b3d28497f844aa39.log)\n  TestExecutePlannedStarts_BusySessionStartsOnTheNextPassAfterRelease PASS (integration-packages-821a75e4a503601af052.log, unit-2ef13e1b6898c5544764.log)\n  TestExecutePlannedStarts_HolderReleasingWithinTheBoundStartsTheSessionInThePass PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-3d6d3036a2f5902472b5.log)\n  TestExecutePlannedStarts_LockTakenBetweenGateAndPrepareIsASkippedStart PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-64014bc0bb3833bc198c.log)\n  TestExecutePlannedStarts_LockTakenBetweenGateAndPrepareReleasesTheProbeAndKeepsTheMarker PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-27b23e708b477fce4dad.log)\n  TestPoolSessionCreate_TeardownFailureHoldsTheSlot PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-baf91b347b5e19e9c902.log)\n  TestReconcileSessionBeads_BusySessionLockDefersPendingCreateRollback PASS (integration-packages-074fc6c34a1fb2577127.log, unit-493754ea2d5b4d8858c8.log)\n  TestReconcileSessionBeads_BusySessionLockOverAtomicCloseStoreLeavesRowAndWaitsUntouched PASS (integration-packages-c2ab4e7d4735e1bd66a7.log, unit-637c74c578a2b17fc654.log)\n  TestRecoverRunningPendingCreate_BusySessionLockIsAnUnappliedRecovery PASS (integration-packages-75af79934639abaae69c.log, unit-0e1499ad8e8a0a6b9d81.log)\n  TestRollbackPendingCreateClearingClaimIsNoopOnAlreadyClosedBead PASS (integration-packages-074fc6c34a1fb2577127.log, unit-493754ea2d5b4d8858c8.log)\n  TestRollbackPendingCreateClearingClaimKeepsSessionNameWhenCloseFails PASS (integration-packages-514989cc035c0e9a8ff5.log, unit-3d6d3036a2f5902472b5.log)\n  TestRollbackPendingCreateClearingClaimReturnsNilWhenTxFails PASS (integration-packages-75af79934639abaae69c.log, unit-0e1499ad8e8a0a6b9d81.log)\n  TestRollbackPendingCreateClearingClaimRunsRetiredCleanupWhenPostCloseFails PASS (integration-packages-2ab73b52d8fd4dc346df.log, unit-27b23e708b477fce4dad.log)\n  TestRollbackPendingCreateClearingClaimUsesSingleTransactionForAllWrites PASS (integration-packages-bf8ed8ba46004086b3b9.log, unit-64014bc0bb3833bc198c.log)\n  TestRollbackPendingCreateFallsBackToTheTxWhenTheCloseIsRefused PASS (integration-packages-bc482d2ae768251ad47f.log, unit-1cc8c8ab55e59a9e03a9.log)\n  TestRollbackPendingCreateIsNoopOnAlreadyClosedBead PASS (integration-packages-821a75e4a503601af052.log, unit-2ef13e1b6898c5544764.log)\n  TestRollbackPendingCreateLeavesAReopenedRowItsName PASS (integration-packages-568812e4d525bdd1f974.log, unit-d9e667428f972d067bd3.log)\n  TestRollbackPendingCreateRefusesAStaleObservationBeforeWriting PASS (integration-packages-cb110414c557c0928e82.log, unit-752a0bf25b15b465517a.log)\n  TestRollbackPendingCreateRejectsStaleSnapshot PASS (integration-packages-074fc6c34a1fb2577127.log, unit-fd986cf5bab8709b8d45.log)\n  TestRollbackPendingCreateReleasesTheNameOnlyAfterTheClose PASS (integration-packages-509ef0a6cd81866833cc.log, unit-423c6a0da1986b90e9a7.log)\n  TestRollbackPendingCreateUnderRealConcurrentWritersNeverRestsClosedAwake PASS (integration-packages-18745ddf7d62465654f5.log, unit-abd97d2cb9b450225d57.log)\n  TestRollbackPendingCreateUsesSingleTransactionForAllWrites PASS (integration-packages-e4245ddf6a37030111bc.log, unit-4d20b3d28497f844aa39.log)\n  TestSettleStartRefusal_BusySessionLockDefersTheSeatRollback PASS (integration-packages-251f1cf8cede4438b2d5.log, unit-1ab526405ace21879f85.log)\n  TestStartCompletionRejectsRolledBackSnapshot PASS (integration-packages-75af79934639abaae69c.log, unit-752a0bf25b15b465517a.log)\nGATE_TEST_EVIDENCE_RESULT ok: 27 diff-owned tests verified by name\n"}
 ```
 
-The gate record is the only deployer commit above source. Publish exact-head clearance only after verified PR creation, then route a peek-verified merge-request to mayor/MPR. The deployer never merges; work remains blocked until MPR lands it.
+## Retained proof
+
+Full execution.json retained: 6237 lines; /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence/execution.json; SHA256 74bd3f09224799662f7d689c184c959beb198e048ca6d38dd6eb692b2c7fd997.
+
+Full main and native-floor skip inventory retained: 5498 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/skip-inventory-final.json; SHA256 9fa6deefe8b766d3947b4c1994e965db8365ffe114e309aeb4cbe8b5fbeb2b09.
+
+Full split-strict skip inventory retained: 1594 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/skip-inventory-split-strict.json; SHA256 2b4456dab25cb7c6db39793c31206217406103e3d864babcd0a069e634281cb1.
+
+Full skip-site proof retained: 318 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/skip-sites.txt; SHA256 0142f10f5c5edc855380de02854ea5a6c44540822a6414ddff43d6dd12b21251.
+
+Full shared conformance and explicit skip proof retained: 5 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/skip-sites-conformance.txt; SHA256 face928c078619e800ed4301f0aa2653cc502013413c322c01b4783fa054597a.
+
+Full test ownership explanation retained: 276 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/owned-explain.txt; SHA256 06222744bb46d4bdeea261d103152cac2ed3826fb4b9aa7b1f739c46dfe573d4.
+
+Full non-cmd/gc import closure retained: 96 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/skip-dependency-closure.json; SHA256 b9fdf40717ede718de045c946e2fd2e3417edca5c109a4cb6c574be1fe1abaf2.
+
+Full named base skip comparisons retained: 33 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/proof/base-skips/summary.json; SHA256 7cb99d151ec8ec115ea926685341861295be0eafdaec8d4d5f59782724010845.
+
+Full retained test-log hashes retained: 638 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/test-log-manifest.sha256; SHA256 f2373083df5ecb1d6ec394be3cde33ca04fc32df3e87ba651bb6d70229deaee5.
+
+Full split-strict official verdict retained: 4 lines; /var/tmp/gc-gate-ga-5wntgx4j.AxElot/proof/split-strict/split-strict-summary.md; SHA256 6a1ca0db4d00354db61ada4bae05ced735ae3d729d44b07e02f3ea88258fdf74.
+
+Full CI-required accounting retained: 49 lines; /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.ci-required/accounting.json; SHA256 26fc5a3242a91e3c2b2fc4888a2e98b39ee1fbfc5f2e25f7c8dc4a456677d02c.
+
+publication_base_seen: origin/main@afadc0cd46beb5ef24b5bc790f2de8501ba9fad9 (later than the pinned gate base; final merge CI remains required).
+
+prepush_suite: skipped
+prepush_suite_c3_evidence: /var/tmp/gc-heavy-gate/runs/ga-5wntgx4j.c3-evidence/evidence
