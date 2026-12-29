@@ -1614,11 +1614,30 @@ func TestBdHelpTopicChildrenAreRead(t *testing.T) {
 			c.AddCommand(&cobra.Command{Use: "zz-topic", Short: "A help topic"})
 		}
 	}
-	for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
-		v, _ := subsetVerdict(t, topic("comments"), version)
-		if _, ok := bdAdmissionFromVerdict(v); ok {
-			t.Errorf("a help topic under comments, %s: admitted as %q", version, v.Match)
+	// A forwarding parent, and a forwarded leaf (a help topic gives it no
+	// "[command]" usage line and no Available Commands section, so only
+	// the topic's own reading sees it).
+	for _, parent := range []string{"comments", "close"} {
+		for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
+			v, _ := subsetVerdict(t, topic(parent), version)
+			if _, ok := bdAdmissionFromVerdict(v); ok {
+				t.Errorf("a help topic under %s, %s: admitted as %q", parent, version, v.Match)
+			}
+			if version == "1.5.3" && (v.Subset == nil || !slices.ContainsFunc(v.Subset.Failures, func(f bdflags.SubsetFailure) bool {
+				return f.Rule == bdflags.RuleParentWords && f.Path == parent && strings.Contains(f.Detail, `"zz-topic"`)
+			})) {
+				t.Errorf("a help topic under %s: no forwarded-words failure naming it: %+v", parent, v.Subset)
+			}
 		}
+	}
+	// The topic is read by its name, never as a child called "bd".
+	run := inProcessBd(inv, topic(""), nil, nil)("", "")
+	out, err := run(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view := bdflags.ParseHelp(out, true); !slices.Contains(view.Subcommands, "zz-topic") || slices.Contains(view.Subcommands, "bd") || len(view.Problems) != 0 {
+		t.Fatalf("the root's help reads %+v", view)
 	}
 	for _, parent := range []string{"", "dep"} {
 		v, _ := subsetVerdict(t, topic(parent), inv.PinnedVersion())
