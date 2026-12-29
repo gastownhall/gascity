@@ -3249,7 +3249,7 @@ func listBothTiersForControllerDemand(store beads.Store, query beads.ListQuery) 
 // latency on the demand path (see readyDemandCache): this pays one live
 // backing-store read rather than over-counting blocked work as demand.
 func listOpenForControllerDemandLive(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Live.List(beads.ListQuery{Status: "open", AllowScan: true})
+	return beads.HandlesFor(store).Live.List(beads.ControllerDemandRawOpenQuery())
 }
 
 func readyForControllerDemand(store beads.Store) ([]beads.Bead, error) {

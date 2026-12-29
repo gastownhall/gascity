@@ -79,10 +79,20 @@ func (s *BdStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, e
 	if len(parentIDs) == 0 {
 		return nil, nil
 	}
+	// The answer must be complete: the wisp GC closure walk deletes what it
+	// collects once every member it saw is closed, so a child it never saw is
+	// live work it deletes the root of. A parent BdStore does not address as a
+	// bead id (IsBdIDSelector) has children it cannot read, so the whole read
+	// fails rather than answer none.
+	for _, id := range parentIDs {
+		if !IsBdIDSelector(id) {
+			return nil, unreadableChildrenError(id)
+		}
+	}
 	tier := ListQuery{TierMode: TierModeFromOpts(opts)}
-	args := append([]string{"dep", "list"}, parentIDs...)
-	args = append(args, "--direction=up", "--type=parent-child", "--json")
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.runBDTransientRead(withBdIDs(
+		[]string{"dep", "list", "--direction=up", "--type=parent-child", "--json"},
+		parentIDs...)...)
 	if err != nil {
 		// Only a single parent can fail as not found, and only as a bead-level
 		// miss (isBdBeadNotFound), not an infrastructure "not found". With
@@ -110,6 +120,11 @@ func (s *BdStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, e
 	for _, row := range rows {
 		if row.ID == "" || listed[row.ID] || (row.Ephemeral && tier.TierMode == TierIssues) {
 			continue
+		}
+		// A child BdStore cannot read by id would come back unresolved and
+		// then not found, which would read as gone; fail instead.
+		if !IsBdIDSelector(row.ID) {
+			return nil, unreadableChildrenError(row.ID)
 		}
 		listed[row.ID] = true
 		ids = append(ids, row.ID)
@@ -142,4 +157,12 @@ func (s *BdStore) ChildrenOfAny(parentIDs []string, opts ...QueryOpt) ([]Bead, e
 		}
 	}
 	return children, nil
+}
+
+// unreadableChildrenError is ChildrenOfAny's refusal of a read it cannot
+// complete because id is a parent or child BdStore never addresses as a bead
+// id (IsBdIDSelector). It deliberately does not wrap ErrNotFound: the bead
+// may well exist, and a caller must not read the refusal as its absence.
+func unreadableChildrenError(id string) error {
+	return fmt.Errorf("batch children: %q is not an id bd can be asked about, so its children cannot be read completely", id)
 }

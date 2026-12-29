@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"reflect"
 	"testing"
 	"time"
 
@@ -300,4 +301,38 @@ func ids(bs []beads.Bead) []string {
 		out[i] = b.ID
 	}
 	return out
+}
+
+// listQueryCapture records the ListQuery each List reaches it with.
+type listQueryCapture struct {
+	beads.Store
+	queries []beads.ListQuery
+}
+
+func (s *listQueryCapture) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.queries = append(s.queries, q)
+	return s.Store.List(q)
+}
+
+// TestListOpenForControllerDemandLiveSendsTheRawOpenShape pins the query the
+// demand pass's live open listing hands a store without explicit handles,
+// such as a NativeDoltStore: an http store answers exactly this shape with one
+// request (internal/beads native_list_remote_one_read.go, #10321, whose tests
+// read through the same call). A change here must keep that shape or move the
+// store's gate with it.
+func TestListOpenForControllerDemandLiveSendsTheRawOpenShape(t *testing.T) {
+	store := &listQueryCapture{Store: beads.NewMemStore()}
+	if _, err := listOpenForControllerDemandLive(store); err != nil {
+		t.Fatalf("listOpenForControllerDemandLive: %v", err)
+	}
+	want := beads.ListQuery{Status: "open", AllowScan: true, Live: true, TierMode: beads.TierBoth}
+	if len(store.queries) != 1 || !reflect.DeepEqual(store.queries[0], want) {
+		t.Fatalf("the demand pass's live open listing reached the store as %+v, want %+v", store.queries, want)
+	}
+	// The shared definition the store's one-request read is tested against.
+	shared := beads.ControllerDemandRawOpenQuery()
+	shared.Live, shared.TierMode = true, beads.TierBoth
+	if !reflect.DeepEqual(store.queries[0], shared) {
+		t.Fatalf("the demand pass's live open listing %+v is not beads.ControllerDemandRawOpenQuery through the Live handle (%+v)", store.queries[0], shared)
+	}
 }

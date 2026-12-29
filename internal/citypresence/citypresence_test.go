@@ -574,3 +574,70 @@ func TestDescribeNamesTheOtherCity(t *testing.T) {
 		}
 	}
 }
+
+// bdLikeStore refuses SetMetadata on an id a subprocess-backed bead store
+// never addresses as a bead id, as BdStore does (beads.ErrNotBeadID wrapping
+// beads.ErrNotFound), and counts creates.
+type bdLikeStore struct {
+	*beads.MemStore
+	creates int
+}
+
+func (s *bdLikeStore) SetMetadata(id, key, value string) error {
+	if !beads.IsBdIDSelector(id) {
+		return fmt.Errorf("setting metadata: %q is %w: %w", id, beads.ErrNotBeadID, beads.ErrNotFound)
+	}
+	return s.MemStore.SetMetadata(id, key, value)
+}
+
+func (s *bdLikeStore) Create(b beads.Bead) (beads.Bead, error) {
+	s.creates++
+	return s.MemStore.Create(b)
+}
+
+// A record of this city whose bead id the store refuses as not a bead id,
+// seen in the future, keeps winning own(). Publish must rewrite the record it
+// created itself rather than create another on every refresh.
+func TestPublishRewritesThePreviousRecordWhenTheStoreRefusesTheOwnRecordsID(t *testing.T) {
+	mem := beads.NewMemStore()
+	mem.HonorExplicitIDs = true
+	store := &bdLikeStore{MemStore: mem}
+	self := north("r")
+	future := Record{
+		CityID: self.CityID, CityName: self.CityName, Host: self.Host, Path: self.Path,
+		Scope: CityScope(), State: StateRunning, RunID: "r",
+		SeenAt: t0.Add(24 * time.Hour), ExpiresAt: t0.Add(25 * time.Hour), Version: self.Version,
+	}
+	value, err := encode(future)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Create(beads.Bead{
+		ID: "rig/presence", Title: "gc: presence", Type: BeadType, Labels: []string{Label},
+		Metadata: map[string]string{beadmeta.CityPresenceMetadataKey: value},
+	}); err != nil {
+		t.Fatalf("seeding the record: %v", err)
+	}
+
+	prevID := ""
+	for i := 0; i < 4; i++ {
+		snap, err := Read(store)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if own, ok := own(snap, self.CityID, CityScope()); !ok || own.BeadID != "rig/presence" {
+			t.Fatalf("own() = %+v, %v; the fixture must make the refused record win", own, ok)
+		}
+		rec, err := Publish(store, snap, self, CityScope(), t0.Add(time.Duration(i)*2*time.Minute), DefaultTTL, prevID)
+		if err != nil {
+			t.Fatalf("Publish #%d: %v", i, err)
+		}
+		if prevID != "" && rec.BeadID != prevID {
+			t.Fatalf("Publish #%d wrote %s, want the previous record %s rewritten", i, rec.BeadID, prevID)
+		}
+		prevID = rec.BeadID
+	}
+	if store.creates != 1 {
+		t.Fatalf("Publish created %d records over four refreshes, want 1", store.creates)
+	}
+}

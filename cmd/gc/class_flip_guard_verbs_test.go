@@ -68,11 +68,11 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 					if strings.TrimSpace(r.why) == "" || strings.TrimSpace(r.alt) == "" {
 						t.Errorf("refusal of %q states no reason or no alternative", path)
 					}
-					res := resolveBdSplitCommand(inv, strings.Fields(path), "/scope")
+					res := resolveBdSplitCommand(inv, strings.Fields(path))
 					if res.refusal == "" {
 						t.Errorf("refused %q resolved without a refusal", path)
 					}
-					if help := resolveBdSplitCommand(inv, append(strings.Fields(path), "--help"), "/scope"); help.refusal != "" && !inv.Command(path).DisableFlagParsing {
+					if help := resolveBdSplitCommand(inv, append(strings.Fields(path), "--help")); help.refusal != "" && !inv.Command(path).DisableFlagParsing {
 						t.Errorf("--help on refused %q was refused: %s", path, help.refusal)
 					}
 					continue
@@ -89,7 +89,7 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 						t.Errorf("allowlisted %q vets %s, which no inventory declares for it", path, f)
 					}
 				}
-				res := resolveBdSplitCommand(inv, strings.Fields(path), "/scope")
+				res := resolveBdSplitCommand(inv, strings.Fields(path))
 				if res.refusal != "" || res.path != path {
 					t.Errorf("allowlisted %q did not resolve to itself: path=%q refusal=%q", path, res.path, res.refusal)
 				}
@@ -105,7 +105,7 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 						argv = append(argv, bdFlagSampleValue(f))
 					}
 					vetted, _ := bdSplitVetted(cmd, local, long)
-					got := resolveBdSplitCommand(inv, argv, "/scope")
+					got := resolveBdSplitCommand(inv, argv)
 					if long == "--help" || long == "--version" {
 						continue
 					}
@@ -127,11 +127,11 @@ func TestGcBdSplitAllowlistDecidesEveryCommand(t *testing.T) {
 					if mapped != target {
 						t.Errorf("alias %q maps to %q, but bd runs it as %q", alias, mapped, target)
 					}
-					if res := resolveBdSplitCommand(inv, strings.Fields(alias), "/scope"); res.refusal != "" || res.path != target {
+					if res := resolveBdSplitCommand(inv, strings.Fields(alias)); res.refusal != "" || res.path != target {
 						t.Errorf("allowed alias %q resolved to %q (%q)", alias, res.path, res.refusal)
 					}
 				case refused:
-					if res := resolveBdSplitCommand(inv, strings.Fields(alias), "/scope"); res.refusal == "" {
+					if res := resolveBdSplitCommand(inv, strings.Fields(alias)); res.refusal == "" {
 						t.Errorf("refused alias %q resolved to %q", alias, res.path)
 					}
 				default:
@@ -220,7 +220,7 @@ func TestGcBdSplitRefusesEveryRedirectFlag(t *testing.T) {
 				if f.TakesValue() {
 					argv = append(argv, "v")
 				}
-				if res := resolveBdSplitCommand(inv, argv, "/scope"); res.refusal == "" {
+				if res := resolveBdSplitCommand(inv, argv); res.refusal == "" {
 					t.Errorf("%s: redirect flag %s on %q was accepted", inv.Name, long, path)
 				}
 			}
@@ -228,7 +228,7 @@ func TestGcBdSplitRefusesEveryRedirectFlag(t *testing.T) {
 	}
 	for _, argv := range [][]string{{"-C", "/elsewhere", "update", "a", "--status", "open"}, {"create", "--repo", "x", "--title", "t"}, {"gate", "create", "--repo", "x", "--blocks", "a"}, {"dolt", "push", "--remote", "x"}, {"--db", "x", "list"}} {
 		for _, inv := range bdflags.Inventories() {
-			if res := resolveBdSplitCommand(inv, argv, "/scope"); res.refusal == "" {
+			if res := resolveBdSplitCommand(inv, argv); res.refusal == "" {
 				t.Errorf("%s: gc bd %s was accepted", inv.Name, strings.Join(argv, " "))
 			}
 		}
@@ -414,7 +414,7 @@ func slicesContainsString(xs []string, want string) bool {
 func splitTestDeps(stdin io.Reader, read func(string) (beads.Bead, bdReadResult)) bdClassGuardDeps {
 	return bdClassGuardDeps{
 		stdin:             stdin,
-		inventory:         func() (*bdflags.Inventory, error) { return bdflags.InventoryByName("bd-1.3.2"), nil },
+		admission:         func() (bdSplitAdmission, error) { return bdExactAdmission(bdflags.InventoryByName("bd-1.3.2")), nil },
 		read:              read,
 		held:              func([]string) (map[string]bool, error) { return map[string]bool{}, nil },
 		bindingDependents: func([]string) (map[string][]string, error) { return map[string][]string{}, nil },
@@ -456,6 +456,18 @@ func fakeBdRead(children, dependents map[string][]string, wisps []string) func(a
 	}
 }
 
+// resolveBdSplitCommand resolves bdArgs exactly as the bd build inv
+// describes would, and checks the result against the allowlist, for a
+// binary that matches inv exactly, in the scope "/scope".
+func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string) bdSplitResolution {
+	return resolveBdSplitCommandFor(bdExactAdmission(inv), bdArgs, "/scope")
+}
+
+// exactAdmissionOf is a guard dep admitting inv as an exact match.
+func exactAdmissionOf(inv *bdflags.Inventory) func() (bdSplitAdmission, error) {
+	return func() (bdSplitAdmission, error) { return bdExactAdmission(inv), nil }
+}
+
 // pinTestBdInventory makes doBd treat the scope's bd (a shell fake with no
 // real command tree) as the pinned bd 1.3.2 build, for tests of the
 // passthrough on a split city. The trust policy itself is tested on its own
@@ -463,8 +475,91 @@ func fakeBdRead(children, dependents map[string][]string, wisps []string) func(a
 func pinTestBdInventory(t testing.TB) {
 	t.Helper()
 	prev := bdSplitInventoryResolver
-	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (*bdflags.Inventory, error) {
-		return bdflags.InventoryByName("bd-1.3.2"), nil
+	bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
+		return bdExactAdmission(bdflags.InventoryByName("bd-1.3.2")), nil
 	}
 	t.Cleanup(func() { bdSplitInventoryResolver = prev })
+}
+
+// TestGcBdSplitRefusesTheBd150Verbs pins the split-city decisions for the
+// commands bd 1.5.0 adds. Its HTTP credential verbs, its BDP client verbs and
+// its personal-service verbs reach no bead store gc routes, so a split city's
+// gc bd refuses every one of them (aliases included) until it is vetted, and
+// both ways bd names a service for one command are refused: the global
+// -R/--remote wherever it appears, and a qualified //NAME/ID operand of the
+// verbs bd reads one on (show, update, close, delete). `auth login` and
+// `remote login` name the reason an agent session must never run them: they
+// can wait on input (a credential helper's prompt, a token on stdin) that no
+// agent session answers.
+func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
+	inv := bdflags.InventoryByName("bd-1.5.0")
+	if inv == nil {
+		t.Fatal("no bd-1.5.0 inventory is pinned")
+	}
+	for _, argv := range [][]string{
+		{"auth", "status"},
+		{"auth", "token"},
+		{"auth", "login"},
+		{"auth", "logout"},
+		{"bdp", "list"},
+		{"bdp", "create"},
+		{"bdp", "show"},
+		{"bdp", "patch"},
+		{"call", "op"},
+		{"pull"},
+		{"reflect"},
+		{"asbuilt"},
+		{"stdlib"},
+		{"dolt", "drop-database"},
+		// bd 1.5.0-rc.2: personal services, and the global -R/--remote that
+		// selects one, which is refused wherever it appears.
+		{"remote", "list"},
+		{"remote", "add", "prod", "https://bd.example.com"},
+		{"remote", "login"},
+		{"remote", "default", "prod"},
+		{"disconnect"},
+		{"-R", "prod", "list"},
+		{"list", "--remote", "prod"},
+		// bd 1.5.0-rc.2's other service selector: a qualified //NAME/ID
+		// operand, which beads cmd/bd/qualified.go planQualified sends to
+		// the named remote NAME on show, update, close and delete. It is
+		// refused under an alias, beside a plain id and after --, too.
+		{"show", "//work/tst-1"},
+		{"view", "//work/tst-1"},
+		{"close", "//work/tst-1"},
+		{"done", "//work/tst-1"},
+		{"close", "tst-2", "//work/tst-1"},
+		{"close", "--", "//work/tst-1"},
+		{"update", "//work/tst-1", "--status", "in_progress"},
+		{"delete", "//work/tst-1", "--force"},
+	} {
+		res := resolveBdSplitCommand(inv, argv)
+		if res.refusal == "" {
+			t.Errorf("gc bd %s was forwarded on a split city (path %q); want a refusal", strings.Join(argv, " "), res.path)
+		}
+		qualified := slices.ContainsFunc(argv, func(arg string) bool { return strings.HasPrefix(arg, "//") })
+		if qualified && res.refusal != bdQualifiedOperandRefusalMsg {
+			t.Errorf("gc bd %s refusal = %q, want the qualified-operand refusal %q", strings.Join(argv, " "), res.refusal, bdQualifiedOperandRefusalMsg)
+		}
+	}
+	// Only a leading // makes an operand qualified, and only those four verbs
+	// read one: a plain id, an id with // inside it, and a // positional of
+	// another verb (comment text here) are not refused on that ground.
+	for _, argv := range [][]string{
+		{"show", "tst-1"},
+		{"close", "tst-1"},
+		{"show", "tst//1"},
+		{"update", "tst-1//x", "--status", "in_progress"},
+		{"comments", "add", "tst-1", "//literal text"},
+	} {
+		if res := resolveBdSplitCommand(inv, argv); res.refusal != "" {
+			t.Errorf("gc bd %s was refused on a split city: %q; want it forwarded to its judge", strings.Join(argv, " "), res.refusal)
+		}
+	}
+	for _, argv := range [][]string{{"auth", "login"}, {"remote", "login"}} {
+		login := resolveBdSplitCommand(inv, argv)
+		if !strings.Contains(login.refusal, "no agent session answers") {
+			t.Errorf("gc bd %s refusal = %q, want it to say the login can wait on input no agent session answers", strings.Join(argv, " "), login.refusal)
+		}
+	}
 }
