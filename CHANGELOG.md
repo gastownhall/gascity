@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **After upgrading, make sure the supervisor's `PATH` finds the new gc
+  first.** If an older gc binary comes earlier on the supervisor's `PATH` (for
+  example a `~/.local/bin/gc` symlink; the supervisor service puts
+  `~/.local/bin` and `~/bin` ahead of your shell's `PATH`), the orders this
+  release runs call that older binary. They then fail with errors such as
+  `unknown flag: --check-budget`, and split-city `gc bd` commands are refused.
+  Point the symlink at the new gc, or remove it. Sessions that kept running
+  across the upgrade keep the `GC_BIN` and `BD_BIN` they started with until
+  they respawn.
+
+- **`dolt-remotes-patrol` now fails on proxied scopes whose remote had already
+  diverged.** `gc dolt sync`, which the `dolt-remotes-patrol` order runs, now
+  checks bd-owned proxied scopes instead of skipping them. Earlier builds
+  printed "nothing to do" for those scopes and reported success while their
+  remotes went stale. A database whose remote had already diverged now fails
+  the patrol with `diverged (N ahead / M behind) — manual reconcile`, on each
+  run until it is reconciled. This is existing divergence that is now visible,
+  not a regression. Decide which side to keep and reconcile it by hand; gc
+  never pushes a diverged database without `--force`.
+
 - **A config that writes both the unrestricted mode and a restriction no longer
   loads, and a restriction written alone replaces the unrestricted default.**
   This covers the claude, codex, gemini, grok and antigravity harnesses
@@ -3232,6 +3252,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Graph steps (graph.v2 formula steps) are not affected. Before a long wait,
   run `gc runtime heartbeat --duration <d>`; a foreground wait also holds a
   claude or codex seat on tmux while its busy indicator shows (#6748).
+
+- **A Beads Cloud project's read load can saturate today's smallest cell,
+  whatever the session count.** On a city whose work store is a Beads Cloud
+  project, the read load on today's smallest cell is dominated by gc's
+  controller re-reading the open set and by pack orders' unfiltered metadata
+  walks, not by the number of sessions. With the gastownhall/workflows pack's
+  PR and bug orders enabled, expect sustained 503s and slow hooks at every
+  session count we tested (20 to 40), and some operations failing outright,
+  such as an order whose store cannot open while the cell answers 503, or a gc
+  command refused by the 45 s containment wait (next item). Pausing those
+  orders with `[orders] skip` removed most of the refusals in our test. Keep
+  `[daemon] max_wakes_per_tick` at its default of 5 or lower to spread session
+  starts; do not raise it. Since that test, the controller reads a hosted
+  store's open set in one request (#10337); further reductions in the
+  controller's reads, metadata filtering in the cell, and cell capacity work
+  are planned.
+
+- **On Beads Cloud, a gc command or order can be refused by the 45 s
+  containment wait.** On a split city, a gc CLI command that touches the
+  infrastructure classes (for example `gc session suspend`) and cannot use the
+  controller's containment lease waits for another gc process's storage
+  containment check, and refuses when it does not finish within 45 s: "a
+  storage containment check of binding ... is already in progress in another gc
+  process and did not finish within 45s; retry shortly". This is not limited to
+  overload or startup: on a CPU-bound cell, refusals can recur in steady state,
+  including from pack orders that touch the infrastructure classes (for example
+  `spawn-storm-detect`). An order run refused this way fails, and the order
+  runs again on its next scheduled run. To reduce it, you can disable the
+  redundant `nudge-mail-sweep` order with `[[orders.overrides]]` (the
+  controller already runs that sweep); do not turn the containment lease off or
+  raise hook timeouts. Retry, or manage sessions through the supervisor API
+  instead: `POST /v0/city/<city>/session/<id>/suspend` or `.../wake`, with an
+  `X-GC-Request` header (any non-empty value).
+
+- **Pack orders that walk `gc bd list` by metadata read the whole store on
+  Beads Cloud.** Today's Beads Cloud cells do not apply metadata filters, so an
+  order that runs `gc bd list --status open --metadata-field ...` reads every
+  open bead each time, and one that runs `--all --metadata-field ...` reads
+  every bead, closed ones included. The gastownhall/workflows pack's PR and bug
+  orders are the main example (gastownhall/workflows#196). Metadata filtering
+  in the cell is planned.
+
+- **Beads Cloud: prerelease projects only, as in 1.5.3.** On a project whose
+  gateway stamps the actor with the token's subject, as Beads Cloud production
+  does, gc's claims (`gc hook --claim`, an agent's `bd update --claim`) are not
+  supported yet. That holds for gc's in-process Beads Cloud store, which this
+  release uses by default, and for commands gc runs through bd. Use a
+  prerelease project, where stamping is off.
 
 ## [1.5.3] - 2026-12-16
 
