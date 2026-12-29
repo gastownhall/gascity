@@ -124,9 +124,12 @@ NOW=$(date +%s)
 # a write, so a bead claimed and reset again between two sweeps counts. A bead
 # that waits in the pool does not, nor does one that leaves it and comes back
 # unwritten (a blocker closing, its rig suspended and resumed). A row with no
-# updated_at, which a bd store leaves off many rows, counts when the last sweep
-# that could read it did not find it in the pool (Step 5). A ledger count kept
-# from before the timestamps existed reads as not found.
+# updated_at, which a bd store leaves off many rows, counts when no sweep has
+# found it in the pool yet, or a sweep has seen it claimed since (Step 5): a
+# bead that left the pool unclaimed (deferred, blocked) was not reset when it
+# comes back. Such a row carries nothing to compare, so a claim and a reset that
+# both fall between two sweeps are missed. A ledger count kept from before the
+# timestamps existed reads as not found.
 #
 # Pairs of JSON documents go to jq on stdin, never as --argjson: one argument
 # is capped (128KiB on Linux), and the pool and the ledger can be larger.
@@ -228,6 +231,9 @@ TRACKED_IDS=$(printf '%s\n%s\n' "$RESET" "$COUNTS" | jq -c -n 'input as $reset |
 # The tracked beads this sweep leaves unread. They keep their counts, and Step
 # 5 keeps their records.
 UNREAD_IDS='[]'
+# The tracked beads this sweep read as claimed: they have an assignee, or a
+# status that says work holds them. A read that fails shows no claim.
+CLAIMED_IDS='[]'
 if [ "$TRACKED_IDS" != "[]" ]; then
     # A suspended rig is left cold: any bd read restarts its retired proxy, so
     # its beads stay unread until it resumes. A bead belongs to the HQ or the
@@ -277,20 +283,22 @@ while IFS= read -r tid; do
     if [ "$BEAD_STATUS" = "closed" ] || [ "$BEAD_STATUS" = "deleted" ]; then
         COUNTS=$(echo "$COUNTS" | jq --arg id "$tid" 'del(.[$id])' 2>/dev/null) || true
         STARTS=$(jq -c --arg id "$tid" 'del(.[$id])' <<<"$STARTS")
+    elif jq -e 'type == "array" and (.[0] | (.assignee // "") != "" or .status == "in_progress" or .status == "hooked")' <<<"$BEAD_OUTPUT" >/dev/null 2>&1; then
+        CLAIMED_IDS=$(jq -c --arg id "$tid" '. + [$id]' <<<"$CLAIMED_IDS")
     fi
 done <<< "$PRUNE_IDS"
 
 # Step 5: Save the ledger, then the records of the beads it still tracks. A
 # timestamp is kept until its bead leaves the ledger. A record with no
-# timestamp says only that the last sweep found the bead in the pool, so it
-# lasts while sweeps keep finding it there or leave it unread. The ledger goes
-# first: a sweep that dies between the two writes counts this sweep's comebacks
-# again rather than losing them.
-SEEN_NEXT=$(printf '%s\n%s\n%s\n%s\n' "$COUNTS" "$RESET" "$UNREAD_IDS" "$SEEN_NEXT" | jq -c -n '
-    input as $counts | input as $reset | input as $unread
+# timestamp says only that a sweep found the bead in the pool and none has seen
+# it claimed since, so it is dropped when a sweep sees the claim. The ledger
+# goes first: a sweep that dies between the two writes counts this sweep's
+# comebacks again rather than losing them.
+SEEN_NEXT=$(printf '%s\n%s\n%s\n' "$COUNTS" "$CLAIMED_IDS" "$SEEN_NEXT" | jq -c -n '
+    input as $counts | input as $claimed
     | input
     | with_entries(select(.key as $id
-        | ($counts | has($id)) and (.value != "" or ($reset | has($id)) or any($unread[]; . == $id))))')
+        | ($counts | has($id)) and (.value != "" or all($claimed[]; . != $id))))')
 save_json "$LEDGER" "$COUNTS"
 save_json "$SEEN_FILE" "$SEEN_NEXT"
 # A bead's stored threshold advances to this sweep's when a sweep finds it in
