@@ -233,6 +233,10 @@ func TestBdMetadataFileValueTokensReadsAValueBeforeTheVerb(t *testing.T) {
 		{[]string{"--metadata", "@m.json", "new", "t"}, []int{1}},
 		{[]string{"--metadata", "@m.json", "show", "gc-1"}, nil},
 		{[]string{"update", "gc-1", "--", "--metadata", "@m.json"}, nil},
+		// bd parses its flags with the command word removed, so -d, the last
+		// letter of -qd, takes the token after the verb: bd reads no file.
+		{[]string{"-qd", "create", "--metadata=@m.json", "t"}, nil},
+		{[]string{"-qd", "update", "--metadata", "@m.json", "gc-1"}, nil},
 	} {
 		if got := bdMetadataFileValueTokens(tc.argv); !slices.Equal(got, tc.want) {
 			t.Errorf("bdMetadataFileValueTokens(%q) = %v, want %v", tc.argv, got, tc.want)
