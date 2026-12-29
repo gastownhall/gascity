@@ -2005,6 +2005,7 @@ go_test(
         "hook_invocation_cost_test.go",
         "hook_non_turn_boundary_test.go",
         "hook_output_test.go",
+        "hook_ready_leg_scope_test.go",
         "hook_store_federated_scope_test.go",
         "hook_work_started_e2e_test.go",
         "hook_work_started_residence_test.go",
