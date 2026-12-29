@@ -367,12 +367,11 @@ func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind
 	case kind == bdRefusalAdopt && !bdRecommendsBootstrap(bdText):
 		// The remote already holds another clone's migration. From beads
 		// 1.5.0-rc.3 (beads#9033, the backport of #9025) bd's adopt body names
-		// the pull that adopts it: this bd's `bd dolt pull` when the clone can
-		// fast-forward to the remote, and otherwise the pull of the bd release
-		// the clone was upgraded from, because this bd's pull stops on the
-		// same refusal. gc defers to that pull, and to where bd says to run
-		// it (a proxied body names the server host itself).
-		return head + ": the pinned bd stopped before migrating it, because another clone already migrated and pushed this database's remote. Do not migrate or force a migration here: adopt it with the pull bd's message names (this bd's `bd dolt pull` where the clone can fast-forward to the remote, otherwise the pull of the bd release you upgraded from), run where bd's message says."
+		// the pull that adopts it, which is not always this bd's: bd decides
+		// that from what it found. gc defers to that pull, and to where bd
+		// says to run it (a proxied body names the server host itself),
+		// without restating bd's condition.
+		return head + ": the pinned bd stopped before migrating it, because another clone already migrated and pushed this database's remote. Do not migrate or force a migration here: adopt it with the pull bd's message names, run where bd's message says."
 	case kind == bdRefusalAdopt:
 		// The adopt body of a bd before 1.5.0-rc.3 (the 1.4.x pins, and a
 		// 1.5.0-rc.2, whose command tree matches the pinned rc.3's) suggests

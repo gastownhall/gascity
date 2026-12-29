@@ -16,7 +16,7 @@ const (
 	// bdAdoptPullRoute is gc's own pull route for such a bd.
 	bdAdoptPullRoute = "take that migration with `bd dolt pull`"
 	// bdAdoptDeferral is gc's line for a bd whose adopt body names the pull.
-	bdAdoptDeferral = "Do not migrate or force a migration here: adopt it with the pull bd's message names (this bd's `bd dolt pull` where the clone can fast-forward to the remote, otherwise the pull of the bd release you upgraded from), run where bd's message says."
+	bdAdoptDeferral = "Do not migrate or force a migration here: adopt it with the pull bd's message names, run where bd's message says."
 )
 
 // bdAdoptJSONRC2ForTest are bd's --json gate blocks for the plain and the
@@ -202,6 +202,45 @@ func TestBdAdoptNoticeFollowsTheRemedyBdNames(t *testing.T) {
 			caveated(t, name+" --json", r.notice(city, direct, ""))
 			err := withBdSchemaRefusalRemediation(cityPath, cityPath, errors.New("provider-owned beads start: "+js))
 			caveated(t, name+" --json (remediation)", err.Error())
+		}
+	})
+
+	// A lossless adopt whose remote is not at this bd's schema: the clone can
+	// fast-forward, but bd says this bd's pull stops on the same refusal and
+	// names the older release's pull. gc's own line is exactly the deferral,
+	// and never claims a fast-forward or this bd's pull.
+	t.Run("rc.3 lossless adopt by the older release", func(t *testing.T) {
+		for _, f := range []struct {
+			name             string
+			proxied, localOK bool
+		}{
+			{"direct", false, false},
+			{"local-only", false, true},
+			{"proxied", true, false},
+		} {
+			g := bdGateForTest("adopt-ff", "")
+			g.PullFastForwards, g.Proxied, g.RemoteSyncDisabled = false, f.proxied, f.localOK
+			body := g.UserMessage()
+			if !strings.Contains(body, "<older bd> dolt pull\n") || strings.Contains(body, "  bd dolt pull\n") {
+				t.Fatalf("%s: rc.3's lossless adopt no longer names the older release's pull:\n%s", f.name, body)
+			}
+			scope := direct
+			if f.proxied {
+				scope = proxied
+			}
+			r := parseBdSchemaRefusal("Warning: " + body)
+			if r == nil || r.kind != bdRefusalAdopt {
+				t.Fatalf("%s: not read as an adopt stop: %+v", f.name, r)
+			}
+			gcLine, _, found := strings.Cut(r.notice(city, scope, ""), " The pinned bd reported")
+			if !found {
+				t.Fatalf("%s: the notice does not quote bd", f.name)
+			}
+			head := "bd schema: city database (scope directory " + shellQuotePOSIXPath(cityPath) + ")"
+			want := head + ": the pinned bd stopped before migrating it, because another clone already migrated and pushed this database's remote. " + bdAdoptDeferral
+			if gcLine != want || strings.Contains(gcLine, "fast-forward") || strings.Contains(gcLine, "`bd dolt pull`") {
+				t.Errorf("%s: gc's line = %q, want exactly %q", f.name, gcLine, want)
+			}
 		}
 	})
 
