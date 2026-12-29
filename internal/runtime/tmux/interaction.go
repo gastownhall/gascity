@@ -105,7 +105,7 @@ func (p *Provider) RespondFenced(ctx context.Context, name string, fence runtime
 // between "⏺" and a space (or is prose such as "Running date command…"), the
 // "This command requires approval" line appears only in some permission
 // modes, labels wrap at the pane width, and the menu can have three or four
-// options. 2.1.355 reworded the footer ("tab to amend · esc to cancel", see
+// options. 2.1.340 reworded the footer ("tab to amend · esc to cancel", see
 // footerHints) and draws "↑ 9 more lines" above it when the dialog is taller
 // than the pane. Detection therefore keys on the parts that carry meaning — a
 // "Do you want to …?" question followed by a numbered menu with the ❯

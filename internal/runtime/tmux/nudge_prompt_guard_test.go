@@ -225,8 +225,8 @@ func TestNudgeNowRefusesWrappedPermissionQuestion(t *testing.T) {
 	}
 }
 
-// Claude Code 2.1.355 reworded the footers of its dialogs. gc then read no
-// dialog and typed the message into it: a permission prompt dropped the text
+// Claude Code 2.1.340 began rewording the footers of its dialogs. gc then
+// read no dialog and typed the message into it: a permission prompt dropped the text
 // and took the Enter as "1. Yes", and a question took the text as its answer.
 // Every dialog captured from that layout refuses the nudge, and so does one gc
 // has no reader for: the next rewording must not open the guard again.

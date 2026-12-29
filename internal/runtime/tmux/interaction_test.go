@@ -684,7 +684,8 @@ func TestParseApprovalPrompt_ClaudeCodeFixtures(t *testing.T) {
 			},
 		},
 		{
-			// Claude Code 2.1.355 reordered and lower-cased the footer:
+			// Claude Code 2.1.340 reordered the footer, and a later release
+			// lower-cased it:
 			// "tab to amend · esc to cancel".
 			fixture: "bash-manual-2.1.357-80x24.txt",
 			tool:    "Bash",

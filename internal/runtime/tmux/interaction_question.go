@@ -47,9 +47,10 @@ import (
 // allowed, anchored higher up by "Review your answers" or the ✔ Submit tab
 // strip. One Enter on this page submits every answer.
 //
-// 2.1.355 redrew both pages. A rule and an "Ask" title open them, the footer
-// names its keys in lower case with navigation first, and the review page ends
-// in that footer too, its answers standing where the question does:
+// 2.1.340 redraws both pages. A rule and an "Ask" title open them, the footer
+// names navigation first (in lower case from 2.1.345 at the latest), and the
+// review page ends in that footer too, its answers standing where the question
+// does:
 //
 //	────────────────────────────────────────
 //	  Ask  Scope ✔   Approach   Submit
@@ -62,8 +63,10 @@ import (
 //	  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
 //
 // The footer follows the focus: "space to toggle" on a multi-select option,
-// "enter to submit" in the free-text row and "enter to confirm" on Submit.
-// Other dialogs use the last two as well, so those count only under the title.
+// "enter to submit" in a single-select page's free-text row, and "enter to
+// confirm" on a multi-select page's Submit and free-text rows. Other dialogs
+// use the last two as well, so those count only under the title. A page taller
+// than the pane loses its rule and title (parseUnrecognizedDialog).
 //
 // An option's number key answers a single-select page, but not two other
 // forms of it, which are answered in the terminal (TerminalOnly). A
@@ -71,6 +74,8 @@ import (
 // "[✔]" once ticked; testdata/claude-question/question-multiselect-*.txt) and
 // the key ticks that option in place. A page whose options carry previews
 // adds "n to add notes" to its footer, and there the key only moves the focus.
+// With a single-select page's free-text row focused the digit is typed into
+// that field.
 //
 // The dialog is live only while the footer is the last thing on screen. Once
 // it is answered the frame stays in scrollback with the agent's output (or
@@ -90,7 +95,7 @@ var (
 	// on the single-spaced join of the rows a narrow pane wrapped it across.
 	askUserQuestionFooterRe = regexp.MustCompile(`(?i)^(?:[^·]+ to [^·]+ · )*(?:enter to select|space to toggle)\b.*\besc to cancel$`)
 
-	// askUserQuestionTitleRe matches the title of the dialog from 2.1.355 on:
+	// askUserQuestionTitleRe matches the title of the dialog from 2.1.340 on:
 	// "Ask · Scope", or a tab per question and one for Submit ("Ask  Scope ✔
 	// Approach   Submit").
 	askUserQuestionTitleRe = regexp.MustCompile(`^  Ask(?: · |  )(\S.*)$`)
@@ -109,7 +114,15 @@ var (
 	// askUserQuestionCheckboxRe matches the checkbox a multi-select page
 	// draws before an option's label: "[ ]", or "[✔]" once ticked.
 	askUserQuestionCheckboxRe = regexp.MustCompile(`^\[.\](?:\s+|$)`)
+
+	// checklistRowRe matches a numbered option row with a checkbox, behind
+	// the cursor, a scroll arrow ("↑ 5. [ ] …") or neither.
+	checklistRowRe = regexp.MustCompile(`^(?:[❯↑↓]\s*)?\d+\.\s*\[.\]`)
 )
+
+// askUserQuestionFreeTextHint is the hint a single-select page's footer
+// carries while its free-text row is focused.
+const askUserQuestionFreeTextHint = "enter to submit"
 
 // askUserQuestionPreviewHint is the hint the select footer carries when the
 // page's options show previews, which a number key only focuses.
@@ -120,6 +133,7 @@ const (
 	questionMultiSelect  = "a multi-select page, where an option's key ticks it in place"
 	questionWithPreviews = "a page whose options show previews, where an option's key only focuses it"
 	questionClipped      = "a page taller than the pane, so part of it is not in view"
+	questionFreeText     = "a page with its free-text row focused, where a digit is typed into that field"
 	questionUnrecognized = "a dialog gc does not recognize"
 )
 
@@ -176,6 +190,9 @@ func parseQuestionPage(lines []string) *parsedQuestion {
 	}
 
 	q := &parsedQuestion{}
+	if _, hints := paneFooter(block); slices.Contains(hints, askUserQuestionFreeTextHint) {
+		q.TerminalOnly = questionFreeText
+	}
 	if strings.Contains(joinTrimmedRows(block[footer:]), askUserQuestionPreviewHint) {
 		q.TerminalOnly = questionWithPreviews
 	}
@@ -242,7 +259,7 @@ func questionFooterRow(block []string) int {
 		}
 	}
 	start, hints := paneFooter(block)
-	if (slices.Contains(hints, "enter to submit") || slices.Contains(hints, "enter to confirm")) && questionTitleRow(block[:start]) >= 0 {
+	if (slices.Contains(hints, askUserQuestionFreeTextHint) || slices.Contains(hints, "enter to confirm")) && questionTitleRow(block[:start]) >= 0 {
 		return start
 	}
 	return -1
@@ -250,7 +267,7 @@ func questionFooterRow(block []string) int {
 
 // questionHeader returns the index in rows, the rows above a page's footer, of
 // the row that names the page, and its text: the "Ask" title, or the tab chips
-// of a dialog before 2.1.355. It returns -1 when the page has neither.
+// of a dialog before 2.1.340. It returns -1 when the page has neither.
 func questionHeader(rows []string) (int, string) {
 	if i := questionTitleRow(rows); i >= 0 {
 		return i, strings.TrimSpace(askUserQuestionTitleRe.FindStringSubmatch(rows[i])[1])
@@ -285,10 +302,13 @@ func questionTitleRow(rows []string) int {
 // question answered in the terminal instead of as an idle pane. Dialogs that
 // offer "enter to confirm" are not reported: they are the business of gc's own
 // dismissers (runtime.DismissMidSessionDialogs, runtime.AcceptStartupDialogs),
-// which a refused nudge would not reach.
+// which a refused nudge would not reach. One that lists checkboxes is reported
+// all the same: none of theirs numbers one, and a multi-select question taller
+// than the pane shows that footer with its rule and title cut off.
 func parseUnrecognizedDialog(lines []string) *parsedQuestion {
-	_, hints := paneFooter(trimTrailingBlankRows(lines))
-	if hints == nil || slices.Contains(hints, "enter to confirm") {
+	block := trimTrailingBlankRows(lines)
+	_, hints := paneFooter(block)
+	if hints == nil || slices.Contains(hints, "enter to confirm") && !drawsChecklist(block) {
 		return nil
 	}
 	return &parsedQuestion{
@@ -296,6 +316,21 @@ func parseUnrecognizedDialog(lines []string) *parsedQuestion {
 		Question:     "gc does not recognize it (" + strings.Join(hints, " · ") + ")",
 		TerminalOnly: questionUnrecognized,
 	}
+}
+
+// drawsChecklist reports whether the dialog at the bottom of block lists
+// numbered checkboxes. It looks no higher than the rule that opens a dialog,
+// so a task list in the history above one does not count.
+func drawsChecklist(block []string) bool {
+	for i := len(block) - 1; i >= 0 && len(block)-i <= questionDialogMaxRows; i-- {
+		if isDialogRule(block[i]) {
+			return false
+		}
+		if checklistRowRe.MatchString(strings.TrimSpace(block[i])) {
+			return true
+		}
+	}
+	return false
 }
 
 // joinTrimmedRows joins rows, each trimmed, with single spaces: the text of a
