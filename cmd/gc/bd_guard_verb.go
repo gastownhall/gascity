@@ -214,6 +214,23 @@ func bdGuardDoneReason(closeArgv []string) []string {
 			idx = append(idx, k) // an empty positional counts: bd takes args[len(args)-1]
 			continue
 		}
+		if bdIsShortCluster(a) {
+			// Shorthand letters, as pflag reads them (-reason sets -r to
+			// "eason"). An argv the scan cannot read is left as it is.
+			short, known := bdReadShortFlags(a, valueFlags, bdSubcmdBoolFlags("close"))
+			if !known {
+				return closeArgv
+			}
+			for _, f := range short {
+				if slices.Contains(bdCloseReasonFlags, f.short) && (f.value != "" || (f.valueNext && k+1 < len(rest) && rest[k+1] != "")) {
+					return closeArgv
+				}
+			}
+			if short[len(short)-1].valueNext {
+				k++
+			}
+			continue
+		}
 		name, value, inline := strings.Cut(a, "=")
 		if slices.Contains(bdCloseReasonFlags, name) {
 			if inline {
@@ -258,53 +275,103 @@ func bdGuardArgv(args []string, inv *bdflags.Inventory) []string {
 	}
 	if inv != nil {
 		if res, err := inv.Resolve(args); err == nil {
-			if !bdGuardVerbs[res.Path] || res.Help {
-				return nil // bd runs no guarded command (or prints its help)
-			}
-			flags := bdRootFlagsOf(inv)
-			i := bdCobraVerbIndex(args, flags, false)
-			if i < 0 || (args[i] != res.Path && !slices.Contains(inv.Command(res.Path).Aliases, args[i])) {
-				return nil
-			}
-			return bdGuardArgvAt(args, i, res.Path, flags, false)
+			return bdGuardArgvResolved(args, inv, res)
 		}
 	}
-	flags := bdRootFlagsOf(nil)
 	for _, unknownTakesNone := range []bool{false, true} {
-		i := bdCobraVerbIndex(args, flags, unknownTakesNone)
-		if i < 0 {
-			continue
-		}
-		canonical := args[i]
-		if target, aliased := bdGuardAliases()[canonical]; aliased {
-			canonical = target
-		}
-		if bdGuardVerbs[canonical] {
-			if bdGuardHelpBeforeVerb(args[:i], flags, unknownTakesNone) {
-				return nil
-			}
-			return bdGuardArgvAt(args, i, canonical, flags, unknownTakesNone)
+		if argv, landed := bdGuardFallbackReading(args, bdGuardVerbs, unknownTakesNone); landed {
+			return argv
 		}
 	}
 	return nil
 }
 
-var bdGuardAliasesOnce = sync.OnceValue(func() map[string]string {
-	out := map[string]string{}
-	for _, inv := range bdflags.Inventories() {
-		for alias, target := range inv.Aliases() {
-			if !strings.Contains(alias, " ") {
-				out[alias] = target
-			}
+// bdGuardArgvResolved is bdGuardArgv for an argv inv resolved as res: nil
+// when bd runs no guarded command (or prints its help), else the guard's argv
+// for the command word cobra's lookup rule finds with inv's root flags. Where
+// that rule and the inventory place the verb differently, the guard's argv is
+// the command followed by the whole argv, which the verb's own scan reads or
+// refuses.
+func bdGuardArgvResolved(args []string, inv *bdflags.Inventory, res bdflags.Resolved) []string {
+	if !bdGuardVerbs[res.Path] || res.Help {
+		return nil
+	}
+	flags := bdRootFlagsOf(inv)
+	i := bdCobraVerbIndex(args, flags, false)
+	if i < 0 || (args[i] != res.Path && !slices.Contains(inv.Command(res.Path).Aliases, args[i])) {
+		return append([]string{res.Path}, args...)
+	}
+	return bdGuardArgvAt(args, i, res.Path, flags, false)
+}
+
+// bdGuardFallbackReading is gc's reading of args without an inventory, with a
+// flag gc does not know read as taking the next argument or, with
+// unknownTakesNone, none: the command word by cobra's lookup rule and gc's
+// global flag tables, an alias mapped through bdGuardAliases. landed reports
+// that the command word is one of verbs; argv is then the guard's argv
+// (bdGuardArgvAt), or nil when an argument before the verb asks for help.
+func bdGuardFallbackReading(args []string, verbs map[string]bool, unknownTakesNone bool) (argv []string, landed bool) {
+	flags := bdRootFlagsOf(nil)
+	i := bdCobraVerbIndex(args, flags, unknownTakesNone)
+	if i < 0 {
+		return nil, false
+	}
+	canonical := args[i]
+	if target, aliased := bdGuardAliases()[canonical]; aliased {
+		canonical = target
+	}
+	if !verbs[canonical] {
+		return nil, false
+	}
+	if bdGuardHelpBeforeVerb(args[:i], flags, unknownTakesNone) {
+		return nil, true
+	}
+	return bdGuardArgvAt(args, i, canonical, flags, unknownTakesNone), true
+}
+
+// bdGuardFallbackReadings is every guard argv gc's fallback reading gives
+// args for verbs: one for each way of reading a flag gc does not know
+// (bdGuardFallbackReading), each distinct one once.
+func bdGuardFallbackReadings(args []string, verbs map[string]bool) [][]string {
+	var out [][]string
+	for _, unknownTakesNone := range []bool{false, true} {
+		argv, _ := bdGuardFallbackReading(args, verbs, unknownTakesNone)
+		if argv != nil && !slices.ContainsFunc(out, func(seen []string) bool { return slices.Equal(seen, argv) }) {
+			out = append(out, argv)
 		}
 	}
 	return out
+}
+
+var bdGuardAliasesOnce = sync.OnceValue(func() map[string]string {
+	return bdGuardAliasUnion(bdflags.Inventories())
 })
 
 // bdGuardAliases is the union of every pinned inventory's top-level alias
 // table (alias → command), the table bdGuardArgv maps an alias through
 // without an inventory.
 func bdGuardAliases() map[string]string { return bdGuardAliasesOnce() }
+
+// bdGuardAliasUnion is the union of invs' top-level alias tables. Where two
+// pins map one alias to different commands, a command a guard reads
+// (bdGuardVerbs, bdFlagGuardVerbs) wins, so the alias is read as that
+// command.
+func bdGuardAliasUnion(invs []*bdflags.Inventory) map[string]string {
+	guarded := func(cmd string) bool { return bdGuardVerbs[cmd] || bdFlagGuardVerbs[cmd] }
+	out := map[string]string{}
+	for _, inv := range invs {
+		for alias, target := range inv.Aliases() {
+			if strings.Contains(alias, " ") {
+				continue
+			}
+			if prev, seen := out[alias]; seen && guarded(prev) && !guarded(target) {
+				continue
+			}
+			out[alias] = target
+		}
+	}
+	return out
+}
 
 // bdGuardArgsFor is the guard's argv for the argv bd runs, in doBd: the
 // pinned inventory is consulted (and its verdict decides) only when argv is
@@ -320,4 +387,52 @@ func bdGuardArgsFor(bdArgs []string, inventory func() (*bdflags.Inventory, error
 		}
 	}
 	return fallback
+}
+
+// bdShortFlag is one shorthand flag a single-dash token sets, as pflag reads
+// it: its "-x" name and value, or valueNext when the value is the next
+// argument.
+type bdShortFlag struct {
+	short, value string
+	valueNext    bool
+}
+
+// bdReadShortFlags reads a single-dash flag token (-q, -qv, -reason,
+// -a=x) as pflag's shorthand parse does: each letter is a shorthand; a
+// letter followed by = takes the rest of the token as its value; a bool
+// letter sets true and the next letter is read; any other letter takes the
+// rest of the token as its value, or, at the token's end, the next argument
+// (valueNext). So -reason is -r with the value "eason", never --reason. ok is
+// false for a token that is not a single-dash flag token, and for one with a
+// letter in neither valueFlags nor boolFlags (pflag refuses it).
+func bdReadShortFlags(arg string, valueFlags, boolFlags map[string]bool) (flags []bdShortFlag, ok bool) {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return nil, false
+	}
+	for s := arg[1:]; s != ""; {
+		short := "-" + s[:1]
+		known := valueFlags[short] || boolFlags[short]
+		switch {
+		case !known:
+			return nil, false
+		case len(s) > 2 && s[1] == '=':
+			return append(flags, bdShortFlag{short: short, value: s[2:]}), true
+		case boolFlags[short]:
+			flags = append(flags, bdShortFlag{short: short, value: "true"})
+			s = s[1:]
+		case len(s) > 1:
+			return append(flags, bdShortFlag{short: short, value: s[1:]}), true
+		default:
+			return append(flags, bdShortFlag{short: short, valueNext: true}), true
+		}
+	}
+	return flags, true
+}
+
+// bdIsShortCluster reports whether arg is a single-dash token of more than
+// one letter (-qv, -reason, -qa=x): pflag reads it as shorthand letters
+// (bdReadShortFlags), not as a long flag.
+func bdIsShortCluster(arg string) bool {
+	name, _, _ := strings.Cut(arg, "=")
+	return len(name) > 2 && name[0] == '-' && name[1] != '-'
 }

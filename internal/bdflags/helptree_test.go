@@ -106,8 +106,20 @@ func TestInventoryProvenanceMatchesGoMod(t *testing.T) {
 		return string(m[1])
 	}
 	cobraV, pflagV := version("github.com/spf13/cobra"), version("github.com/spf13/pflag")
-	if got, want := strings.Join(VettedParserSet(), ","), "github.com/spf13/cobra "+cobraV+",github.com/spf13/pflag "+pflagV; got != want {
-		t.Errorf("VettedParserSet() = %s; go.mod links %s", got, want)
+	gosum, err := os.ReadFile(filepath.Join(dir, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := func(module, v string) string {
+		m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(module+" "+v) + ` (h1:\S+)$`).FindSubmatch(gosum)
+		if m == nil {
+			t.Fatalf("go.sum has no %s %s", module, v)
+		}
+		return string(m[1])
+	}
+	want := "github.com/spf13/cobra " + cobraV + " " + sum("github.com/spf13/cobra", cobraV) + ",github.com/spf13/pflag " + pflagV + " " + sum("github.com/spf13/pflag", pflagV)
+	if got := strings.Join(VettedParserSet(), ","); got != want {
+		t.Errorf("VettedParserSet() = %s; go.mod and go.sum link %s", got, want)
 	}
 	for _, inv := range Inventories() {
 		p := inv.Provenance

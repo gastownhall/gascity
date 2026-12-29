@@ -584,9 +584,10 @@ func TestExternalReadsLaneBacksOffAFailedLeg(t *testing.T) {
 // Kills: a failed or skipped lane read that drops a leg's last good rows while
 // they are fresh, and one that serves them past their freshness. The leg read
 // well, then failed: the pass keeps serving the good rows as complete while
-// the leg counts as failing for the steps, and the backoff skips the reads
-// after the failure; once the good rows are three patrols old, the failure
-// replaces them and the leg is partial, as a stale recording is.
+// the leg counts as failing for the steps, whole and in its open List (the
+// demand repairs step's gate), and the backoff skips the reads after the
+// failure; once the good rows are three patrols old, the failure replaces
+// them and the leg is partial, as a stale recording is.
 func TestExternalReadsLaneServesALegsLastGoodRowsAfterAFailure(t *testing.T) {
 	ctx := context.Background()
 	cityPath := t.TempDir()
@@ -620,8 +621,8 @@ func TestExternalReadsLaneServesALegsLastGoodRowsAfterAFailure(t *testing.T) {
 		if err != nil || !slices.Equal(ids(rows), []string{"gc-r1"}) {
 			t.Fatalf("pass at +%s served %v, %v; want the last good gc-r1, complete", tc.after, ids(rows), err)
 		}
-		if !lane.recording().failing(sourceDemand) {
-			t.Fatalf("pass at +%s: the leg does not count as failing; the steps would read it", tc.after)
+		if !lane.recording().failing(sourceDemand) || !lane.recording().failing(sourceDemandOpen) {
+			t.Fatalf("pass at +%s: the leg does not count as failing, whole and in its open List; the steps would read it", tc.after)
 		}
 	}
 	rows, err := passAt(46*time.Second, 3, 2) // the good rows are past three patrols

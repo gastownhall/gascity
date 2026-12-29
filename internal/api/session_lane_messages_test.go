@@ -1301,4 +1301,62 @@ func TestExtmsgNoticeUnderLaneFitsTheLanePayload(t *testing.T) {
 	if got := unlisted.server(t).extmsgNotice(r); got != formatExtmsgNotifyReminder(r) {
 		t.Fatalf("a long notice with message unlisted is %d bytes, want the reminder as formatted", len(got))
 	}
+
+	const shortText = "new message in #ops"
+	oversized := map[string]string{"app_id": strings.Repeat("a", opjournal.MaxInlinePayload+1)}
+	// Under the limit as given, over it once JSON escapes each "<".
+	escaped := map[string]string{"app_id": strings.Repeat("<", opjournal.MaxInlinePayload/4)}
+	small := map[string]string{"app_id": "A123"}
+	for _, tc := range []struct {
+		name                 string
+		attribution          map[string]string
+		text                 string
+		wantOmitted, wantCut bool
+	}{
+		{"oversized attribution, short text", oversized, shortText, true, false},
+		{"attribution oversized by escaping, short text", escaped, shortText, true, false},
+		{"small attribution, long text", small, r.Text, false, true},
+		{"oversized attribution, long text", oversized, r.Text, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member := e.session(t, "Attributed member")
+			ar := r
+			ar.RecipientSelector, ar.RecipientSessionID = member.ID, member.ID
+			ar.ProviderMessageID, ar.Attribution, ar.Text = "123.456", tc.attribution, tc.text
+			notice := s.extmsgNotice(ar)
+			if len(notice) > opjournal.MaxInlinePayload || !utf8.ValidString(notice) || !strings.HasSuffix(notice, "</system-reminder>") {
+				t.Fatalf("notice is %d bytes (valid UTF-8 %v), want a whole reminder that fits", len(notice), utf8.ValidString(notice))
+			}
+			if !strings.Contains(notice, `Provider message ID: "123.456"`) {
+				t.Fatal("notice lost the provider message ID")
+			}
+			if got := strings.Contains(notice, extmsgAttributionOmittedNote); got != tc.wantOmitted {
+				t.Fatalf("omission note present = %v, want %v", got, tc.wantOmitted)
+			}
+			if got := strings.Contains(notice, `{"app_id":`); got == tc.wantOmitted {
+				t.Fatalf("attribution JSON present = %v, want %v", got, !tc.wantOmitted)
+			}
+			if !tc.wantOmitted && !strings.Contains(notice, `{"app_id":"A123"}`) {
+				t.Fatal("small attribution did not survive intact")
+			}
+			if got := strings.Contains(notice, extmsgNoticeCutNote); got != tc.wantCut {
+				t.Fatalf("cut note present = %v, want %v", got, tc.wantCut)
+			}
+			if !tc.wantCut && !strings.Contains(notice, tc.text) {
+				t.Fatal("notice lost the short text")
+			}
+			if err := s.sendBackgroundMessageToSession(context.Background(), e.fs.Stores().Sessions(), member.ID, notice); err != nil {
+				t.Fatalf("notice: %v", err)
+			}
+			open, err := st.ops.ListOpen(member.ID)
+			if err != nil || len(open) != 1 || open[0].Payload != notice {
+				t.Fatalf("open ops = %d, %v; want the notice proposed", len(open), err)
+			}
+		})
+	}
+	attributed := r
+	attributed.Attribution = oversized
+	if got := unlisted.server(t).extmsgNotice(attributed); got != formatExtmsgNotifyReminder(attributed) || strings.Contains(got, extmsgAttributionOmittedNote) {
+		t.Fatalf("oversized attribution with message unlisted is %d bytes, want the reminder as formatted", len(got))
+	}
 }

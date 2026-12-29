@@ -28,7 +28,7 @@ func judgedFilesRead(id string) (beads.Bead, bdReadResult) {
 // judgedFilesDeps are splitTestDeps on the named pinned inventory.
 func judgedFilesDeps(inventory string) bdClassGuardDeps {
 	deps := splitTestDeps(nil, judgedFilesRead)
-	deps.inventory = func() (*bdflags.Inventory, error) { return bdflags.InventoryByName(inventory), nil }
+	deps.admission = exactAdmissionOf(bdflags.InventoryByName(inventory))
 	return deps
 }
 

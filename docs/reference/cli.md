@@ -6135,13 +6135,29 @@ gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
 binary again.
 
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.
+
 ```
 gc storage vouch-bd [flags]
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dry-run` | bool |  | with --override: print what gc bd would refuse on the build, and write no record and no event |
+| `--note` | string |  | with --override: a note recorded with the override, which gc doctor shows |
+| `--override` | bool |  | record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only) |
 | `--rig` | string |  | vouch for this rig's bd instead of the city's |
+| `--sha256` | string |  | with --override: the full sha256 of the bd binary gc runs for the scope |
 
 ## gc supervisor
 

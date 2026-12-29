@@ -388,11 +388,12 @@ func initWorkStoreProvider(cfg *config.City) string {
 	return "bd"
 }
 
-// initJudgeSplitBD returns the pinned inventory whose command tree the bd at
-// bdPath matches, or nil when none does: gc bd's own verdict on a split city
-// (resolveBdInventory). The new city has no .gc yet, and a refused init leaves
-// nothing behind, so the walk runs and caches in a scratch directory that is
-// removed afterwards. Tests replace it.
+// initJudgeSplitBD returns the pinned inventory gc bd would admit the bd at
+// bdPath as (an exact match, or a later build of a pinned series that the
+// pinned-subset rule admits), or nil when it would refuse it: gc bd's own
+// verdict on a split city (resolveBdInventory). The new city has no .gc yet,
+// and a refused init leaves nothing behind, so the walk runs and caches in a
+// scratch directory that is removed afterwards. Tests replace it.
 var initJudgeSplitBD = func(bdPath string) (*bdflags.Inventory, error) {
 	scratch, err := os.MkdirTemp("", "gc-init-bd-")
 	if err != nil {
@@ -403,8 +404,9 @@ var initJudgeSplitBD = func(bdPath string) (*bdflags.Inventory, error) {
 	if err != nil {
 		return nil, err
 	}
-	if verdict.Inventory == "" {
+	adm, ok := bdAdmissionFromVerdict(verdict)
+	if !ok {
 		return nil, nil
 	}
-	return bdflags.InventoryByName(verdict.Inventory), nil
+	return adm.inv, nil
 }

@@ -58,7 +58,9 @@ func renderBdHelp(path string, v bdflags.HelpView) string {
 	if v.GlobalFlags != "" {
 		fmt.Fprintf(&b, "\nGlobal Flags:\n%s\n", v.GlobalFlags)
 	}
-	b.WriteString("\nUse \"bd [command] --help\" for more information about a command.\n")
+	if len(v.Subcommands) > 0 {
+		fmt.Fprintf(&b, "\nUse \"%s [command] --help\" for more information about a command.\n", strings.TrimSpace("bd "+path))
+	}
 	return b.String()
 }
 
@@ -203,8 +205,8 @@ func TestBdTrustMatchesTheCommandTreeNotTheVersion(t *testing.T) {
 	if !slices.Contains(v.Diffs, `"update": --claim is missing`) {
 		t.Errorf("the refusal does not name the difference: %v", v.Diffs)
 	}
-	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
-		t.Fatalf("bdInventoryForScope on a refused tree: %v", err)
+	if _, err := bdAdmissionForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
+		t.Fatalf("bdAdmissionForScope on a refused tree: %v", err)
 	}
 }
 
@@ -412,13 +414,15 @@ func TestBdTrustCacheKey(t *testing.T) {
 }
 
 // TestBdTrustBuildInfo: the binary must be a Go build of bd's cmd/bd with
-// the matched inventory's cobra and pflag.
+// the matched inventory's cobra and pflag: the vetted modules themselves,
+// unreplaced by another module and with their vetted checksums.
 func TestBdTrustBuildInfo(t *testing.T) {
 	inv := bdflags.InventoryByName("bd-1.3.2")
+	vetted := bdflags.VettedParsers()
 	good := func() *debug.BuildInfo {
 		return &debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
-			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion},
-			{Path: "github.com/spf13/pflag", Version: inv.Provenance.PflagVersion},
+			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion, Sum: vetted[0].Sum},
+			{Path: "github.com/spf13/pflag", Version: inv.Provenance.PflagVersion, Sum: vetted[1].Sum},
 		}}
 	}
 	if err := checkBdBuildInfo(good(), inv); err != nil {
@@ -432,10 +436,26 @@ func TestBdTrustBuildInfo(t *testing.T) {
 	replaced.Deps[0].Replace = &debug.Module{Path: "example.com/cobra", Version: "v0.0.1"}
 	missing := good()
 	missing.Deps = missing.Deps[:1]
-	for name, bi := range map[string]*debug.BuildInfo{"a shim": shim, "pflag drift": pflag, "a replaced cobra": replaced, "no pflag": missing} {
+	fork := good()
+	fork.Deps[1].Replace = &debug.Module{Path: "example.com/forked/pflag", Version: fork.Deps[1].Version, Sum: fork.Deps[1].Sum}
+	vendored := good()
+	vendored.Deps[1].Sum = ""
+	modified := good()
+	modified.Deps[0].Sum = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	for name, bi := range map[string]*debug.BuildInfo{
+		"a shim": shim, "pflag drift": pflag, "a replaced cobra": replaced, "no pflag": missing,
+		"pflag replaced by another module at the same version": fork,
+		"a vendored pflag (no checksum)":                       vendored,
+		"a cobra with another checksum":                        modified,
+	} {
 		if err := checkBdBuildInfo(bi, inv); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	self := good()
+	self.Deps[1].Replace = &debug.Module{Path: self.Deps[1].Path, Version: self.Deps[1].Version, Sum: self.Deps[1].Sum}
+	if err := checkBdBuildInfo(self, inv); err != nil {
+		t.Errorf("a replacement by the module itself: %v", err)
 	}
 	script := filepath.Join(t.TempDir(), "bd")
 	writeScriptBd(t, script, "exec /usr/local/bin/bd \"$@\"\n")
@@ -613,7 +633,7 @@ func TestBdVouchInheritedManagedRigUsesWorkspacePin(t *testing.T) {
 	pinBdBuildInfoForTest(t)
 	// The fixture's fake inventory is for routing tests. This proof keeps the
 	// real resolver and structural inventory walk.
-	bdSplitInventoryResolver = bdInventoryForScope
+	bdSplitInventoryResolver = bdAdmissionForScope
 	inv := bdflags.InventoryByName("bd-1.3.2")
 	bin := filepath.Join(c.bin, "bd")
 	logPath := filepath.Join(c.scratch, "pin.log")
@@ -730,11 +750,13 @@ func TestBdInventoryDoctorWalksEachBinaryOnce(t *testing.T) {
 		forced := 0
 		check := newBdInventoryCheck(c.city, cfg)
 		check.resolve = func(_, _ string, opts bdTrustOpts) (bdTrustVerdict, error) {
+			v := newBdExactVerdict("", bdflags.InventoryByName("bd-1.3.2"))
+			v.Source = source
 			if opts.forceWalk {
 				forced++
-				return bdTrustVerdict{Inventory: "bd-1.3.2", Source: "walk"}, nil
+				v.Source = "walk"
 			}
-			return bdTrustVerdict{Inventory: "bd-1.3.2", Source: source}, nil
+			return v, nil
 		}
 		if r := check.Run(&doctor.CheckContext{CityPath: c.city}); r.Status != doctor.StatusOK {
 			t.Fatalf("claim from %s: %+v", source, r)

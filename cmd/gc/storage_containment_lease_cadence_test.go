@@ -473,7 +473,7 @@ func TestStrandRecheckRefreshAhead(t *testing.T) {
 func TestStrandRecheckRemoteLeaseDoesNotLapse(t *testing.T) {
 	edge := (strandRecheckFreshCap - strandRecheckRefreshMargin) / 3
 	for d := time.Duration(0); d <= edge; d += time.Second {
-		s := &strandRecheck{remote: true, lastTickPublished: true, lastCheckDuration: d}
+		s := &strandRecheck{remote: true, lastCheckDuration: d}
 		interval := s.nextInterval()
 		fresh := strandRecheckFreshness(strandRecheckNextInterval(d), d)
 		if d+interval+d > fresh {
@@ -495,13 +495,13 @@ func TestStrandRecheckLocalCadenceIsUnchanged(t *testing.T) {
 	report.Target = target
 	for _, d := range []time.Duration{0, time.Second, 30 * time.Second, time.Minute, 3 * time.Minute, 9 * time.Minute} {
 		local := newStrandRecheckFixture(cityPath, target)
-		local.lastCheckDuration, local.lastTickPublished = d, true
+		local.lastCheckDuration = d
 		if got, want := local.nextInterval(), strandRecheckNextInterval(d); got != want {
 			t.Errorf("local d=%s: nextInterval = %s, want the adaptive %s", d, got, want)
 		}
 		remote := newStrandRecheckFixture(cityPath, target)
 		remote.remote = true
-		remote.lastCheckDuration, remote.lastTickPublished = d, true
+		remote.lastCheckDuration = d
 
 		takenAt := time.Now()
 		local.publishLease(report, takenAt)
@@ -516,45 +516,75 @@ func TestStrandRecheckLocalCadenceIsUnchanged(t *testing.T) {
 	}
 }
 
-// TestStrandRecheckRemoteBacksOffAfterAFailedTick: the refresh-ahead follows
-// only a tick that published a lease. After a failed tick a remote recheck
-// waits the adaptive interval, spacing its next attempt in proportion to the
-// failed one rather than hammering a sick store, and the last good lease is
-// kept within its own cap: its taken_at does not move.
-func TestStrandRecheckRemoteBacksOffAfterAFailedTick(t *testing.T) {
-	_, _, s := workStoreStickyFixture(t)
-	s.remote = true
-	if !s.lastTickPublished {
-		t.Fatal("fixture: the first tick published a lease but is not marked as having done so")
-	}
-	before := s.routes.lease.Load()
+// TestStrandRecheckRemoteRefreshesAheadAfterAFailedTick: on a remote work
+// store a failed tick is followed by the same refresh-ahead wait as one that
+// published, not by the adaptive ten times its own duration, so a census that
+// failed slowly is retried before the last good lease lapses rather than half
+// an hour later. The last good lease is kept within its own cap: its taken_at
+// does not move. A local work store still waits the adaptive interval.
+func TestStrandRecheckRemoteRefreshesAheadAfterAFailedTick(t *testing.T) {
+	for _, remote := range []bool{true, false} {
+		name := "remote"
+		if !remote {
+			name = "local"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, _, s := workStoreStickyFixture(t)
+			s.remote = remote
+			before := s.routes.lease.Load()
 
-	prev := openInfraMigrationSource
-	openInfraMigrationSource = func(string) (beads.Store, error) {
-		return nil, errors.New(`Get "https://hosted-bd/v1/issues": dial tcp: i/o timeout`)
-	}
-	t.Cleanup(func() { openInfraMigrationSource = prev })
-	s.tick()
+			prev := openInfraMigrationSource
+			openInfraMigrationSource = func(string) (beads.Store, error) {
+				return nil, errors.New(`Get "https://hosted-bd/v1/issues": dial tcp: i/o timeout`)
+			}
+			t.Cleanup(func() { openInfraMigrationSource = prev })
+			s.tick()
 
-	if s.lastTickPublished {
-		t.Fatal("a failed tick is marked as having published a lease")
+			after := s.routes.lease.Load()
+			if after == nil || !after.RecheckFailing || !after.TakenAt.Equal(before.TakenAt) {
+				t.Fatalf("after a failed tick the lease = %+v, want the last good one kept, flagged, taken at %s", after, before.TakenAt)
+			}
+			if after.FreshMS > strandRecheckFreshCap.Milliseconds() {
+				t.Fatalf("the kept lease's fresh_ms %d is past the cap", after.FreshMS)
+			}
+			// A slow failed attempt is where the two cadences differ: three
+			// minutes failing waits the three-minute refresh-ahead on a remote
+			// store, and the adaptive half hour on a local one.
+			for _, failed := range []time.Duration{s.lastCheckDuration, 30 * time.Second, 2 * time.Minute, 3 * time.Minute, 9 * time.Minute} {
+				s.lastCheckDuration = failed
+				adaptive := strandRecheckNextInterval(failed)
+				want := adaptive
+				if remote {
+					want = min(adaptive, strandRecheckRefreshAhead(failed))
+				}
+				if got := s.nextInterval(); got != want {
+					t.Fatalf("after a %s failed tick nextInterval = %s, want %s (adaptive %s, refresh-ahead %s)", failed, got, want, adaptive, strandRecheckRefreshAhead(failed))
+				}
+				if remote && failed >= time.Minute && s.nextInterval() >= adaptive {
+					t.Fatalf("after a %s failed tick a remote recheck waits %s, the adaptive back-off, not the refresh-ahead %s", failed, s.nextInterval(), strandRecheckRefreshAhead(failed))
+				}
+			}
+			s.lastCheckDuration = 3 * time.Minute
+			if remote && s.nextInterval() != 3*time.Minute {
+				t.Fatalf("after a three-minute failed tick a remote recheck waits %s, want three minutes", s.nextInterval())
+			}
+			if !remote && s.nextInterval() != 30*time.Minute {
+				t.Fatalf("after a three-minute failed tick a local recheck waits %s, want the adaptive half hour", s.nextInterval())
+			}
+		})
 	}
-	if got, want := s.nextInterval(), strandRecheckNextInterval(s.lastCheckDuration); got != want {
-		t.Fatalf("after a failed tick nextInterval = %s, want the adaptive %s (no refresh-ahead)", got, want)
-	}
-	// A slow failed attempt is where the two differ: three minutes failing
-	// waits the adaptive half hour, not the three-minute refresh-ahead.
-	const slowFailure = 3 * time.Minute
-	s.lastCheckDuration = slowFailure
-	if got, want := s.nextInterval(), strandRecheckNextInterval(slowFailure); got != want || got <= strandRecheckRefreshAhead(slowFailure) {
-		t.Fatalf("after a %s failed tick nextInterval = %s, want the adaptive %s, longer than the refresh-ahead %s", slowFailure, got, want, strandRecheckRefreshAhead(slowFailure))
-	}
-	after := s.routes.lease.Load()
-	if after == nil || !after.RecheckFailing || !after.TakenAt.Equal(before.TakenAt) {
-		t.Fatalf("after a failed tick the lease = %+v, want the last good one kept, flagged, taken at %s", after, before.TakenAt)
-	}
-	if after.FreshMS > strandRecheckFreshCap.Milliseconds() {
-		t.Fatalf("the kept lease's fresh_ms %d is past the cap", after.FreshMS)
+}
+
+// TestStrandRecheckRemoteKillSwitchKeepsTheFixedCadence: with the kill switch
+// set, a remote recheck keeps the fixed cadence after any tick, failed or not.
+func TestStrandRecheckRemoteKillSwitchKeepsTheFixedCadence(t *testing.T) {
+	resetContainmentLeaseKillSwitchForTest(t)
+	t.Setenv(containmentLeaseKillSwitchEnv, "off")
+	for _, d := range []time.Duration{0, time.Second, time.Minute, 3 * time.Minute} {
+		s := &strandRecheck{remote: true, lastCheckDuration: d}
+		if got := s.nextInterval(); got != strandRecheckInterval {
+			t.Errorf("kill switch, remote, d=%s: nextInterval = %s, want the fixed %s", d, got, strandRecheckInterval)
+		}
 	}
 }
 

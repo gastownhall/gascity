@@ -11,6 +11,7 @@ go_library(
         "identity.go",
         "inventory.go",
         "scan.go",
+        "subset.go",
         "verbs.go",
         "version.go",
     ],
@@ -46,12 +47,16 @@ go_test(
         "identity_test.go",
         "inventory_test.go",
         "resolve_help_test.go",
+        "subset_test.go",
         "testenv_import_test.go",
         "update_force_test.go",
         "verbs_test.go",
         "version_test.go",
     ],
-    data = glob(["inventory/*.json"]) + ["//:go.mod"] + select({
+    data = glob(["inventory/*.json"]) + [
+        "//:go.mod",
+        "//:go.sum",
+    ] + select({
         "//:gotags_integration": [
             "@bd_bin_v1_5_0_rc_2//:bd",
         ],

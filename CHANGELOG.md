@@ -148,8 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.6.0, including external servers gc does not manage: upgrade such a server
   to Dolt 2.6.0 or newer and restart it. A gc-managed server started by an
   older Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.2 (a later 1.5
-  whose command tree differs is refused until gc pins it). Until they are
+  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.2, and later
+  bd 1.5.x and 1.4.x builds as described below. Until they are
   vetted it refuses there bd 1.4's `versions`, 1.4.1's `dolt secure-root`,
   bd 1.5's new `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt`, `stdlib`,
   `remote` and `disconnect` commands, and both ways bd 1.5 sends one command
@@ -160,6 +160,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent session answers. bd 1.4.1 and later set a Dolt root password on each
   proxied-server workspace they create, and a bd older than 1.4.1 cannot open
   such a workspace; an existing one keeps its passwordless root.
+
+- **Split cities admit later bd 1.5.x builds (1.5.0-rc.2 or later) and
+  1.4.x builds (1.4.2 or later) that keep every command and flag `gc bd`
+  forwards, and every word and flag bd's
+  command lookup uses to reach them, unchanged.** Each command must answer
+  its own help, and additions must stay where they can't take over an
+  argument gc forwards. `gc bd` still refuses anything gc hasn't vetted, and
+  `gc doctor` warns about the additions. A build whose new flags or commands
+  look like store or remote selectors, or whose cobra or pflag version
+  differs, needs a gc update. An Enterprise build, and any bd 1.3.x, is
+  admitted on an exact match only. Every split city now also requires the
+  bd binary's cobra and pflag to be the released modules with their go.sum
+  checksums: a bd built with vendored or replaced cobra or pflag (which
+  some packaged builds are) is refused.
+  A build in the pinned series that gc can't admit can be accepted for its
+  exact digest with `gc storage vouch-bd --override`, from a terminal: gc
+  then also refuses the commands and flags that build changed (help too,
+  for an argv that carries a quarantined flag or route-node name), and
+  `gc doctor` keeps warning about it.
 
 - **`beads.allow_schema_behind_migrate` never migrates a database across a
   beads series, and gc's own store opens never carry bd's
@@ -1636,6 +1655,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which writes it into the supervisor's service file, and restart the
   supervisor; unset it the same way. In delegated supervisor mode, where the
   operator owns the unit and gc writes no service file, set it in that unit.
+- **A full scan of a hosted (http) work store is one request.** The storage
+  containment census, the storage commands' infrastructure snapshot and the
+  bead cache's prime and reconcile each read a work store's whole ledger,
+  closed beads included. On a hosted HTTP bead store opened in process, that
+  read was fetched in 200-row pages, and a server that re-reads the whole
+  ledger to answer each page read it about once per 200 beads. gc now asks for
+  up to 7,501 rows at once, which a server advertising `issues.list.sort`
+  answers with one request; the rows and their order are unchanged. At the
+  measured 3.17 KB a bead that response stays near 23.8 MB, 1.41x under the
+  32 MiB response cap. A ledger of more than 7,500 beads is read in pages as
+  before, and every full scan of that ledger in the process then reads in
+  pages for the next 10 minutes; a ledger whose beads are heavier can reach
+  the cap first, and then fails that one read and reads in pages for the next
+  10 minutes, never answering from part of the ledger. The open-work listing
+  keeps its own 4,001-row bound and its own 10 minutes, so one overflowing
+  does not send the other to pages. A large-page full scan that fails follows
+  the open-work listing's rules: it is not followed by a paged read in the
+  same call and gc does not retry it unless it failed to connect.
+  `GC_REMOTE_LIST_ONE_READ=off` restores the paged read for both. From 6,000
+  beads, or 80% of the response cap, a full scan logs a warning at most once
+  an hour, and the `work-store-full-scan` check of `gc doctor` counts the city
+  work store's ledger with one request and warns from the same point.
+- **The bead cache's scan of a hosted (http) work store reads active beads
+  only.** The cache's prime and reconcile ask for every bead that is not
+  closed, and gc dropped the closed ones itself after the server had read and
+  sent the whole ledger. On a hosted HTTP bead store gc now asks the server to
+  leave closed beads out (`exclude_status=closed`, which a server offering
+  `issues.list.filters` serves), so those reads, in one request or in pages,
+  carry only the active beads: on a measured 4,867-bead ledger, 2,111 beads
+  and 5.16 MB instead of 15.44 MB. The cache holds the same beads as before,
+  and the containment census still reads the whole ledger. A server that
+  does not offer the parameter is read as before, after one warning.
+  `GC_REMOTE_LIST_ONE_READ=off` restores the whole-ledger read.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
   the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
@@ -1820,6 +1872,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc bd` reads the `--assignee`, `--set-metadata` and `--metadata` values
+  bd's command parses wherever they are written.** bd's command parses flags
+  written before the verb as well as after it, so `gc bd --assignee cairn/
+  update <id>` sets the same assignee as `gc bd update <id> --assignee
+  cairn/`. The assignee-shape, rig-qualified metadata and dropped-pair checks
+  now read those values in either position, and refuse the pre-verb spelling
+  exactly as the post-verb one. With the pinned inventory of the bd about to
+  run, its resolution of the argv decides; without one, a flag gc does not
+  know is read both ways. A `--metadata @file` written before the verb is
+  read once and handed to bd as a copy, as one written after it is. The
+  write guard and the close gate also read a
+  single-dash token of several letters as bd does, as shorthand letters:
+  `close <a> -reason <b>` sets the reason to `eason` and closes both, and the
+  write guard reads both.
+
 - **`gc bd` on a split city reads a leading `-h` or `--help` as bd's command
   lookup does.** bd adds its help flag only to the command its lookup found,
   so during the lookup a leading `-h` or `--help` takes the next word:
@@ -1827,6 +1894,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   way, so it forwards and refuses the same command bd runs. `gc bd help`
   takes command names only on a split city: any flag on it other than a bare
   `-h` or `--help` is refused. Single-store cities are unchanged.
+
+- **A short-lived gc process no longer starts a storage containment check it
+  cannot finish on a Beads Cloud work store.** A process whose parent handed it
+  a deadline under a minute away (`GC_HOOK_DEADLINE` or
+  `GC_STORE_OPEN_DEADLINE`, as `gc hook run` and an order's condition check
+  do) waits for the controller's check or one another process left, until
+  just before its deadline, and otherwise refuses with the same "retry
+  shortly" error. Before, such a process took the check over, was killed
+  partway through it, and left nothing for the next process. After a failed
+  check of a Beads Cloud work store, the controller retries on its normal
+  schedule instead of waiting ten times as long as the failed check took.
+  Both of these apply only to Beads Cloud work stores. On every work store, a
+  command waiting on another process's check now picks up the controller's
+  check as soon as the controller publishes it, instead of waiting out 45
+  seconds and refusing. A command that already waited 45 seconds for another
+  process's check no longer waits again each time it resolves its storage:
+  it accepts a check that has landed meanwhile, takes the check over if the
+  other process has finished without leaving one, or refuses at once.
 
 - **A work bead whose blocker is open in another store is no longer served as
   ready when its work store is served over http.** The controller's cache took
@@ -1857,6 +1942,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   engine, and with a dependency read elsewhere, by the same rule `gc hook
   --claim` applies. A candidate whose check cannot be read is withheld on its
   own, and the read returns the rest as a partial result.
+
+- **gc commands keep using the controller's storage containment check while a
+  Beads Cloud work store is refusing or timing out reads.** When the
+  controller's recheck fails only because the work store answered 503 or 429,
+  or did not answer in time, a gc command still accepts the controller's last
+  serving check, for up to the same ten minutes from when that check ran.
+  When gc retried the read until it gave up, the last failure decides, not
+  the time spent retrying. Before, such a command ran the whole check itself
+  against the same struggling store. Any other recheck failure (for example a
+  refused or reset connection, a cut-off reply, an unreachable host or a
+  failed name lookup, retried or not), a local work store, and
+  `GC_STORAGE_CONTAINMENT_LEASE=off` behave as before.
 
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
@@ -2055,6 +2152,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and how long it has lasted, from the running controller over its socket; it
   opens no store, and reports the state unknown when no controller answers.
   What the controller reads and does is unchanged.
+
+- **The v2 reconciler's orphan release and stranded-claim detection keep
+  running while a store's Ready read fails.** When the only reads that failed
+  in a pass were the assigned-work Ready probes, which name no session holders,
+  the pass's summary was partial and orphan release and the stranded-claim
+  detector skipped it, so work assigned to a dead session stayed assigned for
+  as long as the store's Ready kept failing. They now run over such a summary
+  when the session census is complete and every other read behind the release
+  (the in-progress, raw open and cached open lists of every store the
+  collection reads) answered cleanly. The work ladder, nudges, scaling and
+  holds still treat the summary as partial.
+
+- **The v2 demand repairs keep repairing routes while a store's Ready read
+  fails.** The external-reads lane skipped its whole demand repairs step while
+  any work store's demand read was failing, so a store whose unfiltered Ready
+  kept failing (a long dependency check under load) also stopped the
+  legacy-route and slot-suffix migrations and the control-dispatcher route
+  repair, with its `control.dispatcher_scope_gap` events, though those read
+  only the open lists. The step now waits only on the open lists, and its
+  assigned-work half, which also reads Ready, runs only while every demand read
+  answers. The step takes the reads of a store the lane reads from the lane's
+  latest recording when that read started after the step's last run, and never
+  re-reads such a store's Ready itself; a store served from an exact cache
+  (SQLite) is read as before.
+
+- **Each v2 demand repairs run reads a store's open list once.** Its two
+  collections each read the live open list of every store they share, so a
+  store both of them read was read twice per run. The second collection now
+  reuses the first one's good read when the repairs between them wrote nothing,
+  and reads live again after any write.
+
+- **The v2 reconciler no longer re-reads a slow store's demand back to back.**
+  When a store's live demand read ran past the 10-second source deadline and
+  answered, the read's late end started the next one at once, so a store slower
+  than that, such as a loaded hosted http store, always had one demand read in
+  flight. Such a store's next read now waits one patrol interval after the slow
+  read ended, or as long as that read ran when that is longer, while the v2
+  reconciler keeps serving the read it has. A gc sling or other controller poke
+  may start it sooner, once as long as the slow read ran has passed since it
+  ended. The wait is cut short where it would let the served read go stale
+  before the next read could end, even if the next read ran twice as long, so
+  the served demand stays fresh; reads that take most of the freshness window
+  (from about 85 seconds at a 60-second patrol) are not paced and run back to
+  back as before. A read that fails takes the existing backoff instead, never
+  both. When the backoff skips one of a store's two demand reads while the
+  other answers slowly, the answering read is paced, and the skipped read is
+  still tried again when its backoff window ends, as before. A change to a
+  paced store's demand is served at worst three patrol intervals, plus the slow
+  read's run time, plus 10 seconds after it is written. A read that ends
+  inside the deadline is read as before. With
+  `GC_DEBUG` set, each paced read is logged with its run time and when the next
+  may start.
 
 - **gc sends no revision-fenced writes to a `bd connect` (http) scope through
   the bd CLI.** bd parses `--if-revision` on such a scope too, so gc treated the

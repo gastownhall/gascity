@@ -145,6 +145,17 @@ func questionTmux(pane string) (*Tmux, *paneExecutor) {
 	return &Tmux{cfg: DefaultConfig(), exec: ex}, ex
 }
 
+// unrecognizedDialogPane is a made-up dialog in the 2.1.357 style: no reader
+// knows its body, and its footer still says that it owns the pane's input.
+const unrecognizedDialogPane = `────────────────────────────────────────────────────────────
+  Pick a workspace
+
+  ❯ alpha
+    beta
+
+  ↑/↓ to navigate · enter to open · esc to cancel
+`
+
 // The captures under testdata/claude-question parse to the dialog fields a
 // client is shown. Provenance, per file:
 //   - question-page-ga-ngrme8.txt, question-after-enter-ga-ngrme8.txt: real
@@ -165,6 +176,15 @@ func questionTmux(pane string) (*Tmux, *paneExecutor) {
 //     multiselect-submit.txt there), less the blank rows below the footer:
 //     the page as it opens, and after Cheese was ticked and the cursor moved
 //     to the unnumbered Submit row.
+//   - question-*-2.1.357.txt, question-*-2.1.357-44x40.txt: live Claude Code
+//     2.1.357 captures at 80x24 and 44x40, taken for ga-7ggsiu0r. 2.1.355 and
+//     2.1.356 draw the same pages.
+//   - question-*-2.1.357-{20,28,34,44}x24.txt: live 2.1.357 captures at those
+//     widths, narrow enough to wrap or cut short the footer, taken for
+//     ga-7ggsiu0r.
+//   - question-multiselect-*-clipped-2.1.357-*.txt: live 2.1.357 captures of a
+//     multi-select page taller than the pane, with Submit or the free-text row
+//     focused. The rule that opens the page is cut off.
 func TestParseQuestionDialog_Fixtures(t *testing.T) {
 	cases := []struct {
 		fixture string
@@ -262,6 +282,84 @@ func TestParseQuestionDialog_Fixtures(t *testing.T) {
 			fixture:      "question-multiselect-ticked-2.1.314.txt",
 			wantQuestion: "Which toppings?",
 			wantChoices:  []string{"Cheese", "Olives", "Basil", "Type something", "Chat about this"},
+		},
+		{
+			// 2.1.357 titles the dialog "Ask", drops the ☐ chips and names
+			// the keys in a lower-case footer, navigation first.
+			fixture:      "question-single-2.1.357.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Small",
+		},
+		{
+			// A narrow pane drops hints from this footer; it stays one row.
+			fixture:      "question-single-2.1.357-44x40.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Small",
+		},
+		{
+			// Focus in the free-text row changes the footer to "enter to
+			// submit · …"; it is the same page.
+			fixture:      "question-other-focused-2.1.357.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Type something else",
+		},
+		{
+			fixture:      "question-tabs-2.1.357.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Small",
+		},
+		{
+			fixture:      "question-multiselect-2.1.357.txt",
+			wantQuestion: "Which parts should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Small",
+		},
+		{
+			// Small ticked and the cursor on the unnumbered Submit row, which
+			// changes the footer to "… · enter to confirm · …".
+			fixture:      "question-multiselect-submit-2.1.357.txt",
+			wantQuestion: "Which parts should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+		},
+		{
+			// Taller than the pane: the title is cut off, and "↑ 3 more
+			// lines" stands above the footer.
+			fixture:      "question-clipped-2.1.357.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Option 1", "Option 2", "Option 3", "Option 4", "Type something else"},
+			wantFocused:  "Option 1",
+		},
+		{
+			// The free-text row's footer wraps, here inside "VS Code".
+			fixture:      "question-other-focused-2.1.357-44x24.txt",
+			wantQuestion: "Which scope should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type something else"},
+			wantFocused:  "Type something else",
+		},
+		{
+			// Four footer rows, two of them starting with the "·" separator.
+			fixture:      "question-multiselect-other-2.1.357-20x24.txt",
+			wantQuestion: "Which parts should the change cover?",
+			wantChoices:  []string{"Small", "Large", "Type som…"},
+			wantFocused:  "Type som…",
+		},
+		{
+			// The review page, which now carries the question page's footer
+			// and lists the answers where the question stands.
+			fixture:      "question-review-2.1.357.txt",
+			wantQuestion: "Scope:     Small Approach:  Small",
+			wantChoices:  []string{"Submit answers", "Cancel"},
+			wantFocused:  "Submit answers",
+		},
+		{
+			fixture:      "question-review-2.1.357-44x40.txt",
+			wantQuestion: "Scope:     Small Approach:  Small",
+			wantChoices:  []string{"Submit answers", "Cancel"},
+			wantFocused:  "Submit answers",
 		},
 	}
 	for _, tc := range cases {
@@ -602,6 +700,7 @@ func TestPendingRejectsNonDialogPanes(t *testing.T) {
 	for _, tc := range []struct{ name, pane string }{
 		{"folder-trust pane", " Do you trust the files in this folder?\n\n /work/repo\n\n" + askUserQuestionOptionRows + "\n" + askUserQuestionFooterConfirm},
 		{"option and header with the confirm footer", askUserQuestionHeaderRows + askUserQuestionOptionRows + "\n" + askUserQuestionFooterConfirm},
+		{"option and header with the 2.1.357 confirm footer", askUserQuestionHeaderRows + askUserQuestionOptionRows + "\n  enter to confirm · esc to cancel\n"},
 		{"answered frame above an idle composer", answeredAskUserQuestionPane},
 		{"answered frame above working output", answeredAskUserQuestionWorkingPane},
 		{"control frame with an idle composer under it", control + "\n❯ \n  ? for shortcuts\n"},
@@ -1345,14 +1444,24 @@ Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questi
 // A page an option's key does not answer offers no options, and Respond
 // refuses a select on it before any key, whatever the select names: on a
 // multi-select page (the live 2.1.314 pair) the key ticks the option in
-// place, and on a page whose options show previews it only moves the focus.
-// Typing there would change the page and report an answer it never took.
+// place, on a page whose options show previews it only moves the focus, and
+// with the free-text row focused it is typed into the field. A multi-select
+// page taller than the pane loses its rule and title, and counts too. Typing
+// there would change the page and report an answer it never took.
 func TestRespondRefusesQuestionPagesAKeyDoesNotAnswer(t *testing.T) {
 	withFastRespondVerify(t, 20*time.Millisecond)
 	for name, pane := range map[string]string{
-		"multi-select":                strings.Join(readQuestionFixture(t, "question-multiselect-2.1.314.txt"), "\n"),
-		"multi-select, Cheese ticked": strings.Join(readQuestionFixture(t, "question-multiselect-ticked-2.1.314.txt"), "\n"),
-		"options with previews":       questionPreviewPage,
+		"multi-select":                  strings.Join(readQuestionFixture(t, "question-multiselect-2.1.314.txt"), "\n"),
+		"multi-select, Cheese ticked":   strings.Join(readQuestionFixture(t, "question-multiselect-ticked-2.1.314.txt"), "\n"),
+		"options with previews":         questionPreviewPage,
+		"multi-select, 2.1.357":         strings.Join(readQuestionFixture(t, "question-multiselect-2.1.357.txt"), "\n"),
+		"part of the page cut off":      strings.Join(readQuestionFixture(t, "question-clipped-2.1.357.txt"), "\n"),
+		"a dialog gc has no reader for": unrecognizedDialogPane,
+		"free-text row focused":         strings.Join(readQuestionFixture(t, "question-other-focused-2.1.357.txt"), "\n"),
+		"free-text row, wrapped footer": strings.Join(readQuestionFixture(t, "question-other-focused-2.1.357-44x24.txt"), "\n"),
+		"tall multi-select, on Submit":  strings.Join(readQuestionFixture(t, "question-multiselect-submit-clipped-2.1.357-80x20.txt"), "\n"),
+		"tall multi-select, scrolled":   strings.Join(readQuestionFixture(t, "question-multiselect-submit-clipped-2.1.357-28x16.txt"), "\n"),
+		"tall multi-select, free text":  strings.Join(readQuestionFixture(t, "question-multiselect-other-clipped-2.1.357-34x14.txt"), "\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			tm0, _ := questionTmux(pane)

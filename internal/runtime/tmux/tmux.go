@@ -5872,8 +5872,8 @@ func PaneShowsIdlePrompt(lines []string, promptPrefix string) bool {
 
 	// An open AskUserQuestion dialog is no idle boundary either: its focused
 	// row ("❯ 1. …") matches the ready prefix, and the nudge's Enter would
-	// select that option.
-	if parseQuestionDialog(lines) != nil {
+	// select that option. Nor is a dialog gc has no reader for.
+	if parseQuestionDialog(lines) != nil || parseUnrecognizedDialog(lines) != nil {
 		return false
 	}
 

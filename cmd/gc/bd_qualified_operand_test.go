@@ -232,7 +232,7 @@ func TestBdSplitRefusesQualifiedIDOperands(t *testing.T) {
 		if msg, refused := bdOtherServiceRefusal(argv, true, inv); !refused || msg != bdQualifiedOperandRefusalMsg {
 			t.Errorf("split: gc bd %s = (%q, %v); want the qualified-operand refusal", strings.Join(argv, " "), msg, refused)
 		}
-		if res := resolveBdSplitCommand(pinned, argv, "/scope"); res.refusal != bdQualifiedOperandRefusalMsg {
+		if res := resolveBdSplitCommand(pinned, argv); res.refusal != bdQualifiedOperandRefusalMsg {
 			t.Errorf("split gate: gc bd %s refusal = %q; want the qualified-operand refusal", strings.Join(argv, " "), res.refusal)
 		}
 		// Single-store cities refuse only bd's qualified verbs.
@@ -258,7 +258,7 @@ func TestBdSplitRefusesQualifiedIDOperands(t *testing.T) {
 		if msg, refused := bdOtherServiceRefusal(argv, true, inv); refused {
 			t.Errorf("split: gc bd %s was refused: %q; want it forwarded", strings.Join(argv, " "), msg)
 		}
-		if res := resolveBdSplitCommand(pinned, argv, "/scope"); res.refusal == bdQualifiedOperandRefusalMsg {
+		if res := resolveBdSplitCommand(pinned, argv); res.refusal == bdQualifiedOperandRefusalMsg {
 			t.Errorf("split gate: gc bd %s got the qualified-operand refusal; want it forwarded to its judge", strings.Join(argv, " "))
 		}
 	}
@@ -551,7 +551,7 @@ func TestBdSplitRefusesDashOperands(t *testing.T) {
 					t.Errorf("%s split: gc bd %s = (%q, %v); want the refusal", name, strings.Join(argv, " "), msg, refused)
 				}
 			}
-			if res := resolveBdSplitCommand(pinned, argv, "/scope"); res.refusal != bdQualifiedOperandRefusalMsg {
+			if res := resolveBdSplitCommand(pinned, argv); res.refusal != bdQualifiedOperandRefusalMsg {
 				t.Errorf("split gate: gc bd %s refusal = %q; want the qualified-operand refusal", strings.Join(argv, " "), res.refusal)
 			}
 		}

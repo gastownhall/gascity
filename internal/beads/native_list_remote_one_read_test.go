@@ -194,16 +194,16 @@ func TestNativeListRemoteOneReadPlan(t *testing.T) {
 		{name: "plural assignees fan out", query: ListQuery{Status: "open", Assignees: []string{"a", "b"}, Live: true}, remote: []int{0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			remotePlan, remoteOne := remote.listPlan(tc.query, nativeListDefaultPushableTypes)
+			remotePlan, remoteOne := remote.listPlan(tc.query, nativeListDefaultPushableTypes, false)
 			if got := planLimits(remotePlan); !slices.Equal(got, tc.remote) {
 				t.Errorf("library-extension plan limits = %v, want %v", got, tc.remote)
 			}
-			if wantOne := slices.Equal(tc.remote, []int{one}); remoteOne != wantOne {
-				t.Errorf("library-extension plan oneRead = %v, want %v", remoteOne, wantOne)
+			if wantOne := slices.Equal(tc.remote, []int{one}); remoteOne.active() != wantOne {
+				t.Errorf("library-extension plan oneRead = %v, want %v", remoteOne.active(), wantOne)
 			}
 			want := planLimits(nativeListPlan(tc.query, nativeListDefaultPushableTypes))
-			localPlan, localOne := local.listPlan(tc.query, nativeListDefaultPushableTypes)
-			if got := planLimits(localPlan); !slices.Equal(got, want) || localOne {
+			localPlan, localOne := local.listPlan(tc.query, nativeListDefaultPushableTypes, false)
+			if got := planLimits(localPlan); !slices.Equal(got, want) || localOne.active() {
 				t.Errorf("local plan limits = %v (oneRead %v), want NativeListPlan's %v and no one-request read", got, localOne, want)
 			}
 			for _, l := range want {
@@ -353,22 +353,34 @@ func TestNativeDoltStoreListRemoteOneReadKillSwitch(t *testing.T) {
 type fakeV0 struct {
 	rows      []*beadslib.Issue
 	advertise bool
+	// filters advertises issues.list.filters, which exclude_status rides
+	// behind; every listing honors exclude_status either way.
+	filters bool
 	// abortSorted closes the connection mid-response on a sorted listing, as
 	// a gateway does past its response cap; refuseSorted answers it with a
 	// 503 problem instead.
 	abortSorted  bool
 	refuseSorted bool
+	// intercept, when set, sees every request first, and the request is
+	// answered by it alone when it returns true.
+	intercept func(w http.ResponseWriter, r *http.Request) bool
 
 	mu       sync.Mutex
 	listings []url.Values
 }
 
 func (f *fakeV0) serve(w http.ResponseWriter, r *http.Request) {
+	if f.intercept != nil && f.intercept(w, r) {
+		return
+	}
 	switch r.URL.Path {
 	case "/v0/beads/context":
 		caps := []string{"issues.list", "issues.get", "ready.list"}
 		if f.advertise {
 			caps = append(caps, "issues.list.sort")
+		}
+		if f.filters {
+			caps = append(caps, "issues.list.filters")
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"api_version": "v0", "backend": "dolt", "bd_version": "1.4.2",
@@ -393,6 +405,9 @@ func (f *fakeV0) listIssues(w http.ResponseWriter, r *http.Request) {
 	var match []*beadslib.Issue
 	for _, issue := range f.rows {
 		if status := q.Get("status"); status != "" && string(issue.Status) != status {
+			continue
+		}
+		if slices.Contains(q["exclude_status"], string(issue.Status)) {
 			continue
 		}
 		match = append(match, issue)
@@ -454,13 +469,19 @@ func (f *fakeV0) sentListings() []url.Values {
 // dialed at a fakeV0, marked as a library-extension store when remote is set.
 func openFakeV0Store(t *testing.T, f *fakeV0, remote bool) *NativeDoltStore {
 	t.Helper()
+	return openFakeV0StoreWith(t, f, remote, bdhttp.Options{})
+}
+
+// openFakeV0StoreWith is openFakeV0Store dialing with opts.
+func openFakeV0StoreWith(t *testing.T, f *fakeV0, remote bool, opts bdhttp.Options) *NativeDoltStore {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	base, err := url.Parse(srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	storage, err := bdhttp.Open(context.Background(), bdhttp.Target{BaseURL: base}, bdhttp.Options{})
+	storage, err := bdhttp.Open(context.Background(), bdhttp.Target{BaseURL: base}, opts)
 	if err != nil {
 		t.Fatalf("bdhttp.Open: %v", err)
 	}
@@ -468,7 +489,7 @@ func openFakeV0Store(t *testing.T, f *fakeV0, remote bool) *NativeDoltStore {
 	// A reopen hook, as production installs one (cmd/gc), so withReadRetry
 	// retries transient failures here as it does in a controller.
 	reopen := WithNativeReopen(func(ctx context.Context) (NativeStorage, error) {
-		return bdhttp.Open(ctx, bdhttp.Target{BaseURL: base}, bdhttp.Options{})
+		return bdhttp.Open(ctx, bdhttp.Target{BaseURL: base}, opts)
 	})
 	store := newNativeDoltStoreForTest(storage, reopen)
 	if remote {

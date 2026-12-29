@@ -215,7 +215,7 @@ func TestReaperPurgeAgeStaysAboveTheGateSweep(t *testing.T) {
 	for _, inv := range bdflags.Inventories() {
 		deps := splitTestDeps(nil, func(string) (beads.Bead, bdReadResult) { return beads.Bead{}, bdReadFailed })
 		pinned := inv
-		deps.inventory = func() (*bdflags.Inventory, error) { return pinned, nil }
+		deps.admission = exactAdmissionOf(pinned)
 		for _, argv := range calls {
 			if g := bdClassFlipGuard(splitGuardTestCity(), t.TempDir(), argv, deps); g.refusal != "" {
 				t.Errorf("%s: the reaper's gc bd %s is refused on a split city: %s", inv.Name, strings.Join(argv, " "), g.refusal)
@@ -333,12 +333,12 @@ func TestGcBdSplitResolverUnreachableBranches(t *testing.T) {
 		{[]string{"peek"}, "an alias gc has not vetted"},
 		{[]string{"brand-new"}, "it has no decision"},
 	} {
-		res := resolveBdSplitCommand(inv, c.argv, "/scope")
+		res := resolveBdSplitCommand(inv, c.argv)
 		if !strings.Contains(res.refusal, c.want) || !strings.Contains(res.refusal, "Nothing was written") {
 			t.Errorf("gc bd %s: refusal = %q, want %q", strings.Join(c.argv, " "), res.refusal, c.want)
 		}
 	}
-	if res := resolveBdSplitCommand(inv, []string{"list"}, "/scope"); res.refusal != "" {
+	if res := resolveBdSplitCommand(inv, []string{"list"}); res.refusal != "" {
 		t.Errorf("the synthetic list was refused: %q", res.refusal)
 	}
 }

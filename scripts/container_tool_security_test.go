@@ -222,6 +222,11 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 			t.Errorf("mcp-agent-mail hashed lock missing patched dependency %q", want)
 		}
 	}
+	// No orjson release fixes PYSEC-2026-4403 and PYSEC-2026-4406. mcp-agent-mail
+	// declares orjson but never imports it, so an override drops it from the lock.
+	if strings.Contains(lock, "\norjson==") {
+		t.Error("mcp-agent-mail hashed lock pins orjson; regenerate it with the override that drops orjson")
+	}
 }
 
 // mcpMailLockPath is the hashed lock Dockerfile.mail installs.
