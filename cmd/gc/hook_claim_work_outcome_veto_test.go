@@ -123,6 +123,8 @@ type vetoClaim struct {
 	claimDeadlineAt time.Time
 	// dir is the store directory the claim reads, "/city" when empty.
 	dir string
+	// sleeps records each pause the claim takes, none of which sleeps.
+	sleeps []time.Duration
 }
 
 func (c *vetoClaim) ops() hookClaimOps {
@@ -160,6 +162,8 @@ func (c *vetoClaim) ops() hookClaimOps {
 		EmitExecutionStepStarted: func(beads.Bead, string, []string, string) {},
 		ConfirmBlocked:           func(context.Context, string, []string, string, string) (bool, error) { return false, nil },
 		ReadSessionTrigger:       func(string) (string, error) { return "", nil },
+		Sleep:                    func(d time.Duration) { c.sleeps = append(c.sleeps, d) },
+		CallerDeadline:           func() (time.Time, bool) { return time.Time{}, false },
 	}
 }
 
@@ -656,8 +660,10 @@ func TestHookClaimVetoReadsCapAtFourRequestsPerClaim(t *testing.T) {
 
 // TestHookClaimVetoBatchReadFailureFailsClosed: when the read of the rest of
 // the store's rows fails, at its dependency read or its blocker read, every row
-// in it is left unjudged. None is claimed, nothing is read again, and the
-// invocation fails as a store read without a drain.
+// it would have judged is left unjudged. The first one a tier reaches has that
+// read retried, with the others still unjudged, three times for the store as
+// the work-query read is; none is claimed, and the invocation fails as a store
+// read without a drain.
 func TestHookClaimVetoBatchReadFailureFailsClosed(t *testing.T) {
 	refused := errors.New("exit status 1: Error: dial tcp 127.0.0.1:3307: connect: connection refused")
 	for _, tc := range []struct {
@@ -666,9 +672,11 @@ func TestHookClaimVetoBatchReadFailureFailsClosed(t *testing.T) {
 		want []string
 	}{
 		{"dependency read fails", func(l *vetoLedger) { l.fail["gc-a"] = refused },
-			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b"}},
+			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b",
+				"dep list gc-a gc-b", "dep list gc-a gc-b", "dep list gc-a gc-b"}},
 		{"blocker read fails", func(l *vetoLedger) { l.failShow["gc-ba"] = refused },
-			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b", "show gc-ba gc-bb"}},
+			[]string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-b", "show gc-ba gc-bb",
+				"dep list gc-a gc-b", "show gc-ba gc-bb", "dep list gc-a gc-b", "show gc-ba gc-bb", "dep list gc-a gc-b", "show gc-ba gc-bb"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ledger := newVetoLedger(t)
@@ -686,7 +694,10 @@ func TestHookClaimVetoBatchReadFailureFailsClosed(t *testing.T) {
 				t.Fatalf("claim CAS ran for %v, result %+v, drain acknowledged %t: want no claim and no drain", c.claims, result, c.drainAcked)
 			}
 			if !reflect.DeepEqual(ledger.reads, tc.want) {
-				t.Fatalf("veto reads = %q, want %q: a failed read is not retried row by row", ledger.reads, tc.want)
+				t.Fatalf("veto reads = %q, want %q: a failed read is retried together, never row by row", ledger.reads, tc.want)
+			}
+			if want := []time.Duration{hookClaimQueryRetryInterval, hookClaimQueryRetryInterval, hookClaimQueryRetryInterval}; !reflect.DeepEqual(c.sleeps, want) {
+				t.Fatalf("pauses = %v, want %v", c.sleeps, want)
 			}
 			for _, id := range []string{"gc-a", "gc-b"} {
 				if !strings.Contains(stderr, "skipping "+id+": judging "+id+" against the gc.work_outcome=blocked veto") {
@@ -697,10 +708,11 @@ func TestHookClaimVetoBatchReadFailureFailsClosed(t *testing.T) {
 	}
 }
 
-// TestHookClaimUnjudgeableRowJudgesTheRestTogether: a row whose own read fails
-// is passed over like a withheld one, and the rest of the store's rows are
-// judged together. The claim takes the first row that read lets through,
-// without reading row by row past a failing store.
+// TestHookClaimUnjudgeableRowJudgesTheRestTogether: a row whose own read fails,
+// and keeps failing through its retries, is passed over like a withheld one,
+// and the rest of the store's rows are judged together. The claim takes the
+// first row that read lets through, without reading row by row past a failing
+// store.
 func TestHookClaimUnjudgeableRowJudgesTheRestTogether(t *testing.T) {
 	ledger := newVetoLedger(t)
 	ledger.fail["gc-u"] = errors.New("exit status 1: Error: dial tcp 127.0.0.1:3307: connect: connection refused")
@@ -712,7 +724,8 @@ func TestHookClaimUnjudgeableRowJudgesTheRestTogether(t *testing.T) {
 	if code != 0 || result.BeadID != "gc-ready" || !reflect.DeepEqual(c.claims, []string{"gc-ready"}) {
 		t.Fatalf("claim = exit %d %+v after CAS %v, want gc-ready claimed alone; stderr=%s", code, result, c.claims, stderr)
 	}
-	if want := []string{"dep list gc-u gc-u", "dep list gc-v01 gc-ready", "show gc-b01 gc-done"}; !reflect.DeepEqual(ledger.reads, want) {
+	want := []string{"dep list gc-u gc-u", "dep list gc-u gc-u", "dep list gc-u gc-u", "dep list gc-u gc-u", "dep list gc-v01 gc-ready", "show gc-b01 gc-done"}
+	if !reflect.DeepEqual(ledger.reads, want) {
 		t.Fatalf("veto reads = %q, want %q", ledger.reads, want)
 	}
 }

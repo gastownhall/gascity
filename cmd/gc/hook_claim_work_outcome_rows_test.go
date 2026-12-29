@@ -195,8 +195,8 @@ func TestHookClaimKeepsVetoVerdictsPerStore(t *testing.T) {
 // TestHookClaimFailedBlockerReadWithholdsOnlyTheRowsItJudges: a failed read
 // leaves unjudged only the rows it would have judged. The rest of the window
 // is read together after gc-v01 is withheld; its blocker read fails, which
-// leaves gc-a, whose blocker it was to confirm, unjudged, while gc-free, with
-// no edge to judge, is claimed.
+// leaves gc-a, whose blocker it was to confirm, unjudged through its retries,
+// while gc-free, with no edge to judge, is claimed.
 func TestHookClaimFailedBlockerReadWithholdsOnlyTheRowsItJudges(t *testing.T) {
 	ledger := newVetoLedger(t)
 	ledger.blockedBy("gc-v01", "gc-b01", "blocks", `{"gc.work_outcome":"blocked"}`)
@@ -211,7 +211,8 @@ func TestHookClaimFailedBlockerReadWithholdsOnlyTheRowsItJudges(t *testing.T) {
 	if !strings.Contains(stderr, "skipping gc-a: judging gc-a against the gc.work_outcome=blocked veto") {
 		t.Fatalf("stderr = %q, want gc-a named unjudged", stderr)
 	}
-	want := []string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-free", "show gc-ba"}
+	want := []string{"dep list gc-v01 gc-v01", "show gc-b01", "dep list gc-a gc-free", "show gc-ba",
+		"dep list gc-a gc-a", "show gc-ba", "dep list gc-a gc-a", "show gc-ba", "dep list gc-a gc-a", "show gc-ba"}
 	if !reflect.DeepEqual(ledger.reads, want) {
 		t.Fatalf("veto reads = %q, want %q", ledger.reads, want)
 	}

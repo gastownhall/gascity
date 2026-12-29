@@ -113,7 +113,7 @@ var hookClaimClock = time.Now
 // GC_HOOK_CLAIM_WINDOW (resolveHookClaimWindow) still overrides this default.
 //
 // The window fences when a claim may START. A claim that starts inside it gets
-// its own reserved hookClaimMutationTimeout budget (claimMutationContext) rather
+// its own reserved hookClaimMutationTimeout budget (hookClaimMutationBudget) rather
 // than whatever sliver of the window the read left, so a found bead is always
 // claimable; the straddle unwind fires only past window + that reserve.
 var hookClaimWindowDefault = hookWorkQueryTimeout + hookClaimMutationTimeout
@@ -430,13 +430,18 @@ type hookClaimOps struct {
 	// served against the gc.work_outcome=blocked veto
 	// (beads.BdStore.ReadyWorkOutcomeVerdicts): each withheld id with its
 	// blocker, and each id it could not judge with why. Consulted only under
-	// hookClaimOptions.WorkOutcomeVeto, at most once per candidate per
-	// invocation (workOutcomeVerdicts).
+	// hookClaimOptions.WorkOutcomeVeto, once per candidate per invocation
+	// unless its read failed (workOutcomeVerdicts).
 	ReadWorkOutcomeVerdicts hookReadWorkOutcomeVerdictsFunc
 	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVerdicts
 	// answers. It is a pointer so every copy of the ops, each tier's and each
 	// fan-out leg's, shares one; applyDefaults creates it.
 	workOutcomeVerdicts *hookWorkOutcomeVerdicts
+	// CallerDeadline is when the work this claim does must be done for its
+	// caller to keep its output, and false without one
+	// (hookClaimCallerDeadline). It bounds the veto's reads, their retries,
+	// and the claim budget they extend (claimCeiling).
+	CallerDeadline func() (time.Time, bool)
 }
 
 type (
@@ -896,6 +901,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.ReadWorkOutcomeVerdicts == nil {
 		ops.ReadWorkOutcomeVerdicts = hookReadWorkOutcomeVerdictsWithBdStore
 	}
+	if ops.CallerDeadline == nil {
+		ops.CallerDeadline = hookClaimCallerDeadline
+	}
 	if ops.workOutcomeVerdicts == nil {
 		ops.workOutcomeVerdicts = &hookWorkOutcomeVerdicts{}
 	}
@@ -989,7 +997,7 @@ func (ops *hookClaimOps) claimWindowOrDefault() time.Duration {
 // claimLandingWindowSpent reports whether a claim CAS landed too late to hand to
 // the invoking turn: past the claim window PLUS the reserved claim budget. The
 // window fences when a claim may START (claimWindowSpent); a claim started
-// inside it owns a separate, full mutation budget (claimMutationContext), so
+// inside it owns a separate, full mutation budget (hookClaimMutationBudget), so
 // only a CAS that overran that reserved budget is a straddle.
 //
 // landedAt is the instant the claim CAS returned, stamped by the tier that ran
@@ -1017,8 +1025,10 @@ func (ops *hookClaimOps) claimLandingAge(landedAt time.Time) time.Duration {
 	return landedAt.Sub(ops.InvokedAt)
 }
 
-// claimMutationContext bounds a claim-write child by the reserved mutation
-// budget, hookClaimMutationTimeout, measured from when the claim tier starts.
+// hookClaimMutationBudget is a claim tier's shared mutation budget: the
+// reserved hookClaimMutationTimeout, started when the tier first reaches a
+// claim section rather than when the tier is entered, which bounds every
+// claim-write child of the tier.
 //
 // The claim budget is deliberately SEPARATE from the read budget. It used to be
 // min(mutation timeout, what remains of the claim window), which let a slow
@@ -1026,44 +1036,72 @@ func (ops *hookClaimOps) claimLandingAge(landedAt time.Time) time.Duration {
 // bead a few milliseconds before the window closed passed the start fence and
 // then ran the CAS on an already-expired context, so bd failed it with
 // `claiming bead "<id>": timed out after 0s (caller deadline)` and the seat
-// drained claims_errored with its routed work unclaimed (maintainer-city,
-// 2026-09-22/23). A claim that passes the start fence now always gets the full
-// budget, and F-B still holds: the CAS runs in a bd child with its own 120s
-// ceiling, so this bound is what keeps a claim from writing long past the fence,
-// and the straddle unwind (claimLandingWindowSpent) releases one that lands
-// after window + reserve.
-func (ops *hookClaimOps) claimMutationContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), hookClaimMutationTimeout)
-}
-
-// hookClaimMutationBudget is a claim tier's shared mutation budget
-// (claimMutationContext), started when the tier first reaches a claim
-// section rather than when the tier is entered.
+// drained claims_errored with its routed work unclaimed. A claim that passes
+// the start fence now always gets the full budget, and F-B still holds: the
+// CAS runs in a bd child with its own 120s ceiling, so this bound is what keeps
+// a claim from writing long past the fence, and the straddle unwind
+// (claimLandingWindowSpent) releases one that lands after window + reserve.
 //
 // The work-outcome judgement (hookClaimWorkOutcomeVetoed) is a store read with
 // its own bound, and it runs before a candidate's claim section. Had the budget
 // started at the tier's entry, that read would spend the first claim's
-// reserved budget, which is the read/claim mixing claimMutationContext rules
+// reserved budget, which is the read/claim mixing the separate budget rules
 // out. Once started, the budget is shared by every later candidate of the
-// tier, as before.
+// tier, as before, and extended by the time the judgement took for those
+// candidates (excuse): a candidate judged after an earlier one lost its claim race still
+// gets the budget the loss left, however slow the store was to judge it. The
+// excused time extends the budget no further than the claim's ceiling
+// (claimCeiling): where the straddle fence would unwind a claim landing later,
+// and the caller's deadline. The budget never ends before its own reserved
+// span.
 type hookClaimMutationBudget struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	started time.Time
+	excused time.Duration
+	cancels []context.CancelFunc
 }
 
-// context returns the tier's mutation context, starting the budget on the
-// first call.
+// context returns a mutation context for the candidate about to be claimed,
+// starting the budget on the first call, and ending where the budget, with the
+// time it has excused, does.
 func (b *hookClaimMutationBudget) context(ops *hookClaimOps) context.Context {
-	if b.ctx == nil {
-		b.ctx, b.cancel = ops.claimMutationContext()
+	now := ops.nowOrWallClock()
+	if b.started.IsZero() {
+		b.started = now
 	}
-	return b.ctx
+	end := b.started.Add(hookClaimMutationTimeout)
+	if b.excused > 0 {
+		extended := end.Add(b.excused)
+		if ceiling, ok := ops.claimCeiling(); ok && extended.After(ceiling) {
+			extended = ceiling
+		}
+		if extended.After(end) {
+			end = extended
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), end.Sub(now))
+	b.cancels = append(b.cancels, cancel)
+	return ctx
 }
 
-// release cancels the budget's context, if it was ever started.
+// excuse takes d, time a veto read spent, off the budget once it has started.
+// Nil-safe, and a no-op before the budget starts: until then nothing has been
+// spent.
+func (b *hookClaimMutationBudget) excuse(d time.Duration) {
+	if b == nil || b.started.IsZero() || d <= 0 {
+		return
+	}
+	b.excused += d
+}
+
+// extended reports whether the budget has excused any veto read's time.
+func (b *hookClaimMutationBudget) extended() bool {
+	return b != nil && b.excused > 0
+}
+
+// release cancels every context the budget handed out.
 func (b *hookClaimMutationBudget) release() {
-	if b.cancel != nil {
-		b.cancel()
+	for _, cancel := range b.cancels {
+		cancel()
 	}
 }
 
@@ -1088,6 +1126,16 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 	_, _ = fmt.Fprintf(stderr,
 		"gc hook --claim: refusing to claim %s: the %s claim window is spent (invocation age %s, parent alive %t); the turn that invoked this claim is gone\n",
 		candidateID, ops.claimWindowOrDefault(), age.Round(time.Millisecond), parentAlive)
+	return hookClaimResult{terminal: true, code: 1}
+}
+
+// refuseSpentHookClaimBudget ends a claim tier whose budget, extended by the
+// time the veto's reads took, reached the claim's ceiling before candidateID,
+// which the veto let through, could be claimed. Exit 1 and no drain, as the
+// spent window refuses (refuseExpiredHookClaimWindow): the store served work
+// this invocation ran out of time to claim, so it is not idle.
+func refuseSpentHookClaimBudget(candidateID string, stderr io.Writer) hookClaimResult {
+	fmt.Fprintf(stderr, "gc hook --claim: refusing to claim %s: the claim budget is spent at the claim window's end or the caller's deadline; it is left for the next claim\n", candidateID) //nolint:errcheck
 	return hookClaimResult{terminal: true, code: 1}
 }
 
@@ -1124,7 +1172,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// An assigned row bd ready served is promoted only if the
 		// gc.work_outcome=blocked veto does not withhold it. One that cannot be
 		// judged is not promoted either; the error decides the drain.
-		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, stderr); skip {
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, &budget, stderr); skip {
 			if vetoUnread == nil {
 				vetoUnread = err
 			}
@@ -1340,7 +1388,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// reason the seat check above is: a stale lease is never reverted on a
 		// bead this seat would then skip. One that cannot be judged is skipped
 		// too; the error decides the drain.
-		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, stderr); skip {
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, &budget, stderr); skip {
 			if vetoUnread == nil {
 				vetoUnread = err
 			}
@@ -1352,6 +1400,9 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 				return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 			}
 			if ctx.Err() != nil {
+				if budget.extended() {
+					return refuseSpentHookClaimBudget(candidate.ID, stderr)
+				}
 				break
 			}
 			reclaimed, previousOwner, err := ops.ReclaimStale(ctx, dir, opts.Env, candidate.ID)
@@ -1369,6 +1420,13 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
 		if ctx.Err() != nil {
+			// A budget the veto's reads extended is spent only at the claim's
+			// ceiling: the window's straddle fence or the caller's deadline.
+			// The candidate was judged claimable and is still unclaimed, so
+			// this is no idle store; refuse as the spent window does.
+			if budget.extended() {
+				return refuseSpentHookClaimBudget(candidate.ID, stderr)
+			}
 			// The shared claim budget is spent (an earlier slow-failing claim
 			// consumed it). Stop rather than attempting the remaining candidates
 			// with an already-expired context, which would only manufacture

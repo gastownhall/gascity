@@ -21,13 +21,20 @@ package main
 // unjudgeable), the store's remaining rows are judged together, in one more
 // read, so a claim costs at most two reads per store however many withheld
 // rows sit ahead of the one it takes. A verdict is read at most once per
-// invocation. A candidate whose veto cannot be read is not claimed, and only
-// it: the rest keep their verdicts. When the invocation then claims nothing,
-// it reports a failed store read and writes no drain, so the counted demand
-// the seat did not claim stays visible.
+// invocation, and a read that fails is retried as the work-query read is
+// (hookClaimQueryRetryAttempts), inside the claim window and the caller's
+// deadline. A candidate whose veto cannot be read is not claimed, and only it:
+// the rest keep their verdicts. When the invocation then claims nothing, it
+// reports a failed store read and writes no drain, so the counted demand the
+// seat did not claim stays visible.
+//
+// A veto read never spends the claim CAS's reserved budget: the time it takes
+// after the budget started is excused (hookClaimMutationBudget.excuse), up to
+// the claim's ceiling (claimCeiling).
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,18 +51,64 @@ import (
 // apart from the claim CAS's reserved budget (hookClaimMutationBudget), and it
 // leaves room for a loaded hosted store, where each of the two requests is a
 // whole-store read that can take seconds. A read is also cut where the claim
-// window ends (workOutcomeVetoContext).
+// window ends and at the caller's deadline (workOutcomeVetoContext).
 var hookClaimWorkOutcomeVetoTimeout = 60 * time.Second
 
-// workOutcomeVetoContext bounds one veto read by hookClaimWorkOutcomeVetoTimeout
-// and by what is left of the claim window: a read that ends past the window
-// serves a claim the window fence refuses anyway.
+// workOutcomeVetoContext bounds one veto read by hookClaimWorkOutcomeVetoTimeout,
+// by what is left of the claim window, and by the caller's deadline
+// (callerDeadline): a read that ends past either serves a claim that is
+// refused, or never delivered, anyway.
 func (ops *hookClaimOps) workOutcomeVetoContext() (context.Context, context.CancelFunc) {
 	budget := hookClaimWorkOutcomeVetoTimeout
 	if left := ops.claimWindowOrDefault() - ops.invocationAge(); left < budget {
 		budget = left
 	}
+	if deadline, ok := ops.callerDeadline(); ok {
+		if left := deadline.Sub(ops.nowOrWallClock()); left < budget {
+			budget = left
+		}
+	}
 	return context.WithTimeout(context.Background(), budget)
+}
+
+// hookClaimCallerDeadline is the default CallerDeadline seam: when the work
+// this claim does must be done for the caller to keep its output. That is the
+// deadline `gc hook run` handed the process (GC_HOOK_DEADLINE) less the margin
+// a hook keeps to exit (hookArchiveMargin), and ok is false without one. A
+// value that does not parse, or that had already passed when the process
+// started, is ignored, as childHookDeadline ignores it: it is stale, and
+// honoring it would refuse every veto read.
+func hookClaimCallerDeadline() (time.Time, bool) {
+	deadline, ok, err := inheritedHookDeadline()
+	if err != nil || !ok || !deadline.After(hookProcessStart) {
+		return time.Time{}, false
+	}
+	return deadline.Add(-hookArchiveMargin(deadline, hookProcessStart)), true
+}
+
+// callerDeadline is ops.CallerDeadline with its production default applied
+// inline, for the same reason nowOrWallClock exists.
+func (ops *hookClaimOps) callerDeadline() (time.Time, bool) {
+	if ops.CallerDeadline != nil {
+		return ops.CallerDeadline()
+	}
+	return hookClaimCallerDeadline()
+}
+
+// claimCeiling is the latest a claim CAS's budget may be extended to by the
+// time veto reads took (hookClaimMutationBudget): where the straddle fence
+// unwinds a claim that lands later (claimLandingWindowSpent), and no later
+// than the caller's deadline. ok is false for a caller that opened no claim
+// window and was handed no deadline.
+func (ops *hookClaimOps) claimCeiling() (time.Time, bool) {
+	var ceiling time.Time
+	if !ops.InvokedAt.IsZero() {
+		ceiling = ops.InvokedAt.Add(ops.claimWindowOrDefault() + hookClaimMutationTimeout)
+	}
+	if deadline, ok := ops.callerDeadline(); ok && (ceiling.IsZero() || deadline.Before(ceiling)) {
+		ceiling = deadline
+	}
+	return ceiling, !ceiling.IsZero()
 }
 
 // hookClaimWorkQueryNeedsWorkOutcomeVeto reports whether the rows workQuery
@@ -112,12 +165,21 @@ type hookWorkOutcomeVerdict struct {
 	reported bool
 }
 
+// retryable reports whether reading the verdict again can judge it: it is
+// unjudged, and not for a reason another read cannot change
+// (beads.ErrWorkOutcomeUnjudgeable).
+func (v *hookWorkOutcomeVerdict) retryable() bool {
+	return v.err != nil && !errors.Is(v.err, beads.ErrWorkOutcomeUnjudgeable)
+}
+
 // hookWorkOutcomeVerdicts holds one invocation's veto reads, so a candidate
 // both claim tiers reach, a work query served twice, or the rest of a store's
-// rows read together, is read once. Nil records nothing, which is how a tier
-// driven without applyDefaults reads.
+// rows read together, is read once, and the retries each store's reads have
+// spent. Nil records nothing, which is how a tier driven without applyDefaults
+// reads.
 type hookWorkOutcomeVerdicts struct {
-	byKey map[hookWorkOutcomeVerdictKey]*hookWorkOutcomeVerdict
+	byKey   map[hookWorkOutcomeVerdictKey]*hookWorkOutcomeVerdict
+	retries map[hookWorkOutcomeStore]int
 }
 
 func (v *hookWorkOutcomeVerdicts) lookup(key hookWorkOutcomeVerdictKey) (*hookWorkOutcomeVerdict, bool) {
@@ -138,27 +200,56 @@ func (v *hookWorkOutcomeVerdicts) record(key hookWorkOutcomeVerdictKey, verdict 
 	v.byKey[key] = verdict
 }
 
+// spendRetry takes one of store's retries, reporting whether one was left. An
+// invocation's reads of one store are retried hookClaimQueryRetryAttempts times
+// in all, as its work-query read is.
+func (v *hookWorkOutcomeVerdicts) spendRetry(store hookWorkOutcomeStore) bool {
+	if v == nil || v.retries[store] >= hookClaimQueryRetryAttempts {
+		return false
+	}
+	if v.retries == nil {
+		v.retries = make(map[hookWorkOutcomeStore]int)
+	}
+	v.retries[store]++
+	return true
+}
+
 // hookClaimWorkOutcomeVetoed reports whether a claim tier must pass over
 // candidate, one of the rows window the store at dir served: the
 // gc.work_outcome=blocked veto withholds it, or its veto could not be read (err
 // non-nil). It reads nothing unless opts.WorkOutcomeVeto is set, and nothing
 // once the claim window is spent, since the tier refuses the candidate right
-// after.
+// after. The time it spends reading is excused from budget, the tier's claim
+// budget, once that has started.
 //
 // Each tier calls it after its own eligibility filters and before its claim
 // section, in the order the tier tries candidates, so until a candidate is
-// passed over only the one about to be claimed is read. The first candidate
-// passed over, withheld or unjudgeable, then has the rest of window judged in
-// one read (hookClaimWorkOutcomeVerdictsRead): rows held behind it cost the
-// claim nothing more, and a row that read fails for is left unjudged alone.
-func hookClaimWorkOutcomeVetoed(candidate beads.Bead, window []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (bool, error) {
+// passed over only the one about to be claimed is read. A read that fails for
+// it is retried, after the work query's pacing, while the store has retries
+// left and the window and the caller's deadline leave room, together with the
+// window's other rows that failed to read. The first candidate passed over,
+// withheld or unjudgeable, then has the rest of window judged in one read
+// (hookClaimWorkOutcomeVerdictsRead): rows held behind it cost the claim
+// nothing more, and a row that read fails for is left unjudged alone.
+func hookClaimWorkOutcomeVetoed(candidate beads.Bead, window []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, budget *hookClaimMutationBudget, stderr io.Writer) (bool, error) {
 	if !opts.WorkOutcomeVeto || ops.claimWindowSpent() {
 		return false, nil
 	}
+	started := ops.nowOrWallClock()
+	defer func() { budget.excuse(ops.nowOrWallClock().Sub(started)) }()
 	store := hookWorkOutcomeStoreAt(dir, opts)
-	verdict, read := ops.workOutcomeVerdicts.lookup(hookWorkOutcomeVerdictKey{store, candidate.ID})
+	key := hookWorkOutcomeVerdictKey{store, candidate.ID}
+	verdict, read := ops.workOutcomeVerdicts.lookup(key)
 	if !read {
 		verdict = hookClaimWorkOutcomeVerdictsRead(store, []string{candidate.ID}, opts, ops)[candidate.ID]
+	}
+	for verdict.retryable() && hookClaimWorkOutcomeRetryAllowed(&ops) && ops.workOutcomeVerdicts.spendRetry(store) {
+		ops.sleepOrWallClock(hookClaimQueryRetryInterval)
+		if ops.claimWindowSpent() {
+			break
+		}
+		ids := append([]string{candidate.ID}, hookClaimRetryableWindow(store, candidate.ID, window, ops)...)
+		verdict = hookClaimWorkOutcomeVerdictsRead(store, ids, opts, ops)[candidate.ID]
 	}
 	if verdict.err == nil && verdict.blocker == "" {
 		return false, nil
@@ -175,6 +266,19 @@ func hookClaimWorkOutcomeVetoed(candidate beads.Bead, window []beads.Bead, opts 
 		}
 	}
 	return true, verdict.err
+}
+
+// hookClaimWorkOutcomeRetryAllowed reports whether a veto read that failed may
+// be retried now: the retry, after the work query's pacing, would start inside
+// the claim window and before the caller's deadline.
+func hookClaimWorkOutcomeRetryAllowed(ops *hookClaimOps) bool {
+	if ops.claimWindowSpentAfter(hookClaimQueryRetryInterval) {
+		return false
+	}
+	if deadline, ok := ops.callerDeadline(); ok && !ops.nowOrWallClock().Add(hookClaimQueryRetryInterval).Before(deadline) {
+		return false
+	}
+	return true
 }
 
 // hookClaimWorkOutcomeVerdictsRead judges ids, rows the store served, in one
@@ -195,6 +299,9 @@ func hookClaimWorkOutcomeVerdictsRead(store hookWorkOutcomeStore, ids []string, 
 		if err := read.Unjudged[id]; err != nil {
 			verdict = &hookWorkOutcomeVerdict{err: fmt.Errorf("judging %s against the gc.work_outcome=blocked veto: %w", id, err)}
 		}
+		if prior, ok := ops.workOutcomeVerdicts.lookup(hookWorkOutcomeVerdictKey{store, id}); ok {
+			verdict.reported = prior.reported
+		}
 		verdicts[id] = verdict
 		ops.workOutcomeVerdicts.record(hookWorkOutcomeVerdictKey{store, id}, verdict)
 	}
@@ -204,6 +311,18 @@ func hookClaimWorkOutcomeVerdictsRead(store hookWorkOutcomeStore, ids []string, 
 // hookClaimUnreadWindow returns the ids of window, in order and once each,
 // that have no verdict yet, leaving out current, the candidate just judged.
 func hookClaimUnreadWindow(store hookWorkOutcomeStore, current string, window []beads.Bead, ops hookClaimOps) []string {
+	return hookClaimWindowIDs(store, current, window, ops, func(_ *hookWorkOutcomeVerdict, judged bool) bool { return !judged })
+}
+
+// hookClaimRetryableWindow returns the ids of window, in order and once each,
+// whose read failed in a way another read may judge, leaving out current.
+func hookClaimRetryableWindow(store hookWorkOutcomeStore, current string, window []beads.Bead, ops hookClaimOps) []string {
+	return hookClaimWindowIDs(store, current, window, ops, func(verdict *hookWorkOutcomeVerdict, judged bool) bool {
+		return judged && verdict.retryable()
+	})
+}
+
+func hookClaimWindowIDs(store hookWorkOutcomeStore, current string, window []beads.Bead, ops hookClaimOps, keep func(*hookWorkOutcomeVerdict, bool) bool) []string {
 	seen := map[string]bool{current: true}
 	var ids []string
 	for _, row := range window {
@@ -212,7 +331,7 @@ func hookClaimUnreadWindow(store hookWorkOutcomeStore, current string, window []
 			continue
 		}
 		seen[id] = true
-		if _, judged := ops.workOutcomeVerdicts.lookup(hookWorkOutcomeVerdictKey{store, id}); !judged {
+		if verdict, judged := ops.workOutcomeVerdicts.lookup(hookWorkOutcomeVerdictKey{store, id}); keep(verdict, judged) {
 			ids = append(ids, id)
 		}
 	}
