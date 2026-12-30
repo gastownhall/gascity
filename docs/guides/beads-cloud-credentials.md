@@ -191,6 +191,78 @@ authenticate `bd` there:
 
 Gas City 1.6.0 does not test these session providers with a Beads Cloud store.
 
+## Rigs in a Beads Cloud city
+
+A rig keeps its beads in a store of its own. In a city whose work store is a
+Beads Cloud project, that store is another Beads Cloud project. Such a city
+takes only rigs on Beads Cloud projects: Gas City cannot create a project, and
+it refuses a rig with a local store. `gc rig add` refuses a directory that is
+not connected to a project, and writes nothing:
+
+```text
+gc rig add: this city's work store is the hosted project <city project id>, so a rig needs a hosted project of its own, and /home/you/src/app is not connected to one ...
+```
+
+The rig's project must meet three conditions, and `gc rig add` checks each
+before it writes anything:
+
+- **It is not the city's project.** Gas City keeps one store for the city and
+  one for each rig, and two of them on one project would each read every bead
+  in it.
+- **Its issue prefix differs from the city project's and every other rig's.**
+  Gas City routes a bead to its store by the prefix of its ID. `bd connect`
+  prints a project's prefix, and `bd` cannot change it. Projects created
+  before the Beads Cloud service update all share `bdp`, so at most one of a
+  city's projects can be such a project. Projects created after the update get
+  their own prefix. A rig whose project mints the city project's prefix is
+  refused with `mints bead IDs with prefix "<prefix>", the prefix the city's
+  own project mints`. One that mints another rig's prefix is refused because
+  that rig holds it.
+- **The city's key can read it.** The city and its rigs present the one
+  `[host:port]` section of your credentials file, so its API key must reach
+  both projects with the same scopes. On Beads Cloud, that means a project in
+  the same organization. A rig whose project the key cannot read is refused
+  with `cannot be read with this city's credentials`.
+
+To add a rig:
+
+1. Create a project for the rig in the Beads Cloud console, in the same
+   organization as the city's project.
+2. Connect the rig's directory to that project. Do not run `bd init` there.
+   Check that the issue prefix `bd connect` prints differs from the city
+   project's.
+
+   ```bash
+   cd ~/src/app
+   bd connect https://api.prerelease.gascity.com/beads/api/v0/projects/<rig project id> --expect-project-id <rig project id>
+   ```
+
+3. Register the connected directory as a rig. The rig takes its project's
+   issue prefix.
+
+   ```bash
+   gc rig add ~/src/app --adopt
+   ```
+
+The API's rig create cannot adopt a directory, so in a Beads Cloud city it
+refuses every rig and names these steps.
+
+An earlier Gas City could add a rig to a Beads Cloud city without a project of
+its own. Such a rig has no store, and `gc rig list` shows it as `Beads: not
+initialized`. None of its own pool sessions start, and work slung to it fails.
+The rest of the city carries on, and the controller logs the rig. Remove it
+promptly with `gc rig remove <rig>`, then add it again as above. While it stays
+registered, the controller reads its session view as partial on every tick, so
+city-wide housekeeping waits: retiring sessions no longer wanted, rolling back
+stale pending creates, draining and parking seats, and releasing orphaned
+work.
+
+A rig whose project exists but cannot be read still stops new pool sessions
+across the whole city, until the project can be read again. That happens, for
+example, when the key no longer reaches the project. `gc rig suspend <rig>`
+takes the rig out of those checks until `gc rig resume <rig>`. To take it out
+for good, use `gc rig remove <rig>`.
+
 ## How the token is shared
 
 Each process reuses a token until shortly before it expires; a 90-second token
