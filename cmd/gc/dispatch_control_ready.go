@@ -48,17 +48,6 @@ const controlReadyQueryMarkerPrefix = "BD_EXPORT_AUTO=false GC_CONTROL_TARGET="
 // controlReadyExcludeType mirrors the shell script's --exclude-type=epic.
 const controlReadyExcludeType = "epic"
 
-// controlReadyScanLimit bounds the rows one leg's ready read contributes to the
-// scan. It must be generous enough that per-candidate/per-route filtering in Go
-// (each capped at workflowServeScanLimit) is never starved by an earlier
-// truncation here -- unlike the shell script this replaces (which ran each
-// candidate/route's own independently-capped bd call), one leg's cap is shared
-// across every candidate and route, so it must hold a whole city's ready set
-// even during write bursts. It costs nothing to read past it, so err on the
-// generous side; controlReadyLegReady also logs if a leg ever comes back at this
-// limit, so silent truncation is at least observable.
-const controlReadyScanLimit = 5000
-
 // parsedControlReadyQuery holds the values workflowServeControlReadyQueryForBeads
 // bakes into its generated shell command as env-var prefix assignments.
 type parsedControlReadyQuery struct {
@@ -310,8 +299,10 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 // It reproduces the shell script's filters rather than approximating them: the
 // read spans both tiers (TierBoth), the tier the dispatcher's queue has always
 // been drawn from and the one that includes wisps; --exclude-type is applied in
-// Go because ReadyQuery carries no type selector; and the limit is taken after
-// that exclusion.
+// Go because ReadyQuery carries no type selector. The read is not cut short:
+// binding.Ready has already loaded every row, and a shared cap would drop the
+// newest ordinary work, including a new control step, once a store is busy.
+// workflowServeScanLimit still bounds each candidate and route after the pick.
 func controlReadyLegReady(dir string, binding beads.Store) ([]beads.Bead, error) {
 	ready, err := binding.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
 	if err != nil {
@@ -323,10 +314,6 @@ func controlReadyLegReady(dir string, binding beads.Store) ([]beads.Bead, error)
 			continue
 		}
 		result = append(result, bead)
-		if len(result) == controlReadyScanLimit {
-			log.Printf("control-ready scan: the ready leg for %s returned at least the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyScanLimit)
-			break
-		}
 	}
 	beads.SortBeadsReadyOrder(result)
 	return result, nil
