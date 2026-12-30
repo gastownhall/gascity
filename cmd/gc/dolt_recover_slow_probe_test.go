@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,9 +21,11 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
-// holdDoltTestPort binds a loopback port without listening on it: connections
-// are refused and no other process can take the port until the returned socket
-// is handed to launchSilentDoltListener.
+// holdDoltTestPort binds a loopback port without listening on it, so no other
+// process can take the port until the returned socket is handed to
+// launchSilentDoltListener. Do not dial it before then: Linux refuses the
+// connection, macOS drops it without an answer. A test that needs a refused
+// connection uses holdRefusingDoltTestPort.
 func holdDoltTestPort(t *testing.T) (int, *os.File) {
 	t.Helper()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
@@ -46,6 +49,69 @@ func holdDoltTestPort(t *testing.T) (int, *os.File) {
 	return inet.Port, socket
 }
 
+// listenOnHeldDoltTestPort makes a held port accept connections.
+func listenOnHeldDoltTestPort(t *testing.T, socket *os.File) {
+	t.Helper()
+	if err := syscall.Listen(int(socket.Fd()), 16); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+}
+
+// holdRefusingDoltTestPort returns a loopback port that refuses connections on
+// Linux and macOS and stays taken for the rest of the test: the port keeps one
+// established connection and no listener. On Linux no other process can bind it
+// meanwhile. macOS is only relied on to refuse a bind without SO_REUSEADDR.
+// The listener is a raw socket because an accepted connection of a net.Listen
+// listener inherits SO_REUSEADDR, which lets another such listener take the port.
+func holdRefusingDoltTestPort(t *testing.T) int {
+	t.Helper()
+	port, socket := holdDoltTestPort(t)
+	defer func() { _ = socket.Close() }()
+	listenOnHeldDoltTestPort(t, socket)
+	client, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	fd, _, err := syscall.Accept(int(socket.Fd()))
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	syscall.CloseOnExec(fd)
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	return port
+}
+
+func TestHoldRefusingDoltTestPortRefusesAndStaysTaken(t *testing.T) {
+	port := holdRefusingDoltTestPort(t)
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	for i := range 50 {
+		conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+		if err == nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("dial %d of %s = %v, want connection refused", i+1, address, err)
+		}
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	syscall.CloseOnExec(fd)
+	defer func() { _ = syscall.Close(fd) }()
+	if runtime.GOOS == "linux" {
+		// The stronger claim: a bind as net.Listen makes it is refused too.
+		if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+			t.Fatalf("set SO_REUSEADDR: %v", err)
+		}
+	}
+	err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}})
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("bind of %s = %v, want address in use", address, err)
+	}
+}
+
 type silentDoltListener struct {
 	pid    int
 	port   int
@@ -62,9 +128,7 @@ func launchSilentDoltListener(t *testing.T, configPath string, port int, socket 
 	if err := os.WriteFile(configPath, []byte("silent dolt listener config\n"), 0o644); err != nil {
 		t.Fatalf("write %s: %v", configPath, err)
 	}
-	if err := syscall.Listen(int(socket.Fd()), 16); err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	listenOnHeldDoltTestPort(t, socket)
 	cmd := launchFakeDoltSQLServer(t, configPath, fakeDoltSQLServerShape{
 		env:   []string{fakeDoltSilentListenerEnv + "=" + mode},
 		files: []*os.File{socket},
@@ -204,7 +268,7 @@ func TestRecoverManagedDoltStillRecoversOwnedServerThatRefusesConnections(t *tes
 		t.Fatalf("write config: %v", err)
 	}
 	server := launchFakeDoltSQLServer(t, layout.ConfigFile, fakeDoltSQLServerShape{})
-	port, _ := holdDoltTestPort(t)
+	port := holdRefusingDoltTestPort(t)
 	writeRecoveryRuntimeState(t, cityPath, server.Process.Pid, port)
 	var counts countedRecoveryOps
 
