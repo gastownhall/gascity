@@ -57,8 +57,8 @@ shutdown_timeout = "5s"
 # The builtin-pack-imports doctor check repairs missing entries.
 [imports.core]
 source = "https://github.com/gastownhall/gascity.git//internal/bootstrap/packs/core"
-version = "sha:f303a89de847d5f186ef31d6604f04bd0ac48af0"
+version = "sha:567d1e39c4f5382dca477449287c292298d3762c"
 
 [imports.bd]
 source = "https://github.com/gastownhall/gascity.git//examples/bd"
-version = "sha:f303a89de847d5f186ef31d6604f04bd0ac48af0"
+version = "sha:567d1e39c4f5382dca477449287c292298d3762c"
