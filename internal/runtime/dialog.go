@@ -1067,7 +1067,19 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 		if !strings.Contains(content, question) {
 			question = "trust this folder"
 		}
-		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
+		keys, ok := deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
+		if !ok && question == "trust this folder" && claudeTrustHeaderIsLive(content) {
+			// Claude Code 2.1.358 replaced the "Quick safety check" header
+			// with "Trust this folder?" and starts the cursor on "❯ No, exit",
+			// one row above "Yes, I trust this folder". Anchored at the
+			// option label, the scan can't see that cursor, so scan from the
+			// line below the header instead (the header itself reads as a
+			// trust row). codexTrustQuestionIsLast already turned this frame
+			// away from the Codex layout: the "Yes, I trust this folder" row
+			// follows the header.
+			return deriveTrustDialogKeys(belowClaudeTrustHeader(content), "Trust this folder?", claudeTrustDialogLayout)
+		}
+		return keys, ok
 	case strings.Contains(content, filesTrustQuestion):
 		return filesTrustQuestionKeys(content)
 	case strings.Contains(content, "Trust project folder?"):
@@ -1124,6 +1136,40 @@ func codexTrustQuestionIsLast(content string) bool {
 		}
 	}
 	return true
+}
+
+// claudeTrustHeaderIsLive reports whether Claude Code 2.1.358's
+// "Trust this folder?" header heads the live dialog: it precedes the last
+// "trust this folder" option row, and no other agent's trust question
+// follows it. A header left in scrollback above another agent's live dialog
+// must not widen the Claude scan over that dialog.
+func claudeTrustHeaderIsLive(content string) bool {
+	headerAt := strings.LastIndex(content, "Trust this folder?")
+	if headerAt < 0 || strings.LastIndex(content, "trust this folder") < headerAt {
+		return false
+	}
+	for _, question := range []string{
+		"Quick safety check",
+		"Do you trust the files in this folder?",
+		"Trust project folder?",
+		"Do you trust the contents of this directory?",
+	} {
+		if strings.LastIndex(content, question) > headerAt {
+			return false
+		}
+	}
+	return true
+}
+
+// belowClaudeTrustHeader returns content from the line after the last
+// "Trust this folder?" header to the end. The result no longer contains the
+// header, so deriveTrustDialogKeys anchored at the header scans all of it.
+func belowClaudeTrustHeader(content string) string {
+	window := trustDialogWindow(content, "Trust this folder?")
+	if nl := strings.IndexByte(window, '\n'); nl >= 0 {
+		return window[nl+1:]
+	}
+	return ""
 }
 
 // deriveTrustDialogKeys locates the cursor row and the trust row in a
