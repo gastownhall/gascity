@@ -1150,11 +1150,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`[daemon] session_reconciler` is now a known key.** A city that still sets
   the gc-enterprise spelling `"off"`, `"auto"` or `"require"` boots on the
   legacy reconciler with a deprecation warning, including under strict mode;
-  remove the key. `"v2"` runs the v2 reconciler or refuses to start over a
-  feature v2 lacks, and an unset key runs v2 where the city can run it (see
-  the default change above). An unknown value refuses controller start.
-  Remove the key before rolling back to an older gc, which rejects it under
-  strict mode.
+  set `session_reconciler = "legacy"` instead. `"v2"` runs the v2 reconciler
+  or refuses to start over a feature v2 lacks, and an unset key runs v2 where
+  the city can run it (see the default change above). An unknown value
+  refuses controller start. Remove the key before rolling back to an older
+  gc, which rejects it under strict mode.
 
 - **`[beads] native_transport = "off"` and `GC_BEADS_FORCE_FALLBACK=1` refuse
   a `[storage]` binding served by `beads-workspace`.** That provider opens the
@@ -3109,11 +3109,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the upgrade because their launch command changes (#7671).
 
 - **A queued nudge starved by a session that never goes quiet is delivered
-  after two minutes, except into a running Codex turn.** The legacy poller's
-  bypass for such a starved nudge could type it into a running Codex turn on
-  the default config, which aborts the turn. A provider that declares
-  `hold_mid_turn`, as Codex does, now waits for the turn to end, and the
-  nudge goes out once the session reads quiet; set
+  after two minutes, except to Codex, which waits for the session to go
+  quiet.** The legacy poller's bypass for such a starved nudge could type it
+  into a running Codex turn on the default config, which aborts the turn. A
+  provider that declares `hold_mid_turn`, as Codex does, no longer takes that
+  bypass on its pane's look: the nudge goes out once the session reads quiet,
+  or, under `[session] program_status = "on"`, once the program's own record
+  shows no working turn. Set
   `[providers.codex.program_status] hold_mid_turn = false` for the two-minute
   delivery there too (#10380).
 
