@@ -42,11 +42,11 @@ compromised eMudhra CA intermediates.
 install method, install the latest
 [Beads release](https://github.com/gastownhall/beads/releases).
 
-A new city's `gc bd` runs bd 1.4.0 to 1.4.2, 1.5.0 or 1.5.1, or a later 1.4 or
-1.5 release that keeps every command and flag `gc bd` forwards unchanged. Put
-the real `bd` binary on `PATH`, not a mise or asdf shim or a wrapper script.
-With a bd whose commands gc cannot check, `gc init` creates the city
-single-store and prints how to split it after you upgrade bd. `gc init --from` does the same with an
+A new city's `gc bd` runs only a bd whose command tree gc pins: bd 1.3.2,
+1.3.3, 1.3.4, 1.4.0, 1.4.1, 1.4.2 or 1.5.0-rc.3, or the pinned Enterprise 1.3.0 build. Put the real `bd` binary
+on `PATH`, not a mise or asdf shim or a wrapper script. With bd 1.3.0 or 1.3.1,
+or a bd gc cannot check, `gc init` creates the city single-store and prints how
+to split it after you upgrade bd. `gc init --from` does the same with an
 example that carries the split in its `city.toml`, and refuses one that
 declares part of it in an include fragment, as `examples/storage` does; see
 [`gc init` Created a Single-Store City](/getting-started/troubleshooting#gc-init-created-a-single-store-city).
