@@ -973,7 +973,7 @@ func (p *Provider) nudgeNow(ctx context.Context, name string, content []runtime.
 		if errors.Is(err, runtime.ErrPendingInteraction) {
 			return err
 		}
-		return fmt.Errorf("checking %q for a pending permission prompt before sending text: %w", name, err)
+		return fmt.Errorf("%w: checking %q for a pending permission prompt before sending text: %w", runtime.ErrNudgeNotSent, name, err)
 	}
 
 	if used, err := p.tm.sendHiddenAttachedText(ctx, name, message); used {

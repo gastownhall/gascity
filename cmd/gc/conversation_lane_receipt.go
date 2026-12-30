@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/opjournal"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
 )
@@ -44,10 +45,35 @@ func (e *conversationLaneExec) deliverConfirmed(ctx context.Context, d opjournal
 	at := e.deps.clk.Now()
 	dv, result, typed := e.sendTyped(ctx, d, retype, at)
 	if !typed {
+		if receipts := blockedRetype(d, result, at); receipts != nil {
+			return laneTyped(d, at, receipts)
+		}
 		return result
 	}
 	dv.Receipts = e.afterTyping(ctx, d, at)
 	return dv
+}
+
+// blockedRetype settles a retype the runtime refused before any key, as it
+// does one with no input box on screen: each op typed before is held, or fails
+// once it has waited its cutoff (opjournal.BlockedReceipt). It is nil when that
+// fails none, and the refusal then stands as the delivery's result.
+func blockedRetype(d opjournal.Delivery, result opjournal.DeliveryResult, now time.Time) map[string]opjournal.Receipt {
+	refused, ok := result.(opjournal.NotDelivered)
+	if !ok || !errors.Is(refused.Cause, runtime.ErrNudgeNotSent) {
+		return nil
+	}
+	receipts, failed := map[string]opjournal.Receipt{}, false
+	for _, op := range d.Ops {
+		if prior, typed := d.Typed[op.ID]; typed {
+			receipts[op.ID] = opjournal.BlockedReceipt(prior, now)
+			failed = failed || receipts[op.ID].State == opjournal.ReceiptFailed
+		}
+	}
+	if !failed {
+		return nil
+	}
+	return receipts
 }
 
 // deliverUnsourced is Deliver to a pane whose session has no source of
@@ -115,7 +141,7 @@ func (e *conversationLaneExec) lookBeforeRetype(ctx context.Context, fence opjou
 		// The current conversation is not the one typed into.
 		return unavailable, false
 	case ctx.Err() != nil:
-		return opjournal.HeldReceipt(prior, time.Time{}, now), false
+		return opjournal.HeldReceipt(time.Time{}, now), false
 	case err != nil || laneInputVerdict(scan) == worker.InputUnknown:
 		return unavailable, false
 	case laneInputVerdict(scan) == worker.InputFound:
@@ -125,7 +151,7 @@ func (e *conversationLaneExec) lookBeforeRetype(ctx context.Context, fence opjou
 		// The text would now go into another conversation: whether that one
 		// is settled, and has a call open, is read from it.
 		if scan, err = e.typedInput(ctx, "", prior.Since, op); err != nil {
-			return opjournal.HeldReceipt(prior, time.Time{}, now), false
+			return opjournal.HeldReceipt(time.Time{}, now), false
 		}
 		if laneInputVerdict(scan) == worker.InputFound {
 			return laneRecorded(scan), false

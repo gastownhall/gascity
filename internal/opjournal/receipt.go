@@ -18,7 +18,8 @@ const (
 	// newest record, a missing record is believed.
 	RetypeSettle = 30 * time.Second
 	// UnconfirmedAfter is how long after the last typing an op that is still
-	// not recorded, and not typed again, closes failed{delivery_unconfirmed}.
+	// not recorded, and whose retype a tool call or the input box still
+	// blocks, closes failed{delivery_unconfirmed}.
 	UnconfirmedAfter = 10 * time.Minute
 	// receiptHoldBackoff gates a held op before the next look.
 	receiptHoldBackoff = 15 * time.Second
@@ -122,16 +123,24 @@ type RetypeLook struct {
 	BoxReader bool
 }
 
-// HeldReceipt holds an op typed before for a later look, until it has waited
-// UnconfirmedAfter since its last typing, when it fails as unconfirmed.
-func HeldReceipt(prior Typing, until, now time.Time) Receipt {
-	if now.Sub(prior.At) >= UnconfirmedAfter {
-		return Receipt{State: ReceiptFailed, Reason: ReasonDeliveryUnconfirmed}
-	}
+// HeldReceipt holds an op typed before for a look at until, or after a short
+// backoff when until is zero. It sets no bound of its own: the op's start_by
+// does.
+func HeldReceipt(until, now time.Time) Receipt {
 	if until.IsZero() {
 		until = now.Add(receiptHoldBackoff)
 	}
 	return Receipt{State: ReceiptHeld, RetryAt: until}
+}
+
+// BlockedReceipt holds an op typed before whose retype a tool call or the
+// input box blocks, until it has waited UnconfirmedAfter since its last
+// typing, when it fails as unconfirmed.
+func BlockedReceipt(prior Typing, now time.Time) Receipt {
+	if now.Sub(prior.At) >= UnconfirmedAfter {
+		return Receipt{State: ReceiptFailed, Reason: ReasonDeliveryUnconfirmed}
+	}
+	return HeldReceipt(time.Time{}, now)
 }
 
 // JudgeAbsent settles op, typed before, whose text the transcript, read, does
@@ -147,15 +156,15 @@ func JudgeAbsent(op Op, prior Typing, look RetypeLook, now time.Time) (r Receipt
 	settled = settled.Add(RetypeSettle)
 	switch {
 	case now.Before(settled):
-		return HeldReceipt(prior, settled, now), false
+		return HeldReceipt(settled, now), false
 	case prior.Unobserved || op.Policy.Guarantee == GuaranteeAtMostOnce:
 		return failed(ReasonDeliveryUnconfirmed)
 	case prior.Count >= MaxTypings:
 		return failed(ReasonDeliveryLost)
-	case !look.BoxReader || now.Sub(prior.At) >= UnconfirmedAfter:
+	case !look.BoxReader:
 		return failed(ReasonDeliveryUnconfirmed)
 	case look.ToolCallOpen:
-		return HeldReceipt(prior, time.Time{}, now), false
+		return BlockedReceipt(prior, now), false
 	}
 	return Receipt{}, true
 }

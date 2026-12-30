@@ -981,10 +981,11 @@ func laneWaitStarted(ops []opjournal.Op, at time.Time) time.Time {
 // MessageAt, the stamp the runtime stored. A submit
 // the runtime could not confirm may have delivered, so it is Unknown; a
 // nudge refused on a pending interaction, whichever runtime refused it, one
-// the runtime reports never sent, or one it deferred because the session was
-// running a turn its submit would interrupt (runtime.ErrSessionBusy, nothing
-// left typed), is a transient miss, which counts no failure. Any other error
-// may have come after input reached the session, so it is Unknown too: a
+// the runtime reports never sent, one refused over its fence before any key,
+// one to a session that is not there, or one it deferred because the session
+// was running a turn its submit would interrupt (runtime.ErrSessionBusy,
+// nothing left typed), is a transient miss, which counts no failure. Any other
+// error may have come after input reached the session, so it is Unknown too: a
 // retake under a fresh key would deliver it twice.
 func laneDeliveryResult(res worker.NudgeResult, err error, at time.Time, unfencedReq, steer bool) opjournal.DeliveryResult {
 	via := laneViaLive
@@ -1023,7 +1024,10 @@ func laneDeliveryResult(res worker.NudgeResult, err error, at time.Time, unfence
 	case errors.As(err, &miss):
 		return opjournal.NotDelivered{Transient: true, Cause: err}
 	case errors.Is(err, runtime.ErrPendingInteraction), errors.Is(err, runtime.ErrNudgeRefusedPendingInteraction),
-		errors.Is(err, runtime.ErrRuntimeUnavailable), errors.Is(err, runtime.ErrNudgeNotSent):
+		errors.Is(err, runtime.ErrRuntimeUnavailable), errors.Is(err, runtime.ErrNudgeNotSent),
+		errors.Is(err, runtime.ErrInputNotSent), errors.Is(err, runtime.ErrInputFenceUnsupported),
+		errors.Is(err, runtime.ErrInvalidInputFence), errors.Is(err, runtime.ErrSessionNotFound),
+		errors.Is(err, session.ErrSessionNotFound):
 		return opjournal.NotDelivered{Transient: true, Cause: err}
 	default:
 		return opjournal.Unknown{Cause: err}

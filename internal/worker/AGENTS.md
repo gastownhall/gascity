@@ -208,6 +208,11 @@ transcript recording it as user input, not on the keys having been sent
   at most `opjournal.MaxTypings` times in all, and only as a fenced nudge
   marked `NudgeRequest.Retype`. A runtime that cannot see the provider's input
   box refuses that nudge with `runtime.ErrNudgeNotSent`.
+- `opjournal.UnconfirmedAfter` bounds only a retype that is blocked, by an
+  open tool call or a runtime that refuses it. A look that comes late for any
+  other reason still retypes; `start_by` bounds the other holds.
+- A send the runtime reports as never made is not a typing. The lane maps it
+  to `NotDelivered`, never `Unknown` (`laneDeliveryResult`).
 
 ## Codex activity
 
