@@ -1926,6 +1926,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store, and the cross-store check judges a ready row by the edges the
   store's own ready read already fetched, so it sends no extra request.
 
+- **`gc hook --claim` no longer claims work whose blocker closed with
+  `gc.work_outcome=blocked` when its work query reads through bd**, as the
+  default query on a single-store city does: it judges each candidate just
+  before claiming it, and a candidate it cannot judge is not claimed. Where
+  withheld beads fill the default query's windows, the claim reads the store
+  again past them, in at most three bounded reads, so the work the controller
+  counts behind them is claimed. A custom `work_query` is not read again, so
+  the controller can still count work behind withheld beads that such a query
+  never serves. Scope: the veto applies to gc hook claims and gc dispatch;
+  explicit sling and raw bd claims are operator-directed and not vetoed.
+
+- **gc's ready read applies the `gc.work_outcome=blocked` check from its first
+  read of a bd store.** It skipped the check until a listed row carried a
+  `blocks` edge, so on a store whose blocking edges were all `waits-for` or
+  `conditional-blocks`, `gc ready` served, and the controller counted, a
+  dependent whose blocker closed blocked. Each candidate is now judged with the
+  dependencies its own row carries where bd serves the store from its own Dolt
+  engine, and with a dependency read elsewhere, by the same rule `gc hook
+  --claim` applies. A candidate whose check cannot be read is withheld on its
+  own, and the read returns the rest as a partial result.
+
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
   (the default for a new city) and scopes bd owns in direct mode. A proxy

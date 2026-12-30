@@ -249,6 +249,7 @@ go_test(
         "workquery_recovery_test.go",
         "workquery_single_session_routed_test.go",
         "workquery_whitespace_identity_test.go",
+        "workquery_withheld_continuation_test.go",
     ],
     data = glob(
         ["**"],

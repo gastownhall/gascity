@@ -792,6 +792,11 @@ func TestHookClaimStraddleLeavesSessionClaimUntouched(t *testing.T) {
 
 // invocationWindowClaimCity writes a one-worker city offering work-1, an active
 // session bead for the fence, and a fake bd that records its claimant at ownerPath.
+//
+// The fake bd logs every command it runs to ownerPath+".log". It answers a
+// `bd dep list` with the contents of ownerPath+".deps", and a `bd show` of any
+// other id with the contents of ownerPath+"."+id, when those files exist; a test
+// writes them to give work-1 dependencies to read.
 func invocationWindowClaimCity(t *testing.T) (cityDir, ownerPath string) {
 	t.Helper()
 	clearGCEnv(t)
@@ -815,8 +820,17 @@ work_query = "printf '[{\"id\":\"work-1\",\"status\":\"open\",\"metadata\":{\"gc
 	fakeBin := t.TempDir()
 	ownerPath = filepath.Join(t.TempDir(), "owner")
 	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$CLAIM_OWNER.log"
 case "$1" in
+dep)
+  if [ -s "$CLAIM_OWNER.deps" ]; then cat "$CLAIM_OWNER.deps"; else printf '[]'; fi
+  exit 0 ;;
 show)
+  for last; do :; done
+  if [ "$last" != "work-1" ] && [ -s "$CLAIM_OWNER.$last" ]; then
+    cat "$CLAIM_OWNER.$last"
+    exit 0
+  fi
   if [ -s "$CLAIM_OWNER" ]; then
     printf '[{"id":"work-1","status":"in_progress","assignee":"%s"}]' "$(cat "$CLAIM_OWNER")"
   else
