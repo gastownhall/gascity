@@ -44,11 +44,20 @@ running=$(json_field ".server.running")
 pid=$(json_field ".server.pid")
 port=$(json_field ".server.port")
 latency=$(json_field ".server.latency_ms")
+# port_holder_pid is set when the managed runtime state is stale and some
+# other process listens on the port it recorded: name it, so the order's
+# failure message points at the squatter.
+port_holder_pid=$(json_field ".server.port_holder_pid")
+holder_note=""
+case "$port_holder_pid" in
+  ''|0|*[!0-9]*) ;;
+  *) holder_note=" port_holder_pid=$port_holder_pid" ;;
+esac
 
 case "$reachable" in
   true) exit 0 ;;
   false)
-    echo "Dolt server unreachable: running=${running:-unknown} pid=${pid:-0} port=${port:-unknown} latency_ms=${latency:-0}" >&2
+    echo "Dolt server unreachable: running=${running:-unknown} pid=${pid:-0} port=${port:-unknown} latency_ms=${latency:-0}${holder_note}" >&2
     exit 1
     ;;
   *)

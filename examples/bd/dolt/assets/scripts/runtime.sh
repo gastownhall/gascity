@@ -404,6 +404,39 @@ managed_runtime_server_pid() (
   managed_runtime_listener_pid "$port" $candidates
 )
 
+# managed_runtime_recorded_state prints "PORT RUNNING" for the managed
+# runtime state that last recorded a port for DOLT_DATA_DIR, whether or not
+# the server it names is still alive: a hint for reporting a dead or stopped
+# server, never an endpoint to connect to. RUNNING is true when that state
+# still claims a running server and false when it records a stop. It reads
+# the state files port resolution consults, in its order (DOLT_STATE_FILE,
+# then DOLT_PROVIDER_STATE_FILE unless GC_DOLT_STATE_FILE pins the state
+# file), ignores their pid field, and prints nothing for a missing or
+# corrupt file, a foreign data_dir or a port outside 1-65535. It never
+# writes state.
+managed_runtime_recorded_state() (
+  set -- "$DOLT_STATE_FILE"
+  if [ -z "${GC_DOLT_STATE_FILE:-}" ]; then
+    set -- "$@" "$DOLT_PROVIDER_STATE_FILE"
+  fi
+
+  for state_file in "$@"; do
+    [ -f "$state_file" ] || continue
+    port=$(read_runtime_state_number "$state_file" port)
+    case "$port" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+    data_dir=$(read_runtime_state_string "$state_file" data_dir)
+    [ -n "$data_dir" ] || continue
+    same_path "$data_dir" "$DOLT_DATA_DIR" || continue
+    running=$(read_runtime_state_flag "$state_file" running)
+    [ "$running" = "true" ] || running=false
+    printf '%s %s\n' "$port" "$running"
+    return 0
+  done
+)
+
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/port_resolve.sh"
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/proxied_scope.sh"
 
@@ -432,7 +465,37 @@ else
   # Resolve GC_DOLT_PORT. The shared helper prefers validated live managed
   # runtime state over stale inherited env, then falls back to GC_DOLT_PORT as
   # an operator seed, and exits 78 if neither yields a port.
-  GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  #
+  # A command that handles a dead or stopped managed server itself (a state
+  # file that still says running:true for a server that has died, or one
+  # that records a stop) sets GC_DOLT_STALE_STATE_HANDLED=1 before sourcing
+  # this file. For a local server it then gets no exit when no live managed
+  # port resolves: GC_DOLT_PORT keeps the operator seed (empty when none),
+  # GC_DOLT_RECORDED_PORT names the port the managed state last recorded
+  # (empty when none), and GC_DOLT_RECORDED_RUNNING says whether that state
+  # still claims a running server (true: it is stale) or records a stop
+  # (false). Both stay empty/false when a live managed port resolves. start
+  # hands the state to the gc-beads-bd start op. health reports the outage,
+  # and treats a seed that only repeats the recorded port as an inherited
+  # copy of the dead server's endpoint, which a foreign server squatting on
+  # the port would answer (gascity#2930). On a remote GC_DOLT_HOST a missing
+  # port is a configuration error, so the exit and its explanation stay.
+  GC_DOLT_RECORDED_PORT=""
+  GC_DOLT_RECORDED_RUNNING=false
+  if [ "${GC_DOLT_STALE_STATE_HANDLED:-0}" = "1" ] && is_local_dolt_host "${GC_DOLT_HOST:-}"; then
+    _stale_live_port=$(GC_DOLT_PORT=""; resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH" 2>/dev/null) || _stale_live_port=""
+    if [ -n "$_stale_live_port" ]; then
+      GC_DOLT_PORT=$_stale_live_port
+    else
+      GC_DOLT_PORT=${GC_DOLT_PORT:-}
+      _stale_recorded=$(managed_runtime_recorded_state)
+      GC_DOLT_RECORDED_PORT=${_stale_recorded% *}
+      [ "${_stale_recorded#* }" != "true" ] || GC_DOLT_RECORDED_RUNNING=true
+    fi
+    unset _stale_live_port _stale_recorded
+  else
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  fi
 fi
 
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/_bounded.sh"
