@@ -104,14 +104,14 @@ func TestInventoriesAreWellFormed(t *testing.T) {
 			}
 		}
 	}
-	if InventoryByName("bd-1.3.2") == nil || InventoryByName("bd-1.3.4") == nil || InventoryByName("bd-1.4.0") == nil || InventoryByName("bd-1.4.2") == nil || InventoryByName("bd-1.5.0") == nil || InventoryByName("bd-1.3.0-enterprise-77612097cec0") == nil || InventoryByName("nope") != nil {
+	if InventoryByName("bd-1.3.2") == nil || InventoryByName("bd-1.3.4") == nil || InventoryByName("bd-1.4.0") == nil || InventoryByName("bd-1.4.2") == nil || InventoryByName("bd-1.5.1") == nil || InventoryByName("bd-1.3.0-enterprise-77612097cec0") == nil || InventoryByName("nope") != nil {
 		t.Error("InventoryByName does not find the pinned inventories by id")
 	}
 	// bd 1.5.0's HTTP credential verbs, which gc bd must decide on a split
 	// city (cmd/gc bdSplitRefusals).
 	for _, path := range []string{"auth", "auth status", "auth token", "auth login", "auth logout"} {
-		if InventoryByName("bd-1.5.0").Command(path) == nil {
-			t.Errorf("the bd-1.5.0 inventory has no %q", path)
+		if InventoryByName("bd-1.5.1").Command(path) == nil {
+			t.Errorf("the bd-1.5.1 inventory has no %q", path)
 		}
 	}
 }

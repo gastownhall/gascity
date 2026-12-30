@@ -163,7 +163,7 @@ func TestGcBdSplitLooksUpTheCommandAfterALeadingHelpFlagAsBdDoes(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"bd-1.5.0 asbuilt", "bd-1.5.0 mail", "bd-1.5.0 stdlib", "bd-1.4.2 mail", "bd-1.4.0 mail"} {
+	for _, want := range []string{"bd-1.5.1 asbuilt", "bd-1.5.1 mail", "bd-1.5.1 stdlib", "bd-1.4.2 mail", "bd-1.4.0 mail"} {
 		if !seen[want] {
 			t.Errorf("no case for %s", want)
 		}
@@ -173,7 +173,7 @@ func TestGcBdSplitLooksUpTheCommandAfterALeadingHelpFlagAsBdDoes(t *testing.T) {
 // TestGcBdSplitForwardsTheHelpBdPrintsForALeadingHelpFlag: the help a
 // leading -h or --help asks for is forwarded once, argv unchanged.
 func TestGcBdSplitForwardsTheHelpBdPrintsForALeadingHelpFlag(t *testing.T) {
-	for _, name := range []string{"bd-1.4.2", "bd-1.5.0"} {
+	for _, name := range []string{"bd-1.4.2", "bd-1.5.1"} {
 		for _, argv := range [][]string{
 			{"-h", "show", "close", "gc-1"},
 			{"--help", "show", "close", "gc-1"},
@@ -205,7 +205,7 @@ func TestGcBdSplitForwardsTheHelpBdPrintsForALeadingHelpFlag(t *testing.T) {
 // is forwarded with command names (and a bare -h or --help) only; any other
 // flag on it is refused before bd runs.
 func TestGcBdSplitHelpTakesCommandNamesOnly(t *testing.T) {
-	inv := bdflags.InventoryByName("bd-1.5.0")
+	inv := bdflags.InventoryByName("bd-1.5.1")
 	var helpFlags []string
 	value := map[string]string{}
 	for _, f := range inv.Command("help").Local {

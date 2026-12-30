@@ -39,7 +39,7 @@ func TestResolveMatchesBdLookupForALeadingHelpFlag(t *testing.T) {
 		"dep -h list x":      {"dep", true, false},
 		"dep --help list x":  {"dep", true, false},
 	}
-	for _, name := range []string{"bd-1.4.0", "bd-1.4.2", "bd-1.5.0"} {
+	for _, name := range []string{"bd-1.4.0", "bd-1.4.2", "bd-1.5.1"} {
 		inv := InventoryByName(name)
 		local := map[string]want{}
 		for argv, w := range cases {
@@ -64,7 +64,7 @@ func TestResolveMatchesBdLookupForALeadingHelpFlag(t *testing.T) {
 			}
 		}
 	}
-	if _, err := InventoryByName("bd-1.5.0").Resolve([]string{"-h=x", "show"}); err == nil {
+	if _, err := InventoryByName("bd-1.5.1").Resolve([]string{"-h=x", "show"}); err == nil {
 		t.Errorf("Resolve(-h=x show) accepted; bd rejects a non-bool help value")
 	}
 }

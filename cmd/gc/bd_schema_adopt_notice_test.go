@@ -81,7 +81,7 @@ func bdAdoptJSONForTest(t *testing.T, g *beadslib.RemoteMigrateGateError) string
 	return string(js) + "\n"
 }
 
-// bdAdoptGatesForTest are the linked library's (beads 1.5.0-rc.3) adopt
+// bdAdoptGatesForTest are the linked library's (beads 1.5.1) adopt
 // stops: the plain adopt, the lossless adopt that this bd's pull takes, and
 // the lossless adopt that needs the older release's pull, each direct and
 // proxied, with remote sync on and off (dolt.local-only).
