@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/citypresence"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/configedit"
 	"github.com/gastownhall/gascity/internal/events"
@@ -467,4 +469,93 @@ func TestRigAddHostedCityRefusalRemediesFitTheCase(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--adopt` to register it") || strings.Contains(err.Error(), "remove") {
 		t.Errorf("connected rig without --adopt: refusal = %v, want the --adopt remedy", err)
 	}
+}
+
+// A rig directory whose own store is local (dolt or embedded metadata) is
+// refused even when it also carries a valid sidecar for another project: the
+// city takes only rigs whose metadata selects a hosted project.
+func TestRigAddHostedCityRefusalRefusesALocalStoreWithAStraySidecar(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	for name, metadata := range map[string]string{
+		"dolt":     `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hw"}`,
+		"embedded": `{"database":"dolt","backend":"dolt","dolt_mode":"embedded"}`,
+	} {
+		rig := writeConnectedRigDir(t, hostedRigTargetJSON)
+		writeHostedGuardFile(t, filepath.Join(rig, ".beads", "metadata.json"), metadata)
+		err := rigAddHostedCityRefusal(city, nil, rig, true)
+		if err == nil || !strings.Contains(err.Error(), "is not connected to one") || !strings.Contains(err.Error(), "takes only rigs on hosted projects") {
+			t.Errorf("%s store with a stray sidecar: rigAddHostedCityRefusal = %v, want the not-connected refusal", name, err)
+		}
+	}
+}
+
+// F1 through the real seam: the rig's store is opened with the presence
+// check's opener, and a store that will not open refuses the adopt.
+func TestRigAddHostedCityRefusalRefusesWhenTheRigStoreWillNotOpen(t *testing.T) {
+	city := writeHostedCityForRigAdd(t)
+	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
+	prev := openPresenceCheckStore
+	opened := ""
+	openPresenceCheckStore = func(string, *config.City) presenceCheckOpener {
+		return func(root string) (citypresence.Lister, func(), error) {
+			opened = root
+			return nil, func() {}, errors.New("401 Unauthorized: token not valid for project prj_rig")
+		}
+	}
+	t.Cleanup(func() { openPresenceCheckStore = prev })
+	err := rigAddHostedCityRefusal(city, nil, rig, true)
+	if err == nil || !strings.Contains(err.Error(), "opening its bead store: 401 Unauthorized") || !strings.Contains(err.Error(), "cannot be read with this city's credentials") {
+		t.Fatalf("rig store that will not open: rigAddHostedCityRefusal = %v, want the unreadable-store refusal", err)
+	}
+	if !samePath(opened, rig) {
+		t.Fatalf("opened %q, want the rig's own scope %q", opened, rig)
+	}
+	// And a store that opens but cannot be read.
+	openPresenceCheckStore = func(string, *config.City) presenceCheckOpener {
+		return func(string) (citypresence.Lister, func(), error) {
+			return &toggleListFailStore{Store: beads.NewMemStore(), fail: true}, func() {}, nil
+		}
+	}
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err == nil || !strings.Contains(err.Error(), "reading its bead store") {
+		t.Fatalf("rig store that opens but cannot be read: rigAddHostedCityRefusal = %v, want the unreadable-store refusal", err)
+	}
+	// A store that opens and reads passes.
+	openPresenceCheckStore = func(string, *config.City) presenceCheckOpener {
+		return func(string) (citypresence.Lister, func(), error) { return beads.NewMemStore(), func() {}, nil }
+	}
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err != nil {
+		t.Fatalf("readable rig store: rigAddHostedCityRefusal = %v, want nil", err)
+	}
+}
+
+// F2 end to end: the rig's config.yaml records no prefix, and its store would
+// report the city project's prefix. The adopt is refused at the guard, before
+// the store's prefix is read or anything is written.
+func TestDoRigAddHostedCityRefusesAnUnrecordedPrefixBeforeAdopting(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
+	if err := os.Remove(filepath.Join(rig, ".beads", "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	prev := rigAdoptStorePrefix
+	rigAdoptStorePrefix = func(string, string) (string, error) { reads++; return "bdp", nil }
+	t.Cleanup(func() { rigAdoptStorePrefix = prev })
+	cityBefore, rigBefore := snapshotHostedGuardTree(t, city), snapshotHostedGuardTree(t, rig)
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, city, rig, nil, "", "", "", false, true, &stdout, &stderr, withAllowEphemeralPath(true))
+	if code == 0 {
+		t.Fatalf("gc rig add --adopt of a rig whose store mints the city's prefix succeeded; stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "records no issue prefix") {
+		t.Errorf("refusal is not the unknown-prefix one:\n%s", stderr.String())
+	}
+	if reads != 0 {
+		t.Errorf("the store's prefix was read %d time(s) before the refusal", reads)
+	}
+	requireHostedGuardTreeUnchanged(t, "city", cityBefore, snapshotHostedGuardTree(t, city))
+	requireHostedGuardTreeUnchanged(t, "rig", rigBefore, snapshotHostedGuardTree(t, rig))
 }

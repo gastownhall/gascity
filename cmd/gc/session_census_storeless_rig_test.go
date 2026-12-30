@@ -55,8 +55,23 @@ func agentPlan(cfg *config.City, idx int, id string) createPlan {
 // city's and the healthy rig's creates land, and the broken rig's own create
 // is refused as a fence read.
 func TestCreateEffect_StorelessRigLegHoldsOnlyItsOwnTemplates(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		t.Run(name, func(t *testing.T) { testCreateEffectStorelessRigLegHoldsOnlyItsOwnTemplates(t, cityPath) })
+	}
+}
+
+// storelessRigCityPaths are the city directories the isolation is pinned on:
+// one with no store of its own, and one `bd connect`ed to a hosted project,
+// the case a store-less rig comes from.
+func storelessRigCityPaths(t *testing.T) map[string]string {
+	t.Helper()
+	hosted, _ := writeConnectedLibraryHTTPCity(t, "")
+	return map[string]string{"bare city": t.TempDir(), "hosted city": hosted}
+}
+
+func testCreateEffectStorelessRigLegHoldsOnlyItsOwnTemplates(t *testing.T, cityPath string) {
 	cfg := storelessRigCity(t, "")
-	h := newCreateHarness(t, nil)
+	h := newCreateHarness(t, func(host *createEffectHost) { host.cityPath = cityPath })
 	for _, id := range []string{"city", "healthy", "broken"} {
 		h.reserve(t, id)
 	}
@@ -103,7 +118,7 @@ func TestCreateEffect_UnreadableRigWithAStoreStillRefusesEveryCreate(t *testing.
 // The verdict honors the resolver's per-leg policy: only a PolicyPartialDegrade
 // rig leg can be excused, never a PolicyFatal one (the sessions binding or the
 // city work store), and never a leg that is not a rig's.
-func TestStorelessRigCensusGapsHonourTheLegPolicy(t *testing.T) {
+func TestStorelessRigCensusGapsHonorTheLegPolicy(t *testing.T) {
 	cfg := storelessRigCity(t, "")
 	failed := errors.New("bd list: exit status 1")
 	for name, tc := range map[string]struct {
@@ -155,6 +170,9 @@ func TestRigScopeProvablyStorelessRefusesStoresKeptElsewhere(t *testing.T) {
 		}
 	}
 	t.Setenv("GC_BEADS", "")
+	if hosted, _ := writeConnectedLibraryHTTPCity(t, ""); !rigScopeProvablyStoreless(hosted, cfg, "broken") {
+		t.Error("a `bd connect`ed (library-extension) city's bare rig: provably store-less = false, want true")
+	}
 	bound := t.TempDir()
 	writeHostedGuardFile(t, filepath.Join(bound, ".beads", "metadata.json"), `{"backend":"postgres","storage_endpoint":"opaque-remote","storage_database":"work","dolt_mode":"server"}`)
 	if rigScopeProvablyStoreless(bound, cfg, "broken") {
@@ -268,5 +286,35 @@ func TestOwnerlessLookupNeverExcusesAStorelessRig(t *testing.T) {
 	}, nil)
 	if !control.notFound("gc-owner") {
 		t.Fatal("control: every leg answering not found did not prove the owner missing")
+	}
+}
+
+// The v2 boot census leaves a store-less rig's leg out (it holds no row v2
+// could refuse to boot over), so one such rig no longer holds the city's v2
+// boot; a rig whose store exists but cannot be read still does.
+func TestReadV2SessionMigrationGoesOnWithoutAStorelessRig(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		cfg := storelessRigCity(t, "")
+		rigs := map[string]beads.Store{"broken": noDatabaseStore{Store: beads.NewMemStore()}, "healthy": beads.NewMemStore()}
+		if _, err := readV2SessionMigration(cityPath, "test-city", cfg, beads.NewMemStore(), rigs); err != nil {
+			t.Errorf("%s: v2 boot census with a store-less rig = %v, want it to go on without that rig", name, err)
+		}
+		withStore := storelessRigCity(t, ".beads/metadata.json")
+		if _, err := readV2SessionMigration(cityPath, "test-city", withStore, beads.NewMemStore(), rigs); err == nil || !strings.Contains(err.Error(), `session census leg "rig:broken"`) {
+			t.Errorf("%s: v2 boot census with an unreadable rig store = %v, want the failed leg", name, err)
+		}
+	}
+}
+
+// The legacy planner computes its gaps from the census with the city's own
+// directory; on a hosted city the store-less rig is a gap too.
+func TestStorelessRigCensusGapsOnAHostedCity(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		cfg := storelessRigCity(t, "")
+		failures := sessionCensusLegFailures{{ref: "rig:broken", onError: storeref.PolicyPartialDegrade, err: errors.New("bd list: exit status 1: Error: no beads database found")}}
+		gaps, only := storelessRigCensusGaps(cityPath, cfg, failures)
+		if !only || !gaps["broken"] {
+			t.Errorf("%s: gaps = %v only = %v, want the store-less rig as the only gap", name, gaps, only)
+		}
 	}
 }

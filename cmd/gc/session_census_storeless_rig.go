@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
@@ -51,8 +52,10 @@ var storelessRigScopeMarkers = []string{
 // store at all: its directory and its .beads are real directories, .beads
 // holds none of a store's files, its provider keeps
 // a store in that directory (not an exec provider's external service or a file
-// provider's shared file), and it inherits no external storage binding from
-// the city. Any doubt — an unknown rig, a file this cannot stat, a binding it
+// provider's shared file), and it inherits no storage binding from the city.
+// A city `bd connect`ed to a hosted project is not a storage binding here: its
+// target lives beside its metadata, and a bare rig of it has no store
+// (internal/beads libraryExtensionBackend), so its rigs qualify. Any doubt — an unknown rig, a file this cannot stat, a binding it
 // cannot read — answers false.
 func rigScopeProvablyStoreless(cityPath string, cfg *config.City, rigName string) bool {
 	rigName = strings.TrimSpace(rigName)
@@ -83,7 +86,7 @@ func rigScopeProvablyStoreless(cityPath string, cfg *config.City, rigName string
 	if provider := strings.TrimSpace(rawBeadsProviderForScope(root, cityPath)); provider == "file" || strings.HasPrefix(provider, "exec:") {
 		return false
 	}
-	if bound, err := scopeStoreIsExternallyBound(cityPath, root); err != nil || bound {
+	if bound, err := scopeMetadataCarriesStorageFields(resolveStoreScopeRoot(cityPath, cityPath)); err != nil || bound {
 		return false
 	}
 	for _, rel := range storelessRigScopeMarkers {
@@ -167,4 +170,28 @@ func sortedRigNames(rigs map[string]bool) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// scopeMetadataCarriesStorageFields reports whether scopeRoot's own
+// .beads/metadata.json names a storage binding, storage_endpoint or
+// storage_database, the binding a hosted-Beads city's rigs inherit. A
+// library-extension (`bd connect`) scope names neither. Missing metadata
+// carries none; metadata that cannot be read or parsed is answered as a
+// binding, so a doubt keeps the rig fail-closed.
+func scopeMetadataCarriesStorageFields(scopeRoot string) (bool, error) {
+	data, err := os.ReadFile(scopeMetadataJSONPath(scopeRoot))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	var meta struct {
+		StorageEndpoint json.RawMessage `json:"storage_endpoint"`
+		StorageDatabase json.RawMessage `json:"storage_database"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return true, err
+	}
+	return len(meta.StorageEndpoint) != 0 || len(meta.StorageDatabase) != 0, nil
 }
