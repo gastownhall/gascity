@@ -40,17 +40,16 @@ Note each rig's path, then stop the city:
 ```bash
 gc rig list                 # rigs and their paths; their .beads go in the backup too
 gc stop ~/my-city
-pgrep -fl "dolt sql-server"   # wait until none names ~/my-city or a rig's path
+ps -A -o pid=,args= | grep '[d]olt sql-server'   # wait until none names ~/my-city or a rig's path
 ```
 
-`gc stop` stops the agents and then the city's Dolt servers. A city whose
-scopes use bd's proxied server, Gas City's default, runs one Dolt server per
-scope, from the city's and each rig's `.beads/dolt`; a city created by an older
-release runs one shared server. A copy of the Dolt data is only consistent once
-those servers have exited, so wait until `pgrep` lists none for the city or its
-rigs. `gc stop` also unregisters the city from the
-supervisor, so name the city by its directory, not its name, until
-`gc start ~/my-city` registers it again.
+`gc stop` stops the agents and then the city's Dolt servers. A city born on bd's
+proxied server, a new city's default, runs one Dolt server per scope, from the
+city's and each rig's `.beads/dolt`; a city created by an older release runs one
+shared server. A copy of the Dolt data is only consistent once those servers
+have exited, so wait until that listing shows none for the city or its rigs.
+`gc stop` also unregisters the city from the supervisor, so name the city by its
+directory, not its name, until `gc start ~/my-city` registers it again.
 
 Back up the city directory and each rig's `.beads` directory:
 
@@ -61,7 +60,7 @@ tar -czf ~/my-project-beads-backup.tgz -C ~/my-project .beads   # repeat for eac
 
 | What | Why it matters |
 |---|---|
-| `~/my-city/.beads/dolt` | The city's Dolt data. On a city created by an older release, which runs one shared Dolt server, it holds every rig's database too. On a city whose scopes use bd's proxied server, each rig keeps its own in `<rig>/.beads/dolt`, which the rig's `.beads` backup covers. |
+| `~/my-city/.beads/dolt` | The city's Dolt data. On a city created by an older release, which runs one shared Dolt server, it holds every rig's database too. On a city born on bd's proxied server, each rig keeps its own in `<rig>/.beads/dolt`, which the rig's `.beads` backup covers. |
 | `~/my-city/.beads` | The city's Beads identity and connection settings. |
 | `~/my-city/.gc/site.toml` | Where each rig lives on this machine. |
 | `~/my-city/city.toml`, `pack.toml`, packs and lock files | Your city's configuration. |
