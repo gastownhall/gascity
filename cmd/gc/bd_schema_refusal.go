@@ -374,7 +374,7 @@ func bdSchemaRefusalLine(city bdSchemaCity, gap bdSchemaGap, bdPath string, kind
 		return head + ": the pinned bd stopped before migrating it, because another clone already migrated and pushed this database's remote. Do not migrate or force a migration here: adopt it with the pull bd's message names, run where bd's message says."
 	case kind == bdRefusalAdopt:
 		// The adopt body of a bd before 1.5.0-rc.3 (the 1.4.x pins, and a
-		// 1.5.0-rc.2, whose command tree matches the pinned rc.3's) suggests
+		// 1.5.0-rc.2, whose command tree matches the pinned 1.5.1's) suggests
 		// `bd bootstrap`, a re-clone that fails on the shared server every gc
 		// scope is on, so gc names the pull instead: from beads 1.5.0 (#8987)
 		// `bd dolt pull` adopts the migration.

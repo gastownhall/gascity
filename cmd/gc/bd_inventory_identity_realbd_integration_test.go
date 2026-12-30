@@ -12,7 +12,7 @@ import (
 
 // TestBdTrustRealPinnedBdPassesIdentity runs the whole trust walk — the
 // exact tree match, I1 for every walked path and the 8 alias probes, I2, and
-// the real build-info check — against the pinned release bd (1.5.0-rc.3):
+// the real build-info check — against the pinned release bd (1.5.1):
 // gc 1.6's own bd must still be admitted exactly, with identity holding.
 func TestBdTrustRealPinnedBdPassesIdentity(t *testing.T) {
 	bd := bazeltest.DataPath(t, "GC_TEST_PINNED_BD_BIN")
@@ -22,7 +22,7 @@ func TestBdTrustRealPinnedBdPassesIdentity(t *testing.T) {
 	if bd == "" {
 		t.Skip("needs the pinned release bd (GC_TEST_PINNED_BD_BIN, set by the integration build, or GC_TEST_BD_BIN)")
 	}
-	inv := rc3(t)
+	inv := pinned151(t)
 	v, err := resolveBdInventory(t.TempDir(), bd, bdTrustOpts{forceWalk: true})
 	if err != nil {
 		t.Fatal(err)

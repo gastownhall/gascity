@@ -28,13 +28,13 @@ import (
 )
 
 // The pinned-subset rule end to end: the in-process fake bd (a mutated
-// mirror of rc.3 under cobra's ExecuteC) walked by resolveBdInventory.
+// mirror of 1.5.1 under cobra's ExecuteC) walked by resolveBdInventory.
 
-// subsetVerdict walks rc.3's mirror with mutate applied, for a binary that
+// subsetVerdict walks 1.5.1's mirror with mutate applied, for a binary that
 // reports version, and returns the verdict and the fixture.
 func subsetVerdict(t *testing.T, mutate bdMirrorMutation, version string) (bdTrustVerdict, bdIdentityFixture) {
 	t.Helper()
-	f := newBdIdentityFixture(t, rc3(t), mutate, nil)
+	f := newBdIdentityFixture(t, pinned151(t), mutate, nil)
 	stubBdVerdictVersion(t, version)
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil {
@@ -65,7 +65,7 @@ func newChild(name string) *cobra.Command {
 
 func assertSubsetAdmission(t *testing.T, v bdTrustVerdict) {
 	t.Helper()
-	inv := rc3(t)
+	inv := pinned151(t)
 	if v.Match != bdMatchSubset || v.Inventory != "" || v.AdmittedInventory != inv.Name || v.Policy != bdTrustPolicy(inv) || !v.currentPolicy() {
 		t.Fatalf("verdict = %+v; want a subset admission against %s", v, inv.Name)
 	}
@@ -80,7 +80,7 @@ func assertSubsetAdmission(t *testing.T, v bdTrustVerdict) {
 // TestBdSubsetAdmitsLaterBuildsThatKeepWhatGcForwards is the admit matrix:
 // each change leaves what gc bd forwards, and bd's lookup of it, unchanged.
 func TestBdSubsetAdmitsLaterBuildsThatKeepWhatGcForwards(t *testing.T) {
-	required, _ := rc3(t).RouteSets(bdSplitAllowlistPaths())
+	required, _ := pinned151(t).RouteSets(bdSplitAllowlistPaths())
 	for _, p := range []string{"sync", "doctor", "dep"} {
 		if slices.Contains(required, p) != (p == "dep") {
 			t.Fatalf("the fixture expects %q in R only for dep; R = %v", p, required)
@@ -102,7 +102,7 @@ func TestBdSubsetAdmitsLaterBuildsThatKeepWhatGcForwards(t *testing.T) {
 		"a new child of dep": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 			cmds["dep"].AddCommand(newChild("zz-graph"))
 		},
-		"rc.3's default-like usage, reworded": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		"1.5.1's default-like usage, reworded": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 			cmds["status"].Flags().Lookup("all").Usage = "Show every issue"
 			cmds["gate list"].Flags().Lookup("limit").Usage = "At most this many gates"
 		},
@@ -138,10 +138,10 @@ func TestBdSubsetAdmitsLaterBuildsThatKeepWhatGcForwards(t *testing.T) {
 }
 
 // TestBdSubsetRefusesChangesThatReachWhatGcForwards is the refuse matrix,
-// end to end: each binary is refused against rc.3, and the refusal is
+// end to end: each binary is refused against 1.5.1, and the refusal is
 // cached.
 func TestBdSubsetRefusesChangesThatReachWhatGcForwards(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	type tc struct {
 		name   string
 		mutate bdMirrorMutation
@@ -256,9 +256,10 @@ func TestBdSubsetScopeGate(t *testing.T) {
 		gate    bdflags.SubsetGateReason
 	}{
 		{"1.5.3", true, ""},
-		{"1.5.0", true, ""},
-		{"1.5.0-rc.10", true, ""},
-		{"1.5.0-rc.3", true, ""},
+		{"1.5.1", true, ""},
+		{"1.5.0", false, bdflags.SubsetGateBelowPin},
+		{"1.5.0-rc.10", false, bdflags.SubsetGateBelowPin},
+		{"1.5.0-rc.3", false, bdflags.SubsetGateBelowPin},
 		{"1.5.0-rc.2", false, bdflags.SubsetGateBelowPin},
 		{"1.5.0-rc.1", false, bdflags.SubsetGateBelowPin},
 		{"1.6.0", false, bdflags.SubsetGateNoSeries},
@@ -300,7 +301,7 @@ func TestBdSubsetScopeGate(t *testing.T) {
 // check but whose pflag differs from gc's is refused, with the parser
 // remedy and no override.
 func TestBdSubsetRequiresGcsParserSet(t *testing.T) {
-	f := newBdIdentityFixture(t, rc3(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+	f := newBdIdentityFixture(t, pinned151(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		cmds["close"].Flags().Lookup("reason").Usage = "Why the issue was closed"
 	}, nil)
 	bdBuildInfoCheck = func(_ string, inv *bdflags.Inventory) error {
@@ -310,7 +311,7 @@ func TestBdSubsetRequiresGcsParserSet(t *testing.T) {
 		}}, inv)
 	}
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
-	if err != nil || v.Match != "" || v.Judged != "bd-1.5.0" || len(v.Diffs) != 1 {
+	if err != nil || v.Match != "" || v.Judged != "bd-1.5.1" || len(v.Diffs) != 1 {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 	}
 	msg := bdUninventoriedRefusal(newBdUninventoriedError(f.bin, v))
@@ -330,7 +331,7 @@ func TestBdSubsetRequiresGcsParserSet(t *testing.T) {
 // used to stop. It now goes on through every required path (and the alias
 // probes), never runs the new command, and admits the build.
 func TestBdSubsetWalkGoesPastANewRootCommand(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, func(root *cobra.Command, _ map[string]*cobra.Command) {
 		root.AddCommand(newChild("aaa-new"))
 	}, nil)
@@ -422,14 +423,14 @@ func TestBdSubsetRefusalIsReJudgedWhenTheAllowlistChanges(t *testing.T) {
 	v, f := subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		cmds["list"].Flags().Lookup("limit").DefValue = "51"
 	}, "1.5.3")
-	if v.Match != "" || v.Judged != "bd-1.5.0" {
+	if v.Match != "" || v.Judged != "bd-1.5.1" {
 		t.Fatalf("verdict = %+v", v)
 	}
 	bdSplitAllowlist["dolt pull"] = bdSplitCommand{why: "test"}
 	t.Cleanup(func() { delete(bdSplitAllowlist, "dolt pull") })
 	walks := f.calls.Load()
 	again, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
-	if err != nil || again.Source != "walk" || f.calls.Load() == walks || again.Policy != bdTrustPolicy(rc3(t)) {
+	if err != nil || again.Source != "walk" || f.calls.Load() == walks || again.Policy != bdTrustPolicy(pinned151(t)) {
 		t.Fatalf("after the allowlist grew = %+v, %v; want a re-walk", again, err)
 	}
 }
@@ -440,7 +441,7 @@ func TestBdSubsetRefusalIsReJudgedWhenTheAllowlistChanges(t *testing.T) {
 // bd's root only when the root's runnable state is the pinned one. The
 // exact rule is unchanged.
 func TestBdSubsetHelpForwarding(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	required, _ := inv.RouteSets(bdSplitAllowlistPaths())
 	for _, p := range []string{"sync", "mol bond", "doctor"} {
 		if slices.Contains(required, p) {
@@ -570,7 +571,7 @@ func TestGcSetsNoCobraRoutingGlobals(t *testing.T) {
 	if cobra.EnablePrefixMatching || cobra.EnableCaseInsensitive {
 		t.Fatalf("cobra routing globals set: prefix %v, case-insensitive %v", cobra.EnablePrefixMatching, cobra.EnableCaseInsensitive)
 	}
-	_, byCmd := rc3(t).BuildMirror()
+	_, byCmd := pinned151(t).BuildMirror()
 	for c := range byCmd {
 		if c.TraverseChildren || c.FParseErrWhitelist.UnknownFlags {
 			t.Fatalf("mirror command %q routes with a non-default setting", c.CommandPath())
@@ -678,8 +679,8 @@ func TestBdSubsetRefusalMessageBranches(t *testing.T) {
 		version string
 		want    []string
 	}{
-		{"1.5.3", []string{"bd 1.5.3 at ", "is a later bd 1.5 build than the pinned bd 1.5.0-rc.3, and gc cannot admit it: ", "(and ", "Install bd 1.5.0-rc.3"}},
-		{"1.6.0", []string{"bd 1.6.0 at ", "matches no bd build gc pins", "Install bd 1.5.0-rc.3 or upgrade gc"}},
+		{"1.5.3", []string{"bd 1.5.3 at ", "is a later bd 1.5 build than the pinned bd 1.5.1, and gc cannot admit it: ", "(and ", "Install bd 1.5.1"}},
+		{"1.6.0", []string{"bd 1.6.0 at ", "matches no bd build gc pins", "Install bd 1.5.1 or upgrade gc"}},
 		{"1.5.0-rc.1", []string{"bd 1.5.0-rc.1 at ", "matches no bd build gc pins"}},
 		{"", []string{"bd at ", "Install a bd build gc supports: " + bdPinnedVersionList()}},
 	} {
@@ -730,7 +731,7 @@ func TestBdSubsetRefusalMessageBranches(t *testing.T) {
 // what failed, never "its commands differ" or "matches no pinned build",
 // in gc bd's refusal and in the split preflight.
 func TestBdRefusalSaysWhatFailedWhenTheTreeMatched(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	for name, tc := range map[string]struct {
 		mutate    bdMirrorMutation
 		buildInfo bool
@@ -752,7 +753,7 @@ func TestBdRefusalSaysWhatFailedWhenTheTreeMatched(t *testing.T) {
 				t.Fatalf("verdict = %+v, %v", v, err)
 			}
 			for _, msg := range []string{newBdUninventoriedError(f.bin, v).Error(), bdRefusalSummary(f.bin, v) + " (cached verdict)"} {
-				if !strings.Contains(msg, "has the commands of the pinned bd 1.5.0-rc.3 build, but gc cannot admit it: "+tc.want) {
+				if !strings.Contains(msg, "has the commands of the pinned bd 1.5.1 build, but gc cannot admit it: "+tc.want) {
 					t.Errorf("message %q", msg)
 				}
 				if strings.Contains(msg, "commands differ") || strings.Contains(msg, "matches no") {
@@ -767,7 +768,7 @@ func TestBdRefusalSaysWhatFailedWhenTheTreeMatched(t *testing.T) {
 // an admission by itself (bdAdmissionFromVerdict), and the override
 // admission needs the record for exactly its path and digest.
 func TestBdOverrideVerdictAdmitsOnlyWithItsRecord(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	v := newBdNonExactVerdict(strings.Repeat("c", 64), bdMatchOverride, inv)
 	v.Subset = &bdSubsetRecord{Overridable: true}
 	if _, ok := bdAdmissionFromVerdict(v); ok {
@@ -843,7 +844,7 @@ func TestBdHelpRunClassification(t *testing.T) {
 // probe that cannot start, or a walked command whose run exits non-zero,
 // is a walk error, never cached, and the next healthy walk admits.
 func TestBdProbeAndWalkFailures(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	t.Run("probe exits non-zero", func(t *testing.T) {
 		f := newBdIdentityFixture(t, inv, func(_ *cobra.Command, cmds map[string]*cobra.Command) { cmds["close"].Aliases = nil }, nil)
 		v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
@@ -922,7 +923,7 @@ func TestBdSubsetOnlyForSupportedSeries(t *testing.T) {
 		t.Fatalf("1.3.5 with a reworded 1.3.4 tree = %+v, %v; want a refusal outside the supported series", v, err)
 	}
 	msg := bdUninventoriedRefusal(newBdUninventoriedError(f.bin, v))
-	if !strings.Contains(msg, "Upgrade bd to 1.5.0-rc.3") || strings.Contains(msg, "later bd 1.3") {
+	if !strings.Contains(msg, "Upgrade bd to 1.5.1") || strings.Contains(msg, "later bd 1.3") {
 		t.Fatalf("refusal = %s", msg)
 	}
 	// The exact rule still admits the pinned 1.3.4 tree.
@@ -954,10 +955,10 @@ func TestBdSubsetNeverForAnEnterpriseBuild(t *testing.T) {
 	if d := bdDoctorRefusalDetails("/city", f.bin, v); len(d) < 2 || d[1] != "  (Enterprise builds are matched exactly only)" {
 		t.Errorf("doctor = %q; want the scope gate's line", d)
 	}
-	if msg := newBdUninventoriedError(f.bin, v).Error(); strings.Contains(msg, "1.3.0 Enterprise") || !strings.Contains(msg, "differences from bd 1.5.0-rc.3") {
+	if msg := newBdUninventoriedError(f.bin, v).Error(); strings.Contains(msg, "1.3.0 Enterprise") || !strings.Contains(msg, "differences from bd 1.5.1") {
 		t.Errorf("the refusal = %s; want the OSS pin named, never the Enterprise one", msg)
 	}
-	f = newBdIdentityFixture(t, rc3(t), nil, nil)
+	f = newBdIdentityFixture(t, pinned151(t), nil, nil)
 	if v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err != nil || v.Match != bdMatchExact {
 		t.Fatalf("an exact match with Enterprise build info = %+v, %v", v, err)
 	}
@@ -1122,10 +1123,10 @@ func TestBdSubsetRefusesAHiddenChildOfAForwardingParentThatStoppedParsingFlags(t
 // TestBdVersionIsReadOnlyWithoutAnExactMatch: a walk whose tree matches a
 // pin exactly, with identity holding, never runs `bd version`.
 func TestBdVersionIsReadOnlyWithoutAnExactMatch(t *testing.T) {
-	f := newBdIdentityFixture(t, rc3(t), nil, nil)
+	f := newBdIdentityFixture(t, pinned151(t), nil, nil)
 	var reads atomic.Int64
 	prev := bdVerdictVersionProbe
-	bdVerdictVersionProbe = func(context.Context, string, string) (string, error) { reads.Add(1); return "1.5.0-rc.3", nil }
+	bdVerdictVersionProbe = func(context.Context, string, string) (string, error) { reads.Add(1); return "1.5.1", nil }
 	t.Cleanup(func() { bdVerdictVersionProbe = prev })
 	if v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err != nil || v.Match != bdMatchExact || reads.Load() != 0 {
 		t.Fatalf("verdict %q, %v; bd version read %d times", v.Match, err, reads.Load())
@@ -1145,7 +1146,7 @@ func TestBdVersionRunClassification(t *testing.T) {
 		"unparseable": {"case \"$1\" in version) echo 'bd version garbage'; exit 0;; esac\nexit 0\n", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newBdIdentityFixture(t, rc3(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			f := newBdIdentityFixture(t, pinned151(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 				cmds["close"].Flags().Lookup("reason").Usage = "Why the issue was closed"
 			}, nil)
 			bdVerdictVersionProbe = probe
@@ -1177,7 +1178,7 @@ func TestBdVersionRunClassification(t *testing.T) {
 // tree that matched a pin but failed build info, and a later build the
 // pinned-subset rule refused, are never "matches no pinned inventory".
 func TestBdDoctorSaysWhatFailed(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, nil, nil)
 	stubBdVerdictVersion(t, inv.PinnedVersion())
 	bdBuildInfoCheck = func(string, *bdflags.Inventory) error { return errors.New("built with pflag v9") }
@@ -1185,14 +1186,14 @@ func TestBdDoctorSaysWhatFailed(t *testing.T) {
 	if err != nil || !v.TreeMatched {
 		t.Fatalf("verdict %+v, %v", v, err)
 	}
-	if d := bdDoctorRefusalDetails("/city", f.bin, v); !strings.Contains(d[0], "has the commands of the pinned bd 1.5.0-rc.3 build, but gc cannot admit it") {
+	if d := bdDoctorRefusalDetails("/city", f.bin, v); !strings.Contains(d[0], "has the commands of the pinned bd 1.5.1 build, but gc cannot admit it") {
 		t.Errorf("doctor = %q", d)
 	}
 	pinBdBuildInfoForTest(t)
 	v, f = subsetVerdict(t, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		cmds["list"].Flags().Lookup("limit").DefValue = "51"
 	}, "1.5.3")
-	if d := bdDoctorRefusalDetails("/city", f.bin, v); !strings.Contains(d[0], "is judged as a later build of bd 1.5.0-rc.3, and gc cannot admit it") || strings.Contains(d[0], "matches no") {
+	if d := bdDoctorRefusalDetails("/city", f.bin, v); !strings.Contains(d[0], "is judged as a later build of bd 1.5.1, and gc cannot admit it") || strings.Contains(d[0], "matches no") {
 		t.Errorf("doctor = %q", d)
 	}
 }
@@ -1203,7 +1204,7 @@ func TestBdDoctorSaysWhatFailed(t *testing.T) {
 // the binary is judged by the pinned-subset rule instead: admitted as a
 // later build, with the failure listed among what differs, never exact.
 func TestBdExactRuleKeepsIdentityOnEveryWalkedPath(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	dropUsage := func(path []string, out string) string {
 		if strings.Join(path, " ") != "doctor" {
 			return out
@@ -1242,7 +1243,7 @@ func TestBdExactRuleKeepsIdentityOnEveryWalkedPath(t *testing.T) {
 // admission --help is forwarded only as `gc bd <command> --help`, with no
 // word after the command. The exact rule is unchanged.
 func TestBdSubsetHelpIsForwardedOnlyWithNoWordAfterTheCommand(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	v, _ := subsetVerdict(t, func(root *cobra.Command, cmds map[string]*cobra.Command) {
 		root.AddCommand(newCommandThatRuns("zz-run", true))
 		cmds["mol"].AddCommand(newCommandThatRuns("zz-run", true))
@@ -1297,7 +1298,7 @@ func TestBdSubsetHelpIsForwardedOnlyWithNoWordAfterTheCommand(t *testing.T) {
 // pinned version (where the exact rule used to admit some of them) and for
 // a later one, and the binary is refused.
 func TestBdHelpShapeAndListingsAreRead(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	closeFlags := inv.HelpTree()["close"].Flags
 	var reasonLine string
 	for _, l := range strings.Split(closeFlags, "\n") {
@@ -1447,12 +1448,12 @@ func TestBdHelpShapeAndListingsAreRead(t *testing.T) {
 // the pinned build by its version, never by its inventory id.
 func TestBdVouchUsedNamesThePinnedVersion(t *testing.T) {
 	city := t.TempDir()
-	recordBdVouchUsed(city, "/opt/bd-vouch-used-test", strings.Repeat("d", 64), "bd-1.5.0")
+	recordBdVouchUsed(city, "/opt/bd-vouch-used-test", strings.Repeat("d", 64), "bd-1.5.1")
 	data, err := os.ReadFile(filepath.Join(city, ".gc", "events.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "on the city's vouch for bd 1.5.0-rc.3") || strings.Contains(string(data), "vouch for bd-1.5.0") {
+	if !strings.Contains(string(data), "on the city's vouch for bd 1.5.1") || strings.Contains(string(data), "vouch for bd-1.5.1") {
 		t.Fatalf("event = %s", data)
 	}
 }
@@ -1472,7 +1473,7 @@ func TestBdVersionProbeScratchFailureIsASetupError(t *testing.T) {
 	if !errors.As(err, &setup) {
 		t.Fatalf("err = %v; want a setup error", err)
 	}
-	f := newBdIdentityFixture(t, rc3(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+	f := newBdIdentityFixture(t, pinned151(t), func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		cmds["close"].Flags().Lookup("reason").Usage = "Why the issue was closed"
 	}, nil)
 	prev := bdVerdictVersionProbe
@@ -1520,7 +1521,7 @@ func TestBdSubsetHelpAsBdLooksItUp(t *testing.T) {
 			t.Errorf("subset: %q refused: %s", argv, got.refusal)
 		}
 	}
-	exact := bdExactAdmission(rc3(t))
+	exact := bdExactAdmission(pinned151(t))
 	for _, argv := range [][]string{{"help", "sync"}, {"help", "show"}} {
 		if got := resolveBdSplitCommandFor(exact, argv, "/scope"); got.refusal != "" {
 			t.Errorf("exact: %q refused: %s", argv, got.refusal)
@@ -1533,7 +1534,7 @@ func TestBdSubsetHelpAsBdLooksItUp(t *testing.T) {
 // show listed only under such a title, are read, and the build is refused,
 // for a build reporting the pinned version and for a later one.
 func TestBdGroupedChildrenAreReadUnderEveryTitle(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	for _, title := range []string{"More", "1. More:", "Admin: tools", "Examples:", "Additional help topics:", "Flags:", "Aliases:"} {
 		for _, parent := range []string{"comments", "mol wisp", "state"} {
 			for _, version := range []string{inv.PinnedVersion(), "1.5.3"} {
@@ -1571,7 +1572,7 @@ func TestBdGroupedChildrenAreReadUnderEveryTitle(t *testing.T) {
 // block standing in for hidden flags, an Aliases section, or plain
 // examples.
 func TestBdExampleTextIsNeverReadAsStructure(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	block := inv.HelpTree()["close"].Flags
 	for name, mutate := range map[string]bdMirrorMutation{
 		"a flag block for hidden flags": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
@@ -1630,7 +1631,7 @@ func TestBdSubsetShapeOfAForwardedCommandWithoutAnAlias(t *testing.T) {
 // forward, it is a new command there: no exact match, and allowed by the
 // pinned-subset rule.
 func TestBdHelpTopicChildrenAreRead(t *testing.T) {
-	inv := rc3(t)
+	inv := pinned151(t)
 	topic := func(parent string) bdMirrorMutation {
 		return func(root *cobra.Command, cmds map[string]*cobra.Command) {
 			c := root

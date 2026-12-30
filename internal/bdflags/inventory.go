@@ -206,7 +206,7 @@ func InventoryByName(name string) *Inventory {
 // PinnedVersion returns the exact version of the bd build this inventory was
 // dumped from (Version, bd's own Version variable at the dumped commit, which
 // `bd version` reports), the version a refusal or remedy names: "bd
-// 1.5.0-rc.3", never the inventory id "bd-1.5.0", which reads as a match.
+// 1.5.1", never the inventory id "bd-1.5.1", which reads as a match.
 func (inv *Inventory) PinnedVersion() string { return inv.Version }
 
 // Enterprise reports whether the inventory was dumped from an Enterprise bd

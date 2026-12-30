@@ -44,7 +44,7 @@ func TestBdFlagGuardRefusalReadsFlagsBeforeTheVerb(t *testing.T) {
 		{"--set-metadata", "gc.routed_to=nosuchrig/z", "show", "gc-1"},
 		{"update", "gc-1", "--", "--assignee", "cairn/"},
 	}
-	for _, name := range []string{"bd-1.5.0", "bd-1.4.2", "bd-1.4.0", ""} {
+	for _, name := range []string{"bd-1.5.1", "bd-1.4.2", "bd-1.4.0", ""} {
 		var inventory func() (*bdflags.Inventory, error)
 		if name != "" {
 			inv := bdflags.InventoryByName(name)
@@ -90,7 +90,7 @@ func TestBdFlagGuardReadingsReadAnUnknownFlagBothWays(t *testing.T) {
 // parses the argv, its resolution decides which command runs and which flag
 // values it gets; an argv it cannot parse is read gc's way.
 func TestBdFlagGuardReadingsTakeTheInventorysVerdict(t *testing.T) {
-	inv := bdflags.InventoryByName("bd-1.5.0")
+	inv := bdflags.InventoryByName("bd-1.5.1")
 	inventory := func() (*bdflags.Inventory, error) { return inv, nil }
 	got := bdFlagGuardReadings([]string{"-qd", "-h", "k=v", "update", "gc-1", "-acairn/"}, inventory)
 	want := [][]string{
@@ -180,7 +180,7 @@ func TestBdWriteScansReadAShorthandClusterAsPflagDoes(t *testing.T) {
 // inventory's command and the whole argv, so the verb's own scan reads it (or
 // refuses what it cannot read).
 func TestBdGuardArgvReadsTheWholeArgvOnAVerbMismatch(t *testing.T) {
-	inv := bdflags.InventoryByName("bd-1.5.0")
+	inv := bdflags.InventoryByName("bd-1.5.1")
 	args := []string{"--json", "update", "gc-1"}
 	got := bdGuardArgvResolved(args, inv, bdflags.Resolved{Path: "close"})
 	if want := []string{"close", "--json", "update", "gc-1"}; !slices.Equal(got, want) {

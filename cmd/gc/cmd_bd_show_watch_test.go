@@ -419,7 +419,7 @@ func TestGcBdShowWatchNeverPassesTheIDPositionally(t *testing.T) {
 			prev := bdSplitInventoryResolver
 			t.Cleanup(func() { bdSplitInventoryResolver = prev })
 			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
-				return bdExactAdmission(bdflags.InventoryByName("bd-1.5.0")), nil
+				return bdExactAdmission(bdflags.InventoryByName("bd-1.5.1")), nil
 			}
 			// Were the argv not refused, gc would serve the watch until
 			// canceled: bound it so a regression fails instead of hanging.

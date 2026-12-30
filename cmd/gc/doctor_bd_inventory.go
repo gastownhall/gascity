@@ -245,8 +245,8 @@ func (c *bdInventoryCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 }
 
 // bdAdmissionLabel names how a verdict admitted its binary: "bd 1.4.2",
-// "a later build of bd 1.5.0-rc.3" for a subset admission, or "an operator
-// override of bd 1.5.0-rc.3".
+// "a later build of bd 1.5.1" for a subset admission, or "an operator
+// override of bd 1.5.1".
 func bdAdmissionLabel(v bdTrustVerdict) string {
 	if v.Match == bdMatchOverride {
 		return "an operator override of bd " + bdInventoryLabel(v.AdmittedInventory)
@@ -258,7 +258,7 @@ func bdAdmissionLabel(v bdTrustVerdict) string {
 }
 
 // bdWalkedAsLabel says what a walk found: "matches bd 1.4.2", "is a later
-// build of bd 1.5.0-rc.3", or "matches no pinned inventory".
+// build of bd 1.5.1", or "matches no pinned inventory".
 func bdWalkedAsLabel(v bdTrustVerdict) string {
 	if _, ok := bdAdmissionFromVerdict(v); !ok {
 		return "matches no pinned inventory"

@@ -476,13 +476,13 @@ use_repo(go_deps, "com_github_microsoft_go_winio")
 # and install-dolt-archive.sh; shas are release-pinned.
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-# deps.env BD_VERSION and BD_CURRENT_VERSION (v1.5.0-rc.3, the beads release gc
+# deps.env BD_VERSION and BD_CURRENT_VERSION (v1.5.1, the beads release gc
 # links): the "current" cell of the bd CLI contract and the bd the
 # integration and acceptance targets put first on PATH.
 http_archive(
-    name = "bd_bin_v1_5_0_rc_3",
-    urls = ["https://github.com/gastownhall/beads/releases/download/v1.5.0-rc.3/beads_1.5.0-rc.3_linux_amd64.tar.gz"],
-    sha256 = "daba13db060ddcea7af6114063037fd9a85a12b76b2d8bed05ad9312b91049c6",
+    name = "bd_bin_v1_5_1",
+    urls = ["https://github.com/gastownhall/beads/releases/download/v1.5.1/beads_1.5.1_linux_amd64.tar.gz"],
+    sha256 = "c9558741cf49a18d33d386c2fe1164a996756d2e8d3a4b29f49de14db1ba74db",
     build_file_content = """
 exports_files(["bd"])
 """,

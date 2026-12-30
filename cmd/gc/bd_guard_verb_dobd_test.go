@@ -80,7 +80,7 @@ func TestGcBdWriteGuardAndCloseGateReadAliasesAsTheCanonicalVerb(t *testing.T) {
 		"single-store": {},
 		"split":        {storage: bdSQLRefusalSplitStorage},
 	} {
-		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.1": bdflags.InventoryByName("bd-1.5.1"), "no inventory": nil} {
 			if cityName == "split" && inv == nil {
 				continue // a split city refuses every gc bd without an inventory
 			}
@@ -102,7 +102,7 @@ func TestGcBdWriteGuardAndCloseGateReadAliasesAsTheCanonicalVerb(t *testing.T) {
 }
 
 // TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns: argvs real bd (1.4.0,
-// 1.4.2, 1.5.0-rc.3) runs as a guarded command reach the write guard and the
+// 1.4.2, 1.5.1) runs as a guarded command reach the write guard and the
 // close gate exactly as the argv bd treats them as does: done's reason
 // positional, command flags before the verb, empty arguments, and, without
 // an inventory, flags gc reads both ways.
@@ -139,7 +139,7 @@ func TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns(t *testing.T) {
 			if cityName == "split" && (p.singleOnly || p.noInventory) {
 				continue // the split gate refuses these first, or needs an inventory
 			}
-			inv := bdflags.InventoryByName("bd-1.5.0")
+			inv := bdflags.InventoryByName("bd-1.5.1")
 			if p.noInventory {
 				inv = nil
 			}
@@ -161,7 +161,7 @@ func TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns(t *testing.T) {
 	// "ok" as a colliding id.
 	for cityName, opts := range map[string]bdParityOpts{"single-store": {}, "split": {storage: bdSQLRefusalSplitStorage}} {
 		t.Run(cityName+"/done reason is not an id", func(t *testing.T) {
-			got := runBdGuardCase(t, opts, bdflags.InventoryByName("bd-1.5.0"), false, []string{"done", "demo-abc", "ok"})
+			got := runBdGuardCase(t, opts, bdflags.InventoryByName("bd-1.5.1"), false, []string{"done", "demo-abc", "ok"})
 			if got.code != 0 || !got.ran {
 				t.Errorf("gc bd done demo-abc ok = exit %d, ran %v; stderr %q", got.code, got.ran, got.stderr)
 			}
@@ -177,9 +177,9 @@ func TestGcBdWriteGuardReadsTheArgvAfterGcConsumesItsOwnFlag(t *testing.T) {
 		opts bdParityOpts
 		inv  *bdflags.Inventory
 	}{
-		"single-store/bd-1.5.0":     {bdParityOpts{}, bdflags.InventoryByName("bd-1.5.0")},
+		"single-store/bd-1.5.1":     {bdParityOpts{}, bdflags.InventoryByName("bd-1.5.1")},
 		"single-store/no inventory": {bdParityOpts{}, nil},
-		"split/bd-1.5.0":            {bdParityOpts{storage: bdSQLRefusalSplitStorage}, bdflags.InventoryByName("bd-1.5.0")},
+		"split/bd-1.5.1":            {bdParityOpts{storage: bdSQLRefusalSplitStorage}, bdflags.InventoryByName("bd-1.5.1")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newBdParityCity(t, tc.opts)
@@ -240,7 +240,7 @@ func TestGcBdRefusesAValueClusterBeforeAHelpFlag(t *testing.T) {
 		{[]string{"-fr", "-h", "dv7", "close", "demo-abc"}, []string{"close", "-fr", "-h", "dv7", "demo-abc"}},
 		{[]string{"-qd", "-h", "dv7", "update", "demo-abc", "--set-metadata", "k=v"}, []string{"update", "-qd", "-h", "dv7", "demo-abc", "--set-metadata", "k=v"}},
 	} {
-		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.1": bdflags.InventoryByName("bd-1.5.1"), "no inventory": nil} {
 			t.Run("single-store/"+invName+"/"+strings.Join(tc.argv, " "), func(t *testing.T) {
 				want := runBdGuardCase(t, bdParityOpts{}, inv, false, tc.canonical)
 				got := runBdGuardCase(t, bdParityOpts{}, inv, false, tc.argv)
@@ -253,7 +253,7 @@ func TestGcBdRefusesAValueClusterBeforeAHelpFlag(t *testing.T) {
 			})
 		}
 		t.Run("split/"+strings.Join(tc.argv, " "), func(t *testing.T) {
-			got := runBdGuardCase(t, bdParityOpts{storage: bdSQLRefusalSplitStorage}, bdflags.InventoryByName("bd-1.5.0"), false, tc.argv)
+			got := runBdGuardCase(t, bdParityOpts{storage: bdSQLRefusalSplitStorage}, bdflags.InventoryByName("bd-1.5.1"), false, tc.argv)
 			if got.code != 1 || got.ran {
 				t.Errorf("split: gc bd %q = exit %d, ran %v, stderr %q; want a refusal before bd runs", tc.argv, got.code, got.ran, got.stderr)
 			}
@@ -277,7 +277,7 @@ func TestGcBdGuardKeepsAFlagsValueBeforeTheVerb(t *testing.T) {
 		{"title spelled as a root flag before update (close gate)", []string{"--title", "--json", "update", "demo-abc", "--status", "closed"}, []string{"update", "demo-abc", "--title", "--json", "--status", "closed"}, true},
 	}
 	for cityName, opts := range map[string]bdParityOpts{"single-store": {}, "split": {storage: bdSQLRefusalSplitStorage}} {
-		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+		for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.1": bdflags.InventoryByName("bd-1.5.1"), "no inventory": nil} {
 			if cityName == "split" && inv == nil {
 				continue
 			}
