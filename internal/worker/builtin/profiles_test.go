@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -135,6 +136,72 @@ func TestBuiltinProviderZCodeSpec(t *testing.T) {
 	}
 	if identity.ProviderFamily != "zcode" {
 		t.Errorf("zcode/tmux-cli family = %q, want zcode", identity.ProviderFamily)
+	}
+}
+
+// TestBuiltinHookSuppliesRolePerTurn pins exactly which builtin hooks
+// re-supply the rendered role prompt to every model generation: opencode's
+// plugin (and the mimocode fork of it) run `gc prime --hook` from a
+// system-prompt transform without the managed SessionStart markers. Every
+// other hook delivers context once at SessionStart (pi, codex, antigravity,
+// claude via settings) or is not installed at all (zcode), so those sessions
+// still depend on the resume nudge for their role. groq and cerebras are
+// hook-staged as opencode but declare no resume flag, so their restarts are
+// fresh processes and must keep the launch-path prompt.
+func TestBuiltinHookSuppliesRolePerTurn(t *testing.T) {
+	want := map[string]bool{
+		"opencode": true,
+		"mimocode": true,
+	}
+	for _, name := range BuiltinProviderOrder() {
+		spec := BuiltinProviders()[name]
+		if got := spec.HookSuppliesRolePerTurn; got != want[name] {
+			t.Errorf("%s HookSuppliesRolePerTurn = %v, want %v", name, got, want[name])
+		}
+		if got := HookSuppliesRolePerTurn(name); got != want[name] {
+			t.Errorf("HookSuppliesRolePerTurn(%q) = %v, want %v", name, got, want[name])
+		}
+		if spec.HookSuppliesRolePerTurn && !spec.SupportsHooks {
+			t.Errorf("%s claims a per-turn role hook but SupportsHooks = false", name)
+		}
+		if spec.HookSuppliesRolePerTurn && spec.ResumeFlag == "" {
+			t.Errorf("%s claims a per-turn role hook but cannot resume a conversation (no ResumeFlag); its restarts are fresh and need the launch prompt", name)
+		}
+	}
+	if HookSuppliesRolePerTurn("") || HookSuppliesRolePerTurn("not-a-provider") {
+		t.Error("HookSuppliesRolePerTurn must be false for unknown names")
+	}
+}
+
+// TestBuiltinManagedOverlayHooks pins which builtins are hook-enabled by
+// default: gc stages every bundled per-provider overlay for the launch family
+// unconditionally, but only the opencode and mimocode overlays carry a hook
+// that primes the session on its own (the per-turn system-prompt transform).
+// The other overlays defer to launch-time delivery (managed SessionStart
+// markers) or need an extra launch flag (kimi), so their agents stay
+// hook-enabled only through install_agent_hooks / hooks_installed.
+func TestBuiltinManagedOverlayHooks(t *testing.T) {
+	want := map[string]bool{
+		"opencode": true,
+		"mimocode": true,
+	}
+	for _, name := range BuiltinProviderOrder() {
+		spec := BuiltinProviders()[name]
+		if got := spec.ManagedOverlayHooks; got != want[name] {
+			t.Errorf("%s ManagedOverlayHooks = %v, want %v", name, got, want[name])
+		}
+		if got := ManagedOverlayHooks(name); got != want[name] {
+			t.Errorf("ManagedOverlayHooks(%q) = %v, want %v", name, got, want[name])
+		}
+		if spec.ManagedOverlayHooks && !spec.SupportsHooks {
+			t.Errorf("%s claims managed overlay hooks but SupportsHooks = false", name)
+		}
+		if spec.HookSuppliesRolePerTurn && !spec.ManagedOverlayHooks {
+			t.Errorf("%s supplies the role per turn but is not hook-enabled by default; the resume dedup would be inert", name)
+		}
+	}
+	if ManagedOverlayHooks("") || ManagedOverlayHooks("not-a-provider") {
+		t.Error("ManagedOverlayHooks must be false for unknown names")
 	}
 }
 
@@ -517,5 +584,50 @@ func TestCodexAutoEditMapsToUnremovedCLIFlags(t *testing.T) {
 			t.Errorf("auto-edit FlagArgs = %v, want %v", autoEdit.FlagArgs, wantArgs)
 			break
 		}
+	}
+}
+
+// codex-cli 0.149.0 retired the "untrusted" approval policy (openai/codex
+// #39630); --ask-for-approval now accepts only on-request and never, and any
+// other value exits 2 before the TUI starts. suggest must use Codex's own
+// "Read Only" preset (on-request approval in the read-only sandbox), which
+// still asks before editing files.
+func TestCodexPermissionModesUseApprovalPoliciesStockCodexAccepts(t *testing.T) {
+	codex, ok := BuiltinProviders()["codex"]
+	if !ok {
+		t.Fatal("BuiltinProviders() missing codex")
+	}
+	accepted := map[string]bool{"on-request": true, "never": true}
+	checkArgs := func(where string, args []string) {
+		t.Helper()
+		for i, arg := range args {
+			if arg == "--ask-for-approval" && (i+1 >= len(args) || !accepted[args[i+1]]) {
+				t.Errorf("%s passes --ask-for-approval %v; stock codex accepts only on-request and never", where, args[i+1:])
+			}
+		}
+	}
+	for mode, flags := range codex.PermissionModes {
+		checkArgs("PermissionModes["+mode+"]", strings.Fields(flags))
+	}
+	for _, option := range codex.OptionsSchema {
+		if option.Key != "permission_mode" {
+			continue
+		}
+		for _, c := range option.Choices {
+			// FlagAliases are only matched against input args and never
+			// emitted, so the retired untrusted alias is left unchecked.
+			checkArgs("permission_mode choice "+c.Value, c.FlagArgs)
+			// PermissionModes is what clients and gc config explain show for
+			// a mode, and FlagArgs is what a launch emits, so they must
+			// spell the same flags.
+			if flags, ok := codex.PermissionModes[c.Value]; ok && flags != strings.Join(c.FlagArgs, " ") {
+				t.Errorf("PermissionModes[%s] = %q, want choice FlagArgs %q", c.Value, flags, strings.Join(c.FlagArgs, " "))
+			}
+		}
+	}
+
+	const want = "--ask-for-approval on-request --sandbox read-only"
+	if got := codex.PermissionModes["suggest"]; got != want {
+		t.Errorf("PermissionModes[suggest] = %q, want %q", got, want)
 	}
 }

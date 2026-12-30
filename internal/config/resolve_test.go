@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // --- helper lookPath functions ---
@@ -43,6 +45,31 @@ func explicitBuiltins(names ...string) map[string]ProviderSpec {
 }
 
 // --- ResolveProvider tests ---
+
+// not_ready_markers is provider data. The builtin copilot ships the text
+// Copilot prints when it drops a submitted prompt before its managed policy
+// loads; a provider based on it inherits that, and its own list
+// replaces it.
+func TestResolveProviderNotReadyMarkers(t *testing.T) {
+	custom := map[string]ProviderSpec{
+		"copilot":  {Base: basePtr("builtin:copilot")},
+		"inherits": {Base: basePtr("builtin:copilot")},
+		"replaces": {Base: basePtr("builtin:copilot"), NotReadyMarkers: []string{"still warming up"}},
+	}
+	for name, want := range map[string][]string{
+		"copilot":  {"policy is still loading"},
+		"inherits": {"policy is still loading"},
+		"replaces": {"still warming up"},
+	} {
+		rp, err := ResolveProvider(&Agent{Name: "worker", Provider: name}, nil, custom, lookPathOnly("copilot"))
+		if err != nil {
+			t.Fatalf("ResolveProvider(%s): %v", name, err)
+		}
+		if !reflect.DeepEqual(rp.NotReadyMarkers, want) {
+			t.Errorf("%s NotReadyMarkers = %q, want %q", name, rp.NotReadyMarkers, want)
+		}
+	}
+}
 
 func TestResolveProviderAgentStartCommand(t *testing.T) {
 	delay := 1250
@@ -172,10 +199,9 @@ func TestResolveProviderWorkspaceProvider(t *testing.T) {
 		t.Errorf("CommandString() = %q, want %q", rp.CommandString(), "codex")
 	}
 	defaultArgs := rp.ResolveDefaultArgs()
+	// No model or effort flags: codex uses the user's own config for both.
 	codexWantArgs := []string{
 		"--dangerously-bypass-approvals-and-sandbox",
-		"--model", "gpt-5.5",
-		"-c", "model_reasoning_effort=xhigh",
 	}
 	if len(defaultArgs) != len(codexWantArgs) {
 		t.Errorf("ResolveDefaultArgs() = %v, want %v", defaultArgs, codexWantArgs)
@@ -865,9 +891,17 @@ func TestResolveProviderAgentArgsOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveProvider: %v", err)
 	}
-	// Agent-level args override replaces provider args entirely.
-	if len(rp.Args) != 2 || rp.Args[1] != "--verbose" {
-		t.Errorf("Args = %v, want [--dangerously-skip-permissions --verbose]", rp.Args)
+	// Agent-level args replace provider args entirely. A schema-managed
+	// flag moves out of Args into the option it selects, so the launch
+	// still carries it, once.
+	if !slices.Equal(rp.Args, []string{"--verbose"}) {
+		t.Errorf("Args = %v, want [--verbose]", rp.Args)
+	}
+	if got := rp.EffectiveDefaults["permission_mode"]; got != "unrestricted" {
+		t.Errorf("EffectiveDefaults[permission_mode] = %q, want unrestricted", got)
+	}
+	if got := rp.ResolveDefaultArgs(); !slices.Contains(got, "--dangerously-skip-permissions") {
+		t.Errorf("ResolveDefaultArgs() = %v, want --dangerously-skip-permissions", got)
 	}
 }
 
@@ -1416,40 +1450,245 @@ func TestResolveProviderChainSchemaOnlyChildArgsReplaceInheritedArgs(t *testing.
 	}
 }
 
+// codexSuggestArgShapes are codex args that ask for suggest's approvals.
+// Every shape strips to nothing, so the inferred permission_mode is the only
+// thing standing between the session and the unrestricted default. The
+// shapes without a read-only sandbox match no grouped choice and need a
+// one-group suggest alias.
+var codexSuggestArgShapes = []struct {
+	name string
+	args []string
+}{
+	{name: "retired untrusted spelling", args: []string{"--ask-for-approval", "untrusted", "--sandbox", "read-only"}},
+	{name: "retired untrusted spelling reversed", args: []string{"--sandbox", "read-only", "--ask-for-approval", "untrusted"}},
+	{name: "lone retired untrusted", args: []string{"--ask-for-approval", "untrusted"}},
+	{name: "retired untrusted with workspace-write", args: []string{"--ask-for-approval", "untrusted", "--sandbox", "workspace-write"}},
+	{name: "current suggest flags", args: []string{"--ask-for-approval", "on-request", "--sandbox", "read-only"}},
+	{name: "lone on-request", args: []string{"--ask-for-approval", "on-request"}},
+	{name: "on-request with workspace-write", args: []string{"--ask-for-approval", "on-request", "--sandbox", "workspace-write"}},
+	{name: "workspace-write before on-request", args: []string{"--sandbox", "workspace-write", "--ask-for-approval", "on-request"}},
+}
+
+// assertCodexSuggestPermissionFlags fails unless line carries codex's suggest
+// permission flags once and no flag from another permission choice.
+func assertCodexSuggestPermissionFlags(t *testing.T, source, line string) {
+	t.Helper()
+	if strings.Contains(line, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("%s = %q, kept the unrestricted bypass flag", source, line)
+	}
+	// Suggest sends the on-request flags stock codex accepts, never the
+	// retired "untrusted" policy.
+	if !strings.Contains(line, "--ask-for-approval on-request --sandbox read-only") {
+		t.Fatalf("%s = %q, missing suggest permission flags", source, line)
+	}
+	if strings.Contains(line, "untrusted") {
+		t.Fatalf("%s = %q, passes the retired untrusted policy to codex", source, line)
+	}
+	if strings.Count(line, "--sandbox read-only") != 1 {
+		t.Fatalf("%s = %q, want one read-only sandbox flag sequence", source, line)
+	}
+	// No choice pairs on-request with workspace-write, so that request
+	// narrows to suggest's read-only sandbox.
+	if strings.Contains(line, "workspace-write") {
+		t.Fatalf("%s = %q, want suggest's read-only sandbox only", source, line)
+	}
+}
+
 func TestResolveProviderChainCodexSuggestArgsReplaceInheritedUnrestricted(t *testing.T) {
 	builtinCodex := "builtin:codex"
-	providers := map[string]ProviderSpec{
-		"codex-suggest": {
-			Base: &builtinCodex,
-			Args: []string{
-				"--ask-for-approval",
-				"untrusted",
-				"--sandbox",
-				"read-only",
-			},
+	for _, tt := range codexSuggestArgShapes {
+		t.Run(tt.name, func(t *testing.T) {
+			providers := map[string]ProviderSpec{
+				"codex-suggest": {Base: &builtinCodex, Args: tt.args},
+			}
+
+			resolved, err := ResolveProviderChain("codex-suggest", providers["codex-suggest"], providers)
+			if err != nil {
+				t.Fatalf("ResolveProviderChain: %v", err)
+			}
+			if len(resolved.Args) != 0 {
+				t.Fatalf("Args = %v, want schema-managed args stripped", resolved.Args)
+			}
+			if got := resolved.EffectiveDefaults["permission_mode"]; got != "suggest" {
+				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want suggest", got)
+			}
+			assertCodexSuggestPermissionFlags(t, "ResolveDefaultArgs()", strings.Join(resolved.ResolveDefaultArgs(), " "))
+		})
+	}
+}
+
+func TestResolveProviderCodexAgentSuggestArgsReplaceUnrestrictedDefault(t *testing.T) {
+	// Agent args are the leaf layer, and every schema flag in these shapes
+	// belongs to permission_mode, which they select, so they are normalized
+	// like provider args. The launch builder strips every schema flag group
+	// before it appends the effective defaults, so a shape that left
+	// permission_mode at the unrestricted default would launch with the
+	// bypass flag in place of the approvals the agent asked for.
+	for _, tt := range codexSuggestArgShapes {
+		t.Run(tt.name, func(t *testing.T) {
+			agent := &Agent{Name: "scout", Provider: "codex", Args: tt.args}
+			rp, err := ResolveProvider(agent, nil, explicitBuiltins("codex"), lookPathOnly("codex"))
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			if len(rp.Args) != 0 {
+				t.Fatalf("Args = %v, want schema-managed agent args stripped", rp.Args)
+			}
+			if got := rp.EffectiveDefaults["permission_mode"]; got != "suggest" {
+				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want suggest", got)
+			}
+			launch, err := BuildProviderLaunchCommand("", rp, nil, "")
+			if err != nil {
+				t.Fatalf("BuildProviderLaunchCommand: %v", err)
+			}
+			assertCodexSuggestPermissionFlags(t, "BuildProviderLaunchCommand()", launch.Command)
+			// Session templates join the command and default args without
+			// the launch builder's strip, so both compositions must agree.
+			templateLine := rp.CommandString() + " " + strings.Join(rp.ResolveDefaultArgs(), " ")
+			assertCodexSuggestPermissionFlags(t, "CommandString()+ResolveDefaultArgs()", templateLine)
+		})
+	}
+}
+
+func TestResolveProviderCodexAgentNeverArgs(t *testing.T) {
+	// --ask-for-approval never is one group of the auto-edit pair, so without
+	// --sandbox workspace-write it selects no permission_mode. Beside a sandbox
+	// both compositions pass what the agent wrote and leave out the unrestricted
+	// default, which would win over --sandbox. Alone it restricts nothing: the
+	// default stays, without the flag, since codex refuses to start with both.
+	const bypass = "--dangerously-bypass-approvals-and-sandbox"
+	tests := []struct {
+		name     string
+		args     []string
+		wantArgs []string // on the launch line
+		wantMode string
+	}{
+		{name: "lone never", args: []string{"--ask-for-approval", "never"}, wantArgs: []string{bypass}, wantMode: "unrestricted"},
+		{name: "never with read-only", args: []string{"--ask-for-approval", "never", "--sandbox", "read-only"}, wantArgs: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
+		{name: "read-only before never", args: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, wantArgs: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agent := &Agent{Name: "scout", Provider: "codex", Args: tt.args}
+			rp, err := ResolveProvider(agent, nil, explicitBuiltins("codex"), lookPathOnly("codex"))
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			if !slices.Equal(rp.Args, tt.args) {
+				t.Fatalf("Args = %v, want the agent args kept as written %v", rp.Args, tt.args)
+			}
+			if got := rp.EffectiveDefaults["permission_mode"]; got != tt.wantMode {
+				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want %q", got, tt.wantMode)
+			}
+			// --sandbox read-only selects sandbox on its own, but the args
+			// are kept whole, so nothing is inferred from them.
+			if got := rp.EffectiveDefaults["sandbox"]; got != "" {
+				t.Fatalf("EffectiveDefaults[sandbox] = %q, want nothing inferred from args kept as written", got)
+			}
+			launch, err := BuildProviderLaunchCommand("", rp, nil, "")
+			if err != nil {
+				t.Fatalf("BuildProviderLaunchCommand: %v", err)
+			}
+			template, err := ProviderTemplateCommand(rp, "", nil, nil)
+			if err != nil {
+				t.Fatalf("ProviderTemplateCommand: %v", err)
+			}
+			want := "codex " + shellquote.Join(tt.wantArgs)
+			for source, command := range map[string]string{"BuildProviderLaunchCommand()": launch.Command, "ProviderTemplateCommand()": template} {
+				if command != want {
+					t.Fatalf("%s = %q, want %q", source, command, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveProviderAgentArgsOverrideSameLayerOptionDefaults(t *testing.T) {
+	tests := []struct {
+		name           string
+		args           []string
+		optionDefaults map[string]string
+		wantArgs       []string
+		wantMode       string
+	}{
+		{
+			name:           "args override the agent's permission_mode default",
+			args:           []string{"--ask-for-approval", "on-request"},
+			optionDefaults: map[string]string{"permission_mode": "auto-edit"},
+			wantMode:       "suggest",
+		},
+		{
+			name:           "agent default applies when args name no option",
+			args:           []string{"--search"},
+			optionDefaults: map[string]string{"permission_mode": "auto-edit"},
+			wantArgs:       []string{"--search"},
+			wantMode:       "auto-edit",
+		},
+		{
+			// The default sets permission_mode, but the args alone select
+			// nothing, so they are not normalized against it.
+			name:           "args that select no option stay as written beside the agent default",
+			args:           []string{"--ask-for-approval", "never"},
+			optionDefaults: map[string]string{"permission_mode": "auto-edit"},
+			wantArgs:       []string{"--ask-for-approval", "never"},
+			wantMode:       "auto-edit",
+		},
+		{
+			name:     "args with no schema flag keep the provider default",
+			args:     []string{"--search"},
+			wantArgs: []string{"--search"},
+			wantMode: "unrestricted",
 		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agent := &Agent{Name: "scout", Provider: "codex", Args: tt.args, OptionDefaults: tt.optionDefaults}
+			rp, err := ResolveProvider(agent, nil, explicitBuiltins("codex"), lookPathOnly("codex"))
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			if !slices.Equal(rp.Args, tt.wantArgs) {
+				t.Fatalf("Args = %v, want %v", rp.Args, tt.wantArgs)
+			}
+			if got := rp.EffectiveDefaults["permission_mode"]; got != tt.wantMode {
+				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want %q", got, tt.wantMode)
+			}
+			// The caller's map is configuration; inference must not write
+			// into it.
+			if tt.optionDefaults != nil && tt.optionDefaults["permission_mode"] != "auto-edit" {
+				t.Fatalf("agent OptionDefaults mutated to %v", tt.optionDefaults)
+			}
+		})
+	}
+}
 
-	resolved, err := ResolveProviderChain("codex-suggest", providers["codex-suggest"], providers)
-	if err != nil {
-		t.Fatalf("ResolveProviderChain: %v", err)
-	}
-	if len(resolved.Args) != 0 {
-		t.Fatalf("Args = %v, want schema-managed args stripped", resolved.Args)
-	}
-	if got := resolved.EffectiveDefaults["permission_mode"]; got != "suggest" {
-		t.Fatalf("EffectiveDefaults[permission_mode] = %q, want suggest", got)
-	}
-	defaultArgs := resolved.ResolveDefaultArgs()
-	defaultLine := strings.Join(defaultArgs, " ")
-	if strings.Contains(defaultLine, "--dangerously-bypass-approvals-and-sandbox") {
-		t.Fatalf("ResolveDefaultArgs() = %v, preserved inherited unrestricted flag", defaultArgs)
-	}
-	if !strings.Contains(defaultLine, "--ask-for-approval untrusted --sandbox read-only") {
-		t.Fatalf("ResolveDefaultArgs() = %v, missing suggest permission flags", defaultArgs)
-	}
-	if strings.Count(defaultLine, "--sandbox read-only") != 1 {
-		t.Fatalf("ResolveDefaultArgs() = %v, want one read-only sandbox flag sequence", defaultArgs)
+func TestResolveProviderChainCodexResumeApprovalPolicyBlocksBypassDefault(t *testing.T) {
+	// codex refuses --dangerously-bypass-approvals-and-sandbox beside
+	// --ask-for-approval, so a resume_command that names an approval policy
+	// already carries permission_mode and must not get the unrestricted
+	// default inserted. The match is on the flag, so a policy that selects
+	// no choice, or that codex retired, is kept as written too.
+	builtinCodex := "builtin:codex"
+	for _, policy := range []string{"on-request", "never", "untrusted"} {
+		t.Run(policy, func(t *testing.T) {
+			providers := map[string]ProviderSpec{
+				"codex-ask": {
+					Base:          &builtinCodex,
+					ResumeCommand: "codex resume {{.SessionKey}} --ask-for-approval " + policy,
+				},
+			}
+
+			resolved, err := ResolveProviderChain("codex-ask", providers["codex-ask"], providers)
+			if err != nil {
+				t.Fatalf("ResolveProviderChain: %v", err)
+			}
+			if strings.Contains(resolved.ResumeCommand, "--dangerously-bypass-approvals-and-sandbox") {
+				t.Fatalf("ResumeCommand = %q, inserted the bypass default beside an explicit approval policy", resolved.ResumeCommand)
+			}
+			if !strings.Contains(resolved.ResumeCommand, "{{.SessionKey}} --ask-for-approval "+policy) {
+				t.Fatalf("ResumeCommand = %q, lost the explicit approval policy", resolved.ResumeCommand)
+			}
+		})
 	}
 }
 
@@ -1825,6 +2064,78 @@ func TestResolveProviderOpenCodeStartupDialogPolicyInheritedByWrapper(t *testing
 	}
 }
 
+// TestResolvedProviderHookSuppliesRolePerTurn pins the per-turn role-hook
+// capability as a family fact: builtin opencode/mimocode carry it, a wrapped
+// custom provider inherits it through BuiltinAncestor, providers whose hooks
+// deliver context once at SessionStart (pi) or have no hook (zcode) do not,
+// and a fully custom provider with no builtin ancestor never claims it.
+func TestResolvedProviderHookSuppliesRolePerTurn(t *testing.T) {
+	var nilProvider *ResolvedProvider
+	if nilProvider.HookSuppliesRolePerTurn() {
+		t.Fatal("nil ResolvedProvider must report false")
+	}
+
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{
+		{provider: "opencode", want: true},
+		{provider: "mimocode", want: true},
+		{provider: "pi", want: false},
+		{provider: "claude", want: false},
+		{provider: "codex", want: false},
+		{provider: "zcode", want: false},
+	} {
+		agent := &Agent{Name: "worker", Provider: tc.provider}
+		providers := map[string]ProviderSpec{tc.provider: BuiltinProviderAlias(tc.provider)}
+		rp, err := ResolveProvider(agent, nil, providers, func(string) (string, error) { return "/usr/bin/x", nil })
+		if err != nil {
+			t.Fatalf("ResolveProvider(%s): %v", tc.provider, err)
+		}
+		if got := rp.HookSuppliesRolePerTurn(); got != tc.want {
+			t.Errorf("%s HookSuppliesRolePerTurn() = %v, want %v", tc.provider, got, tc.want)
+		}
+	}
+
+	base := "builtin:opencode"
+	wrapped := map[string]ProviderSpec{"wrapped-opencode": {Base: &base}}
+	rp, err := ResolveProvider(&Agent{Name: "worker", Provider: "wrapped-opencode"}, nil, wrapped, lookPathOnly("opencode"))
+	if err != nil {
+		t.Fatalf("ResolveProvider(wrapped-opencode): %v", err)
+	}
+	if !rp.HookSuppliesRolePerTurn() {
+		t.Errorf("wrapped base=builtin:opencode HookSuppliesRolePerTurn() = false, want true (inherited via BuiltinAncestor %q)", rp.BuiltinAncestor)
+	}
+
+	standalone := ""
+	custom := map[string]ProviderSpec{"custom": {Base: &standalone, Command: "custom-agent", SupportsHooks: boolPtr(true)}}
+	rp, err = ResolveProvider(&Agent{Name: "worker", Provider: "custom"}, nil, custom, lookPathOnly("custom-agent"))
+	if err != nil {
+		t.Fatalf("ResolveProvider(custom): %v", err)
+	}
+	if rp.HookSuppliesRolePerTurn() {
+		t.Error("fully custom provider with no builtin ancestor must not claim a per-turn role hook")
+	}
+
+	// An explicit standalone provider (base = "") that happens to carry a
+	// builtin NAME is not the builtin: BuiltinFamily is empty even though
+	// resolveProviderKind still reports the name. The capability is a fact
+	// about the builtin overlay, so it must follow BuiltinAncestor alone.
+	for _, name := range []string{"opencode", "mimocode"} {
+		shadow := map[string]ProviderSpec{name: {Base: &standalone, Command: name + "-custom", SupportsHooks: boolPtr(true)}}
+		rp, err := ResolveProvider(&Agent{Name: "worker", Provider: name}, nil, shadow, lookPathOnly(name+"-custom"))
+		if err != nil {
+			t.Fatalf("ResolveProvider(standalone %s): %v", name, err)
+		}
+		if rp.BuiltinAncestor != "" {
+			t.Fatalf("standalone %s BuiltinAncestor = %q, want empty", name, rp.BuiltinAncestor)
+		}
+		if rp.HookSuppliesRolePerTurn() {
+			t.Errorf("standalone provider named %q (base = \"\") must not claim a per-turn role hook (Kind=%q Name=%q)", name, rp.Kind, rp.Name)
+		}
+	}
+}
+
 // --- Tri-state capability bool tests ---
 //
 // These verify the three-way *bool semantics for SupportsHooks,
@@ -1988,6 +2299,48 @@ func TestAgentHasHooks_ClaudeAlways(t *testing.T) {
 	}
 }
 
+// TestAgentHasHooks_ManagedOverlayHooksByDefault pins the default for
+// builtins whose bundled overlay hook gc stages for the launch family
+// unconditionally and which primes the session on its own (opencode and
+// mimocode): the agent is hook-enabled without install_agent_hooks or
+// hooks_installed. hooks_installed = false stays the explicit opt-out, an
+// explicit standalone provider (base = "") that carries the builtin name has
+// no builtin family and is not covered, and a wrapped provider inherits the
+// default through its ancestor.
+func TestAgentHasHooks_ManagedOverlayHooksByDefault(t *testing.T) {
+	ws := &Workspace{Name: "test"}
+	for _, name := range []string{"opencode", "mimocode"} {
+		if !AgentHasHooks(&Agent{Name: "worker"}, ws, name, nil) {
+			t.Errorf("%s with no install_agent_hooks should have hooks by default (overlay staged unconditionally)", name)
+		}
+		if !AgentHasHooks(&Agent{Name: "worker"}, ws, name, map[string]ProviderSpec{name: BuiltinProviderAlias(name)}) {
+			t.Errorf("%s via builtin alias should have hooks by default", name)
+		}
+		no := false
+		if AgentHasHooks(&Agent{Name: "worker", HooksInstalled: &no}, ws, name, nil) {
+			t.Errorf("%s with hooks_installed = false must opt out", name)
+		}
+		standalone := ""
+		shadow := map[string]ProviderSpec{name: {Base: &standalone, Command: name + "-custom"}}
+		if AgentHasHooks(&Agent{Name: "worker"}, ws, name, shadow) {
+			t.Errorf("standalone [providers.%s] base = \"\" has no builtin family and must not be hook-enabled by default", name)
+		}
+	}
+	base := "builtin:opencode"
+	wrapped := map[string]ProviderSpec{"wrapped-opencode": {Base: &base}}
+	if !AgentHasHooks(&Agent{Name: "worker"}, ws, "wrapped-opencode", wrapped) {
+		t.Error("wrapped base=builtin:opencode should inherit the managed-overlay default")
+	}
+	// Providers whose staged hook primes once at SessionStart and defers to
+	// the launch-time prompt keep the pre-existing default: not hook-enabled
+	// unless install_agent_hooks or hooks_installed says so.
+	for _, name := range []string{"pi", "codex", "antigravity", "gemini", "kimi", "kiro", "cursor", "copilot", "omp"} {
+		if AgentHasHooks(&Agent{Name: "worker"}, ws, name, nil) {
+			t.Errorf("%s must not be hook-enabled by default", name)
+		}
+	}
+}
+
 func TestAgentHasHooks_InstallHooksMatch(t *testing.T) {
 	agent := &Agent{Name: "worker"}
 	ws := &Workspace{InstallAgentHooks: []string{"gemini", "opencode"}}
@@ -2038,8 +2391,10 @@ func TestAgentHasHooks_AgentLevelInstallHooks(t *testing.T) {
 	if !AgentHasHooks(agent, ws, "copilot", nil) {
 		t.Error("agent install_agent_hooks should be checked")
 	}
-	if AgentHasHooks(agent, ws, "opencode", nil) {
-		t.Error("opencode not in agent install_agent_hooks")
+	// codex has no managed-overlay default (unlike opencode, which is
+	// hook-enabled regardless of the list), so it is the right negative.
+	if AgentHasHooks(agent, ws, "codex", nil) {
+		t.Error("codex not in agent install_agent_hooks")
 	}
 }
 
@@ -2200,6 +2555,7 @@ func TestMergeProviderOverBuiltinFieldSync(t *testing.T) {
 		PromptFlag:             "--prompt",
 		ReadyDelayMs:           5000,
 		ReadyPromptPrefix:      "$ ",
+		NotReadyMarkers:        []string{"not ready"},
 		ProcessNames:           []string{"custom"},
 		EmitsPermissionWarning: boolPtr(true),
 		AcceptStartupDialogs:   boolPtr(true),
@@ -2217,10 +2573,13 @@ func TestMergeProviderOverBuiltinFieldSync(t *testing.T) {
 		OptionDefaults:         map[string]string{"permission_mode": "yolo"},
 		OptionsSchema:          []ProviderOption{{Key: "model"}},
 		UpstreamEnv:            UpstreamEnvBinding{BaseURL: "X_BASE_URL", APIKey: "X_API_KEY", AuthToken: "X_AUTH_TOKEN"},
+		ProgramStatus:          ProgramStatusBinding{Protocol: ProgramStatusProtocolOSC7501, App: "custom", Relay: boolPtr(true), Env: map[string]string{"P": "1"}},
 		PrintArgs:              []string{"-p"},
 		TitleModel:             "haiku",
 		ACPCommand:             "custom-acp",
 		ACPArgs:                []string{"acp-mode"},
+		optionFlags:            map[string][]string{"sandbox": {"-s", "read-only"}},
+		readFlags:              map[string][]string{"sandbox": {"--sandbox", "read-only"}},
 	}
 
 	// Verify every field on city is non-zero (catches new fields not added to test data).

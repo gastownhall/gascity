@@ -56,6 +56,36 @@ Two TOML fields, one per scope, describe endpoint ownership:
 - **`explicit`** — The rig pins its own external endpoint. Use for
   cross-city rigs or rigs pointing at a shared Dolt cluster.
 
+`gc.endpoint_origin` describes endpoint ownership, not JSONL retention. To
+keep a city-root `.beads/issues.jsonl` on disk, leave the city origin as
+`managed_city` or `city_canonical` and change the existing
+`export.auto: false` line in that scope's `.beads/config.yaml` to
+`export.auto: true`. Running `bd config set export.auto true` from the scope
+root makes the same change. Gas City preserves that explicit setting and
+skips stale-JSONL cleanup for the scope. Do not append a second
+`export.auto` key instead: bd cannot parse a `config.yaml` with a duplicate
+key and ignores the whole file, and Gas City honors only the first
+occurrence, so the scope stays opted out and the file is still removed. Do
+not use `explicit` at city scope; it is a rig-only endpoint origin and fails
+canonical validation.
+Every supported `bd` (1.4.0 or newer) imports a present `issues.jsonl` only
+into an empty database, so the retained file is never re-applied over
+existing Dolt data.
+
+The opt-out buys retention, not freshness. Gas City still forces
+`BD_EXPORT_AUTO=false` on its own `bd` calls — `gc bd`, controllers,
+dispatch, mail — so those writes do not re-export the file, and the retained
+`issues.jsonl` drifts from Dolt with no warning. Refresh it out of band from
+the scope root with `bd export -o .beads/issues.jsonl`, and note that
+`bd export` omits infrastructure beads and memories unless you pass
+`--include-infra`, `--include-memories`, or `--all`. Plain `bd` run in the
+scope, from a shell or an agent session, does not get the
+`BD_EXPORT_AUTO=false` override: it follows `export.auto: true`, so its
+writes can re-export the file too. Use `gc bd` instead if the file should
+change only when you refresh it. Rolling back to a Gas City build from
+before this opt-out existed rewrites `export.auto` back to `false` and reaps
+the file once.
+
 ## What NOT to do
 
 These are the edits mayors try first, all of which self-revert at
@@ -130,6 +160,11 @@ Pins `explicit` origin to `<H>:<P>`. Use this for cross-city rigs
 or rigs pointing at a shared/external Dolt cluster. Add
 `--adopt-unverified` if you need to record the endpoint before the
 target is reachable.
+
+A database another live city already uses as the same rig, or as its
+city store, is one store for two cities, and they take each other's
+work: `gc start` refuses the city while that lasts. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
 
 ### Inspect current state
 

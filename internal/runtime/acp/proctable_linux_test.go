@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,25 +15,29 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/gastownhall/gascity/internal/bazeltest"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
 
 // snapshotProcRoot copies the scanner-visible /proc files (environ, stat,
-// comm) of the given pids into a fresh fake procfs root. The proctable scanner
-// refuses the live /proc under go test (gastownhall/gascity#2839) so a test run
-// on a host with a live fleet cannot reap real agents; a snapshot restricted to
-// the test's own processes keeps that guarantee while still exercising the
-// real root-detection rules against real process state. Pids that are already
-// gone are omitted, so a rescan after a kill observes the kill.
+// comm, status) of the given pids into a fresh fake procfs root. The proctable
+// scanner refuses the live /proc under go test (gastownhall/gascity#2839) so a
+// test run on a host with a live fleet cannot reap real agents; a snapshot
+// restricted to the test's own processes keeps that guarantee while still
+// exercising the real root-detection rules against real process state. Pids
+// that are already gone are omitted, so a rescan after a kill observes the
+// kill.
 func snapshotProcRoot(t *testing.T, pids ...int) string {
 	t.Helper()
 	root := t.TempDir()
 	for _, pid := range pids {
 		src := filepath.Join("/proc", strconv.Itoa(pid))
-		files := make(map[string][]byte, 3)
+		files := make(map[string][]byte, 4)
 		complete := true
-		for _, name := range []string{"environ", "stat", "comm"} {
+		for _, name := range []string{"environ", "stat", "comm", "status"} {
 			data, err := os.ReadFile(filepath.Join(src, name))
 			if err != nil {
 				complete = false
@@ -60,42 +65,45 @@ func snapshotProcRoot(t *testing.T, pids ...int) string {
 // duration of fn.
 func scanSnapshot(t *testing.T, fn func(), pids ...int) {
 	t.Helper()
-	restore := proctable.SetScanRootForTesting(snapshotProcRoot(t, pids...))
-	defer restore()
+	proctable.SetScanRootForTesting(t, snapshotProcRoot(t, pids...))
 	fn()
 }
 
 // orphaningACPCommand wraps the fake ACP agent so that, before it execs, it
 // starts a tool child in its own session (setsid) — the shape of an agent tool
 // subprocess that escapes the agent's process group and outlives it. The tool
-// child's pid is written to pidFile. Its stdio is detached so it cannot hold
-// the agent's pipes open. Its duration differs from the proctable package's
-// setsid repro, which finds its own child with pgrep -f 'sleep 300' and would
-// pick up this one when the packages' tests run concurrently.
-func orphaningACPCommand(pidFile string) string {
-	return fmt.Sprintf("setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $! > %q; %s", pidFile, fakeACPShellCommand())
-}
-
-func readPIDFile(t *testing.T, path string) int {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read pid file: %v", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 1 {
-		t.Fatalf("pid file %q holds %q: %v", path, data, err)
-	}
-	return pid
+// child writes its own pid to pidFIFO from inside its new session, so the pid
+// arrives only after setsid has taken it out of the agent's process group: the
+// agent shell's $! is known right after fork, before the child has escaped,
+// and a test that signals the agent's group in that window kills the child
+// with it. The tool child stays a shell rather than exec'ing sleep, so the
+// reported pid keeps a stable identity (an exec in flight can hide the process
+// from a scan); its sleep child is never a root. Its stdio is detached so it
+// cannot hold the agent's pipes open. Its duration differs from the proctable
+// package's setsid repro, which finds its own child with pgrep -f 'sleep 300'
+// and would pick up this one when the packages' tests run concurrently.
+func orphaningACPCommand(pidFIFO string) string {
+	return fmt.Sprintf("setsid sh -c 'echo $$ > %q; sleep 600; :' </dev/null >/dev/null 2>&1 & %s", pidFIFO, fakeACPShellCommand())
 }
 
 // startOrphaningSession starts a fake ACP agent carrying sessionID on p and
-// returns the agent root pid and its setsid'd tool child's pid.
+// returns the agent root pid and its setsid'd tool child's pid. It returns
+// only once the tool child has left the agent's process group.
 func startOrphaningSession(t *testing.T, p *Provider, name, sessionID, city string) (agentPID, toolPID int) {
 	t.Helper()
-	pidFile := filepath.Join(t.TempDir(), "tool.pid")
+	pidFIFO := filepath.Join(t.TempDir(), "tool.pid")
+	if err := syscall.Mkfifo(pidFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	// The tool child's write blocks until a reader opens the fifo, so read it
+	// in the background while Start runs the handshake.
+	pidData := make(chan []byte, 1)
+	go func() {
+		data, _ := os.ReadFile(pidFIFO)
+		pidData <- data
+	}()
 	err := p.Start(context.Background(), name, runtime.Config{
-		Command: orphaningACPCommand(pidFile),
+		Command: orphaningACPCommand(pidFIFO),
 		WorkDir: t.TempDir(),
 		Env: map[string]string{
 			"GC_SESSION_ID": sessionID,
@@ -114,10 +122,19 @@ func startOrphaningSession(t *testing.T, p *Provider, name, sessionID, city stri
 		t.Fatalf("no live conn tracked for %q", name)
 	}
 	agentPID = sc.cmd.Process.Pid
-	// The pid file is written before the shell execs the agent, and Start
-	// returns only after the agent answered the handshake, so it exists now.
-	toolPID = readPIDFile(t, pidFile)
-	t.Cleanup(func() { _ = syscall.Kill(toolPID, syscall.SIGKILL) })
+	select {
+	case data := <-pidData:
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || pid <= 1 {
+			t.Fatalf("tool child reported pid %q: %v", data, err)
+		}
+		toolPID = pid
+	case <-time.After(10 * time.Second):
+		t.Fatal("tool child never reported its pid from its own session")
+	}
+	// The tool child leads its own process group; kill the group so its sleep
+	// child goes with it.
+	t.Cleanup(func() { _ = syscall.Kill(-toolPID, syscall.SIGKILL) })
 	return agentPID, toolPID
 }
 
@@ -403,6 +420,133 @@ func TestFindRuntimesBySessionIDTracksForeignOwnedSession(t *testing.T) {
 // tracked: the crashed session's escaped tool child is an orphan while the
 // live session's agent is not.
 func TestFindRuntimesBySessionIDTracksPerSessionAcrossSessions(t *testing.T) {
+	checkCrossSessionOrphanScan(t)
+}
+
+// orphanScanRoleEnv selects the role a re-executed test binary plays in
+// TestFindRuntimesBySessionIDFindsOrphansAdoptedByAnAncestorSubreaper and
+// TestFindRuntimesBySessionIDLeavesALiveAncestorsOwnChildOwned.
+const orphanScanRoleEnv = "GC_ACP_ORPHAN_SCAN_ROLE"
+
+// ownChildPIDEnv passes the scanner role the pid of its parent's own
+// session-tagged child.
+const ownChildPIDEnv = "GC_ACP_OWN_CHILD_PID"
+
+// runTestInRole re-executes this test binary to run only t's test, in role,
+// with env added to its environment.
+func runTestInRole(t *testing.T, role string, env ...string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(append(bazeltest.HelperProcessEnv(os.Environ()), orphanScanRoleEnv+"="+role), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s role failed: %v\n%s", role, err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("%s role did not run the test:\n%s", role, out)
+	}
+}
+
+// A dead session's escaped tool is adopted by the nearest subreaper ancestor
+// of its dead parent. That need not be pid 1 or a process named systemd: under
+// Bazel's local process-wrapper, a container init or any
+// PR_SET_CHILD_SUBREAPER supervisor it is that process, and the orphan sweep's
+// scan must still find the tool there. A helper parent marks itself a
+// subreaper and runs the cross-session scenario below it, the way
+// process-wrapper runs a test action.
+func TestFindRuntimesBySessionIDFindsOrphansAdoptedByAnAncestorSubreaper(t *testing.T) {
+	switch role := os.Getenv(orphanScanRoleEnv); role {
+	case "":
+		runTestInRole(t, "subreaper")
+	case "subreaper":
+		if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+			t.Fatalf("PR_SET_CHILD_SUBREAPER: %v", err)
+		}
+		runTestInRole(t, "scanner")
+	case "scanner":
+		tool := checkCrossSessionOrphanScan(t)
+		if tool.PPID != os.Getppid() {
+			t.Fatalf("dead session tool parent = %d, want the helper subreaper %d; the test no longer models adoption by an ancestor subreaper", tool.PPID, os.Getppid())
+		}
+	default:
+		t.Fatalf("unknown %s=%q", orphanScanRoleEnv, role)
+	}
+}
+
+// A live ancestor of the scanner that never set PR_SET_CHILD_SUBREAPER is not
+// an adopter, so its own child is owned, not orphaned, even when that child
+// is a session root whose session has no row: bash running gc beside a
+// session-tagged program it spawned itself. A helper parent that is no
+// subreaper starts such a child and runs the scanner below it. The empty-id
+// scan, the one the orphan sweep reaps from, must leave the child out, while
+// it still finds a crashed session's escaped tool, which the kernel did
+// reparent.
+func TestFindRuntimesBySessionIDLeavesALiveAncestorsOwnChildOwned(t *testing.T) {
+	switch role := os.Getenv(orphanScanRoleEnv); role {
+	case "":
+		runTestInRole(t, "ancestor")
+	case "ancestor":
+		own := exec.Command("sleep", "600")
+		own.Env = append(os.Environ(), "GC_SESSION_ID=sid-"+testName()+"-own-child", "GC_CITY_PATH="+t.TempDir())
+		if err := own.Start(); err != nil {
+			t.Fatalf("starting own child: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = own.Process.Kill()
+			_ = own.Wait()
+		})
+		runTestInRole(t, "scanner", ownChildPIDEnv+"="+strconv.Itoa(own.Process.Pid))
+	case "scanner":
+		ownChild, err := strconv.Atoi(os.Getenv(ownChildPIDEnv))
+		if err != nil || ownChild <= 1 {
+			t.Fatalf("%s=%q: %v", ownChildPIDEnv, os.Getenv(ownChildPIDEnv), err)
+		}
+		if ppid := readPPID(t, ownChild); ppid != os.Getppid() {
+			t.Fatalf("own child %d has parent %d, want the live ancestor %d", ownChild, ppid, os.Getppid())
+		}
+		p := newTestProvider(t)
+		var found []runtime.LiveRuntime
+		scanSnapshot(t, func() {
+			// The child is a session root in every other respect, so only the
+			// adopter rule can keep it out of the orphan scan.
+			if !proctable.IsScanRoot(ownChild) {
+				t.Fatalf("own child %d is not a scan root; the test no longer models a session-tagged child", ownChild)
+			}
+			found = findOnly(t, p, "")
+		}, ownChild)
+		if len(found) != 0 {
+			t.Fatalf("orphan scan found %+v, want the live ancestor's own child %d left owned", found, ownChild)
+		}
+		checkCrossSessionOrphanScan(t)
+	default:
+		t.Fatalf("unknown %s=%q", orphanScanRoleEnv, role)
+	}
+}
+
+// readPPID reads pid's parent from /proc/<pid>/stat.
+func readPPID(t *testing.T, pid int) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		t.Fatalf("reading stat of %d: %v", pid, err)
+	}
+	fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
+	if len(fields) < 2 {
+		t.Fatalf("malformed stat of %d: %q", pid, data)
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		t.Fatalf("parent in stat of %d: %v", pid, err)
+	}
+	return ppid
+}
+
+// checkCrossSessionOrphanScan runs a live and a crashed session side by side
+// and checks that the empty-id scan reports the crashed session's escaped
+// tool alone, untracked, while the live session's own scan tracks its agent.
+// It returns the tool's scan record.
+func checkCrossSessionOrphanScan(t *testing.T) runtime.LiveRuntime {
+	t.Helper()
 	p := newTestProvider(t)
 	city := t.TempDir()
 	liveName, deadName := testName()+"-live", testName()+"-dead"
@@ -421,21 +565,27 @@ func TestFindRuntimesBySessionIDTracksPerSessionAcrossSessions(t *testing.T) {
 		t.Fatal("agent conn did not observe the process exit")
 	}
 
+	// The empty-id scan is the orphan sweep's: only reparented roots
+	// (proctable.OrphanCandidate, mc-ygved), so the live agent, still this
+	// test's child, is not in it, and the dead session's escaped tool is.
 	var found []runtime.LiveRuntime
 	scanSnapshot(t, func() { found = findOnly(t, p, "") }, liveAgent, liveTool, deadAgent, deadTool)
 	byPID := make(map[int]runtime.LiveRuntime, len(found))
 	for _, r := range found {
 		byPID[r.PID] = r
 	}
-	if len(found) != 2 {
-		t.Fatalf("found = %+v, want the live agent root and the dead session's tool root", found)
-	}
-	if r, ok := byPID[liveAgent]; !ok || !r.IsTracked || r.ProviderName != liveName {
-		t.Fatalf("live agent = %+v (present %v), want tracked as %q", r, ok, liveName)
+	if len(found) != 1 {
+		t.Fatalf("found = %+v, want the dead session's tool root alone", found)
 	}
 	if r, ok := byPID[deadTool]; !ok || r.IsTracked || r.ProviderName != "" {
 		t.Fatalf("dead session tool = %+v (present %v), want untracked", r, ok)
 	}
+	// The live session's own scan still tracks its agent.
+	scanSnapshot(t, func() { found = findOnly(t, p, "sid-"+liveName) }, liveAgent, liveTool, deadAgent, deadTool)
+	if len(found) != 1 || found[0].PID != liveAgent || !found[0].IsTracked || found[0].ProviderName != liveName {
+		t.Fatalf("live agent = %+v, want tracked as %q", found, liveName)
+	}
+	return byPID[deadTool]
 }
 
 // The reservation is in the table before the agent's control socket is bound.
@@ -460,9 +610,8 @@ func TestFindRuntimesBySessionIDTracksOwnedHandshakeBeforeSocketBind(t *testing.
 	if err := os.WriteFile(filepath.Join(root, strconv.Itoa(agentPID), "environ"), []byte(environ), 0o644); err != nil {
 		t.Fatalf("write environ: %v", err)
 	}
-	restore := proctable.SetScanRootForTesting(root)
+	proctable.SetScanRootForTesting(t, root)
 	found := findOnly(t, p, sessionID)
-	restore()
 
 	if len(found) != 1 || !found[0].IsTracked || found[0].ProviderName != name {
 		t.Fatalf("found = %+v, want the handshaking agent tracked as %q", found, name)

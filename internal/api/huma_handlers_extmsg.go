@@ -90,6 +90,11 @@ func (s *Server) humaHandleExtMsgInbound(ctx context.Context, input *ExtMsgInbou
 			}
 		}
 		message := *input.Body.Message
+		if result != nil && result.TranscriptEntry != nil {
+			// On redelivery the original persisted assertion wins, just as
+			// it does in transcript retrieval.
+			message.Attribution = result.TranscriptEntry.Attribution
+		}
 		s.runBackground(func(ctx context.Context) {
 			s.extmsgNotifyInboundMembers(ctx, message)
 		})
@@ -186,6 +191,7 @@ func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutb
 
 // humaHandleExtMsgBindingList is the Huma-typed handler for GET /v0/extmsg/bindings.
 func (s *Server) humaHandleExtMsgBindingList(ctx context.Context, input *ExtMsgBindingListInput) (*ListOutput[extmsg.SessionBindingRecord], error) {
+	index := s.latestIndex()
 	svc, err := s.humaExtmsgServices()
 	if err != nil {
 		return nil, err
@@ -203,7 +209,7 @@ func (s *Server) humaHandleExtMsgBindingList(ctx context.Context, input *ExtMsgB
 		bindings = []extmsg.SessionBindingRecord{}
 	}
 	return &ListOutput[extmsg.SessionBindingRecord]{
-		Index: s.latestIndex(),
+		Index: index,
 		Body:  ListBody[extmsg.SessionBindingRecord]{Items: bindings, Total: len(bindings)},
 	}, nil
 }
@@ -231,7 +237,7 @@ func (s *Server) humaHandleExtMsgBind(ctx context.Context, input *ExtMsgBindInpu
 		// the delivery layer can cold-wake a session for. Persist the
 		// configured identity so the binding stays unambiguous even when
 		// a later config change makes the bare name ambiguous.
-		spec, ok, err := s.findNamedSessionSpecForTarget(s.state.SessionsBeadStore().Store, agentName)
+		spec, ok, err := s.findNamedSessionSpecForTarget(agentName)
 		if err != nil {
 			return nil, apierr.InvalidRequest.Msg(fmt.Sprintf("resolving agent %q: %s", agentName, err))
 		}
@@ -436,6 +442,7 @@ func (s *Server) humaHandleExtMsgParticipantRemove(ctx context.Context, input *E
 
 // humaHandleExtMsgTranscriptList is the Huma-typed handler for GET /v0/extmsg/transcript.
 func (s *Server) humaHandleExtMsgTranscriptList(ctx context.Context, input *ExtMsgTranscriptListInput) (*ListOutput[extmsg.ConversationTranscriptRecord], error) {
+	index := s.latestIndex()
 	svc, err := s.humaExtmsgServices()
 	if err != nil {
 		return nil, err
@@ -452,11 +459,12 @@ func (s *Server) humaHandleExtMsgTranscriptList(ctx context.Context, input *ExtM
 
 	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "api"}
 	entries, err := svc.Transcript.List(ctx, extmsg.ListTranscriptInput{
-		Caller:        caller,
-		Conversation:  ref,
-		AfterSequence: input.AfterSequence,
-		Limit:         input.Limit,
-		Order:         extmsg.TranscriptOrder(input.Order),
+		Caller:            caller,
+		Conversation:      ref,
+		AfterSequence:     input.AfterSequence,
+		ProviderMessageID: input.ProviderMessageID,
+		Limit:             input.Limit,
+		Order:             extmsg.TranscriptOrder(input.Order),
 	})
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
@@ -465,7 +473,7 @@ func (s *Server) humaHandleExtMsgTranscriptList(ctx context.Context, input *ExtM
 		entries = []extmsg.ConversationTranscriptRecord{}
 	}
 	return &ListOutput[extmsg.ConversationTranscriptRecord]{
-		Index: s.latestIndex(),
+		Index: index,
 		Body:  ListBody[extmsg.ConversationTranscriptRecord]{Items: entries, Total: len(entries)},
 	}, nil
 }
@@ -503,6 +511,7 @@ type extmsgAdapterInfo struct {
 
 // humaHandleExtMsgAdapterList is the Huma-typed handler for GET /v0/extmsg/adapters.
 func (s *Server) humaHandleExtMsgAdapterList(_ context.Context, _ *ExtMsgAdapterListInput) (*ListOutput[extmsgAdapterInfo], error) {
+	index := s.latestIndex()
 	reg, err := s.humaExtmsgAdapterRegistry()
 	if err != nil {
 		return nil, err
@@ -529,7 +538,7 @@ func (s *Server) humaHandleExtMsgAdapterList(_ context.Context, _ *ExtMsgAdapter
 		})
 	}
 	return &ListOutput[extmsgAdapterInfo]{
-		Index: s.latestIndex(),
+		Index: index,
 		Body:  ListBody[extmsgAdapterInfo]{Items: items, Total: len(items)},
 	}, nil
 }

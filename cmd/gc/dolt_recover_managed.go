@@ -15,6 +15,7 @@ type managedDoltRecoverReport struct {
 	HadPID            bool
 	Forced            bool
 	Ready             bool
+	ReadyInconclusive bool
 	PID               int
 	Port              int
 	Healthy           bool
@@ -28,15 +29,13 @@ type managedDoltRecoveryOps struct {
 	preflightCleanup func(cityPath string) error
 	start            func(cityPath, host, port, user, logLevel string, timeout time.Duration) (managedDoltStartReport, error)
 	publish          func(cityPath string) error
-	failedCleanup    func(cityPath string, pid, port int, cause error) error
+	failedCleanup    func(cityPath string, target managedDoltCleanupTarget, port int, cause error) error
 }
 
 func defaultManagedDoltRecoveryOps() managedDoltRecoveryOps {
 	return managedDoltRecoveryOps{
-		queryProbe: managedDoltQueryProbe,
-		healthCheck: func(host, port, user string) (managedDoltSQLHealthReport, error) {
-			return managedDoltHealthCheck(host, port, user, true)
-		},
+		queryProbe:  managedDoltQueryProbe,
+		healthCheck: managedDoltHealthCheck,
 		stop: func(cityPath, port string) (managedDoltStopReport, error) {
 			return stopManagedDoltProcessWithOptions(cityPath, port, false)
 		},
@@ -72,7 +71,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	}
 	// Refuse before opening or waiting on the legacy lock: that wait probes a
 	// listener and can publish state while a provider-owned scope is pending.
-	if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
+	if err := admitManagedDoltStart(cityPath); err != nil {
 		return managedDoltRecoverReport{}, err
 	}
 
@@ -96,7 +95,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 			return report, waitErr
 		}
 		if observed {
-			if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
+			if err := admitManagedDoltStart(cityPath); err != nil {
 				return report, err
 			}
 			if err := ops.publish(cityPath); err != nil {
@@ -112,7 +111,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	}
 	defer releaseManagedDoltLifecycleLock(lockFile)
 	lockFile = nil
-	if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
+	if err := admitManagedDoltStart(cityPath); err != nil {
 		return report, err
 	}
 
@@ -126,8 +125,6 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 			observePort = alternatePort
 		}
 		if ready := observeExistingManagedDoltForRecovery(cityPath, host, observePort, user, recoverManagedDoltExistingObserveTimeout(timeout), &report); ready && recoverManagedDoltShouldReuseExisting(report.Port, port) {
-			report.Ready = true
-			report.Healthy = true
 			if err := ops.publish(cityPath); err != nil {
 				return report, fmt.Errorf("publish managed dolt runtime state: %w", err)
 			}
@@ -156,14 +153,19 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	stopReport, stopErr := ops.stop(cityPath, port)
 	report.HadPID = stopReport.HadPID
 	report.Forced = stopReport.Forced
+	// The cleanup target tracks report.PID together with the start identity
+	// captured for that same process; a PID learned only from an earlier
+	// observation has no identity and keeps the unguarded termination.
+	target := managedDoltCleanupTarget{PID: report.PID}
 	if stopReport.PID > 0 {
 		report.PID = stopReport.PID
+		target = managedDoltCleanupTarget{PID: stopReport.PID, StartTimeTicks: stopReport.StartTimeTicks, StartIdentity: stopReport.StartIdentity}
 	}
 	// Match shell recover semantics: stop is best-effort before restart.
 	_ = stopErr
 
 	if err := ops.preflightCleanup(cityPath); err != nil {
-		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)
+		return report, ops.failedCleanup(cityPath, target, report.Port, err)
 	}
 
 	startReport, err := ops.start(cityPath, host, port, user, logLevel, timeout)
@@ -171,6 +173,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	report.Ready = startReport.Ready
 	if startReport.PID > 0 {
 		report.PID = startReport.PID
+		target = managedDoltCleanupTarget{PID: startReport.PID, StartTimeTicks: startReport.StartTimeTicks, StartIdentity: startReport.StartIdentity}
 	}
 	if startReport.Port > 0 {
 		report.Port = startReport.Port
@@ -183,29 +186,44 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 
 	health, err := ops.healthCheck(host, strconv.Itoa(report.Port), user)
 	if err != nil {
-		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)
+		return report, ops.failedCleanup(cityPath, target, report.Port, err)
 	}
 	if health.ReadOnly == "true" {
 		report.Healthy = false
-		return report, ops.failedCleanup(cityPath, report.PID, report.Port, fmt.Errorf("dolt server on %s:%d is still read-only after recovery", managedDoltConnectHost(host), report.Port))
+		return report, ops.failedCleanup(cityPath, target, report.Port, fmt.Errorf("dolt server on %s:%d is still read-only after recovery", managedDoltConnectHost(host), report.Port))
 	}
 	report.Healthy = health.QueryReady
 	if !report.Healthy {
-		return report, ops.failedCleanup(cityPath, report.PID, report.Port, fmt.Errorf("dolt server on %s:%d is not query-ready after recovery", managedDoltConnectHost(host), report.Port))
+		return report, ops.failedCleanup(cityPath, target, report.Port, fmt.Errorf("dolt server on %s:%d is not query-ready after recovery", managedDoltConnectHost(host), report.Port))
 	}
 	if err := ops.publish(cityPath); err != nil {
-		return report, ops.failedCleanup(cityPath, report.PID, report.Port, fmt.Errorf("publish managed dolt runtime state: %w", err))
+		return report, ops.failedCleanup(cityPath, target, report.Port, fmt.Errorf("publish managed dolt runtime state: %w", err))
 	}
 	return report, nil
 }
 
-func cleanupFailedManagedDoltRecovery(cityPath string, pid, port int, cause error) error {
+// managedDoltCleanupTarget names the process a failed recovery cleans up: its
+// PID and the start identity captured when it was observed, so the termination
+// can tell the process it meant to stop from a stranger that reused the PID.
+type managedDoltCleanupTarget struct {
+	PID            int
+	StartTimeTicks uint64
+	StartIdentity  string
+}
+
+func cleanupFailedManagedDoltRecovery(cityPath string, target managedDoltCleanupTarget, port int, cause error) error {
 	if cause == nil {
 		return nil
 	}
 	cleanupErrs := make([]error, 0, 3)
-	if pid > 0 {
-		if err := terminateManagedDoltPID(cityPath, pid); err != nil {
+	if target.PID > 0 {
+		// Health-check retries between spawn and cleanup leave room for the
+		// PID to be reused, so the termination re-verifies the start identity
+		// before both SIGTERM and SIGKILL.
+		identityMatches := func() bool {
+			return managedDoltPIDStartIdentityMatches(target.PID, target.StartTimeTicks, target.StartIdentity)
+		}
+		if err := terminateManagedDoltPIDGuarded(cityPath, target.PID, identityMatches); err != nil {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup failed: %w", err))
 		}
 	}
@@ -237,6 +255,7 @@ func managedDoltRecoverFields(report managedDoltRecoverReport) []string {
 		"had_pid\t" + strconv.FormatBool(report.HadPID),
 		"forced\t" + strconv.FormatBool(report.Forced),
 		"ready\t" + strconv.FormatBool(report.Ready),
+		"ready_inconclusive\t" + strconv.FormatBool(report.ReadyInconclusive),
 		"pid\t" + strconv.Itoa(report.PID),
 		"port\t" + strconv.Itoa(report.Port),
 		"healthy\t" + strconv.FormatBool(report.Healthy),
@@ -316,6 +335,7 @@ func recoverManagedDoltRepairRuntimeStateForHealthyPort(cityPath, requestedPort 
 	if !ok {
 		return nil
 	}
+	repaired = keepRecordedInfraScope(layout.StateFile, repaired)
 	if err := writeDoltRuntimeStateFile(layout.StateFile, repaired); err != nil {
 		return fmt.Errorf("repair provider dolt runtime state: %w", err)
 	}
@@ -359,9 +379,12 @@ func waitForManagedDoltLifecycleOrReady(cityPath, host, port, user string, timeo
 	deadline := time.Now().Add(timeout)
 	for {
 		if report != nil {
-			if ready := observeExistingManagedDoltForRecovery(cityPath, host, port, user, time.Second, report); ready {
+			// Only a measured server lets a contended recovery skip the lock;
+			// an unmeasured one may be the server the lock holder is replacing.
+			if ready := observeExistingManagedDoltForRecovery(cityPath, host, port, user, time.Second, report); ready && !report.ReadyInconclusive {
 				return true, false, nil
 			}
+			report.ReadyInconclusive = false
 		}
 		locked, err := tryManagedDoltLifecycleLock(lockFile)
 		if err != nil {
@@ -395,8 +418,13 @@ func observeExistingManagedDoltForRecovery(cityPath, host, port, user string, ti
 		return false
 	}
 	if report != nil {
-		report.Ready = true
-		report.Healthy = true
+		// A server kept on an inconclusive wait was never measured, so keep it
+		// without reporting it ready or healthy.
+		report.ReadyInconclusive = existing.ReadyInconclusive
+		if !existing.ReadyInconclusive {
+			report.Ready = true
+			report.Healthy = true
+		}
 	}
 	return true
 }

@@ -5,6 +5,8 @@ package processenv
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/telemetry"
@@ -108,6 +110,28 @@ var ControllerOnlyEnvKeys = []string{
 	"GC_CONTROLLER_TOKEN",
 }
 
+// DemandSpawnEnvKeys are the variables that describe one session's spawn: the
+// presence-only GC_SPAWN_ORIGIN=demand marker, and the GC_TRIGGER_* ids no
+// session shell carries (gastownhall/gascity#5738). A copy in the controller's
+// own environment describes some other session's spawn (a supervisor started
+// from an agent's pane carries that pane's), so ProviderProcessPassthroughEnv
+// pins every one of them empty, the same overlay withholding
+// ControllerOnlyEnvKeys get. Only a launch whose own session row is stamped
+// sets the marker back, on top.
+var DemandSpawnEnvKeys = []string{
+	"GC_SPAWN_ORIGIN",
+	"GC_TRIGGER_BEAD_ID",
+	"GC_TRIGGER_WORK_BEAD_ID",
+	"GC_TRIGGER_BEAD_STORE_REF",
+	"GC_TRIGGER_WORK_STORE_REF",
+}
+
+// IsDemandSpawnEnv reports whether key is one of DemandSpawnEnvKeys, by exact
+// name.
+func IsDemandSpawnEnv(key string) bool {
+	return slices.Contains(DemandSpawnEnvKeys, key)
+}
+
 // ControllerOnlyEnvOverlay returns ControllerOnlyEnvKeys pinned to the empty
 // string, for use as the last layer of a session-env merge — after every
 // config-authored layer, so a city.toml entry naming one of these keys cannot
@@ -167,8 +191,8 @@ func IsProviderCredentialEnv(key string) bool {
 // ProviderProcessPassthroughEnv returns non-GC process context that provider
 // sessions need to start reliably: user/home, provider auth/config, locale,
 // time zone, XDG, telemetry, and Claude nesting resets. It also pins
-// ControllerOnlyEnvKeys empty, so every session-env builder that starts here
-// withholds them without having to know they exist.
+// ControllerOnlyEnvKeys and DemandSpawnEnvKeys empty, so every session-env
+// builder that starts here withholds them without having to know they exist.
 func ProviderProcessPassthroughEnv() map[string]string {
 	m := make(map[string]string)
 	if v := os.Getenv("PATH"); v != "" {
@@ -237,5 +261,71 @@ func ProviderProcessPassthroughEnv() map[string]string {
 	for key, val := range ControllerOnlyEnvOverlay() {
 		m[key] = val
 	}
+	for _, key := range DemandSpawnEnvKeys {
+		m[key] = ""
+	}
+	for _, key := range BeadsRemoteSelectorEnvKeys {
+		m[key] = ""
+	}
+	m[BeadsPersonalRemotesOptOutEnv] = "1"
 	return m
+}
+
+// BeadsRemoteSelectorEnvKeys are bd's ambient remote selectors (BD_REMOTE,
+// beads 1.5): bd follows a saved remote named there for a call whose
+// environment names no workspace (BEADS_DIR, BEADS_DB or BD_DB), ahead of
+// workspace discovery. A city-scoped session starts with BEADS_DIR unset, so a
+// copy the controller inherited from an operator's shell would point that
+// agent's bd at another service. They are pinned empty for every session, as
+// ProviderProcessPassthroughEnv pins DemandSpawnEnvKeys; a config-authored
+// layer merged later can still set one deliberately.
+// internal/beads.BDRemoteSelectorEnvKeys is this list, for gc's own bd
+// children.
+var BeadsRemoteSelectorEnvKeys = []string{"BD_REMOTE"}
+
+// BeadsPersonalRemotesOptOutEnv is bd's orchestrator opt-out from personal
+// remotes (beads 1.5, gastownhall/beads#8971). Set truthy, bd neither selects a
+// remote ambiently (BD_REMOTE, a `bd connect NAME` directory binding, the
+// user's default remote) nor reads the user's saved logins. Without it, bd
+// sends the user's saved login for a URL-connected workspace (`bd remote login
+// <url>`) INSTEAD of the credential ladder gc projects (BEADS_HTTP_TOKEN, the
+// token command, the credentials file), so an agent's bd could authenticate as
+// a different identity than gc's in-process store, which never reads saved
+// logins. It is pinned to "1" for every session, as BeadsRemoteSelectorEnvKeys
+// are pinned empty; a config-authored layer merged later can still set it
+// deliberately, and so can naming it in GC_SUPERVISOR_ENV, which sweeps the
+// controller's own value over the pin. bd treats only 1, true and yes as on, so the pin overrides an
+// inherited "0". internal/beads pins it for gc's own bd children.
+const BeadsPersonalRemotesOptOutEnv = "BD_NO_PERSONAL_REMOTES"
+
+// IsBeadsPersonalRemotesOptOutEnv reports whether key names
+// BeadsPersonalRemotesOptOutEnv, ignoring case on Windows as
+// IsBeadsRemoteSelectorEnv does.
+func IsBeadsPersonalRemotesOptOutEnv(key string) bool {
+	return isBeadsPersonalRemotesOptOutEnvOn(goruntime.GOOS, key)
+}
+
+// isBeadsPersonalRemotesOptOutEnvOn is IsBeadsPersonalRemotesOptOutEnv under
+// goos's rule for environment names.
+func isBeadsPersonalRemotesOptOutEnvOn(goos, key string) bool {
+	return key == BeadsPersonalRemotesOptOutEnv || (goos == "windows" && strings.EqualFold(key, BeadsPersonalRemotesOptOutEnv))
+}
+
+// IsBeadsRemoteSelectorEnv reports whether key is one of
+// BeadsRemoteSelectorEnvKeys. Windows environment names are case-insensitive,
+// and bd there reads bd_remote as BD_REMOTE, so the match ignores case on
+// Windows and is exact elsewhere.
+func IsBeadsRemoteSelectorEnv(key string) bool {
+	return isBeadsRemoteSelectorEnvOn(goruntime.GOOS, key)
+}
+
+// isBeadsRemoteSelectorEnvOn is IsBeadsRemoteSelectorEnv under goos's rule
+// for environment names, so both rules are testable on any host.
+func isBeadsRemoteSelectorEnvOn(goos, key string) bool {
+	for _, selector := range BeadsRemoteSelectorEnvKeys {
+		if key == selector || (goos == "windows" && strings.EqualFold(key, selector)) {
+			return true
+		}
+	}
+	return false
 }

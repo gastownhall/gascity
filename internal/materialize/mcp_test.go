@@ -274,6 +274,60 @@ func TestMCPTemplateDataUsesBD105WorkQuery(t *testing.T) {
 	}
 }
 
+func TestMCPTemplateDataCityName(t *testing.T) {
+	t.Parallel()
+
+	agent := &config.Agent{Name: "worker"}
+	for _, tc := range []struct {
+		name  string
+		cfg   *config.City
+		agent *config.Agent
+		want  string
+	}{
+		{"basename fallback", &config.City{}, agent, "city"},
+		{"workspace name", &config.City{Workspace: config.Workspace{Name: "declared"}}, agent, "declared"},
+		{"site-bound name", &config.City{ResolvedWorkspaceName: "bound", Workspace: config.Workspace{Name: "declared"}}, agent, "bound"},
+		{"no agent", &config.City{ResolvedWorkspaceName: "bound"}, nil, "bound"},
+	} {
+		got := MCPTemplateData(tc.cfg, "/tmp/city", tc.agent, "worker", "/tmp/work", config.QueryTopology{})
+		if got["CityName"] != tc.want {
+			t.Errorf("%s: CityName = %q, want %q", tc.name, got["CityName"], tc.want)
+		}
+	}
+}
+
+func TestEffectiveMCPForSessionExpandsCityName(t *testing.T) {
+	t.Parallel()
+
+	packDir := t.TempDir()
+	mcpDir := filepath.Join(packDir, "mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(mcp): %v", err)
+	}
+	source := `name = "kb"
+url = "http://127.0.0.1:8372/v0/city/{{.CityName}}/svc/kb/mcp"
+`
+	if err := os.WriteFile(filepath.Join(mcpDir, "kb.template.toml"), []byte(source), 0o644); err != nil {
+		t.Fatalf("WriteFile(kb.template.toml): %v", err)
+	}
+
+	cfg := &config.City{
+		ResolvedWorkspaceName:   "my-city",
+		BootstrapImportPackDirs: []string{packDir},
+	}
+	cityPath := filepath.Join(t.TempDir(), "other-dir")
+	catalog, err := EffectiveMCPForSession(cfg, cityPath, &config.Agent{Name: "worker"}, "worker", t.TempDir(), config.QueryTopology{})
+	if err != nil {
+		t.Fatalf("EffectiveMCPForSession: %v", err)
+	}
+	if len(catalog.Servers) != 1 || catalog.Servers[0].Name != "kb" {
+		t.Fatalf("Servers = %+v, want only kb", catalog.Servers)
+	}
+	if got, want := catalog.Servers[0].URL, "http://127.0.0.1:8372/v0/city/my-city/svc/kb/mcp"; got != want {
+		t.Fatalf("kb URL = %q, want %q", got, want)
+	}
+}
+
 func TestMCPTemplateDataPreservesBranchAlias(t *testing.T) {
 	t.Parallel()
 
@@ -954,4 +1008,46 @@ func mustFindAgent(t *testing.T, cfg *config.City, qualifiedName string) *config
 	}
 	t.Fatalf("missing agent %q in %#v", qualifiedName, cfg.Agents)
 	return nil
+}
+
+func TestMCPCatalogFilterNarrowsEveryIndex(t *testing.T) {
+	catalog, err := MergeMCPDirs([]MCPDirSource{
+		{Dir: writeFilterTestMCPDir(t, map[string]string{"notes": `command = "uvx"`, "search": `url = "https://example.test/mcp"`}), Label: "city", Origin: "city"},
+		{Dir: writeFilterTestMCPDir(t, map[string]string{"search": `url = "https://example.test/override"`}), Label: "import", Origin: "import:search"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("MergeMCPDirs: %v", err)
+	}
+	kept := catalog.Filter(func(server MCPServer) bool { return server.Transport == MCPTransportStdio })
+	if len(kept.Servers) != 1 || kept.Servers[0].Name != "notes" {
+		t.Fatalf("Servers = %+v, want notes only", kept.Servers)
+	}
+	if _, ok := kept.ByName["search"]; ok || len(kept.ByName) != 1 {
+		t.Fatalf("ByName = %+v, want notes only", kept.ByName)
+	}
+	if len(kept.ByLayer["import"]) != 0 || len(kept.ByLayer["city"]) != 1 {
+		t.Fatalf("ByLayer = %+v, want city:notes only", kept.ByLayer)
+	}
+	for _, name := range kept.RawOrder {
+		if name != "notes" {
+			t.Fatalf("RawOrder = %v, want notes only", kept.RawOrder)
+		}
+	}
+	if len(kept.Shadows) != len(catalog.Shadows) || len(kept.Shadows) != 1 {
+		t.Fatalf("Shadows = %+v, want the precedence record kept", kept.Shadows)
+	}
+	if len(catalog.Servers) != 2 {
+		t.Fatalf("Filter mutated the source catalog: %+v", catalog.Servers)
+	}
+}
+
+func writeFilterTestMCPDir(t *testing.T, servers map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range servers {
+		if err := os.WriteFile(filepath.Join(dir, name+".toml"), []byte("name = \""+name+"\"\n"+body+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
