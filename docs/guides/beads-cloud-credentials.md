@@ -33,10 +33,10 @@ The city's workspace must already be connected to Beads Cloud with
 `bd connect <url>`. Connecting writes the server address beside the
 workspace, and never a credential.
 
-Connect a new city to a project no other city has used. A split city's first
-start refuses on a project that holds another city's sessions, mail or
-workflow steps (see "Starting a split city on a store that already has
-beads" in the [split storage runbook](/runbooks/split-storage-classes)).
+Connect a new city to a project that holds no other city's sessions, mail or
+workflow steps: a split city's first start refuses on one that does (see
+"Starting a split city on a store that already has beads" in the
+[split storage runbook](/runbooks/split-storage-classes)).
 
 ## Configure the key
 

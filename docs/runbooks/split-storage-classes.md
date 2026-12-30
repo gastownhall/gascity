@@ -811,15 +811,20 @@ rebuilt city first starts**:
    machine, for example
    `tar -C <city> -czf /backup/city-store.tgz .gc/store`. It must include
    `infra.migrated` and `infra.migrated.beads` along with the database.
-2. On the rebuilt city, after `bd connect` and `gc init` and before the first
-   `gc start`, remove the `.gc/store` that `gc init` may have created and
-   unpack the backup in its place:
-   `tar -C <city> -xzf /backup/city-store.tgz`.
-3. Run `gc start`. The marker records the work store by its project id, so it
+2. Rebuild the city without starting it. A plain `gc init` registers the
+   city with the supervisor and starts it, so pass `--no-start`:
+   `bd connect <url>`, then `gc init --no-start`.
+3. Remove any `.gc/store` in the city directory and unpack the backup in its
+   place: `tar -C <city> -xzf /backup/city-store.tgz`.
+4. Run `gc start`. The marker records the work store by its project id, so it
    matches the same project.
 
-Do this before the first start: once the rebuilt city starts, it records a
-new, empty `.gc/store` of its own and begins writing to it. The binding snapshots that the `binding-snapshot` order takes are
+Do the swap only while the city is stopped. If `gc init` already started the
+city, run `gc stop` before step 3: swapping `.gc/store` under a running
+controller leaves it writing to the old database while new gc processes open
+the restored one, and loses what it wrote in between. Anything the rebuilt
+city wrote to its own new `.gc/store` before the swap is replaced by the
+backup. The binding snapshots that the `binding-snapshot` order takes are
 written inside the city directory, so they are lost with the machine, and in
 this release `gc storage snapshot restore --binding` cannot restore one onto
 a rebuilt city.

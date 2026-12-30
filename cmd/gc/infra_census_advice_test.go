@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citypresence"
 	"github.com/gastownhall/gascity/internal/coordclass"
+	"github.com/gastownhall/gascity/internal/events"
 )
 
 // seedForeignInfraRows fills a work store with the infrastructure rows an
@@ -22,10 +24,10 @@ func seedForeignInfraRows(t *testing.T, source beads.Store) []string {
 	add := func(b beads.Bead) {
 		ids = append(ids, mustCreateInfraBead(t, source, b).ID)
 	}
-	add(beads.Bead{Title: "SECRET-session-title", Type: "session"})
+	add(beads.Bead{Title: "SECRET-session-title", Type: "session", Assignee: "SECRET-assignee", Labels: []string{"SECRET-label"}})
 	add(beads.Bead{Title: "SECRET-session-title-2", Type: "session"})
-	add(beads.Bead{Title: "SECRET-mail-subject", Type: "message", Description: "SECRET-mail-body"})
-	add(beads.Bead{Title: "SECRET-step", Type: "task", Metadata: map[string]string{"gc.root_bead_id": "old-1"}})
+	add(beads.Bead{Title: "SECRET-mail-subject", Type: "message", Description: "SECRET-mail-body", From: "SECRET-sender", Labels: []string{"SECRET-mail-label"}, Metadata: map[string]string{"SECRET-key": "SECRET-value"}})
+	add(beads.Bead{Title: "SECRET-step", Type: "task", Metadata: map[string]string{"gc.root_bead_id": "old-1", "SECRET-step-key": "SECRET-step-value"}})
 	add(beads.Bead{Title: "SECRET-order", Type: "task", Labels: []string{"order-tracking"}})
 	add(beads.Bead{Title: "SECRET-nudge", Type: "chore", Labels: []string{"gc:nudge"}})
 	mustCreateInfraBead(t, source, beads.Bead{Title: "plain work", Type: "task"})
@@ -46,7 +48,8 @@ func TestStorageGateRefusalCountsTheForeignInfraRows(t *testing.T) {
 	target := mustResolveInfraTarget(t, cityPath, cfg)
 
 	var stderr bytes.Buffer
-	routes, err := storageBootGate(cityPath, cfg, "gc start", nil, &stderr)
+	rec := events.NewFake()
+	routes, err := storageBootGate(cityPath, cfg, "gc start", rec, &stderr)
 	if err == nil {
 		_ = routes.close()
 		t.Fatal("a city with no marker over infrastructure rows started")
@@ -85,7 +88,17 @@ func TestStorageGateRefusalCountsTheForeignInfraRows(t *testing.T) {
 		}
 	}
 	if strings.Contains(msg, "SECRET") {
-		t.Errorf("the refusal printed a bead title or body:\n%s", msg)
+		t.Errorf("the refusal printed bead content (a title, body, label, metadata, assignee or sender):\n%s", msg)
+	}
+	if strings.Contains(stderr.String(), "SECRET") {
+		t.Errorf("stderr carried bead content:\n%s", stderr.String())
+	}
+	event, payload := decodeStorageBindingOutcome(t, rec)
+	if !strings.Contains(payload.Invariant, "the work store holds 6 infrastructure bead(s)") {
+		t.Errorf("the %s event does not carry the census: %+v", event.Type, payload)
+	}
+	if raw := fmt.Sprintf("%+v %s", event, event.Payload); strings.Contains(raw, "SECRET") {
+		t.Errorf("the event carried bead content: %s", raw)
 	}
 	if strings.Contains(msg, "has not migrated onto it") {
 		t.Errorf("the refusal asserted this city never migrated:\n%s", msg)
