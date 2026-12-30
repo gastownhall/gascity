@@ -93,7 +93,7 @@ func stubBdVerdictVersion(t *testing.T, version string) {
 }
 
 // assertNamesNoInventoryID fails when msg names a pinned inventory by id
-// ("bd-1.5.0"), which reads as a match.
+// ("bd-1.5.1"), which reads as a match.
 func assertNamesNoInventoryID(t *testing.T, what, msg string) {
 	t.Helper()
 	for _, inv := range bdflags.Inventories() {
@@ -130,7 +130,7 @@ func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 			t.Errorf("%s is above the supported bd range", inv.PinnedVersion())
 		}
 	}
-	if want := "bd 1.5.0-rc.3, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.0-rc.3,1.4.2,1.4.0" {
+	if want := "bd 1.5.1, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.1,1.4.2,1.4.0" {
 		t.Errorf("list = %q (%v), want %q", list, labels, want)
 	}
 }
@@ -632,7 +632,7 @@ func TestBdVouchRefusalNamesVersionsNotIDs(t *testing.T) {
 // TestBdTrustRefusesADuplicatedListing: a bd whose root help lists a
 // command twice matches no pinned build, end to end.
 func TestBdTrustRefusesADuplicatedListing(t *testing.T) {
-	oss := bdflags.InventoryByName("bd-1.5.0")
+	oss := bdflags.InventoryByName("bd-1.5.1")
 	tree := bdflags.HelpTree{}
 	for p, v := range oss.HelpTree() {
 		tree[p] = v

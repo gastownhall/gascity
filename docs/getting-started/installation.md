@@ -42,7 +42,7 @@ compromised eMudhra CA intermediates.
 install method, install the latest
 [Beads release](https://github.com/gastownhall/beads/releases).
 
-A new city's `gc bd` runs bd 1.4.0, 1.4.1, 1.4.2 or 1.5.0, or a later 1.4 or
+A new city's `gc bd` runs bd 1.4.0 to 1.4.2, 1.5.0 or 1.5.1, or a later 1.4 or
 1.5 release that keeps every command and flag `gc bd` forwards unchanged. Put
 the real `bd` binary on `PATH`, not a mise or asdf shim or a wrapper script.
 With a bd whose commands gc cannot check, `gc init` creates the city

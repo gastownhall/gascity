@@ -24,10 +24,10 @@ FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120
 # deps.env BD_CURRENT_VERSION -- not deps.env BD_VERSION, which is the published
 # tarball CI installs and may lag. The `grep Version = "${bd_version}"` below
 # fails the build if this drifts from the fetched source.
-ARG BD_VERSION=v1.5.0-rc.3
-ARG BD_SOURCE_REF=46c1415cb778952fc34498d1d4082e5d2ce3b8c6
-ARG BD_SOURCE_SHA256=07df99de40ec7b8d25ddf4ca396cbfd70a9dd8497c3219bdd03b089603e2fbde
-ARG BD_BUILD=46c1415cb77
+ARG BD_VERSION=v1.5.1
+ARG BD_SOURCE_REF=cdca88866aa12d50bbee4dd5fdef70593828c735
+ARG BD_SOURCE_SHA256=810753c44d4f6ed37c61da26777546ef6da1c0ef6bfef7cc4970b15f0f98b07d
+ARG BD_BUILD=cdca88866aa
 ARG BD_BRANCH=HEAD
 ARG GRPC_VERSION=1.83.2
 ARG THRIFT_VERSION=0.24.0

@@ -37,7 +37,7 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 		"split":        {storage: bdSQLRefusalSplitStorage},
 	}
 	inventories := map[string]*bdflags.Inventory{
-		"bd-1.5.0":     bdflags.InventoryByName("bd-1.5.0"),
+		"bd-1.5.1":     bdflags.InventoryByName("bd-1.5.1"),
 		"no inventory": nil,
 	}
 	for cityName, opts := range cities {
@@ -76,9 +76,9 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 		{"label", "add", "//work/x", "triage"},
 		{"reopen", "--", "//work/x"},
 	} {
-		t.Run("split/bd-1.5.0/"+strings.Join(argv, " "), func(t *testing.T) {
+		t.Run("split/bd-1.5.1/"+strings.Join(argv, " "), func(t *testing.T) {
 			c := newBdParityCity(t, bdParityOpts{storage: bdSQLRefusalSplitStorage})
-			pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
+			pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.1"))
 			var stdout, stderr bytes.Buffer
 			if code := doBd(argv, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
 				t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())
@@ -102,9 +102,9 @@ func TestGcBdRefusesQualifiedOperandsOnEveryCity(t *testing.T) {
 		{"show", "--json", "--", "--db=/tmp/x"},
 		{"show", "--json", "--", "-C"},
 	} {
-		t.Run("single-store/bd-1.5.0/forwarded/"+strings.Join(argv, " "), func(t *testing.T) {
+		t.Run("single-store/bd-1.5.1/forwarded/"+strings.Join(argv, " "), func(t *testing.T) {
 			c := newBdParityCity(t, bdParityOpts{})
-			pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
+			pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.1"))
 			var stdout, stderr bytes.Buffer
 			code := doBd(argv, &stdout, &stderr)
 			if strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) || strings.Contains(stderr.String(), bdRemoteFlagRefusalMsg) {
@@ -180,7 +180,7 @@ func TestGcBdRefusesOtherServiceSelectorsOnEveryCity(t *testing.T) {
 	}
 	for msg, argvs := range cases {
 		for cityName, opts := range cities {
-			for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.0": bdflags.InventoryByName("bd-1.5.0"), "no inventory": nil} {
+			for invName, inv := range map[string]*bdflags.Inventory{"bd-1.5.1": bdflags.InventoryByName("bd-1.5.1"), "no inventory": nil} {
 				for _, argv := range argvs {
 					t.Run(cityName+"/"+invName+"/"+strings.Join(argv, " "), func(t *testing.T) {
 						c := newBdParityCity(t, opts)
@@ -210,7 +210,7 @@ func TestGcBdRefusesNonIDValuesOfIDFlagsOnEveryCity(t *testing.T) {
 		for _, argv := range bdIDFlagValueRefused[:6] {
 			t.Run(cityName+"/"+strings.Join(argv, " "), func(t *testing.T) {
 				c := newBdParityCity(t, opts)
-				pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
+				pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.1"))
 				var stdout, stderr bytes.Buffer
 				if code := doBd(argv, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
 					t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())
@@ -247,7 +247,7 @@ func TestGcBdForwardsReaperChunksOnEveryCity(t *testing.T) {
 		} {
 			t.Run(cityName+"/"+strings.Join(argv, " "), func(t *testing.T) {
 				c := newBdParityCity(t, opts)
-				pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.0"))
+				pinBdQualifiedInventory(t, bdflags.InventoryByName("bd-1.5.1"))
 				if err := os.WriteFile(filepath.Join(c.bin, "bd"), []byte(echoShow), 0o755); err != nil { //nolint:gosec // test fixture must be executable
 					t.Fatal(err)
 				}
