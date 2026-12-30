@@ -42,9 +42,33 @@ var ErrConditionNotRegular = errors.New("not a regular file")
 // regular file with no execute permission bit set.
 var ErrConditionNotExecutable = errors.New("file is not executable")
 
-// conditionGCHome resolves the gc state directory for gate subprocesses. Gate
-// HOME is intentionally sandboxed to the city, so it cannot also be used for
-// gc's machine-level cache and registry state.
+// conditionHome returns the HOME a condition script runs with: the HOME of the
+// process running the script (conditionActor lists which process that is),
+// which is also the HOME processenv.ProviderProcessPassthroughEnv passes to
+// agents. bd and gc inside the script then keep their per-user state where the
+// process's own bd calls and the agents' bd keep it: bd's root binding key
+// under ~/.beads/private, bd's user-level config, Dolt's ~/.dolt. Gates used to
+// run with HOME=<city>, which gave a gate's bd a second binding key, so a
+// proxied store's root_password was re-bound between the two keys (under bd
+// 1.5.0, concurrent re-binds could lose it). It also made ~/.beads the city's
+// own .beads directory.
+//
+// The rest of the environment stays an explicit whitelist (Environ). Only a
+// process with no HOME at all gives the script the city directory, else the
+// temp directory.
+func conditionHome(cityPath string) string {
+	if home := os.Getenv("HOME"); home != "" {
+		return home
+	}
+	if cityPath != "" {
+		return cityPath
+	}
+	return os.TempDir()
+}
+
+// conditionGCHome resolves the gc state directory for gate subprocesses. It is
+// passed explicitly, not left to HOME, because the process running the gate
+// may set a GC_HOME other than HOME/.gc.
 func conditionGCHome() (string, error) {
 	path := gchome.ResolveReadOnly().Path()
 	absPath, err := filepath.Abs(path)
@@ -231,17 +255,13 @@ type ConditionEnv struct {
 // conditionBeadsCredentialsFile resolves the beads credentials file gate
 // commands must read.
 //
-// Gate commands run with HOME=<CityPath> so they cannot see the controller's
-// home directory. bd resolves its credentials file from HOME, so under the
-// sandbox its own default lands on <CityPath>/.config/beads/credentials — a
-// path that never exists — and every bd read inside a gate fails to
-// authenticate (gastownhall/gascity ga-pqlgh).
-//
-// The fix threads one explicit file path across the sandbox boundary instead of
-// widening HOME: the whitelist stays enumerable, .ssh/.gnupg stay invisible, and
-// no secret material is copied into the city directory (which is listable and
-// backed up). An ambient BEADS_CREDENTIALS_FILE wins, because operators already
-// use it to select scoped stores. Otherwise the OS default resolved against the
+// When gate commands ran with HOME=<CityPath>, bd's own default landed on
+// <CityPath>/.config/beads/credentials — a path that never exists — and every
+// bd read inside a gate failed to authenticate (gastownhall/gascity ga-pqlgh).
+// Gates now run with the HOME of the process running them (conditionHome), and
+// the file is still named explicitly, as it is for sessions, orders and hooks.
+// An ambient BEADS_CREDENTIALS_FILE wins, because operators already use it to
+// select scoped stores. Otherwise the OS default resolved against the
 // controller's real home is used, and only when it exists — exporting a path
 // that does not resolve would mask bd's own fallback for no gain. Either way
 // the path is absolute (a relative override resolves against the controller's
@@ -279,19 +299,14 @@ func conditionStoreIsLibraryBackend(scopeRoot string) bool {
 }
 
 // Environ returns the environment variable slice for exec.Cmd.
-// Only whitelisted variables: PATH (safe default), HOME, TMPDIR, convergence
-// vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the resolved
-// beads credentials file, the http store's token command and CA bundle (plus
-// BEADS_HTTP_ALLOW_INSECURE and the proxy keys for a gate on an http store), and
-// GC_INTEGRATION_REAL_BD when present for
+// Only whitelisted variables: PATH (safe default), HOME (conditionHome), TMPDIR,
+// convergence vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the
+// resolved beads credentials file, the http store's token command and CA bundle
+// (plus BEADS_HTTP_ALLOW_INSECURE and the proxy keys for a gate on an http
+// store), and GC_INTEGRATION_REAL_BD when present for
 // integration-test bd shims.
 func (ce ConditionEnv) Environ() ([]string, error) {
-	// Use CityPath as HOME to sandbox gate scripts from the
-	// controller's home directory (which may contain .ssh, .gnupg, etc).
-	home := ce.CityPath
-	if home == "" {
-		home = os.TempDir()
-	}
+	home := conditionHome(ce.CityPath)
 	storePath := ce.StorePath
 	if storePath == "" {
 		storePath = ce.CityPath
@@ -364,8 +379,8 @@ func (ce ConditionEnv) Environ() ([]string, error) {
 		// An http (`bd connect`) store authenticates through bd's credential
 		// ladder: the token command (a helper reference, not a secret) and
 		// the credentials file threaded above. The raw BEADS_HTTP_TOKEN does
-		// not cross the sandbox. The command runs with this sandbox's HOME,
-		// so it must not rely on "~" or $HOME.
+		// not cross the sandbox. The command runs with the gate's narrow
+		// PATH, so it must name its helper by an absolute path.
 		"BEADS_HTTP_TOKEN_COMMAND",
 		// The CA bundle bd trusts for an http store, passed through
 		// unchanged: bd refuses a relative path itself, and a gate must not
