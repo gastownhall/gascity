@@ -1540,6 +1540,33 @@ func configureSupervisorRuntime() {
 	}
 }
 
+// attachSupervisorLogTee returns stdout and stderr teed to
+// ~/.gc/supervisor.log, and a func that closes the log.
+//
+// It always tees so `gc supervisor logs` works regardless of how the
+// supervisor was invoked. It skips the tee when stdout/stderr already point at
+// the same file (manual `gc supervisor start` path) to avoid double-logging,
+// and when GC_SUPERVISOR_LOG_TEE=0 opts out entirely so the service manager's
+// log (e.g. journald under systemd) is the single sink.
+func attachSupervisorLogTee(stdout, stderr io.Writer) (io.Writer, io.Writer, func()) {
+	if supervisorLogTeeDisabled() {
+		fmt.Fprintf(stderr, "gc supervisor: log tee disabled (%s=0); not writing %s\n", supervisorLogTeeEnv, supervisorLogPath()) //nolint:errcheck
+		return stdout, stderr, func() {}
+	}
+	logFile, err := openSupervisorLogForTee()
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor: tee disabled: %v\n", err) //nolint:errcheck
+		return stdout, stderr, func() {}
+	}
+	if shouldTeeSupervisorLog(stdout, logFile) {
+		stdout = io.MultiWriter(stdout, logFile)
+	}
+	if shouldTeeSupervisorLog(stderr, logFile) {
+		stderr = io.MultiWriter(stderr, logFile)
+	}
+	return stdout, stderr, func() { logFile.Close() } //nolint:errcheck // best-effort close at exit
+}
+
 // runSupervisor is the main supervisor loop. It acquires the lock,
 // starts a control socket, reads the registry, starts CityRuntimes,
 // and runs until canceled.
@@ -1583,24 +1610,13 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer lock.Close() //nolint:errcheck
-	// Always tee to ~/.gc/supervisor.log so `gc supervisor logs` works
-	// regardless of how the supervisor was invoked. We skip the tee when
-	// stdout/stderr already point at the same file (manual `gc supervisor
-	// start` path) to avoid double-logging, and when GC_SUPERVISOR_LOG_TEE=0
-	// opts out entirely so the service manager's log (e.g. journald under
-	// systemd) is the single sink.
-	if supervisorLogTeeDisabled() {
-		fmt.Fprintf(stderr, "gc supervisor: log tee disabled (%s=0); not writing %s\n", supervisorLogTeeEnv, supervisorLogPath()) //nolint:errcheck
-	} else if logFile, err := openSupervisorLogForTee(); err != nil {
-		fmt.Fprintf(stderr, "gc supervisor: tee disabled: %v\n", err) //nolint:errcheck
-	} else {
-		defer logFile.Close() //nolint:errcheck // keep after later run-loop cleanup defers
-		if shouldTeeSupervisorLog(stdout, logFile) {
-			stdout = io.MultiWriter(stdout, logFile)
-		}
-		if shouldTeeSupervisorLog(stderr, logFile) {
-			stderr = io.MultiWriter(stderr, logFile)
-		}
+	stdout, stderr, closeLogTee := attachSupervisorLogTee(stdout, stderr)
+	defer closeLogTee() // keep after later run-loop cleanup defers
+
+	// A service manager can launch this command without gc start, so it needs
+	// its own refusal, after the tee so the reason reaches supervisor.log.
+	if err := checkSymlinksOrSafeGit("supervisor", symlinkProbe, junctionGitCheck, stderr); err != nil {
+		return 1
 	}
 
 	// Holding the instance lock, consume the clean-shutdown handoff
