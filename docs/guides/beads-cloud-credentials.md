@@ -83,10 +83,11 @@ workspace, and never a credential.
    env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
      bd auth login https://api.gascity.com          # exchanges the key once and prints when the token expires
    env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
-     bd auth status https://api.gascity.com --check # which section and method answer, and whether the server accepts them
+     bd auth status https://api.gascity.com/beads/api/v0/projects/<project-id> --check # which section and method answer, and whether the server accepts them
    ```
 
-   `gc bd auth status --check` does the same for the city's own workspace,
+   `bd auth status --check` needs your project's URL, as above: on the bare
+   host it gets a 404. `gc bd auth status --check` does the same for the city's own workspace,
    without naming the URL. It runs in your shell's environment, so it checks
    what the city sees only when your shell and the supervisor read the same
    credentials file and set no token variable.
