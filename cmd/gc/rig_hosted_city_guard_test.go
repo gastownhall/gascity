@@ -559,3 +559,42 @@ func TestDoRigAddHostedCityRefusesAnUnrecordedPrefixBeforeAdopting(t *testing.T)
 	requireHostedGuardTreeUnchanged(t, "city", cityBefore, snapshotHostedGuardTree(t, city))
 	requireHostedGuardTreeUnchanged(t, "rig", rigBefore, snapshotHostedGuardTree(t, rig))
 }
+
+// The supported path, offline: a directory `bd connect`ed to a hosted project
+// of its own, with a prefix of its own and readable with the city's
+// credentials, is adopted, and the folder bd connect wrote is left as it was.
+func TestDoRigAddHostedCityAdoptsARigOnItsOwnProject(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
+	before := map[string]string{}
+	for _, name := range []string{"metadata.json", "http_target.json", "config.yaml"} {
+		data, err := os.ReadFile(filepath.Join(rig, ".beads", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[name] = string(data)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, city, rig, nil, "", "", "", false, true, &stdout, &stderr, withAllowEphemeralPath(true))
+	if code != 0 {
+		t.Fatalf("gc rig add --adopt of a rig on its own hosted project = %d; stdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Rig added.") || !strings.Contains(stdout.String(), "Adopted existing beads database") {
+		t.Errorf("stdout does not report the adopt:\n%s", stdout.String())
+	}
+	cityToml, err := os.ReadFile(filepath.Join(city, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cityToml), `name = "hello-world"`) || !strings.Contains(string(cityToml), `prefix = "hw"`) {
+		t.Errorf("city.toml does not register the rig with its project's prefix:\n%s", cityToml)
+	}
+	for name, want := range before {
+		got, err := os.ReadFile(filepath.Join(rig, ".beads", name))
+		if err != nil || string(got) != want {
+			t.Errorf(".beads/%s changed by the adopt: %q (err %v), want %q", name, got, err, want)
+		}
+	}
+}

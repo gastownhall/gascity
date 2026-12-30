@@ -55,9 +55,10 @@ package main
 // valid-looking short array. That is the exact fail-open this command exists to
 // close, re-created one layer up.
 //
-// The UNBOUND rig is left skipped, matching the API. It is not a leg the city
-// failed to reach — it is a rig with no store at all, so no claimable row is
-// hiding behind it, and the acceptance criterion for this whole slice is CLI ==
+// The UNBOUND rig is left skipped, matching the API, and so is a bound rig whose
+// directory provably holds no store (rigScopeProvablyStoreless). Neither is a
+// leg the city failed to reach — it is a rig with no store at all, so no
+// claimable row is hiding behind it, and the acceptance criterion for this whole slice is CLI ==
 // API. Promoting it to an error is a defensible product decision, but it is a
 // behavior change that has to land on BOTH surfaces at once.
 //
@@ -359,6 +360,13 @@ func readyServingRigs(cfg *config.City, cityPath string) ([]config.Rig, error) {
 	serving := make([]config.Rig, 0, len(cfg.Rigs))
 	for _, rig := range cfg.Rigs {
 		if suspended[filepath.Clean(rig.Path)] {
+			continue
+		}
+		// A rig whose directory provably holds no store (rigScopeProvablyStoreless)
+		// is left out like the unbound rig above: no claimable row can hide
+		// behind it, and reading it fails every query, so one such rig would
+		// leave every seat in the city with nothing it could claim.
+		if rigScopeProvablyStoreless(cityPath, cfg, rig.Name) {
 			continue
 		}
 		serving = append(serving, rig)
