@@ -31,7 +31,9 @@ exchanges (see [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 
 The city's workspace must already be connected to Beads Cloud with
 `bd connect <url>`. Connecting writes the server address beside the
-workspace, and never a credential.
+workspace, and never a credential. To create a new city on Beads Cloud,
+configure the key first, then follow
+[Create a city on Beads Cloud](#create-a-city-on-beads-cloud).
 
 Connect a new city to a project that holds no other city's sessions, mail or
 workflow steps: a split city's first start refuses on one that does (see
@@ -75,8 +77,10 @@ workflow steps: a split city's first start refuses on one that does (see
      environment variable that Gas City does not carry to the supervisor,
      sessions or gates.
    - The token carries only the scopes both requested here and granted to the
-     key. Gas City's own cleanup needs `beads:issues.delete` and
-     `beads:issues.sweep`.
+     key. Two of the scopes above serve Gas City's cleanup. Without
+     `beads:issues.delete`, a molecule that fails partway through creation
+     has its beads closed rather than deleted. The `reaper` order's
+     `gc bd purge` and `gc bd prune` need `beads:issues.sweep`.
 
 3. Check that the key works. A token environment variable outranks the file,
    and so does a login that `bd remote login` saved for this URL. So run the
@@ -88,13 +92,33 @@ workflow steps: a split city's first start refuses on one that does (see
    env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
      bd auth login https://api.gascity.com          # exchanges the key once and prints when the token expires
    env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
-     bd auth status https://api.gascity.com --check # which section and method answer, and whether the server accepts them
+     bd auth status https://api.gascity.com/beads/api/v0/projects/<project-id> --check # which section and method answer, and whether the server accepts them
    ```
 
-   `gc bd auth status --check` does the same for the city's own workspace,
+   `bd auth status --check` needs your project's URL, as above: on the bare
+   host it gets a 404. `gc bd auth status --check` does the same for the city's own workspace,
    without naming the URL. It runs in your shell's environment, so it checks
    what the city sees only when your shell and the supervisor read the same
    credentials file and set no token variable.
+
+## Create a city on Beads Cloud
+
+With the key configured, connect a new, empty directory to a new, empty
+project, then create the city in it. Use a new project, because the city reads
+every bead in it. Do not run `bd init` in the directory, because it would
+disconnect it. In this release, Gas City supports Beads Cloud prerelease
+projects only (see the release notes' Known Issues). Prerelease projects live
+on `api.prerelease.gascity.com`, so the credentials section above is
+`[api.prerelease.gascity.com:443]`, with
+`token_endpoint = https://api.prerelease.gascity.com/sts/v0/key-token`.
+
+```bash
+mkdir ~/mycity && cd ~/mycity
+bd connect https://api.prerelease.gascity.com/beads/api/v0/projects/<project id> --expect-project-id <project id>
+gc init --template minimal --default-provider claude --no-start ~/mycity
+```
+
+`bd connect` prints the project's issue prefix. The city's beads carry it.
 
 ## Where each part of the city finds it
 
