@@ -450,3 +450,31 @@ func TestLaneReceiptConfirmsEachPayloadOfABatch(t *testing.T) {
 	f.wantClosed(t, st, first.ID, opjournal.ArmSucceeded, "", "", 1)
 	f.wantWaiting(t, st, second.ID)
 }
+
+// Where one op of a batch may not be typed again, nothing is typed by that
+// look: the others are held, and then retyped without it.
+func TestLaneReceiptHoldsTheRestOfABatchItCannotRetypeWhole(t *testing.T) {
+	f := newReceiptLaneFixture(t)
+	f.paste = func(typing int, text string) {
+		if typing > 1 {
+			f.lands(t)(typing, text)
+		}
+	}
+	st := f.laneStore(t)
+	again := f.propose(t, st, f.msg("k1", opjournal.RoleNotice, "first payload"))
+	once := f.propose(t, st, f.msg("k2", opjournal.RolePrompt, "second payload", func(r *opjournal.Request) {
+		r.Policy.Guarantee = opjournal.GuaranteeAtMostOnce
+	}))
+	l := f.lane(t, st)
+	f.pass(t, l, st)
+	f.passAfter(t, time.Minute, l, st)
+	f.wantClosed(t, st, once.ID, opjournal.ArmFailed, opjournal.ReasonDeliveryUnconfirmed, "", 1)
+	if op := f.wantWaiting(t, st, again.ID); op.Typed.Count != 1 {
+		t.Fatalf("held op records %d typings, want 1", op.Typed.Count)
+	}
+	f.pass(t, l, st)
+	f.wantClosed(t, st, again.ID, opjournal.ArmSucceeded, "", "", 2)
+	if got := f.nudges()[1].Message; strings.Contains(got, "second payload") {
+		t.Fatalf("retype = %q, want only the op that may be typed again", got)
+	}
+}
