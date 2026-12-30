@@ -83,16 +83,20 @@ func rigScopeProvablyStoreless(cityPath string, cfg *config.City, rigName string
 	if info, err := os.Lstat(filepath.Join(root, ".beads")); err != nil || !info.IsDir() {
 		return false
 	}
+	// The store's own files first: a few stats answer every rig that has a
+	// store, which is nearly every rig, before the provider's city.toml peek
+	// (a whole-file TOML decode) is paid. The conditions are ANDed, so the
+	// order changes no answer.
+	for _, rel := range storelessRigScopeMarkers {
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			return false
+		}
+	}
 	if provider := strings.TrimSpace(rawBeadsProviderForScope(root, cityPath)); provider == "file" || strings.HasPrefix(provider, "exec:") {
 		return false
 	}
 	if bound, err := scopeMetadataCarriesStorageFields(resolveStoreScopeRoot(cityPath, cityPath)); err != nil || bound {
 		return false
-	}
-	for _, rel := range storelessRigScopeMarkers {
-		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); !os.IsNotExist(err) {
-			return false
-		}
 	}
 	return true
 }

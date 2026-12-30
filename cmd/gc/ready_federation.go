@@ -44,6 +44,11 @@ package main
 //     (graphPlaneUnavailable), carrying any rig errors recorded before it.
 //   - A rig declared in city.toml with no .gc/site.toml binding has an empty
 //     rig.Path and is SKIPPED, with no store and no message.
+//   - A bound rig whose directory provably holds no store
+//     (rigScopeProvablyStoreless) is left out of this command's frame and of
+//     the controller's GET /work/ready, which share readyServingRigs. The
+//     beads API's GET /v0/beads/ready still reads it and names it in
+//     partial_errors, a Partial 200 that blocks nothing.
 //
 // A CLI work query has no `partial_errors` field: its whole output is the array,
 // and a short array is indistinguishable from "no work". So where the API can be
@@ -320,7 +325,13 @@ var readyRigLegStoreFault func(rig string, store beads.Store) beads.Store
 // effective suspension state, the runtime `gc rig suspend` / `gc rig resume`
 // override layered on suspended_on_start — so the reader a seat claims through
 // and the census that minted the seat agree about which rigs exist
-// (TestReadyServingFrameIsTheCensusFrame). Over an unreadable one they part:
+// (TestReadyServingFrameIsTheCensusFrame). One rig is in the census's frame and
+// not in this one: a rig whose directory provably holds no store
+// (rigScopeProvablyStoreless). The census still reads its leg, and its create
+// gates excuse the failure (storelessRigCensusGaps); this frame leaves it out,
+// because reading it fails every query and it holds no row either side could
+// count or claim (TestReadyServingFrameLeavesOutOnlyAStorelessRig). Over an
+// unreadable suspension state they part:
 // the census's loader (buildSuspendedRigPathsForCity) drops the error and
 // falls back to the authored defaults, where this fails the query (below).
 //

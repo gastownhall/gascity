@@ -1,17 +1,21 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/poolplan"
+	"github.com/gastownhall/gascity/internal/readywork"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
@@ -472,4 +476,137 @@ func rigNames(rigs []config.Rig) string {
 		names = append(names, r.Name)
 	}
 	return strings.Join(names, ",")
+}
+
+// storelessFrameCity is storelessRigCity plus a rig with a store on disk
+// ("stored": a metadata.json marker) and a rig whose directory has no .beads
+// at all ("bare"), neither of which is provably store-less.
+func storelessFrameCity(t *testing.T) *config.City {
+	t.Helper()
+	cfg := storelessRigCity(t, "")
+	stored := t.TempDir()
+	writeHostedGuardFile(t, filepath.Join(stored, ".beads", "metadata.json"), `{"database":"dolt","backend":"dolt"}`)
+	cfg.Rigs = append(cfg.Rigs, config.Rig{Name: "stored", Path: stored}, config.Rig{Name: "bare", Path: t.TempDir()})
+	return cfg
+}
+
+// The ready frame and the census frame differ by exactly the store-less rigs:
+// the census still reads such a leg (and its create gates excuse it), gc
+// ready leaves it out; every other rig is in both.
+func TestReadyServingFrameLeavesOutOnlyAStorelessRig(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		cfg := storelessFrameCity(t)
+		serving, err := readyServingRigs(cfg, cityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened := make(map[string]beads.Store, len(cfg.Rigs))
+		for _, rig := range cfg.Rigs {
+			opened[rig.Name] = beads.NewMemStore()
+		}
+		census := strings.Join(sortedStoreNames(servingRigStores(cfg, opened, buildSuspendedRigPathsForCity(cfg, cityPath))), ",")
+		claim := strings.Split(rigNames(serving), ",")
+		claim = append(claim, "broken")
+		slices.Sort(claim)
+		if got := strings.Join(claim, ","); got != census {
+			t.Errorf("%s: ready frame plus the store-less rig = %q, census frame = %q; they must differ by exactly that rig", name, got, census)
+		}
+	}
+}
+
+// gc ready's open end: the store-less rig is never opened, the healthy rig is,
+// and a rig whose store exists but will not open still fails the query, named.
+func TestReadyRigLegStoresNeverOpensAStorelessRigAndStillFailsLoud(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		opened := map[string]int{}
+		prev := readyRigStoreOpener
+		readyRigStoreOpener = func(*config.City) rigStoreOpener {
+			return func(rigPath, _ string) (beads.Store, error) {
+				opened[filepath.Base(rigPath)]++
+				if strings.Contains(rigPath, "stored-fails") {
+					return nil, errors.New("dolt: connection refused")
+				}
+				return beads.NewMemStore(), nil
+			}
+		}
+		cfg := storelessRigCity(t, "")
+		stores, err := readyRigLegStores(cfg, cityPath)
+		if err != nil {
+			t.Fatalf("%s: readyRigLegStores with a store-less rig = %v, want the healthy rig served", name, err)
+		}
+		if _, ok := stores["broken"]; ok || stores["healthy"] == nil {
+			t.Errorf("%s: rig legs = %v, want healthy only", name, sortedStoreNames(stores))
+		}
+		if opened[filepath.Base(cfg.Rigs[0].Path)] != 0 {
+			t.Errorf("%s: the store-less rig was opened", name)
+		}
+		failing := filepath.Join(t.TempDir(), "stored-fails")
+		writeHostedGuardFile(t, filepath.Join(failing, ".beads", "metadata.json"), `{"database":"dolt","backend":"dolt"}`)
+		cfg.Rigs = append(cfg.Rigs, config.Rig{Name: "stored", Path: failing})
+		if _, err := readyRigLegStores(cfg, cityPath); err == nil || !strings.Contains(err.Error(), `rig "stored" store:`) {
+			t.Errorf("%s: readyRigLegStores with a rig whose store will not open = %v, want the loud failure naming it", name, err)
+		}
+		readyRigStoreOpener = prev
+	}
+}
+
+// The API's ready route (GET /work/ready) builds its legs from the same frame:
+// the store-less rig's unreadable store is left out, and a rig whose store
+// exists but cannot be read still fails the read, named.
+func TestReadyWorkLegsLeaveOutAStorelessRigAndStillFailLoud(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		cfg := storelessRigCity(t, "")
+		cs := newControllerState(context.Background(), cfg, runtime.NewFake(), events.NewFake(), "test-city", cityPath)
+		cs.cityBeadStore = beads.NewMemStore()
+		cs.beadStores = map[string]beads.Store{"broken": noDatabaseStore{Store: beads.NewMemStore()}, "healthy": beads.NewMemStore()}
+		legs, err := cs.readyWorkLegs(context.Background())
+		if err != nil {
+			t.Fatalf("%s: readyWorkLegs with a store-less rig = %v", name, err)
+		}
+		if _, err := readywork.Read(legs, readywork.Query{Status: readywork.StatusInProgress}); err != nil {
+			t.Errorf("%s: ready read with a store-less rig = %v, want the city and the healthy rig answered", name, err)
+		}
+		stored := t.TempDir()
+		writeHostedGuardFile(t, filepath.Join(stored, ".beads", "metadata.json"), `{"database":"dolt","backend":"dolt"}`)
+		cfg.Rigs = append(cfg.Rigs, config.Rig{Name: "stored", Path: stored})
+		cs.beadStores["stored"] = noDatabaseStore{Store: beads.NewMemStore()}
+		legs, err = cs.readyWorkLegs(context.Background())
+		if err == nil {
+			_, err = readywork.Read(legs, readywork.Query{Status: readywork.StatusInProgress})
+		}
+		if err == nil || !strings.Contains(err.Error(), "stored") {
+			t.Errorf("%s: ready read with an unreadable rig store = %v, want the loud failure naming it", name, err)
+		}
+	}
+}
+
+// The predicate checks a rig's own store files before the provider's
+// city.toml peek, so a rig with a store costs no TOML decode.
+func TestRigScopeProvablyStorelessChecksTheStoreFilesBeforeDecodingCityTOML(t *testing.T) {
+	city := t.TempDir()
+	writeHostedGuardFile(t, filepath.Join(city, "city.toml"), "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"bd\"\n")
+	cfg := storelessFrameCity(t)
+	before := cityTOMLBeadsPeekDecodes.Load()
+	for range 10 {
+		if rigScopeProvablyStoreless(city, cfg, "stored") {
+			t.Fatal("a rig with a store: provably store-less = true")
+		}
+	}
+	if got := cityTOMLBeadsPeekDecodes.Load() - before; got != 0 {
+		t.Fatalf("city.toml decodes for a rig with a store = %d, want 0 (its store files answer first)", got)
+	}
+}
+
+// A city-scoped seat's custom work query searches every serving rig; a
+// store-less rig is left out of that search, as gc ready's frame leaves it out.
+func TestAppendRigHookStoresLeavesOutAStorelessRig(t *testing.T) {
+	for name, cityPath := range storelessRigCityPaths(t) {
+		cfg := storelessFrameCity(t)
+		agent := &cfg.Agents[0]
+		for _, store := range appendRigHookStores(nil, cityPath, cfg, agent, nil, nil) {
+			if store.rig == "broken" {
+				t.Errorf("%s: the city seat's hook searches the store-less rig %q", name, store.rig)
+			}
+		}
+	}
 }
