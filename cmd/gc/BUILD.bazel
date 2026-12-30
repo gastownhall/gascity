@@ -2050,6 +2050,7 @@ go_test(
         "idle_tracker_test.go",
         "import_state_doctor_check_test.go",
         "infra_bead_metadata_test.go",
+        "infra_census_advice_test.go",
         "infra_class_clear_crash_resume_test.go",
         "infra_class_clear_phase_matrix_test.go",
         "infra_class_clear_test.go",
