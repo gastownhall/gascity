@@ -463,7 +463,8 @@ const (
 	// v1.5.0-rc.1 (the beads 1.5 link): the workflow BD_VERSION env value only.
 	// Then v1.5.0-rc.1 -> v1.5.0-rc.2: the workflow BD_VERSION env value only.
 	// Then v1.5.0-rc.2 -> v1.5.0-rc.3: the workflow BD_VERSION env value only.
-	expectedNightlyExecutionHash = "e97e420b5f5152ebf72774b5e1f2f561035e4dbce6482876fd9366903f22dc2f"
+	// Then v1.5.0-rc.3 -> v1.5.0: the workflow BD_VERSION env value only.
+	expectedNightlyExecutionHash = "e0db0b96460ed6bce1b70816e1fc9790d455ea5b6341d841408620f4fb302352"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
