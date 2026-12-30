@@ -57,8 +57,11 @@ var sentinelByName = map[string]error{
 // no input-outcome word projects, each with the reason it cannot reach this
 // wire. A switch naming anything else fails the AST pass.
 var inputOutcomeExemptions = map[string]string{
-	"FenceMismatchError":    "needs a fenced op; the ops carrier refuses every fenced entry point (ErrInputFenceUnsupported) before any op runs, and an unfenced partial delivery is unconfirmed",
-	"ErrPendingInteraction": "the session layer's translation of ErrNudgeRefusedPendingInteraction, which pending_interaction projects",
+	"FenceMismatchError":       "needs a fenced op; the ops carrier refuses every fenced entry point (ErrInputFenceUnsupported) before any op runs, and an unfenced partial delivery is unconfirmed",
+	"ErrPendingInteraction":    "the session layer's translation of ErrNudgeRefusedPendingInteraction, which pending_interaction projects",
+	"ErrInputNotSent":          "only a fenced op marks it; the ops carrier refuses every fenced entry point before any op runs",
+	"ErrInputFenceUnsupported": "refused before any op runs, so no op answers it",
+	"ErrInvalidInputFence":     "a fence refused before any op runs, so no op answers it",
 }
 
 // Lane classes and queue answers the projection table names.
@@ -132,7 +135,7 @@ func TestInputOutcomeProjectionMatchesLaneAndQueue(t *testing.T) {
 		{runtime.InputOutcomeBusy, laneTransientMiss, queueReleasedAfterWait},
 		{runtime.InputOutcomePendingInteraction, laneTransientMiss, queueReleasedAfterWait},
 		{runtime.InputOutcomeUnavailable, laneTransientMiss, queueReleasedAfterWait},
-		{runtime.InputOutcomeGone, laneUnknown, queueReleased},
+		{runtime.InputOutcomeGone, laneTransientMiss, queueReleased},
 	}
 	if len(table) != len(runtime.InputOutcomes()) {
 		t.Fatalf("table has %d words, the vocabulary %d", len(table), len(runtime.InputOutcomes()))

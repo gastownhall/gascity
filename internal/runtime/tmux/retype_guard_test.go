@@ -64,3 +64,19 @@ func TestRetypeLooksAgainRightBeforeTyping(t *testing.T) {
 		}
 	}
 }
+
+// A nudge whose permission-prompt read fails typed nothing, and says so.
+func TestNudgeThatCannotReadForAPromptIsNotSent(t *testing.T) {
+	exec := &fakeExecutor{agentPane: true, err: errors.New("capture failed")}
+	tm := NewTmux()
+	tm.exec = exec
+	err := (&Provider{tm: tm}).NudgeNow("lab", runtime.TextContent("hello"))
+	if !errors.Is(err, runtime.ErrNudgeNotSent) {
+		t.Fatalf("NudgeNow = %v, want ErrNudgeNotSent", err)
+	}
+	for _, args := range exec.calls {
+		if sub := tmuxSubcommand(args); sub == "send-keys" || sub == "paste-buffer" {
+			t.Fatalf("tmux %q ran, want no input", args)
+		}
+	}
+}

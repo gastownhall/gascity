@@ -521,6 +521,12 @@ func TestLaneExecDeliveryResultMapping(t *testing.T) {
 		{name: "not sent", err: fmt.Errorf("%w: nudge lock timeout for session %q", runtime.ErrNudgeNotSent, "s"), transient: true},
 		{name: "deferred while a turn runs", err: fmt.Errorf("sending message to session: %w: session %q is still running a turn", runtime.ErrSessionBusy, "s"), transient: true},
 		{name: "steer deferred while a turn runs", err: fmt.Errorf("sending message to session: %w: session %q is still running a turn", runtime.ErrSessionBusy, "s"), steer: true, transient: true},
+		{name: "fenced input failed before its key", err: fmt.Errorf("fenced input to %q: %w: %w", "s", runtime.ErrInputNotSent, someErr), transient: true},
+		{name: "session not found", err: fmt.Errorf("x: %w", runtime.ErrSessionNotFound), transient: true},
+		{name: "session bead not found", err: fmt.Errorf("x: %w", session.ErrSessionNotFound), transient: true},
+		{name: "fence unsupported", err: fmt.Errorf("session %q: %w", "s", runtime.ErrInputFenceUnsupported), transient: true},
+		{name: "fence names no incarnation", err: fmt.Errorf("%w: generation 0", runtime.ErrInvalidInputFence), transient: true},
+		{name: "unconfirmed on a session then gone", err: fmt.Errorf("%w: %w", runtime.ErrNudgeDeliveryUnconfirmed, runtime.ErrSessionNotFound), wantUnknwn: true},
 		{name: "anything else may have delivered", err: someErr, wantUnknwn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

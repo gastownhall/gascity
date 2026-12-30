@@ -327,6 +327,120 @@ func TestLaneReceiptPendingInteractionIsNeverTypedInto(t *testing.T) {
 	}
 }
 
+// The unconfirmed cutoff bounds only a retype that a tool call or an input
+// box not on screen blocks. A look that comes late for any other reason reads
+// the transcript and types again.
+func TestLaneReceiptLateLookStillRetypes(t *testing.T) {
+	late := opjournal.UnconfirmedAfter + time.Minute
+	t.Run("quiet session", func(t *testing.T) {
+		f := newReceiptLaneFixture(t)
+		l, st, id := f.proposeHi(t)
+		f.pass(t, l, st)
+		f.wantWaiting(t, st, id)
+		f.passAfter(t, late, l, st)
+		f.wantWaiting(t, st, id)
+		if got := f.nudges(); len(got) != 2 {
+			t.Fatalf("runtime nudges = %d, want a retype: %+v", len(got), got)
+		}
+	})
+	t.Run("interaction answered late", func(t *testing.T) {
+		f := newReceiptLaneFixture(t)
+		l, st, id := f.proposeHi(t)
+		f.pass(t, l, st)
+		f.wantWaiting(t, st, id)
+		f.laneFixture.sp.SetPendingInteraction(f.name, &runtime.PendingInteraction{RequestID: "r1", Kind: "approval", Prompt: "allow?"})
+		f.passAfter(t, late, l, st)
+		f.wantWaiting(t, st, id)
+		f.laneFixture.sp.SetPendingInteraction(f.name, nil)
+		f.passAfter(t, time.Minute, l, st)
+		f.wantWaiting(t, st, id)
+		if got := f.nudges(); len(got) != 2 {
+			t.Fatalf("runtime nudges = %d, want a retype: %+v", len(got), got)
+		}
+	})
+	t.Run("turn ended just before the look", func(t *testing.T) {
+		f := newReceiptLaneFixture(t)
+		l, st, id := f.proposeHi(t)
+		f.pass(t, l, st)
+		f.wantWaiting(t, st, id)
+		f.clk.Advance(late)
+		f.append(t, userRow("u1", f.at().Add(-6*time.Second), "a human question"), replyRow("a1", f.at().Add(-5*time.Second)))
+		f.pass(t, l, st)
+		f.wantWaiting(t, st, id)
+		if got := f.nudges(); len(got) != 1 {
+			t.Fatalf("runtime nudges = %+v, want the op held until the conversation settles", got)
+		}
+		f.passAfter(t, time.Minute, l, st)
+		f.wantWaiting(t, st, id)
+		if got := f.nudges(); len(got) != 2 {
+			t.Fatalf("runtime nudges = %d, want a retype once settled: %+v", len(got), got)
+		}
+	})
+}
+
+// A retype the runtime refuses before any key, as tmux does with no input box
+// on screen, holds the op until the unconfirmed cutoff, then fails it.
+func TestLaneReceiptRefusedRetypeFailsAfterTheCutoff(t *testing.T) {
+	f := newReceiptLaneFixture(t)
+	l, st, id := f.proposeHi(t)
+	f.pass(t, l, st)
+	f.wantWaiting(t, st, id)
+	f.laneFixture.sp.NudgeErrors = map[string]error{f.name: runtime.ErrNudgeNotSent}
+	f.passAfter(t, time.Minute, l, st)
+	f.wantWaiting(t, st, id)
+	f.passAfter(t, opjournal.UnconfirmedAfter, l, st)
+	// Three calls: the typing and two refused ones.
+	f.wantClosed(t, st, id, opjournal.ArmFailed, opjournal.ReasonDeliveryUnconfirmed, "", 3)
+	if op := f.get(t, st, id); op.Typed.Count != 1 || op.Failures != 0 {
+		t.Fatalf("typings %d failures %d, want the one typing and no failure", op.Typed.Count, op.Failures)
+	}
+}
+
+// A send the runtime reports as never made is no typing: it does not close
+// the op, whether or not a receipt can be had, and it is sent once the
+// runtime takes it.
+func TestLaneReceiptNothingSentIsNoTyping(t *testing.T) {
+	noSource := func(meta map[string]string) { delete(meta, "work_dir") }
+	atMostOnce := func(r *opjournal.Request) { r.Policy.Guarantee = opjournal.GuaranteeAtMostOnce }
+	for name, tc := range map[string]struct {
+		err  error
+		text string
+		opts []laneFixtureOpt
+		mods []func(*opjournal.Request)
+	}{
+		"unsourced":                   {err: runtime.ErrInputNotSent, opts: []laneFixtureOpt{noSource}},
+		"unsourced at most once":      {err: runtime.ErrInputNotSent, opts: []laneFixtureOpt{noSource}, mods: []func(*opjournal.Request){atMostOnce}},
+		"unsourced session not found": {err: runtime.ErrSessionNotFound, opts: []laneFixtureOpt{noSource}},
+		"sourced":                     {err: runtime.ErrInputNotSent},
+		"sourced at most once":        {err: runtime.ErrInputNotSent, mods: []func(*opjournal.Request){atMostOnce}},
+		"sourced command input":       {err: runtime.ErrInputNotSent, text: "/status"},
+		"sourced session not found":   {err: runtime.ErrSessionNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptLaneFixture(t, tc.opts...)
+			f.laneFixture.sp.NudgeErrors = map[string]error{f.name: tc.err}
+			st := f.laneStore(t)
+			text := tc.text
+			if text == "" {
+				text = "hi"
+			}
+			id := f.propose(t, st, f.msg("k1", opjournal.RolePrompt, text, tc.mods...)).ID
+			l := f.lane(t, st)
+			f.pass(t, l, st)
+			op := f.get(t, st, id)
+			if op.Status != opjournal.StatusAccepted || op.Typed.Count != 0 || op.MaybeDelivered != 0 || op.Failures != 0 {
+				t.Fatalf("op = %s %s{%s} typings %d maybe_delivered %d failures %d; want accepted and untouched",
+					op.Status, op.Outcome.Arm, op.Outcome.Reason, op.Typed.Count, op.MaybeDelivered, op.Failures)
+			}
+			f.laneFixture.sp.NudgeErrors = nil
+			f.passAfter(t, time.Minute, l, st)
+			if got := f.nudges(); len(got) != 2 {
+				t.Fatalf("runtime nudges = %d, want the text sent again: %+v", len(got), got)
+			}
+		})
+	}
+}
+
 func TestLaneReceiptIsNeverRetypedWhenItMayRunTwice(t *testing.T) {
 	atMostOnce := func(r *opjournal.Request) { r.Policy.Guarantee = opjournal.GuaranteeAtMostOnce }
 	for name, tc := range map[string]struct {
