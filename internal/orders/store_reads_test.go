@@ -259,7 +259,7 @@ func TestHasOpenWorkUnionsGraphLeg(t *testing.T) {
 	wispWalk := func(_ beads.Store, root beads.Bead) (bool, error) {
 		return beads.IsMoleculeType(root.Type), nil
 	}
-	open, err := st.HasOpenWork("digest", wispWalk)
+	open, err := st.HasOpenWork("digest", wispWalk, nil)
 	if err != nil {
 		t.Fatalf("HasOpenWork(): %v", err)
 	}
@@ -279,7 +279,7 @@ func TestHasOpenWorkOpenTrackingBead(t *testing.T) {
 	open, err := st.HasOpenWork("digest", func(beads.Store, beads.Bead) (bool, error) {
 		t.Fatalf("wisp walk must not run for an order-tracking bead")
 		return false, nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("HasOpenWork(): %v", err)
 	}

@@ -27,7 +27,7 @@ func TestForgedOrderRunLabelMovesNoOrder(t *testing.T) {
 	if got := st.Cursor("digest"); got != 5 {
 		t.Fatalf("Cursor = %d, want the real run's 5", got)
 	}
-	open, err := st.HasOpenWork("digest", func(beads.Store, beads.Bead) (bool, error) { return true, nil })
+	open, err := st.HasOpenWork("digest", func(beads.Store, beads.Bead) (bool, error) { return true, nil }, nil)
 	if err != nil || open {
 		t.Fatalf("HasOpenWork = %t (%v), want no open work: the forged beads are no runs", open, err)
 	}
@@ -60,7 +60,7 @@ func TestOrderRunRootsStillCount(t *testing.T) {
 			open, err := st.HasOpenWork("digest", func(_ beads.Store, b beads.Bead) (bool, error) {
 				asked = asked || b.ID == created.ID
 				return b.ID == created.ID, nil
-			})
+			}, nil)
 			if err != nil || !open || !asked {
 				t.Fatalf("HasOpenWork = %t (%v), root asked %t: want the open root's work to hold the order", open, err, asked)
 			}
