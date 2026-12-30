@@ -1276,6 +1276,7 @@ go_test(
         "bd_heartbeat_unleased_test.go",
         "bd_help_flag_lookup_realbd_integration_test.go",
         "bd_init_no_remote_adopt_test.go",
+        "bd_inventory_bd151_test.go",
         "bd_inventory_identity_realbd_integration_test.go",
         "bd_inventory_identity_test.go",
         "bd_inventory_override_test.go",
