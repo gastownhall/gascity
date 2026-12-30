@@ -641,7 +641,16 @@ func cursorSeq(name string, results []beads.Bead, err error) uint64 {
 // wispHasOpenWork — the graph-walk predicate that stays graph-owned in the
 // controller (the wisp-subtree traversal is graph residual). Only the boolean
 // verdict escapes the edge.
-func (s *Store) HasOpenWork(scoped string, wispHasOpenWork func(store beads.Store, root beads.Bead) (bool, error)) (bool, error) {
+//
+// abandoned, when non-nil, names open roots that no longer count as in-flight
+// work; they are skipped before wispHasOpenWork is asked. It is never consulted
+// for order-tracking beads. A nil abandoned means no age bound: every open root
+// goes to wispHasOpenWork.
+func (s *Store) HasOpenWork(
+	scoped string,
+	wispHasOpenWork func(store beads.Store, root beads.Bead) (bool, error),
+	abandoned func(root beads.Bead) bool,
+) (bool, error) {
 	label := labelOrderRunPrefix + scoped
 	for _, store := range s.mixedLegStores() {
 		results, err := beads.HandlesFor(store).Live.List(beads.ListQuery{
@@ -658,6 +667,9 @@ func (s *Store) HasOpenWork(scoped string, wispHasOpenWork func(store beads.Stor
 			}
 			if beadLabelsContain(b.Labels, labelOrderTracking) {
 				return true, nil
+			}
+			if abandoned != nil && abandoned(b) {
+				continue
 			}
 			if wispHasOpenWork == nil {
 				continue
