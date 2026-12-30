@@ -3480,6 +3480,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders are the main example (gastownhall/workflows#196). Metadata filtering
   in the cell is planned.
 
+- **On Beads Cloud, a city with a large ready set can stop starting new pool
+  sessions and releasing orphaned work.** On a split city whose work store is
+  a Beads Cloud project, the controller's ready read also checks the blockers
+  of every ready bead, in batches of 100 beads, one request per batch. On
+  today's smallest cell under load each batch can take 10–15 s, so with more
+  than about 500–700 ready beads the read does not finish within its 90 s
+  budget. While it keeps failing, the controller starts no new pool sessions
+  for templates whose demand comes from that store, does not release work held
+  by sessions that have exited, and skips its demand repairs. After three
+  failures in a row the controller logs a warning that names these
+  consequences, and `gc doctor --check v2-demand-ready` reports the state.
+  Broad `gc ready` queries fail the same way; queries filtered by assignee or
+  metadata still complete. To apply the demand repairs by hand, run `gc doctor
+  --check v2-demand-migrations --check-timeout 15m --fix`; on Beads Cloud the
+  check can take several minutes, past doctor's default 60 s per-check
+  timeout. Fixes are planned.
+
+- **A direct metadata-filtered read can return rows outside its filter on
+  Beads Cloud.** Today's Beads Cloud cells do not apply metadata filters, so a
+  pack script or agent that runs `bd list`, `bd ready` or `gc bd list` with
+  `--metadata-field` itself gets every row the rest of its query matches, not
+  only the matching ones. gc's own reads drop the extra rows (#10334), though
+  a limited read can still come back short and report no work. bd re-applies
+  the filter on the client from 1.5.0-rc.2 (gastownhall/beads#8993), but the
+  bd 1.4 releases this release candidate supports do not, so such a script
+  must check the metadata it filtered on.
+
+- **A sparse routed lane on Beads Cloud can read as empty if the gateway's
+  metadata stopgap rolls before the cell fix.** On a split city, when the
+  hosted gateway refuses a metadata-filtered ready read on a Beads Cloud store
+  gc opens in process (the default), which it does when a routed lane's
+  matches do not fill its first page, gc reads that store's routed lane as
+  empty for the read, with a warning on the hook's stderr, and serves the
+  other stores' rows as usual, until the cell honours metadata filters. Work
+  routed to a sparse lane there is not picked up from that store in the
+  meantime. gc never falls back to an unfiltered read, and a claim or write
+  that meets the refusal still fails. Local rig stores are unaffected; on a
+  city without split storage, or with `native_transport = "off"`, the hook's
+  routed read still fails loudly (#10340).
+
+- **Without a usable controller lease on a Beads Cloud work store, hooks and
+  order condition checks wait for a containment verdict instead of producing
+  one.** This happens when no controller is running, or its lease is rejected.
+  On a split city whose work store is a Beads Cloud project, a `gc hook run`
+  child or an order's condition check whose deadline is less than 60 s away no
+  longer runs the storage containment check itself. It waits for the
+  controller's check or a shared verdict, and otherwise returns a transient
+  "retry shortly" refusal. Hooks fail open, so nothing is injected that
+  prompt, and the order is evaluated again on its next tick. Starting the
+  controller, or running any other gc command, produces the verdict they then
+  use.
+
 - **Beads Cloud: prerelease projects only, as in 1.5.3.** On a project whose
   gateway stamps the actor with the token's subject, as Beads Cloud production
   does, gc's claims (`gc hook --claim`, an agent's `bd update --claim`) are not
