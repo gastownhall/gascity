@@ -1900,6 +1900,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc rig add` no longer registers a rig with no store in a Beads Cloud
+  city.** In a city whose work store is a Beads Cloud project (a `bd
+  connect`ed directory), `gc rig add` printed "Rig added." but created no
+  store. The rig's census and every read of its store then failed with "no
+  beads database found", and work slung to it failed. `gc rig add` now
+  refuses, writing nothing, unless the directory is connected to a Beads Cloud
+  project of its own, added with `gc rig add <dir> --adopt`. That project must
+  not be the city's own, must have an issue prefix other than the city
+  project's, and must be readable with the city's credentials. A Beads Cloud
+  city takes only rigs on Beads Cloud projects. The API's rig create cannot
+  adopt a directory, so in such a city it refuses every rig and names the
+  `gc rig add --adopt` steps. See "Rigs in a Beads Cloud city" in the Beads
+  Cloud credentials guide.
+
+- **A rig with no bead store no longer stops new pool sessions across the
+  whole city.** Before gc creates a pool session, it checks the store of every
+  registered, unsuspended rig for a session that already holds the new
+  session's name. It used to refuse every create while any of those stores
+  could not be read, and at boot the v2 controller waited on the same read. A
+  rig whose directory holds no initialized store, such as one an earlier gc
+  added to a Beads Cloud city, holds no session, so gc now leaves it out of
+  both checks. The work queries leave it out too: `gc ready`, which the
+  generated work query `gc hook` runs and which already left out a rig with no
+  path, and the per-rig search a city seat's custom `work_query` runs. Before,
+  every claim on the generated work query failed on it, and a city seat on a
+  custom work query could never report no work. Only that rig's own templates wait, and the controller logs the
+  rig. Remove such a rig promptly: while it stays registered, the controller
+  reads its session view as partial on every tick, so city-wide housekeeping
+  (retiring unwanted sessions, rolling back stale pending creates, draining and
+  parking seats, releasing orphaned work) waits. A rig whose store exists but
+  cannot be read still stops every pool create, as before.
+
 - **New agent sessions no longer wait on Claude Code 2.1.358's workspace-trust
   dialog.** In a folder Claude had not trusted yet, gc did not recognize
   2.1.358's trust dialog and sent no keys, so the session waited on it. gc now
@@ -3412,6 +3444,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole `.gc/store` is restored before its first start. See "Starting a split
   city on a store that already has beads" in
   `docs/runbooks/split-storage-classes.md`.
+
+- **A rig needs a Beads Cloud project whose issue prefix differs from the city
+  project's and every other rig's.** `bd connect` prints a project's prefix.
+  Projects created before the Beads Cloud service update all share `bdp`, so
+  at most one of a city's projects can be such a project; projects created
+  after the update get their own prefix. gc refuses a rig whose prefix matches
+  the city project's or another rig's, because it routes a bead to its store by
+  the prefix of its ID.
+
+- **A rig whose store exists but cannot be read stops new pool sessions across
+  the whole city.** Before gc creates a pool session, it checks the store of
+  every registered, unsuspended rig for a session that already holds the new
+  session's name, and it refuses while any of those stores cannot be read. A
+  store that exists may hold a session with that name. This covers a Dolt
+  server that is down and a Beads Cloud project the city's key no longer
+  reaches. `gc rig add` checks a Beads Cloud rig's store when it adds the rig,
+  but a rig that reaches `city.toml` another way is not checked: through
+  `gc init --from`, an include fragment, a hand edit, or a new path set by the
+  API's rig update (`PATCH /v0/rig/{name}`). Bring the store back, or take the
+  rig out of the check with `gc rig suspend <rig>` (undo with `gc rig resume
+  <rig>`), or remove it with `gc rig remove <rig>`.
 
 - **On a busy Beads Cloud cell, an order or a one-shot gc command can fail to
   open the work store.** When the cell turns an open away with a 503, gc makes

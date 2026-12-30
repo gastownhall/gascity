@@ -193,7 +193,8 @@ var hookIdentityEnvKeys = []string{
 // Best-effort: a rig whose env cannot be built is skipped (the agent's own store
 // is always queried first by the caller).
 //
-// A rig named in suspendedRigs is not searched, the frame `gc ready` reads
+// A rig named in suspendedRigs is not searched, and neither is a rig whose
+// directory provably holds no store (rigScopeProvablyStoreless): the frame `gc ready` reads
 // (readyServingRigs) and the controller's census counts demand in: a suspended
 // rig's agents claim nothing, the controller stops the Dolt it owns, and its
 // work comes back when the rig is resumed. Searched anyway, its store would be
@@ -205,6 +206,12 @@ func appendRigHookStores(stores []hookStore, cityPath string, cfg *config.City, 
 	}
 	for i := range cfg.Rigs {
 		if suspendedRigs[cfg.Rigs[i].Name] {
+			continue
+		}
+		// A rig whose directory provably holds no store has no row to claim,
+		// and reading it fails on every idle claim, as gc ready's frame
+		// (readyServingRigs) leaves it out.
+		if rigScopeProvablyStoreless(cityPath, cfg, cfg.Rigs[i].Name) {
 			continue
 		}
 		stores = appendOneRigHookStore(stores, cityPath, cfg, a, cfg.Rigs[i].Name, identityOverrides)
