@@ -53,9 +53,10 @@ var ErrConditionNotExecutable = errors.New("file is not executable")
 // 1.5.0, concurrent re-binds could lose it). It also made ~/.beads the city's
 // own .beads directory.
 //
-// The rest of the environment stays an explicit whitelist (Environ). Only a
-// process with no HOME at all gives the script the city directory, else the
-// temp directory.
+// The XDG base directories the process passes to agents go with it
+// (conditionUserDirEnvKeys); the rest of the environment stays an explicit
+// whitelist (Environ). Only a process with no HOME at all gives the script the
+// city directory, else the temp directory.
 func conditionHome(cityPath string) string {
 	if home := os.Getenv("HOME"); home != "" {
 		return home
@@ -64,6 +65,20 @@ func conditionHome(cityPath string) string {
 		return cityPath
 	}
 	return os.TempDir()
+}
+
+// conditionUserDirEnvKeys are the XDG base directories the process running a
+// gate passes to its agents (processenv.ProviderProcessPassthroughEnv). A gate
+// gets the ones the process set, so the bd it runs finds that process's user
+// config, as the agents' bd does. Without XDG_CONFIG_HOME, a gate's bd took its
+// user config to be $HOME/.config/bd/config.yaml. When the process kept bd's
+// user config under another XDG_CONFIG_HOME, the gate's bd wrote bd's metrics
+// defaults into $HOME/.config/bd/config.yaml. bd ranks that file above the XDG
+// one, so a metrics opt-out kept there was turned back off for every bd under
+// that HOME.
+var conditionUserDirEnvKeys = []string{
+	"XDG_CONFIG_HOME",
+	"XDG_STATE_HOME",
 }
 
 // conditionGCHome resolves the gc state directory for gate subprocesses. It is
@@ -316,8 +331,8 @@ func conditionStoreIsLibraryBackend(scopeRoot string) bool {
 }
 
 // Environ returns the environment variable slice for exec.Cmd.
-// Only whitelisted variables: PATH (safe default), HOME (conditionHome), TMPDIR,
-// convergence vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the
+// Only whitelisted variables: PATH (safe default), HOME (conditionHome) and the
+// agents' XDG base directories (conditionUserDirEnvKeys), TMPDIR, convergence vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the
 // resolved beads credentials file, the http store's token command and CA bundle
 // (plus BEADS_HTTP_ALLOW_INSECURE and the proxy keys for a gate on an http
 // store), the telemetry opt-outs (conditionTelemetryOptOutEnvKeys), and
@@ -410,6 +425,11 @@ func (ce ConditionEnv) Environ() ([]string, error) {
 		}
 	}
 	for _, key := range conditionTelemetryOptOutEnvKeys {
+		if value := os.Getenv(key); value != "" {
+			env = append(env, key+"="+value)
+		}
+	}
+	for _, key := range conditionUserDirEnvKeys {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
