@@ -268,11 +268,24 @@ func TestRecoverManagedDoltStillRecoversOwnedServerThatRefusesConnections(t *tes
 		t.Fatalf("write config: %v", err)
 	}
 	server := launchFakeDoltSQLServer(t, layout.ConfigFile, fakeDoltSQLServerShape{})
+	// The stand-in is this test's to end, whether or not recovery stops it.
+	t.Cleanup(func() {
+		_ = server.Process.Kill()
+		_ = server.Wait()
+	})
 	port := holdRefusingDoltTestPort(t)
 	writeRecoveryRuntimeState(t, cityPath, server.Process.Pid, port)
 	var counts countedRecoveryOps
+	ops := recoveryOpsRefusingStart(&counts)
+	stop := ops.stop
+	ops.stop = func(cityPath, port string) (managedDoltStopReport, error) {
+		report, err := stop(cityPath, port)
+		// Recovery discards both, and they say what stop found.
+		t.Logf("stop report = %+v, err = %v", report, err)
+		return report, err
+	}
 
-	_, err = recoverManagedDoltProcessWithOps(cityPath, "127.0.0.1", strconv.Itoa(port), "root", "warning", 2*time.Second, recoveryOpsRefusingStart(&counts))
+	_, err = recoverManagedDoltProcessWithOps(cityPath, "127.0.0.1", strconv.Itoa(port), "root", "warning", 2*time.Second, ops)
 
 	var deferred *managedDoltRecoveryDeferredError
 	if errors.As(err, &deferred) {
