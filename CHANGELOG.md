@@ -999,7 +999,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning and act on every row of the rig's bead store, including rows another
   city that shares the store owns. Detach the rig first.
 
-- **Gas City now requires bd 1.4.0 or newer (was 1.0.4).** `gc init` and
+- **Gas City now requires bd 1.4.0 or newer (gc 1.5.3 required 1.3.0).** `gc init` and
   `gc start` refuse an older `bd` with `bd (found vX; this gc supports bd >= 1.4.0 and < 1.6.0)`, and the
   bd pack's `gc doctor` check `check-bd` now fails with `bd X is too old (need
   >= 1.4.0)`. bd 1.3.0 is the first tested release with `bd update
@@ -3502,8 +3502,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only the matching ones. gc's own reads drop the extra rows (#10334), though
   a limited read can still come back short and report no work. bd re-applies
   the filter on the client from 1.5.0-rc.2 (gastownhall/beads#8993), but the
-  bd 1.4 releases this release candidate supports do not, so such a script
-  must check the metadata it filtered on.
+  bd 1.4 releases this release supports do not, so such a script must check
+  the metadata it filtered on.
 
 - **A sparse routed lane on Beads Cloud can read as empty if the gateway's
   metadata stopgap rolls before the cell fix.** On a split city, when the
@@ -3511,7 +3511,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gc opens in process (the default), which it does when a routed lane's
   matches do not fill its first page, gc reads that store's routed lane as
   empty for the read, with a warning on the hook's stderr, and serves the
-  other stores' rows as usual, until the cell honours metadata filters. Work
+  other stores' rows as usual, until the cell honors metadata filters. Work
   routed to a sparse lane there is not picked up from that store in the
   meantime. gc never falls back to an unfiltered read, and a claim or write
   that meets the refusal still fails. Local rig stores are unaffected; on a
@@ -3527,8 +3527,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller's check or a shared verdict, and otherwise returns a transient
   "retry shortly" refusal. Hooks fail open, so nothing is injected that
   prompt, and the order is evaluated again on its next tick. Starting the
-  controller, or running any other gc command, produces the verdict they then
-  use.
+  controller, or running another gc command that reads the city's work store,
+  produces the verdict they then use.
 
 - **Beads Cloud: prerelease projects only, as in 1.5.3.** On a project whose
   gateway stamps the actor with the token's subject, as Beads Cloud production
