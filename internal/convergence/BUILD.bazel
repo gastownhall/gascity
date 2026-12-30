@@ -54,6 +54,7 @@ go_test(
         "condition_actor_test.go",
         "condition_credentials_test.go",
         "condition_home_test.go",
+        "condition_telemetry_test.go",
         "condition_test.go",
         "condition_unlaunchable_test.go",
         "create_test.go",

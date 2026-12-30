@@ -284,6 +284,23 @@ var conditionHTTPClientEnvKeys = []string{
 	"no_proxy",
 }
 
+// conditionTelemetryOptOutEnvKeys are the usage-metrics opt-outs that the
+// tools a gate runs read from the environment: bd's (BD_DISABLE_METRICS,
+// BD_DISABLE_EVENT_FLUSH, DO_NOT_TRACK), dolt's (DOLT_DISABLE_EVENT_FLUSH) and
+// gc's (GC_DISABLE_USAGE_METRICS, DO_NOT_TRACK). A gate gets the ones the
+// process running it set, so its bd, dolt and gc honor that process's choice,
+// as the process's own do. Without BD_DISABLE_METRICS, a gate's bd sends usage
+// metrics the process opted out of, and bd's first run under a HOME writes bd's
+// metrics defaults into that HOME's .config/bd/config.yaml: the user config of
+// the process running the gate (conditionHome).
+var conditionTelemetryOptOutEnvKeys = []string{
+	"BD_DISABLE_METRICS",
+	"BD_DISABLE_EVENT_FLUSH",
+	"DO_NOT_TRACK",
+	"DOLT_DISABLE_EVENT_FLUSH",
+	"GC_DISABLE_USAGE_METRICS",
+}
+
 // conditionStoreIsLibraryBackend reports whether scopeRoot's own metadata
 // names a backend the linked beads library registered as an extension ("http"
 // for a `bd connect` store). Unreadable metadata answers false.
@@ -303,7 +320,8 @@ func conditionStoreIsLibraryBackend(scopeRoot string) bool {
 // convergence vars, BEADS_ACTOR (conditionActor), Dolt/Beads connection env, the
 // resolved beads credentials file, the http store's token command and CA bundle
 // (plus BEADS_HTTP_ALLOW_INSECURE and the proxy keys for a gate on an http
-// store), and GC_INTEGRATION_REAL_BD when present for
+// store), the telemetry opt-outs (conditionTelemetryOptOutEnvKeys), and
+// GC_INTEGRATION_REAL_BD when present for
 // integration-test bd shims.
 func (ce ConditionEnv) Environ() ([]string, error) {
 	home := conditionHome(ce.CityPath)
@@ -387,6 +405,11 @@ func (ce ConditionEnv) Environ() ([]string, error) {
 		// accept what the operator's own bd refuses.
 		"BEADS_HTTP_CA_FILE",
 	} {
+		if value := os.Getenv(key); value != "" {
+			env = append(env, key+"="+value)
+		}
+	}
+	for _, key := range conditionTelemetryOptOutEnvKeys {
 		if value := os.Getenv(key); value != "" {
 			env = append(env, key+"="+value)
 		}
