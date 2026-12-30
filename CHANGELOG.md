@@ -70,14 +70,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   script that used `$HOME` to find the city should use `$GC_CITY_PATH`. Only a
   supervisor with no `HOME` at all still gives scripts the city directory.
 
-- **Convergence gate, trigger and check scripts honor the supervisor's
-  telemetry opt-outs.** A script now gets `BD_DISABLE_METRICS`,
-  `BD_DISABLE_EVENT_FLUSH`, `DO_NOT_TRACK`, `DOLT_DISABLE_EVENT_FLUSH` and
-  `GC_DISABLE_USAGE_METRICS` when the process that runs it sets them, and so
-  does the `gc doctor` gate probe. The `bd`, `dolt` and `gc` a script runs no
-  longer send usage metrics the supervisor opted out of. Without them, the
-  first `bd` a script ran under the supervisor's `HOME` would also write bd's
-  metrics defaults into the supervisor's `~/.config/bd/config.yaml`.
+- **Convergence gate, trigger and check scripts inherit the supervisor's
+  telemetry opt-outs and XDG directories.** A script now gets
+  `BD_DISABLE_METRICS`, `BD_DISABLE_EVENT_FLUSH`, `DO_NOT_TRACK`,
+  `DOLT_DISABLE_EVENT_FLUSH`, `GC_DISABLE_USAGE_METRICS`, `XDG_CONFIG_HOME`
+  and `XDG_STATE_HOME` when the process that runs it sets them, and so does the
+  `gc doctor` gate probe. The `bd`, `dolt` and `gc` a script runs no longer
+  send usage metrics the supervisor opted out of, and its `bd` no longer
+  writes bd's metrics defaults into the supervisor's `~/.config/bd/config.yaml`
+  when the supervisor opted out in its environment or in a bd user config under
+  `XDG_CONFIG_HOME`.
 
 ## [1.6.0] - 2026-12-30
 
