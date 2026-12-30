@@ -33,29 +33,48 @@ func laneReceipts(caps opjournal.Caps, protocol bool, transport string) bool {
 
 // deliverConfirmed is Deliver where typed content is confirmed by receipt: an
 // op typed before is looked for first, and every typing is looked for after
-// it. A submit the runtime could not confirm settles the same way. With no
-// receipt source an op is delivered as it always was, and says so
-// (opjournal.ReceiptUnavailable).
+// it.
 func (e *conversationLaneExec) deliverConfirmed(ctx context.Context, d opjournal.Delivery) opjournal.DeliveryResult {
 	retype := len(d.Typed) > 0
 	if retype {
-		receipts, again, sourced := e.beforeRetype(ctx, d)
-		retype = sourced
-		if !again {
+		if receipts, again := e.beforeRetype(ctx, d); !again {
 			return laneTyped(d, e.deps.clk.Now(), receipts)
 		}
 	}
 	at := e.deps.clk.Now()
-	out := e.send(ctx, d, retype)
-	dv, ok := out.(opjournal.Delivered)
-	if _, unconfirmed := out.(opjournal.Unknown); unconfirmed {
-		dv, ok = laneTyped(d, at, nil), true
-	}
-	if !ok {
-		return out
+	dv, result, typed := e.sendTyped(ctx, d, retype, at)
+	if !typed {
+		return result
 	}
 	dv.Receipts = e.afterTyping(ctx, d, at)
 	return dv
+}
+
+// deliverUnsourced is Deliver to a pane whose session has no source of
+// receipts: each op closes as delivered, and says no receipt could be had
+// (opjournal.ReceiptUnavailable).
+func (e *conversationLaneExec) deliverUnsourced(ctx context.Context, d opjournal.Delivery) opjournal.DeliveryResult {
+	dv, result, typed := e.sendTyped(ctx, d, false, e.deps.clk.Now())
+	if !typed {
+		return result
+	}
+	dv.Receipts = map[string]opjournal.Receipt{}
+	for _, op := range d.Ops {
+		dv.Receipts[op.ID] = opjournal.Receipt{State: opjournal.ReceiptUnavailable}
+	}
+	return dv
+}
+
+// sendTyped sends d at at. typed reports that its text may be in the pane: a
+// delivery, or a submit the runtime could not confirm, which settles the same
+// way. Else result is the delivery's.
+func (e *conversationLaneExec) sendTyped(ctx context.Context, d opjournal.Delivery, retype bool, at time.Time) (dv opjournal.Delivered, result opjournal.DeliveryResult, typed bool) {
+	result = e.send(ctx, d, retype)
+	dv, typed = result.(opjournal.Delivered)
+	if _, unconfirmed := result.(opjournal.Unknown); unconfirmed {
+		dv, typed = laneTyped(d, at, nil), true
+	}
+	return dv, result, typed
 }
 
 // laneTyped is a delivery of d at at that has no answer from the runtime of
@@ -70,36 +89,28 @@ func laneTyped(d opjournal.Delivery, at time.Time, receipts map[string]opjournal
 
 // beforeRetype looks, before any key, for the ops of d typed before. again
 // reports that each of them may be typed again; else nothing is typed, and
-// each op settles by its receipt (one not named is held). sourced is false
-// when there is no receipt source to look in: the typing is then no retype.
-func (e *conversationLaneExec) beforeRetype(ctx context.Context, d opjournal.Delivery) (receipts map[string]opjournal.Receipt, again, sourced bool) {
-	receipts, again, sourced = map[string]opjournal.Receipt{}, true, true
+// each op settles by its receipt (one not named is held).
+func (e *conversationLaneExec) beforeRetype(ctx context.Context, d opjournal.Delivery) (receipts map[string]opjournal.Receipt, again bool) {
+	receipts, again = map[string]opjournal.Receipt{}, true
 	for _, op := range d.Ops {
 		prior, typed := d.Typed[op.ID]
 		if !typed {
 			continue
 		}
-		r, retype := e.lookBeforeRetype(ctx, d.Fence, op, prior)
-		switch {
-		case !retype:
+		if r, retype := e.lookBeforeRetype(ctx, d.Fence, op, prior); !retype {
 			receipts[op.ID], again = r, false
-		case r.State == opjournal.ReceiptUnavailable:
-			sourced = false
 		}
 	}
-	return receipts, again, sourced
+	return receipts, again
 }
 
 // lookBeforeRetype settles one op typed before, by the transcript its text
-// went into; retype reports that it may be typed again. With no receipt
-// source there is nothing to look in: retype, with ReceiptUnavailable.
+// went into; retype reports that it may be typed again.
 func (e *conversationLaneExec) lookBeforeRetype(ctx context.Context, fence opjournal.Fence, op opjournal.Op, prior opjournal.Typing) (r opjournal.Receipt, retype bool) {
 	unavailable := opjournal.Receipt{State: opjournal.ReceiptUnavailable}
 	now := e.deps.clk.Now()
 	scan, err := e.typedInput(ctx, prior.SessionKey, prior.Since, op)
 	switch {
-	case errors.Is(err, worker.ErrNoReceiptSource):
-		return unavailable, true
 	case prior.SessionKey == "" && prior.Generation != fence.Generation:
 		// The current conversation is not the one typed into.
 		return unavailable, false

@@ -3,10 +3,8 @@ package worker
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
-	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 )
 
@@ -36,10 +34,7 @@ func (h *SessionHandle) TypedInput(ctx context.Context, key string, since time.T
 	if err != nil {
 		return InputScan{}, err
 	}
-	info := plan.info
-	if info.ID == "" || !h.manager.RuntimeTurnTraits(info).LocalTranscripts ||
-		strings.TrimSpace(info.WorkDir) == "" || !sessionlog.ReadsTypedInput(plan.provider) ||
-		!sessionpkg.HasKeyedTranscriptLookup(info, plan.provider) {
+	if !plan.caps.InputReceipts {
 		return InputScan{}, ErrNoReceiptSource
 	}
 	if key != "" {

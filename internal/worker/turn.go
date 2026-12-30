@@ -127,6 +127,9 @@ type TurnCapabilities struct {
 	// HookTurnID names the verified hook payload field carrying the turn id;
 	// empty until the X11 live arm verifies one.
 	HookTurnID string
+	// InputReceipts says the session has a transcript that records typed
+	// input, which TurnHandle.TypedInput reads.
+	InputReceipts bool
 }
 
 // TurnUpdate is one WatchTurns update: a history, or the error that kept the
@@ -305,6 +308,7 @@ func (h *SessionHandle) planTurnsFrom(load func(id string) (sessionpkg.Info, err
 		strings.TrimSpace(info.WorkDir) != "" &&
 		sessionpkg.HasKeyedTranscriptLookup(info, plan.provider)
 	plan.caps = composeTurnCapabilities(traits.Capabilities, traits.Interrupt, support, transcript, traits.IdleSnapshots, traits.Replace)
+	plan.caps.InputReceipts = transcript && sessionlog.ReadsTypedInput(plan.provider)
 	return plan, nil
 }
 

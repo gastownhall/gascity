@@ -198,7 +198,10 @@ transcript recording it as user input, not on the keys having been sent
 
 - A read has three answers. A transcript that cannot tell is never an absence,
   and `ErrNoReceiptSource` (no transcript that could ever record input) is
-  decided before any read, with no fallback to another transcript.
+  decided before any read, with no fallback to another transcript. The lane
+  decides it before it plans (`TurnCapabilities.InputReceipts`): without a
+  source no typing is recorded, so an expired at-most-once op is never typed
+  again, and a delivery is only labeled `receipt_unavailable`.
 - The typing is recorded on the op before any key, and a typed op is looked
   for before anything else is done with it.
 - The text is typed again only from an absence that every retype gate passes,

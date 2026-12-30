@@ -156,6 +156,9 @@ type conversationLaneExec struct {
 	// reading the runtime row again.
 	lastCaps opjournal.Caps
 	capsRead bool
+	// unsourced says content is typed into a pane whose session has no
+	// source of receipts: it is delivered as ever and labeled so.
+	unsourced bool
 	// turns resolves the handle the executor reads the session's turns
 	// through (conversation_lane_turn.go), resolveTurns in production;
 	// sessionTurns, its seam, builds the session's own handle by its row's
@@ -738,7 +741,12 @@ func (e *conversationLaneExec) caps(conv opjournal.ConversationView) (opjournal.
 	}
 	caps.Steer = laneSteerCap(caps, e.steerable(e.info, runtime.SteerModeFor(e.deps.sp, name)))
 	caps.Respond = caps.Live
-	caps.Receipts = laneReceipts(caps, e.protocol, e.target.sessionTransport())
+	// Turn capabilities that could not be read do not say there is no
+	// source: the lane then looks, and a read that cannot tell is no absence.
+	typed := laneReceipts(caps, e.protocol, e.target.sessionTransport())
+	sourced := e.turnCapsUnread || e.turnCaps.InputReceipts
+	caps.Receipts = typed && sourced
+	e.unsourced = typed && !sourced
 	return caps, nil
 }
 
@@ -819,10 +827,14 @@ var errLaneNoProbedHandle = errors.New("conversation lane: delivery without a ha
 // runtime took now records the runtime's receipt and gathers its turn
 // evidence within the link wait (linkEvidence). Where typed content is
 // confirmed by the session's transcript (Caps.Receipts), deliverConfirmed
-// wraps all of this.
+// wraps all of this, and deliverUnsourced where a pane's session has no
+// transcript to confirm it.
 func (e *conversationLaneExec) Deliver(ctx context.Context, d opjournal.Delivery) opjournal.DeliveryResult {
-	if e.lastCaps.Receipts && e.live != nil {
+	switch {
+	case e.live != nil && e.lastCaps.Receipts:
 		return e.deliverConfirmed(ctx, d)
+	case e.live != nil && e.unsourced:
+		return e.deliverUnsourced(ctx, d)
 	}
 	return e.send(ctx, d, false)
 }

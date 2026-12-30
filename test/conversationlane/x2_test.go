@@ -255,8 +255,10 @@ func (c *laneCity) assertX2(want map[string]x2Want, payloads []string, deliverie
 		}
 		if w.arm == opjournal.ArmSucceeded {
 			r := op.Outcome.Result
-			if r.Delivery.Ack != opjournal.AckDelivered || r.Via != "live" || op.Outcome.Degradation != opjournal.DegradationUnfencedDelivery {
-				c.t.Fatalf("op %s result %+v degradation %q; want delivered via live, unfenced", op.ID, r, op.Outcome.Degradation)
+			// The city's runtime records no transcript, so a delivery can have
+			// no receipt, and the label for that replaces unfenced_delivery.
+			if r.Delivery.Ack != opjournal.AckDelivered || r.Via != "live" || op.Outcome.Degradation != opjournal.DegradationReceiptUnavailable {
+				c.t.Fatalf("op %s result %+v degradation %q; want delivered via live, receipt unavailable", op.ID, r, op.Outcome.Degradation)
 			}
 		}
 	}

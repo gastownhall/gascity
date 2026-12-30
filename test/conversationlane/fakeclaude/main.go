@@ -108,6 +108,10 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "fakeclaude: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	if u.log, err = sessionLogPath(args); err != nil {
+		fmt.Fprintf(os.Stderr, "fakeclaude: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	fd := int(os.Stdin.Fd())
 	if term.IsTerminal(fd) {
 		saved, err := term.MakeRaw(fd)
@@ -140,6 +144,8 @@ type tui struct {
 	// idle.
 	turnStart, turnEnd time.Time
 	lastDraw           time.Time
+	// log is the session's transcript file, "" for a run with no session id.
+	log string
 }
 
 func newTUI(dir string, out io.Writer) (*tui, error) {
@@ -254,6 +260,9 @@ func (u *tui) startTurn(now time.Time, length time.Duration) {
 func (u *tui) endTurn(now time.Time) error {
 	u.turnEnd = time.Time{}
 	u.transcript = append(u.transcript, "⏺ Done.")
+	if err := u.logRow("assistant", "Done.", "end_turn"); err != nil {
+		return err
+	}
 	if err := u.record(Event{Event: "turn_end"}); err != nil {
 		return err
 	}
@@ -262,6 +271,9 @@ func (u *tui) endTurn(now time.Time) error {
 	}
 	for _, q := range u.queued {
 		u.transcript = append(u.transcript, promptPrefix+q)
+		if err := u.logRow("user", q, ""); err != nil {
+			return err
+		}
 	}
 	u.queued = nil
 	u.startTurn(now, replyTurn)
@@ -346,7 +358,68 @@ func (u *tui) enter() error {
 		u.transcript = append(u.transcript, line)
 	}
 	u.startTurn(time.Now(), replyTurn)
+	if err := u.logRow("user", text, ""); err != nil {
+		return err
+	}
 	return u.record(Event{Event: "submit", Text: text})
+}
+
+// sessionLogPath is where Claude Code keeps the transcript of the session
+// its --session-id or --resume flag names, in its working directory's
+// project: "" without either.
+func sessionLogPath(args []string) (string, error) {
+	id := ""
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--session-id" || args[i] == "--resume" {
+			id = args[i+1]
+		}
+	}
+	if id == "" {
+		return "", nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("finding the home directory: %w", err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("finding the working directory: %w", err)
+	}
+	slug := strings.NewReplacer("/", "-", ".", "-").Replace(wd)
+	return filepath.Join(home, ".claude", "projects", slug, id+".jsonl"), nil
+}
+
+// logRow appends one message of kind "user" or "assistant" to the session's
+// transcript, as Claude Code records it.
+func (u *tui) logRow(kind, text, stopReason string) error {
+	if u.log == "" {
+		return nil
+	}
+	message := map[string]any{"role": kind, "content": text}
+	if stopReason != "" {
+		message["stop_reason"] = stopReason
+	}
+	now := time.Now().UTC()
+	line, err := json.Marshal(map[string]any{
+		"type":      kind,
+		"uuid":      fmt.Sprintf("%s-%d", kind, now.UnixNano()),
+		"timestamp": now.Format(time.RFC3339Nano),
+		"message":   message,
+	})
+	if err != nil {
+		return fmt.Errorf("encoding a transcript row: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(u.log), 0o755); err != nil {
+		return fmt.Errorf("creating the transcript dir: %w", err)
+	}
+	f, err := os.OpenFile(u.log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("opening the transcript: %w", err)
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return errors.Join(fmt.Errorf("writing the transcript: %w", err), f.Close())
+	}
+	return f.Close()
 }
 
 // escape interrupts a running turn, as Escape does in Claude Code.

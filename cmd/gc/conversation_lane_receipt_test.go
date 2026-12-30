@@ -478,3 +478,30 @@ func TestLaneReceiptHoldsTheRestOfABatchItCannotRetypeWhole(t *testing.T) {
 		t.Fatalf("retype = %q, want only the op that may be typed again", got)
 	}
 }
+
+// Without a receipt source the lane plans as it did before receipts: no
+// typing is recorded on an op, so an at-most-once op whose lease expired is
+// still closed ambiguous and never typed again.
+func TestLaneReceiptCapabilityNeedsASource(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts []laneFixtureOpt
+		want bool
+	}{
+		"with a transcript":        {want: true},
+		"without a work directory": {opts: []laneFixtureOpt{func(meta map[string]string) { delete(meta, "work_dir") }}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptLaneFixture(t, tc.opts...)
+			st := f.laneStore(t)
+			f.propose(t, st, f.msg("k1", opjournal.RolePrompt, "hi"))
+			e, v := f.exec(t, st)
+			p, err := e.Probe(context.Background(), v)
+			if err != nil {
+				t.Fatalf("Probe: %v", err)
+			}
+			if !p.Caps.Live || p.Caps.Receipts != tc.want {
+				t.Fatalf("caps live %t receipts %t, want live and receipts %t", p.Caps.Live, p.Caps.Receipts, tc.want)
+			}
+		})
+	}
+}
