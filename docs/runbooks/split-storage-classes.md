@@ -23,6 +23,9 @@ that `gc init` created single-store (`--storage=single`, a remote session
 runtime, or a bd a split city does not run). It is short because the design
 is: swap the config, run one command, start the city.
 
+For what split storage is and what it changes, read
+[Understanding Sessions and Split Storage](/guides/understanding-sessions) first.
+
 ## Before you start
 
 - **Take a backup.** The migration proves equality before recording anything,
@@ -862,7 +865,7 @@ How a command gets through:
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
   inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
-  (bd 1.4.1 has the same tree), bd 1.5.0-rc.3 (pinned as bd-1.5.0), and
+  (bd 1.4.1 has the same tree), bd 1.5.0 (pinned from 1.5.0-rc.3, which has the same tree), and
   the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
   matches one is judged against that inventory. Any other is refused, with a
   `gc_bd.refused` event and a `gc doctor` error (check
