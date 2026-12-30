@@ -84,6 +84,7 @@ Use `agent.toml` for fields that differ from pack defaults:
 ```toml
 # agents/reviewer/agent.toml
 scope = "rig"
+work_dir = ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"
 nudge = "Check your hook, review the assigned change, and leave findings."
 idle_timeout = "30m"
 min_active_sessions = 0

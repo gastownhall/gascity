@@ -539,8 +539,11 @@ SH
   if wa_on pod-init-no-database; then kv+=("GC_DOLT_DATABASE = \"$db\"" "GC_BEADS_PROJECT_ID = \"$pid\""); fi
   kv+=('BD_DISABLE_METRICS = "1"')
   local podenv="env = { $(IFS=,; printf '%s' "${kv[*]}" | sed 's/,/, /g') }"
+  # The probe is a pool (max 2), so each instance needs its own work_dir: gc
+  # rejects a pool whose instances would share one.
   cat > "$CITY/agents/probe/agent.toml" <<EOF
 start_command = "sh {{.ConfigDir}}/agents/probe/probe-agent.sh"
+work_dir = ".gc/worktrees/{{.AgentBase}}"
 prompt_mode = "none"
 process_names = ["sh"]
 min_active_sessions = 0
