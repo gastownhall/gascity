@@ -196,7 +196,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command, then `gc start`). That is one-way: back up first with the bd you
   have now, and afterwards a bd 1.4.x refuses the store. See bd's
   [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0/docs/getting-started/upgrading.md#database-migrations)
-  and the [v1.5.0 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0/CHANGELOG.md#upgrade-notes)
+  and the [v1.5.0 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0/CHANGELOG.md#upgrading-from-14x)
   for every consent form and for stores shared by several clients. gc does
   not migrate such a store itself: a store a bd 1.4.x created stays at
   v74/31, and gc's native store declines it and serves it through the city's
