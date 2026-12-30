@@ -824,13 +824,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `gc doctor` reports as a warning per gate. `require`, which refuses a
     request it cannot record, stays opt-in.
 
-- **Beads (`bd`) v1.3.4 is the pinned and tested bd.** `deps.env`
+- **Beads (`bd`) v1.5.0 is the pinned and tested bd.** `deps.env`
   (`BD_VERSION`, `BD_CURRENT_VERSION`, `BD_CURRENT_REF`), the go.mod library,
-  the CI workflows' `BD_VERSION` pins, the Bazel test bd (`bd_bin_v1_3_4`)
+  the CI workflows' `BD_VERSION` pins, the Bazel test bd (`bd_bin_v1_5_0`)
   and the agent image move from bd v1.3.2 to
-  [v1.3.4](https://github.com/gastownhall/beads/releases/tag/v1.3.4), which
-  keeps the 1.3.0 schema (no new migration), so upgrading is a binary swap:
-  `brew upgrade beads`. The 1.3.0 floor is unchanged. bd v1.3.3 and later
+  [v1.5.0](https://github.com/gastownhall/beads/releases/tag/v1.5.0). bd v1.3.3 and later
   change what some commands accept: `.beads/.env` keys outside the allowlist
   (`BEADS_*`, `BD_*`, `GT_ROOT`, `DOLT_REMOTE_USER`, `DOLT_REMOTE_PASSWORD`)
   are ignored with a warning on stderr; `mail.delegate` is read only from the
@@ -857,7 +855,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dolt 2.6.0 is the pinned Dolt.** `deps.env`, the CI workflows'
   `DOLT_VERSION` pins (macOS regression, nightly, RC Gate, Ollama,
   fork-verify), the Bazel test Dolt (`dolt_bin_v2_6_0`), the agent base image
-  (`contrib/k8s/Dockerfile.base`, now built with Go 1.27.4; Dolt 2.6.0 needs
+  (`contrib/k8s/Dockerfile.base`, now built with Go 1.27.5; Dolt 2.6.0 needs
   Go 1.27.3 or newer) and `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to
   2.6.0, the first Dolt release patched for the eMudhra CA distrust. Moving
   from 2.2.0 to 2.6.0 crosses several behaviour changes (release notes for
@@ -881,7 +879,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Treat the upgrade as one-way: back up the data directory first; going back
   means restoring that backup, not reverting the image.
 
-- **gc is now built with Go 1.27.4.** On macOS and Windows, a set
+- **gc is now built with Go 1.27.5.** On macOS and Windows, a set
   `SSL_CERT_FILE` or `SSL_CERT_DIR` now replaces the system trust store
   (the keychain, the Windows certificate store) for gc's HTTPS connections,
   as it already did on Linux. If you export either variable for other tools
@@ -1001,10 +999,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning and act on every row of the rig's bead store, including rows another
   city that shares the store owns. Detach the rig first.
 
-- **Gas City now requires bd 1.3.0 or newer (was 1.0.4).** `gc init` and
-  `gc start` refuse an older `bd` with `bd (found vX, need v1.3.0+)`, and the
+- **Gas City now requires bd 1.4.0 or newer (was 1.0.4).** `gc init` and
+  `gc start` refuse an older `bd` with `bd (found vX; this gc supports bd >= 1.4.0 and < 1.6.0)`, and the
   bd pack's `gc doctor` check `check-bd` now fails with `bd X is too old (need
-  >= 1.3.0)`. bd 1.3.0 is the first tested release with `bd update
+  >= 1.4.0)`. bd 1.3.0 is the first tested release with `bd update
   --if-assignee/--if-status`, which `ReleaseIfCurrent` (the orphan-sweep
   release of a stale work assignment) requires. A 1.2.x version is not enough:
   bd 1.2.0 and 1.2.1 were accidental, untested releases, and bd 1.2.2
@@ -1720,11 +1718,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GC_REMOTE_LIST_ONE_READ=off` restores the whole-ledger read.
 - **The supervisor refuses to start a city on an unsupported bd.** Before
   anything runs bd, a supervised city whose stores run bd is checked against
-  the supported bd range (bd >= 1.3.0 and < 1.5.0), judging the bd the city
+  the supported bd range (bd >= 1.4.0 and < 1.6.0), judging the bd the city
   runs (its `[workspace.env]` `BD_BIN` or `PATH` pin, or `BD_BIN` in the
   supervisor's environment, else bd on PATH). A bd outside the range fails
   the city start with
-  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0); ...` and parks it
+  `bd (found vX; this gc supports bd >= 1.4.0 and < 1.6.0); ...` and parks it
   as a structural init failure (retried hourly, or when `city.toml`
   changes), with a line naming `GC_BD_VERSION_GUARD=warn` as the override.
   Exactly `GC_BD_VERSION_GUARD=warn` in the supervisor's environment turns
@@ -2691,7 +2689,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The core pack no longer ships the `wisp-compact` order, which never
   selected a wisp.** The order's script picked its targets from `gc bd list
-  --json --all -n 0`, but every bd release gc supports (1.3.0 and later) omits
+  --json --all -n 0`, but every bd release gc supports (1.4.0 and later) omits
   ephemeral rows from `bd list` unless `--include-infra` (or, from bd 1.3.1,
   `--include-ephemeral`) is passed. Every hourly run therefore listed every
   durable bead, found no wisp, and was recorded as a successful run that
@@ -3109,7 +3107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a schema probe does not answer, and resets a bootstrap that was interrupted
   between a migration's DDL and its commit, only while it holds the
   database's init lock exclusively. Behavior change: with bd 1.0.5 or later,
-  init on an already-initialized scope now runs `bd migrate schema`, and fails
+  init on a database it is bootstrapping now runs `bd migrate schema`, and fails
   with bd's message when that fails for any reason other than bd's
   remote-migrate refusal (which is reported as a warning). An older bd has no
   `bd migrate schema`, so init skips the step with a warning and bd applies
