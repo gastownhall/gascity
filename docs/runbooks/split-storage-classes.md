@@ -155,15 +155,44 @@ why the next thing that happens is a refusal, not a boot.
 
 ## Step 2: watch the boot refuse
 
-Start the city. It will not start:
+Start the city. It will not start. The refusal counts what tripped it, by
+class and type, and names up to five of the ids (never a title or a body):
 
 ```
-gc start: [storage.classes] assign graph/sessions/messaging/orders/nudges to
-binding "infra", but this city has not migrated onto it: that state still
-lives in the work store and no convergence marker exists at
-<path>/.gc/store/infra.migrated. Boot never migrates. Run:
-gc storage migrate --from-work
+gc start: the work store holds 412 infrastructure bead(s) (workflow/formula
+steps 300 [molecule 40, task 260]; mail 52 [message 52]; sessions 48 [gate 6,
+session 42]; order runs 12 [task 12]; ids gc-101, gc-102, gc-103, gc-104,
+gc-105 and 407 more), and no convergence marker exists at
+<path>/.gc/store/infra.migrated. [storage.classes] assign
+graph/sessions/messaging/orders/nudges to binding "infra", and a city with no
+marker starts only over a work store that holds no infrastructure bead; over
+work beads alone it would have started. This boot also could not read that
+binding: the binding root <path>/.gc/store does not exist, which reads the
+same whether this city never cut over or its binding is not mounted right
+now. A binding root nothing has created yet is the normal state before a
+first start, but an absence read from a directory this boot could not look
+inside is not evidence: if <path>/.gc/store is a volume that is not mounted,
+mount it and start again, because copying the retained work store onto a
+bare mountpoint leaves two divergent infrastructure stores. A city that has
+never run has no infrastructure state of its own, so for a new city these
+rows come from ANOTHER city, or an older single-store city, that used this
+store. If this city IS that older city adding [storage] (or its successor,
+and that city will never run again), run `gc storage migrate --from-work`.
+It copies these rows into binding "infra" and then DELETES them from the work
+store, so run it only if no other city, on this machine or any other, uses
+this store: this command cannot see a city on another machine. Otherwise
+start this city on a store without them (an empty or work-only project); one
+store per city. Boot never migrates. See
+docs/runbooks/split-storage-classes.md, "Starting a split city on a store
+that already has beads". Do NOT revert [storage.classes] to "work": the
+binding is not provably empty (the binding root <path>/.gc/store does not
+exist, ...), so the revert would abandon every infrastructure bead that
+exists only there. Resolve the reason above and start again.
 ```
+
+On this path the city upgrading in place *is* the older city the message
+describes, so the migration below is the remedy. The binding root does not
+exist yet because nothing has created it; that is expected here.
 
 This is the design working. **Boot never migrates.** A booting binary cannot
 know whether some other process is still writing to the source, so it refuses
@@ -725,6 +754,82 @@ literal:
 - one whose `<id>` no store holds is removed;
 - one whose `<id>` another work store holds (a rig's, or the city's for a
   rig's row) is left for you.
+
+## Starting a split city on a store that already has beads
+
+A city's first start, with no convergence marker in `.gc/store`, creates
+`.gc/store` only when the work store holds no infrastructure bead: no
+session, mail, workflow or formula step, order run, or queued nudge. Work
+beads do not count, and neither do the presence records gc 1.6 cities write.
+What happens depends on what the store holds:
+
+- **Work beads only** (a project only split cities have used, or one you
+  filled with `bd`): the city starts. Its first start creates an empty
+  `.gc/store`, records an empty proven copy and a marker, and serves. Nothing
+  is migrated.
+- **Infrastructure beads** (left by a 1.5.x city, a city made with
+  `--storage=single`, or stray writes): the first start refuses. The refusal
+  counts the rows by class and type and names up to five ids; `gc storage
+  status` also counts them (`source: N infrastructure bead(s) retained in the
+  work store`). A city that has never run has no infrastructure state of its
+  own, so on a new city these rows belong to another city. You have two
+  choices:
+  - **This city is that older city adding `[storage]`, or replaces it and it
+    will never run again, on this machine or any other:** run
+    `gc storage migrate --from-work --fleet-stopped` (Steps 3 and 4). The
+    migration adopts that state: it copies the rows into this city's
+    `.gc/store`, proves the copy, backs them up to
+    `.gc/store/infra.retained-source.jsonl`, and **deletes them from the
+    store**. It cannot see a city on another machine; a city still running
+    there loses its sessions, mail, workflows, order history and nudges.
+  - **Otherwise:** start this city on a store that holds none, such as a new,
+    empty project or one that holds only work beads. This release has no
+    "start fresh" option that ignores another city's infrastructure beads.
+- **Another live city's store:** do not. One live city per store is the
+  supported shape (see "One live city per store" in
+  [Sharing a rig store](/guides/sharing-a-rig-store#one-live-city-per-store)), and `gc start`
+  refuses while the other city's presence record is live. Give each city its
+  own store.
+
+### Rebuilding a split city after losing `.gc/store`
+
+A split city keeps no infrastructure bead in its work store, so a city
+rebuilt against the same project (`bd connect`, `gc init`, `gc start`)
+starts, with an empty `.gc/store`:
+
+- Its work beads are all there.
+- Its sessions, mail, workflows in flight, order history and queued nudges
+  are gone. Orders may run again on their next schedule.
+- On a new host or directory, the first start waits until the lost city's
+  presence record expires, up to 10 minutes.
+
+The only way to keep that state across the loss of a machine is an
+off-machine backup of the whole `.gc/store` directory, restored **before the
+rebuilt city first starts**:
+
+1. While the city is stopped (`gc stop`), copy the whole directory off the
+   machine, for example
+   `tar -C <city> -czf /backup/city-store.tgz .gc/store`. It must include
+   `infra.migrated` and `infra.migrated.beads` along with the database.
+2. On the rebuilt city, after `bd connect` and `gc init` and before the first
+   `gc start`, remove the `.gc/store` that `gc init` may have created and
+   unpack the backup in its place:
+   `tar -C <city> -xzf /backup/city-store.tgz`.
+3. Run `gc start`. The marker records the work store by its project id, so it
+   matches the same project.
+
+Do this before the first start: once the rebuilt city starts, it records a
+new, empty `.gc/store` of its own and begins writing to it. The binding snapshots that the `binding-snapshot` order takes are
+written inside the city directory, so they are lost with the machine, and in
+this release `gc storage snapshot restore --binding` cannot restore one onto
+a rebuilt city.
+
+If the rebuilt city refuses and names `gc storage migrate --from-work`, the
+work store holds infrastructure beads a split city should not have written
+there: stray writes from an older `gc` or a raw `bd`. Check them first with
+`gc storage status` and the ids the refusal names, because the migration
+moves them into `.gc/store` and deletes them from the store, including work
+beads that only a `gc.root_bead_id` marks as a workflow step.
 
 ## gc bd on split cities
 

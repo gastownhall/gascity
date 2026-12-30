@@ -3394,6 +3394,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known Issues
 
+- **A new split city refuses to start on a bead store that already holds
+  another city's sessions, mail or workflow steps, and there is no "start
+  fresh" option.** A city with no convergence marker in `.gc/store` starts
+  only over a work store that holds no infrastructure bead; over work beads
+  alone its first start creates `.gc/store` and serves. Rows that an earlier
+  single-store city (any 1.5.x city, or one made with `--storage=single`)
+  left in a Beads Cloud project or Dolt database make the first start refuse.
+  The refusal counts them by class and type, names up to five ids, and names
+  `gc storage migrate --from-work`. Run the migration only when this city is
+  that city, or replaces it and it will never run again on any machine: it
+  copies the rows into this city's `.gc/store` and then deletes them from the
+  store, and it cannot see a city on another machine. Otherwise use a store
+  without them. Separately, a split city rebuilt after losing `.gc/store`
+  starts with an empty one: its sessions, mail, workflows in flight, order
+  history and queued nudges are gone unless an off-machine backup of the
+  whole `.gc/store` is restored before its first start. See "Starting a split
+  city on a store that already has beads" in
+  `docs/runbooks/split-storage-classes.md`.
+
 - **On a busy Beads Cloud cell, an order or a one-shot gc command can fail to
   open the work store.** When the cell turns an open away with a 503, gc makes
   one more attempt only when the wait the cell asks for (its `Retry-After`)
