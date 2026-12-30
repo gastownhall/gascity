@@ -194,7 +194,7 @@ func projectedPort(env map[string]string) (int, bool) {
 // nothing to name.
 //
 // The path must be absolute because the child may run elsewhere (a gate runs
-// with HOME=<city> in the store directory) and because bd keeps its
+// in the store directory) and because bd keeps its
 // client_credentials token cache beside the credentials file and disables it
 // for a relative path.
 func ResolveCredentialsFile(override string) string {

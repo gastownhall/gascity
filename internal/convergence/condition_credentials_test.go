@@ -40,11 +40,11 @@ func environLookup(t *testing.T, env ConditionEnv) map[string]string {
 }
 
 // TestConditionEnvExportsResolvedBeadsCredentialsFile is the regression for
-// ga-pqlgh: gate scripts run with HOME=<CityPath> so bd's own default
-// resolution lands on <CityPath>/.config/beads/credentials, which never
-// exists. Every bd read inside a gate then fails to authenticate. The
-// controller must thread the resolved credentials path explicitly instead of
-// widening HOME.
+// ga-pqlgh: when gate scripts ran with HOME=<CityPath>, bd's own default
+// resolution landed on <CityPath>/.config/beads/credentials, which never
+// exists, and every bd read inside a gate failed to authenticate. The
+// controller threads the resolved credentials path explicitly, and the gate's
+// HOME is the controller's own, so bd's default names the same file.
 func TestConditionEnvExportsResolvedBeadsCredentialsFile(t *testing.T) {
 	t.Setenv("BEADS_CREDENTIALS_FILE", "")
 	want := writeFakeUserCredentials(t)
@@ -54,10 +54,8 @@ func TestConditionEnvExportsResolvedBeadsCredentialsFile(t *testing.T) {
 	if got := lookup["BEADS_CREDENTIALS_FILE"]; got != want {
 		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q", got, want)
 	}
-	// The sandbox must survive: HOME still points at the city, not the
-	// controller's home directory.
-	if got := lookup["HOME"]; got != "/city" {
-		t.Fatalf("HOME = %q, want the city path (gate sandbox must not widen to the controller home)", got)
+	if got, home := lookup["HOME"], os.Getenv("HOME"); got != home {
+		t.Fatalf("HOME = %q, want the controller's HOME %q, whose default credentials file is %q", got, home, want)
 	}
 }
 
