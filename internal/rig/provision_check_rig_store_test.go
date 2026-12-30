@@ -18,7 +18,7 @@ func TestProvision_CheckRigStoreRefusalWritesNothing(t *testing.T) {
 	rigPath := filepath.Join(t.TempDir(), "rig")
 
 	var gotPath string
-	deps.CheckRigStore = func(p string) error {
+	deps.CheckRigStore = func(p string, _ bool) error {
 		gotPath = p
 		return errRigStoreRefused
 	}
@@ -57,7 +57,7 @@ func TestProvision_CheckRigStorePassingChangesNothing(t *testing.T) {
 	rigPath := filepath.Join(t.TempDir(), "rig")
 
 	calls := 0
-	deps.CheckRigStore = func(string) error { calls++; return nil }
+	deps.CheckRigStore = func(string, bool) error { calls++; return nil }
 
 	if _, _, err := Provision(deps, ProvisionRequest{Name: "x", Path: rigPath}); err != nil {
 		t.Fatalf("Provision err = %v, want nil", err)

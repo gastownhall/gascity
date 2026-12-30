@@ -76,7 +76,7 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 	// work store with no connected project in the rig's directory). It runs
 	// before the clone and every write, so a refusal leaves nothing behind.
 	if deps.CheckRigStore != nil {
-		if err := deps.CheckRigStore(rigPath); err != nil {
+		if err := deps.CheckRigStore(rigPath, req.Adopt); err != nil {
 			return config.Rig{}, result, err
 		}
 	}

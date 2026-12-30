@@ -3560,7 +3560,7 @@ func (cs *controllerState) rigProvisionDeps(editCfg *config.City, r config.Rig, 
 		// The API form of gc rig add's hosted-city refusal: a rig created
 		// here on a city whose work store is a hosted project would have no
 		// store, and the API cannot adopt a connected one.
-		CheckRigStore: func(string) error {
+		CheckRigStore: func(string, bool) error {
 			return rigCreateHostedCityRefusal(cs.cityPath)
 		},
 		// The same shared bead store refusal as gc rig add: the rig this

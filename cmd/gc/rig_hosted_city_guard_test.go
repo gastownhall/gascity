@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // A rig added to a city whose work store is a hosted project (Beads Cloud, a
@@ -36,7 +37,19 @@ func writeHostedCityForRigAdd(t *testing.T) string {
 	t.Helper()
 	city, _ := writeConnectedLibraryHTTPCity(t, "")
 	writeHostedGuardFile(t, filepath.Join(city, ".beads", "http_target.json"), hostedCityTargetJSON)
+	writeHostedGuardFile(t, filepath.Join(city, ".beads", "config.yaml"), "issue-prefix: \"bdp\"\n")
 	return city
+}
+
+// stubHostedRigProbe stands in for the read of a connected rig's store with
+// the city's credentials: err is what the read answers.
+func stubHostedRigProbe(t *testing.T, err error) *int {
+	t.Helper()
+	calls := 0
+	prev := probeHostedRigStore
+	probeHostedRigStore = func(string, *config.City, string) error { calls++; return err }
+	t.Cleanup(func() { probeHostedRigStore = prev })
+	return &calls
 }
 
 // writeConnectedRigDir lays out a rig directory `bd connect` connected to the
@@ -124,8 +137,8 @@ func TestDoRigAddHostedCityRefusesRigWithNoProjectOfItsOwn(t *testing.T) {
 		"this city's work store is the hosted project prj_city",
 		"a rig needs a hosted project of its own",
 		rig + " is not connected to one",
-		"`bd connect <project-url> --expect-project-id <project-id>` in " + rig,
-		"`gc rig add " + rig + " --adopt`",
+		"`bd connect <project-url> --expect-project-id <project-id>` in " + shellquote.Quote(rig),
+		"`gc rig add " + shellquote.Quote(rig) + " --adopt`",
 		"Nothing was written",
 	} {
 		if !strings.Contains(msg, want) {
@@ -153,7 +166,7 @@ func TestDoRigAddHostedCityRefusesAdoptOfTheCitysOwnProject(t *testing.T) {
 		t.Fatalf("gc rig add --adopt of a rig on the city's own project succeeded; stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
 	}
 	msg := stderr.String()
-	for _, want := range []string{"is connected to the city's own project", "a rig cannot share it", "`bd disconnect` in " + rig, "Nothing was written"} {
+	for _, want := range []string{"is connected to the city's own project", "a rig cannot share it", "`bd disconnect` in " + shellquote.Quote(rig), "Nothing was written"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal is missing %q:\n%s", want, msg)
 		}
@@ -165,7 +178,13 @@ func TestDoRigAddHostedCityRefusesAdoptOfTheCitysOwnProject(t *testing.T) {
 func TestRigAddHostedCityRefusalAllowsARigOnItsOwnProject(t *testing.T) {
 	city := writeHostedCityForRigAdd(t)
 	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
-	if err := rigAddHostedCityRefusal(city, rig); err != nil {
+	probes := stubHostedRigProbe(t, nil)
+	defer func() {
+		if *probes != 1 {
+			t.Errorf("rig store probes = %d, want 1", *probes)
+		}
+	}()
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err != nil {
 		t.Fatalf("rigAddHostedCityRefusal(rig on its own project) = %v, want nil", err)
 	}
 }
@@ -175,19 +194,24 @@ func TestRigAddHostedCityRefusalAllowsARigOnItsOwnProject(t *testing.T) {
 // adopted under it would take the route for the city's beads.
 func TestRigAddHostedCityRefusalRefusesARigMintingTheCitysPrefix(t *testing.T) {
 	city := writeHostedCityForRigAdd(t)
+	stubHostedRigProbe(t, nil)
 	writeHostedGuardFile(t, filepath.Join(city, ".beads", "config.yaml"), "issue-prefix: \"bdp\"\n")
 	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
 	writeHostedGuardFile(t, filepath.Join(rig, ".beads", "config.yaml"), "issue-prefix: \"BDP\"\n")
-	err := rigAddHostedCityRefusal(city, rig)
+	err := rigAddHostedCityRefusal(city, nil, rig, true)
 	if err == nil || !strings.Contains(err.Error(), `prefix "BDP", the prefix the city's own project mints`) || !strings.Contains(err.Error(), "needs a project with a distinct issue prefix") {
 		t.Fatalf("rigAddHostedCityRefusal(rig minting the city project's prefix) = %v, want the prefix refusal", err)
 	}
+	writeHostedGuardFile(t, filepath.Join(rig, ".beads", "config.yaml"), "issue-prefix: \"bdp-\"\n")
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err == nil || !strings.Contains(err.Error(), "the prefix the city's own project mints") {
+		t.Fatalf("rigAddHostedCityRefusal(rig minting %q) = %v, want the prefix refusal (bd ignores one trailing '-')", "bdp-", err)
+	}
 	writeHostedGuardFile(t, filepath.Join(rig, ".beads", "config.yaml"), "issue-prefix: \"hw\"\n")
-	if err := rigAddHostedCityRefusal(city, rig); err != nil {
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err != nil {
 		t.Fatalf("rigAddHostedCityRefusal(rig with a prefix of its own) = %v, want nil", err)
 	}
 	// A store-less rig's refusal names the prefix its project must avoid.
-	err = rigAddHostedCityRefusal(city, filepath.Join(t.TempDir(), "bare"))
+	err = rigAddHostedCityRefusal(city, nil, filepath.Join(t.TempDir(), "bare"), false)
 	if err == nil || !strings.Contains(err.Error(), `whose issue prefix is not "bdp", the city project's`) {
 		t.Fatalf("rigAddHostedCityRefusal(store-less rig) = %v, want the refusal naming the city project's prefix", err)
 	}
@@ -199,7 +223,7 @@ func TestRigAddHostedCityRefusalRefusesAConnectedRigWithNoTarget(t *testing.T) {
 	if err := os.Remove(filepath.Join(rig, ".beads", "http_target.json")); err != nil {
 		t.Fatal(err)
 	}
-	err := rigAddHostedCityRefusal(city, rig)
+	err := rigAddHostedCityRefusal(city, nil, rig, true)
 	if err == nil || !strings.Contains(err.Error(), "no readable .beads/http_target.json") {
 		t.Fatalf("rigAddHostedCityRefusal(connected rig, no target) = %v, want the missing-target refusal", err)
 	}
@@ -228,10 +252,10 @@ func TestRigAddHostedCityRefusalNeverRefusesOtherCities(t *testing.T) {
 		}
 		plainRig := filepath.Join(t.TempDir(), "rig")
 		connectedRig := writeConnectedRigDir(t, hostedRigTargetJSON)
-		if err := rigAddHostedCityRefusal(city, plainRig); err != nil {
+		if err := rigAddHostedCityRefusal(city, nil, plainRig, true); err != nil {
 			t.Errorf("%s city, plain rig: rigAddHostedCityRefusal = %v, want nil", name, err)
 		}
-		if err := rigAddHostedCityRefusal(city, connectedRig); err != nil {
+		if err := rigAddHostedCityRefusal(city, nil, connectedRig, true); err != nil {
 			t.Errorf("%s city, bd connect'ed rig: rigAddHostedCityRefusal = %v, want nil", name, err)
 		}
 		if err := rigCreateHostedCityRefusal(city); err != nil {
@@ -239,7 +263,7 @@ func TestRigAddHostedCityRefusalNeverRefusesOtherCities(t *testing.T) {
 		}
 	}
 	hosted := writeHostedCityForRigAdd(t)
-	if err := rigAddHostedCityRefusal(hosted, hosted); err != nil {
+	if err := rigAddHostedCityRefusal(hosted, nil, hosted, true); err != nil {
 		t.Errorf("rig at the hosted city's own directory: rigAddHostedCityRefusal = %v, want nil", err)
 	}
 }
@@ -250,7 +274,7 @@ func TestRigAddHostedCityRefusalNeverRefusesOtherCities(t *testing.T) {
 // would be a silent no-op, so this pins that the fixture's city is seen.
 func TestRigAddHostedCityRefusalSeesTheRegisteredHTTPBackend(t *testing.T) {
 	city := writeHostedCityForRigAdd(t)
-	if err := rigAddHostedCityRefusal(city, filepath.Join(t.TempDir(), "rig")); err == nil {
+	if err := rigAddHostedCityRefusal(city, nil, filepath.Join(t.TempDir(), "rig"), false); err == nil {
 		t.Fatal("rigAddHostedCityRefusal on a hosted city with http registered = nil, want a refusal")
 	}
 }
@@ -267,7 +291,7 @@ func TestRigAddHostedCityRefusalRefusesWhenTheCitysTargetCannotBeRead(t *testing
 			writeHostedGuardFile(t, path, target)
 		}
 		rig := writeConnectedRigDir(t, hostedRigTargetJSON)
-		err := rigAddHostedCityRefusal(city, rig)
+		err := rigAddHostedCityRefusal(city, nil, rig, true)
 		if err == nil || !strings.Contains(err.Error(), "the city's .beads/http_target.json cannot be read") {
 			t.Errorf("%s city target: rigAddHostedCityRefusal = %v, want the unreadable-target refusal", name, err)
 		}
@@ -348,5 +372,99 @@ func TestScopeHTTPTargetSameProject(t *testing.T) {
 		if got := tc.other.sameProject(city); got != tc.want {
 			t.Errorf("%s: sameProject = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// F1: a connected rig whose store cannot be read with the city's credentials
+// (a key from another organization, missing scopes, an unreachable project)
+// would fail every census read, so the adopt is refused and writes nothing.
+func TestDoRigAddHostedCityRefusesARigStoreTheCityCannotRead(t *testing.T) {
+	city := writeHostedCityForRigAdd(t)
+	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
+	stubHostedRigProbe(t, errors.New("403 Forbidden: key not authorized for project prj_rig"))
+	cityBefore, rigBefore := snapshotHostedGuardTree(t, city), snapshotHostedGuardTree(t, rig)
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, city, rig, nil, "", "", "", false, true, &stdout, &stderr, withAllowEphemeralPath(true))
+	if code == 0 {
+		t.Fatalf("gc rig add --adopt of an unreadable rig store succeeded; stdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"cannot be read with this city's credentials", "403 Forbidden", "one [host:port] section of your credentials file", "`bd auth status", "Nothing was written"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("refusal is missing %q:\n%s", want, stderr.String())
+		}
+	}
+	requireHostedGuardTreeUnchanged(t, "city", cityBefore, snapshotHostedGuardTree(t, city))
+	requireHostedGuardTreeUnchanged(t, "rig", rigBefore, snapshotHostedGuardTree(t, rig))
+}
+
+// F2: a prefix gc cannot see on either side refuses, rather than letting the
+// adopt take the store's prefix uncompared.
+func TestRigAddHostedCityRefusalRefusesAnUnknownPrefix(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	rig := writeConnectedRigDir(t, hostedRigTargetJSON)
+	if err := os.Remove(filepath.Join(rig, ".beads", "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err == nil || !strings.Contains(err.Error(), "records no issue prefix") || !strings.Contains(err.Error(), "beads:config.read") {
+		t.Fatalf("rig with no recorded prefix: rigAddHostedCityRefusal = %v, want the unknown-prefix refusal", err)
+	}
+	city = writeHostedCityForRigAdd(t)
+	if err := os.Remove(filepath.Join(city, ".beads", "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	rig = writeConnectedRigDir(t, hostedRigTargetJSON)
+	if err := rigAddHostedCityRefusal(city, nil, rig, true); err == nil || !strings.Contains(err.Error(), "the city's .beads/config.yaml records no issue prefix") {
+		t.Fatalf("city with no recorded prefix: rigAddHostedCityRefusal = %v, want the unknown city prefix refusal", err)
+	}
+}
+
+// F7/F8: a sidecar bd cannot load is refused, and no refusal prints a url's
+// userinfo.
+func TestRigAddHostedCityRefusalRefusesSidecarsBdCannotLoad(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	for name, target := range map[string]string{
+		"userinfo":       `{"url":"https://user:s3cret-token@beads.example.test/beads/api/v0/projects/prj_rig","expect_project_id":"prj_rig"}`,
+		"not http":       `{"url":"ftp://beads.example.test/p","expect_project_id":"prj_rig"}`,
+		"no host":        `{"url":"https:///p","expect_project_id":"prj_rig"}`,
+		"v0 not offered": `{"url":"https://beads.example.test/beads/api/v0/projects/prj_rig","expect_project_id":"prj_rig","v0_not_offered":true}`,
+	} {
+		rig := writeConnectedRigDir(t, target)
+		err := rigAddHostedCityRefusal(city, nil, rig, true)
+		if err == nil || !strings.Contains(err.Error(), "is not one bd can load") {
+			t.Errorf("%s: rigAddHostedCityRefusal = %v, want the unloadable-sidecar refusal", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: refusal prints the url's userinfo: %v", name, err)
+		}
+	}
+	if got := (scopeHTTPTarget{URL: "https://user:s3cret@h.example/p"}).displayURL(); strings.Contains(got, "s3cret") || strings.Contains(got, "user") {
+		t.Errorf("displayURL kept userinfo: %q", got)
+	}
+}
+
+// F11: the remedies fit the case: a registered rig is removed first, and a
+// connected rig added without --adopt is told to adopt it (not to remove .beads).
+func TestRigAddHostedCityRefusalRemediesFitTheCase(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	bare := filepath.Join(t.TempDir(), "hello world")
+	if err := os.MkdirAll(bare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Rigs: []config.Rig{{Name: "hello-world", Path: bare}}}
+	err := rigAddHostedCityRefusal(city, cfg, bare, false)
+	if err == nil || !strings.Contains(err.Error(), "run `gc rig remove 'hello-world'`, then create a project") {
+		t.Errorf("re-add of a registered store-less rig: refusal = %v, want it to name gc rig remove first", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "'"+bare+"'") {
+		t.Errorf("refusal does not shell-quote the path %q: %v", bare, err)
+	}
+	connected := writeConnectedRigDir(t, hostedRigTargetJSON)
+	err = rigAddHostedCityRefusal(city, nil, connected, false)
+	if err == nil || !strings.Contains(err.Error(), "--adopt` to register it") || strings.Contains(err.Error(), "remove") {
+		t.Errorf("connected rig without --adopt: refusal = %v, want the --adopt remedy", err)
 	}
 }
