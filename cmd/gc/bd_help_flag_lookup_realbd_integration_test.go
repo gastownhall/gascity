@@ -20,7 +20,7 @@ import (
 // is the one gc's Resolve names.
 func TestRealBdAnswersALeadingHelpFlagAsGcResolvesIt(t *testing.T) {
 	bd := bazeltest.DataPath(t, "GC_TEST_PINNED_BD_BIN")
-	name := "bd-1.5.0"
+	name := "bd-1.5.1"
 	if bd == "" {
 		bd = strings.TrimSpace(os.Getenv("GC_TEST_BD_BIN"))
 		if n := strings.TrimSpace(os.Getenv("GC_TEST_BD_INVENTORY")); n != "" {

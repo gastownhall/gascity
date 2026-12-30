@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading Notes
+
+- **A bd 1.5 build you accepted with `gc storage vouch-bd --override` must
+  now report bd 1.5.1 or later.** The pinned bd 1.5 build is now bd 1.5.1
+  (inventory `bd-1.5.1`, which replaces `bd-1.5.0`). An override record still
+  admits its build when the build reports 1.5.1 or later: gc judges it
+  against bd 1.5.1, and the record needs no change. A build that reports a
+  version below 1.5.1 and whose commands differ from bd 1.5.1's is refused,
+  and no override can admit it: rebuild it from bd 1.5.1 or later, then run
+  `gc storage vouch-bd --override` for the new build. bd 1.5.0, 1.5.0-rc.3
+  and 1.5.0-rc.2 are still admitted as exact matches of the pinned bd 1.5.1
+  command tree. Overrides are new in 1.6.0.
+
 ### Fixed
+
+- **gc links the beads 1.5.1 library and pins bd v1.5.1** (the installer, the
+  k8s agent image and the integration lanes), which fixes a race in how bd
+  re-binds a proxied-server workspace's Dolt root password (beads#9063). bd
+  1.5.1 changes no command, flag or help text, so a split city's `gc bd`
+  judges it against the same command tree, now pinned as inventory
+  `bd-1.5.1`, and bd 1.5.0, 1.5.0-rc.3 and 1.5.0-rc.2 are still admitted as
+  exact matches of the pinned bd 1.5.1 command tree.
 
 - **Convergence gate, trigger and check scripts run with the supervisor's
   `HOME` instead of the city directory, so a proxied store no longer gets a

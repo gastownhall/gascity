@@ -194,7 +194,7 @@ func TestFlagEntriesRoundTripEveryInventory(t *testing.T) {
 }
 
 func TestFlagEntriesUnknownPath(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	if _, _, err := inv.FlagEntries("no such command"); err == nil {
 		t.Fatal("FlagEntries of an unknown path succeeded")
 	}
