@@ -189,6 +189,23 @@ do: the nudge is undelivered and types nothing. Only a nudge under the key
 of the batch the claim pinned the turn to, the queue's delivery of that
 turn, passes it. The rule lives in `internal/session`; the handle only asks.
 
+## Typed-input receipts
+
+A message the conversation lane types into a pane closes on the session's own
+transcript recording it as user input, not on the keys having been sent
+(`TurnHandle.TypedInput`, `internal/sessionlog/input.go`; the rules are
+`internal/opjournal/receipt.go`). Keep these:
+
+- A read has three answers. A transcript that cannot tell is never an absence,
+  and `ErrNoReceiptSource` (no transcript that could ever record input) is
+  decided before any read, with no fallback to another transcript.
+- The typing is recorded on the op before any key, and a typed op is looked
+  for before anything else is done with it.
+- The text is typed again only from an absence that every retype gate passes,
+  at most `opjournal.MaxTypings` times in all, and only as a fenced nudge
+  marked `NudgeRequest.Retype`. A runtime that cannot see the provider's input
+  box refuses that nudge with `runtime.ErrNudgeNotSent`.
+
 ## Codex activity
 
 Codex activity comes from matching native turn lifecycle events, not assistant
