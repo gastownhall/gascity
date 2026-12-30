@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -97,4 +98,39 @@ func findPackDirs(t *testing.T, dir string) []string {
 	}
 	sort.Strings(packs)
 	return packs
+}
+
+// TestKindSmokeProbePoolIsolatesWorkDirs covers the probe agent that the kind
+// smoke harness writes at run time, which the pack walk above cannot see.
+func TestKindSmokeProbePoolIsolatesWorkDirs(t *testing.T) {
+	harness, err := os.ReadFile(filepath.Join(repoRoot(), "contrib", "k8s", "kind", "harness.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(harness), `cat > "$CITY/agents/probe/agent.toml" <<EOF`+"\n")
+	body, _, closed := strings.Cut(rest, "\nEOF\n")
+	if !found || !closed {
+		t.Fatal("harness.sh no longer writes agents/probe/agent.toml from a heredoc; update this test")
+	}
+
+	packDir := t.TempDir()
+	agentDir := filepath.Join(packDir, "agents", "probe")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// $podenv is the pod's env table, filled in by the shell.
+	toml := strings.ReplaceAll(body, "$podenv", "") + "\n"
+	if err := os.WriteFile(filepath.Join(agentDir, "agent.toml"), []byte(toml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agents, err := config.DiscoverPackAgents(fsys.OSFS{}, packDir, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 1 || !workdir.RequiresPoolWorkDirIsolationCheck(agents[0]) {
+		t.Fatalf("probe is no longer one pool agent: %+v", agents)
+	}
+	if err := workdir.ValidatePoolWorkDirIsolation(t.TempDir(), "kind", agents, nil); err != nil {
+		t.Fatal(err)
+	}
 }
