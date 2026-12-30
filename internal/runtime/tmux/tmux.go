@@ -3509,14 +3509,18 @@ func (t *Tmux) NudgeSession(session, message string) error {
 
 // nudgeSessionCtx is NudgeSession under ctx (and a fenced operation's guard).
 func (t *Tmux) nudgeSessionCtx(ctx context.Context, session, message string) error {
+	send, look := t.sendKeysLiteralWithRetry, t.pendingPromptRecheck(session)
+	if runtime.NudgeRetype(ctx) {
+		send, look = t.retypeGate(session, send, look)
+	}
 	return t.nudgeSession(
 		ctx,
 		session,
 		message,
-		t.sendKeysLiteralWithRetry,
+		send,
 		func(target string) bool { return t.shouldSendEscapeBeforeEnter(target) },
 		func(target string) []string { return t.nudgeSubmitKeySequence(target) },
-		t.pendingPromptRecheck(session),
+		look,
 		true,
 	)
 }

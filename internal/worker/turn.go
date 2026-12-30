@@ -38,12 +38,12 @@ type TurnHandle interface {
 	// runtime.ErrSessionNotFound. Concurrent reads of one session share one
 	// runtime read.
 	CurrentTurn(context.Context) (runtime.TurnHistory, error)
-	// TypedInput reports whether the transcript of the session's current
-	// conversation records each of texts as user input stamped at or after
-	// since. A session that can never have such a record is
-	// ErrNoReceiptSource; a read that cannot tell is another error, never an
-	// absence.
-	TypedInput(ctx context.Context, since time.Time, texts []string) (InputScan, error)
+	// TypedInput reports whether the transcript of the conversation under
+	// key, the session's current one when key is empty, records each of
+	// texts as user input stamped at or after since. A session that can
+	// never have such a record is ErrNoReceiptSource; a read that cannot
+	// tell is another error, never an absence.
+	TypedInput(ctx context.Context, key string, since time.Time, texts []string) (InputScan, error)
 	// FreshTurn is CurrentTurn from reads of its own, started within the
 	// call: it never joins a read of the session already in flight, which
 	// may have begun before the turn now running did and so name the turn

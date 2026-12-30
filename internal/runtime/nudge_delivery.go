@@ -97,6 +97,27 @@ func NudgeDeliveryKey(ctx context.Context) string {
 	return key
 }
 
+type nudgeRetypeContextKey struct{}
+
+// WithNudgeRetype marks ctx's nudge as typing text that was typed before and
+// not recorded ([FencedNudge].Retype). It reaches a runtime only through a
+// fenced nudge.
+func WithNudgeRetype(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, nudgeRetypeContextKey{}, true)
+}
+
+// NudgeRetype reports whether ctx's nudge is a retype.
+func NudgeRetype(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	retype, _ := ctx.Value(nudgeRetypeContextKey{}).(bool)
+	return retype
+}
+
 // NudgeWithDeliveryKey delivers content to name through p. When ctx carries a
 // delivery key and p is a [KeyedNudgeProvider], the key goes with it;
 // otherwise this is p.Nudge.
@@ -147,7 +168,7 @@ func NudgeWithReceipt(ctx context.Context, p Provider, name string, content []Co
 	}
 	keyed := keysDeliveries(p, name)
 	if fenced {
-		n := FencedNudge{Fence: f, Immediate: immediate, DeliveryKey: NudgeDeliveryKey(ctx)}
+		n := FencedNudge{Fence: f, Immediate: immediate, DeliveryKey: NudgeDeliveryKey(ctx), Retype: NudgeRetype(ctx)}
 		var r DeliveryReceipt
 		if keyed {
 			n.Receipt = &r

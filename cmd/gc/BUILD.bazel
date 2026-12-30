@@ -347,6 +347,7 @@ go_library(
         "conversation_lane_kinds.go",
         "conversation_lane_now.go",
         "conversation_lane_produce.go",
+        "conversation_lane_receipt.go",
         "conversation_lane_respond.go",
         "conversation_lane_submit.go",
         "conversation_lane_turn.go",

@@ -173,6 +173,19 @@ func TestLaneDoneArms(t *testing.T) {
 	}
 }
 
+// A refused delivery key types nothing, so it leaves no typing record.
+func TestLaneRefusedKeyRecordsNoTyping(t *testing.T) {
+	h := newLaneHarness(t)
+	op := h.propose(t, laneMsg("p", RolePrompt, "x"))
+	exec := newFakeExec(h.clk)
+	exec.probe.Caps.Receipts = true
+	exec.deliver = func(Delivery) DeliveryResult { return Rejected{KeyRejected: true, Reason: "nudge_rejected"} }
+	mustPass(t, h.lane(t, "ctl"), view(), exec)
+	if got := h.get(t, op.ID); got.Status != StatusAccepted || got.Typed.Count != 0 {
+		t.Fatalf("op %s typed %+v, want accepted with no typing", got.Status, got.Typed)
+	}
+}
+
 func TestLaneTransientBackoffSequence(t *testing.T) {
 	h := newLaneHarness(t)
 	op := h.propose(t, laneMsg("p", RolePrompt, "x"))

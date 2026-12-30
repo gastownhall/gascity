@@ -447,7 +447,9 @@ func TestLaneNowIdleDeliversAtOnce(t *testing.T) {
 
 // A session whose turn cannot be replaced (Replace none): the worker
 // refuses with nothing sent, the interrupt closes failed{unsupported}, and
-// the message goes at the next boundary marked interrupt_unsupported.
+// the message goes at the next boundary. The planner marks it
+// interrupt_unsupported; with no transcript here to confirm the typing by,
+// receipt_unavailable replaces that label.
 func TestLaneNowUnsupportedWaitsForTheBoundary(t *testing.T) {
 	c := newNowCase(t)
 	c.answerWith(fmt.Errorf("interrupting for a replacement, which it takes as %q: %w", worker.TurnReplaceNone, session.ErrTurnInterruptUnsupported), false)
@@ -466,7 +468,7 @@ func TestLaneNowUnsupportedWaitsForTheBoundary(t *testing.T) {
 		t.Fatalf("boundary pass %+v", res)
 	}
 	got := c.f.get(t, c.st, m.ID)
-	if got.Status != opjournal.StatusClosed || got.Outcome.Arm != opjournal.ArmSucceeded || got.Outcome.Degradation != opjournal.DegradationInterruptUnsupported {
+	if got.Status != opjournal.StatusClosed || got.Outcome.Arm != opjournal.ArmSucceeded || got.Outcome.Degradation != opjournal.DegradationReceiptUnavailable {
 		t.Fatalf("message %s %+v", got.Status, got.Outcome)
 	}
 	if n := c.f.nudges(); len(n) != 1 || n[0].Method != "Nudge" {

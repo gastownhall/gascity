@@ -342,7 +342,7 @@ func laneCapsProbe(conv opjournal.ConversationView, err error) (opjournal.Probe,
 // probe is one look at the runtime under caps, the whole look bounded by
 // e.budget; withTurns reads the session's turns too.
 func (e *conversationLaneExec) probe(ctx context.Context, conv opjournal.ConversationView, caps opjournal.Caps, withTurns bool) (opjournal.Probe, error) {
-	p := opjournal.Probe{Available: true, Fence: laneFence(conv), TurnLive: opjournal.TriUnknown, Caps: caps}
+	p := opjournal.Probe{Available: true, Fence: laneFence(conv), SessionKey: e.info.SessionKey, TurnLive: opjournal.TriUnknown, Caps: caps}
 	e.live, e.lastTurn, e.lastStarved = nil, laneTurnLook{live: opjournal.TriUnknown}, false
 	octx, cancel := context.WithTimeout(ctx, e.budget)
 	defer cancel()
@@ -738,6 +738,7 @@ func (e *conversationLaneExec) caps(conv opjournal.ConversationView) (opjournal.
 	}
 	caps.Steer = laneSteerCap(caps, e.steerable(e.info, runtime.SteerModeFor(e.deps.sp, name)))
 	caps.Respond = caps.Live
+	caps.Receipts = laneReceipts(caps, e.protocol, e.target.sessionTransport())
 	return caps, nil
 }
 
@@ -816,8 +817,19 @@ var errLaneNoProbedHandle = errors.New("conversation lane: delivery without a ha
 // keeps keyed deliveries first, and one it already holds is replayed:
 // nothing is sent, nothing is stamped and no turn is read. A delivery the
 // runtime took now records the runtime's receipt and gathers its turn
-// evidence within the link wait (linkEvidence).
+// evidence within the link wait (linkEvidence). Where typed content is
+// confirmed by the session's transcript (Caps.Receipts), deliverConfirmed
+// wraps all of this.
 func (e *conversationLaneExec) Deliver(ctx context.Context, d opjournal.Delivery) opjournal.DeliveryResult {
+	if e.lastCaps.Receipts && e.live != nil {
+		return e.deliverConfirmed(ctx, d)
+	}
+	return e.send(ctx, d, false)
+}
+
+// send is one delivery's nudge. retype says its text was typed before, so the
+// runtime types it only into an input box it sees.
+func (e *conversationLaneExec) send(ctx context.Context, d opjournal.Delivery, retype bool) opjournal.DeliveryResult {
 	h := e.live
 	if h == nil {
 		return opjournal.NotDelivered{Transient: true, Cause: errLaneNoProbedHandle}
@@ -864,6 +876,7 @@ func (e *conversationLaneExec) Deliver(ctx context.Context, d opjournal.Delivery
 		Fence:         fence,
 		AllowUnfenced: true,
 		Redelivery:    d.Redelivery,
+		Retype:        retype,
 	})
 	out := laneDeliveryResult(res, err, at, fence.IsZero(), d.Steer)
 	if dv, ok := out.(opjournal.Delivered); ok {

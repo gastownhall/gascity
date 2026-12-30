@@ -27,7 +27,7 @@ func TestTypedInputReadsTheSessionsOwnTranscript(t *testing.T) {
 	} {
 		s := typedInputSession(t, "claude")
 		s.writeCompletedTurn(t, "claude")
-		scan, err := s.handle.TypedInput(context.Background(), since, []string{tc.text})
+		scan, err := s.handle.TypedInput(context.Background(), "", since, []string{tc.text})
 		if err != nil {
 			t.Fatalf("TypedInput(%q): %v", tc.text, err)
 		}
@@ -62,7 +62,7 @@ func TestTypedInputCannotTell(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := setup(t)
-			scan, err := s.handle.TypedInput(context.Background(), since, []string{"a prompt"})
+			scan, err := s.handle.TypedInput(context.Background(), "", since, []string{"a prompt"})
 			if err == nil || errors.Is(err, ErrNoReceiptSource) {
 				t.Fatalf("TypedInput = %+v, %v; want a cannot-tell error", scan, err)
 			}
@@ -76,7 +76,7 @@ func TestTypedInputWithoutAReceiptSource(t *testing.T) {
 		"a runtime that keeps no local transcripts": newTurnSession(t, runtime.NewFake(), "claude", ""),
 	} {
 		t.Run(name, func(t *testing.T) {
-			scan, err := s.handle.TypedInput(context.Background(), time.Now(), []string{"a prompt"})
+			scan, err := s.handle.TypedInput(context.Background(), "", time.Now(), []string{"a prompt"})
 			if !errors.Is(err, ErrNoReceiptSource) {
 				t.Fatalf("TypedInput = %+v, %v; want ErrNoReceiptSource", scan, err)
 			}

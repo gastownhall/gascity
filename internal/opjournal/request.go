@@ -495,7 +495,7 @@ const maxLastErrorLen = 512
 // conversation-lane lane op carries them, and each is in range.
 func validateLaneState(op Op, spec Spec) error {
 	laneFields := !op.RetryAt.IsZero() || op.Failures != 0 || op.MaybeDelivered != 0 ||
-		op.DeliveryKey != "" || op.LastError != "" ||
+		op.DeliveryKey != "" || op.LastError != "" || op.Typed != (Typing{}) ||
 		!op.Outcome.Result.Delivery.IsZero() || op.Outcome.Result.TurnLink != ""
 	if !laneFields {
 		return nil
@@ -513,6 +513,9 @@ func validateLaneState(op Op, spec Spec) error {
 		if err := validateDeliveryKey(op.DeliveryKey); err != nil {
 			return err
 		}
+	}
+	if op.Typed.Count < 0 {
+		return invalidf("typed count %d is negative", op.Typed.Count)
 	}
 	if op.LastError != "" {
 		return validateLastError(op.LastError)

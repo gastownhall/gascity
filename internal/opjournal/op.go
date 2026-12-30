@@ -64,7 +64,14 @@ const (
 	// with the runtime, and the session has none until a start brings one
 	// back. Older builds read it as failed{other}.
 	ReasonRestartNotStarted = "restart_not_started"
-	RefusedReasonPrefix     = "refused:"
+	// ReasonDeliveryLost is a typed message the session's transcript did not
+	// record after MaxTypings typings. Older builds read it as failed{other}.
+	ReasonDeliveryLost = "delivery_lost"
+	// ReasonDeliveryUnconfirmed is a typed message the transcript does not
+	// record and that may not be typed again. Older builds read it as
+	// failed{other}.
+	ReasonDeliveryUnconfirmed = "delivery_unconfirmed"
+	RefusedReasonPrefix       = "refused:"
 	// ReasonRefusedAction closes a respond whose action the pending prompt
 	// does not offer, or whose answer the runtime refused as invalid.
 	ReasonRefusedAction = RefusedReasonPrefix + "action"
@@ -89,7 +96,7 @@ var knownFailedReasons = []string{
 	ReasonExpiredBeforeStart, ReasonDeadlineInFlight, ReasonNoBoundary, ReasonProviderUnavailable,
 	ReasonAmbiguousDelivery, ReasonPoison, ReasonUnsupported, ReasonUnauthorized, ReasonCreateFailed,
 	ReasonHeld, ReasonSessionGone, ReasonClosedExternally, ReasonOther, ReasonReplacementNotPrepared,
-	ReasonRestartNotStarted,
+	ReasonRestartNotStarted, ReasonDeliveryLost, ReasonDeliveryUnconfirmed,
 }
 
 var knownSkippedReasons = []string{
@@ -496,6 +503,8 @@ type Op struct {
 	DeliveryKey string
 	// LastError is the last release or failure cause, <token>[: <text>].
 	LastError string
+	// Typed records the typings of a message into a session's pane.
+	Typed Typing
 
 	// Revision is the row's revision when it was read (or created), decoded
 	// from the bead and never encoded. An op returned by a write carries the

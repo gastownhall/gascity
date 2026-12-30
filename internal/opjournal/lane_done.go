@@ -77,6 +77,7 @@ func (l *ConversationLane) effect(ctx context.Context, exec Executor, tb *takenB
 			Steer:      spec.steer,
 			Ops:        slices.Clone(tb.ops),
 			Redelivery: spec.redelivery,
+			Typed:      typedBefore(spec),
 			Text:       spec.text,
 		})
 		return normalizeDelivery(r), preCall
@@ -131,7 +132,9 @@ func normalizeControl(r ControlResult) effectResult {
 // doneArm is how the result settles the batch.
 func (er effectResult) doneArm() DoneArm {
 	switch er.kind {
-	case resultDelivered, resultSettled:
+	case resultDelivered:
+		return receiptArm(er.delivered.Receipts)
+	case resultSettled:
 		return DoneAccepted
 	case resultRejected:
 		if er.rejected.KeyRejected {
@@ -320,9 +323,15 @@ func (l *ConversationLane) doneNext(tb *takenBatch, er effectResult, success Out
 		return release(c, ExecutorErrorBackoff, lastErr)
 	}
 	switch er.kind {
-	case resultDelivered, resultSettled:
+	case resultDelivered:
+		if receipts := er.delivered.Receipts; receipts != nil {
+			return receiptNext(tb, er.delivered.Record.Ack, receipts[cur.ID], success, cur, now, release)
+		}
+		return closedAt(cur, success, by, now)
+	case resultSettled:
 		return closedAt(cur, success, by, now)
 	case resultNotDelivered:
+		cur.Typed = typedBefore(tb.spec)[cur.ID]
 		if cur.Cancel.Recorded() {
 			return closedAt(cur, canceled, by, now)
 		}
@@ -345,6 +354,7 @@ func (l *ConversationLane) doneNext(tb *takenBatch, er effectResult, success Out
 		}
 		return failed(cur, lastError(lastErrorUnknown, errors.Join(er.unknown.Cause, er.contractErr)))
 	default: // resultRejected
+		cur.Typed = typedBefore(tb.spec)[cur.ID] // refused: nothing was typed
 		if cur.Cancel.Recorded() {
 			return closedAt(cur, canceled, by, now)
 		}

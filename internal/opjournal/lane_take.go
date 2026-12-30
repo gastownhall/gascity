@@ -100,6 +100,9 @@ func (l *ConversationLane) take(ctx context.Context, snap laneSnapshot, spec *ta
 		if spec.kind == TakeContent || spec.kind == TakeNow && e.op.Kind == KindMessage {
 			next.DeliveryKey = spec.key
 		}
+		if recordsTyping(spec, e) {
+			next.Typed = next.Typed.again(spec, now)
+		}
 		next.Transitions = appendTransition(e.op.Transitions, Transition{Status: StatusExecuting, At: now, By: by})
 		item, err := opUpdateItem(e.op, next)
 		if err != nil {

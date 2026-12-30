@@ -441,6 +441,11 @@ type NudgeRequest struct {
 	// runtime.ErrNudgeNotSent; nothing is sent. Ignored without a
 	// DeliveryKey.
 	Redelivery bool `json:"redelivery,omitempty"`
+	// Retype says Text was typed into the session before and was not
+	// recorded: the runtime sends it no key unless it sees its input box.
+	// Only a fenced nudge can say so; without a fence the nudge is refused
+	// with runtime.ErrNudgeNotSent.
+	Retype bool `json:"retype,omitempty"`
 	// Fence, when set, delivers only to the incarnation it names (see
 	// runtime.InputFence): a miss is a *runtime.FenceMismatchError, and a
 	// runtime that cannot fence the session refuses with
@@ -481,7 +486,20 @@ func validateFencedNudge(req NudgeRequest) error {
 	return ErrFencedNudgeShape
 }
 
-// fencedNudgeContext applies req's fence to ctx. The request's field is the
+// fencedNudgeContext applies req's fence to ctx (fencedContext) and marks a
+// retype (NudgeRequest.Retype), which only a fenced runtime call carries.
+func fencedNudgeContext(ctx context.Context, req NudgeRequest, fencing func() (runtime.InputFencing, error)) (context.Context, bool, error) {
+	fenced, unfenced, err := fencedContext(ctx, req, fencing)
+	if err != nil || !req.Retype {
+		return fenced, unfenced, err
+	}
+	if unfenced || req.Fence.IsZero() {
+		return ctx, false, fmt.Errorf("%w: a retype needs an input fence", runtime.ErrNudgeNotSent)
+	}
+	return runtime.WithNudgeRetype(fenced), false, nil
+}
+
+// fencedContext applies req's fence to ctx. The request's field is the
 // worker's only fence: a request with no fence returns ctx with any input
 // fence it carried cleared, so a caller's ctx fence never reaches a path
 // (wait-idle, a wake that starts the runtime) the fenced shape refuses.
@@ -489,7 +507,7 @@ func validateFencedNudge(req NudgeRequest) error {
 // runtime's fencing of the session) decides: a runtime that cannot fence is
 // refused with runtime.ErrInputFenceUnsupported, or, when req.AllowUnfenced,
 // delivered without the fence and reported unfenced.
-func fencedNudgeContext(ctx context.Context, req NudgeRequest, fencing func() (runtime.InputFencing, error)) (context.Context, bool, error) {
+func fencedContext(ctx context.Context, req NudgeRequest, fencing func() (runtime.InputFencing, error)) (context.Context, bool, error) {
 	if req.Fence.IsZero() {
 		if _, ok := runtime.InputFenceFrom(ctx); ok {
 			ctx = runtime.WithInputFence(ctx, runtime.InputFence{})

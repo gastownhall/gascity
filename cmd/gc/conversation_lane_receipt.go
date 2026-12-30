@@ -1,0 +1,197 @@
+package main
+
+// The lane's delivery receipt (internal/opjournal/receipt.go): a message
+// typed into a pane is confirmed by the session's transcript, read through the
+// worker handle, and is typed again only when that is safe.
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/opjournal"
+	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker"
+)
+
+// laneReceiptPolls is how often the transcript is read again after the first
+// look that follows a typing.
+const laneReceiptPolls = 15
+
+// laneReceiptPoll is the time between those reads: 15 s of looking, within the
+// effect's context, which ends before its lease does. A variable so a test of
+// the wall-clock path can shorten it.
+var laneReceiptPoll = time.Second
+
+// laneReceipts reports whether the lane confirms typed content by the
+// session's transcript: content it types into a pane. A protocol-mode runtime
+// (ACP included) and one that deduplicates keyed deliveries keep their own
+// receipts.
+func laneReceipts(caps opjournal.Caps, protocol bool, transport string) bool {
+	return caps.Live && !caps.Dedup && !protocol && transport != "acp"
+}
+
+// deliverConfirmed is Deliver where typed content is confirmed by receipt: an
+// op typed before is looked for first, and every typing is looked for after
+// it. A submit the runtime could not confirm settles the same way. With no
+// receipt source an op is delivered as it always was, and says so
+// (opjournal.ReceiptUnavailable).
+func (e *conversationLaneExec) deliverConfirmed(ctx context.Context, d opjournal.Delivery) opjournal.DeliveryResult {
+	retype := len(d.Typed) > 0
+	if retype {
+		receipts, again, sourced := e.beforeRetype(ctx, d)
+		retype = sourced
+		if !again {
+			return laneTyped(d, e.deps.clk.Now(), receipts)
+		}
+	}
+	at := e.deps.clk.Now()
+	out := e.send(ctx, d, retype)
+	dv, ok := out.(opjournal.Delivered)
+	if _, unconfirmed := out.(opjournal.Unknown); unconfirmed {
+		dv, ok = laneTyped(d, at, nil), true
+	}
+	if !ok {
+		return out
+	}
+	dv.Receipts = e.afterTyping(ctx, d, at)
+	return dv
+}
+
+// laneTyped is a delivery of d at at that has no answer from the runtime of
+// its own, settled by receipts.
+func laneTyped(d opjournal.Delivery, at time.Time, receipts map[string]opjournal.Receipt) opjournal.Delivered {
+	return opjournal.Delivered{
+		Record:   opjournal.DeliveryRecord{At: at, Ack: opjournal.AckDelivered, Generation: d.Fence.Generation, Epoch: d.Fence.Epoch, Mode: d.Mode},
+		Via:      laneViaLive,
+		Receipts: receipts,
+	}
+}
+
+// beforeRetype looks, before any key, for the ops of d typed before. again
+// reports that each of them may be typed again; else nothing is typed, and
+// each op settles by its receipt (one not named is held). sourced is false
+// when there is no receipt source to look in: the typing is then no retype.
+func (e *conversationLaneExec) beforeRetype(ctx context.Context, d opjournal.Delivery) (receipts map[string]opjournal.Receipt, again, sourced bool) {
+	receipts, again, sourced = map[string]opjournal.Receipt{}, true, true
+	for _, op := range d.Ops {
+		prior, typed := d.Typed[op.ID]
+		if !typed {
+			continue
+		}
+		r, retype := e.lookBeforeRetype(ctx, d.Fence, op, prior)
+		switch {
+		case !retype:
+			receipts[op.ID], again = r, false
+		case r.State == opjournal.ReceiptUnavailable:
+			sourced = false
+		}
+	}
+	return receipts, again, sourced
+}
+
+// lookBeforeRetype settles one op typed before, by the transcript its text
+// went into; retype reports that it may be typed again. With no receipt
+// source there is nothing to look in: retype, with ReceiptUnavailable.
+func (e *conversationLaneExec) lookBeforeRetype(ctx context.Context, fence opjournal.Fence, op opjournal.Op, prior opjournal.Typing) (r opjournal.Receipt, retype bool) {
+	unavailable := opjournal.Receipt{State: opjournal.ReceiptUnavailable}
+	now := e.deps.clk.Now()
+	scan, err := e.typedInput(ctx, prior.SessionKey, prior.Since, op)
+	switch {
+	case errors.Is(err, worker.ErrNoReceiptSource):
+		return unavailable, true
+	case prior.SessionKey == "" && prior.Generation != fence.Generation:
+		// The current conversation is not the one typed into.
+		return unavailable, false
+	case ctx.Err() != nil:
+		return opjournal.HeldReceipt(prior, time.Time{}, now), false
+	case err != nil || laneInputVerdict(scan) == worker.InputUnknown:
+		return unavailable, false
+	case laneInputVerdict(scan) == worker.InputFound:
+		return laneRecorded(scan), false
+	}
+	if prior.SessionKey != "" && prior.SessionKey != e.info.SessionKey {
+		// The text would now go into another conversation: whether that one
+		// is settled, and has a call open, is read from it.
+		if scan, err = e.typedInput(ctx, "", prior.Since, op); err != nil {
+			return opjournal.HeldReceipt(prior, time.Time{}, now), false
+		}
+		if laneInputVerdict(scan) == worker.InputFound {
+			return laneRecorded(scan), false
+		}
+	}
+	return opjournal.JudgeAbsent(op, prior, opjournal.RetypeLook{
+		NewestAt:     scan.NewestAt,
+		ToolCallOpen: scan.ToolCallOpen,
+		BoxReader:    e.boxReader(fence),
+	}, now)
+}
+
+// boxReader reports whether a retype's runtime can see the provider's input
+// box before its keys: tmux, for a Claude session, under a fence.
+func (e *conversationLaneExec) boxReader(fence opjournal.Fence) bool {
+	return fence.Token != "" && e.lastCaps.Input != opjournal.FenceNone &&
+		session.ProviderFamilyFromInfo(e.info, "") == "claude"
+}
+
+// afterTyping looks for the records of d's typing at at, until every op's is
+// found or laneReceiptPolls have passed.
+func (e *conversationLaneExec) afterTyping(ctx context.Context, d opjournal.Delivery, at time.Time) map[string]opjournal.Receipt {
+	receipts := map[string]opjournal.Receipt{}
+	for poll := 0; ; poll++ {
+		open := false
+		for _, op := range d.Ops {
+			if r, seen := receipts[op.ID]; seen && r.State != opjournal.ReceiptOpen {
+				continue
+			}
+			receipts[op.ID] = e.lookAfterTyping(ctx, d, op, at)
+			open = open || receipts[op.ID].State == opjournal.ReceiptOpen
+		}
+		if !open || poll == laneReceiptPolls || !e.wait(ctx, laneReceiptPoll) {
+			return receipts
+		}
+	}
+}
+
+// lookAfterTyping is one look for op's record after its typing at at. An op
+// typed before is looked for from its first typing.
+func (e *conversationLaneExec) lookAfterTyping(ctx context.Context, d opjournal.Delivery, op opjournal.Op, at time.Time) opjournal.Receipt {
+	since := at
+	if prior, typed := d.Typed[op.ID]; typed {
+		since = prior.Since
+	}
+	scan, err := e.typedInput(ctx, "", since, op)
+	switch {
+	case errors.Is(err, worker.ErrNoReceiptSource):
+		return opjournal.Receipt{State: opjournal.ReceiptUnavailable}
+	case err == nil && laneInputVerdict(scan) == worker.InputFound:
+		return laneRecorded(scan)
+	}
+	return opjournal.Receipt{State: opjournal.ReceiptOpen, RetryAt: at.Add(opjournal.RetypeSettle)}
+}
+
+// typedInput asks the transcript of the conversation under key, the current
+// one when key is empty, for op's text since since.
+func (e *conversationLaneExec) typedInput(ctx context.Context, key string, since time.Time, op opjournal.Op) (worker.InputScan, error) {
+	h := e.turnHandle
+	if h == nil {
+		var err error
+		if h, err = e.turns(); err != nil {
+			return worker.InputScan{}, err
+		}
+	}
+	return h.TypedInput(ctx, key, since, []string{opjournal.TypedText(op, e.lastCaps.Text)})
+}
+
+// laneInputVerdict is the verdict of a one-text scan.
+func laneInputVerdict(scan worker.InputScan) (v worker.InputVerdictKind) {
+	if len(scan.Inputs) == 1 {
+		v = scan.Inputs[0].Verdict
+	}
+	return v
+}
+
+// laneRecorded is the receipt of a one-text scan that found its record.
+func laneRecorded(scan worker.InputScan) opjournal.Receipt {
+	return opjournal.Receipt{State: opjournal.ReceiptRecorded, MessageID: scan.Inputs[0].ID, MessageAt: scan.Inputs[0].At}
+}

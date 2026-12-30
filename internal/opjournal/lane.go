@@ -132,6 +132,10 @@ type Caps struct {
 	// runtime already applied is answered Delivered and not applied again,
 	// never KeyRejected (see Rejected).
 	Dedup bool
+	// Receipts types content into a pane and confirms it by the receiver's
+	// own transcript: each Take of a message records the typing on its op
+	// before the effect, and a Delivered settles each op by its Receipt.
+	Receipts bool
 	// Input is the incarnation fence for input (DES-O1 §6.3's
 	// Caps.Fencing).
 	Input FenceMode
@@ -242,7 +246,10 @@ type Probe struct {
 	// Fence is the incarnation the executor will guard on. A non-zero fence
 	// must match the view's generation and epoch.
 	Fence Fence
-	Caps  Caps
+	// SessionKey names the transcript a typed delivery goes into, "" while
+	// unknown. Read only with Caps.Receipts.
+	SessionKey string
+	Caps       Caps
 }
 
 // ContentClass is a class of content ops: those of role Role and when
@@ -291,6 +298,9 @@ type Delivery struct {
 	// it at once, as interrupt_now sends its message once the interrupt
 	// settled.
 	Replacement bool
+	// Typed are the typing records of the ops typed before, by op id, as
+	// they were before this Take.
+	Typed map[string]Typing
 	// Text is RenderDelivery(Ops, Caps.Text, Redelivery && !Caps.Dedup).
 	Text string
 }
@@ -360,6 +370,9 @@ type Delivered struct {
 	// has not landed by then leaves the batch executing, and a pass takes it
 	// again, as maybe delivered, once its lease lapses.
 	SettleBy time.Time
+	// Receipts, when not nil, settles each op by its own receipt (by op id);
+	// an op it does not name is held. Nil: the delivery is its own receipt.
+	Receipts map[string]Receipt
 }
 
 // Settled is a control effect that took place.

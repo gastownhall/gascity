@@ -467,7 +467,8 @@ func cliLaneInlinePass(ctx context.Context, target nudgeTarget, sessions beads.S
 // returns the exit code. A pass error is a warning: the op is accepted. So
 // is a delivery this pass took whose outcome the runtime could not confirm:
 // the Done released the op with the attempt maybe delivered, and the lane
-// host delivers it again, marked as a possible repeat.
+// host settles it, delivering it again only where that is safe, marked as a
+// possible repeat.
 func (n *cliLaneNudge) report(id string, replayed bool, res opjournal.PassResult, passErr error) int {
 	op, err := n.st.Get(id)
 	if err != nil {
@@ -490,15 +491,16 @@ func (n *cliLaneNudge) report(id string, replayed bool, res opjournal.PassResult
 // answered res and passErr left of op, read after it: the pass's error
 // (cliLaneWarnPassError), and a delivery the pass took whose outcome the
 // runtime could not confirm, which the Done released with the attempt maybe
-// delivered, so the lane host delivers it again, marked as a possible
-// repeat. gc session nudge and gc session submit share it.
+// delivered, so the lane host looks for it again and delivers it again only
+// where that is safe, marked as a possible repeat. gc session nudge and gc
+// session submit share it.
 func cliLaneWarnPass(warnf func(string, ...any), op opjournal.Op, res opjournal.PassResult, passErr error) {
 	taken := slices.Contains(res.Taken, op.ID)
 	if passErr != nil {
 		cliLaneWarnPassError(warnf, op, taken, res.Done, passErr)
 	}
 	if taken && res.Done == opjournal.DoneReleased && op.Status != opjournal.StatusClosed && op.MaybeDelivered == op.Attempt {
-		warnf("the delivery of op %s may have reached the session but was not confirmed (%s); the controller delivers it again after its retry backoff, marked as a possible repeat", op.ID, op.LastError)
+		warnf("the delivery of op %s may have reached the session but was not confirmed (%s); after its retry backoff the controller delivers it again only where that is safe, marked as a possible repeat", op.ID, op.LastError)
 	}
 }
 

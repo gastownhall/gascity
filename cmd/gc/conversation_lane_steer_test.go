@@ -333,8 +333,8 @@ func TestLaneExecSteersBusySession(t *testing.T) {
 		t.Fatalf("runtime nudges = %+v, want one fenced NudgeNow of the text", calls)
 	}
 	o := got.Outcome
-	if o.Arm != opjournal.ArmSucceeded || o.Result.Via != laneViaSteer || o.Degradation != "" || o.Result.TurnLink != opjournal.LinkNone || o.Result.TurnBasis != opjournal.BasisNoSource {
-		t.Fatalf("outcome = %+v, want succeeded via steer, no degradation, link none/no_source", o)
+	if o.Arm != opjournal.ArmSucceeded || o.Result.Via != laneViaSteer || o.Degradation != opjournal.DegradationReceiptUnavailable || o.Result.TurnLink != opjournal.LinkNone || o.Result.TurnBasis != opjournal.BasisNoSource {
+		t.Fatalf("outcome = %+v, want succeeded via steer, receipt_unavailable, link none/no_source", o)
 	}
 	row, err := f.store.Get(f.id)
 	if err != nil || row.Metadata[session.MetadataLastNudgeDeliveredAt] == "" {
@@ -344,7 +344,7 @@ func TestLaneExecSteersBusySession(t *testing.T) {
 
 // TestLaneExecSteersUnfenced proves a steer to a row with no instance token
 // goes out unfenced through the runtime's NudgeNow and closes succeeded via
-// steer with unfenced_delivery.
+// steer, labeled receipt_unavailable with no transcript to confirm it by.
 func TestLaneExecSteersUnfenced(t *testing.T) {
 	f := newLaneFixture(t, laneProvider("codex"), noLaneToken)
 	f.sp.SteerModeValue = runtime.SteerProtocol
@@ -367,8 +367,8 @@ func TestLaneExecSteersUnfenced(t *testing.T) {
 		t.Fatalf("runtime nudges = %+v, want one unfenced NudgeNow", calls)
 	}
 	o := f.get(t, st, op.ID).Outcome
-	if o.Arm != opjournal.ArmSucceeded || o.Result.Via != laneViaSteer || o.Degradation != opjournal.DegradationUnfencedDelivery {
-		t.Fatalf("outcome = %+v, want succeeded via steer with unfenced_delivery", o)
+	if o.Arm != opjournal.ArmSucceeded || o.Result.Via != laneViaSteer || o.Degradation != opjournal.DegradationReceiptUnavailable {
+		t.Fatalf("outcome = %+v, want succeeded via steer with receipt_unavailable", o)
 	}
 }
 

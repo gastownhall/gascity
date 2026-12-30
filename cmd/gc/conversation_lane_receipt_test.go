@@ -181,6 +181,27 @@ func TestLaneReceiptRecordedInputClosesAtOnce(t *testing.T) {
 	}
 }
 
+// A typing to a row that cannot be fenced is confirmed as any other, and
+// keeps its unfenced label; unrecorded, it is never typed again, since no
+// retype goes out without a fence.
+func TestLaneReceiptUnfencedTypingIsLabeled(t *testing.T) {
+	t.Run("recorded", func(t *testing.T) {
+		f := newReceiptLaneFixture(t, noLaneToken)
+		f.paste = f.lands(t)
+		l, st, id := f.proposeHi(t)
+		f.pass(t, l, st)
+		f.wantClosed(t, st, id, opjournal.ArmSucceeded, "", opjournal.DegradationUnfencedDelivery, 1)
+	})
+	t.Run("swallowed", func(t *testing.T) {
+		f := newReceiptLaneFixture(t, noLaneToken)
+		l, st, id := f.proposeHi(t)
+		f.pass(t, l, st)
+		f.wantWaiting(t, st, id)
+		f.passAfter(t, time.Minute, l, st)
+		f.wantClosed(t, st, id, opjournal.ArmFailed, opjournal.ReasonDeliveryUnconfirmed, "", 1)
+	})
+}
+
 func TestLaneReceiptSwallowedPasteIsRetypedOnce(t *testing.T) {
 	f := newReceiptLaneFixture(t)
 	lands := f.lands(t)

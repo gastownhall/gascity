@@ -60,6 +60,9 @@ func (p *Provider) InputFencing(string) runtime.InputFencing {
 // n.Fence's incarnation. tmux cannot deduplicate, so n.DeliveryKey is unused.
 func (p *Provider) NudgeFenced(ctx context.Context, name string, content []runtime.ContentBlock, n runtime.FencedNudge) error {
 	return p.fenced(ctx, name, n.Fence, true, func(ctx context.Context) error {
+		if n.Retype {
+			return p.retypeNow(ctx, name, content)
+		}
 		if n.Immediate {
 			return p.nudgeNow(ctx, name, content)
 		}

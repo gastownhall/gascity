@@ -130,6 +130,15 @@ func renderDelivery(ops []Op, style TextStyle, note bool) string {
 	return text
 }
 
+// TypedText is the part of a delivery's text under style that is op's own,
+// which its receipt is matched by.
+func TypedText(op Op, style TextStyle) string {
+	if op.Policy.Message.Role != RolePrompt && style == TextReminder {
+		return promptsafe.SanitizeForSystemReminder(op.Payload)
+	}
+	return op.Payload
+}
+
 // renderNotices renders the notice block, "" for no notices. note puts the
 // RedeliveryNote inside the block.
 func renderNotices(notices []Op, style TextStyle, note bool) string {

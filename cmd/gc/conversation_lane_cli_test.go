@@ -1187,9 +1187,21 @@ func TestSessionNudgeLaneUnconfirmedDeliveryIsWarned(t *testing.T) {
 		{name: "not sent", err: fmt.Errorf("%w: pane gone", runtime.ErrNudgeNotSent)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newCLILaneCity(t)
+			// A Claude session, so gc has a transcript to look in: with none
+			// an unconfirmed submit settles at once.
+			work := t.TempDir()
+			c := newCLILaneCity(t, func(meta map[string]string) {
+				meta["provider"], meta["session_key"], meta["work_dir"] = "claude", receiptKey, work
+			})
+			poll := laneReceiptPoll
+			t.Cleanup(func() { laneReceiptPoll = poll })
+			laneReceiptPoll = time.Millisecond
 			c.sp.NudgeErrors = map[string]error{c.name: tc.err}
-			code, stdout, stderr := c.nudge(nudgeDeliveryWaitIdle, "", false, cliLaneTestMessage)
+			// A runtime whose agents keep their transcripts on this host.
+			var out, errOut bytes.Buffer
+			local := runtime.NewFakeProfile(runtime.ProfileTmux, &runtime.FullFake{Fake: c.sp})
+			code := deliverSessionNudgeKeyed(c.target, c.store, local, cliLaneTestMessage, nudgeDeliveryWaitIdle, "", false, &out, &errOut)
+			stdout, stderr := out.String(), errOut.String()
 			if code != 0 || stdout != "Queued nudge for "+c.target.agentKey()+" in the conversation lane\n" || len(c.nudges()) != 1 {
 				t.Fatalf("nudge = %d, stdout %q, %d deliveries; stderr %q; want one attempt, queued", code, stdout, len(c.nudges()), stderr)
 			}
@@ -1197,7 +1209,7 @@ func TestSessionNudgeLaneUnconfirmedDeliveryIsWarned(t *testing.T) {
 			if op.Status != opjournal.StatusAccepted || op.Attempt != 1 {
 				t.Fatalf("op %s attempt %d, want released after attempt 1", op.Status, op.Attempt)
 			}
-			warned := strings.Contains(stderr, "warning: the delivery of op "+op.ID+" may have reached the session but was not confirmed ("+op.LastError+"); the controller delivers it again after its retry backoff, marked as a possible repeat")
+			warned := strings.Contains(stderr, "warning: the delivery of op "+op.ID+" may have reached the session but was not confirmed ("+op.LastError+"); after its retry backoff the controller delivers it again only where that is safe, marked as a possible repeat")
 			if maybe := op.MaybeDelivered == op.Attempt; warned != tc.warns || maybe != tc.warns {
 				t.Fatalf("warned %v, maybe delivered %v (last error %q), want %v; stderr %q", warned, maybe, op.LastError, tc.warns, stderr)
 			}

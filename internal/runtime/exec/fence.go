@@ -61,8 +61,12 @@ func (p *Provider) fencedResult(name string, err error) error {
 
 // NudgeFenced delivers content as Nudge does, through the carrier guard. The
 // exec provider has no idle wait to skip and cannot deduplicate, so
-// n.Immediate and n.DeliveryKey change nothing.
+// n.Immediate and n.DeliveryKey change nothing. The carrier reads no input
+// box, so a retype is refused unsent.
 func (p *Provider) NudgeFenced(ctx context.Context, name string, content []runtime.ContentBlock, n runtime.FencedNudge) error {
+	if n.Retype {
+		return fmt.Errorf("%w: the exec carrier cannot see session %q's input box", runtime.ErrNudgeNotSent, name)
+	}
 	c, err := p.fencedCarrier(name)
 	if err != nil {
 		return err

@@ -281,7 +281,7 @@ func planRules(snap laneSnapshot, conv ConversationView, now time.Time, by strin
 		case expired && now.After(op.FinishBy):
 			closeOp(op, cur, Outcome{Arm: ArmFailed, Reason: ReasonDeadlineInFlight})
 			continue
-		case expired && op.Policy.Guarantee == GuaranteeAtMostOnce:
+		case expired && closesExpiredAtMostOnce(op):
 			closeOp(op, cur, Outcome{Arm: ArmFailed, Reason: ReasonAmbiguousDelivery})
 			continue
 		case expired && now.After(op.StartBy):
@@ -783,18 +783,6 @@ func (tp *takePlan) planContent(rp rulesPlan, probe Probe, now time.Time) *conte
 	if inBand {
 		boundary = TriYes
 	}
-	// blockOf is why op waits on the runtime's state before anything else:
-	// the content block, unless op is of a class the probe admits past it,
-	// then a pending interaction.
-	blockOf := func(op Op) (WaitReason, string) {
-		switch {
-		case probe.ContentBlock != "" && !probe.admits(op):
-			return WaitContentBlock, probe.ContentBlock
-		case probe.Pending != "":
-			return WaitPendingInteraction, ""
-		}
-		return "", ""
-	}
 	items := make([]contentItem, 0, len(rp.content))
 	for _, e := range rp.content {
 		it := contentItem{e: e, solo: e.postUnit}
@@ -805,10 +793,10 @@ func (tp *takePlan) planContent(rp rulesPlan, probe Probe, now time.Time) *conte
 		}
 		op := e.op
 		m := op.Policy.Message
-		blockReason, blockDetail := blockOf(op)
+		blockReason, blockDetail := contentBlockOf(probe, boundary, op)
 		switch {
 		case blockReason != "":
-			tp.wait(op, blockReason, blockDetail)
+			tp.waitBlockedBy(op, blockReason, blockDetail)
 		case !caps.Live && !caps.InBand:
 			tp.wait(op, WaitNotLive, "")
 		case caps.Live && !probe.Running:

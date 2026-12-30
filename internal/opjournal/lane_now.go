@@ -900,7 +900,7 @@ func (l *ConversationLane) unitEffect(ctx context.Context, exec Executor, tb *ta
 	spec := tb.spec
 	i, m := tb.ops[0], tb.ops[1]
 	call := InterruptCall{Fence: spec.fence, Op: i, Turn: i.Scope.Turn, Seq: i.LaneSeq, ForReplacement: true}
-	delivery := Delivery{Fence: spec.fence, Key: spec.key, Seq: m.LaneSeq, Mode: spec.mode, Ops: []Op{m}, Text: spec.text}
+	delivery := Delivery{Fence: spec.fence, Key: spec.key, Seq: m.LaneSeq, Mode: spec.mode, Ops: []Op{m}, Typed: typedBefore(spec), Text: spec.text}
 	ne := nowEffect{iPreCall: l.now()}
 	switch spec.now {
 	case nowDirect:
@@ -1076,6 +1076,7 @@ func releaseUnattempted(tb *takenBatch, cur Op, now time.Time, why string) Op {
 	next.Status = StatusAccepted
 	next.Lease = Lease{}
 	next.RetryAt = time.Time{}
+	next.Typed = typedBefore(tb.spec)[cur.ID]
 	if next.Attempt > next.MaybeDelivered {
 		next.Attempt--
 	}

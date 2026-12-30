@@ -580,7 +580,8 @@ func TestLaneExecDeliversFencedRequest(t *testing.T) {
 		t.Fatalf("runtime nudges = %+v, want one fenced prompt", calls)
 	}
 	o := got.Outcome
-	if got.Status != opjournal.StatusClosed || o.Arm != opjournal.ArmSucceeded || o.Degradation != "" ||
+	// The fixture's session has no transcript to confirm the typing by.
+	if got.Status != opjournal.StatusClosed || o.Arm != opjournal.ArmSucceeded || o.Degradation != opjournal.DegradationReceiptUnavailable ||
 		o.Result.Via != laneViaLive || o.Result.Delivery.Ack != opjournal.AckDelivered {
 		t.Fatalf("op = %s %+v, want succeeded via live, acked delivered", got.Status, o)
 	}
@@ -594,7 +595,9 @@ func TestLaneExecDeliversFencedRequest(t *testing.T) {
 }
 
 // TestLaneExecUnfencedRuntime proves a runtime that cannot fence still
-// delivers, and the op closes succeeded with unfenced_delivery.
+// delivers, and the op closes succeeded. With no receipt source the label is
+// receipt_unavailable, which replaces unfenced_delivery
+// (TestLaneReceiptUnfencedTypingIsLabeled has the confirmed case).
 func TestLaneExecUnfencedRuntime(t *testing.T) {
 	f := newLaneFixture(t)
 	f.sp.InputFencingValue = runtime.InputFencingNone
@@ -605,8 +608,8 @@ func TestLaneExecUnfencedRuntime(t *testing.T) {
 		t.Fatalf("Pass = %+v, %v", res, err)
 	}
 	got := f.get(t, st, op.ID)
-	if got.Outcome.Arm != opjournal.ArmSucceeded || got.Outcome.Degradation != opjournal.DegradationUnfencedDelivery {
-		t.Fatalf("outcome = %+v, want succeeded with unfenced_delivery", got.Outcome)
+	if got.Outcome.Arm != opjournal.ArmSucceeded || got.Outcome.Degradation != opjournal.DegradationReceiptUnavailable {
+		t.Fatalf("outcome = %+v, want succeeded with receipt_unavailable", got.Outcome)
 	}
 	if calls := f.nudges(); len(calls) != 1 || calls[0].Fence != (runtime.InputFence{}) {
 		t.Fatalf("runtime nudges = %+v, want one unfenced nudge", calls)
@@ -614,7 +617,8 @@ func TestLaneExecUnfencedRuntime(t *testing.T) {
 }
 
 // TestLaneExecTokenlessRow proves a row with no instance token delivers
-// unfenced and records it.
+// unfenced, and closes labeled receipt_unavailable with no transcript to
+// confirm it by.
 func TestLaneExecTokenlessRow(t *testing.T) {
 	f := newLaneFixture(t, noLaneToken)
 	st := f.laneStore(t)
@@ -631,8 +635,8 @@ func TestLaneExecTokenlessRow(t *testing.T) {
 	if len(reqs) != 1 || !reqs[0].Fence.IsZero() {
 		t.Fatalf("requests = %+v, want one with no fence", reqs)
 	}
-	if got := f.get(t, st, op.ID); got.Outcome.Degradation != opjournal.DegradationUnfencedDelivery {
-		t.Fatalf("outcome = %+v, want unfenced_delivery", got.Outcome)
+	if got := f.get(t, st, op.ID); got.Outcome.Degradation != opjournal.DegradationReceiptUnavailable {
+		t.Fatalf("outcome = %+v, want receipt_unavailable", got.Outcome)
 	}
 }
 
@@ -662,38 +666,30 @@ func TestLaneExecRespawnBetweenTakeAndDelivery(t *testing.T) {
 	}
 }
 
-// TestLaneExecUnconfirmedSubmitMayHaveDelivered proves a tmux submit the
-// runtime could not confirm counts as possibly delivered: an at_most_once
-// message closes failed{ambiguous_delivery} instead of being sent again, and
-// an at_least_once one is retried marked maybe delivered.
-func TestLaneExecUnconfirmedSubmitMayHaveDelivered(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		guarantee opjournal.Guarantee
-		status    opjournal.Status
-		arm       opjournal.Arm
-		reason    string
-		failures  int
-	}{
-		{name: "at most once", guarantee: opjournal.GuaranteeAtMostOnce, status: opjournal.StatusClosed, arm: opjournal.ArmFailed, reason: opjournal.ReasonAmbiguousDelivery},
-		{name: "at least once", guarantee: opjournal.GuaranteeAtLeastOnce, status: opjournal.StatusAccepted, failures: 1},
+// TestLaneExecUnconfirmedSubmitWithNoReceiptSource proves a tmux submit the
+// runtime could not confirm, to a session whose transcript gc cannot read,
+// closes succeeded with receipt_unavailable under either guarantee: one
+// typing, no failure counted, nothing sent again. With a source it stays open
+// (TestLaneReceiptUnconfirmedSubmitLooksBeforeTyping).
+func TestLaneExecUnconfirmedSubmitWithNoReceiptSource(t *testing.T) {
+	for name, guarantee := range map[string]opjournal.Guarantee{
+		"at most once": opjournal.GuaranteeAtMostOnce, "at least once": opjournal.GuaranteeAtLeastOnce,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			f := newLaneFixture(t)
 			f.sp.NudgeErrors = map[string]error{f.name: fmt.Errorf("%w: session %q", tmux.ErrNudgeSubmitUnconfirmed, f.name)}
 			st := f.laneStore(t)
-			op := f.propose(t, st, f.msg("k1", opjournal.RolePrompt, "hi", func(r *opjournal.Request) { r.Policy.Guarantee = tc.guarantee }))
-			if res, err := f.pass(context.Background(), t, f.lane(t, st), st, nil); err != nil || res.Done != opjournal.DoneReleased {
-				t.Fatalf("Pass = %+v, %v; want released", res, err)
+			op := f.propose(t, st, f.msg("k1", opjournal.RolePrompt, "hi", func(r *opjournal.Request) { r.Policy.Guarantee = guarantee }))
+			if res, err := f.pass(context.Background(), t, f.lane(t, st), st, nil); err != nil || res.Done != opjournal.DoneAccepted {
+				t.Fatalf("Pass = %+v, %v; want accepted", res, err)
 			}
 			if calls := f.nudges(); len(calls) != 1 {
 				t.Fatalf("runtime nudges = %+v, want the one unconfirmed submit", calls)
 			}
 			got := f.get(t, st, op.ID)
-			if got.Status != tc.status || got.Outcome.Arm != tc.arm || got.Outcome.Reason != tc.reason ||
-				got.Failures != tc.failures || got.MaybeDelivered != 1 {
-				t.Fatalf("op = %s %+v failures %d maybe_delivered %d; want %s %s{%s} failures %d maybe_delivered 1",
-					got.Status, got.Outcome, got.Failures, got.MaybeDelivered, tc.status, tc.arm, tc.reason, tc.failures)
+			if got.Status != opjournal.StatusClosed || got.Outcome.Arm != opjournal.ArmSucceeded ||
+				got.Outcome.Degradation != opjournal.DegradationReceiptUnavailable || got.Failures != 0 {
+				t.Fatalf("op = %s %+v failures %d; want succeeded, receipt_unavailable, no failure", got.Status, got.Outcome, got.Failures)
 			}
 		})
 	}

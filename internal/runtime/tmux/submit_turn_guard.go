@@ -1,7 +1,6 @@
 package tmux
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -349,63 +348,10 @@ func codexSubmitRecordIn(path string, since time.Time, message string) codexSubm
 }
 
 // readCodexSubmitRecord reads a rollout tail for the message submitted at
-// since. Only rows Codex stamped at or after since count, so an earlier
-// turn's abort says nothing about this submit. The message is matched with
-// its whitespace collapsed, inside a user response item or a user_message
-// event. Rows that do not parse (the tail's first, torn line) are skipped.
+// since (sessionlog.CodexSubmitRecord). Only rows Codex stamped at or after
+// since count, so an earlier turn's abort says nothing about this submit.
 func readCodexSubmitRecord(tail string, since time.Time, message string) codexSubmitRecord {
-	want := collapseSpace(message)
-	if want == "" {
-		return codexSubmitUnknown
-	}
-	cutoff := since.Truncate(time.Millisecond)
-	landed, aborted := false, false
-	for _, line := range strings.Split(tail, "\n") {
-		var row struct {
-			Timestamp string          `json:"timestamp"`
-			Type      string          `json:"type"`
-			Payload   json.RawMessage `json:"payload"`
-		}
-		if json.Unmarshal([]byte(strings.TrimSpace(line)), &row) != nil {
-			continue
-		}
-		at, err := time.Parse(time.RFC3339Nano, row.Timestamp)
-		if err != nil || at.Before(cutoff) {
-			continue
-		}
-		var payload struct {
-			Type    string `json:"type"`
-			Role    string `json:"role"`
-			Message string `json:"message"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		}
-		if json.Unmarshal(row.Payload, &payload) != nil {
-			continue
-		}
-		switch {
-		case row.Type == "response_item" && payload.Type == "message" && payload.Role == "user":
-			var text strings.Builder
-			for _, part := range payload.Content {
-				text.WriteString(part.Text)
-				text.WriteString("\n")
-			}
-			switch {
-			case strings.Contains(text.String(), "<turn_aborted>"):
-				aborted = true
-			case strings.Contains(collapseSpace(text.String()), want):
-				landed = true
-			}
-		case row.Type == "event_msg" && payload.Type == "user_message":
-			if strings.Contains(collapseSpace(payload.Message), want) {
-				landed = true
-			}
-		case row.Type == "event_msg" && payload.Type == "turn_aborted":
-			aborted = true
-		}
-	}
-	switch {
+	switch landed, aborted := sessionlog.CodexSubmitRecord(tail, since, message); {
 	case landed:
 		return codexSubmitLanded
 	case aborted:
@@ -413,9 +359,4 @@ func readCodexSubmitRecord(tail string, since time.Time, message string) codexSu
 	default:
 		return codexSubmitUnknown
 	}
-}
-
-// collapseSpace folds every run of whitespace in s to one space.
-func collapseSpace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }

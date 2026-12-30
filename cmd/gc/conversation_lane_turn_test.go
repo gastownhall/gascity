@@ -66,6 +66,16 @@ func (s *scriptedTurns) typed(content []runtime.ContentBlock) {
 	}
 }
 
+// Nudge is the unfenced send: it reports the text typed, and counts no
+// delivery for the scripted turns.
+func (s *scriptedTurns) Nudge(name string, content []runtime.ContentBlock) error {
+	err := s.FullFake.Nudge(name, content)
+	if err == nil {
+		s.typed(content)
+	}
+	return err
+}
+
 func (s *scriptedTurns) NudgeKeyed(name string, content []runtime.ContentBlock, key string) (runtime.DeliveryReceipt, error) {
 	r, err := s.FullFake.NudgeKeyed(name, content, key)
 	if err == nil {
@@ -125,6 +135,11 @@ type laneStubTurns struct {
 	capsErr error
 	read    func(context.Context) (runtime.TurnHistory, error)
 	fresh   func(context.Context) (runtime.TurnHistory, error)
+}
+
+// TypedInput reports no receipt source: the stub has no transcript.
+func (s laneStubTurns) TypedInput(context.Context, string, time.Time, []string) (worker.InputScan, error) {
+	return worker.InputScan{}, worker.ErrNoReceiptSource
 }
 
 func (s laneStubTurns) TurnCapabilities(context.Context) (worker.TurnCapabilities, error) {

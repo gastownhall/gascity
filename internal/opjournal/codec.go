@@ -94,11 +94,17 @@ const (
 	keyResultVia           = "gc.op.result_via"
 	keyResultCoalescedInto = "gc.op.result_coalesced_into"
 
-	keyRetryAt        = "gc.op.retry_at"
-	keyFailures       = "gc.op.failures"
-	keyMaybeDelivered = "gc.op.maybe_delivered"
-	keyDeliveryKey    = "gc.op.delivery_key"
-	keyLastError      = "gc.op.last_error"
+	keyRetryAt         = "gc.op.retry_at"
+	keyFailures        = "gc.op.failures"
+	keyMaybeDelivered  = "gc.op.maybe_delivered"
+	keyDeliveryKey     = "gc.op.delivery_key"
+	keyLastError       = "gc.op.last_error"
+	keyTypedCount      = "gc.op.typed_count"
+	keyTypedSince      = "gc.op.typed_since"
+	keyTypedAt         = "gc.op.typed_at"
+	keyTypedGeneration = "gc.op.typed_generation"
+	keyTypedSessionKey = "gc.op.typed_session_key"
+	keyTypedUnobserved = "gc.op.typed_unobserved"
 
 	keyResultDeliverySeq = "gc.op.result_delivery_seq"
 	keyResultDeliveredAt = "gc.op.result_delivered_at"
@@ -202,6 +208,13 @@ func EncodeOp(op Op) (beads.Bead, error) {
 		keyMaybeDelivered: formatInt(int64(op.MaybeDelivered)),
 		keyDeliveryKey:    op.DeliveryKey,
 		keyLastError:      op.LastError,
+
+		keyTypedCount:      formatInt(int64(op.Typed.Count)),
+		keyTypedSince:      formatOptionalTime(op.Typed.Since),
+		keyTypedAt:         formatOptionalTime(op.Typed.At),
+		keyTypedGeneration: formatInt(op.Typed.Generation),
+		keyTypedSessionKey: op.Typed.SessionKey,
+		keyTypedUnobserved: formatFlag(op.Typed.Unobserved),
 	}
 	for k, v := range fields {
 		meta[k] = v
@@ -388,6 +401,14 @@ func DecodeOp(b beads.Bead) (Op, error) {
 		MaybeDelivered: d.int(keyMaybeDelivered),
 		DeliveryKey:    d.meta[keyDeliveryKey],
 		LastError:      d.meta[keyLastError],
+		Typed: Typing{
+			Count:      d.int(keyTypedCount),
+			Since:      d.time(keyTypedSince),
+			At:         d.time(keyTypedAt),
+			Generation: int64(d.int(keyTypedGeneration)),
+			SessionKey: d.meta[keyTypedSessionKey],
+			Unobserved: d.meta[keyTypedUnobserved] != "",
+		},
 	}
 	if d.err != nil {
 		return Op{}, d.err
@@ -601,6 +622,14 @@ func formatInt(n int64) string {
 		return ""
 	}
 	return strconv.FormatInt(n, 10)
+}
+
+// formatFlag is "1" for true and, so the key is cleared, "" for false.
+func formatFlag(v bool) string {
+	if v {
+		return "1"
+	}
+	return ""
 }
 
 func formatUint(n uint64) string {

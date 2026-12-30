@@ -74,7 +74,7 @@ func (f *laneFakeTurns) TurnCapabilities(context.Context) (worker.TurnCapabiliti
 	return f.caps, f.capsErr
 }
 
-func (f *laneFakeTurns) TypedInput(context.Context, time.Time, []string) (worker.InputScan, error) {
+func (f *laneFakeTurns) TypedInput(context.Context, string, time.Time, []string) (worker.InputScan, error) {
 	return worker.InputScan{}, worker.ErrNoReceiptSource
 }
 

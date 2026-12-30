@@ -89,7 +89,7 @@ type laneInjectEntry struct {
 // and runs only under the legacy reconciler, becomes lifecycle.
 var laneInjectAllowlist = map[string]laneInjectEntry{
 	// The conversation lane's live executor.
-	"conversation_lane_exec.go:conversationLaneExec.Deliver":          {laneInjectExecutor, "lane executor: content"},
+	"conversation_lane_exec.go:conversationLaneExec.send":             {laneInjectExecutor, "lane executor: content"},
 	"conversation_lane_interrupt.go:conversationLaneExec.Interrupt":   {laneInjectExecutor, "lane executor: interrupt"},
 	"conversation_lane_respond.go:conversationLaneExec.respondLocked": {laneInjectExecutor, "lane executor: respond"},
 	// Provider wrappers forward their base's calls; they produce nothing.
