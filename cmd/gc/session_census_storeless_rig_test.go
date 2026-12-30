@@ -1,0 +1,272 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/poolplan"
+	"github.com/gastownhall/gascity/internal/storeref"
+)
+
+// One registered rig with no bead store at all (what an earlier gc left when
+// it added a rig to a Beads Cloud city without a project of its own) failed
+// every session-census read, and the pool-create decision refused every new
+// pool session in the city. These tests pin the isolation: such a rig holds
+// only its own templates; the city and the other rigs proceed; and every other
+// unreadable leg still refuses every create.
+
+// storelessRigCity is a city with a city-scoped worker and a worker in each of
+// two rigs: "broken", whose directory holds only what an earlier gc left in a
+// store-less rig (routes.jsonl, .env, formulas/), and "healthy". With
+// brokenMarker, the broken rig's directory also holds that store file, so its
+// store exists and merely cannot be read.
+func storelessRigCity(t *testing.T, brokenMarker string) *config.City {
+	t.Helper()
+	broken := t.TempDir()
+	writeHostedGuardFile(t, filepath.Join(broken, ".beads", "routes.jsonl"), `{"prefix":"br","path":"."}`+"\n")
+	writeHostedGuardFile(t, filepath.Join(broken, ".beads", ".env"), "GT_ROOT=/city\n")
+	writeHostedGuardFile(t, filepath.Join(broken, ".beads", "formulas", "mol-do-work.toml"), "formula = \"mol-do-work\"\n")
+	if brokenMarker != "" {
+		writeHostedGuardFile(t, filepath.Join(broken, filepath.FromSlash(brokenMarker)), "{}")
+	}
+	return &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Rigs:      []config.Rig{{Name: "broken", Path: broken}, {Name: "healthy", Path: t.TempDir()}},
+		Agents: []config.Agent{
+			{Name: "worker", StartCommand: "true", MaxActiveSessions: intPtr(2)},
+			{Name: "worker", Dir: "broken", StartCommand: "true", MaxActiveSessions: intPtr(2)},
+			{Name: "worker", Dir: "healthy", StartCommand: "true", MaxActiveSessions: intPtr(2)},
+		},
+	}
+}
+
+func agentPlan(cfg *config.City, idx int, id string) createPlan {
+	_, qualifiedInstance, poolSlot := poolDesiredRequestIdentity(&cfg.Agents[idx], 1)
+	return createPlan{ID: id, Template: cfg.Agents[idx].QualifiedName(), QualifiedInstance: qualifiedInstance, Slot: poolSlot}
+}
+
+// The v2 create effect's locked re-census: the store-less rig's leg fails, the
+// city's and the healthy rig's creates land, and the broken rig's own create
+// is refused as a fence read.
+func TestCreateEffect_StorelessRigLegHoldsOnlyItsOwnTemplates(t *testing.T) {
+	cfg := storelessRigCity(t, "")
+	h := newCreateHarness(t, nil)
+	for _, id := range []string{"city", "healthy", "broken"} {
+		h.reserve(t, id)
+	}
+	cityPlan, healthyPlan, brokenPlan := agentPlan(cfg, 0, "city"), agentPlan(cfg, 2, "healthy"), agentPlan(cfg, 1, "broken")
+	store := beads.NewMemStore()
+	pass := &createPass{cfg: cfg, store: store, rigStores: map[string]beads.Store{
+		"broken":  &toggleListFailStore{Store: beads.NewMemStore(), fail: true},
+		"healthy": beads.NewMemStore(),
+	}}
+	h.runAll(t, pass, cityPlan, healthyPlan, brokenPlan)
+	for _, id := range []string{"city", "healthy"} {
+		if s := h.settlementOf(t, id); !s.Landed {
+			t.Errorf("%s create settled %+v beside a store-less rig, want it landed", id, s)
+		}
+	}
+	h.assertRefused(t, brokenPlan, createStageFenceRead)
+	if rows := sessionRows(t, store); len(rows) != 2 {
+		t.Fatalf("session rows = %+v, want the city's and the healthy rig's", rows)
+	}
+}
+
+// Fail-closed is unchanged for every leg that is not provably store-less: a
+// rig whose store exists (any of a store's files is present) but cannot be
+// read, and a rig leg whose failure the resolver does not plan as degradable.
+// The unreadable rig could hold a row with the city create's alias or runtime
+// name, so the city's create is refused too.
+func TestCreateEffect_UnreadableRigWithAStoreStillRefusesEveryCreate(t *testing.T) {
+	for _, marker := range storelessRigScopeMarkers {
+		t.Run(marker, func(t *testing.T) {
+			cfg := storelessRigCity(t, marker)
+			h := newCreateHarness(t, nil)
+			h.reserve(t, "city")
+			cityPlan := agentPlan(cfg, 0, "city")
+			pass := &createPass{cfg: cfg, store: beads.NewMemStore(), rigStores: map[string]beads.Store{
+				"broken":  &toggleListFailStore{Store: beads.NewMemStore(), fail: true},
+				"healthy": beads.NewMemStore(),
+			}}
+			h.runAll(t, pass, cityPlan)
+			h.assertRefused(t, cityPlan, createStageFenceRead)
+		})
+	}
+}
+
+// The verdict honors the resolver's per-leg policy: only a PolicyPartialDegrade
+// rig leg can be excused, never a PolicyFatal one (the sessions binding or the
+// city work store), and never a leg that is not a rig's.
+func TestStorelessRigCensusGapsHonourTheLegPolicy(t *testing.T) {
+	cfg := storelessRigCity(t, "")
+	failed := errors.New("bd list: exit status 1")
+	for name, tc := range map[string]struct {
+		failures sessionCensusLegFailures
+		wantGaps []string
+		wantOnly bool
+	}{
+		"store-less rig, degradable": {sessionCensusLegFailures{{ref: "rig:broken", onError: storeref.PolicyPartialDegrade, err: failed}}, []string{"broken"}, true},
+		"store-less rig, fatal":      {sessionCensusLegFailures{{ref: "rig:broken", onError: storeref.PolicyFatal, err: failed}}, nil, false},
+		"rig with no .beads at all":  {sessionCensusLegFailures{{ref: "rig:healthy", onError: storeref.PolicyPartialDegrade, err: failed}}, nil, false},
+		"city work store":            {sessionCensusLegFailures{{ref: "city:test-city", onError: storeref.PolicyPartialDegrade, err: failed}}, nil, false},
+		"sessions binding":           {sessionCensusLegFailures{{ref: "class:infra", onError: storeref.PolicyFatal, err: failed}}, nil, false},
+		"store-less rig and the city": {sessionCensusLegFailures{
+			{ref: "rig:broken", onError: storeref.PolicyPartialDegrade, err: failed},
+			{ref: "city:test-city", onError: storeref.PolicyFatal, err: failed},
+		}, []string{"broken"}, false},
+		"undeclared rig": {sessionCensusLegFailures{{ref: "rig:ghost", onError: storeref.PolicyPartialDegrade, err: failed}}, nil, false},
+	} {
+		gaps, only := storelessRigCensusGaps("", cfg, tc.failures)
+		if got := strings.Join(sortedRigNames(gaps), ","); got != strings.Join(tc.wantGaps, ",") || only != tc.wantOnly {
+			t.Errorf("%s: gaps = %q only = %v, want %q only = %v", name, got, only, strings.Join(tc.wantGaps, ","), tc.wantOnly)
+		}
+	}
+}
+
+// Exec and file providers keep a rig's store outside its directory, and a rig
+// that inherits the city's storage binding has its rows remotely: none of
+// them is provably store-less, whatever its directory holds.
+func TestRigScopeProvablyStorelessRefusesStoresKeptElsewhere(t *testing.T) {
+	cfg := storelessRigCity(t, "")
+	if !rigScopeProvablyStoreless(t.TempDir(), cfg, "broken") {
+		t.Fatal("a bd city's rig with no store files: provably store-less = false, want true")
+	}
+	// A rig root or .beads that is not there (an unmounted path, a rig that
+	// never went through gc rig add) or that is a symlink may hide a store.
+	missing := &config.City{Rigs: []config.Rig{{Name: "gone", Path: filepath.Join(t.TempDir(), "gone")}, {Name: "bare", Path: t.TempDir()}, {Name: "linked", Path: t.TempDir()}}}
+	if err := os.Symlink(t.TempDir(), filepath.Join(missing.Rigs[2].Path, ".beads")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rig := range missing.Rigs {
+		if rigScopeProvablyStoreless(t.TempDir(), missing, rig.Name) {
+			t.Errorf("rig %s (%s): provably store-less = true, want false", rig.Name, rig.Path)
+		}
+	}
+	for name, provider := range map[string]string{"exec": "exec:/bin/true", "file": "file"} {
+		t.Setenv("GC_BEADS", provider)
+		if rigScopeProvablyStoreless(t.TempDir(), cfg, "broken") {
+			t.Errorf("%s provider: provably store-less = true, want false", name)
+		}
+	}
+	t.Setenv("GC_BEADS", "")
+	bound := t.TempDir()
+	writeHostedGuardFile(t, filepath.Join(bound, ".beads", "metadata.json"), `{"backend":"postgres","storage_endpoint":"opaque-remote","storage_database":"work","dolt_mode":"server"}`)
+	if rigScopeProvablyStoreless(bound, cfg, "broken") {
+		t.Error("a rig inheriting the city's storage binding: provably store-less = true, want false")
+	}
+}
+
+// Every consumer but the create decision still sees a failed rig leg as a
+// hard error (not a partial result), so none of them can read an unreadable
+// leg as an empty one.
+func TestCollectAllOpenSessionInfosStillReportsAStorelessRigLegAsAHardError(t *testing.T) {
+	cfg := storelessRigCity(t, "")
+	_, err := collectAllOpenSessionInfos("", cfg, beads.NewMemStore(), map[string]beads.Store{
+		"broken":  &toggleListFailStore{Store: beads.NewMemStore(), fail: true},
+		"healthy": beads.NewMemStore(),
+	}, nil)
+	if err == nil || beads.IsPartialResult(err) || !strings.Contains(err.Error(), `session census leg "rig:broken"`) {
+		t.Fatalf("collectOpenSessionInfos with a store-less rig leg = %v, want the hard joined leg error", err)
+	}
+}
+
+// The legacy planner's create gates: a census whose only gaps are store-less
+// rigs plans the city's and the healthy rig's fresh sessions, and holds the
+// broken rig's; any other gap holds every template.
+func TestFreshPoolPlanningHoldsOnlyTheStorelessRigsTemplates(t *testing.T) {
+	cfg := storelessRigCity(t, "")
+	for name, tc := range map[string]struct {
+		only bool
+		want map[int]bool // agent index -> plans
+	}{
+		"only store-less rig gaps": {only: true, want: map[int]bool{0: true, 1: false, 2: true}},
+		"another gap too":          {only: false, want: map[int]bool{0: false, 1: false, 2: false}},
+	} {
+		for idx, wantPlan := range tc.want {
+			bp := &agentBuildParams{
+				city:                             cfg,
+				agents:                           cfg.Agents,
+				beadStore:                        beads.NewMemStore(),
+				sessionBeads:                     newSessionBeadSnapshotFromInfos(nil),
+				sessionSnapshotCompletenessKnown: true,
+				sessionSnapshotComplete:          false,
+				sessionCensusStorelessRigs:       map[string]bool{"broken": true},
+				sessionCensusOnlyStorelessGaps:   tc.only,
+				poolSessionCreateBudget:          poolplan.NewCreateBudget(3),
+			}
+			agent := &cfg.Agents[idx]
+			_, _, plan, err := selectOrPlanPoolSessionBead(bp, agent, agent.QualifiedName(), nil, SessionRequest{Template: agent.QualifiedName(), Tier: "new"}, time.Now(), map[string]bool{}, map[int]bool{})
+			if gotPlan := plan != nil && err == nil; gotPlan != wantPlan {
+				t.Errorf("%s: %s planned = %v (plan %#v, err %v), want %v", name, agent.QualifiedName(), gotPlan, plan, err, wantPlan)
+			}
+			if !wantPlan && !errors.Is(err, errPoolSessionCreatePartial) {
+				t.Errorf("%s: %s err = %v, want errPoolSessionCreatePartial", name, agent.QualifiedName(), err)
+			}
+		}
+	}
+}
+
+func TestAgentBoundToAnyRig(t *testing.T) {
+	rigs := map[string]bool{"broken": true}
+	for _, tc := range []struct {
+		agent *config.Agent
+		want  bool
+	}{
+		{nil, true},
+		{&config.Agent{Name: "worker"}, false},
+		{&config.Agent{Name: "worker", Dir: "broken"}, true},
+		{&config.Agent{Name: "worker", Dir: "broken/sub"}, true},
+		{&config.Agent{Name: "worker", Dir: "broken-two"}, false},
+		{&config.Agent{Name: "worker", Dir: "healthy"}, false},
+	} {
+		if got := agentBoundToAnyRig(tc.agent, rigs); got != tc.want {
+			t.Errorf("agentBoundToAnyRig(%+v) = %v, want %v", tc.agent, got, tc.want)
+		}
+	}
+}
+
+// noDatabaseStore is a rig store with no database behind it: every read fails
+// the way bd answers for a scope that holds no store.
+type noDatabaseStore struct{ beads.Store }
+
+func (noDatabaseStore) Get(string) (beads.Bead, error) {
+	return beads.Bead{}, errors.New("bd show: exit status 1: Error: no beads database found")
+}
+
+func (noDatabaseStore) List(beads.ListQuery) ([]beads.Bead, error) {
+	return nil, errors.New("bd list: exit status 1: Error: no beads database found")
+}
+
+// The ownerless-runtime reaper stays fail-closed on a store-less rig: the
+// create decision's excusal is not the reaper's. A runtime whose owner row a
+// store-less rig's leg cannot answer for is not proven ownerless, so it is
+// never reaped; only every leg answering "not found" proves an owner missing.
+func TestOwnerlessLookupNeverExcusesAStorelessRig(t *testing.T) {
+	cfg := storelessRigCity(t, "")
+	if !rigScopeProvablyStoreless("", cfg, "broken") {
+		t.Fatal("fixture: the broken rig is not provably store-less")
+	}
+	sessions := beads.NewMemStore()
+	lookup := sessionOwnerLookup("", cfg, sessions, map[string]beads.Store{
+		"broken":  noDatabaseStore{Store: beads.NewMemStore()},
+		"healthy": beads.NewMemStore(),
+	}, nil)
+	if lookup.notFound("gc-owner") {
+		t.Fatal("ownerless lookup proved an owner missing while a store-less rig's leg could not be read; the reaper would kill a live runtime")
+	}
+	// The control: with the same rig answering "not found", the owner is
+	// provably missing, so the test above is sensitive to the failing leg.
+	control := sessionOwnerLookup("", cfg, sessions, map[string]beads.Store{
+		"broken":  beads.NewMemStore(),
+		"healthy": beads.NewMemStore(),
+	}, nil)
+	if !control.notFound("gc-owner") {
+		t.Fatal("control: every leg answering not found did not prove the owner missing")
+	}
+}
