@@ -880,9 +880,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bd rules compact` previews unless given `--force`; and `bd delete` needs
   full ids. v1.3.4 admits the `GT_ROOT` line `gc rig add` writes to a rig's
   `.beads/.env`, so bd no longer prints `beads: ignoring GT_ROOT from
-  .beads/.env` there, as v1.3.3 did. gc embeds a bd 1.3.4 command inventory
-  beside the 1.3.2 one; bd 1.3.3 has the same command tree as 1.3.4, so a
-  split city admits 1.3.2, 1.3.3 and 1.3.4.
+  .beads/.env` there, as v1.3.3 did. A split city's `gc bd` runs bd 1.4.0,
+  1.4.1, 1.4.2 or 1.5.0, or a later 1.4 or 1.5 release that keeps every
+  command and flag `gc bd` forwards unchanged.
 
 - **Dolt 2.6.0 or newer is now required.** `gc init` and `gc start` readiness,
   `gc doctor`'s `dolt-version` check and the dolt pack's `check-dolt` doctor
@@ -1150,10 +1150,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`[daemon] session_reconciler` is now a known key.** A city that still sets
   the gc-enterprise spelling `"off"`, `"auto"` or `"require"` boots on the
   legacy reconciler with a deprecation warning, including under strict mode;
-  remove the key. `"v2"` is reserved: a controller configured with it refuses
-  to start in this release, and `gc doctor` reports it as an error. An unknown
-  value also refuses controller start. Remove the key before rolling back to an
-  older gc, which rejects it under strict mode.
+  remove the key. `"v2"` runs the v2 reconciler or refuses to start over a
+  feature v2 lacks, and an unset key runs v2 where the city can run it (see
+  the default change above). An unknown value refuses controller start.
+  Remove the key before rolling back to an older gc, which rejects it under
+  strict mode.
 
 - **`[beads] native_transport = "off"` and `GC_BEADS_FORCE_FALLBACK=1` refuse
   a `[storage]` binding served by `beads-workspace`.** That provider opens the
@@ -3107,6 +3108,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and sessions of agents whose `args` are now normalized, restart once after
   the upgrade because their launch command changes (#7671).
 
+- **A queued nudge starved by a session that never goes quiet is delivered
+  after two minutes, except into a running Codex turn.** The legacy poller's
+  bypass for such a starved nudge could type it into a running Codex turn on
+  the default config, which aborts the turn. A provider that declares
+  `hold_mid_turn`, as Codex does, now waits for the turn to end, and the
+  nudge goes out once the session reads quiet; set
+  `[providers.codex.program_status] hold_mid_turn = false` for the two-minute
+  delivery there too (#10380).
+
 - **The OpenCode and MiMo Code plugins keep the stable prime at the head of
   the system prompt and drain queued nudges once per turn, per session.**
   `experimental.chat.system.transform` fires once per model generation, and
@@ -3436,17 +3446,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gc-session-docker` also drop `BEADS_HTTP_TOKEN` themselves. Sessions on the
   controller's host (tmux, subprocess, and exec runtimes that declare
   `"locality": "local"`, such as `gc-session-screen`) are unchanged.
-
-- **A `bd connect`ed city or rig gets gc's custom bead types at init.** A
-  fresh Beads Cloud project (or any `bd serve` project) has none of gc's
-  custom types, and the server validates types, so the first `gc sling` with
-  a formula failed creating its convoy (`answered 400 invalid_argument`) and
-  every list warned `invalid issue type "session"` until `gc doctor --fix`
-  ran. With the http backend registered, `gc init`, `gc start` and
-  `gc rig add` now register the types through bd in each such scope, under
-  that scope's own binding (an http rig under a Dolt city does not inherit
-  the city's Dolt env), and still never run `bd init` in a connected folder.
-  It is best-effort; a failure names `gc doctor --fix`, as before.
 
 - **A `bd connect`ed city or rig gets gc's custom bead types at init.** A
   fresh Beads Cloud project (or any `bd serve` project) has none of gc's
