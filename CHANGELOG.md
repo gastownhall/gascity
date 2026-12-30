@@ -1892,6 +1892,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **New agent sessions no longer wait on Claude Code 2.1.358's workspace-trust
+  dialog.** In a folder Claude had not trusted yet, gc did not recognize
+  2.1.358's trust dialog and sent no keys, so the session waited on it. gc now
+  confirms "Yes, I trust this folder" in that layout too; older Claude layouts
+  and Codex get the same keys as before.
+
+- **gc recognizes Claude Code's resume dialog with a lowercase footer.**
+  Claude Code 2.1.358 draws its key hints in lowercase ("enter to confirm").
+  gc matched the resume dialog's "Enter to confirm" footer case-sensitively,
+  so a resumed session could have waited on the dialog. The resume labels gc
+  looks for and the keys it sends are unchanged.
+
 - **`gc bd` reads the `--assignee`, `--set-metadata` and `--metadata` values
   bd's command parses wherever they are written.** bd's command parses flags
   written before the verb as well as after it, so `gc bd --assignee cairn/
