@@ -664,7 +664,8 @@ func TestBdDoctorWarnsAboutASubsetAdmission(t *testing.T) {
 // TestBdSubsetRefusalMessageBranches: a refusal names exact pinned versions
 // and, by branch, what to do: a later build of a pinned series gives the
 // reasons and the series' pin; a newer series, a version below the pin and
-// an unreadable version give #10378's remedies. Each fits one line, shows
+// an unreadable version give #10378's remedies, and only the first offers
+// the override command. Each fits one line, shows
 // at most three reasons, and keeps the key facts in 400 characters.
 func TestBdSubsetRefusalMessageBranches(t *testing.T) {
 	sixChanges := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
@@ -692,8 +693,14 @@ func TestBdSubsetRefusalMessageBranches(t *testing.T) {
 					t.Errorf("refusal lacks %q:\n%s", want, msg)
 				}
 			}
-			if strings.Contains(msg, "\n") || strings.Contains(strings.ToLower(msg), "override") {
+			if strings.Contains(msg, "\n") {
 				t.Errorf("refusal = %q", msg)
+			}
+			// Only the same-series, at-or-above-pin branch offers the
+			// override, with the binary's full digest.
+			offer := "`gc storage vouch-bd --override --sha256 " + v.SHA256 + "`"
+			if got := strings.Contains(strings.ToLower(msg), "override"); got != (tc.version == "1.5.3") || got && !strings.Contains(msg, offer) {
+				t.Errorf("refusal for %q offers an override: %v:\n%s", tc.version, got, msg)
 			}
 			shown := 0
 			for _, d := range v.Diffs {
@@ -755,17 +762,35 @@ func TestBdRefusalSaysWhatFailedWhenTheTreeMatched(t *testing.T) {
 	}
 }
 
-// TestBdOverrideVerdictIsNotAnAdmission: a cached override verdict is
-// served on its own path, but this gc admits no override (the admission
-// seam re-checks the override record), so gc bd refuses the binary.
-func TestBdOverrideVerdictIsNotAnAdmission(t *testing.T) {
+// TestBdOverrideVerdictAdmitsOnlyWithItsRecord: an override verdict is never
+// an admission by itself (bdAdmissionFromVerdict), and the override
+// admission needs the record for exactly its path and digest.
+func TestBdOverrideVerdictAdmitsOnlyWithItsRecord(t *testing.T) {
 	inv := rc2(t)
 	v := newBdNonExactVerdict(strings.Repeat("c", 64), bdMatchOverride, inv)
+	v.Subset = &bdSubsetRecord{Overridable: true}
 	if _, ok := bdAdmissionFromVerdict(v); ok {
-		t.Fatal("an override verdict admits")
+		t.Fatal("an override verdict admits by itself")
 	}
-	if _, ok := bdOverrideAdmission("/city", "/bin/bd", v); ok {
-		t.Fatal("the override admission admits")
+	city := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(bin, []byte("bd\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bdOverrideAdmission(city, bin, v); ok {
+		t.Fatal("the override admission admits with no record")
+	}
+	id, _ := statBdBinary(bin)
+	if err := writeBdOverride(city, bdOverride{BinaryPath: id.Path, SHA256: v.SHA256, SeriesInventory: inv.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bdOverrideAdmission(city, bin, v); !ok {
+		t.Fatal("the override admission refuses with its record")
+	}
+	notOverridable := v
+	notOverridable.Subset = &bdSubsetRecord{NoOverride: "build info: x"}
+	if _, ok := bdOverrideAdmission(city, bin, notOverridable); ok {
+		t.Fatal("a verdict an override may not admit is admitted")
 	}
 }
 
