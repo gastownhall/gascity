@@ -43,8 +43,8 @@ install method, install the latest
 [Beads release](https://github.com/gastownhall/beads/releases).
 
 A new city's `gc bd` runs only a bd whose command tree gc pins: bd 1.4.0,
-1.4.1, 1.4.2 or 1.5.0, or a later 1.4 or 1.5 release that keeps every command
-and flag `gc bd` forwards unchanged. The supported range starts at bd 1.4.0.
+1.4.1, 1.4.2, 1.5.0 or 1.5.1, or a later 1.4 or 1.5 release that keeps every
+command and flag `gc bd` forwards unchanged. The supported range starts at bd 1.4.0.
 Put the real `bd` binary on `PATH`, not a mise or asdf shim or a wrapper
 script. With any other bd in the supported range, or a bd gc cannot check,
 `gc init` creates the city single-store and prints how to split it after you
