@@ -7,7 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-30
+
+Gas City 1.6.1 is a patch release on 1.6.0. It fixes the root-password race
+that bd 1.5.1 fixes: a proxied-server workspace that bd opened under two HOMEs
+at once could lose its Dolt root password, after which every bd command on it
+failed. gc now links the beads 1.5.1 library and pins bd v1.5.1, and
+convergence gate, trigger and check scripts run with the supervisor's `HOME`,
+so the bd processes a city runs share one root binding key. Everything else is
+as in 1.6.0, and the store schema is unchanged.
+
 ### Upgrading Notes
+
+- **Upgrade gc and every bd that opens the city's stores together.** gc 1.6.0
+  builds in beads 1.5.0 and opens stores in process, so, like any bd from
+  1.4.1 through 1.5.0, it does not take bd 1.5.1's new lock and can still
+  replace the password while a bd 1.5.1 uses the store. Until every
+  participant runs gc 1.6.1 or bd 1.5.1, run them all under the same `HOME`,
+  or give them one root binding key as bd's
+  [1.5.1 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.1/CHANGELOG.md#upgrade-notes)
+  describe. Make sure the supervisor's `PATH` finds the new gc and bd first,
+  as the 1.6.0 notes describe. Coming from 1.6.0, no store migration is
+  needed.
+
+- **A workspace that is already locked out needs bd's manual recovery.** Every
+  bd command on it fails with "the server refuses root both with the password
+  stored in root_password and with an empty one". Run `gc stop`, then the
+  steps in bd's
+  [1.5.1 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.1/CHANGELOG.md#upgrade-notes):
+  `bd dolt stop`, move `.beads/dolt/.doltcfg/privileges.db` aside, then run
+  `bd dolt secure-root` and one bd command, both under the supervisor's
+  `HOME`. Start the city again only once gc and every bd that opens the store
+  are upgraded, or share one key.
 
 - **A bd 1.5 build you accepted with `gc storage vouch-bd --override` must
   now report bd 1.5.1 or later.** The pinned bd 1.5 build is now bd 1.5.1
@@ -19,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gc storage vouch-bd --override` for the new build. bd 1.5.0, 1.5.0-rc.3
   and 1.5.0-rc.2 are still admitted as exact matches of the pinned bd 1.5.1
   command tree. Overrides are new in 1.6.0.
+
+- **A gate, trigger or check script that used `$HOME` to find the city must
+  use `$GC_CITY_PATH`** (see Fixed). Scripts now see the files under the
+  supervisor's `HOME`, as agents and orders do, so a token command a gate runs
+  can read `~` too.
 
 ### Fixed
 
@@ -43,11 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.5.0 two re-binds at once could lose it: every `bd` call on that store then
   failed with "the server refuses root both with the password stored in
   root_password and with an empty one" until it was recovered by hand. The rest
-  of the script's environment is still an explicit whitelist, so no other
-  variable reaches it, but the script now sees the files under that `HOME`
-  (git, ssh and other tool configuration), as agents and orders already do. A
-  script that used `$HOME` to find the city should use `$GC_CITY_PATH`. Only a
-  supervisor with no `HOME` at all still gives scripts the city directory.
+  of the script's environment is still an explicit whitelist, but the script
+  now sees the files under that `HOME` (git, ssh and other tool
+  configuration), as agents and orders already do. A script that used `$HOME`
+  to find the city should use `$GC_CITY_PATH`. Only a supervisor with no
+  `HOME` at all still gives scripts the city directory.
 
 - **Convergence gate, trigger and check scripts inherit the supervisor's
   telemetry opt-outs and XDG directories.** A script now gets
@@ -55,8 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DOLT_DISABLE_EVENT_FLUSH`, `GC_DISABLE_USAGE_METRICS`, `XDG_CONFIG_HOME`
   and `XDG_STATE_HOME` when the process that runs it sets them, and so does the
   `gc doctor` gate probe. The `bd`, `dolt` and `gc` a script runs no longer
-  send usage metrics the supervisor opted out of, and its `bd` no longer
-  writes bd's metrics defaults into the supervisor's `~/.config/bd/config.yaml`
+  send usage metrics the supervisor opted out of, and its `bd` does not
+  write bd's metrics defaults into the supervisor's `~/.config/bd/config.yaml`
   when the supervisor opted out in its environment or in a bd user config under
   `XDG_CONFIG_HOME`.
 
