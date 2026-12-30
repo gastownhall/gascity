@@ -204,16 +204,18 @@ func TestTripwireMatchesWholeWords(t *testing.T) {
 // semantic-version precedence, and only when that pin is a supported one;
 // never an Enterprise build.
 func TestSubsetCandidateIsTheScopeGate(t *testing.T) {
-	supported := []*Inventory{InventoryByName("bd-1.5.0"), InventoryByName("bd-1.4.2"), InventoryByName("bd-1.4.0")}
+	supported := []*Inventory{InventoryByName("bd-1.5.1"), InventoryByName("bd-1.4.2"), InventoryByName("bd-1.4.0")}
 	for _, tc := range []struct {
 		version, want string
 		reason        SubsetGateReason
 	}{
-		{"1.5.0-rc.3", "bd-1.5.0", ""},
-		{"v1.5.0-rc.3", "bd-1.5.0", ""},
-		{"1.5.0-rc.10", "bd-1.5.0", ""},
-		{"1.5.0", "bd-1.5.0", ""},
-		{"1.5.7+build.3", "bd-1.5.0", ""},
+		{"1.5.1", "bd-1.5.1", ""},
+		{"v1.5.1", "bd-1.5.1", ""},
+		{"1.5.7+build.3", "bd-1.5.1", ""},
+		{"1.5.1-rc.1", "", SubsetGateBelowPin},
+		{"1.5.0", "", SubsetGateBelowPin},
+		{"1.5.0-rc.10", "", SubsetGateBelowPin},
+		{"1.5.0-rc.3", "", SubsetGateBelowPin},
 		{"1.5.0-rc.2", "", SubsetGateBelowPin},
 		{"1.5.0-rc.1", "", SubsetGateBelowPin},
 		{"1.5.0-beta", "", SubsetGateBelowPin},
@@ -270,8 +272,8 @@ func TestSubsetAdmitsWhatCannotReachAForwardedArgv(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			live := mutatedInventory(t, "bd-1.5.0", mutate)
-			if fs := subsetOf(InventoryByName("bd-1.5.0"), live); len(fs) != 0 {
+			live := mutatedInventory(t, "bd-1.5.1", mutate)
+			if fs := subsetOf(InventoryByName("bd-1.5.1"), live); len(fs) != 0 {
 				t.Fatalf("refused:\n%s", failureLines(fs))
 			}
 		})
@@ -360,8 +362,8 @@ func TestSubsetRefusesWhatReachesAForwardedArgv(t *testing.T) {
 		}, RuleTripwire, "doctor", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			live := mutatedInventory(t, "bd-1.5.0", tc.mutate)
-			fs := subsetOf(InventoryByName("bd-1.5.0"), live)
+			live := mutatedInventory(t, "bd-1.5.1", tc.mutate)
+			fs := subsetOf(InventoryByName("bd-1.5.1"), live)
 			if !hasRule(fs, tc.rule, tc.path, tc.flag) {
 				t.Fatalf("no %s failure at %q %s:\n%s", tc.rule, tc.path, tc.flag, failureLines(fs))
 			}
@@ -378,7 +380,7 @@ func TestSubsetRefusesWhatReachesAForwardedArgv(t *testing.T) {
 // command outside R refuses nothing, while one on a path in R fails that
 // block.
 func TestSubsetParsesOnlyRequiredBlocks(t *testing.T) {
-	pinned := InventoryByName("bd-1.5.0")
+	pinned := InventoryByName("bd-1.5.1")
 	live := HelpTree{}
 	for p, v := range pinned.HelpTree() {
 		live[p] = v
@@ -406,7 +408,7 @@ func TestSubsetParsesOnlyRequiredBlocks(t *testing.T) {
 // to judge; on R, on a forwarding parent's child, on a probe, a duplicate in
 // a required listing, and the root's runnable state are.
 func TestSubsetIdentityScope(t *testing.T) {
-	pinned := InventoryByName("bd-1.5.0")
+	pinned := InventoryByName("bd-1.5.1")
 	in := SubsetInput{Inv: pinned, Live: pinned.HelpTree(), Allowlisted: testAllowlist}
 	res := IdentityResult{Failures: []IdentityFailure{
 		{Kind: IdentityUsage, Path: "doctor", Detail: "outside"},
@@ -472,7 +474,7 @@ func TestEntriesAgreeRefusesANewDeprecation(t *testing.T) {
 // word, so a reader needs no Detail text to tell the root's runnable state
 // from the rest or to find the pinned path a duplicated word names.
 func TestSubsetIdentityFailuresCarryKindAndWord(t *testing.T) {
-	pinned := InventoryByName("bd-1.5.0")
+	pinned := InventoryByName("bd-1.5.1")
 	in := SubsetInput{Inv: pinned, Live: pinned.HelpTree(), Allowlisted: testAllowlist}
 	res := IdentityResult{Failures: []IdentityFailure{
 		{Kind: IdentityRoot, Path: "", Detail: "the root's usage is [\"bd [command]\"]"},
@@ -500,17 +502,17 @@ func TestSubsetIdentityFailuresCarryKindAndWord(t *testing.T) {
 // parent. A new child of a route node gc does not forward (dep) is still
 // allowed.
 func TestSubsetRefusesANewChildOfAForwardedCommand(t *testing.T) {
-	live := mutatedInventory(t, "bd-1.5.0", func(_ map[string]*InventoryCommand, inv *Inventory) {
+	live := mutatedInventory(t, "bd-1.5.1", func(_ map[string]*InventoryCommand, inv *Inventory) {
 		inv.Commands = append(inv.Commands, InventoryCommand{Path: "show zz", Runnable: true})
 	})
-	fs := subsetOf(InventoryByName("bd-1.5.0"), live)
+	fs := subsetOf(InventoryByName("bd-1.5.1"), live)
 	if !hasRule(fs, RuleParentWords, "show", "") {
 		t.Fatalf("no parent-words failure at show:\n%s", failureLines(fs))
 	}
-	live = mutatedInventory(t, "bd-1.5.0", func(_ map[string]*InventoryCommand, inv *Inventory) {
+	live = mutatedInventory(t, "bd-1.5.1", func(_ map[string]*InventoryCommand, inv *Inventory) {
 		inv.Commands = append(inv.Commands, InventoryCommand{Path: "dep zz", Runnable: true})
 	})
-	if fs := subsetOf(InventoryByName("bd-1.5.0"), live); len(fs) != 0 {
+	if fs := subsetOf(InventoryByName("bd-1.5.1"), live); len(fs) != 0 {
 		t.Fatalf("a new child of dep refused:\n%s", failureLines(fs))
 	}
 }
@@ -554,7 +556,7 @@ func TestSubsetFlagFailuresCarryChange(t *testing.T) {
 		}, RuleFlagReuse, "close", "--message", FlagChangeHead},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fs := subsetOf(InventoryByName("bd-1.5.0"), mutatedInventory(t, "bd-1.5.0", tc.mutate))
+			fs := subsetOf(InventoryByName("bd-1.5.1"), mutatedInventory(t, "bd-1.5.1", tc.mutate))
 			if !slices.ContainsFunc(fs, func(f SubsetFailure) bool {
 				return f.Rule == tc.rule && f.Path == tc.path && f.Flag == tc.flag && f.Change == tc.change
 			}) {
@@ -573,7 +575,7 @@ func TestSubsetFlagFailuresCarryChange(t *testing.T) {
 	if change, _ := flagChange(render(""), render("use --max"), InventoryFlag{Name: "limit", Type: "int", Default: "50"}, true); change != FlagChangeDeprecated {
 		t.Errorf("a new deprecation: change %q", change)
 	}
-	pinned := InventoryByName("bd-1.5.0")
+	pinned := InventoryByName("bd-1.5.1")
 	live := HelpTree{}
 	for p, v := range pinned.HelpTree() {
 		live[p] = v

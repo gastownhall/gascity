@@ -492,9 +492,9 @@ func pinTestBdInventory(t testing.TB) {
 // can wait on input (a credential helper's prompt, a token on stdin) that no
 // agent session answers.
 func TestGcBdSplitRefusesTheBd150Verbs(t *testing.T) {
-	inv := bdflags.InventoryByName("bd-1.5.0")
+	inv := bdflags.InventoryByName("bd-1.5.1")
 	if inv == nil {
-		t.Fatal("no bd-1.5.0 inventory is pinned")
+		t.Fatal("no bd-1.5.1 inventory is pinned")
 	}
 	for _, argv := range [][]string{
 		{"auth", "status"},

@@ -14,7 +14,7 @@ import (
 // gate read an alias or a leading global flag as the canonical verb, with or
 // without an inventory, and return nil for every other argv.
 func TestBdGuardArgvResolvesAliasesAndLeadingGlobalFlags(t *testing.T) {
-	for _, name := range []string{"bd-1.5.0", "bd-1.3.2", ""} {
+	for _, name := range []string{"bd-1.5.1", "bd-1.3.2", ""} {
 		var inv *bdflags.Inventory
 		if name != "" {
 			if inv = bdflags.InventoryByName(name); inv == nil {
@@ -79,14 +79,14 @@ func TestBdGuardReadsAliasesAndLeadingFlagsAsTheCanonicalVerb(t *testing.T) {
 	}
 }
 
-// bdInventoryWithRootBool returns a copy of the bd-1.5.0-rc.3 inventory whose
+// bdInventoryWithRootBool returns a copy of the bd-1.5.1 inventory whose
 // root declares one more persistent bool flag, --extra-bool, that gc's global
 // flag tables do not know.
 func bdInventoryWithRootBool(t *testing.T) *bdflags.Inventory {
 	t.Helper()
-	base := bdflags.InventoryByName("bd-1.5.0")
+	base := bdflags.InventoryByName("bd-1.5.1")
 	if base == nil {
-		t.Fatal("no bd-1.5.0 inventory is pinned")
+		t.Fatal("no bd-1.5.1 inventory is pinned")
 	}
 	data, err := json.Marshal(base)
 	if err != nil {
@@ -122,7 +122,7 @@ func TestBdGuardArgvPlacesTheVerbBehindARootBoolTheInventoryDeclares(t *testing.
 // -f=value argument takes no further argument, so the word after it is the
 // command.
 func TestBdGuardArgvLeavesAReadBehindInlineGlobalFlags(t *testing.T) {
-	for _, inv := range []*bdflags.Inventory{bdflags.InventoryByName("bd-1.5.0"), nil} {
+	for _, inv := range []*bdflags.Inventory{bdflags.InventoryByName("bd-1.5.1"), nil} {
 		for _, argv := range [][]string{
 			{"--actor=x", "show", "close"},
 			{"--json=true", "show", "update"},
@@ -139,7 +139,7 @@ func TestBdGuardArgvLeavesAReadBehindInlineGlobalFlags(t *testing.T) {
 }
 
 // TestBdGuardArgvReadsTheShapesBdRuns pins the shapes real bd (1.4.0, 1.4.2,
-// 1.5.0-rc.3) runs as a guarded command, with each pinned inventory and with
+// 1.5.1) runs as a guarded command, with each pinned inventory and with
 // none: command flags before the verb, done's reason positional, empty
 // arguments and all-bool shorthand clusters.
 func TestBdGuardArgvReadsTheShapesBdRuns(t *testing.T) {
@@ -200,7 +200,7 @@ func TestBdGuardArgvReadsTheShapesBdRuns(t *testing.T) {
 // the inventory's root value flag --extra-val takes "close" as its value and
 // bd runs show.
 func TestBdGuardArgvTakesTheInventorysVerdict(t *testing.T) {
-	base := bdflags.InventoryByName("bd-1.5.0")
+	base := bdflags.InventoryByName("bd-1.5.1")
 	data, err := json.Marshal(base)
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +346,7 @@ func TestBdGlobalFlagTablesMatchEveryPinnedRoot(t *testing.T) {
 // reads as the value of a command flag written before the verb stays that
 // flag's value, whatever it looks like (empty, or spelled as a root flag), so
 // the operand after the verb is still read. Real bd 1.4.0, 1.4.2 and
-// 1.5.0-rc.3 run each of these as a close of X.
+// 1.5.1 run each of these as a close of X.
 func TestBdGuardArgvKeepsAFlagsValueBeforeTheVerb(t *testing.T) {
 	for _, argv := range [][]string{
 		{"--reason", "", "close", "X"},
@@ -357,7 +357,7 @@ func TestBdGuardArgvKeepsAFlagsValueBeforeTheVerb(t *testing.T) {
 		{"--reason", "-qv", "close", "X"},
 		{"--title", "--json", "update", "X", "--status", "closed"},
 	} {
-		for _, inv := range []*bdflags.Inventory{bdflags.InventoryByName("bd-1.5.0"), nil} {
+		for _, inv := range []*bdflags.Inventory{bdflags.InventoryByName("bd-1.5.1"), nil} {
 			g := bdGuardArgsFor(argv, func() (*bdflags.Inventory, error) { return inv, nil })
 			if ids, ok, ambiguous := bdMutationWriteIDs(g); !ok || ambiguous || !slices.Equal(ids, []string{"X"}) {
 				t.Errorf("inventory %v: %q: the write guard reads (%q, ok=%v, ambiguous=%v) from %q, want X", inv != nil, argv, ids, ok, ambiguous, g)
