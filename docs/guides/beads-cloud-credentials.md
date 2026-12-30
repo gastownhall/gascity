@@ -209,13 +209,15 @@ before it writes anything:
 - **It is not the city's project.** Gas City keeps one store for the city and
   one for each rig, and two of them on one project would each read every bead
   in it.
-- **Its issue prefix is not the city project's.** Gas City routes a bead to its
-  store by the prefix of its ID. `bd connect` prints a project's issue prefix,
-  and `bd` cannot change it. Projects created before the Beads Cloud service
-  update all share the prefix `bdp`, so a rig cannot be added on them.
-  Projects created after it get their own prefix. A rig whose project mints
-  the city project's prefix is refused with `mints bead IDs with prefix
-  "<prefix>", the prefix the city's own project mints`.
+- **Its issue prefix differs from the city project's and every other rig's.**
+  Gas City routes a bead to its store by the prefix of its ID. `bd connect`
+  prints a project's prefix, and `bd` cannot change it. Projects created
+  before the Beads Cloud service update all share `bdp`, so at most one of a
+  city's projects can be such a project. Projects created after the update get
+  their own prefix. A rig whose project mints the city project's prefix is
+  refused with `mints bead IDs with prefix "<prefix>", the prefix the city's
+  own project mints`. One that mints another rig's prefix is refused because
+  that rig holds it.
 - **The city's key can read it.** The city and its rigs present the one
   `[host:port]` section of your credentials file, so its API key must reach
   both projects with the same scopes. On Beads Cloud, that means a project in

@@ -61,9 +61,11 @@ package main
 // close, re-created one layer up.
 //
 // The UNBOUND rig is left skipped, matching the API, and so is a bound rig whose
-// directory provably holds no store (rigScopeProvablyStoreless). Neither is a
-// leg the city failed to reach — it is a rig with no store at all, so no
-// claimable row is hiding behind it, and the acceptance criterion for this whole slice is CLI ==
+// directory provably holds no store (rigScopeProvablyStoreless). For that one,
+// the controller's GET /work/ready matches (it shares this frame), while the
+// beads API's GET /v0/beads/ready still reads it and names it in
+// partial_errors. Neither rig is a leg the city failed to reach — it is a rig
+// with no store at all, so no claimable row is hiding behind it, and the acceptance criterion for this whole slice is CLI ==
 // API. Promoting it to an error is a defensible product decision, but it is a
 // behavior change that has to land on BOTH surfaces at once.
 //

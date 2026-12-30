@@ -1921,9 +1921,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could not be read, and at boot the v2 controller waited on the same read. A
   rig whose directory holds no initialized store, such as one an earlier gc
   added to a Beads Cloud city, holds no session, so gc now leaves it out of
-  both checks. `gc ready`, the work query `gc hook` runs, leaves it out too, as
-  it already did a rig with no path; before, every seat's claim in the city
-  failed on it. Only that rig's own templates wait, and the controller logs the
+  both checks. The work queries leave it out too: `gc ready`, which the
+  generated work query `gc hook` runs, and the per-rig search a city seat's
+  custom `work_query` runs. Both already left out a rig with no path. Before,
+  every claim in the city failed on it, from a seat on the generated work query
+  or from a city seat on a custom one. Only that rig's own templates wait, and the controller logs the
   rig. Remove such a rig promptly: while it stays registered, the controller
   reads its session view as partial on every tick, so city-wide housekeeping
   (retiring unwanted sessions, rolling back stale pending creates, draining and
@@ -3443,12 +3445,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   city on a store that already has beads" in
   `docs/runbooks/split-storage-classes.md`.
 
-- **A rig needs a Beads Cloud project with its own issue prefix, different
-  from the city's.** `bd connect` prints the project's prefix. Projects
-  created before the Beads Cloud service update all share the prefix `bdp`, so
-  a rig cannot be added on them; projects created after it get their own
-  prefix. gc refuses a rig whose prefix matches the city's, because it routes
-  a bead to its store by the prefix of its ID.
+- **A rig needs a Beads Cloud project whose issue prefix differs from the city
+  project's and every other rig's.** `bd connect` prints a project's prefix.
+  Projects created before the Beads Cloud service update all share `bdp`, so
+  at most one of a city's projects can be such a project; projects created
+  after the update get their own prefix. gc refuses a rig whose prefix matches
+  the city project's or another rig's, because it routes a bead to its store by
+  the prefix of its ID.
 
 - **A rig whose store exists but cannot be read stops new pool sessions across
   the whole city.** Before gc creates a pool session, it checks the store of

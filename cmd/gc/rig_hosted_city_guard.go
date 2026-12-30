@@ -182,7 +182,7 @@ func rigAddHostedCityRefusal(cityPath string, cfg *config.City, rigPath string, 
 	// HQ prefix. A rig adopted under that same prefix would take the route for
 	// the city's own beads.
 	if samePrefix(rigPrefix, cityPrefix) {
-		return fmt.Errorf("the project %s is connected to mints bead IDs with prefix %q, the prefix the city's own project mints, and gc routes a bead to its store by that prefix, so it could not tell the rig's beads from the city's. A rig in a Beads Cloud city needs a project with a distinct issue prefix, and bd cannot change a hosted project's prefix: where the service gives every project the same prefix, no rig can be added until it gives each project its own. Nothing was written", rigPath, rigPrefix)
+		return fmt.Errorf("the project %s is connected to mints bead IDs with prefix %q, the prefix the city's own project mints, and gc routes a bead to its store by that prefix, so it could not tell the rig's beads from the city's. A rig in a Beads Cloud city needs a project with a distinct issue prefix, and bd cannot change a hosted project's prefix: connect the rig to a project whose prefix differs from the city project's and every other rig's. Nothing was written", rigPath, rigPrefix)
 	}
 	if !adopt {
 		return fmt.Errorf("%s is connected to the hosted project %s: run `gc rig add %s --adopt` to register it. Nothing was written", rigPath, rigTarget.displayURL(), quoted)
