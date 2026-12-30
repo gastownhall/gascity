@@ -37,6 +37,7 @@ go_library(
         "transcriptmeta_reconcile.go",
         "turn.go",
         "turn_watch.go",
+        "typed_input.go",
         "types.go",
         "user_prompt.go",
     ],
@@ -132,6 +133,7 @@ go_test(
         "turn_held_transcript_test.go",
         "turn_interrupt_test.go",
         "turn_watch_test.go",
+        "typed_input_test.go",
     ],
     data = glob(
         ["**"],

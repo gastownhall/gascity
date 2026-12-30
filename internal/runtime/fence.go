@@ -215,6 +215,10 @@ type FencedNudge struct {
 	Immediate   bool
 	DeliveryKey string
 	Receipt     *DeliveryReceipt
+	// Retype says the same content was typed before and was not recorded:
+	// the runtime sends it no key unless it sees its input box, and reports
+	// that refusal as ErrNudgeNotSent.
+	Retype bool
 }
 
 // FencedInputProvider is implemented by runtimes that can make input to a

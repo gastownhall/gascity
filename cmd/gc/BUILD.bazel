@@ -1771,6 +1771,7 @@ go_test(
         "conversation_lane_now_test.go",
         "conversation_lane_produce_test.go",
         "conversation_lane_protocol_test.go",
+        "conversation_lane_receipt_test.go",
         "conversation_lane_record_hold_test.go",
         "conversation_lane_respond_test.go",
         "conversation_lane_starved_boundary_test.go",

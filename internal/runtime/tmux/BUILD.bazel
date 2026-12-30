@@ -169,6 +169,7 @@ go_test(
         "reader_liveness_integration_test.go",
         "respond_fence_integration_test.go",
         "respond_refusal_test.go",
+        "retype_guard_test.go",
         "runtime_inventory_integration_test.go",
         "runtime_inventory_test.go",
         "seam_conformance_test.go",

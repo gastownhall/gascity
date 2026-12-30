@@ -74,6 +74,10 @@ func (f *laneFakeTurns) TurnCapabilities(context.Context) (worker.TurnCapabiliti
 	return f.caps, f.capsErr
 }
 
+func (f *laneFakeTurns) TypedInput(context.Context, time.Time, []string) (worker.InputScan, error) {
+	return worker.InputScan{}, worker.ErrNoReceiptSource
+}
+
 func (f *laneFakeTurns) WatchTurns(context.Context) (<-chan worker.TurnUpdate, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

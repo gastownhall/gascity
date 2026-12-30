@@ -32,6 +32,9 @@ type scriptedTurns struct {
 	// last delivery receipt's message stamp: a T3 turn the delivery started
 	// starts at it.
 	stamped func(delivered, readsSince int, stamp time.Time) (runtime.TurnHistory, error)
+	// onTook, when set, runs after each delivery the runtime took, with the
+	// text it typed.
+	onTook func(text string)
 }
 
 func (s *scriptedTurns) took(r runtime.DeliveryReceipt) {
@@ -52,14 +55,22 @@ func (s *scriptedTurns) NudgeFenced(ctx context.Context, name string, content []
 			*n.Receipt = r
 		}
 		s.took(r)
+		s.typed(content)
 	}
 	return err
+}
+
+func (s *scriptedTurns) typed(content []runtime.ContentBlock) {
+	if s.onTook != nil {
+		s.onTook(runtime.FlattenText(content))
+	}
 }
 
 func (s *scriptedTurns) NudgeKeyed(name string, content []runtime.ContentBlock, key string) (runtime.DeliveryReceipt, error) {
 	r, err := s.FullFake.NudgeKeyed(name, content, key)
 	if err == nil {
 		s.took(r)
+		s.typed(content)
 	}
 	return r, err
 }
