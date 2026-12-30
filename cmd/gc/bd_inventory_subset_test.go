@@ -257,8 +257,8 @@ func TestBdSubsetScopeGate(t *testing.T) {
 	}{
 		{"1.5.3", true, ""},
 		{"1.5.0", true, ""},
-		{"1.5.0-rc.10", true, ""},
-		{"1.5.0-rc.3", true, ""},
+		{"1.5.0-rc.10", false, bdflags.SubsetGateBelowPin},
+		{"1.5.0-rc.3", false, bdflags.SubsetGateBelowPin},
 		{"1.5.0-rc.2", false, bdflags.SubsetGateBelowPin},
 		{"1.5.0-rc.1", false, bdflags.SubsetGateBelowPin},
 		{"1.6.0", false, bdflags.SubsetGateNoSeries},
