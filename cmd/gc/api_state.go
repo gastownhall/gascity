@@ -3551,7 +3551,13 @@ func (cs *controllerState) rigProvisionDeps(editCfg *config.City, r config.Rig, 
 		},
 		StoreContract: cityUsesBdStoreContract,
 		DoltSkip:      gcDoltSkip,
-		OnStep:        depOnStep,
+		// The same shared bead store refusal as gc rig add: the rig this
+		// creates is worked as soon as the provision commits. The override
+		// is read from this process's environment, the supervisor's.
+		CheckSharedStore: func(rigName, rigPath string) ([]string, error) {
+			return checkSharedRigStore(cs.cityPath, cs.cityName, editCfg, rigName, rigPath, sharedStoreRigCreate, log.Writer(), "api: rig create")
+		},
+		OnStep: depOnStep,
 		PostProvision: func(pc rig.ProvisionContext) error {
 			cs.rigPostProvisionLocal(r.Name, pc)
 			return nil

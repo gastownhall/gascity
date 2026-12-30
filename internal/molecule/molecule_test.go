@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/formulatest"
+	"github.com/steveyegge/beads/issueops"
 )
 
 // TestBuildRecipeApplyPlanBugReportFlowV2 checks that the plan built
@@ -4599,5 +4601,870 @@ func TestInstantiateWithoutRootMetadataStampsNothing(t *testing.T) {
 	}
 	if got, ok := root.Metadata[testRootMetaKey]; ok {
 		t.Fatalf("root carries %s=%q without RootMetadata", testRootMetaKey, got)
+	}
+}
+
+// --- A graph apply the store's backend refuses as unsupported ---
+
+// cellBatchApplyRefusal is the error BdStore.ApplyGraphPlan returns in a
+// `bd connect` workspace whose server does not advertise issues.batchApply, as
+// a hosted server with no atomic multi-record write does not. bd refuses before it dials, so
+// nothing was written.
+func cellBatchApplyRefusal() error {
+	return fmt.Errorf("bd create --graph: %w: %w", beads.ErrGraphApplyUnsupported,
+		errors.New(`exit status 1: graph create: bd serve at https://hosted.example (bd_version 1.4.0-rc.4) does not advertise capability "issues.batchApply", which applyBatch requires`))
+}
+
+// cellStore is a store whose graph apply its backend refuses, the way a
+// hosted server without an atomic multi-record write refuses issues.batchApply, with injectable faults on the
+// one-at-a-time writes the fallback uses and on the deletes its rollback uses.
+type cellStore struct {
+	*beads.MemStore
+	applyCalls int
+
+	failCreateAt int // 1-based Create call that fails; 0 never
+	creates      int
+	failDepAdd   bool
+	failUpdate   bool  // fails every Update that sets an assignee
+	failDelete   bool  // every Delete fails with deleteErr, or an injected failure
+	deleteErr    error // the error a failing Delete returns
+	keepOnDelete bool  // a Delete reports ErrNotFound but leaves the bead
+	failClose    bool  // every CloseAll fails before closing anything
+	strictDeps   bool  // DepAdd refuses an edge the store already holds, as a strict backend does
+	// claimBeforeCreate claims (in_progress, assignee "rig/worker") the bead of
+	// the given 1-based Create call just before the next Create, as a worker
+	// that picked it up mid-instantiation would.
+	claimBeforeCreate int
+
+	createdIDs []string
+	deletes    []string
+}
+
+func (s *cellStore) ApplyGraphPlan(context.Context, *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) {
+	s.applyCalls++
+	return nil, cellBatchApplyRefusal()
+}
+
+func (s *cellStore) Create(b beads.Bead) (beads.Bead, error) {
+	s.creates++
+	if s.claimBeforeCreate > 0 && s.creates == s.claimBeforeCreate+1 {
+		status, assignee := "in_progress", "rig/worker"
+		if err := s.MemStore.Update(s.createdIDs[s.claimBeforeCreate-1], beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
+			return beads.Bead{}, err
+		}
+	}
+	if s.creates == s.failCreateAt {
+		return beads.Bead{}, errors.New("injected create failure")
+	}
+	created, err := s.MemStore.Create(b)
+	if err == nil {
+		s.createdIDs = append(s.createdIDs, created.ID)
+	}
+	return created, err
+}
+
+func (s *cellStore) DepAdd(issueID, dependsOnID, depType string) error {
+	if s.failDepAdd {
+		return errors.New("injected dep failure")
+	}
+	if s.strictDeps {
+		deps, err := s.DepList(issueID, "down")
+		if err != nil {
+			return err
+		}
+		for _, dep := range deps {
+			if dep.DependsOnID == dependsOnID && dep.Type == depType {
+				return fmt.Errorf("dependency %s -> %s (%s) already exists", issueID, dependsOnID, depType)
+			}
+		}
+	}
+	return s.MemStore.DepAdd(issueID, dependsOnID, depType)
+}
+
+func (s *cellStore) Update(id string, opts beads.UpdateOpts) error {
+	if s.failUpdate && opts.Assignee != nil {
+		return errors.New("injected update failure")
+	}
+	return s.MemStore.Update(id, opts)
+}
+
+func (s *cellStore) Delete(id string) error {
+	s.deletes = append(s.deletes, id)
+	switch {
+	case s.failDelete && s.deleteErr != nil:
+		return s.deleteErr
+	case s.failDelete:
+		return errors.New("injected delete failure")
+	case s.keepOnDelete:
+		return fmt.Errorf("deleting bead %q: %w", id, beads.ErrNotFound)
+	}
+	return s.MemStore.Delete(id)
+}
+
+func (s *cellStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if s.failClose {
+		return 0, errors.New("injected close failure")
+	}
+	return s.MemStore.CloseAll(ids, metadata)
+}
+
+// cellDeleteRefusal is a hosted gateway's refusal of every delete: it
+// withholds issues.delete, so the client refuses before it dials.
+func cellDeleteRefusal() error {
+	return &issueops.ErrUnsupported{Op: "deleteIssues", Backend: "http", Capability: "issues.delete"}
+}
+
+// batchDeletingCellStore is a cellStore that also deletes in batches, as
+// BdStore does with one `bd delete <ids> --force`.
+type batchDeletingCellStore struct {
+	*cellStore
+	batches        [][]string
+	failBatchCalls int   // the first N DeleteBatch calls fail before deleting anything
+	batchErr       error // the error a failing DeleteBatch returns
+	commitFirst    int   // a failing DeleteBatch first deletes this many ids and reports them committed
+}
+
+func (s *batchDeletingCellStore) DeleteBatch(ids []string) error {
+	s.batches = append(s.batches, slices.Clone(ids))
+	if len(s.batches) <= s.failBatchCalls {
+		err := s.batchErr
+		if err == nil {
+			err = errors.New("injected batch delete failure")
+		}
+		if s.commitFirst > 0 {
+			committed := ids[:s.commitFirst]
+			for _, id := range committed {
+				if delErr := s.MemStore.Delete(id); delErr != nil {
+					return delErr
+				}
+			}
+			return &beads.BatchDeleteError{Committed: slices.Clone(committed), Err: err}
+		}
+		return err
+	}
+	for _, id := range ids {
+		if err := s.MemStore.Delete(id); err != nil && !errors.Is(err, beads.ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+func enableGraphApplyForTest(t *testing.T) {
+	t.Helper()
+	prev := IsGraphApplyEnabled()
+	SetGraphApplyEnabled(true)
+	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+}
+
+// cellGraphWorkflowRecipe is a graph.v2 workflow with routed, assigned steps
+// and blocking edges, the shape of mol-do-work and the other default formulas.
+func cellGraphWorkflowRecipe() *formula.Recipe {
+	return &formula.Recipe{
+		Name: "wf",
+		Steps: []formula.RecipeStep{
+			{
+				ID: "wf", Title: "Workflow", Type: "task", IsRoot: true, Assignee: "controller",
+				Metadata: map[string]string{"gc.kind": "workflow", "gc.routed_to": "gascity/control-dispatcher"},
+			},
+			{
+				ID: "wf.body", Title: "Body", Type: "task", Assignee: "worker",
+				Metadata: map[string]string{"gc.kind": "scope", "gc.routed_to": "gascity/worker"},
+			},
+			{
+				ID: "wf.workflow-finalize", Title: "Finalize", Type: "task",
+				Metadata: map[string]string{
+					"gc.kind":                "workflow-finalize",
+					"gc.execution_routed_to": "gascity/control-dispatcher",
+				},
+			},
+		},
+		Deps: []formula.RecipeDep{
+			{StepID: "wf.body", DependsOnID: "wf", Type: "parent-child"},
+			{StepID: "wf.workflow-finalize", DependsOnID: "wf", Type: "parent-child"},
+			{StepID: "wf.workflow-finalize", DependsOnID: "wf.body", Type: "blocks"},
+			{StepID: "wf", DependsOnID: "wf.workflow-finalize", Type: "blocks"},
+		},
+	}
+}
+
+func allBeads(t *testing.T, store *beads.MemStore) []beads.Bead {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	return all
+}
+
+func TestInstantiateCreatesTheBeadsOneAtATimeWhenGraphApplyIsUnsupported(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &cellStore{MemStore: beads.NewMemStore()}
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if store.applyCalls != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1 (an unsupported graph apply is not retried)", store.applyCalls)
+	}
+	if !result.GraphWorkflow || result.Created != 3 || len(store.deletes) != 0 {
+		t.Fatalf("result = %+v deletes = %v, want a 3-bead graph workflow and no rollback", result, store.deletes)
+	}
+	root, err := store.Get(result.RootID)
+	if err != nil {
+		t.Fatalf("Get(root %s): %v", result.RootID, err)
+	}
+	if root.ID != result.IDMapping["wf"] {
+		t.Fatalf("RootID = %q, want the root step's bead %q", result.RootID, result.IDMapping["wf"])
+	}
+	body, err := store.Get(result.IDMapping["wf.body"])
+	if err != nil {
+		t.Fatalf("Get(body): %v", err)
+	}
+	finalizeID := result.IDMapping["wf.workflow-finalize"]
+	assertStoreDep(t, store, body.ID, root.ID, "parent-child")
+	assertStoreDep(t, store, finalizeID, body.ID, "blocks")
+	assertStoreDep(t, store, root.ID, finalizeID, "blocks")
+	// The fallback keeps the sequential path's fence: routing is restored only
+	// after the whole graph is wired.
+	for _, b := range []beads.Bead{root, body} {
+		if b.Metadata[InstantiatingMetadataKey] != "" || b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "" {
+			t.Fatalf("bead %s metadata = %#v, want activated and not failed", b.ID, b.Metadata)
+		}
+	}
+	if root.Assignee != "controller" || root.Type != "task" || body.Assignee != "worker" || body.Metadata["gc.routed_to"] != "gascity/worker" {
+		t.Fatalf("routing not restored: root=%+v body=%+v", root, body)
+	}
+}
+
+func TestInstantiateStillPrefersGraphApplyWhenTheStoreSupportsIt(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &graphApplySpyStore{MemStore: beads.NewMemStore()}
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if store.calls != 1 || result.RootID != "bd-1" {
+		t.Fatalf("graph apply calls = %d RootID = %q, want the graph apply's bd-1", store.calls, result.RootID)
+	}
+	if n := len(allBeads(t, store.MemStore)); n != 0 {
+		t.Fatalf("store holds %d one-at-a-time beads, want none beside the graph apply", n)
+	}
+}
+
+func TestInstantiateUnsupportedGraphApplyFallbackRollsBackAPartialMolecule(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		store     *cellStore
+		wantCause string
+	}{
+		{
+			name:      "create fails",
+			store:     &cellStore{MemStore: beads.NewMemStore(), failCreateAt: 3},
+			wantCause: `creating bead for step "wf.workflow-finalize": injected create failure`,
+		},
+		{
+			name:      "dep wiring fails",
+			store:     &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true},
+			wantCause: "injected dep failure",
+		},
+		{
+			name:      "activation fails",
+			store:     &cellStore{MemStore: beads.NewMemStore(), failUpdate: true},
+			wantCause: "injected update failure",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enableGraphApplyForTest(t)
+
+			_, err := Instantiate(context.Background(), beadstest.GraphMolecule(tc.store), cellGraphWorkflowRecipe(), Options{})
+			if err == nil {
+				t.Fatal("Instantiate error = nil, want the injected failure")
+			}
+			if !strings.Contains(err.Error(), tc.wantCause) {
+				t.Fatalf("error = %q, want the cause %q", err, tc.wantCause)
+			}
+			if strings.Contains(err.Error(), "failure stamp not confirmed") {
+				t.Fatalf("error = %q, want a clean rollback", err)
+			}
+			if left := allBeads(t, tc.store.MemStore); len(left) != 0 {
+				t.Fatalf("store holds %d beads after the failed instantiation, want the partial molecule rolled back: %+v", len(left), left)
+			}
+			if len(tc.store.deletes) == 0 {
+				t.Fatal("no bead was deleted, want the created beads rolled back")
+			}
+		})
+	}
+}
+
+func TestInstantiateUnsupportedGraphApplyRollbackDeletesNewestFirst(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true}
+
+	if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+		t.Fatal("Instantiate error = nil, want the injected dep failure")
+	}
+	// MemStore numbers its beads in creation order.
+	if want := []string{"gc-3", "gc-2", "gc-1"}; !slices.Equal(store.deletes, want) {
+		t.Fatalf("deletes = %v, want %v (children and dependents before the beads they point at)", store.deletes, want)
+	}
+}
+
+// assertRolledBackClosed checks that the three beads of cellGraphWorkflowRecipe
+// the rollback could not delete are closed as a failed workflow is.
+func assertRolledBackClosed(t *testing.T, store *beads.MemStore) {
+	t.Helper()
+	left := allBeads(t, store)
+	if len(left) != 3 {
+		t.Fatalf("store holds %d beads, want the 3 the rollback could not delete", len(left))
+	}
+	for _, b := range left {
+		if b.Status != "closed" || b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" ||
+			b.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped || b.Metadata[InstantiatingMetadataKey] != "" ||
+			b.Metadata["close_reason"] != rollbackCloseReason {
+			t.Errorf("bead %s status=%q metadata=%#v, want closed as a failed workflow", b.ID, b.Status, b.Metadata)
+		}
+	}
+}
+
+func TestInstantiateUnsupportedGraphApplyRollbackClosesWhatItCannotDelete(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true, failDelete: true}
+
+	_, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{})
+	if err == nil || !strings.Contains(err.Error(), "injected dep failure") || strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("error = %v, want the injected dep failure, and nothing left unconfirmed", err)
+	}
+	assertRolledBackClosed(t, store.MemStore)
+}
+
+// TestInstantiateUnsupportedGraphApplyRollbackClosesWhenTheServerServesNoDelete
+// pins the hosted case: a gateway that withholds issues.delete refuses every
+// delete before it dials, so the rollback tries none past the first refusal and
+// closes the beads instead.
+func TestInstantiateUnsupportedGraphApplyRollbackClosesWhenTheServerServesNoDelete(t *testing.T) {
+	t.Run("bead by bead", func(t *testing.T) {
+		enableGraphApplyForTest(t)
+		store := &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true, failDelete: true, deleteErr: cellDeleteRefusal()}
+
+		if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+			t.Fatal("Instantiate error = nil, want the injected dep failure")
+		}
+		if len(store.deletes) != 1 {
+			t.Fatalf("deletes = %v, want one refused delete and no more", store.deletes)
+		}
+		assertRolledBackClosed(t, store.MemStore)
+	})
+	t.Run("batch", func(t *testing.T) {
+		enableGraphApplyForTest(t)
+		store := &batchDeletingCellStore{cellStore: &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true}, failBatchCalls: 1, batchErr: cellDeleteRefusal()}
+
+		if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+			t.Fatal("Instantiate error = nil, want the injected dep failure")
+		}
+		if len(store.batches) != 1 || len(store.deletes) != 0 {
+			t.Fatalf("batches = %v deletes = %v, want one refused batch and no per-bead deletes", store.batches, store.deletes)
+		}
+		assertRolledBackClosed(t, store.MemStore)
+	})
+}
+
+func TestInstantiateUnsupportedGraphApplyRollbackMarksWhatItCannotCloseEither(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true, failDelete: true, failClose: true}
+
+	_, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{})
+	if err == nil || !strings.Contains(err.Error(), "injected dep failure") {
+		t.Fatalf("error = %v, want the injected dep failure", err)
+	}
+	left := allBeads(t, store.MemStore)
+	if len(left) != 3 {
+		t.Fatalf("store holds %d beads, want the 3 it could neither delete nor close", len(left))
+	}
+	// What the rollback can neither delete nor close keeps the one-at-a-time
+	// path's contract: stamped failed, fence cleared, routing still deferred.
+	for _, b := range left {
+		if b.Status != "open" || b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" || b.Metadata[InstantiatingMetadataKey] != "" {
+			t.Errorf("bead %s status=%q metadata=%#v, want open, molecule_failed and the fence cleared", b.ID, b.Status, b.Metadata)
+		}
+		if b.Type != "gate" || b.Assignee != "" {
+			t.Errorf("bead %s type=%q assignee=%q, want routing still deferred", b.ID, b.Type, b.Assignee)
+		}
+	}
+}
+
+// TestInstantiateUnsupportedGraphApplyRollbackLeavesAClaimedBead pins that a
+// bead a worker claimed after it was created is not this rollback's to remove:
+// it is marked failed and left in place.
+func TestInstantiateUnsupportedGraphApplyRollbackLeavesAClaimedBead(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore(), claimBeforeCreate: 1, failCreateAt: 3}
+	root := cellFragmentRoot(t, store)
+	store.creates, store.createdIDs = 0, nil
+	enableGraphApplyForTest(t)
+
+	_, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), FragmentOptions{RootID: root.ID})
+	if err == nil || !strings.Contains(err.Error(), "injected create failure") {
+		t.Fatalf("error = %v, want the injected create failure", err)
+	}
+	claimed, err := store.Get(store.createdIDs[0])
+	if err != nil {
+		t.Fatalf("the claimed bead was removed: %v", err)
+	}
+	if claimed.Status != "in_progress" || claimed.Assignee != "rig/worker" || claimed.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
+		t.Fatalf("claimed bead = %+v, want it left with its claim and marked failed", claimed)
+	}
+	if _, err := store.Get(store.createdIDs[1]); !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("Get(unclaimed) err = %v, want the unclaimed bead deleted", err)
+	}
+	if slices.Contains(store.deletes, store.createdIDs[0]) {
+		t.Fatalf("deletes = %v, want the claimed bead never deleted", store.deletes)
+	}
+}
+
+// TestInstantiateUnsupportedGraphApplyRollbackConfirmsAMissingBead pins that a
+// delete reporting "not found" counts only once a read agrees: a store can
+// report a failure that never reached the bead that way.
+func TestInstantiateUnsupportedGraphApplyRollbackConfirmsAMissingBead(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true, keepOnDelete: true}
+
+	if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+		t.Fatal("Instantiate error = nil, want the injected dep failure")
+	}
+	assertRolledBackClosed(t, store.MemStore)
+}
+
+func TestInstantiateUnsupportedGraphApplyRollbackHonorsAPartialBatchDelete(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &batchDeletingCellStore{cellStore: &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true}, failBatchCalls: 1, commitFirst: 1}
+
+	if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+		t.Fatal("Instantiate error = nil, want the injected dep failure")
+	}
+	if want := []string{"gc-2", "gc-1"}; !slices.Equal(store.deletes, want) {
+		t.Fatalf("per-bead deletes = %v, want %v: the batch committed gc-3", store.deletes, want)
+	}
+	if left := allBeads(t, store.MemStore); len(left) != 0 {
+		t.Fatalf("store holds %d beads, want the partial molecule rolled back", len(left))
+	}
+}
+
+func TestInstantiateFragmentUnsupportedGraphApplyRollbackMarksClosedBeadsPartial(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore(), failCreateAt: 3, failDelete: true, deleteErr: cellDeleteRefusal()}
+	root := cellFragmentRoot(t, store)
+	store.creates, store.createdIDs = 0, nil
+	enableGraphApplyForTest(t)
+
+	if _, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), FragmentOptions{RootID: root.ID}); err == nil {
+		t.Fatal("InstantiateFragment error = nil, want the injected create failure")
+	}
+	for _, id := range store.createdIDs {
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if b.Status != "closed" || b.Metadata[beadmeta.PartialFragmentMetadataKey] != "true" || b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
+			t.Fatalf("fragment bead %s status=%q metadata=%#v, want closed as a partial fragment fan-out resume skips", id, b.Status, b.Metadata)
+		}
+	}
+	if kept, err := store.Get(root.ID); err != nil || kept.Status != "open" {
+		t.Fatalf("workflow root = %+v (err %v), want it untouched", kept, err)
+	}
+}
+
+// TestInstantiateDoesNotFallBackWhenTheRetryIsRefused pins #5511's guard on the
+// retry branch: after a timed-out graph apply, a refusal of the retry proves
+// only that the retry wrote nothing, so it is returned rather than answered
+// with a one-at-a-time molecule that could duplicate a committed first attempt.
+func TestInstantiateDoesNotFallBackWhenTheRetryIsRefused(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &graphApplySpyStore{
+		MemStore: beads.NewMemStore(),
+		errs:     []error{fmt.Errorf("bd create --graph: timed out after 45s"), cellBatchApplyRefusal()},
+	}
+
+	_, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{})
+	if !beads.IsGraphApplyUnsupported(err) {
+		t.Fatalf("error = %v, want the retry's refusal returned", err)
+	}
+	if store.calls != 2 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 2", store.calls)
+	}
+	if n := len(allBeads(t, store.MemStore)); n != 0 {
+		t.Fatalf("store holds %d beads, want none created one at a time", n)
+	}
+}
+
+func TestInstantiateUnsupportedGraphApplyRollbackUsesABatchDelete(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &batchDeletingCellStore{cellStore: &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true}}
+
+	if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+		t.Fatal("Instantiate error = nil, want the injected dep failure")
+	}
+	if len(store.batches) != 1 || !slices.Equal(store.batches[0], []string{"gc-3", "gc-2", "gc-1"}) {
+		t.Fatalf("DeleteBatch calls = %v, want one batch of the created beads, newest first", store.batches)
+	}
+	if len(store.deletes) != 0 {
+		t.Fatalf("per-bead deletes = %v, want none after a batch delete that succeeded", store.deletes)
+	}
+	if left := allBeads(t, store.MemStore); len(left) != 0 {
+		t.Fatalf("store holds %d beads, want the partial molecule rolled back", len(left))
+	}
+}
+
+func TestInstantiateUnsupportedGraphApplyRollbackRetriesAFailedBatchDeleteOneAtATime(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := &batchDeletingCellStore{cellStore: &cellStore{MemStore: beads.NewMemStore(), failDepAdd: true}, failBatchCalls: 1}
+
+	if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+		t.Fatal("Instantiate error = nil, want the injected dep failure")
+	}
+	if want := []string{"gc-3", "gc-2", "gc-1"}; !slices.Equal(store.deletes, want) {
+		t.Fatalf("per-bead deletes = %v, want %v after the batch delete failed", store.deletes, want)
+	}
+	if left := allBeads(t, store.MemStore); len(left) != 0 {
+		t.Fatalf("store holds %d beads, want the partial molecule rolled back", len(left))
+	}
+}
+
+// TestInstantiateLegacyPathKeepsMarkingAPartialMoleculeFailed pins that the
+// rollback is the fallback's alone: a store with no graph apply at all keeps
+// the one-at-a-time path's existing contract.
+func TestInstantiateLegacyPathKeepsMarkingAPartialMoleculeFailed(t *testing.T) {
+	enableGraphApplyForTest(t)
+	base := beads.NewMemStore()
+	store := &errDepStore{Store: base}
+
+	if _, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), cellGraphWorkflowRecipe(), Options{}); err == nil {
+		t.Fatal("Instantiate error = nil, want the injected dep failure")
+	}
+	left := allBeads(t, base)
+	if len(left) != 3 {
+		t.Fatalf("store holds %d beads, want the 3 created beads kept and marked", len(left))
+	}
+	for _, b := range left {
+		if b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
+			t.Errorf("bead %s molecule_failed = %q, want true", b.ID, b.Metadata[beadmeta.MoleculeFailedMetadataKey])
+		}
+	}
+}
+
+func cellFragmentRoot(t *testing.T, store beads.Store) beads.Bead {
+	t.Helper()
+	root, err := store.Create(beads.Bead{
+		Title:    "Workflow root",
+		Type:     "task",
+		Priority: priorityPtr(1),
+		Metadata: map[string]string{"gc.kind": "workflow"},
+	})
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+	return root
+}
+
+func cellFragmentRecipe() *formula.FragmentRecipe {
+	return &formula.FragmentRecipe{
+		Steps: []formula.RecipeStep{
+			{ID: "frag.scope", Title: "Scope", Type: "task", Assignee: "worker"},
+			{ID: "frag.scope.child", Title: "Child", Type: "task", Assignee: "worker"},
+			{ID: "frag.scope.check", Title: "Check", Type: "task", Assignee: "worker"},
+		},
+		Deps: []formula.RecipeDep{
+			{StepID: "frag.scope.child", DependsOnID: "frag.scope", Type: "parent-child"},
+			{StepID: "frag.scope.check", DependsOnID: "frag.scope", Type: "parent-child"},
+			{StepID: "frag.scope.check", DependsOnID: "frag.scope.child", Type: "blocks"},
+		},
+	}
+}
+
+func TestInstantiateFragmentCreatesTheBeadsOneAtATimeWhenGraphApplyIsUnsupported(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore()}
+	root := cellFragmentRoot(t, store)
+	enableGraphApplyForTest(t)
+
+	result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), FragmentOptions{RootID: root.ID})
+	if err != nil {
+		t.Fatalf("InstantiateFragment: %v", err)
+	}
+	if store.applyCalls != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1", store.applyCalls)
+	}
+	if result.Created != 3 {
+		t.Fatalf("Created = %d, want 3", result.Created)
+	}
+	scopeID, childID, checkID := result.IDMapping["frag.scope"], result.IDMapping["frag.scope.child"], result.IDMapping["frag.scope.check"]
+	assertStoreDep(t, store, childID, scopeID, "parent-child")
+	assertStoreDep(t, store, checkID, childID, "blocks")
+	check, err := store.Get(checkID)
+	if err != nil {
+		t.Fatalf("Get(check): %v", err)
+	}
+	if check.Assignee != "worker" || check.Metadata[beadmeta.RootBeadIDMetadataKey] != root.ID {
+		t.Fatalf("check = %+v, want assigned and stamped with the workflow root", check)
+	}
+}
+
+func TestInstantiateFragmentUnsupportedGraphApplyFallbackRollsBackAPartialFragment(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore()}
+	root := cellFragmentRoot(t, store)
+	store.creates = 0
+	store.failCreateAt = 3
+	enableGraphApplyForTest(t)
+
+	_, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), FragmentOptions{RootID: root.ID})
+	if err == nil || !strings.Contains(err.Error(), `creating fragment bead for step "frag.scope.check": injected create failure`) {
+		t.Fatalf("error = %v, want the injected create failure", err)
+	}
+	left := allBeads(t, store.MemStore)
+	if len(left) != 1 || left[0].ID != root.ID {
+		t.Fatalf("store holds %+v, want only the workflow root: the fragment's beads rolled back", left)
+	}
+	kept, err := store.Get(root.ID)
+	if err != nil || kept.Status != "open" || kept.Metadata[beadmeta.MoleculeFailedMetadataKey] != "" {
+		t.Fatalf("workflow root = %+v (err %v), want it untouched by the fragment's rollback", kept, err)
+	}
+}
+
+// molDoWorkShapedRecipe is a graph.v2 workflow shaped like the compiled
+// mol-do-work: its steps reach the root only through the ownership edges the
+// graph apply's plan adds, not through parent-child deps.
+func molDoWorkShapedRecipe(singleStep bool) *formula.Recipe {
+	recipe := &formula.Recipe{
+		Name: "wf",
+		Steps: []formula.RecipeStep{
+			{ID: "wf", Title: "Workflow", Type: "task", IsRoot: true, Metadata: map[string]string{"gc.kind": "workflow"}},
+			{ID: "wf.do-work", Title: "Do the work", Type: "task", Assignee: "worker", Metadata: map[string]string{"gc.routed_to": "gascity/worker"}},
+			{ID: "wf.workflow-finalize", Title: "Finalize", Type: "task", Metadata: map[string]string{"gc.kind": "workflow-finalize"}},
+		},
+		Deps: []formula.RecipeDep{
+			{StepID: "wf.workflow-finalize", DependsOnID: "wf.do-work", Type: "blocks"},
+			{StepID: "wf", DependsOnID: "wf.workflow-finalize", Type: "tracks"},
+		},
+	}
+	if !singleStep {
+		recipe.Steps = slices.Insert(recipe.Steps, 2, formula.RecipeStep{ID: "wf.drain", Title: "Drain", Type: "task", Assignee: "worker"})
+		recipe.Deps = []formula.RecipeDep{
+			{StepID: "wf.drain", DependsOnID: "wf.do-work", Type: "blocks"},
+			{StepID: "wf.workflow-finalize", DependsOnID: "wf.drain", Type: "blocks"},
+			{StepID: "wf", DependsOnID: "wf.workflow-finalize", Type: "tracks"},
+		}
+	}
+	return recipe
+}
+
+func planEdgeSet(plan *beads.GraphApplyPlan, idMapping map[string]string) map[string]bool {
+	edges := make(map[string]bool, len(plan.Edges))
+	for _, edge := range plan.Edges {
+		to := edge.ToID
+		if edge.ToKey != "" {
+			to = idMapping[edge.ToKey]
+		}
+		depType := edge.Type
+		if depType == "" {
+			depType = "blocks"
+		}
+		edges[idMapping[edge.FromKey]+" "+depType+" "+to] = true
+	}
+	return edges
+}
+
+func storeEdgeSet(t *testing.T, store beads.Store, ids map[string]string) map[string]bool {
+	t.Helper()
+	edges := make(map[string]bool)
+	for _, id := range ids {
+		deps, err := store.DepList(id, "down")
+		if err != nil {
+			t.Fatalf("DepList(%s): %v", id, err)
+		}
+		for _, dep := range deps {
+			edges[dep.IssueID+" "+dep.Type+" "+dep.DependsOnID] = true
+		}
+	}
+	return edges
+}
+
+func assertSameEdges(t *testing.T, got, want map[string]bool) {
+	t.Helper()
+	for edge := range want {
+		if !got[edge] {
+			t.Errorf("missing edge %q that the graph apply's plan carries", edge)
+		}
+	}
+	for edge := range got {
+		if !want[edge] {
+			t.Errorf("extra edge %q that the graph apply's plan does not carry", edge)
+		}
+	}
+}
+
+// TestInstantiateUnsupportedGraphApplyFallbackWiresThePlansEdges pins that a
+// molecule created one bead at a time in place of a refused graph apply gets
+// exactly the edges the graph apply's plan carries, its ownership "tracks"
+// edges included, and the single-step finalizer exception (su-mla5h).
+func TestInstantiateUnsupportedGraphApplyFallbackWiresThePlansEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		singleStep bool
+		wantTracks int
+	}{
+		{name: "multi-step", singleStep: false, wantTracks: 4},
+		{name: "single-step", singleStep: true, wantTracks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enableGraphApplyForTest(t)
+			plan, _, _, err := buildRecipeApplyPlan(molDoWorkShapedRecipe(tc.singleStep), Options{})
+			if err != nil {
+				t.Fatalf("buildRecipeApplyPlan: %v", err)
+			}
+			store := &cellStore{MemStore: beads.NewMemStore()}
+			result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), molDoWorkShapedRecipe(tc.singleStep), Options{})
+			if err != nil {
+				t.Fatalf("Instantiate: %v", err)
+			}
+			got := storeEdgeSet(t, store, result.IDMapping)
+			assertSameEdges(t, got, planEdgeSet(plan, result.IDMapping))
+			tracks := 0
+			for edge := range got {
+				if strings.Contains(edge, " tracks ") {
+					tracks++
+				}
+			}
+			if tracks != tc.wantTracks {
+				t.Fatalf("tracks edges = %d, want %d: %v", tracks, tc.wantTracks, got)
+			}
+		})
+	}
+}
+
+func TestInstantiateFragmentUnsupportedGraphApplyFallbackWiresThePlansEdges(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore()}
+	root := cellFragmentRoot(t, store)
+	enableGraphApplyForTest(t)
+	recipe := func() *formula.FragmentRecipe {
+		return &formula.FragmentRecipe{
+			Steps: []formula.RecipeStep{
+				{ID: "frag.review", Title: "Review", Type: "task", Assignee: "worker"},
+				{ID: "frag.fix", Title: "Fix", Type: "task", Assignee: "worker"},
+			},
+			Deps: []formula.RecipeDep{{StepID: "frag.fix", DependsOnID: "frag.review", Type: "blocks"}},
+		}
+	}
+	plan, err := buildFragmentApplyPlan(beadstest.GraphMolecule(store), recipe(), FragmentOptions{RootID: root.ID})
+	if err != nil {
+		t.Fatalf("buildFragmentApplyPlan: %v", err)
+	}
+	result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), recipe(), FragmentOptions{RootID: root.ID})
+	if err != nil {
+		t.Fatalf("InstantiateFragment: %v", err)
+	}
+	got := storeEdgeSet(t, store, result.IDMapping)
+	assertSameEdges(t, got, planEdgeSet(plan, result.IDMapping))
+	if !got[result.IDMapping["frag.review"]+" tracks "+root.ID] || !got[result.IDMapping["frag.fix"]+" tracks "+root.ID] {
+		t.Fatalf("edges = %v, want both fragment steps to track the workflow root", got)
+	}
+}
+
+// TestInstantiateUnsupportedGraphApplyFallbackSkipsStepsAlreadyJoinedToTheRoot
+// pins the plan's existing-edge skip: a step a recipe dep already joins to the
+// root gets no ownership edge.
+func TestInstantiateUnsupportedGraphApplyFallbackSkipsStepsAlreadyJoinedToTheRoot(t *testing.T) {
+	enableGraphApplyForTest(t)
+	recipe := func() *formula.Recipe {
+		r := molDoWorkShapedRecipe(false)
+		r.Deps = append(r.Deps, formula.RecipeDep{StepID: "wf.drain", DependsOnID: "wf", Type: "parent-child"})
+		return r
+	}
+	plan, _, _, err := buildRecipeApplyPlan(recipe(), Options{})
+	if err != nil {
+		t.Fatalf("buildRecipeApplyPlan: %v", err)
+	}
+	store := &cellStore{MemStore: beads.NewMemStore()}
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe(), Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	got := storeEdgeSet(t, store, result.IDMapping)
+	assertSameEdges(t, got, planEdgeSet(plan, result.IDMapping))
+	if got[result.IDMapping["wf.drain"]+" tracks "+result.IDMapping["wf"]] {
+		t.Fatalf("edges = %v, want no ownership edge from a step its parent-child dep already joins to the root", got)
+	}
+}
+
+// TestInstantiateFragmentUnsupportedGraphApplyFallbackHonorsExternalRootDeps
+// pins the fragment plan's rules for external deps on the workflow root: one
+// the plan carries suppresses the ownership edge, and a parent-child one the
+// step's recipe parent overrides does not.
+func TestInstantiateFragmentUnsupportedGraphApplyFallbackHonorsExternalRootDeps(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore()}
+	root := cellFragmentRoot(t, store)
+	enableGraphApplyForTest(t)
+	opts := func() FragmentOptions {
+		return FragmentOptions{
+			RootID: root.ID,
+			ExternalDeps: []ExternalDep{
+				{StepID: "frag.scope", DependsOnID: root.ID, Type: "related"},
+				{StepID: "frag.scope.child", DependsOnID: root.ID, Type: "parent-child"},
+			},
+		}
+	}
+	plan, err := buildFragmentApplyPlan(beadstest.GraphMolecule(store), cellFragmentRecipe(), opts())
+	if err != nil {
+		t.Fatalf("buildFragmentApplyPlan: %v", err)
+	}
+	result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), opts())
+	if err != nil {
+		t.Fatalf("InstantiateFragment: %v", err)
+	}
+	got := storeEdgeSet(t, store, result.IDMapping)
+	assertSameEdges(t, got, planEdgeSet(plan, result.IDMapping))
+	if got[result.IDMapping["frag.scope"]+" tracks "+root.ID] {
+		t.Fatalf("edges = %v, want no ownership edge from a step whose external dep already joins it to the root", got)
+	}
+	if !got[result.IDMapping["frag.scope.child"]+" tracks "+root.ID] {
+		t.Fatalf("edges = %v, want an ownership edge from the step whose external parent-child dep its recipe parent overrides", got)
+	}
+}
+
+// TestInstantiateUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice pins the
+// dedupe in the ownership wiring: a recipe that names its own step→root
+// tracks dep has that edge wired once, by the recipe's deps, and the plan's
+// copy of it is not added again. A strict store refuses a duplicate edge,
+// which would roll back the whole molecule.
+func TestInstantiateUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice(t *testing.T) {
+	enableGraphApplyForTest(t)
+	recipe := molDoWorkShapedRecipe(false)
+	recipe.Deps = append(recipe.Deps, formula.RecipeDep{StepID: "wf.do-work", DependsOnID: "wf", Type: "tracks"})
+	store := &cellStore{MemStore: beads.NewMemStore(), strictDeps: true}
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), recipe, Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if !storeEdgeSet(t, store, result.IDMapping)[result.IDMapping["wf.do-work"]+" tracks "+result.IDMapping["wf"]] {
+		t.Fatal("the recipe's own step->root tracks edge is missing")
+	}
+}
+
+// TestInstantiateFragmentUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice
+// is the fragment twin: a caller's external tracks dep on the workflow root is
+// wired once, at creation, and the plan's copy of it is not added again.
+func TestInstantiateFragmentUnsupportedGraphApplyFallbackAddsNoOwnershipEdgeTwice(t *testing.T) {
+	store := &cellStore{MemStore: beads.NewMemStore(), strictDeps: true}
+	root := cellFragmentRoot(t, store)
+	enableGraphApplyForTest(t)
+
+	result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), cellFragmentRecipe(), FragmentOptions{
+		RootID:       root.ID,
+		ExternalDeps: []ExternalDep{{StepID: "frag.scope", DependsOnID: root.ID, Type: "tracks"}},
+	})
+	if err != nil {
+		t.Fatalf("InstantiateFragment: %v", err)
+	}
+	if !storeEdgeSet(t, store, result.IDMapping)[result.IDMapping["frag.scope"]+" tracks "+root.ID] {
+		t.Fatal("the caller's external tracks edge to the root is missing")
 	}
 }

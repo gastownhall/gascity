@@ -199,7 +199,7 @@ The checks that most often stop a real cutover, and what each wants from you:
 | `shared store` | Another registered city uses this city's work store. Under `--force=shared-store:<identity>` it still blocks on rows that name another city's scope, and on an attestation that finds no registered city on the store. | If this city is the only writer of what it migrates, attest the identity the block prints. Move rows that name another city's scope first: no attestation covers them. Register an unregistered co-tenant again (`gc register <path>`). |
 | `rig scopes` | A rig's graph rows have a shape the rig import cannot move without a cross-store edge (an open `tracks`/`parent-child` edge between a graph row and rig work, open work blocked by an open graph row), or a rig store cannot be read. | Do what the named fix says (close the workflow or convoy, finish the work, or remove the edge), or restore access to the rig. Rig history, closed or suspended, no longer blocks: each rig is a `[note]` with what its import would move. |
 | `served binding` | This city already served its infrastructure classes from a different binding. | Verify or recover that binding first. Removing the note is your attestation that you have. |
-| `edge payloads` | The work store cannot be asked what its dependency edges carry — `waits_for` gates store a payload there. | Rehearse on the running city: preflight opens the work store as it finds it, and a stopped managed or proxied city has no server to read. The migration itself starts the provider for its run (Step 4). A store that stays on the bd CLI lane is refused there by the reason it stayed: executable bd hooks (remove or disable them for the window, or wait for ga-qcpgy), schema skew (`bd migrate`), or `GC_BEADS_FORCE_FALLBACK=1` (unset it). The migration probes every edge it and its clear read, cross-store edges included, before writing anything. A generic exec store (one not backed by bd: not `gc-beads-bd`, not `gc-beads-k8s`) is not refused: its protocol carries no payload, so its edges are copied carrying none and the manifest records `#gc:source-payload-blind exec`. A `gc-beads-k8s` store with an edge to read is refused: bd holds payloads the exec protocol cannot report, and no native lane serves it yet, so keep that city unsplit. |
+| `edge payloads` | The work store cannot be asked what its dependency edges carry — `waits_for` gates store a payload there. | Rehearse on the running city: preflight opens the work store as it finds it, and a stopped managed or proxied city has no server to read. The migration itself starts the provider for its run (Step 4). A store that stays on the bd CLI lane is refused there by the reason it stayed: executable bd hooks (remove or disable them for the window, or wait for ga-qcpgy), schema skew (once every bd that shares the work store runs this build's beads series, bd's consent to migrate it: `bd migrate schema`, or the form bd asks for, such as `bd migrate schema --force` with the city stopped on a proxied-server store), or `GC_BEADS_FORCE_FALLBACK=1` (unset it). The migration probes every edge it and its clear read, cross-store edges included, before writing anything. A generic exec store (one not backed by bd: not `gc-beads-bd`, not `gc-beads-k8s`) is not refused: its protocol carries no payload, so its edges are copied carrying none and the manifest records `#gc:source-payload-blind exec`. A `gc-beads-k8s` store with an edge to read is refused: bd holds payloads the exec protocol cannot report, and no native lane serves it yet, so keep that city unsplit. |
 | `destination` | The binding already holds beads this migration did not write. | Find out whose they are before letting a copy overwrite them. |
 
 The `shared store` row judges the city as the migration will, with the city
@@ -751,21 +751,224 @@ How a command gets through:
   tag's. Instead gc walks the binary's `--help` for every visible command and
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
-  inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, and
+  inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
+  (bd 1.4.1 has the same tree), bd 1.5.0-rc.3 (pinned as bd-1.5.0), and
   the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
-  matches one is judged against that inventory; any other is refused, with a `gc_bd.refused` event and a
-  `gc doctor` error (check `bd-command-inventory`, which `gc start` also
-  warns about). The inventory is bd's own command tree, hidden flags
+  matches one is judged against that inventory. Any other is refused, with a
+  `gc_bd.refused` event and a `gc doctor` error (check
+  `bd-command-inventory`, which `gc start` also warns about), unless it is a
+  later build of a pinned series that the next rule admits. The inventory is bd's own command tree, hidden flags
   included, dumped from source by `internal/bdflags/inventorygen/generate.sh`
   with its provenance (commit, build tags, Go, cobra and pflag versions).
   Hidden commands and flags are not in `--help`, so for those gc relies on
   the pinned inventory of the build whose visible tree matched.
+- **A later build of a pinned series can be admitted against its pin.** A
+  bd whose tree is not identical to a pin, but that reports a version in a
+  series gc supports (1.5 and 1.4, the series of the builds its remedies
+  name) at or above that series' newest pin (for example 1.5.1, 1.5.0
+  after 1.5.0-rc.3 by semantic-version precedence, or 1.4.3 against
+  1.4.2), is judged against that pin by the pinned-subset rule. It is admitted when everything
+  `gc bd` forwards, and every word and flag bd's command lookup uses on the
+  way there, is unchanged:
+  - every forwarded command and every command on the way to one (the root
+    included) answers its own `--help` as below, and so does every pinned
+    alias on the way and every pinned child of a command whose subcommands
+    `gc bd` forwards (`comments`, `graph`, `human`, `mol wisp`, `state`);
+  - each of those commands keeps every pinned visible flag in the same block
+    (its own flags or the inherited global flags), with the same shorthand,
+    value name, no-value default and default (read by the flag's type, so
+    rewording a usage or re-padding a block changes nothing). A flag that is
+    removed, deprecated, or shadowed by a new local flag fails;
+  - a command `gc bd` forwards lists no subcommand its pin lacks, under any
+    listing section (gc forwards `gc bd show <word>` with `<word>` as an
+    argument of `show`, so a subcommand there must be a pinned one), and
+    the pinned subcommands of one list exactly their pinned aliases;
+  - on a command on the way to a forwarded one, no flag uses a name or
+    shorthand that a forwarded command below it uses, unless it is that same
+    pinned flag, unchanged (bd's lookup skips a flag's value only for a flag
+    it knows there that takes none, so gc requires those flags to be the
+    ones it resolved the argv with);
+  - a flag on a forwarded command is new only when neither its name nor its
+    shorthand belongs to any pinned flag of that command, hidden ones
+    included; a pinned hidden flag shown now must render as gc renders it;
+  - no new flag, command or alias anywhere has a store- or remote-shaped
+    name (words such as `remote`, `server`, `url`, `host`, `db`, `repo`,
+    `path`, `dir`, `profile`, `connect`, `login`, `token`, `store`, `proxy`,
+    `bdp`, matched as words of the name split at `-`, `_`, `.` and
+    camelCase, in the plural too, and for most of them at the start or end
+    of a longer word, as in `hostname` or `baseurl`);
+  - the binary is built with gc's own cobra (v1.10.2) and pflag (v1.0.10),
+    the released modules themselves: not replaced by another module, and
+    with their go.sum checksums (a vendored or modified copy is refused).
+  New commands elsewhere, new flags no forwarded argv can carry, and any
+  change to a command `gc bd` neither forwards nor routes through are
+  allowed: `gc bd` still resolves every argv against the pinned inventory,
+  so it refuses them as it refuses them on the pinned build. On such a
+  binary `gc bd <command> --help` is forwarded only for a command the walk
+  proved, and only with no word after the command (gc vouches only for the
+  pinned commands, and the build may list others), and bare `gc bd` only
+  when the root still runs as the pinned root's does. `gc doctor` reports every such binary as a warning, never OK,
+  with what differs from the pin (20 lines; `--verbose` shows more). A
+  binary whose Go build info carries the `enterprise` build tag, and any
+  bd 1.3.x, is admitted on an exact match only; a later 1.3.x is told to
+  upgrade. The rule cannot see hidden elements, invisible routing
+  settings or new semantics behind unchanged help, and some changes render
+  exactly like their pin:
+  - a default-true bool whose default becomes false while its usage is
+    reworded to end in "(default true)";
+  - a default change on an int, duration or string flag, in either
+    direction (zero to non-zero or non-zero to zero), where the usage
+    already ends in that same default text, since only the last default
+    suffix counts;
+  - a flag that stops or starts taking a value with its rendering kept
+    (any type can render without a value name through an empty backticked
+    value name);
+  - a flag whose name holds a space (a bool named `reason string` renders
+    as the string flag `--reason`);
+  - help text that copies cobra's own output where gc reads it, such as a
+    command whose real flags are hidden while its description prints their
+    pinned rendering (gc refuses such text in the places it can tell apart:
+    a section before Usage, an Examples section, a repeated section, a
+    command-group title it cannot read).
+  bd's 1.5.x release contract rules these out: flag names are lower-case
+  letters, digits and `-`; no section headers or flag-entry-shaped lines in
+  a command's Long or Example text; cobra's default help flag is never
+  hidden or redefined; and no visible allowlisted flag becomes hidden.
+- **An operator override admits one exact build the rule refuses.** For a
+  build in a supported pinned series, at or above that series' pin, that
+  the pinned-subset rule refused, the refusal prints the command to run
+  from a terminal:
+
+  ```
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] --dry-run
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] [--note <text>]
+  ```
+
+  - **Who can be overridden.** Only a Go build of bd's `cmd/bd`, not an
+    Enterprise build, with exactly gc's cobra (v1.10.2) and pflag (v1.0.10) as released modules,
+    reporting a version in a supported pinned OSS series at or above that
+    series' pin (bd 1.5.0-rc.3 or later, or 1.4.2 or later). There is no
+    override for a cobra or pflag difference, another series, a version
+    below the pin or one gc cannot read, an Enterprise build, or any bd
+    1.3.x. An exact or subset match needs none, and the command says so.
+    `--sha256` must be the full digest of the binary gc runs for that scope.
+  - **Who can write one.** Only a terminal: the command refuses when
+    `GC_AGENT`, `GC_SESSION_ID` or `GC_ALIAS` is set, or when stdin is not
+    a terminal. `--dry-run` writes no record and no event, so it runs anywhere.
+  - **What it records.** `.gc/bd-inventory-override.json` (never the vouch
+    file, which holds exact matches only, and in a shape no older gc reads
+    as a vouch) gets the binary's path and sha256, the version it reports,
+    the pinned build of its series, your note, the time, who wrote it (from
+    the environment, so advisory), and the reasons the rule refused it
+    (for display only). A `gc_bd.override_written` event records it.
+    `--dry-run` prints the quarantine the override would apply now and the
+    reasons, and writes no record and no event.
+  - **Admission.** `gc bd` admits the build only while a record names
+    exactly that path and digest, checked at every admission, and only on a
+    fresh verdict under this gc's trust policy from a walk that read every
+    pinned path (a binary a record names is always walked in full). argv
+    still resolves against the series' pinned build. An override verdict is
+    cached for its own path and never reused for the same bytes elsewhere.
+  - **The quarantine.** On top of the pinned allowlist, `gc bd` refuses what
+    the build changed, recomputed at every admission from the current
+    verdict (never read from the record), so a gc that forwards more
+    commands quarantines a changed command it has just started forwarding:
+    - a forwarded or routing command that no longer answers as itself, with
+      every command below it, and the whole parent when it is a child of a
+      command whose subcommands `gc bd` forwards; for a word listed twice,
+      the pinned command it names (and that whole parent);
+    - the whole forwarding parent when it lists a new subcommand or a child
+      gains or loses an alias;
+    - each pinned flag whose shorthand, value name, no-value default or
+      type changed, that was removed or newly deprecated, or whose name or
+      shorthand a new flag reuses, on that command; every pinned flag of a
+      flag block gc cannot read;
+    - the whole command when a pinned flag's default changed (or gc cannot
+      read it), since every argv that omits the flag gets the new default;
+      when that flag is persistent there or inherited, every command below
+      it too;
+    - each flag name a command on the way changed so bd's lookup reads it
+      differently, wherever an argv carries it.
+
+    A quarantined flag is refused in every spelling (`--name`,
+    `--name=value`, `-x`, inside a run such as `-fx`, `-xVALUE`, `-x=value`);
+    after `--` everything is a positional. A judged verb whose own check
+    reads something quarantined (`mol burn` reads `list --parent ... --json`
+    and `dep list --direction=up --json`; `mol wisp gc` reads its own
+    `--dry-run --json`) is refused. `--help` is forwarded only for a
+    command the walk proved that the quarantine leaves alone. The refusal is
+    one line, for example:
+    ``gc bd: `close -m` is quarantined for this bd build (flag changed from
+    the pinned 1.5.0-rc.3); run `gc doctor` for the list.``
+  - **Revoking it.** Remove the binary's entry from
+    `.gc/bd-inventory-override.json` (or the file). The next `gc bd` call
+    refuses the build. A bd with other bytes at that path has another
+    digest, so the override no longer applies, and the refusal says so.
+  - **Doctor.** `bd-command-inventory` reports every override as a warning,
+    never OK and never an error: when and by whom it was written, the note,
+    the current quarantine (20 lines; `--verbose` shows every one) and the
+    reasons. A record whose binary has since changed, or that no scope
+    runs, is a warning with the remedy.
+- **Every command must answer as itself.** gc credits a `--help` output to
+  a command only when it has cobra's shape for the pinned command: one
+  Usage section, every line of it starting `bd `, holding a use line naming
+  the command (`bd <path>`) when it is runnable and `bd <path> [command]`
+  when it has visible subcommands, and nothing else; no structural section
+  (Usage, Aliases, Flags, Global Flags, Available Commands, Additional
+  Commands) twice or before Usage (so text in a command's description is
+  never read as its flags or aliases); after Usage, no Examples section,
+  no "Additional help topics" before the flag blocks, and no line outside
+  cobra's sections other than cobra's footer naming the command's own path
+  (a command group's title gc cannot read as a header is refused, and the
+  commands under it are still read); every line of a command listing,
+  grouped or not, a command line (a help topic, which cobra lists by its
+  full path under "Additional help topics", counts as a child like any
+  other); and, when it lists aliases, one
+  `Aliases:` line that starts with that command's name. The help answering
+  an alias must also list that alias.
+  This covers every walked command, every child of a
+  command whose subcommands gc forwards, and every pinned alias of a command
+  on the way to one `gc bd` forwards. bd 1.5.0-rc.3 has eight such aliases
+  (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
+  `view`), each run once more as `bd <alias> --help`. No listing may name a
+  word twice. The root's usage must also show the pinned root's runnable
+  state (`bd [flags]`), since `gc bd` alone runs bd's root. A command whose
+  alias another command captured, or that stopped parsing its flags, fails
+  this even when every flag block still matches, and the binary is refused
+  (on a later build judged by the rule above, a command `gc bd` neither
+  forwards nor routes through may fail it without a refusal).
+- **A failed run means different things for a probe and for the walk.** A
+  probe (an alias, or a command the listing does not show) names a path the
+  binary may no longer have, so when bd runs it to completion and exits
+  non-zero (`unknown command "done" for "bd"`), that is bd's answer: the
+  check fails, the refusal says so in one line
+  (`identity: "done" did not answer --help (bd exited 1: unknown command
+  "done" for "bd")`), and it is cached like any refusal. A walked command
+  is one the binary's own listing shows, so a run of it that exits
+  non-zero is a failed walk. Either kind of run that does not complete
+  (killed at its timeout or by a signal, or unable to start) is a failed
+  walk: reported, remembered for a minute, never a cached refusal. cobra
+  answers `--help` before running any of bd's own code, so a completed
+  exit is the same on every run.
 - **The walk is isolated and must be conclusive.** gc runs each
   `bd <path> --help` in a scratch directory under `.gc/cache/tmp` that is
-  also bd's `HOME` and `TMPDIR`, with only `PATH` besides, so a caller's
+  also bd's `HOME` and `TMPDIR`, with a fixed `PATH`, a `BEADS_DIR` naming
+  an empty directory, and bd's metrics opt-outs (`BD_DISABLE_METRICS`,
+  `DO_NOT_TRACK`, `BD_DISABLE_EVENT_FLUSH`) and nothing else, so a caller's
   environment (`CLICOLOR_FORCE`, `BD_NAME`, `BEADS_DIR`, `TMPDIR`) cannot
-  change what it reads. The walk stops at the first level of the tree that
-  no inventory matches, and never runs a command no inventory knows. On a
+  change what it reads. The walk goes on, level by level, while some
+  inventory still matches the tree exactly, or the pin the binary's
+  reported version selects still passes every check the levels read so far
+  decide (so a new root command no longer ends it at the root). It only
+  ever runs `--help` for a path or alias that a pinned inventory has and
+  parses flags for, and `bd version` once when no inventory matches
+  exactly; a `bd version` that does not run to completion is a failed walk.
+  A build that stopped parsing flags for such a command runs that command
+  with `--help` as its argument. That fails closed: either the identity
+  check refuses the build or, when a walked command's run exits non-zero,
+  the walk fails and is retried after a minute. A `bd version` that
+  completes with output gc cannot read is an unreadable version, a refusal
+  like any other. On a
   city whose `.gc` is read-only the cache is read but not written. Each run
   is killed with its process group after 20 seconds, and the whole walk
   after two minutes; stale scratch dirs are removed on the next walk. The
@@ -775,9 +978,14 @@ How a command gets through:
 - **Only conclusive verdicts are cached.** gc keys a verdict by the binary's
   resolved path, device, inode, size, modification time and change time, and
   by the set of inventories this gc embeds, in `.gc/cache/bd-inventory.json`
-  (locked across processes, so a cold cache costs one walk). Any replacement
-  (`cp`, `cp -p`, `install -p`, `rsync -t`, `tar`, a rename into place) and
-  any gc upgrade that changes the inventories re-judges the binary. A walk
+  (locked across processes, so a cold cache costs one walk), and records the
+  trust policy it was judged under: a hash of the rule version, the commands
+  `gc bd` forwards and their routes, the reads gc's own judges run, and the
+  cobra and pflag versions gc parses with, and the tripwire's word list. A
+  refusal judged against a pin records that pin's policy, so an allowlist
+  change re-judges refusals too. Any replacement (`cp`, `cp -p`,
+  `install -p`, `rsync -t`, `tar`, a rename into place) and any gc upgrade
+  that changes the inventories or the policy re-judges the binary. A walk
   that fails, times out or reads a root with no commands is reported as an
   error and remembered for a minute; it is never cached as a refusal.
 - **The vouch is a convenience.** `gc storage vouch-bd` (with `--rig <rig>`
@@ -785,31 +993,43 @@ How a command gets through:
   or an existing vouch, and, only if its tree matches, records the binary's
   path, its bytes (sha256), the inventory and this gc's inventory set in
   `.gc/bd-inventory-vouch.json`. That binary is then admitted without a walk.
+  A later build admitted by the pinned-subset rule, or by an operator
+  override, is never vouched for (`gc bd` admits it from its cached
+  verdict, and an override from its own file).
   The first admission by a vouch in each gc process (from the vouch or from
   the cached verdict it produced) records a `gc_bd.vouch_used` event. A
   binary that matches nothing is refused and nothing is written. A gc whose
-  pinned inventories differ (an upgrade) ignores the vouch and walks the
-  binary again. The vouch never goes in `city.toml`, so every gc version
-  still loads the city, and you never edit a file to vouch.
-- **Neither the vouch nor the cache is a security boundary.** Anyone who can
-  write `.gc` can forge either. `gc doctor` therefore walks each distinct bd
+  pinned inventories or trust policy differ (an upgrade) ignores the vouch
+  and walks the binary again. The vouch only ever records an exact match.
+  The vouch never goes in `city.toml`, so every gc version still loads the
+  city, and you never edit a file to vouch.
+- **The vouch and the cache are conveniences.** Anyone who can write `.gc`
+  can edit either. `gc doctor` therefore walks each distinct bd
   binary for real once per run and reports a binary whose cached or vouched
   verdict the walk contradicts (the walk also corrects the cache). An
   unreadable vouch file is ignored with a doctor warning. `gc start`'s
   warm-up reports from the cache only: a binary gc has not judged yet is
   "pending", not a failure.
 - **gc resolves the command exactly as bd does,** with a mirror of that tree
-  under the same cobra and pflag versions. It refuses any argv where cobra's
+  under the same cobra and pflag versions. Like bd, it adds the help flag only
+  to the command the lookup found, so a leading `-h` or `--help` takes the
+  next word during the lookup, as it does in bd. It refuses any argv where cobra's
   command lookup and pflag's flag parse disagree about which arguments name
   the command. It also refuses any short-flag run that ends in a flag taking
   the next argument (`-qC x`); spell such a flag on its own.
 - **Only the commands and flags below are forwarded.** Anything else is
   refused, and nothing is written. The refusal names the command and the `gc`
-  alternative. `--help` on any command is allowed, because bd only prints
-  help.
+  alternative. `gc bd <command> --help` on an allowlisted command is
+  allowed, because bd prints that command's help and runs nothing; on a
+  later build admitted by the pinned-subset rule it is allowed only for a
+  command the walk proved ("help for a bd command gc has not vetted for
+  this build"), and only with no word after the command.
 
-Single-store cities are unaffected: there `gc bd` forwards everything
-unchanged.
+Single-store cities are unaffected, with one exception: there `gc bd`
+forwards everything unchanged, except that a later bd build admitted by
+the pinned-subset rule also gets the conservative `//NAME/ID` and
+store-flag refusals a bd no pin matches gets, since the rule proves its
+tree only for what a split city forwards.
 
 **Reads:** `show`, `list`, `ready`, `search`, `query`, `count`, `children`,
 `blocked`, `stale`, `status`, `statuses`, `types`, `where`, `info`, `context`,
@@ -818,7 +1038,8 @@ unchanged.
 `dep list`, `dep tree`, `dep cycles`, `mol current`, `mol show`,
 `mol progress`, `formula list`, `formula show`, `gate list`, `config get`,
 `config list`, `config show`, `backup status`, `dolt status`, `dolt show`.
-gc serves its own `release-if-current` itself.
+`help` takes command names only: any flag on it other than a bare `-h` or
+`--help` is refused. gc serves its own `release-if-current` itself.
 
 **Writes that change no field the class depends on:** `close`, `reopen`,
 `assign`, `priority`, `note`, `comment`, `comments add`,
@@ -975,7 +1196,8 @@ refused, `mol fart` and `protomolecule` included.
 | `dolt pull`, `vc`, `federation`, `sync`, `branch`, `conflicts`, `migrate`, `admin`, `init --db` | not available through `gc bd` on a split city: these maintain the store itself, and gc cannot judge what they write. Stop the city (`gc stop`) and have the store's operator carry out the maintenance under that operation's own runbook; then `gc start`, whose boot check refuses to serve if the work store holds an infrastructure row, and `gc doctor` |
 | `serve` | the gc API, which routes writes by class |
 | `create-form`, `edit` | `gc bd create` / `gc bd update` with flags |
-| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `create`/`gate create --repo`, `dolt push --remote`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `-R`/`--remote` (bd 1.5's named-service selector, and `dolt push --remote`), `create`/`gate create --repo`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| a qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete` (or their aliases) or of a `bdp` verb, which bd 1.5 sends to its named remote NAME (refused on every city, not only split ones), and any operand starting with `//` where an allowlisted command reads a bead id; the root `-R`/`--remote` is refused on every city too | the bead's own id, with `gc bd --rig <rig>` to pick a scope |
 
 There is no override flag for these. gc cannot verify a backup's age or a
 merged revision's contents against the split, so these commands stay refused.

@@ -90,6 +90,10 @@ type Provider struct {
 	// handbacks holds the first turn a separable launch handed back
 	// (startup_ladder.go).
 	handbacks startupHandbacks
+
+	// httpTokenWarned records that the provider has warned about a raw
+	// BEADS_HTTP_TOKEN it kept out of a start config (wire_env.go).
+	httpTokenWarned atomic.Bool
 }
 
 type startupWatchEvent struct {

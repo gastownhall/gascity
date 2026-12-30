@@ -103,10 +103,10 @@ func nativeListReadRequest() issueops.ListRequest {
 // THE EDGES ARE THE STORED ROWS, read by the same door DepList's DOWN leg uses.
 // The detail view lists the far-end ISSUES rather than the edge rows, so an
 // edge whose target is an "external:" reference or an id in another ledger —
-// a cross-ledger molecule parent, most often — has no entry there. This store
-// declares its rows complete (listIncludesCompleteDependencies), so a cache
-// installs a Get row's edge set as the bead's whole topology, and a thinner set
-// would erase those edges from every cached dependency walk. ParentID is
+// a cross-ledger molecule parent, most often — has no entry there. A Get row
+// vouches for its edge set (Bead.DependenciesComplete), so a cache installs it
+// as the bead's whole topology, and a thinner set would erase those edges from
+// every cached dependency walk. ParentID is
 // derived from the same set, so a parent this store cannot resolve still
 // round-trips. The two reads are two transactions: an edge written between them
 // is seen by the next read, and a bead deleted between them is ErrNotFound —
@@ -120,8 +120,13 @@ func nativeListReadRequest() issueops.ListRequest {
 // comments, and both are the expensive row lists the detail view exists to
 // avoid materializing.
 func (s *NativeDoltStore) Get(id string) (Bead, error) {
+	return s.get(s.withReadRetry, id)
+}
+
+// get is Get with the read's retry chain supplied (nativeReadRunner).
+func (s *NativeDoltStore) get(retry nativeReadRunner, id string) (Bead, error) {
 	var out Bead
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		reader, err := storage.IssueReader()
 		if err != nil {
 			return nativeStoreError(id, err)
@@ -150,10 +155,83 @@ func (s *NativeDoltStore) Get(id string) (Bead, error) {
 	return out, err
 }
 
+// RemoteLedgerScanDeadline bounds a full scan of a library-extension store —
+// a remote one, such as http — that its caller asks for by name
+// (ListFullScan): the storage-class containment census and the cache's
+// prime and reconcile. Such a read is one request per page of rows, so it
+// takes the page count times the store's latency: a few thousand beads
+// against a hosted store that answers a page in two seconds already approach
+// the 90s read budget with nothing wrong, and a store answering more slowly
+// than usual would fail every such read, whatever the ledger held, and throw
+// away everything the server had already read for it. The retry window stays
+// the read budget, so a store that keeps failing is given up on as fast as
+// before; only a read that keeps making progress may run this long. Ten
+// minutes is the containment lease's own cap on how stale a verdict may be
+// (cmd/gc's strandRecheckFreshCap): a census that took longer could not seed
+// a lease anyone accepts.
+const RemoteLedgerScanDeadline = 10 * time.Minute
+
+// IsFullScan reports whether query reads every row of the store its tier and
+// closed-ness admit: a scan with no filter (ParentIDs included) and no limit.
+// ListFullScan gives only such a query the full-scan deadline.
+func IsFullScan(query ListQuery) bool {
+	return query.AllowScan && !query.HasFilter() && len(query.ParentIDs) == 0 && query.Limit <= 0
+}
+
+// FullScanLister is a store that can run a full scan its caller names as
+// one (ListFullScan) under a longer read deadline than an ordinary List:
+// NativeDoltStore, for a library-extension store, and the wrappers that
+// forward it.
+type FullScanLister interface {
+	ListFullScan(query ListQuery) ([]Bead, error)
+}
+
+// ListFullScan runs query, a full scan (IsFullScan) its caller vouches for —
+// the storage-class containment census, the cache's prime and reconcile —
+// through the store's FullScanLister when it is one, and through List
+// otherwise. On a library-extension store the read runs to
+// RemoteLedgerScanDeadline rather than the read budget, which still bounds
+// its retries; every other read, and every other store, keeps its own.
+func ListFullScan(lister interface {
+	List(query ListQuery) ([]Bead, error)
+}, query ListQuery,
+) ([]Bead, error) {
+	if full, ok := lister.(FullScanLister); ok {
+		return full.ListFullScan(query)
+	}
+	return lister.List(query)
+}
+
+var _ FullScanLister = (*NativeDoltStore)(nil)
+
+// ListFullScan is List for a full scan its caller names as one: on a
+// library-extension store a query that IsFullScan runs to
+// RemoteLedgerScanDeadline, with the read budget still bounding its retries,
+// and in the default order is bounded so the http client sends it as one
+// request (native_list_remote_one_read.go). Any other query, or any other
+// store, reads exactly as List does.
+func (s *NativeDoltStore) ListFullScan(query ListQuery) ([]Bead, error) {
+	if !s.libraryExtension || !IsFullScan(query) {
+		return s.List(query)
+	}
+	budget := s.readRetryBudget()
+	return s.list(query, true, func(fn func(context.Context, beadslib.Storage) error) error {
+		return s.withReadRetryWindow(context.Background(), max(RemoteLedgerScanDeadline, budget), budget, fn)
+	})
+}
+
 // List returns beads matching the query, through the reader role's listing.
 // It sends NativeListPlan's requests over the store's own pushable type set;
-// see NativeListPlan for what a fanned-out plan reads.
+// see NativeListPlan for what a fanned-out plan reads. On a library-extension
+// store the raw-open listing is bounded so the http client sends it as one
+// request (native_list_remote_one_read.go).
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
+	return s.list(query, false, s.withReadRetry)
+}
+
+// list is List with the read's retry chain supplied: withReadRetry for List,
+// the full-scan deadline for ListFullScan, which also says so (fullScan).
+func (s *NativeDoltStore) list(query ListQuery, fullScan bool, retry func(func(context.Context, beadslib.Storage) error) error) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
@@ -162,13 +240,13 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 	if s.typePushdownOff.Load() {
 		pushable = nil
 	}
-	plan := nativeListPlan(query, pushable)
+	plan, oneRead := s.listPlan(query, pushable, fullScan)
 	s.noteUnkeyedPlan(query, plan)
 	var (
 		out   []Bead
 		tally nativeListTally
 	)
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		tally = nativeListTally{}
 		reader, err := storage.IssueReader()
 		if err != nil {
@@ -176,11 +254,13 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 		}
 		var beads []Bead
 		seen := make(map[string]bool)
+		outside := 0
+		var pushed []map[string]string
 		for _, req := range plan {
 			if req.IssueType != "" && s.typePushdownOff.Load() {
 				req.IssueType = ""
 			}
-			page, err := s.listPlanRequest(ctx, reader, req, &tally)
+			page, err := s.listPlanRequestWhole(ctx, reader, req, oneRead, &tally)
 			if err != nil {
 				return err
 			}
@@ -199,6 +279,13 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 					}
 					seen[bead.ID] = true
 				}
+				if len(req.MetadataFields) > 0 && !matchesMetadata(bead, req.MetadataFields) {
+					// ApplyListQuery below drops the row; counted here only
+					// because the request pushed the filter it fails, and
+					// after the fan-out de-dupe so a row counts once.
+					outside++
+					pushed = append(pushed, req.MetadataFields)
+				}
 				beads = append(beads, bead)
 			}
 		}
@@ -210,6 +297,7 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 			sortBeadsNativeListDefaultOrder(beads)
 		}
 		out = ApplyListQuery(beads, query)
+		s.noteServerFilterDrops(outside, metadataKeys(pushed...), false)
 		return nil
 	})
 	s.listCounters.commit(tally)
@@ -221,11 +309,22 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 
 // listPlanRequest sends one plan request. A pushed type the backend refuses is
 // sent again without it; type pushdown latches off only when that retry is
-// answered. A retry that fails too returns both errors joined: errors.Is still
-// finds the refusal, and withReadRetry classifies the retry's own failure, so
-// a connection lost on the retry reconnects. Both sends are counted.
+// answered. A type retry that fails too returns both errors joined: errors.Is
+// still finds the refusal, and withReadRetry classifies the retry's own
+// failure, so a connection lost on the retry reconnects. The cache scan's
+// exclusion, refused, is sent again without it too, and latches off at once:
+// the refusal is the client's own, made before anything was sent, so the
+// resend's own error is the call's. Every send is counted, and only a send:
+// the refused exclusion never reached the backend.
 func (s *NativeDoltStore) listPlanRequest(ctx context.Context, reader issueops.Reader, req issueops.ListRequest, tally *nativeListTally) (issueops.IssuePage, error) {
 	page, err := reader.List(ctx, req)
+	if err != nil && len(req.ExcludeStatus) > 0 && nativeListFiltersRefused(err) {
+		// The cache scan's exclusion, refused before anything was sent
+		// (native_list_remote_active_scan.go): the scan as it was before it.
+		s.disableClosedExclusion(err)
+		req.ExcludeStatus = nil
+		page, err = reader.List(ctx, req)
+	}
 	tally.noteRequest(req, len(page.Items))
 	if err == nil || req.IssueType == "" || !nativeListTypeRefused(err) {
 		return page, err
@@ -288,9 +387,14 @@ func sortBeadsNativeListDefaultOrder(items []Bead) {
 // which admits the children of a future-deferred parent — rows carrying no
 // defer_until of their own, that no Go-side filter here can identify.
 func (s *NativeDoltStore) Ready(queries ...ReadyQuery) ([]Bead, error) {
+	return s.ready(s.withReadRetry, queries...)
+}
+
+// ready is Ready with the read's retry chain supplied (nativeReadRunner).
+func (s *NativeDoltStore) ready(retry nativeReadRunner, queries ...ReadyQuery) ([]Bead, error) {
 	q := readyQueryFromArgs(queries)
 	var out []Bead
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		beads, _, err := s.readyPage(ctx, storage, q, nativeReadyRequestFromReadyQuery(q))
 		if err != nil {
 			return err
@@ -310,6 +414,9 @@ func (s *NativeDoltStore) Ready(queries ...ReadyQuery) ([]Bead, error) {
 // readyPage reads one ready page with req and applies everything gc layers over
 // the role's own readiness: the tier and excluded-bead filter, and the
 // work-outcome veto. hasMore is the role's verdict that req's limit cut the page.
+// Each row it returns carries the edges the veto read for it, every type, and
+// vouches for them (withReadEdges): on a served store, whose ready rows carry
+// none, those edges are the only ones a row of this read has.
 //
 // Work-outcome filtering must see the whole candidate page before any limit of
 // the caller's is applied: a candidate near the front can be vetoed, and
@@ -328,10 +435,18 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 	now := time.Now().UTC()
 	var beads []Bead
 	seen := make(map[string]bool, len(page.Items))
+	outside := 0
 	for _, row := range page.Items {
 		bead, err := beadFromNativeIssueRow(row)
 		if err != nil {
 			return nil, false, err
+		}
+		// The predicates req pushed are re-applied before anything counts the
+		// row, so ReadyOrdered's limit is filled with rows that satisfy them
+		// and grows its page past the rows a filter-ignoring server returned.
+		if !readyPushedPredicatesMatch(bead, req.Unassigned, req.MetadataFields) {
+			outside++
+			continue
 		}
 		if !IsReadyCandidateForTier(bead, now, q.TierMode) || seen[bead.ID] {
 			continue
@@ -339,6 +454,7 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 		seen[bead.ID] = true
 		beads = append(beads, bead)
 	}
+	s.noteServerFilterDrops(outside, req.MetadataFields, req.Unassigned)
 	beads, err = s.filterReadyByWorkOutcome(ctx, storage, beads)
 	if err != nil {
 		return nil, false, err
@@ -356,20 +472,26 @@ func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storag
 // again four times as large, from the start, so the answer is one consistent
 // read rather than pages stitched across concurrent writes.
 func (s *NativeDoltStore) ReadyOrdered(query ReadyQuery, order ReadyOrder) ([]Bead, bool, error) {
+	return s.readyOrdered(s.withReadRetry, query, order)
+}
+
+// readyOrdered is ReadyOrdered with the read's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) readyOrdered(retry nativeReadRunner, query ReadyQuery, order ReadyOrder) ([]Bead, bool, error) {
 	limit := query.Limit
 	if limit <= 0 {
 		query.Limit = 0
-		rows, err := s.Ready(query)
+		rows, err := s.ready(retry, query)
 		return rows, false, err
 	}
 	sort, ok := nativeReadySortFor(order)
 	if !ok {
 		query.Limit = 0
-		rows, err := s.Ready(query)
+		rows, err := s.ready(retry, query)
 		return rows, false, err
 	}
 	var out []Bead
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		for page := limit; ; page *= 4 {
 			req := nativeReadyRequestFromReadyQuery(query)
 			req.Sort = sort
@@ -480,7 +602,8 @@ const nativeReadyEdgeFanoutLimit = 8
 // the read-retry budget every controller tick (#6491), so only the backend that
 // actually requires the fan-out pays for it. A target the read does not return
 // — an external reference, another ledger's row — is no evidence of blocking,
-// on either leg.
+// on either leg, and a ':'-holding target bd files as external to its
+// dependent (BlockingTargetIsExternalLiteral) is not read at all.
 //
 // The result does not depend on edge or fetch order: every fetched target's
 // metadata is parsed exactly once up front, and a malformed one is reported
@@ -516,11 +639,29 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 			edges[anchor.ID] = anchor.Edges
 		}
 	}
+	// The read names no type, so each answered anchor's edges are its whole
+	// stored set, and every candidate leaves this filter carrying them
+	// (withReadEdges). A caller that judges the rows' edges again, such as the
+	// cross-store gate, then reads none of them a second time.
+	candidates = withReadEdges(candidates, edges)
+	// A ':'-holding target whose bd prefix is not its dependent's
+	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
+	// such as "discovered-from:<id>" stored as a blocks target) is one bd
+	// files as external and never blocks on, so the role's verdict never
+	// judged it closed and the veto has nothing to extend. It is not looked
+	// up, and vetoes nothing, as BdStore.filterReadyByWorkOutcome treats it:
+	// on the http leg its Get is a request of its own, and a store that
+	// refuses the id rather than answering not-found would fail the whole
+	// filter, and with it every Ready, on each read. A same-prefix target is
+	// looked up whatever it holds.
+	vetoable := func(dependentID string, dep *beadslib.Dependency) bool {
+		return dep != nil && IsReadyBlockingDependencyType(string(dep.Type)) && !BlockingTargetIsExternalLiteral(dependentID, dep.DependsOnID)
+	}
 	var blockerIDs []string
 	seen := make(map[string]bool)
 	for _, id := range ids {
 		for _, dep := range edges[id] {
-			if dep == nil || !IsReadyBlockingDependencyType(string(dep.Type)) || seen[dep.DependsOnID] {
+			if !vetoable(id, dep) || seen[dep.DependsOnID] {
 				continue
 			}
 			seen[dep.DependsOnID] = true
@@ -556,7 +697,7 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 		blocked := false
 		badBlocker := ""
 		for _, dep := range edges[c.ID] {
-			if dep == nil || !IsReadyBlockingDependencyType(string(dep.Type)) {
+			if !vetoable(c.ID, dep) {
 				continue
 			}
 			if _, bad := malformed[dep.DependsOnID]; bad && (badBlocker == "" || dep.DependsOnID < badBlocker) {
@@ -574,6 +715,30 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 		}
 	}
 	return result, nil
+}
+
+// withReadEdges returns a copy of candidates in which every row whose anchor
+// edges holds carries those edges as Dependencies and vouches for them
+// (Bead.DependenciesComplete). edges holds only anchors the read answered, and
+// a request that names no type answers each with its whole stored set. A row
+// whose own edges are already that set keeps its slice and its order. A row the
+// read reported missing was removed between the ready read and the edge read,
+// and keeps what it carried, unvouched.
+func withReadEdges(candidates []Bead, edges map[string][]*beadslib.Dependency) []Bead {
+	out := make([]Bead, len(candidates))
+	copy(out, candidates)
+	for i := range out {
+		read, ok := edges[out[i].ID]
+		if !ok {
+			continue
+		}
+		deps := anchorDeps(out[i].ID, issueops.AnchorEdges{ID: out[i].ID, Edges: read})
+		if !depSetEqual(out[i].Dependencies, deps) {
+			out[i].Dependencies = deps
+		}
+		out[i].DependenciesComplete = true
+	}
+	return out
 }
 
 // filterReadyByWorkOutcomeListBlockers is filterReadyByWorkOutcome's
@@ -933,6 +1098,10 @@ func beadFromNativeIssueDetails(details *issueops.IssueDetails, edges issueops.A
 	if err != nil {
 		return Bead{}, err
 	}
+	// The edges are the anchor's own, of every type, read by EdgeReader beside
+	// the row, so the row answers for its edge set on every lane: a served one
+	// too, whose listing rows carry none.
+	bead.DependenciesComplete = true
 	// issueops.IssueDetails.Revision is a decimal string wire token in beads
 	// v1.3.x (RevisionToken), not the int64 Bead.Revision carries. Parse it
 	// when the detail view actually published one; an empty token means this
@@ -995,4 +1164,14 @@ func nativeReadNotFound(id string, err error) error {
 		return fmt.Errorf("bead %q: %w: %w", id, ErrNotFound, err)
 	}
 	return nativeStoreError(id, err)
+}
+
+// noteServerFilterDrops records that a read re-filtered dropped rows outside
+// the metadata or unassigned predicates it pushed. The first drop on this store
+// logs one warning (serverFilterGuard); a read that dropped nothing is silent.
+func (s *NativeDoltStore) noteServerFilterDrops(dropped int, metadata map[string]string, unassigned bool) {
+	if dropped == 0 || !s.serverFilter.claim() {
+		return
+	}
+	s.listLogger().Warn(serverFilterWarning(s.idPrefix, dropped, metadata, unassigned), "prefix", s.idPrefix)
 }

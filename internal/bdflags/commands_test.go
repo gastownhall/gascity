@@ -28,20 +28,20 @@ func TestParseArgsMatchesPflag(t *testing.T) {
 		pos   []string
 		err   string
 	}{
-		{"value consumes a flag-shaped token", []string{"--assignee", "--dry-run", "x"}, []ParsedFlag{{"--assignee", "--dry-run", false}}, []string{"x"}, ""},
-		{"prefix consumes --dry-run", []string{"f", "--prefix", "--dry-run", "--persist"}, []ParsedFlag{{"--prefix", "--dry-run", false}, {"--persist", "true", true}}, []string{"f"}, ""},
-		{"bool =true", []string{"--persist=true"}, []ParsedFlag{{"--persist", "true", true}}, nil, ""},
-		{"bool =false", []string{"--force=false", "id"}, []ParsedFlag{{"--force", "false", true}}, []string{"id"}, ""},
-		{"bool =1 normalizes", []string{"--force=1"}, []ParsedFlag{{"--force", "true", true}}, nil, ""},
+		{"value consumes a flag-shaped token", []string{"--assignee", "--dry-run", "x"}, []ParsedFlag{{"--assignee", "--dry-run", false, "--assignee"}}, []string{"x"}, ""},
+		{"prefix consumes --dry-run", []string{"f", "--prefix", "--dry-run", "--persist"}, []ParsedFlag{{"--prefix", "--dry-run", false, "--prefix"}, {"--persist", "true", true, "--persist"}}, []string{"f"}, ""},
+		{"bool =true", []string{"--persist=true"}, []ParsedFlag{{"--persist", "true", true, "--persist"}}, nil, ""},
+		{"bool =false", []string{"--force=false", "id"}, []ParsedFlag{{"--force", "false", true, "--force"}}, []string{"id"}, ""},
+		{"bool =1 normalizes", []string{"--force=1"}, []ParsedFlag{{"--force", "true", true, "--force"}}, nil, ""},
 		{"bad bool", []string{"--force=maybe"}, nil, nil, "invalid argument"},
-		{"inline value", []string{"--type=message"}, []ParsedFlag{{"--type", "message", false}}, nil, ""},
-		{"attached shorthand", []string{"-tmessage"}, []ParsedFlag{{"--type", "message", false}}, nil, ""},
-		{"shorthand =", []string{"-t=message"}, []ParsedFlag{{"--type", "message", false}}, nil, ""},
-		{"separated shorthand", []string{"-t", "message"}, []ParsedFlag{{"--type", "message", false}}, nil, ""},
-		{"combined bools then value", []string{"-qvtmessage"}, []ParsedFlag{{"--quiet", "true", true}, {"--verbose", "true", true}, {"--type", "message", false}}, nil, ""},
-		{"combined bools then separated value", []string{"-qt", "message"}, []ParsedFlag{{"--quiet", "true", true}, {"--type", "message", false}}, nil, ""},
-		{"short bool =false", []string{"-f=false"}, []ParsedFlag{{"--force", "false", true}}, nil, ""},
-		{"interspersed", []string{"a", "-q", "b"}, []ParsedFlag{{"--quiet", "true", true}}, []string{"a", "b"}, ""},
+		{"inline value", []string{"--type=message"}, []ParsedFlag{{"--type", "message", false, "--type"}}, nil, ""},
+		{"attached shorthand", []string{"-tmessage"}, []ParsedFlag{{"--type", "message", false, "-t"}}, nil, ""},
+		{"shorthand =", []string{"-t=message"}, []ParsedFlag{{"--type", "message", false, "-t"}}, nil, ""},
+		{"separated shorthand", []string{"-t", "message"}, []ParsedFlag{{"--type", "message", false, "-t"}}, nil, ""},
+		{"combined bools then value", []string{"-qvtmessage"}, []ParsedFlag{{"--quiet", "true", true, "-q"}, {"--verbose", "true", true, "-v"}, {"--type", "message", false, "-t"}}, nil, ""},
+		{"combined bools then separated value", []string{"-qt", "message"}, []ParsedFlag{{"--quiet", "true", true, "-q"}, {"--type", "message", false, "-t"}}, nil, ""},
+		{"short bool =false", []string{"-f=false"}, []ParsedFlag{{"--force", "false", true, "-f"}}, nil, ""},
+		{"interspersed", []string{"a", "-q", "b"}, []ParsedFlag{{"--quiet", "true", true, "-q"}}, []string{"a", "b"}, ""},
 		{"double dash", []string{"a", "--", "--type", "-q"}, nil, []string{"a", "--type", "-q"}, ""},
 		{"lone dash is positional", []string{"-"}, nil, []string{"-"}, ""},
 		{"unknown long", []string{"--nope"}, nil, nil, "unknown flag"},
@@ -77,8 +77,8 @@ func TestParseArgsMatchesPflag(t *testing.T) {
 // knows, and lookup by id.
 func TestInventoriesAreWellFormed(t *testing.T) {
 	known := map[string]bool{"bool": true, "string": true, "int": true, "int64": true, "float64": true, "duration": true, "stringSlice": true, "stringArray": true}
-	if len(Inventories()) < 4 {
-		t.Fatalf("want the bd 1.3.2, bd 1.3.4, bd 1.4.0 and Enterprise inventories, got %d", len(Inventories()))
+	if len(Inventories()) < 6 {
+		t.Fatalf("want the bd 1.3.2, bd 1.3.4, bd 1.4.0, bd 1.4.2, bd 1.5.0 and Enterprise inventories, got %d", len(Inventories()))
 	}
 	for _, inv := range Inventories() {
 		if inv.Command("") == nil {
@@ -104,7 +104,14 @@ func TestInventoriesAreWellFormed(t *testing.T) {
 			}
 		}
 	}
-	if InventoryByName("bd-1.3.2") == nil || InventoryByName("bd-1.3.4") == nil || InventoryByName("bd-1.4.0") == nil || InventoryByName("bd-1.3.0-enterprise-77612097cec0") == nil || InventoryByName("nope") != nil {
+	if InventoryByName("bd-1.3.2") == nil || InventoryByName("bd-1.3.4") == nil || InventoryByName("bd-1.4.0") == nil || InventoryByName("bd-1.4.2") == nil || InventoryByName("bd-1.5.0") == nil || InventoryByName("bd-1.3.0-enterprise-77612097cec0") == nil || InventoryByName("nope") != nil {
 		t.Error("InventoryByName does not find the pinned inventories by id")
+	}
+	// bd 1.5.0's HTTP credential verbs, which gc bd must decide on a split
+	// city (cmd/gc bdSplitRefusals).
+	for _, path := range []string{"auth", "auth status", "auth token", "auth login", "auth logout"} {
+		if InventoryByName("bd-1.5.0").Command(path) == nil {
+			t.Errorf("the bd-1.5.0 inventory has no %q", path)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -222,6 +223,68 @@ func TestDockerSessionProtocol(t *testing.T) {
 		}
 	})
 
+	// Every env entry becomes a `docker run -e` or `docker exec -e` argument,
+	// which any user on the host reads in the process table, so the script
+	// drops a raw BEADS_HTTP_TOKEN, whoever calls it, and passes the rest.
+	t.Run("raw_http_token_stays_off_the_host_command_line", func(t *testing.T) {
+		fixture := newDockerProtocolFixture(t, fakeSource)
+		fixture.allowImage(t)
+		fixture.writeState(t, "prompt-output", "> ready\n")
+
+		proxy := map[string]string{"HTTPS_PROXY": "http://egress.example:3128"}
+		config := dockerProtocolStartConfigWithEnv(t, fixture.workDir, "> ", map[string]string{
+			"BEADS_HTTP_TOKEN": dockerProtocolTokenSentinel,
+			"HTTPS_PROXY":      proxy["HTTPS_PROXY"],
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.ExecRaceTimeout)
+		defer cancel()
+		out, err := run(ctx, fixture, adapter, []string{"start", fixture.containerName}, config)
+		if err != nil {
+			t.Fatalf("start: %v\noutput:\n%s\ncalls:\n%s", err, out, formatDockerProtocolCalls(fixture.calls(t)))
+		}
+		assertDockerProtocolEnvArgs(t, fixture.calls(t), proxy, nil)
+	})
+
+	// Driven by gc, the script gets no raw token and none of the controller
+	// host's http credential pointers at all: it declares no locality, so gc
+	// treats its containers as remote and sends only the pointers the operator
+	// authored.
+	t.Run("gc_sends_no_controller_http_credentials", func(t *testing.T) {
+		fixture := newDockerProtocolFixture(t, fakeSource)
+		fixture.allowImage(t)
+		fixture.writeState(t, "prompt-output", "> ready\n")
+
+		provider := runtimeexec.NewProvider(fixture.adapterWrapper(t, adapter))
+		if info, err := provider.Protocol(); err == nil && info.DeclaresLocal() {
+			t.Fatal("gc-session-docker declares its containers local; gc would send them the controller's credentials")
+		}
+		operator := map[string]string{"HTTPS_PROXY": "http://egress.example:3128"}
+		controller := map[string]string{
+			"BEADS_CREDENTIALS_FILE":   "/controller/home/.config/beads/credentials",
+			"BEADS_HTTP_TOKEN_COMMAND": "/controller/bin/mint-token",
+		}
+		env := dockerProtocolEnv(map[string]string{
+			"BEADS_HTTP_TOKEN": dockerProtocolTokenSentinel,
+			"HTTPS_PROXY":      operator["HTTPS_PROXY"],
+		})
+		for key, value := range controller {
+			env[key] = value
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.ExecRaceTimeout)
+		defer cancel()
+		err := provider.Start(ctx, fixture.containerName, gcruntime.Config{
+			Command:           "sleep infinity",
+			WorkDir:           fixture.workDir,
+			ReadyPromptPrefix: "> ",
+			Env:               env,
+			OperatorEnv:       operator,
+		})
+		if err != nil {
+			t.Fatalf("Start: %v\ncalls:\n%s", err, formatDockerProtocolCalls(fixture.calls(t)))
+		}
+		assertDockerProtocolEnvArgs(t, fixture.calls(t), operator, controller)
+	})
+
 	t.Run("unsupported_command_fails_closed", func(t *testing.T) {
 		fixture := newDockerProtocolFixture(t, fakeSource)
 		wantArgs := []string{"unsupported-op", "two words", "line one\nline two", ""}
@@ -423,6 +486,13 @@ func (f *dockerProtocolFixture) calls(t *testing.T) [][]string {
 
 func dockerProtocolStartConfig(t *testing.T, workDir, readyPrefix string) []byte {
 	t.Helper()
+	return dockerProtocolStartConfigWithEnv(t, workDir, readyPrefix, nil)
+}
+
+// dockerProtocolStartConfigWithEnv is dockerProtocolStartConfig with extra
+// session env.
+func dockerProtocolStartConfigWithEnv(t *testing.T, workDir, readyPrefix string, extra map[string]string) []byte {
+	t.Helper()
 	config := struct {
 		Command           string            `json:"command"`
 		WorkDir           string            `json:"work_dir"`
@@ -432,16 +502,66 @@ func dockerProtocolStartConfig(t *testing.T, workDir, readyPrefix string) []byte
 		Command:           "sleep infinity",
 		WorkDir:           workDir,
 		ReadyPromptPrefix: readyPrefix,
-		Env: map[string]string{
-			"GC_DOCKER_HOME_MOUNT": "false",
-			"GC_DOCKER_IMAGE":      "gc-protocol-test:latest",
-		},
+		Env:               dockerProtocolEnv(extra),
 	}
 	data, err := json.Marshal(config)
 	if err != nil {
 		t.Fatalf("marshal Docker start config: %v", err)
 	}
 	return data
+}
+
+// dockerProtocolEnv is the session env every protocol start sends, plus
+// extra.
+func dockerProtocolEnv(extra map[string]string) map[string]string {
+	env := map[string]string{
+		"GC_DOCKER_HOME_MOUNT": "false",
+		"GC_DOCKER_IMAGE":      "gc-protocol-test:latest",
+	}
+	for key, value := range extra {
+		env[key] = value
+	}
+	return env
+}
+
+// dockerProtocolTokenSentinel is a raw BEADS_HTTP_TOKEN that no docker
+// command line may carry.
+const dockerProtocolTokenSentinel = "raw-bearer-SENTINEL"
+
+// assertDockerProtocolEnvArgs checks the docker calls of a successful start:
+// no argument carries the raw token or any of absent's assignments, and both
+// the `docker run` and the tmux new-session calls carry every one of
+// present's assignments as an -e argument.
+func assertDockerProtocolEnvArgs(t *testing.T, calls [][]string, present, absent map[string]string) {
+	t.Helper()
+	var sawRun, sawNewSession bool
+	for _, call := range calls {
+		joined := strings.Join(call, "\x00")
+		if strings.Contains(joined, dockerProtocolTokenSentinel) {
+			t.Errorf("docker %q carries the raw BEADS_HTTP_TOKEN on its command line", call[0])
+		}
+		for key, value := range absent {
+			if strings.Contains(joined, key+"="+value) {
+				t.Errorf("docker %q carries %s=%s", call[0], key, value)
+			}
+		}
+		isRun := len(call) > 0 && call[0] == "run"
+		isNewSession := slices.Contains(call, "new-session")
+		if !isRun && !isNewSession {
+			continue
+		}
+		sawRun = sawRun || isRun
+		sawNewSession = sawNewSession || isNewSession
+		for key, value := range present {
+			if !slices.Contains(call, key+"="+value) {
+				t.Errorf("docker %q lost the session's %s=%s: %q", call[0], key, value, call)
+			}
+		}
+	}
+	if !sawRun || !sawNewSession {
+		t.Fatalf("the start ran no docker run (%v) or no tmux new-session (%v); calls:\n%s",
+			sawRun, sawNewSession, formatDockerProtocolCalls(calls))
+	}
 }
 
 func dockerProtocolCaptureCall(containerName string, observationLines int) []string {

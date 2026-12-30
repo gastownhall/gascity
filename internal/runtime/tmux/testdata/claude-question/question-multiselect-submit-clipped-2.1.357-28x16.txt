@@ -1,0 +1,16 @@
+  │ quarter ends, and the
+  │ others ship weekly?
+  ↑ 5. [ ] Type something
+           else
+  ❯    Submit
+
+
+
+
+
+
+
+
+ ↑ 11 more lines · +4 more …
+  enter to confirm · esc
+  to cancel

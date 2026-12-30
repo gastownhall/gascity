@@ -13387,3 +13387,113 @@ func TestProcessWorkflowFinalizeDoesNotResolveStoresAboveBlockedSource(t *testin
 		t.Fatalf("resolver asked for %v; the store above a blocked source must never be resolved", resolved)
 	}
 }
+
+// unsupportedGraphApplyStore refuses every graph apply the way BdStore does in
+// a `bd connect` workspace whose server does not advertise issues.batchApply,
+// as a hosted server with no atomic multi-record write does not.
+type unsupportedGraphApplyStore struct {
+	*beads.MemStore
+	applies int
+}
+
+func (s *unsupportedGraphApplyStore) ApplyGraphPlan(context.Context, *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) {
+	s.applies++
+	return nil, fmt.Errorf("bd create --graph: %w: %w", beads.ErrGraphApplyUnsupported,
+		errors.New(`exit status 1: graph create: bd serve at https://hosted.example (bd_version 1.4.0-rc.4) does not advertise capability "issues.batchApply", which applyBatch requires`))
+}
+
+// TestAppendRalphRetryAppendsOneBeadAtATimeWhenGraphApplyIsUnsupported pins
+// that a ralph retry over a store whose backend refuses the graph apply as
+// unsupported still mints the next attempt, through the legacy one-bead-at-a-
+// time append, instead of failing the retry.
+func TestAppendRalphRetryAppendsOneBeadAtATimeWhenGraphApplyIsUnsupported(t *testing.T) {
+	prev := molecule.IsGraphApplyEnabled()
+	molecule.SetGraphApplyEnabled(true)
+	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
+
+	store := &unsupportedGraphApplyStore{MemStore: beads.NewMemStore()}
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title:    "workflow",
+		Type:     "task",
+		Metadata: map[string]string{"gc.kind": "workflow", "gc.formula_contract": "graph.v2"},
+	})
+	logical := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "review loop",
+		Type:  "task",
+		Metadata: map[string]string{
+			"gc.kind":         "ralph",
+			"gc.step_id":      "review-loop",
+			"gc.max_attempts": "2",
+			"gc.root_bead_id": workflow.ID,
+		},
+	})
+	run1 := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "attempt 1 body",
+		Type:  "task",
+		Metadata: map[string]string{
+			"gc.kind":            "scope",
+			"gc.scope_role":      "body",
+			"gc.scope_name":      "review-loop",
+			"gc.step_ref":        "demo.review-loop.run.1",
+			"gc.step_id":         "review-loop",
+			"gc.ralph_step_id":   "review-loop",
+			"gc.attempt":         "1",
+			"gc.root_bead_id":    workflow.ID,
+			"gc.logical_bead_id": logical.ID,
+		},
+	})
+	check1 := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "check review loop",
+		Type:  "task",
+		Metadata: map[string]string{
+			"gc.kind":            "check",
+			"gc.step_id":         "review-loop",
+			"gc.ralph_step_id":   "review-loop",
+			"gc.attempt":         "1",
+			"gc.max_attempts":    "2",
+			"gc.root_bead_id":    workflow.ID,
+			"gc.logical_bead_id": logical.ID,
+			"gc.step_ref":        "demo.review-loop.check.1",
+		},
+	})
+	mustDepAdd(t, store, check1.ID, run1.ID, "blocks")
+	mustDepAdd(t, store, logical.ID, check1.ID, "blocks")
+
+	mapping, err := appendRalphRetry(beadstest.Graph(store), logical.ID, run1, check1, 2, ProcessOptions{Work: beadstest.Work(store)})
+	if err != nil {
+		t.Fatalf("appendRalphRetry: %v", err)
+	}
+	if store.applies != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1 (the refusal is not retried)", store.applies)
+	}
+	run2ID, check2ID := mapping[run1.ID], mapping[check1.ID]
+	if run2ID == "" || check2ID == "" {
+		t.Fatalf("mapping = %v, want the body and the check re-minted", mapping)
+	}
+	run2, err := store.Get(run2ID)
+	if err != nil {
+		t.Fatalf("Get(run2): %v", err)
+	}
+	if got := run2.Metadata["gc.attempt"]; got != "2" {
+		t.Fatalf("run2 gc.attempt = %q, want 2", got)
+	}
+	if got := run2.Metadata["gc.retry_from"]; got != run1.ID {
+		t.Fatalf("run2 gc.retry_from = %q, want %s", got, run1.ID)
+	}
+	assertDepPresent(t, store, check2ID, run2ID, "blocks")
+	assertDepPresent(t, store, logical.ID, check2ID, "blocks")
+}
+
+func assertDepPresent(t *testing.T, store beads.Store, issueID, dependsOnID, depType string) {
+	t.Helper()
+	deps, err := store.DepList(issueID, "down")
+	if err != nil {
+		t.Fatalf("DepList(%s): %v", issueID, err)
+	}
+	for _, dep := range deps {
+		if dep.DependsOnID == dependsOnID && dep.Type == depType {
+			return
+		}
+	}
+	t.Fatalf("dependencies of %s = %+v, want %s on %s", issueID, deps, depType, dependsOnID)
+}

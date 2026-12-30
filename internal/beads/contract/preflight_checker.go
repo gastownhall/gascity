@@ -519,12 +519,11 @@ func (c PreflightChecker) checkSchemaCompat(scope, bdVersion string) PreflightCh
 	}
 	details.SchemaVersion = cursors.Main
 	allowBehind := c.AllowSchemaBehindMigrate != nil && c.AllowSchemaBehindMigrate(scope)
-	var optInRefused string
-	if allowBehind {
-		if optInRefused = c.crossSeriesRefusal(cursors.Main, bdVersion); optInRefused != "" {
-			allowBehind = false
-		}
-	}
+	// The series rules decide whether the opt-in could apply to this database
+	// at all, whether or not the city set it (schemaLaneFailure): a refusal
+	// FAILs a behind lane even for an opted-in city, and a city that has not
+	// opted in is never told to opt in for a database the opt-in would refuse.
+	optInRefused := c.crossSeriesRefusal(cursors.Main, bdVersion)
 	if result, failed := c.schemaLaneFailure("main", cursors.Main, c.schemaLatestVersion(), allowBehind, optInRefused, details); failed {
 		return result
 	}
@@ -577,9 +576,9 @@ func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) s
 		if library.unconfirmableReason() != "" {
 			return ""
 		}
-		series = strings.TrimPrefix(semver.MajorMinor(canonicalSemver(library.Version)), "v")
+		series = strings.TrimPrefix(semver.MajorMinor(CanonicalSemver(library.Version)), "v")
 	}
-	bd := canonicalSemver(bdVersion)
+	bd := CanonicalSemver(bdVersion)
 	lib := "v" + strings.TrimPrefix(series, "v")
 	if series == "" || !semver.IsValid(bd) || !semver.IsValid(lib) {
 		return ""
@@ -590,8 +589,9 @@ func (c PreflightChecker) crossSeriesRefusal(mainCursor int, bdVersion string) s
 	return ""
 }
 
-// canonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver.
-func canonicalSemver(version string) string {
+// CanonicalSemver prefixes a bare version with "v" for golang.org/x/mod/semver,
+// after trimming surrounding space and any one leading "v".
+func CanonicalSemver(version string) string {
 	return "v" + strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
 
@@ -604,14 +604,24 @@ func bdVersionForSchemaCompat(ctx PreflightBDContext, err error) string {
 	return ctx.BDVersion
 }
 
+// schemaBehindMigrateRemedy is the migration every behind verdict names: bd's
+// consent verb, which gc never runs for the operator, and the per-database
+// command gc's bd-schema notice gives (cmd/gc's bdSchemaGap), which picks the
+// topology's form: --force on a proxied workspace, and where bd names it for
+// a remote-backed database's designated migrator.
+const schemaBehindMigrateRemedy = "bd's consent step, `bd migrate schema` (with `--force` on a proxied workspace, or where bd names it); `gc doctor --check bd-schema` gives the exact command for this database"
+
 // schemaLaneFailure checks one schema lane (main or ignored) against its
 // ceiling and returns the FAIL result for that lane, or (zero, false) when
 // the lane does not fail. ceiling<=0 means the lane has no configured ceiling
 // to gate against (e.g. SchemaLatestIgnoredVersion left at its zero value by
 // a caller that cannot supply it), in which case the lane is never checked.
 //
-// optInRefused, when set, says why the city's opt-in does not apply to this
-// database (crossSeriesRefusal), and replaces the "needs an opt-in" remedy.
+// optInRefused, when set, says why the opt-in would not apply to this
+// database (crossSeriesRefusal). It FAILs a behind lane whether or not the
+// city opted in, so it is checked before allowBehind, and it replaces the
+// "needs an opt-in" remedy, which is offered only where the opt-in could
+// migrate the database.
 func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, allowBehind bool, optInRefused string, details PreflightDetails) (PreflightCheckResult, bool) {
 	if ceiling <= 0 {
 		return PreflightCheckResult{}, false
@@ -622,13 +632,13 @@ func (c PreflightChecker) schemaLaneFailure(lane string, current, ceiling int, a
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
 			fmt.Sprintf("database %s-lane schema is version %d, ahead of the linked beads library's schema %d; the linked library cannot open this database (schema skew)", lane, current, ceiling),
 			details), true
-	case current < ceiling && !allowBehind && optInRefused != "":
+	case current < ceiling && optInRefused != "":
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
-			fmt.Sprintf("database %s-lane schema is version %d, behind the linked beads library's schema %d; %s: migrate it first (`bd migrate schema` from a bd of the linked library's series, once every client of the database runs one)", lane, current, ceiling, optInRefused),
+			fmt.Sprintf("database %s-lane schema is version %d, behind the linked beads library's schema %d; %s. Once every client of the database runs a bd of the linked library's series, migrate it with %s", lane, current, ceiling, optInRefused, schemaBehindMigrateRemedy),
 			details), true
 	case current < ceiling && !allowBehind:
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckFail,
-			fmt.Sprintf("database %s-lane schema is version %d, behind the linked beads library's schema %d; opening would let the linked library migrate this database, so it needs an explicit opt-in (beads.allow_schema_behind_migrate = true in city.toml, or GC_BEADS_ALLOW_SCHEMA_BEHIND_MIGRATE=1 as a break-glass override) or a migration first (`bd migrate schema` from a bd at the linked library's schema)", lane, current, ceiling),
+			fmt.Sprintf("database %s-lane schema is version %d, behind the linked beads library's schema %d; opening would let the linked library migrate this database, so it needs an explicit opt-in (beads.allow_schema_behind_migrate = true in city.toml, or GC_BEADS_ALLOW_SCHEMA_BEHIND_MIGRATE=1 as a break-glass override) or a migration first, with %s", lane, current, ceiling, schemaBehindMigrateRemedy),
 			details), true
 	default:
 		return PreflightCheckResult{}, false
@@ -729,10 +739,10 @@ func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 // same-series pin move must re-prove the schema premise for its own pair.
 //
 // gascity's own pins do not currently produce that pairing (BD_VERSION and
-// BD_CURRENT_VERSION are both v1.4.0), so this widening is not load-bearing
-// for the current bump. It is kept so that an operator running a bd from
-// elsewhere in a series whose schema identity has been checked is not refused
-// a native store for a skew that pair does not carry.
+// BD_CURRENT_VERSION are both v1.5.0-rc.3), so this widening is not
+// load-bearing for the current bump. It is kept so that an operator running a
+// bd from elsewhere in a series whose schema identity has been checked is not
+// refused a native store for a skew that pair does not carry.
 //
 // Kept deliberately narrow: BOTH sides must be prereleases and the release they
 // are candidates for must be identical, so every cross-release skew, and an RC

@@ -1600,6 +1600,11 @@ depends on the workspace, because doctor registers checks conditionally —
 run without --check to see them, or name a nonexistent check to have them
 listed.
 
+--check with --fix runs only the fixes you name, so a check whose fix
+depends on another check's fix running first (packv2-import-state needs
+builtin-pack-imports) is refused until you name that check too. A refused
+run applies no fix.
+
 ```
 gc doctor [flags]
 ```
@@ -2277,7 +2282,26 @@ routed work that names no managed worktree, unless it runs in the pool's own
 directory for that work: the controller starts a session there for it. When
 that leaves the session nothing to claim, each such bead is named on stderr
 with where its session runs. Without --claim, that session's output leaves
-the same work out.
+the same work out. A claim whose write fails is settled by reading the bead
+back, because a write whose answer was lost (a hosted gateway's 502
+outcome_unknown, a timeout) may still have landed: a claim that landed is
+handed out as claimed, and when the bead cannot be read back either, --claim
+exits 1 without claiming other work or writing a drain result; the next run
+adopts the bead if the claim did land.
+
+With --claim --root &lt;root-bead-id&gt;: continue only that workflow, using the
+canonical ready frontier with the root predicate applied before selection.
+Pass root_bead_id from the prior claim result explicitly. With --json, this
+returns schema_version "2": action "work" names an owned same-root step;
+"wait" means the root is live with no eligible work; "complete" means the
+root is terminal. Every result echoes root_bead_id. Wait reasons are
+workflow_blocked, workflow_no_ready, or different_workflow_assignment when
+this session already owns work in another workflow. Wait never acquires other
+work or acknowledges a drain. A missing root or failed store read exits
+nonzero. --root requires --claim and refuses --drain-ack and --worktree
+(--worktree provisions a separate checkout per claimed bead). Without --root,
+generic acquisition retains schema_version "1". After continuation completes
+or is released, the caller may explicitly invoke generic acquisition.
 
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
@@ -2336,6 +2360,7 @@ gc hook [agent] [flags]
 | `--drain-ack` | bool |  | with --claim, acknowledge runtime drain when no work is available |
 | `--inject` | bool |  | silent legacy Stop-hook compatibility; skip work query and exit 0 |
 | `--json` | bool |  | emit a JSON protocol result (always with --claim; on the discovery door only for a drain refusal) |
+| `--root` | string |  | with --claim, continue only this workflow root; emit v2 work/wait/complete results |
 | `--worktree` | bool |  | with --claim, create or verify a gc-owned git worktree for the claimed work (Git LFS content is not smudged) |
 
 | Subcommand | Description |
@@ -2646,7 +2671,7 @@ gc init --template gascity --default-provider claude \
 | `--adopt-store` | bool |  | initialize even though the directory already holds a .gc/store binding (a previous city's infrastructure state); without it gc init refuses |
 | `--allow-supervisor-mismatch` | bool |  | register the city even when the running supervisor is a different gc installation than this binary |
 | `--beads-target` | string |  | beads target selector: local or external (or GC_BEADS_TARGET); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or GC_DOLT_HOST/GC_DOLT_PORT/GC_DOLT_DATABASE); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector |
-| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.5.0, selector or not, including the legacy --dolt-host alias |
+| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.6.0, selector or not, including the legacy --dolt-host alias |
 | `--bootstrap-profile` | string |  | bootstrap profile to apply for hosted/container defaults |
 | `--default-provider` | string |  | default readiness-aware provider to select from --providers |
 | `--dolt-database` | string |  | hosted beads project database, e.g. bd_prj_… (or GC_DOLT_DATABASE); required with --dolt-host |
@@ -5138,8 +5163,11 @@ Suspend an active session. The session bead persists and can be resumed later.
 When a controller manages the city, suspend records an operator hold and
 returns without waiting: the controller stops the runtime process when it
 drains the hold, so the runtime can still be running when the command exits.
-A "gc session wake" before that stop cancels the suspend and the runtime keeps
-running. Without a controller, suspend stops the runtime process itself.
+A "gc session wake" before that stop cancels the suspend, and the runtime keeps
+running when the wake is allowed to start the session. If a gate stops the
+session from starting (a suspended city, rig or agent, for example), the
+controller can still stop the runtime. Without a controller, suspend stops the
+runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 
@@ -6080,13 +6108,29 @@ gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
 binary again.
 
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.
+
 ```
 gc storage vouch-bd [flags]
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dry-run` | bool |  | with --override: print what gc bd would refuse on the build, and write no record and no event |
+| `--note` | string |  | with --override: a note recorded with the override, which gc doctor shows |
+| `--override` | bool |  | record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only) |
 | `--rig` | string |  | vouch for this rig's bd instead of the city's |
+| `--sha256` | string |  | with --override: the full sha256 of the bd binary gc runs for the scope |
 
 ## gc supervisor
 

@@ -465,3 +465,82 @@ func TestProviderDismissMidSessionDialogRacingNudgeDismissesOnce(t *testing.T) {
 		}
 	})
 }
+
+// fencedChooserModel is a fenced pane parked on the session-limit chooser,
+// which its Enter closes.
+func fencedChooserModel(t *testing.T) *fenceModel {
+	t.Helper()
+	// Each synctest bubble needs its own nudge lock for the shared session name.
+	sessionNudgeLocks.Delete(fenceModelSession)
+	t.Cleanup(func() { sessionNudgeLocks.Delete(fenceModelSession) })
+	m := newFenceModel(nil, fenceEnv(testFence)).ownFenced(testFence)
+	m.overlay, m.overlayUntil = claudeSessionLimitMenu, "Enter"
+	m.screen = staticShellScreen
+	return m
+}
+
+// A fenced dismissal canceled between the chooser's two keys still sends the
+// second: a "1" left without its Enter would sit in the chooser, or in the
+// composer once the chooser closes.
+// Kills: a dismissal whose keys run under the caller's cancellation.
+func TestProviderDismissMidSessionDialogCanceledMidKeysCompletes(t *testing.T) {
+	m := fencedChooserModel(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		m.onEvent = func(_ *fenceModel, ev string) {
+			if ev == "key:1" {
+				cancel()
+			}
+		}
+
+		dismissed, err := fenceModelProvider(m).DismissMidSessionDialog(runtime.WithInputFence(ctx, testFence), fenceModelSession)
+		if err != nil {
+			t.Fatalf("DismissMidSessionDialog: %v", err)
+		}
+		if !dismissed {
+			t.Error("dismissed = false, want true once the chooser's keys were sent")
+		}
+		if want := []string{"key:1", "key:Enter"}; !slices.Equal(m.events, want) {
+			t.Errorf("events = %q, want %q", m.events, want)
+		}
+	})
+}
+
+// A fenced dismissal canceled while it waits for the nudge lock sends nothing
+// once it gets the lock.
+// Kills: a dismissal that ignores a cancellation seen before its first key.
+func TestProviderDismissMidSessionDialogCanceledAtNudgeLockSendsNoKeys(t *testing.T) {
+	m := fencedChooserModel(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if !acquireNudgeLock(fenceModelSession, time.Second) {
+			t.Fatal("acquireNudgeLock")
+		}
+
+		type result struct {
+			dismissed bool
+			err       error
+		}
+		done := make(chan result, 1)
+		go func() {
+			dismissed, err := fenceModelProvider(m).DismissMidSessionDialog(runtime.WithInputFence(ctx, testFence), fenceModelSession)
+			done <- result{dismissed, err}
+		}()
+		synctest.Wait() // the dismissal is waiting for the lock
+		cancel()
+		releaseNudgeLock(fenceModelSession)
+
+		got := <-done
+		if !errors.Is(got.err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", got.err)
+		}
+		if got.dismissed {
+			t.Error("dismissed = true, want false for a canceled dismissal")
+		}
+		if len(m.events) != 0 {
+			t.Errorf("events = %q, want none", m.events)
+		}
+	})
+}

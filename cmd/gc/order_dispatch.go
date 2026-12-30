@@ -92,6 +92,11 @@ const (
 
 	completedOrderTrackingCloseReason = "order dispatch completed: tracking bead lifecycle finished"
 
+	// failedOrderTrackingCloseReasonPrefix leads the close_reason of an exec
+	// order whose run did not succeed, ahead of the failure itself. The prefix
+	// alone is over bd's 20-character on-close minimum.
+	failedOrderTrackingCloseReasonPrefix = "order dispatch failed: "
+
 	// orderTrackingHistoryIndexLimit bounds the per-tick cooldown-history
 	// index read (RecentRunsAll). Since created-order sorts push their limit
 	// to the backing search, this is the number of rows fetched AND hydrated
@@ -378,6 +383,7 @@ type memoryOrderDispatcher struct {
 	maxTimeout           time.Duration
 	maxDispatchesPerTick int
 	nextDispatchStart    int
+	nextReservedStart    int // the reserved lane's own rotation cursor
 	cfg                  *config.City
 	cityName             string
 	cityPath             string
@@ -856,7 +862,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 
 	m.prefetchConditionResults(candidates, now)
 
-	// Phase 2: the fire loop, in two passes over the same rotation order.
+	// Phase 2: the fire loop, in three passes over the same candidates.
 	//
 	// A due condition order is not a sweep asking for its turn. Its check has
 	// just reported that work is pending right now, which is the order system's
@@ -873,18 +879,28 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	// event to show for it (ga-unaz7). Raising max_dispatches_per_tick only
 	// moves that cliff.
 	//
-	// Both passes run the identical per-candidate body; only the budget differs.
-	var unbudgeted, budgeted []*orderDispatchCandidate
+	// An order that declares reserved_dispatch fires in a lane of its own, so
+	// that saturating the budget cannot crowd out a city's health probes. With
+	// no budget there is nothing to reserve against, and the lane would only
+	// add a cap, so those orders stay with the others.
+	//
+	// All three passes run the identical per-candidate body; only the budget
+	// differs.
+	var unbudgeted, reserved, budgeted []*orderDispatchCandidate
 	for _, cand := range candidates {
-		if dueConditionCandidate(cand) {
+		switch {
+		case dueConditionCandidate(cand):
 			unbudgeted = append(unbudgeted, cand)
-		} else {
+		case cand.order.ReservedDispatch && m.maxDispatchesPerTick > 0:
+			reserved = append(reserved, cand)
+		default:
 			budgeted = append(budgeted, cand)
 		}
 	}
 	for _, cand := range unbudgeted {
 		m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now)
 	}
+	m.fireReserved(ctx, reserved, trackingIndex, &inFlight, cityPath, now)
 	for i, cand := range budgeted {
 		if !m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
 			continue
@@ -893,6 +909,32 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			m.logUnreachedCandidates(budgeted[i+1:])
 			return
 		}
+	}
+}
+
+// maxReservedDispatchesPerTick caps the reserved lane: the dispatches one tick
+// grants to reserved_dispatch orders on top of the ordinary budget.
+const maxReservedDispatchesPerTick = 3
+
+// fireReserved runs the reserved lane. It starts at the lane's own cursor, so
+// that more reserved orders than slots take turns across ticks. It neither
+// spends the ordinary budget nor moves its cursor, and slots it leaves unused
+// are not handed to ordinary orders.
+func (m *memoryOrderDispatcher) fireReserved(ctx context.Context, reserved []*orderDispatchCandidate, trackingIndex *orderDispatchTrackingIndex, inFlight *sync.WaitGroup, cityPath string, now time.Time) {
+	total := len(m.aa)
+	turn := func(cand *orderDispatchCandidate) int { return (cand.idx - m.nextReservedStart + total) % total }
+	sort.Slice(reserved, func(i, j int) bool { return turn(reserved[i]) < turn(reserved[j]) })
+	last, spent := 0, 0
+	for _, cand := range reserved {
+		if spent == maxReservedDispatchesPerTick {
+			break
+		}
+		if m.fireCandidate(ctx, cand, trackingIndex, inFlight, cityPath, now) {
+			last, spent = cand.idx, spent+1
+		}
+	}
+	if spent > 0 {
+		m.nextReservedStart = (last + 1) % total
 	}
 }
 
@@ -2032,12 +2074,15 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 	// Defer order matters: doneInflight runs last, after Close makes the
 	// tracking bead outcome observable to a waiting drain.
 	defer m.doneInflight()
+	// failure is the exec run's failure text ("" on success); the deferred close
+	// stamps it into the tracking bead's close_reason.
+	var failure string
 	defer func() {
 		// The tracking bead was born in the orders store, so its close has to
 		// address that store: closing through the target scope on a split city
 		// finds nothing, and the marker that suppresses re-dispatch stays open
 		// forever.
-		if err := closeOrderTrackingBead(ctx, m.ordersStoreFor(store), trackingID); err != nil {
+		if err := closeOrderTrackingBead(ctx, m.ordersStoreFor(store), trackingID, orderTrackingCloseReason(failure)); err != nil {
 			logDispatchError(m.stderr, "gc: order %s: closing tracking bead %s: %v", a.ScopedName(), trackingID, err)
 		}
 	}()
@@ -2048,6 +2093,7 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 	// vars. The tracking bead was already created by the caller and is closed by
 	// the deferred close above.
 	if err := orders.ValidateRequiredParams(a, vars); err != nil {
+		failure = err.Error()
 		m.rec.Record(events.Event{
 			Type:    events.OrderFailed,
 			Actor:   "controller",
@@ -2080,15 +2126,29 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 		if execOverlay == nil {
 			execOverlay = vars
 		}
-		m.dispatchExec(childCtx, front, target, a, cityPath, trackingID, execOverlay)
+		failure = m.dispatchExec(childCtx, front, target, a, cityPath, trackingID, execOverlay)
 	} else {
 		m.dispatchWisp(childCtx, store, target, a, cityPath, trackingID, vars)
 	}
 }
 
-func closeOrderTrackingBead(ctx context.Context, store beads.Store, trackingID string) error {
-	_, err := orders.NewStore(beads.OrdersStore{Store: store}).CloseRuns(ctx, []string{trackingID}, completedOrderTrackingCloseReason)
+func closeOrderTrackingBead(ctx context.Context, store beads.Store, trackingID, reason string) error {
+	_, err := orders.NewStore(beads.OrdersStore{Store: store}).CloseRuns(ctx, []string{trackingID}, reason)
 	return err
+}
+
+// orderTrackingCloseReason is the close_reason for a dispatched order's
+// tracking bead: the completion sentence when failure is empty, otherwise a
+// sentence that says the run failed and carries the failure. The failure can
+// hold a script's raw output, and the reason travels as one argv word to bd:
+// a NUL byte makes that spawn fail (EINVAL) and leaves the tracking bead open,
+// so NUL is dropped and a byte sequence that is not UTF-8 becomes U+FFFD.
+func orderTrackingCloseReason(failure string) string {
+	if failure == "" {
+		return completedOrderTrackingCloseReason
+	}
+	failure = strings.ToValidUTF8(strings.ReplaceAll(failure, "\x00", ""), "\uFFFD")
+	return failedOrderTrackingCloseReasonPrefix + failure
 }
 
 // closeAndVerifyOrderTrackingBeads survives the WI-3 orders migration ONLY for
@@ -2197,8 +2257,9 @@ func openOrderTrackingIDs(store beads.Store, ids []string) ([]string, error) {
 	return openIDs, nil
 }
 
-// dispatchExec runs an exec order's shell command.
-func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars map[string]string) {
+// dispatchExec runs an exec order's shell command. It returns the failure text
+// when the command did not run or did not succeed, and "" otherwise.
+func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars map[string]string) string {
 	scoped := a.ScopedName()
 	outcome := orders.RunOutcomeExec
 	var headSeq uint64
@@ -2219,7 +2280,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				Subject: scoped,
 				Message: errMsg,
 			})
-			return
+			return errMsg
 		}
 		hasEventCursor = true
 		// Event-triggered exec orders persist the cursor before the command
@@ -2236,7 +2297,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				Subject: scoped,
 				Message: fmt.Sprintf("exec tracking bead %s event cursor label failed for seq=%d: %v", trackingID, headSeq, err),
 			})
-			return
+			return fmt.Sprintf("event cursor label failed for seq=%d: %v", headSeq, err)
 		}
 	}
 
@@ -2298,7 +2359,9 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 			Subject: scoped,
 			Message: msg,
 		})
-		return
+		// The run's own outcome stands: a command that exited 0 is not failed
+		// by a bookkeeping label that did not stick.
+		return execErrMsg
 	}
 	if execErrMsg != "" {
 		if hasEventCursor {
@@ -2310,7 +2373,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 			Subject: scoped,
 			Message: execErrMsg,
 		})
-		return
+		return execErrMsg
 	}
 	m.rec.Record(events.Event{
 		Type:    events.OrderCompleted,
@@ -2320,6 +2383,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 	if declared != nil {
 		recordOrderOutcome(m.rec, m.stderr, scoped, declared)
 	}
+	return ""
 }
 
 // orderFormulaVars returns the vars an order's formula is invoked with. It
@@ -2450,6 +2514,26 @@ func poolOrderRouteVisibilityWarning(a orders.Order, recipe *formula.Recipe) str
 		return ""
 	}
 	return fmt.Sprintf("warning: pool order %q uses formula %q whose root is a molecule container, not Ready-visible work; scale-from-zero pools will not wake for this wisp. Convert the formula to phase=\"vapor\"/root-only or formulas v2 before routing it to a pool.", a.ScopedName(), a.Formula)
+}
+
+// poolOrderRouteVisibilityFailFast reports whether a pool order whose root is
+// not Ready-visible must fail instead of warning. It applies only when the
+// city opts in with [orders] strict_pool_route_visibility and the target pool
+// scales from zero, because such a pool never wakes for the wisp.
+func poolOrderRouteVisibilityFailFast(a orders.Order, recipe *formula.Recipe, cfg *config.City) bool {
+	if cfg == nil || !cfg.Orders.StrictPoolRouteVisibility || poolOrderRouteVisibilityWarning(a, recipe) == "" {
+		return false
+	}
+	qualified, err := qualifyOrderPool(a, cfg)
+	if err != nil {
+		return false
+	}
+	for i := range cfg.Agents {
+		if cfg.Agents[i].QualifiedName() == qualified {
+			return cfg.Agents[i].EffectiveMinActiveSessions() == 0
+		}
+	}
+	return false
 }
 
 // applyOrderRecipeRouting decorates an order recipe before it is instantiated.
@@ -2827,6 +2911,17 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 		return
 	}
 	if warning := poolOrderRouteVisibilityWarning(a, recipe); warning != "" {
+		if poolOrderRouteVisibilityFailFast(a, recipe, m.cfg) {
+			logDispatchError(m.stderr, "gc: order %s: %s", scoped, warning)
+			m.rec.Record(events.Event{
+				Type:    events.OrderFailed,
+				Actor:   "controller",
+				Subject: scoped,
+				Message: warning,
+			})
+			m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
+			return
+		}
 		logDispatchError(m.stderr, "gc: order %s: %s", scoped, warning)
 	}
 

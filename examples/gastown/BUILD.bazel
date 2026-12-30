@@ -9,6 +9,7 @@ go_test(
         "embedded_pack_test.go",
         "exampledir_test.go",
         "gastown_test.go",
+        "jsonl_export_stale_temp_test.go",
         "main_test.go",
         "maintenance_bd_integration_test.go",
         "maintenance_installed_layout_test.go",
@@ -34,7 +35,7 @@ go_test(
         "//internal/bootstrap/packs/core:pack_files",
     ] + select({
         "//:gotags_integration": [
-            "@bd_bin_v1_4_0//:bd",
+            "@bd_bin_v1_5_0_rc_3//:bd",
             "@dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt",
         ],
         "//conditions:default": [],
@@ -43,7 +44,7 @@ go_test(
     # the pinned binaries first on PATH (internal/testenv).
     env = select({
         "//:gotags_integration": {
-            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_4_0//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
+            "GC_TEST_TOOL_PATHS": "$(rootpath @bd_bin_v1_5_0_rc_3//:bd) $(rootpath @dolt_bin_v2_6_0//:dolt-linux-amd64/bin/dolt)",
         },
         "//conditions:default": {},
     }),

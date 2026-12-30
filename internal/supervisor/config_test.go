@@ -1,10 +1,13 @@
 package supervisor
 
 import (
+	"errors"
 	"os"
+	osuser "os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -278,23 +281,138 @@ func TestRuntimeDirWithXDG(t *testing.T) {
 }
 
 func TestRuntimeDirUsesIsolatedGCHomeWhenOverrideDiffersFromDefault(t *testing.T) {
-	homeDir := t.TempDir()
+	homeDir := runtimeAccountHome(t)
 	gcHome := filepath.Join(t.TempDir(), "isolated-home")
-	t.Setenv("HOME", homeDir)
 	t.Setenv("GC_HOME", gcHome)
-	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
-	if got := RuntimeDir(); got != gcHome {
-		t.Fatalf("RuntimeDir() = %q, want isolated GC_HOME %q", got, gcHome)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	for _, home := range []string{homeDir, t.TempDir()} {
+		t.Setenv("HOME", home)
+		if !UsesIsolatedGCHomeOverride() {
+			t.Error("explicit nondefault GC_HOME must remain isolated across HOME changes")
+		}
+		if got := RuntimeDir(); got != gcHome {
+			t.Errorf("RuntimeDir() = %q, want isolated GC_HOME %q", got, gcHome)
+		}
 	}
 }
 
 func TestRuntimeDirUsesXDGWhenGCHomeMatchesDefaultHome(t *testing.T) {
-	homeDir := t.TempDir()
+	homeDir := runtimeAccountHome(t)
 	t.Setenv("HOME", homeDir)
 	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
 	if got := RuntimeDir(); got != "/run/user/1000/gc" {
 		t.Fatalf("RuntimeDir() = %q, want /run/user/1000/gc", got)
+	}
+}
+
+func TestRuntimeDirStableAcrossLauncherHOMEOverride(t *testing.T) {
+	accountHome := runtimeAccountHome(t)
+	xdg := t.TempDir()
+	launcherHome := t.TempDir()
+	t.Setenv("GC_HOME", filepath.Join(accountHome, ".gc"))
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	for _, tc := range []struct{ name, home string }{
+		{"supervisor", accountHome},
+		{"launcher", launcherHome},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", tc.home)
+			if UsesIsolatedGCHomeOverride() {
+				t.Error("account-default GC_HOME must not become isolated when HOME changes")
+			}
+			if got, want := RuntimeDir(), filepath.Join(xdg, "gc"); got != want {
+				t.Errorf("RuntimeDir() = %q, want shared runtime directory %q", got, want)
+			}
+		})
+	}
+}
+
+func runtimeAccountHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	stubAccountHomeLookup(t, home, nil)
+	return home
+}
+
+func stubAccountHomeLookup(t *testing.T, home string, err error) {
+	t.Helper()
+	old := accountHomeLookup
+	t.Cleanup(func() { accountHomeLookup = old })
+	accountHomeLookup = func() (string, error) { return home, err }
+}
+
+func TestAccountHomeForTestRestoresPreviousAccount(t *testing.T) {
+	previous, temporary := runtimeAccountHome(t), t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	restore := SetAccountHomeForTest(temporary)
+	t.Cleanup(restore)
+	t.Setenv("GC_HOME", filepath.Join(temporary, ".gc"))
+	if UsesIsolatedGCHomeOverride() {
+		t.Error("test account override must classify its default GC_HOME as shared")
+	}
+	restore()
+	t.Setenv("GC_HOME", filepath.Join(previous, ".gc"))
+	if UsesIsolatedGCHomeOverride() {
+		t.Error("restoring the account must restore its default GC_HOME classification")
+	}
+}
+
+func TestAccountHomeLookupMatchesProcessAccount(t *testing.T) {
+	account, err := osuser.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil || strings.TrimSpace(account.HomeDir) == "" {
+		t.Skipf("supplementary account lookup smoke: account unavailable: %v", err)
+	}
+	if accountHomeLookup == nil {
+		t.Error("production account lookup must be initialized")
+		return
+	}
+	if home, err := accountHomeLookup(); err != nil || home != account.HomeDir {
+		t.Errorf("production lookup = (%q, %v), want (%q, nil)", home, err, account.HomeDir)
+	}
+}
+
+func TestUsesIsolatedGCHomeOverrideTrueForThrowawayHomeDefault(t *testing.T) {
+	runtimeAccountHome(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	if !UsesIsolatedGCHomeOverride() {
+		t.Error("throwaway HOME must not make its GC_HOME the account default")
+	}
+}
+
+func TestUsesIsolatedGCHomeOverrideWhenAccountLookupUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name, home string
+		err        error
+	}{
+		{"error", t.TempDir(), errors.New("account unavailable")},
+		{"blank", "", nil},
+		{"whitespace", " \t", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubAccountHomeLookup(t, tc.home, tc.err)
+			home, xdg := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_RUNTIME_DIR", xdg)
+			for _, isolated := range []bool{false, true} {
+				name, gcHome, want := "legacy_default", filepath.Join(home, ".gc"), filepath.Join(xdg, "gc")
+				if isolated {
+					name, gcHome = "explicit_isolated", t.TempDir()
+					want = gcHome
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Setenv("GC_HOME", gcHome)
+					if got := UsesIsolatedGCHomeOverride(); got != isolated {
+						t.Errorf("UsesIsolatedGCHomeOverride() = %v, want %v", got, isolated)
+					}
+					if got := RuntimeDir(); got != want {
+						t.Errorf("RuntimeDir() = %q, want %q", got, want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -308,7 +426,7 @@ func TestUsesIsolatedGCHomeOverride(t *testing.T) {
 }
 
 func TestUsesIsolatedGCHomeOverrideFalseForDefaultHome(t *testing.T) {
-	homeDir := t.TempDir()
+	homeDir := runtimeAccountHome(t)
 	t.Setenv("HOME", homeDir)
 	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
 	if UsesIsolatedGCHomeOverride() {
@@ -316,34 +434,38 @@ func TestUsesIsolatedGCHomeOverrideFalseForDefaultHome(t *testing.T) {
 	}
 }
 
-func TestUsesIsolatedGCHomeOverrideFalseForSymlinkedDefaultHome(t *testing.T) {
-	homeDir := t.TempDir()
-	defaultHome := filepath.Join(homeDir, ".gc")
-	if err := os.MkdirAll(defaultHome, 0o755); err != nil {
-		t.Fatal(err)
+func TestUsesIsolatedGCHomeOverrideFalseForEmptyOverride(t *testing.T) {
+	t.Setenv("GC_HOME", "")
+	if UsesIsolatedGCHomeOverride() {
+		t.Fatal("UsesIsolatedGCHomeOverride() = true, want false without an override")
 	}
-	symlinkHome := filepath.Join(homeDir, "default-home-link")
-	if err := os.Symlink(defaultHome, symlinkHome); err != nil {
+}
+
+func TestUsesIsolatedGCHomeOverrideFalseForSymlinkedDefaultHome(t *testing.T) {
+	homeDir := runtimeAccountHome(t)
+	symlinkHome := filepath.Join(t.TempDir(), "account-home-link")
+	if err := os.Symlink(homeDir, symlinkHome); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", symlinkHome)
+	t.Setenv("GC_HOME", filepath.Join(symlinkHome, ".gc"))
 	if UsesIsolatedGCHomeOverride() {
 		t.Fatal("UsesIsolatedGCHomeOverride() = true, want false for symlinked default home")
 	}
 }
 
 func TestUsesIsolatedGCHomeOverrideFalseForRelativeDefaultHome(t *testing.T) {
-	homeDir := t.TempDir()
-	defaultHome := filepath.Join(homeDir, ".gc")
-	if err := os.MkdirAll(defaultHome, 0o755); err != nil {
+	homeDir := runtimeAccountHome(t)
+	workingDir := t.TempDir()
+	relativeHome, err := filepath.Rel(workingDir, filepath.Join(homeDir, ".gc"))
+	if err != nil {
 		t.Fatal(err)
 	}
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(homeDir); err != nil {
+	if err := os.Chdir(workingDir); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -352,7 +474,7 @@ func TestUsesIsolatedGCHomeOverrideFalseForRelativeDefaultHome(t *testing.T) {
 		}
 	})
 	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", ".gc")
+	t.Setenv("GC_HOME", relativeHome)
 	if UsesIsolatedGCHomeOverride() {
 		t.Fatal("UsesIsolatedGCHomeOverride() = true, want false for relative default home")
 	}

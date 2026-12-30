@@ -14,12 +14,13 @@ package main
 // the claim.
 //
 // This predicate closes that with the same bounded shape as its two siblings:
-// observe, nudge, back off, give up. It re-delivers the agent's OWN configured
-// claim nudge (a seat whose step started gets the pool default when none is
-// configured; see below), which is idempotent by construction — re-running
-// `gc hook --claim` on a bead this session already owns returns action=work
-// reason=existing_assignment (the ga-i44k invariant), so a slot that was merely
-// slow re-reads its assignment instead of being handed a second one.
+// observe, nudge, back off, give up. It delivers the SDK's built-in claim line
+// whatever the agent's template configures as its nudge (a seat whose step
+// started gets the held-claim text; see below), which is idempotent by
+// construction — re-running `gc hook --claim` on a bead this session already
+// owns returns action=work reason=existing_assignment (the ga-i44k invariant),
+// so a slot that was merely slow re-reads its assignment instead of being
+// handed a second one.
 //
 // # The churn guard is provider idleness, and it is the predicate's job
 //
@@ -56,8 +57,8 @@ package main
 // running it, so it does not hold the nudge (ga-ba7k1f). A turn that dies on a
 // provider error leaves the seat at its prompt with its stamp and its claim,
 // and only a nudge brings it back. Once its pane has read quiet past the window
-// it gets the same bounded nudges as any seat, the pool default when its
-// template configures none, and when they are spent it is held as executing.
+// it gets the same bounded nudges as any seat, with the held-claim text, and
+// when they are spent it is held as executing.
 // The nudge is idempotent (the hook hands the seat back its own claim), so a
 // seat that ended its turn on purpose, waiting on a human approval, re-checks
 // and waits again.
@@ -181,8 +182,8 @@ const executionClaimNudgeLabel = "execution-claim-nudge"
 // safe: beginSessionDrainInfo is a no-op for a session already draining.
 const executionStalledLatchRetryAfter = 30 * time.Minute
 
-// nudgeStalledPoolExecution re-delivers the configured claim nudge to a pool slot
-// that HOLDS an in-progress claim it never started executing, and escalates once
+// nudgeStalledPoolExecution nudges a pool slot that HOLDS an in-progress claim
+// it never started executing with the built-in claim line, and escalates once
 // the bounded attempts are spent.
 //
 // work/workStores/workStoreRefs are the reconciler's index-aligned assigned-work
@@ -528,22 +529,25 @@ func (p poolExecutionBackstop) state(s beads.Bead, target backstopTarget) (same 
 	return same, atoiOr0(s.Metadata[executionClaimNudgeCountKey]), parseRFC3339OrZero(s.Metadata[executionClaimNudgeAtKey])
 }
 
-// content is built-in claim text, never the agent's configured nudge. A seat
-// whose stamp shows the marker's claim started this incarnation gets the
-// held-claim text whatever its template configures (heldClaimNudgeFor: the
-// started-rung text, which names the claim and carries no --drain-ack,
-// mc-ilr3b): its escalation is vetoed, so with nothing to send it would wait at
-// its prompt forever. Any other seat gets the claim line, but only when its
-// template configures a nudge (claimNudgeFor): with none there is nothing to
-// send, and it escalates after the grace. A seat seen started on a pass whose
-// stamp write failed gets the unstarted case; escalatesNext holds it until the
-// stamp lands. A started seat whose template names no configured agent gets
-// no text, and is held as executing, as in the stamp-failure case.
+// content is built-in claim text, chosen whatever the agent's template
+// configures as its nudge and never that text. A seat whose stamp shows the
+// marker's claim started this incarnation gets the held-claim text
+// (heldClaimNudgeFor: the started-rung text, which names the claim and carries
+// no --drain-ack, mc-ilr3b): its escalation is vetoed, so with nothing to send
+// it would wait at its prompt forever. Any other seat gets the claim line
+// (unstartedClaimNudgeFor), which carries no --drain-ack either: a quiet seat
+// can answer a nudge, so it is asked, up to the attempt cap, before it is
+// drained (#6748). A seat seen started on a pass whose stamp write failed gets
+// the unstarted case, and escalatesNext holds it once its attempts are spent.
+// A seat unstartedClaimNudgeFor sends nothing (its template names no
+// configured agent, or a one-shot agent's with no nudge) gets no text: a
+// started one is held as executing once a nudge falls due (escalatesNext),
+// and any other escalates after the grace.
 func (p poolExecutionBackstop) content(s beads.Bead) string {
 	if p.markedStarted(s, s.Metadata[executionClaimNudgeWorkKey]) {
 		return heldClaimNudgeFor(p.cfg, s, s.Metadata[executionClaimNudgeWorkKey])
 	}
-	return claimNudgeFor(p.cfg, s)
+	return unstartedClaimNudgeFor(p.cfg, s)
 }
 
 // revalidate re-reads the claim through the owning store's authoritative live
@@ -662,9 +666,10 @@ func (p poolExecutionBackstop) markedStarted(s beads.Bead, beadID string) bool {
 // beadID, and reports whether the evidence holds (it does even when the write
 // fails: the sighting is this pass's evidence, and the next pass reads again).
 // Once the stamp lands, the backstop's open notices are withdrawn, and so is
-// the slot's warm-bind claim notice (withdrawWarmBindNotice): they carry the
-// unstarted claim text, whose --drain-ack a started seat must not run
-// (mc-ilr3b), and the next attempt carries the held-claim text.
+// the slot's warm-bind claim notice (withdrawWarmBindNotice): they carry
+// unstarted claim text, the warm-bind notice's with a --drain-ack that a
+// started seat must not run (mc-ilr3b), and the next attempt carries the
+// held-claim text.
 func (p poolExecutionBackstop) markStarted(s *beads.Bead, beadID string) bool {
 	if writeSessionMetadata(p.store, s, map[string]string{executionClaimStartedKey: startedValue(*s, beadID)}, "execution-claim-started", p.stdout) {
 		withdrawBackstopNotices(p.store, s, executionClaimNudgeLabel, "the claimed step started", p.stdout)
@@ -774,10 +779,10 @@ func (p poolExecutionBackstop) exhausted(store beads.Store, s *beads.Bead, stdou
 	}, executionClaimNudgeLabel, stdout) {
 		return
 	}
-	// Report the attempts actually DELIVERED, not the cap. An agent with no
-	// configured nudge escalates at 0/3 having never been contacted, and an
-	// operator reading "after 3 attempts" there would go looking for three
-	// nudges that were never sent.
+	// Report the attempts actually DELIVERED, not the cap. A seat with no text
+	// to send (unstartedClaimNudgeFor) escalates at 0/3 having never been
+	// contacted, and an operator reading "after 3 attempts" there would go
+	// looking for three nudges that were never sent.
 	attempts := atoiOr0(s.Metadata[executionClaimNudgeCountKey])
 	p.emitStepStalled(s, beadID, attempts)
 	fmt.Fprintf(stdout, //nolint:errcheck // best-effort

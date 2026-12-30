@@ -1001,3 +1001,21 @@ func TestReconcileSessionBeads_ProgressStallDialogDismissIsFenced(t *testing.T) 
 		t.Fatalf("no fence check with the row's token in calls %v", env.sp.Calls)
 	}
 }
+
+// A min-floor idle worker is never recycled by the claim-less recycler, but a
+// dialog it is parked on is still dismissed: a worker frozen at a chooser
+// cannot take the work it is kept warm for.
+func TestReconcileSessionBeads_ProgressStallDismissesDialogOnMinFloorWorker(t *testing.T) {
+	env, session, sessionName := newProgressStallTestEnv(t)
+	env.cfg.Agents[0].MinActiveSessions = restartRequestTestIntPtr(1)
+	env.sp.SetPeekOutput(sessionName, sessionLimitChooserScreen)
+
+	env.reconcileAtPath(t.TempDir(), []beads.Bead{session})
+
+	if got := countRuntimeCalls(env.sp.Calls, "DismissMidSessionDialog"); got != 1 {
+		t.Fatalf("DismissMidSessionDialog calls = %d, want 1", got)
+	}
+	if !env.sp.IsRunning(sessionName) {
+		t.Fatalf("session %q recycled; a floor worker at a known dialog must have it dismissed", sessionName)
+	}
+}

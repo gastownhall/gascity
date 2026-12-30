@@ -853,6 +853,7 @@ export const zExternalAttachment = z.object({
 export const zExternalInboundMessage = z.object({
     actor: zExternalActor,
     attachments: z.array(zExternalAttachment).nullish(),
+    attribution: z.record(z.string(), z.string()).optional(),
     conversation: zConversationRef,
     dedup_key: z.string().optional(),
     explicit_target: z.string().optional(),
@@ -1034,6 +1035,11 @@ export const zInboundEventPayload = z.object({
     provider: z.string(),
     target_agent: z.string().optional(),
     target_session: z.string()
+});
+
+export const zLegNotice = z.object({
+    leg: z.string(),
+    reason: z.enum(['metadata_filter_unsupported'])
 });
 
 export const zListBodyBead = z.object({
@@ -3964,7 +3970,8 @@ export const zConversationTranscriptRecord = z.object({
     SchemaVersion: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     Sequence: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     SourceSessionID: z.string(),
-    Text: z.string()
+    Text: z.string(),
+    attribution: z.record(z.string(), z.string()).optional()
 });
 
 export const zInboundResult = z.object({
@@ -4125,7 +4132,8 @@ export const zWorkRateLimitedPayload = z.object({
 });
 
 export const zWorkReadyBody = z.object({
-    items: z.array(zReadyBead).nullable()
+    items: z.array(zReadyBead).nullable(),
+    notices: z.array(zLegNotice).nullish()
 });
 
 export const zWorkerOperationEventPayload = z.object({
@@ -10443,7 +10451,8 @@ export const zGetV0CityByCityNameEventsQuery = z.object({
     limit: z.coerce.bigint().gte(BigInt(0)).lte(BigInt(1000)).optional().default(BigInt(100)),
     type: z.string().optional(),
     actor: z.string().optional(),
-    since: z.string().optional()
+    since: z.string().optional(),
+    after_seq: z.string().optional()
 });
 
 /**
@@ -10682,6 +10691,7 @@ export const zGetV0CityByCityNameExtmsgTranscriptQuery = z.object({
     provider: z.string().optional(),
     account_id: z.string().optional(),
     conversation_id: z.string().optional(),
+    provider_message_id: z.string().optional(),
     parent_conversation_id: z.string().optional(),
     kind: z.string().optional(),
     after_sequence: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),

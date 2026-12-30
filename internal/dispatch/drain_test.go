@@ -312,6 +312,76 @@ func TestDrainProjectedBlockerIDsRoutesMemberDepsToOwningStore(t *testing.T) {
 	}
 }
 
+// colonRefusingStore refuses every point read of an id holding a ':' with an
+// error that is not a not-found, the way a remote store answers such an id in
+// a URL path.
+type colonRefusingStore struct{ beads.Store }
+
+func (s colonRefusingStore) Get(id string) (beads.Bead, error) {
+	if strings.Contains(id, ":") {
+		return beads.Bead{}, errors.New("show: bd serve at https://bd.example answered 404 ROUTE_NOT_FOUND")
+	}
+	return s.Store.Get(id)
+}
+
+// TestDrainProjectionGatesAnExternalLiteralWithoutReadingIt: a split-city
+// member's blocks edge to a typed literal ("discovered-from:<id>"), which bd
+// files as external to the member, is gated as a blocker no store holds and
+// read from no store. A store that refuses such an id would otherwise fail
+// the drain on every pass.
+func TestDrainProjectionGatesAnExternalLiteralWithoutReadingIt(t *testing.T) {
+	ambient := beads.NewMemStore()
+	memberStore := beads.NewMemStore()
+	member, err := memberStore.Create(beads.Bead{Title: "member", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const literal = "discovered-from:gc-77"
+	mustDepAdd(t, memberStore, member.ID, literal, "blocks")
+	manifest := drainManifest{Version: 1, Rows: []drainManifestRow{{Index: 0, MemberID: member.ID, ItemRootID: "root-member"}}}
+	opts := ProcessOptions{Work: beadstest.Work(colonRefusingStore{Store: memberStore}), MemberTail: true}
+	projection, err := drainProjectedBlockerIDs(beadstest.Graph(colonRefusingStore{Store: ambient}), beads.Bead{ID: "drain"}, member.ID, manifest, opts)
+	if err != nil {
+		t.Fatalf("drainProjectedBlockerIDs: %v", err)
+	}
+	if !slices.Equal(projection.Gated, []string{literal}) || len(projection.BlockerIDs) != 1 {
+		t.Fatalf("projection = %+v; want the item behind one cross-store gate for %s", projection, literal)
+	}
+}
+
+// TestDrainProjectionReadsASamePrefixBlockerHoldingAColon: a ':'-holding
+// blocker with the member's own bd prefix is a bead id bd accepts
+// (`bd create --id gc-a:b`), so the drain reads it: closed, it constrains
+// nothing, and no gate is minted for it.
+func TestDrainProjectionReadsASamePrefixBlockerHoldingAColon(t *testing.T) {
+	ambient := beads.NewMemStore()
+	memberStore := beads.NewMemStore()
+	memberStore.HonorExplicitIDs = true
+	blocker, err := memberStore.Create(beads.Bead{ID: "gc-a:b", Title: "closed blocker", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := memberStore.Close(blocker.ID); err != nil {
+		t.Fatal(err)
+	}
+	member, err := memberStore.Create(beads.Bead{Title: "member", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beads.BdIDPrefix(member.ID) != beads.BdIDPrefix(blocker.ID) {
+		t.Fatalf("fixture: %s and %s do not share bd's prefix", member.ID, blocker.ID)
+	}
+	mustDepAdd(t, memberStore, member.ID, blocker.ID, "blocks")
+	manifest := drainManifest{Version: 1, Rows: []drainManifestRow{{Index: 0, MemberID: member.ID, ItemRootID: "root-member"}}}
+	projection, err := drainProjectedBlockerIDs(beadstest.Graph(ambient), beads.Bead{ID: "drain"}, member.ID, manifest, ProcessOptions{Work: beadstest.Work(memberStore), MemberTail: true})
+	if err != nil {
+		t.Fatalf("drainProjectedBlockerIDs: %v", err)
+	}
+	if len(projection.Gated) != 0 || len(projection.BlockerIDs) != 0 {
+		t.Fatalf("projection = %+v; want nothing: %s is closed", projection, blocker.ID)
+	}
+}
+
 func TestProcessDrainSeparateSucceedsForEmptyInputConvoy(t *testing.T) {
 	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
@@ -3417,11 +3487,11 @@ func seedCoResidentDrainMember(t *testing.T) (work, graph prefixDeclaringStore, 
 // unread leg reported as drainBlockerSatisfied omits one on the claim that a
 // blocker it never saw is terminal.
 func TestClassifyDrainBlockerFaultIsAnErrorNeverAnOmittedEdge(t *testing.T) {
-	work, graph, _, _ := seedCoResidentDrainMember(t)
+	work, graph, _, member := seedCoResidentDrainMember(t)
 	hardErr := errors.New("work store unavailable")
 	opts := ProcessOptions{Work: beadstest.Work(drainGetErrorStore{Store: work, prefix: "wrk", err: hardErr}), MemberTail: true}
 
-	residence, err := classifyDrainBlocker(beadstest.Graph(graph), "wrk-blocker-1", opts)
+	residence, err := classifyDrainBlocker(beadstest.Graph(graph), member.ID, "wrk-blocker-1", opts)
 	if !errors.Is(err, hardErr) {
 		t.Fatalf("classifyDrainBlocker error = %v, want %v", err, hardErr)
 	}

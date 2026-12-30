@@ -540,6 +540,21 @@ func (e EventRotateArchiveCompressionStatus) Valid() bool {
 	}
 }
 
+// Defines values for LegNoticeReason.
+const (
+	MetadataFilterUnsupported LegNoticeReason = "metadata_filter_unsupported"
+)
+
+// Valid indicates whether the value is a known member of the LegNoticeReason enum.
+func (e LegNoticeReason) Valid() bool {
+	switch e {
+	case MetadataFilterUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for OpsRecordingDegradedPayloadGate.
 const (
 	OpsContent   OpsRecordingDegradedPayloadGate = "ops.content"
@@ -3221,6 +3236,9 @@ type ConversationTranscriptRecord struct {
 	Sequence          int64                `json:"Sequence"`
 	SourceSessionID   string               `json:"SourceSessionID"`
 	Text              string               `json:"Text"`
+
+	// Attribution Original adapter-asserted attribution strings; trusted only as far as the submitting adapter.
+	Attribution *map[string]string `json:"attribution,omitempty"`
 }
 
 // ConvoyAddInputBody defines model for ConvoyAddInputBody.
@@ -3630,15 +3648,18 @@ type ExternalAttachment struct {
 
 // ExternalInboundMessage defines model for ExternalInboundMessage.
 type ExternalInboundMessage struct {
-	Actor             ExternalActor         `json:"actor"`
-	Attachments       *[]ExternalAttachment `json:"attachments,omitempty"`
-	Conversation      ConversationRef       `json:"conversation"`
-	DedupKey          *string               `json:"dedup_key,omitempty"`
-	ExplicitTarget    *string               `json:"explicit_target,omitempty"`
-	ProviderMessageId string                `json:"provider_message_id"`
-	ReceivedAt        time.Time             `json:"received_at"`
-	ReplyToMessageId  *string               `json:"reply_to_message_id,omitempty"`
-	Text              string                `json:"text"`
+	Actor       ExternalActor         `json:"actor"`
+	Attachments *[]ExternalAttachment `json:"attachments,omitempty"`
+
+	// Attribution Adapter-defined attribution strings, asserted by the adapter; not independently verified.
+	Attribution       *map[string]string `json:"attribution,omitempty"`
+	Conversation      ConversationRef    `json:"conversation"`
+	DedupKey          *string            `json:"dedup_key,omitempty"`
+	ExplicitTarget    *string            `json:"explicit_target,omitempty"`
+	ProviderMessageId string             `json:"provider_message_id"`
+	ReceivedAt        time.Time          `json:"received_at"`
+	ReplyToMessageId  *string            `json:"reply_to_message_id,omitempty"`
+	Text              string             `json:"text"`
 }
 
 // ExtmsgAdapterInfo defines model for ExtmsgAdapterInfo.
@@ -3868,6 +3889,18 @@ type InboundResult struct {
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 }
 
+// LegNotice defines model for LegNotice.
+type LegNotice struct {
+	// Leg The store, by the label a failure of it is reported with: city, rig <name> or graph.
+	Leg string `json:"leg"`
+
+	// Reason Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.
+	Reason LegNoticeReason `json:"reason"`
+}
+
+// LegNoticeReason Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.
+type LegNoticeReason string
+
 // ListBodyAgentPatch defines model for ListBodyAgentPatch.
 type ListBodyAgentPatch struct {
 	// Items The list of items.
@@ -4086,7 +4119,7 @@ type ListBodySessionBindingRecord struct {
 
 // ListBodySessionResponse defines model for ListBodySessionResponse.
 type ListBodySessionResponse struct {
-	// ActiveWorkErrors Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread.
+	// ActiveWorkErrors Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget, or the store left unread because its last live read failed and its backoff (2s, doubling per consecutive failure to 30s) has not ended. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread; a partial result still answers the sessions its decoded rows hold.
 	ActiveWorkErrors *[]string `json:"active_work_errors,omitempty"`
 
 	// Items The list of items.
@@ -12717,6 +12750,9 @@ type WorkRateLimitedPayload struct {
 type WorkReadyBody struct {
 	// Items The ready work, in the query's order, cut to its limit: exactly the rows gc ready prints.
 	Items *[]ReadyBead `json:"items"`
+
+	// Notices Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each.
+	Notices *[]LegNotice `json:"notices,omitempty"`
 }
 
 // WorkerOperationEventPayload defines model for WorkerOperationEventPayload.
@@ -13137,6 +13173,9 @@ type GetV0CityByCityNameEventsParams struct {
 
 	// Since Filter events since duration ago (Go duration string, e.g. 5m).
 	Since *string `form:"since,omitempty" json:"since,omitempty"`
+
+	// AfterSeq Only return events with sequence number greater than this value. Omit to include events from the beginning (0 = no filter).
+	AfterSeq *string `form:"after_seq,omitempty" json:"after_seq,omitempty"`
 }
 
 // EmitEventParams defines parameters for EmitEvent.
@@ -13254,6 +13293,9 @@ type GetV0CityByCityNameExtmsgTranscriptParams struct {
 
 	// ConversationId Conversation ID.
 	ConversationId *string `form:"conversation_id,omitempty" json:"conversation_id,omitempty"`
+
+	// ProviderMessageId Exact provider message ID within the conversation. Returns at most one persisted entry, including its adapter-asserted attribution; the sequence cursor still applies.
+	ProviderMessageId *string `form:"provider_message_id,omitempty" json:"provider_message_id,omitempty"`
 
 	// ParentConversationId Parent conversation ID.
 	ParentConversationId *string `form:"parent_conversation_id,omitempty" json:"parent_conversation_id,omitempty"`
@@ -32680,6 +32722,22 @@ func NewGetV0CityByCityNameEventsRequest(server string, cityName string, params 
 
 		}
 
+		if params.AfterSeq != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "after_seq", *params.AfterSeq, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
 		queryURL.RawQuery = queryValues.Encode()
 	}
 
@@ -33683,6 +33741,22 @@ func NewGetV0CityByCityNameExtmsgTranscriptRequest(server string, cityName strin
 		if params.ConversationId != nil {
 
 			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "conversation_id", *params.ConversationId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
+		if params.ProviderMessageId != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "provider_message_id", *params.ProviderMessageId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
 				return nil, err
 			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
 				return nil, err
