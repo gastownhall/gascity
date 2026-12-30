@@ -53,27 +53,54 @@ func IsDirJunction(path string, info os.FileInfo) bool {
 		tag.ReparseTag == windows.IO_REPARSE_TAG_MOUNT_POINT
 }
 
-// CreateDirJunction creates a directory junction at link that points to the
-// absolute directory target. Unlike a symbolic link, a junction needs no
-// privilege, and it may point to another local volume. link must not exist.
-// The target is not required to exist; a junction to a missing directory
-// dangles the same way a symbolic link does.
-func CreateDirJunction(target, link string) (err error) {
+// CheckDirJunctionTarget reports why CreateDirJunction would refuse target:
+// it is not absolute, is not on a drive letter, or is too long. It does not
+// touch the filesystem, so a caller replacing a link can check the new target
+// before removing the old one.
+func CheckDirJunctionTarget(target string) error {
 	if !filepath.IsAbs(target) {
 		return fmt.Errorf("junction target %q is not absolute", target)
 	}
 	target = filepath.Clean(target)
-	printName := utf16.Encode([]rune(target))
-	substituteName := utf16.Encode([]rune(`\??\` + strings.TrimPrefix(target, `\\?\`)))
+	if !hasDriveLetter(strings.TrimPrefix(target, `\\?\`)) {
+		return fmt.Errorf("junction target %q is not on a drive letter: junctions need a local drive path", target)
+	}
+	if 8+junctionDataLen(junctionNames(target)) > windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
+		return fmt.Errorf("junction target %q is too long", target)
+	}
+	return nil
+}
+
+// junctionNames returns the substitute and print names a junction to the
+// clean path target stores.
+func junctionNames(target string) (substituteName, printName []uint16) {
+	return utf16.Encode([]rune(`\??\` + strings.TrimPrefix(target, `\\?\`))), utf16.Encode([]rune(target))
+}
+
+// junctionDataLen returns the reparse data length for the two names: four
+// uint16 name offsets/lengths, then both names NUL-terminated.
+func junctionDataLen(substituteName, printName []uint16) int {
+	return 8 + len(substituteName)*2 + 2 + len(printName)*2 + 2
+}
+
+// CreateDirJunction creates a directory junction at link that points to the
+// absolute directory target. Unlike a symbolic link, a junction needs no
+// privilege, and it may point to another local volume, but not to a network
+// (UNC) path. link must not exist.
+// The target is not required to exist; a junction to a missing directory
+// dangles the same way a symbolic link does.
+func CreateDirJunction(target, link string) (err error) {
+	if err := CheckDirJunctionTarget(target); err != nil {
+		return err
+	}
+	target = filepath.Clean(target)
+	substituteName, printName := junctionNames(target)
 
 	// REPARSE_DATA_BUFFER for IO_REPARSE_TAG_MOUNT_POINT: an 8-byte header,
 	// four uint16 name offsets/lengths, then both names NUL-terminated.
 	subBytes := len(substituteName) * 2
 	printBytes := len(printName) * 2
-	dataLen := 8 + subBytes + 2 + printBytes + 2
-	if 8+dataLen > windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
-		return fmt.Errorf("junction target %q is too long", target)
-	}
+	dataLen := junctionDataLen(substituteName, printName)
 	buf := make([]byte, 8+dataLen)
 	le := binary.LittleEndian
 	le.PutUint32(buf[0:], windows.IO_REPARSE_TAG_MOUNT_POINT)
@@ -116,6 +143,16 @@ func CreateDirJunction(target, link string) (err error) {
 		return fmt.Errorf("setting junction %q -> %q: %w", link, target, err)
 	}
 	return nil
+}
+
+// hasDriveLetter reports whether path's volume is a drive letter ("C:").
+func hasDriveLetter(path string) bool {
+	vol := filepath.VolumeName(path)
+	if len(vol) != 2 || vol[1] != ':' {
+		return false
+	}
+	letter := vol[0] | 0x20 // ASCII lower case
+	return 'a' <= letter && letter <= 'z'
 }
 
 // maxJunctionHops bounds ResolveDirJunctions against junction cycles.

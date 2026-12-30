@@ -5,6 +5,7 @@ package t3bridge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/google/uuid"
@@ -2028,6 +2030,13 @@ func buildThreadEnv(env map[string]string) map[string]string {
 	if tok := threadEnv["GC_INSTANCE_TOKEN"]; tok != "" {
 		threadEnv["BEADS_HOLDER_TOKEN"] = tok
 	}
+	// Forward bd's personal-remote opt-out as the session carries it (pinned
+	// on for every session; a config layer may opt back in), so the thread's
+	// bd never sends the user's saved login instead of the city's credential
+	// ladder. Placed before the doltlite branch so both return paths carry it.
+	if value := env[beads.BDPersonalRemotesOptOutEnv]; value != "" {
+		threadEnv[beads.BDPersonalRemotesOptOutEnv] = value
+	}
 	if strings.EqualFold(threadEnv["GC_BEADS_BACKEND"], "doltlite") || strings.EqualFold(env["BEADS_BACKEND"], "doltlite") {
 		for _, key := range []string{
 			"GC_DOLT_HOST",
@@ -2772,6 +2781,17 @@ func (p *Provider) ListRunning(prefix string) ([]string, error) {
 	return names, nil
 }
 
+// refuseRestriction is why T3 cannot start a session with cfg: it launches the
+// provider itself, always with full access. A setting may pass no flag, and the
+// command of a start_command may carry a flag that no setting names.
+func refuseRestriction(name string, cfg runtime.Config) error {
+	restriction := cmp.Or(config.RestrictingFlags(cfg.Command), cfg.PermissionRestriction)
+	if restriction == "" {
+		return nil
+	}
+	return fmt.Errorf("t3bridge: start %q: T3 runs every session with full access and cannot carry %s: use another session provider, or remove the restriction", name, restriction)
+}
+
 // Start creates or reuses a T3 thread for the named session and dispatches the
 // startup prompt and any nudge. It stops at the first phase boundary after ctx
 // ends: the worktree this call created is removed and the error wraps ctx's
@@ -2811,6 +2831,9 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return nil
 	}
 	if err := ctxEnded(); err != nil {
+		return err
+	}
+	if err := refuseRestriction(name, cfg); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "t3bridge: Start(%s) called, wsURL=%s\n", name, resolveWsURL())

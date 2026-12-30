@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +64,21 @@ func TestCreateDirJunctionRefusesARelativeTarget(t *testing.T) {
 	}
 	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused junction left %q behind: %v", link, err)
+	}
+}
+
+func TestCreateDirJunctionRefusesATargetOffADriveLetter(t *testing.T) {
+	for _, target := range []string{
+		`\\server\share\skill`,
+		`\\?\UNC\server\share\skill`,
+	} {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := CreateDirJunction(target, link); err == nil || !strings.Contains(err.Error(), "local drive path") {
+			t.Errorf("CreateDirJunction(%q) = %v, want a local drive path error", target, err)
+		}
+		if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("refused junction to %q left %q behind: %v", target, link, err)
+		}
 	}
 }
 

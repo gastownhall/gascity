@@ -111,14 +111,20 @@ var formulaSymlinkProbe = func() error { return symlinkProbe() }
 // reports the degraded mode.
 var formulaLinksSkippedReported sync.Map
 
+// removeFormulaLink removes a formula link that names the wrong formula.
+// Tests replace it to exercise a failed removal.
+var removeFormulaLink = os.Remove
+
 // skipFormulaSymlinks is ResolveFormulas without symlinks. It creates no
 // link and copies nothing. Links that no longer point at their winner are
 // removed rather than left naming a shadowed or deleted formula, and the
 // usual stale-link cleanup runs. Links that still point at their winner,
 // left by an earlier privileged run, are kept: they are correct, so bd may
-// see some pack formulas but never a wrong one. It returns errFormulaLinksSkipped the
-// first time it sees targetDir.
+// see some pack formulas but never a wrong one. A wrong link that cannot be
+// removed is reported on every call; otherwise it returns
+// errFormulaLinksSkipped the first time it sees targetDir.
 func skipFormulaSymlinks(targetDir, symlinkDir string, linkTargets map[string]string) error {
+	var errs []error
 	for linkName, srcPath := range linkTargets {
 		linkPath := filepath.Join(symlinkDir, linkName)
 		fi, err := os.Lstat(linkPath)
@@ -126,10 +132,13 @@ func skipFormulaSymlinks(targetDir, symlinkDir string, linkTargets map[string]st
 			continue
 		}
 		if existing, readErr := os.Readlink(linkPath); readErr != nil || existing != srcPath {
-			os.Remove(linkPath) //nolint:errcheck // best-effort cleanup
+			if err := removeFormulaLink(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("removing stale formula link %q: %w", linkPath, err))
+			}
 		}
 	}
-	if err := cleanStaleFormulaSymlinks(symlinkDir, linkTargets); err != nil {
+	errs = append(errs, cleanStaleFormulaSymlinks(symlinkDir, linkTargets))
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 	if _, reported := formulaLinksSkippedReported.LoadOrStore(filepath.Clean(targetDir), true); reported {

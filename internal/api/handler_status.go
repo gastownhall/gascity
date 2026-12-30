@@ -133,7 +133,7 @@ func (s *Server) humaHandleStatus(ctx context.Context, input *StatusInput) (*Ind
 		return s.freshStatusOutput(ctx, cacheKey, input.Lite)
 	}
 	index := s.latestIndex()
-	bucket := responseCacheTimeBucket(time.Now())
+	bucket := responseCacheTimeBucket(s.responseCacheNow())
 	if !blocking {
 		if hit, ok := cachedResponseAs[indexedResponse[StatusBody]](s, cacheKey, bucket); ok {
 			f := statusCacheFreshness(hit.Body, cacheAgeSeconds(work))
@@ -336,7 +336,7 @@ func (s *Server) runStatusBuild(cacheKey string, lite bool, b *statusBuild) {
 		}()
 		index := s.latestIndex()
 		built := indexedResponse[StatusBody]{Index: index, Body: s.buildStatusBody(ctx, lite)}
-		s.storeResponse(cacheKey, responseCacheTimeBucket(time.Now()), built)
+		s.storeResponse(cacheKey, responseCacheTimeBucket(s.responseCacheNow()), built)
 		b.built = &built
 	})
 }

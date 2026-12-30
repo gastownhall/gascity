@@ -34,6 +34,7 @@
 package materialize
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -44,11 +45,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/bootstrap"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/pathutil"
 )
 
@@ -1053,12 +1057,22 @@ func canonicalizePath(path string) (string, error) { //nolint:unparam // error s
 // replace it to exercise the junction fallback.
 var symlinkFunc = os.Symlink
 
+// junctionGitCheck reports, once per process, why the installed Git cannot be
+// trusted with directory junctions in a worktree, or nil when it can.
+var junctionGitCheck = sync.OnceValue(func() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return git.CheckWorktreeRemoveKeepsJunctionTargets(ctx)
+})
+
 // atomicSymlink creates or replaces a symlink at path pointing to
 // target via tmp-then-rename. POSIX rename(2) is atomic, so observers
 // never see a missing or partially-written symlink during replacement.
 //
 // On Windows without the symlink privilege it links with a directory
-// junction instead (see replaceWithJunction), which is not atomic. An
+// junction instead (see replaceWithJunction), which is not atomic. It
+// refuses to, leaving path as it was, when the installed Git would delete the
+// skill's files through the junction on worktree removal. An
 // existing junction at path is removed before the rename even when the
 // symlink is created, because Windows refuses to rename onto a junction;
 // that replacement is not atomic either.
@@ -1070,6 +1084,9 @@ func atomicSymlink(target, path string) error {
 	}
 	if err := symlinkFunc(target, tmp); err != nil {
 		if fsys.IsSymlinkPrivilegeError(err) {
+			if gitErr := junctionGitCheck(); gitErr != nil {
+				return fmt.Errorf("creating temp symlink %q: %w; refusing the junction fallback: %w", tmp, err, gitErr)
+			}
 			if jerr := replaceWithJunction(target, path); jerr != nil {
 				return fmt.Errorf("creating temp symlink %q: %w; junction fallback: %w", tmp, err, jerr)
 			}
@@ -1091,12 +1108,16 @@ func atomicSymlink(target, path string) error {
 }
 
 // replaceWithJunction points path at the directory target with a Windows
-// directory junction, removing a link already at path first. Windows
-// refuses to rename onto an existing junction, so a replacement is
+// directory junction, removing a link already at path first. A target no
+// junction can point to is refused before that, leaving the link in place.
+// Windows refuses to rename onto an existing junction, so a replacement is
 // remove-then-create and not atomic: a reader can briefly find the name
 // missing, and a failed create leaves it missing until the next pass.
 // Anything at path other than a symlink or junction is left alone.
 func replaceWithJunction(target, path string) error {
+	if err := fsys.CheckDirJunctionTarget(target); err != nil {
+		return err
+	}
 	if info, err := os.Lstat(path); err == nil {
 		if !fsys.IsSymlinkOrJunction(path, info) {
 			return fmt.Errorf("%q is not a link", path)

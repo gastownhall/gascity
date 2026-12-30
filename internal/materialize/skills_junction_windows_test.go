@@ -3,6 +3,7 @@
 package materialize
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,10 +15,12 @@ import (
 )
 
 // withoutSymlinkPrivilege makes atomicSymlink fail the way it does on
-// Windows without Developer Mode or elevation.
+// Windows without Developer Mode or elevation, with a git that is safe with
+// junctions.
 func withoutSymlinkPrivilege(t *testing.T) {
-	old := symlinkFunc
-	t.Cleanup(func() { symlinkFunc = old })
+	old, oldCheck := symlinkFunc, junctionGitCheck
+	t.Cleanup(func() { symlinkFunc, junctionGitCheck = old, oldCheck })
+	junctionGitCheck = func() error { return nil }
 	symlinkFunc = func(oldname, newname string) error {
 		return &os.LinkError{Op: "symlink", Old: oldname, New: newname, Err: windows.ERROR_PRIVILEGE_NOT_HELD}
 	}
@@ -231,4 +234,59 @@ func TestRunReplacesJunctionWhenLinkCreationSucceeds(t *testing.T) {
 		t.Fatalf("materialized = %v, skipped = %+v, warnings = %v", res.Materialized, res.Skipped, res.Warnings)
 	}
 	checkJunction(t, filepath.Join(sink, "mine"), filepath.Join(src, "new"))
+}
+
+// With a git that deletes through junctions, no junction is created, and a
+// drifted one is left as it was rather than removed.
+func TestRunRefusesJunctionsOnUnsafeGit(t *testing.T) {
+	withoutSymlinkPrivilege(t)
+	unsafeGit := errors.New("found Git 2.53.0.windows.4")
+	junctionGitCheck = func() error { return unsafeGit }
+	src := t.TempDir()
+	mkSkill(t, src, "old")
+	mkSkill(t, src, "new")
+	run := func(sink string) (Result, error) {
+		return Run(Request{
+			SinkDir:    sink,
+			Desired:    []SkillEntry{{Name: "mine", Source: filepath.Join(src, "new"), Origin: "city"}},
+			OwnedRoots: []string{src},
+		})
+	}
+
+	t.Run("fresh", func(t *testing.T) {
+		sink := filepath.Join(t.TempDir(), "skills")
+		if _, err := run(sink); !errors.Is(err, unsafeGit) {
+			t.Fatalf("Run = %v, want the git error", err)
+		}
+		if _, err := os.Lstat(filepath.Join(sink, "mine")); !os.IsNotExist(err) {
+			t.Fatalf("a link was created (err=%v)", err)
+		}
+	})
+
+	t.Run("drifted", func(t *testing.T) {
+		sink := filepath.Join(t.TempDir(), "skills")
+		mustJunction(t, filepath.Join(src, "old"), filepath.Join(sink, "mine"))
+		res, err := run(sink)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Materialized) != 0 || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], unsafeGit.Error()) {
+			t.Fatalf("materialized = %v, warnings = %v, want one warning naming git", res.Materialized, res.Warnings)
+		}
+		checkJunction(t, filepath.Join(sink, "mine"), filepath.Join(src, "old"))
+	})
+}
+
+// A target no junction can point to is refused before the old link is
+// removed, so the skill stays linked.
+func TestReplaceWithJunctionKeepsLinkOnUnsupportedTarget(t *testing.T) {
+	src := t.TempDir()
+	mkSkill(t, src, "old")
+	link := filepath.Join(t.TempDir(), "skills", "mine")
+	mustJunction(t, filepath.Join(src, "old"), link)
+
+	if err := replaceWithJunction(`\\server\share\skill`, link); err == nil {
+		t.Fatal("replaceWithJunction accepted a UNC target")
+	}
+	checkJunction(t, link, filepath.Join(src, "old"))
 }

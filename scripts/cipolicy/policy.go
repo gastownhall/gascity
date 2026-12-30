@@ -405,7 +405,9 @@ const (
 	//
 	// Rehashed for the merge of the whole-module compile bump above with the
 	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
-	expectedCIExecutionHash     = "adef254c2799fde52c4c78c527aca6a1ce215f1055b615d2972465e43e1a62bf"
+	// F1: one named herdr prompt-suffix test in the existing native Windows job,
+	// retaining its verbose output and exit status in windows-native.log.
+	expectedCIExecutionHash     = "6ab2e94864d73d99224acfdfff38fcd87fae6b4a169ebe8bf0ddf136986ff325"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
@@ -448,8 +450,20 @@ const (
 	// job, nightly-summary: ubuntu-latest, timeout-minutes 5, `if: always()`,
 	// needs every other Nightly job, one python3 step fed by a dedicated
 	// needs.<job>.result env var per dependency that fails closed on anything
-	// but "success"; no new trigger, permission or secret.
-	expectedNightlyExecutionHash = "adfd68dfb5d2c4285bb6cf2ecf5a81ea1446fa54e2bf2a39aa5dd4e4581153cf"
+	// but "success"; no new trigger, permission or secret. Then (PHASE3 P3-09:
+	// the split-storage rc1 half runs on the bd that release shipped with) the
+	// tier-b job gains one step after the v1.5.0-rc1 tag fetch:
+	// `.github/scripts/install-bd-archive.sh v1.3.1` into
+	// $RUNNER_TEMP/bd-split-rc1 (BD_INSTALL_BIN_DIR), exporting
+	// GC_ACCEPTANCE_SPLIT_RC1_BD_BIN through GITHUB_ENV for the split-storage
+	// upgrade scenario's v1.5.0-rc1 half; no new job, trigger, permission or
+	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
+	// link): the workflow BD_VERSION env value only. Then Beads v1.4.0 ->
+	// v1.4.2: the workflow BD_VERSION env value only. Then Beads v1.4.2 ->
+	// v1.5.0-rc.1 (the beads 1.5 link): the workflow BD_VERSION env value only.
+	// Then v1.5.0-rc.1 -> v1.5.0-rc.2: the workflow BD_VERSION env value only.
+	// Then v1.5.0-rc.2 -> v1.5.0-rc.3: the workflow BD_VERSION env value only.
+	expectedNightlyExecutionHash = "e97e420b5f5152ebf72774b5e1f2f561035e4dbce6482876fd9366903f22dc2f"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version

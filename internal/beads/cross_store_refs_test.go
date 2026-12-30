@@ -73,7 +73,7 @@ func TestGetManyReadsACachedBdLegWithOneShow(t *testing.T) {
 		if len(found) != 2 || found["gc-1"].Status != "open" || found["gc-2"].Status != "closed" {
 			t.Errorf("%s: GetMany = %+v, want gc-1 open and gc-2 closed, gc-3 absent", leg.name, found)
 		}
-		if got, want := runner.took(), []string{"bd show --json gc-1 gc-2 gc-3"}; !slices.Equal(got, want) {
+		if got, want := runner.took(), []string{"bd show --json -- gc-1 gc-2 gc-3"}; !slices.Equal(got, want) {
 			t.Errorf("%s: GetMany ran %q, want only %q: a by-id read is keyed", leg.name, got, want)
 		}
 	}
@@ -197,5 +197,74 @@ func TestGetManyOverACachedNativeLegIsKeyed(t *testing.T) {
 	}
 	if len(found) != 2 || found[open.ID].Status != "open" || found[closed.ID].Status != "closed" {
 		t.Errorf("GetMany = %+v, want %s open and %s closed, gc-absent absent", found, open.ID, closed.ID)
+	}
+}
+
+// TestBlockingTargetIsExternalLiteral pins the rule to bd's own
+// (issueops.IsExternalDepTarget: a target whose bd prefix differs from its
+// dependent's is external), restricted to targets holding a ':'. Every typed
+// literal has its type's prefix, so it is external to its dependent; a
+// same-prefix target is an issues-table edge bd files under a foreign key, a
+// bead id, whatever it holds; a cross-prefix target with no ':' is a bead
+// another store may hold. Whitespace decides nothing.
+func TestBlockingTargetIsExternalLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		dependent, target string
+		want              bool
+	}{
+		{"gc-1", "discovered-from:gc-2", true},
+		{"gc-1", "related:gc-2", true},
+		{"bd-dependent", "discovered-from:bd-origin", true},
+		{"gc-1", "external:gc-2", true}, // bd's other external shape, as bd judges it raw
+		{"gc-1", "external:rig:capability", true},
+		{"gc-1", "ops-a:b", true}, // a cross-prefix ':' id: bd files it external and never blocks on it
+		{"gc-1", "noprefix:x", true},
+		{"gc-1", "gc-a:b", false}, // same prefix: bd's issues table, under a foreign key
+		{"gc-1", "gc-relic:1", false},
+		{"bd-dependent", "bd-a:b", false},
+		{"gc-ops-1", "gc-a:b", false}, // bd's prefix stops at the first '-'
+		{"discovered-x", "discovered-from:gc-2", false},
+		{"gc-1", "ops-2", false}, // cross-prefix, no ':': read on a split city
+		{"gc-1", "gc-2", false},
+		{"gc-1", "gc 2", false},
+		{"gc-1", "", false},
+	} {
+		if got := beads.BlockingTargetIsExternalLiteral(tc.dependent, tc.target); got != tc.want {
+			t.Errorf("BlockingTargetIsExternalLiteral(%q, %q) = %v, want %v", tc.dependent, tc.target, got, tc.want)
+		}
+	}
+}
+
+// TestGetManyReadsAnIDHoldingAColon: GetMany reads every id it is given, ':'
+// or not, in one batch. A bead id bd accepts but never mints ("gc-a:b", a
+// drain control or a manifest row created with an explicit id) is a bead like
+// any other, and a caller that acts on its absence (a gate retired for a drain
+// control the read skipped) would act on a read never made. The one target a
+// reader leaves out is the one beads.BlockingTargetIsExternalLiteral names,
+// and that is the caller's to leave out.
+func TestGetManyReadsAnIDHoldingAColon(t *testing.T) {
+	runner := &showOnlyBdRunner{rows: map[string]string{
+		"gc-1":     `{"id":"gc-1","title":"one","status":"open","issue_type":"task"}`,
+		"gc-ctl:1": `{"id":"gc-ctl:1","title":"drain control","status":"open","issue_type":"task"}`,
+	}}
+	bd := beads.NewBdStore("/city", runner.run)
+	for _, leg := range []struct {
+		name  string
+		store beads.Store
+	}{
+		{"bare", bd},
+		{"cached", beads.NewCachingStoreForTest(bd, nil)},
+	} {
+		runner.took()
+		found, err := beads.GetMany(leg.store, []string{"gc-1", "gc-ctl:1", "gc-a:b"})
+		if err != nil {
+			t.Fatalf("%s: GetMany: %v", leg.name, err)
+		}
+		if len(found) != 2 || found["gc-1"].Status != "open" || found["gc-ctl:1"].Status != "open" {
+			t.Errorf("%s: GetMany = %+v, want gc-1 and gc-ctl:1, both open, and gc-a:b absent", leg.name, found)
+		}
+		if got, want := runner.took(), []string{"bd show --json -- gc-1 gc-ctl:1 gc-a:b"}; !slices.Equal(got, want) {
+			t.Errorf("%s: GetMany ran %q, want %q: every id is read", leg.name, got, want)
+		}
 	}
 }

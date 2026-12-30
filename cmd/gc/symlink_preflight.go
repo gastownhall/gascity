@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,8 +9,10 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/git"
 )
 
 // symlinkPreflight probes whether this process can create a directory
@@ -40,39 +43,77 @@ var symlinkProbe = sync.OnceValue(func() error {
 	return symlinkPreflight(goruntime.GOOS, os.Symlink)
 })
 
-// warnIfSymlinksUnavailable prints a one-line warning for command when the
-// probe fails. gc still runs without symlinks: formula links are skipped
-// and skills use directory junctions (see the windows-symlinks doctor check).
-func warnIfSymlinksUnavailable(command string, probe func() error, stderr io.Writer) {
-	if err := probe(); err != nil {
-		fmt.Fprintf(stderr, "gc %s: warning: %v; continuing without symlinks, see gc doctor\n", command, err) //nolint:errcheck // best-effort stderr
+// junctionGitCheck reports, once per process, why the installed Git cannot be
+// trusted with the directory junctions gc uses when symlinks are unavailable,
+// or nil when it can.
+var junctionGitCheck = sync.OnceValue(func() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return git.CheckWorktreeRemoveKeepsJunctionTargets(ctx)
+})
+
+// checkSymlinksOrSafeGit decides whether command may run. With symlinks it
+// may, and gitCheck is not called. Without them gc still runs (formula links
+// are skipped and skills use directory junctions, see the windows-symlinks
+// doctor check) after a one-line warning, but only if gitCheck passes: older
+// Git deletes the pack files behind a junction when it removes a worktree.
+// Otherwise it prints a one-line refusal and returns the error.
+func checkSymlinksOrSafeGit(command string, probe, gitCheck func() error, stderr io.Writer) error {
+	probeErr := probe()
+	if probeErr == nil {
+		return nil
 	}
+	if gitErr := gitCheck(); gitErr != nil {
+		err := fmt.Errorf("refusing to run without symbolic links: %w (%w)", gitErr, probeErr)
+		fmt.Fprintf(stderr, "gc %s: %v\n", command, err) //nolint:errcheck // best-effort stderr
+		return err
+	}
+	fmt.Fprintf(stderr, "gc %s: warning: %v; continuing without symlinks, see gc doctor\n", command, probeErr) //nolint:errcheck // best-effort stderr
+	return nil
 }
 
 // windowsSymlinksCheck reports whether gc runs without symlinks on Windows,
-// and what that costs.
+// what that costs, and whether the installed Git makes gc refuse to.
 type windowsSymlinksCheck struct {
-	probe func() error
+	probe    func() error
+	gitCheck func() error
 }
 
 // newWindowsSymlinksCheck returns the windows-symlinks doctor check, or nil
 // on platforms where every process can create symlinks.
-func newWindowsSymlinksCheck(goos string, probe func() error) doctor.Check {
+func newWindowsSymlinksCheck(goos string, probe, gitCheck func() error) doctor.Check {
 	if goos != "windows" {
 		return nil
 	}
-	return &windowsSymlinksCheck{probe: probe}
+	return &windowsSymlinksCheck{probe: probe, gitCheck: gitCheck}
+}
+
+// registerWindowsSymlinksCheck registers the windows-symlinks doctor check on
+// the platform it applies to.
+func registerWindowsSymlinksCheck(register func(doctor.Check)) {
+	if c := newWindowsSymlinksCheck(goruntime.GOOS, symlinkProbe, junctionGitCheck); c != nil {
+		register(c)
+	}
 }
 
 // Name returns the check identifier.
 func (c *windowsSymlinksCheck) Name() string { return "windows-symlinks" }
 
-// Run probes symlink creation and, when it fails, explains the degraded mode.
+// Run probes symlink creation and, when it fails, explains the degraded mode
+// or, with a Git that is unsafe with junctions, why gc refuses to run.
 func (c *windowsSymlinksCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	r := &doctor.CheckResult{Name: c.Name(), Status: doctor.StatusOK}
 	err := c.probe()
 	if err == nil {
 		r.Message = "symbolic links are available"
+		return r
+	}
+	if gitErr := c.gitCheck(); gitErr != nil {
+		r.Status = doctor.StatusError
+		r.Severity = doctor.SeverityBlocking
+		r.Message = "symbolic links are unavailable and the installed Git is not safe with directory junctions: gc refuses to run"
+		r.Details = []string{err.Error(), gitErr.Error()}
+		r.FixHint = "install Git for Windows 2.54.0 or later, enable Windows Developer Mode, or run gc in an elevated shell"
 		return r
 	}
 	r.Status = doctor.StatusWarning

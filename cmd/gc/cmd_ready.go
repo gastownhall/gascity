@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/readywork"
@@ -106,12 +107,33 @@ func (f readyFlags) validate() error {
 	return f.query.Validate()
 }
 
-// read answers the flags in-process over legs.
-func (f readyFlags) read(legs []readywork.Leg) ([]readywork.ReadyBead, error) {
+// read answers the flags in-process over legs, under ctx.
+func (f readyFlags) read(ctx context.Context, legs []readywork.Leg) ([]readywork.ReadyBead, error) {
 	if f.untilUnblocked {
-		return readywork.ReadUntilUnblocked(context.Background(), legs, f.query)
+		return readywork.ReadUntilUnblocked(ctx, legs, f.query)
 	}
-	return readywork.Read(legs, f.query)
+	return readywork.ReadContext(ctx, legs, f.query)
+}
+
+// readyLegNoticeWarner returns the observer that warns on stderr once for each
+// store a read answered as empty instead of failing on (readywork.LegNotice),
+// whichever route read it: the controller relays its notices, the in-process
+// read reports its own, and a store both routes report is warned about once.
+// The line goes to stderr only: a work query's stdout is the answer, and gc
+// hook can inject it into an agent's context. gc hook forwards the line from
+// a successful work query's stderr (forwardWorkQueryWarnings).
+func readyLegNoticeWarner(stderr io.Writer) func(readywork.LegNotice) {
+	var mu sync.Mutex
+	warned := make(map[readywork.LegNotice]bool)
+	return func(n readywork.LegNotice) {
+		mu.Lock()
+		defer mu.Unlock()
+		if warned[n] {
+			return
+		}
+		warned[n] = true
+		fmt.Fprintln(stderr, n.Warning()) //nolint:errcheck // best-effort stderr
+	}
 }
 
 // registerReadyFlags binds the `gc ready` flag surface onto cmd.
@@ -169,7 +191,8 @@ func cmdReady(flags readyFlags, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if rows, ok := readyThroughController(cityPath, flags.query, stderr); ok {
+	ctx := readywork.WithLegNotices(context.Background(), readyLegNoticeWarner(stderr))
+	if rows, ok := readyThroughController(ctx, cityPath, flags.query, stderr); ok {
 		if flags.untilUnblocked {
 			// The controller answers the whole window with every row resolved, and
 			// its cut is the in-process read's answer. A row past the cut that cannot
@@ -206,7 +229,7 @@ func cmdReady(flags readyFlags, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	rows, err := flags.read(legs)
+	rows, err := flags.read(ctx, legs)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -249,13 +272,13 @@ var readyAPIClient = supervisorFallthroughAPIClient
 // reload), a store the controller could not read, a transport error or a
 // timeout. That read is the one `gc ready` made before the endpoint existed, so
 // falling back to it is always safe. GC_NO_API forces it.
-func readyThroughController(cityPath string, q readywork.Query, stderr io.Writer) ([]readywork.ReadyBead, bool) {
+func readyThroughController(ctx context.Context, cityPath string, q readywork.Query, stderr io.Writer) ([]readywork.ReadyBead, bool) {
 	client, reason := readyAPIClient(cityPath)
 	if client == nil {
 		logRoute(stderr, "ready", "fallback", reason)
 		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), readyAPITimeout)
+	ctx, cancel := context.WithTimeout(ctx, readyAPITimeout)
 	defer cancel()
 	rows, err := client.ReadyWork(ctx, q)
 	if err != nil {

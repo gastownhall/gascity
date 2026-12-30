@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,6 +64,8 @@ func bdTestCmd() {
 		code = doBdShow(store, rest)
 	case "ready":
 		code = doBdReady(store, rest)
+	case "dep":
+		code = doBdDep(store, rest)
 	case "init", "config", "migrate":
 		// No-op stubs used by gc-beads-bd.sh during finalize. The
 		// file-backed store does not need schema seeding, so accept
@@ -213,5 +216,81 @@ func doBdReady(store beads.Store, args []string) int {
 	default:
 		writeBeadTable(ready, os.Stdout, false)
 	}
+	return 0
+}
+
+// doBdDep answers `bd dep list` in the two shapes bd prints: for several
+// anchors the raw dependency records, and for one anchor the beads it depends
+// on (or, with --direction=up, the beads that depend on it), each carrying its
+// dependency_type.
+func doBdDep(store beads.Store, args []string) int {
+	if len(args) == 0 || args[0] != "list" {
+		fmt.Fprintf(os.Stderr, "bd dep: unknown subcommand %q\n", strings.Join(args, " "))
+		return 1
+	}
+	direction := "down"
+	var ids []string
+	for _, arg := range args[1:] {
+		switch {
+		case arg == "--json" || arg == "--":
+		case strings.HasPrefix(arg, "--direction="):
+			direction = strings.TrimPrefix(arg, "--direction=")
+		default:
+			ids = append(ids, arg)
+		}
+	}
+	if len(ids) == 0 {
+		fmt.Fprintln(os.Stderr, "bd dep list: missing issue ID")
+		return 1
+	}
+	var out any
+	if len(ids) > 1 {
+		type record struct {
+			IssueID     string `json:"issue_id"`
+			DependsOnID string `json:"depends_on_id"`
+			Type        string `json:"type"`
+		}
+		records := []record{}
+		for _, id := range slices.Compact(slices.Clone(ids)) {
+			deps, err := store.DepList(id, direction)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bd dep list: %v\n", err)
+				return 1
+			}
+			for _, d := range deps {
+				records = append(records, record{IssueID: d.IssueID, DependsOnID: d.DependsOnID, Type: d.Type})
+			}
+		}
+		out = records
+	} else {
+		type row struct {
+			beads.Bead
+			DependencyType string `json:"dependency_type"`
+		}
+		rows := []row{}
+		deps, err := store.DepList(ids[0], direction)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "bd dep list: %v\n", err)
+			return 1
+		}
+		for _, d := range deps {
+			other := d.DependsOnID
+			if direction == "up" {
+				other = d.IssueID
+			}
+			b, err := store.Get(other)
+			if err != nil {
+				continue
+			}
+			rows = append(rows, row{Bead: b, DependencyType: d.Type})
+		}
+		out = rows
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bd dep list: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(os.Stdout, string(data)) //nolint:errcheck // best-effort stdout
 	return 0
 }

@@ -126,11 +126,15 @@ func GlobalFlagSpecs() []FlagSpec {
 }
 
 // ParsedFlag is one flag occurrence, named by its long name. Value is the
-// stated value; for a bool flag it is "true" or "false".
+// stated value; for a bool flag it is "true" or "false". Spelling is how the
+// argv named it: "--name" (also for `--name=value`), or "-x" for a shorthand,
+// alone, inside a run (`-qx`), or with its value attached (`-xVALUE`,
+// `-x=value`).
 type ParsedFlag struct {
-	Long  string
-	Value string
-	Bool  bool
+	Long     string
+	Value    string
+	Bool     bool
+	Spelling string
 }
 
 // ParsedArgs is an argv as pflag parses it: the flag occurrences in order and
@@ -191,7 +195,7 @@ func ParseArgs(specs []FlagSpec, args []string) (ParsedArgs, error) {
 		}
 	}
 	var out ParsedArgs
-	set := func(spec FlagSpec, value string) error {
+	set := func(spec FlagSpec, spelling, value string) error {
 		if !spec.TakesValue {
 			b, err := strconv.ParseBool(value)
 			if err != nil {
@@ -199,7 +203,7 @@ func ParseArgs(specs []FlagSpec, args []string) (ParsedArgs, error) {
 			}
 			value = strconv.FormatBool(b)
 		}
-		out.Flags = append(out.Flags, ParsedFlag{Long: spec.Long, Value: value, Bool: !spec.TakesValue})
+		out.Flags = append(out.Flags, ParsedFlag{Long: spec.Long, Value: value, Bool: !spec.TakesValue, Spelling: spelling})
 		return nil
 	}
 	for len(args) > 0 {
@@ -230,7 +234,7 @@ func ParseArgs(specs []FlagSpec, args []string) (ParsedArgs, error) {
 			default:
 				return ParsedArgs{}, fmt.Errorf("%w: --%s", errNeedsArgument, name)
 			}
-			if err := set(spec, value); err != nil {
+			if err := set(spec, "--"+name, value); err != nil {
 				return ParsedArgs{}, err
 			}
 		default:
@@ -254,7 +258,7 @@ func ParseArgs(specs []FlagSpec, args []string) (ParsedArgs, error) {
 				default:
 					return ParsedArgs{}, fmt.Errorf("%w: %q in %s", errNeedsArgument, shorts[:1], s)
 				}
-				if err := set(spec, value); err != nil {
+				if err := set(spec, c, value); err != nil {
 					return ParsedArgs{}, err
 				}
 			}

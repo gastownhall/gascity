@@ -40,7 +40,7 @@ func TestBuildDoctorChecks_NameSetUnchanged(t *testing.T) {
 	if goruntime.GOOS == "windows" {
 		// bd can be a batch file, and symlinks can need privilege, only on
 		// Windows, so only there are those checks registered.
-		want = strings.Replace(want, "beads-role\n", "beads-role\nbd-batch-file\nwindows-symlinks\n", 1)
+		want = strings.Replace(want, "bd-version-range\n", "bd-version-range\nbd-batch-file\nwindows-symlinks\n", 1)
 	}
 	got := strings.Join(names, "\n")
 	if got != want {

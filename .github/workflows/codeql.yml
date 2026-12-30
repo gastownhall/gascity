@@ -50,7 +50,19 @@ jobs:
     name: Analyze (${{ matrix.language }})
     needs: runner-policy
     # A merge group runs only the merge-group step: a 2 vCPU runner.
-    runs-on: ${{ github.event_name == 'merge_group' && needs.runner-policy.outputs.runner_2vcpu || needs.runner-policy.outputs.runner_16vcpu }}
+    # Outside a merge group the Go leg is CPU-bound (autobuild and
+    # extraction): its p50 wall time on 16 vCPU grew from 3.4 to 5.0 min by
+    # November 2026, making it one of the slowest required checks on a
+    # pull request. It trials a 32 vCPU runner. The CodeQL init's
+    # threads/ram inputs stay at their default (0: all cores, most of the
+    # RAM), so autobuild and the extractor use the extra cores with no
+    # override. The other three legs (actions, javascript-typescript,
+    # python; build-mode none) took under a minute on 16 vCPU and are not
+    # CPU-bound, so they run on 2 vCPU.
+    runs-on: >-
+      ${{ github.event_name == 'merge_group' && needs.runner-policy.outputs.runner_2vcpu
+      || matrix.language == 'go' && needs.runner-policy.outputs.runner_32vcpu
+      || needs.runner-policy.outputs.runner_2vcpu }}
     timeout-minutes: 30
     permissions:
       actions: read

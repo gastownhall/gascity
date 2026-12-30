@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -28,7 +29,7 @@ import (
 // the session id and the currently-processing bead off the caller's coherent
 // typed Info (Info.ID / Info.CurrentlyProcessingBeadID, both verbatim raw
 // mirrors); the fold the caller applies keeps the snapshot in step.
-func recordCurrentBeadIDOnWake(info sessionpkg.Info, sessFront *sessionpkg.Store, beadID string, stderr io.Writer) sessionpkg.MetadataPatch {
+func recordCurrentBeadIDOnWake(info sessionpkg.Info, sessFront *sessionpkg.Store, beadID, workflowRoot string, stderr io.Writer) sessionpkg.MetadataPatch {
 	if strings.TrimSpace(info.ID) == "" || sessFront == nil {
 		return nil
 	}
@@ -36,16 +37,17 @@ func recordCurrentBeadIDOnWake(info sessionpkg.Info, sessFront *sessionpkg.Store
 	if beadID == "" {
 		return nil
 	}
-	if info.CurrentlyProcessingBeadID == beadID {
+	workflowRoot = strings.TrimSpace(workflowRoot)
+	if info.CurrentlyProcessingBeadID == beadID && info.CurrentlyProcessingWorkflowRoot == workflowRoot {
 		return nil
 	}
-	if err := sessFront.RecordCurrentBead(info.ID, beadID); err != nil {
+	if err := sessFront.RecordCurrentBeadWithRoot(info.ID, beadID, workflowRoot); err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: recording %s for %s: %v\n", sessionpkg.CurrentBeadIDKey, info.SessionNameMetadata, err) //nolint:errcheck
 		}
 		return nil
 	}
-	return sessionpkg.MetadataPatch{sessionpkg.CurrentBeadIDKey: beadID}
+	return sessionpkg.MetadataPatch{sessionpkg.CurrentBeadIDKey: beadID, sessionpkg.CurrentWorkflowRootKey: workflowRoot}
 }
 
 // prevAssignedBeadStatus looks up a single bead by id over the caller's
@@ -152,45 +154,44 @@ func sessionHasFreshInProgressClaim(sw *SeatWork, info sessionpkg.Info) (bool, e
 // reassign onto. The same holds for an anchor that was released or handed to
 // another owner since the snapshot: the caller compares the returned assignee
 // with the session's own identifiers. Status and assignee come from the one
-// row, so they cannot disagree. An error (including a bead no leg holds) is
-// "could not tell", and the caller then proceeds to the cycle: Q1 has already
-// established that the session holds no claim a kill could cost.
+// row, so they cannot disagree. A definite not-found means no work remains.
+// Other errors are "could not tell", and the caller then proceeds to the
+// cycle: Q1 has already established that the session holds no claim a kill
+// could cost.
 //
-// The topology only names which store owns the anchor. The row is then read
-// from that store's live reader (beads.LiveFor), and the row the owner probe
-// may already have read is discarded: a rig leg is a
-// CachingStore whose Get answers a primed, undirtied row without a backing
-// read, and a close made by another process (`bd close`) reaches the backing
-// store alone. Reading through the cache would report that closed anchor as
-// live and cycle the session onto work that no longer exists.
+// Resolve over live readers from the outset: a cached owner may have lost the
+// anchor while another leg still holds it. Only a live miss across the plan
+// establishes absence, and the winning row supplies both status and assignee.
 func freshAnchorBeadTerminal(topo storeref.Topology, anchorID string) (terminal bool, assignee string, err error) {
-	owner, err := byIDOwnerRowForTopology(topo, anchorID)
+	plan, err := byIDPlanForTopology(topo, anchorID)
 	if err != nil {
 		return false, "", err
 	}
-	anchor, err := beads.LiveFor(owner.Resident).Get(anchorID)
+	owner, err := withProvenRelicRemedy(storeref.ResolveOwnerPreferring(plan, anchorID, nil))
 	if err != nil {
 		return false, "", err
 	}
+	anchor := owner.Bead
 	return convoycore.IsTerminalStatus(anchor.Status), strings.TrimSpace(anchor.Assignee), nil
 }
 
 // freshAnchorCycleSkippable reports whether the fresh-cycle guard must skip the
 // cycle, given the result of freshAnchorBeadTerminal: the live anchor is closed,
 // or it is no longer owned by one of the session's own identifiers. A read
-// error is "could not tell" and never skips.
+// error other than not-found is "could not tell" and never skips.
 func freshAnchorCycleSkippable(terminal bool, assignee string, err error, identifiers []string) bool {
-	return err == nil && (terminal || !slices.Contains(identifiers, assignee))
+	return errors.Is(err, beads.ErrNotFound) || err == nil && (terminal || !slices.Contains(identifiers, assignee))
 }
 
 // cycleAliveSessionForFreshReassign tears down a live wake_mode=fresh
 // session whose assigned bead has changed, then primes the bead so the
 // next reconciler tick wakes the session on a brand-new conversation.
-// Returns (true, fold) when the cycle ran; the caller must `continue` so it
-// does not double-process the drain/idle bookkeeping for a session it just
-// killed. The fold is the in-memory mirror it applied (RestartRequestPatch
-// minus ResetCommittedAtKey), for the reconciler to fold onto the infoByID
-// snapshot (write-returns-Info).
+// Returns (true, fold) when the cycle ran. The caller must `continue` whether
+// or not it ran: after a cycle, so it does not double-process the drain/idle
+// bookkeeping for a session it just killed; after a refused or failed one, so
+// it does not stamp the new bead as current. The fold is the in-memory mirror
+// it applied (RestartRequestPatch minus ResetCommittedAtKey), for the
+// reconciler to fold onto the infoByID snapshot (write-returns-Info).
 //
 // The teardown path mirrors the agent-initiated restart handoff
 // (`gc runtime request-restart`): kill the process, reset the named-session
@@ -217,11 +218,24 @@ func cycleAliveSessionForFreshReassign(
 	cb *sessionCircuitBreaker,
 	name string,
 	newBeadID string,
+	newWorkflowRoot string,
 	now time.Time,
 	stdout, stderr io.Writer,
 	trace *sessionReconcilerTraceCycle,
 ) (bool, sessionpkg.MetadataPatch) {
 	if store == nil {
+		return false, nil
+	}
+	// Re-read at the side-effect boundary: drain-ack may have arrived after
+	// the tick snapshot. An unreadable row cannot safely authorize a restart.
+	current, err := beads.LiveFor(store).Get(info.ID)
+	if err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: reading session for fresh-cycle %s: %v\n", name, err) //nolint:errcheck
+		}
+		return false, nil
+	}
+	if isDrainedSessionInfo(sessionInfoFromBead(current)) {
 		return false, nil
 	}
 	newBeadID = strings.TrimSpace(newBeadID)
@@ -259,6 +273,7 @@ func cycleAliveSessionForFreshReassign(
 	// ga-2fpf9z.
 	batch["state"] = string(sessionpkg.StateAsleep)
 	batch[sessionpkg.CurrentBeadIDKey] = newBeadID
+	batch[sessionpkg.CurrentWorkflowRootKey] = strings.TrimSpace(newWorkflowRoot)
 	if err := sessionFrontDoor(store).ApplyPatch(info.ID, batch); err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: recording fresh-cycle handoff for %s: %v\n", name, err) //nolint:errcheck

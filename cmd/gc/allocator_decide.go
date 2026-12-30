@@ -105,6 +105,10 @@ type demandView struct {
 	AssignedStoreRefs []string
 	ReadyAssigned     map[storeScopedBeadKey]bool
 	StorePartial      bool
+	// ReleaseInputsPartial is whether StorePartial came from a read other
+	// than the collection's Ready handoff pass (releaseInputsPartial): with
+	// StorePartial set and this clear, only the Ready probes failed.
+	ReleaseInputsPartial bool
 	// Collected is the rest of the demand pass's collection. The pass fills
 	// its custom counts from ScaleCheck and projects its routed rows.
 	Collected collectedDemand
@@ -470,7 +474,7 @@ func (p *decidePass) openAssignedWork(info session.Info) *assignedWorkView {
 			continue
 		}
 		if slices.Contains(ids, strings.TrimSpace(w.Assignee)) {
-			return &assignedWorkView{BeadID: w.ID, Claimed: w.Status == "in_progress"}
+			return &assignedWorkView{BeadID: w.ID, Claimed: w.Status == "in_progress", WorkflowRoot: awakeWorkflowRoot(w)}
 		}
 	}
 	return nil
@@ -644,7 +648,7 @@ func (p *decidePass) classify(decisions map[string]AwakeDecision) {
 		e.Park = p.parked[info.ID]
 		d := decisions[info.ID]
 		if d.HasAssignedWork || d.AssignedWorkBeadID != "" {
-			e.AssignedWork = &assignedWorkView{BeadID: d.AssignedWorkBeadID, Claimed: d.AssignedWorkClaimed, RequiresFreshCycle: d.RequiresFreshCycle}
+			e.AssignedWork = &assignedWorkView{BeadID: d.AssignedWorkBeadID, Claimed: d.AssignedWorkClaimed, RequiresFreshCycle: d.RequiresFreshCycle, WorkflowRoot: d.AssignedWorkflowRoot}
 		}
 		eval := awakeSetToWakeEvals(map[string]AwakeDecision{info.SessionNameMetadata: d},
 			[]AwakeSessionBead{{ID: info.ID, SessionName: info.SessionNameMetadata}})[info.ID]

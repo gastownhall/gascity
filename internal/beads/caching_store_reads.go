@@ -227,7 +227,7 @@ func (c *CachingStore) CachedList(query ListQuery) ([]Bead, bool) {
 	if !c.cacheServableForListQueryLocked(query) || len(c.dirty) > 0 {
 		return nil, false
 	}
-	return c.collectCachedListLocked(query), true
+	return c.collectCachedListLocked(query, nil), true
 }
 
 // ObservedList returns a detached active-only cache census and an opaque stamp
@@ -249,7 +249,7 @@ func (c *CachingStore) ObservedList(query ListQuery) ([]Bead, CacheObservation, 
 	if !c.observationAdmissibleLocked() {
 		return nil, CacheObservation{}, false
 	}
-	return c.collectCachedListLocked(query), CacheObservation{
+	return c.collectCachedListLocked(query, nil), CacheObservation{
 		owner:    c,
 		revision: c.observationRevision,
 		cacheRev: CacheRevision{Epoch: c.epoch, Seq: c.mutationSeq},
@@ -302,11 +302,16 @@ func (c *CachingStore) observationAdmissibleLocked() bool {
 		c.observationRevision != 0
 }
 
-// collectCachedListLocked materializes CachedList and ObservedList results.
-// Caller must hold c.mu for reading or writing.
-func (c *CachingStore) collectCachedListLocked(query ListQuery) []Bead {
+// collectCachedListLocked materializes CachedList, CachedListRefreshing and
+// ObservedList results, omitting the rows in suppressed, which a refresh of
+// the dirty rows found gone from the backing. Caller must hold c.mu for
+// reading or writing.
+func (c *CachingStore) collectCachedListLocked(query ListQuery, suppressed map[string]struct{}) []Bead {
 	cached := make([]Bead, 0, len(c.beads))
 	for _, b := range c.beads {
+		if _, gone := suppressed[b.ID]; gone {
+			continue
+		}
 		if !query.Matches(b) {
 			continue
 		}
@@ -562,8 +567,18 @@ func (c *CachingStore) ListOpen(status ...string) ([]Bead, error) {
 	return c.List(query)
 }
 
-// Get returns a single bead by ID from the cache or backing store.
+// Get returns a single bead by ID from the cache or backing store. The row
+// does not vouch for its edges (Bead.DependenciesComplete) even when a backing
+// read answered it: a cache read answers as the cache, which keeps the row's
+// edges beside it, and two reads of one bead must not differ by which path
+// answered them.
 func (c *CachingStore) Get(id string) (Bead, error) {
+	b, err := c.get(id)
+	b.DependenciesComplete = false
+	return b, err
+}
+
+func (c *CachingStore) get(id string) (Bead, error) {
 	// Deferred so it runs after every unlock below: a dirty-row refresh can be
 	// the first reader to see a close or a claim made by another process.
 	defer c.announceReadInstalls()
@@ -1136,7 +1151,7 @@ func (c *CachingStore) CachedReady() ([]Bead, bool) {
 	if c.state != cacheLive && c.state != cachePartial {
 		return nil, false
 	}
-	if c.primePartialErr != nil || len(c.dirty) > 0 || c.readyReadsMustGoLive() {
+	if c.primePartialErr != nil || len(c.dirty) > 0 || c.readyReadsMustGoLive() || c.cachedEdgesAreGuessesLocked() {
 		return nil, false
 	}
 

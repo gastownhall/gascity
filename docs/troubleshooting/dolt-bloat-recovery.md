@@ -177,8 +177,11 @@ whole city.
 
 If a city's remote is not (yet) credentialed, opt out of the fetch so
 compaction runs entirely from the local source of truth. The post-compaction
-remote push is deferred via a pending-push marker and resumes automatically on a
-later run once the fetch path is healthy:
+remote push is deferred via a pending-push marker. Under the
+`GC_DOLT_COMPACT_ALLOW_FEDERATED=1` opt-in, later runs retry it once the fetch
+path is healthy (see the next section for what happens when it never does);
+without the opt-in the marker is held for review (see
+[Databases with remotes](#databases-with-remotes)):
 
 ```bash
 # Skip the fetch for every database this run.
@@ -198,6 +201,50 @@ remote sync for every database, including ones whose push would otherwise
 succeed. Do **not** set the global opt-out in the shared `mol-dog-compactor`
 order for the same reason; set the per-database env on the affected city
 instead.
+
+## When a deferred remote push does not resume
+
+A compaction push counts as done only after the compactor re-probes the
+remote-tracking ref (`remotes/<remote>/<branch>`) and finds it on the local tip.
+Dolt advances that ref only once the remote has accepted the push, so a
+`DOLT_PUSH` that exits 0 without moving it — for example when the managed
+sql-server's read timeout kills the proxied client mid-push — keeps the
+pending-push marker, logs both hashes, and fails the run instead of reporting
+`pushed`. `gc dolt sync` applies the same check to its own pushes.
+
+Only runs with the `GC_DOLT_COMPACT_ALLOW_FEDERATED=1` opt-in retry a
+pending-push marker; without it the shared-history guard holds the marker for
+review (see [Databases with remotes](#databases-with-remotes)). Under the
+opt-in, a pending-push marker is retried on every run until it is older than
+`GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS` (default 48h). Past that age the
+compactor grants exactly one more automatic retry, so a push that died once to
+a transient failure still self-heals. If the marker survives that retry, every
+later run fails with `manual review required` and the operator is alerted
+(mail to `GC_DOLT_COMPACT_ALERT_TO`, default `mayor`, plus a
+`dolt.compact.quarantine` event). The mail follows the shared marker
+notification cadence: once on detection, then again only after
+`GC_DOLT_COMPACT_RENOTIFY_BACKSTOP_SECS` (default 24h) elapses, recorded under
+`compact-notify-state/compact-pending-push/<db>`. Whether the one
+automatic retry has already been spent lives in a `<db>.retry-state` sidecar
+next to the marker, because a failed retry rewrites the marker itself:
+
+```text
+<city>/.gc/runtime/packs/dolt/compact-pending-push/<db>              # the deferred push
+<city>/.gc/runtime/packs/dolt/compact-pending-push/<db>.retry-state  # one-automatic-retry bookkeeping
+```
+
+To recover, first fix the remote (credentials, reachability, or the server
+read timeout), then either:
+
+- delete the `<db>.retry-state` sidecar — the next compaction run under the
+  opt-in gets another automatic retry (and alerts again if that one fails
+  too), or
+- push by hand with `gc dolt sync --force --db <db>` (compaction rewrites
+  history, so the push must be forced), verify the remote tip, and delete the
+  marker together with its sidecar.
+
+A pending-GC marker (`compact-pending-gc/<db>`) that also carries a remote push
+follows the same gate and the same `.retry-state` sidecar convention.
 
 ## Compacting a database that must never reach a remote
 
@@ -273,10 +320,22 @@ database by hand.
 
 > **Warning:** re-cloning from the remote discards every commit made to the
 > local database since the flatten. Those writes exist only locally. Before
-> you re-clone, take a copy of `.dolt`. Then export the local changes with
+> you re-clone, take a copy of `.dolt`, and keep that copy
+> outside the Dolt data directory: the managed server treats every directory
+> under it as a database, so a stray damaged copy crash-loops the server.
+> Then export the local changes with
 > `dolt diff <flatten-commit> HEAD`, where `<flatten-commit>` is the latest
 > `compaction: flatten history` commit, and re-apply them after the re-clone.
 > The `compacted_from_head` commit itself is gone after the full GC.
+
+A re-cloned database lacks bd's clone-local tables. `gc start` does not
+migrate an existing database; it prints a `bd schema:` notice naming the
+command to run. With the server running, run `gc bd migrate schema` (until you
+do, `gc bd list` reports `table not found: leases`). bd refuses to migrate a
+remote-backed database on its own; if it does, ask whoever owns the remote
+which clone migrates. The
+[journal corruption runbook](https://github.com/gastownhall/gascity/blob/main/examples/bd/dolt/docs/journal-corruption-recovery.md)
+covers the full sequence.
 
 To flatten a database that has a remote, first announce a compaction window to
 every clone of that history. Then run:

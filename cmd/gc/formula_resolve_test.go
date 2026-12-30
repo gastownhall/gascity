@@ -446,3 +446,38 @@ func TestResolveFormulas_WithoutSymlinksStillRemovesStaleLinks(t *testing.T) {
 		t.Fatalf("formulas dir = %v, want only the still-correct mol-a.toml link", entries)
 	}
 }
+
+// A wrong link that cannot be removed stays visible to bd, so every call
+// reports it, not only the first.
+func TestResolveFormulas_WithoutSymlinksReportsFailedRemovalEveryTime(t *testing.T) {
+	dir := t.TempDir()
+	layer1 := filepath.Join(dir, "layer1")
+	layer2 := filepath.Join(dir, "layer2")
+	writeFormulaFile(t, layer1, "mol-a.toml", "shadowed")
+	writeFormulaFile(t, layer2, "mol-a.toml", "winner")
+	city := filepath.Join(dir, "city")
+	link := filepath.Join(city, ".beads", "formulas", "mol-a.toml")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(layer1, "mol-a.toml"), link); err != nil {
+		t.Skipf("this process cannot create symlinks to set up the stale link: %v", err)
+	}
+
+	withoutFormulaSymlinks(t)
+	old := removeFormulaLink
+	t.Cleanup(func() { removeFormulaLink = old })
+	removeFormulaLink = func(string) error { return os.ErrPermission }
+
+	for call := 1; call <= 2; call++ {
+		if err := ResolveFormulas(city, []string{layer1, layer2}); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("call %d: ResolveFormulas = %v, want the removal error", call, err)
+		}
+	}
+
+	// The failures did not use up the once-per-target warning.
+	removeFormulaLink = old
+	if err := ResolveFormulas(city, []string{layer1, layer2}); !errors.Is(err, errFormulaLinksSkipped) {
+		t.Fatalf("ResolveFormulas after the removal works = %v, want errFormulaLinksSkipped", err)
+	}
+}

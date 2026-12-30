@@ -127,6 +127,8 @@ var excludedFromCore = map[string]string{
 	"PromptSuffix":           "volatile beacon text, deliberately excluded",
 	"PromptFlag":             "command-reconstruction hint, not hashed",
 	"FreshOnly":              "per-call Start mode (LL6), not config identity",
+	"FreshCommand":           "Command without its conversation, for a relaunch",
+	"PermissionRestriction":  "names a setting whose effect Command has, for a runtime that composes its own launch",
 	"ProgramStatus":          "leaf-applied capture declaration; arming and heal never restart the agent",
 }
 

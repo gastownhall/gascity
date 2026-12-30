@@ -15,6 +15,9 @@ func IsSymlinkPrivilegeError(error) bool { return false }
 // only on Windows.
 func IsDirJunction(string, os.FileInfo) bool { return false }
 
+// CheckDirJunctionTarget is unsupported outside Windows.
+func CheckDirJunctionTarget(string) error { return errors.ErrUnsupported }
+
 // CreateDirJunction is unsupported outside Windows.
 func CreateDirJunction(string, string) error { return errors.ErrUnsupported }
 
