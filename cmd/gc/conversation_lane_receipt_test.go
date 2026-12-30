@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/sessionlog"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 const receiptKey = "5b1c0d2e-0000-4000-8000-0000000000aa"
@@ -615,6 +618,116 @@ func TestLaneReceiptCapabilityNeedsASource(t *testing.T) {
 			}
 			if !p.Caps.Live || p.Caps.Receipts != tc.want {
 				t.Fatalf("caps live %t receipts %t, want live and receipts %t", p.Caps.Live, p.Caps.Receipts, tc.want)
+			}
+		})
+	}
+}
+
+// With no receipt source, only a delivery or an unconfirmed submit closes as
+// receipt_unavailable: an error that says neither is handed back.
+func TestLaneReceiptWithoutASourceHandsBackAnUnnamedFailure(t *testing.T) {
+	noSource := func(meta map[string]string) { delete(meta, "work_dir") }
+	for name, tc := range map[string]struct {
+		guarantee opjournal.Guarantee
+		cause     error
+		status    opjournal.Status
+		arm       opjournal.Arm
+		reason    string
+		label     string
+	}{
+		"at least once, no class": {
+			guarantee: opjournal.GuaranteeAtLeastOnce, cause: errors.New("exec transport failed"),
+			status: opjournal.StatusAccepted,
+		},
+		"at most once, no class": {
+			guarantee: opjournal.GuaranteeAtMostOnce, cause: errors.New("exec transport failed"),
+			status: opjournal.StatusClosed, arm: opjournal.ArmFailed, reason: "ambiguous_delivery",
+		},
+		"partial fence miss": {
+			guarantee: opjournal.GuaranteeAtMostOnce, cause: &runtime.FenceMismatchError{Session: "s", Found: "another", Partial: true},
+			status: opjournal.StatusClosed, arm: opjournal.ArmSucceeded, label: "receipt_unavailable",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptLaneFixture(t, noSource)
+			f.laneFixture.sp.NudgeErrors = map[string]error{f.name: tc.cause}
+			l, st, id := f.proposeHi(t, func(r *opjournal.Request) { r.Policy.Guarantee = tc.guarantee })
+			f.pass(t, l, st)
+			op := f.get(t, st, id)
+			if op.Status != tc.status || op.Outcome.Arm != tc.arm || op.Outcome.Reason != tc.reason || op.Outcome.Degradation != tc.label {
+				t.Fatalf("op = %s %s{%s} degradation %q; want %s %s{%s} degradation %q",
+					op.Status, op.Outcome.Arm, op.Outcome.Reason, op.Outcome.Degradation, tc.status, tc.arm, tc.reason, tc.label)
+			}
+		})
+	}
+}
+
+// A conversation the session moved to may have no transcript until its first
+// prompt, so a hold on reading it ends at the cutoff and the next message is
+// typed.
+func TestLaneReceiptUnreadableNewConversationFailsAtTheCutoff(t *testing.T) {
+	f := newReceiptLaneFixture(t)
+	l, st, id := f.proposeHi(t)
+	f.pass(t, l, st)
+	f.wantWaiting(t, st, id)
+	if err := f.store.SetMetadata(f.id, "session_key", "5b1c0d2e-0000-4000-8000-0000000000cc"); err != nil {
+		t.Fatalf("moving the session: %v", err)
+	}
+	second := f.propose(t, st, f.msg("k2", opjournal.RolePrompt, "are you there")).ID
+	f.passAfter(t, time.Minute, l, st)
+	f.wantWaiting(t, st, id)
+	f.passAfter(t, opjournal.UnconfirmedAfter, l, st)
+	f.pass(t, l, st)
+	first := f.get(t, st, id)
+	if first.Status != opjournal.StatusClosed || first.Outcome.Arm != opjournal.ArmFailed || first.Outcome.Reason != opjournal.ReasonDeliveryUnconfirmed {
+		t.Fatalf("first = %s %s{%s}; want closed failed{delivery_unconfirmed}", first.Status, first.Outcome.Arm, first.Outcome.Reason)
+	}
+	got := f.nudges()
+	if len(got) != 2 || !strings.Contains(got[1].Message, "are you there") {
+		t.Fatalf("runtime nudges = %+v, want the second message typed once the first failed (second = %s)", got, f.get(t, st, second).Status)
+	}
+}
+
+// movedToUnreadable is a session whose earlier conversation reads with no
+// record of the text, and whose current one cannot be read.
+type movedToUnreadable struct {
+	worker.TurnHandle
+	onCurrent func()
+}
+
+func (h movedToUnreadable) TypedInput(_ context.Context, key string, _ time.Time, _ []string) (worker.InputScan, error) {
+	if key != "" {
+		return worker.InputScan{Inputs: []sessionlog.InputRecord{{Verdict: worker.InputAbsent}}}, nil
+	}
+	h.onCurrent()
+	return worker.InputScan{}, errors.New("no transcript yet")
+}
+
+func TestLaneReceiptUnreadableNewConversationHold(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sinceTyping time.Duration
+		cancel      bool
+		want        opjournal.ReceiptState
+	}{
+		"within the cutoff":     {sinceTyping: time.Minute, want: opjournal.ReceiptHeld},
+		"at the cutoff":         {sinceTyping: opjournal.UnconfirmedAfter, want: opjournal.ReceiptFailed},
+		"the pass was canceled": {sinceTyping: opjournal.UnconfirmedAfter, cancel: true, want: opjournal.ReceiptHeld},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptLaneFixture(t)
+			e, _ := f.exec(t, f.laneStore(t))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			e.turnHandle = movedToUnreadable{onCurrent: func() {
+				if tc.cancel {
+					cancel()
+				}
+			}}
+			e.info.SessionKey = "the-new-conversation"
+			at := f.clk.Now().Add(-tc.sinceTyping)
+			r, retype := e.lookBeforeRetype(ctx, opjournal.Fence{}, opjournal.Op{}, opjournal.Typing{SessionKey: receiptKey, Since: at, At: at})
+			if retype || r.State != tc.want {
+				t.Fatalf("lookBeforeRetype = %+v, retype %t; want state %v and no retype", r, retype, tc.want)
 			}
 		})
 	}

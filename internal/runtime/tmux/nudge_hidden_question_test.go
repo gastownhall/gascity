@@ -147,3 +147,18 @@ func TestSendHiddenAttachedTextDeliversPastAnsweredQuestionDialog(t *testing.T) 
 		})
 	}
 }
+
+// The hidden-attach send that cannot read the pane before its text writes
+// nothing, and says so.
+func TestSendHiddenAttachedTextThatCannotLookIsNotSent(t *testing.T) {
+	const sess = "lab"
+	tm, sink := hiddenQuestionTmux(&fakeExecutor{agentPane: true, err: errors.New("capture failed")}, sess)
+
+	handled, err := tm.sendHiddenAttachedText(context.Background(), sess, "hello")
+	if !handled || !errors.Is(err, runtime.ErrNudgeNotSent) || !errors.Is(err, errPromptLookFailed) {
+		t.Fatalf("sendHiddenAttachedText = (%v, %v), want a not-sent look refusal", handled, err)
+	}
+	if got := sink.buf.String(); got != "" {
+		t.Fatalf("hidden client received %q, want nothing", got)
+	}
+}

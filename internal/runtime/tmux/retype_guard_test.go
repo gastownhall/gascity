@@ -80,3 +80,55 @@ func TestNudgeThatCannotReadForAPromptIsNotSent(t *testing.T) {
 		}
 	}
 }
+
+// A nudge or retype that could not read the pane before its text typed
+// nothing, whichever look failed, and says so: a caller takes any other error
+// as text that may be in the pane.
+func TestNudgeThatTypedNothingSaysSo(t *testing.T) {
+	for name, send := range map[string]func(*testing.T, *fakeClaudePane) error{
+		"nudge": func(t *testing.T, pane *fakeClaudePane) error {
+			return nudgeNowText(t, pane, "run the tests")
+		},
+		"retype": func(_ *testing.T, pane *fakeClaudePane) error {
+			m := newFenceModel(pane, fenceEnv(testFence)).ownFenced(testFence)
+			m.env["GC_PROVIDER"] = "claude"
+			return retype(fenceModelProvider(m), "run the tests")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			refused := 0
+			for n := 1; n <= 8; n++ {
+				pane := newFakeClaudePane("")
+				pane.captureErr = errors.New("capture-pane: timed out")
+				pane.captureErrOnCapture = n
+				err := send(t, pane)
+				if err == nil || pane.draft != "" || len(pane.submitted) != 0 {
+					continue
+				}
+				refused++
+				if !errors.Is(err, runtime.ErrNudgeNotSent) && !errors.Is(err, runtime.ErrInputNotSent) {
+					t.Errorf("capture %d failed and nothing was typed, but the error does not say so: %v", n, err)
+				}
+			}
+			if refused == 0 {
+				t.Fatal("no failed capture stopped the send, so nothing was checked")
+			}
+		})
+	}
+}
+
+// A look that fails after the text was pasted leaves it in the input box, so
+// that error must not say nothing was sent.
+func TestNudgeThatLosesSightAfterThePasteDoesNotSayUnsent(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.captureErr = errors.New("capture-pane: timed out")
+	pane.captureErrAfterPaste = 2 // capture 1 is submitEnterAndConfirm's busy baseline
+
+	err := nudgeNowText(t, pane, "run the tests")
+	if !errors.Is(err, errPromptLookFailed) {
+		t.Fatalf("NudgeNow = %v, want the look before Enter to refuse", err)
+	}
+	if errors.Is(err, runtime.ErrNudgeNotSent) || pane.draft != "run the tests" {
+		t.Fatalf("NudgeNow = %v with draft %q, want the text in the box and no not-sent claim", err, pane.draft)
+	}
+}
