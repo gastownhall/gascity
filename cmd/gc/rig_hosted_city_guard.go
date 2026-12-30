@@ -184,6 +184,12 @@ func rigAddHostedCityRefusal(cityPath string, cfg *config.City, rigPath string, 
 	if samePrefix(rigPrefix, cityPrefix) {
 		return fmt.Errorf("the project %s is connected to mints bead IDs with prefix %q, the prefix the city's own project mints, and gc routes a bead to its store by that prefix, so it could not tell the rig's beads from the city's. A rig in a Beads Cloud city needs a project with a distinct issue prefix, and bd cannot change a hosted project's prefix: connect the rig to a project whose prefix differs from the city project's and every other rig's. Nothing was written", rigPath, rigPrefix)
 	}
+	// The same holds against the city's HQ prefix and every other registered
+	// rig's: rig add's own collision check would refuse those too, but its
+	// remedy renames the store's prefix, which a hosted project cannot do.
+	if holder, ok := hostedPrefixHolder(cityPath, cfg, rigRoot, rigPrefix); ok {
+		return fmt.Errorf("the project %s is connected to mints bead IDs with prefix %q, which %s already holds, and gc routes a bead to its store by that prefix. A hosted project's prefix cannot be renamed: connect the rig to a project whose prefix differs from the city project's and every other rig's. Nothing was written", rigPath, rigPrefix, holder)
+	}
 	if !adopt {
 		return fmt.Errorf("%s is connected to the hosted project %s: run `gc rig add %s --adopt` to register it. Nothing was written", rigPath, rigTarget.displayURL(), quoted)
 	}
@@ -264,4 +270,25 @@ func rigCreateHostedCityRefusal(cityPath string) error {
 	}
 	target, ok := readScopeHTTPTarget(cityRoot)
 	return fmt.Errorf("%w: this city's work store is %s, so a rig needs a hosted project of its own, which a rig created through the API cannot be given: on the city's machine, connect the rig's directory to a project of its own with `bd connect <project-url> --expect-project-id <project-id>` and register it with `gc rig add <dir> --adopt`. Nothing was written", configedit.ErrValidation, hostedCityStoreLabel(target, ok))
+}
+
+// hostedPrefixHolder names who in cfg already holds prefix: the city's HQ
+// prefix, or a registered rig other than the one at rigRoot (a re-add keeps
+// its own prefix). Compared the way bd compares prefixes (samePrefix).
+func hostedPrefixHolder(cityPath string, cfg *config.City, rigRoot, prefix string) (string, bool) {
+	if cfg == nil {
+		return "", false
+	}
+	if hq := strings.TrimSpace(config.EffectiveHQPrefix(cfg)); hq != "" && samePrefix(hq, prefix) {
+		return "the city (its HQ prefix)", true
+	}
+	for _, r := range cfg.Rigs {
+		if strings.TrimSpace(r.Path) != "" && samePath(resolveStoreScopeRoot(cityPath, r.Path), rigRoot) {
+			continue
+		}
+		if p := strings.TrimSpace(r.EffectivePrefix()); p != "" && samePrefix(p, prefix) {
+			return fmt.Sprintf("rig %q", r.Name), true
+		}
+	}
+	return "", false
 }

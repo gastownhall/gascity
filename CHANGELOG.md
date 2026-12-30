@@ -1922,10 +1922,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rig whose directory holds no initialized store, such as one an earlier gc
   added to a Beads Cloud city, holds no session, so gc now leaves it out of
   both checks. The work queries leave it out too: `gc ready`, which the
-  generated work query `gc hook` runs, and the per-rig search a city seat's
-  custom `work_query` runs. Both already left out a rig with no path. Before,
-  every claim in the city failed on it, from a seat on the generated work query
-  or from a city seat on a custom one. Only that rig's own templates wait, and the controller logs the
+  generated work query `gc hook` runs and which already left out a rig with no
+  path, and the per-rig search a city seat's custom `work_query` runs. Before,
+  every claim on the generated work query failed on it, and a city seat on a
+  custom work query could never report no work. Only that rig's own templates wait, and the controller logs the
   rig. Remove such a rig promptly: while it stays registered, the controller
   reads its session view as partial on every tick, so city-wide housekeeping
   (retiring unwanted sessions, rolling back stale pending creates, draining and

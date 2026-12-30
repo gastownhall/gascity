@@ -598,3 +598,28 @@ func TestDoRigAddHostedCityAdoptsARigOnItsOwnProject(t *testing.T) {
 		}
 	}
 }
+
+// A connected rig whose project mints a prefix the city's HQ prefix or another
+// registered rig already holds is refused with the hosted remedy: a hosted
+// project's prefix cannot be renamed, so the remedy never names bd
+// rename-prefix. A re-add of the rig itself keeps its own prefix.
+func TestRigAddHostedCityRefusalRefusesAPrefixAnotherRigOrHQHolds(t *testing.T) {
+	stubHostedRigProbe(t, nil)
+	city := writeHostedCityForRigAdd(t)
+	first := writeConnectedRigDir(t, `{"url":"https://beads.example.test/beads/api/v0/projects/prj_first","expect_project_id":"prj_first"}`)
+	cfg := &config.City{Workspace: config.Workspace{Name: "http-city"}, Rigs: []config.Rig{{Name: "first", Path: first, Prefix: "hw"}}}
+	second := writeConnectedRigDir(t, hostedRigTargetJSON)
+	err := rigAddHostedCityRefusal(city, cfg, second, true)
+	if err == nil || !strings.Contains(err.Error(), `which rig "first" already holds`) || strings.Contains(err.Error(), "rename-prefix") {
+		t.Fatalf("rig minting another rig's prefix: rigAddHostedCityRefusal = %v, want the hosted refusal naming the rig and no rename-prefix", err)
+	}
+	hq := strings.TrimSpace(config.EffectiveHQPrefix(cfg))
+	writeHostedGuardFile(t, filepath.Join(second, ".beads", "config.yaml"), "issue-prefix: \""+hq+"\"\n")
+	err = rigAddHostedCityRefusal(city, cfg, second, true)
+	if err == nil || !strings.Contains(err.Error(), "the city (its HQ prefix)") || strings.Contains(err.Error(), "rename-prefix") {
+		t.Fatalf("rig minting the HQ prefix %q: rigAddHostedCityRefusal = %v, want the hosted refusal naming the city and no rename-prefix", hq, err)
+	}
+	if err := rigAddHostedCityRefusal(city, cfg, first, true); err != nil {
+		t.Fatalf("re-add of the registered rig itself: rigAddHostedCityRefusal = %v, want nil", err)
+	}
+}
