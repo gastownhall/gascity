@@ -33,10 +33,13 @@ The reviewed predecessor is `aa7c09dbbf503561916e7b8119636c7ead6a2731` on
 `rateLimitDialogKeys` helpers at this checkpoint. The follow-up starts from
 landed main; it does not amend or stack on the reviewed branch.
 
-PM routes ga-2d34vb5p as a raw verification task with `--no-formula`. The code
-bead stays open, unassigned and blocked, carrying `needs-tests`, with no worker
-admission or worker formula until the landing guard clears. Labels alone do
-not establish target claimability.
+Automatic intake routed ga-2d34vb5p to PM and ga-blttw7o3 to validator while
+the native prerequisites remained open. PM's later raw-route request was an
+idempotent no-op. A planning formula is attached to the verification task;
+complete its lifecycle against this existing plan and child, without creating
+another implementation scope. Both content beads remain open, unassigned and
+absent from their target's ready query at the 2026-12-30T01:19:09Z check.
+Routes and attached formulas do not establish target claimability.
 
 At the verification checkpoint, fetch main and check the reviewed commit or
 independently prove its squash-equivalent change. Record the actual landed
@@ -45,11 +48,13 @@ branch alone cannot clear this guard. If main lacks the change, retain the
 same verification task open and unassigned with a recorded native defer to
 its next actionable check. If the predecessor is dropped, return for rescoping.
 
-After positive landing evidence, complete ga-2d34vb5p and sling ga-blttw7o3 to
-`gascity/validator` under normal admission. Capture the result, read back the
-route, and record a separately timed `ready-visibility` result. A refused
-admission receives no forced retry. The same scope, Build notes and ordering
-guard survive the validator-to-builder handoff.
+After positive landing evidence, complete ga-2d34vb5p and read ga-blttw7o3's
+existing validator route and lifecycle. Record a fresh `ready-visibility`
+result; preserve that route and lifecycle and avoid a second sling. The current
+readiness misses authorize diagnosis only, not re-slinging or changing a
+prerequisite. Any later route repair follows normal admission without force.
+The same scope, Build notes and ordering guard survive the validator-to-builder
+handoff.
 
 ## Acceptance
 
