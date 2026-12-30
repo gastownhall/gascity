@@ -7,17 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
 ### Upgrading Notes
 
-- **After upgrading, make sure the supervisor's `PATH` finds the new gc
-  first.** If an older gc binary comes earlier on the supervisor's `PATH` (for
-  example a `~/.local/bin/gc` symlink; the supervisor service puts
-  `~/.local/bin` and `~/bin` ahead of your shell's `PATH`), the orders this
-  release runs call that older binary. They then fail with errors such as
-  `unknown flag: --check-budget`, and split-city `gc bd` commands are refused.
-  Point the symlink at the new gc, or remove it. Sessions that kept running
-  across the upgrade keep the `GC_BIN` and `BD_BIN` they started with until
-  they respawn.
+- **After upgrading, make sure the supervisor's `PATH` finds the new gc and bd
+  first.** The supervisor service puts `~/.local/bin` and `~/bin` ahead of
+  your shell's `PATH`, and `gc start` rewrites the service unit, so editing
+  the unit's `PATH` does not last. If an older gc binary comes earlier there
+  (for example a `~/.local/bin/gc` symlink), the orders this release runs
+  call that older binary. They then fail with errors such as `unknown flag:
+  --check-budget`, and split-city `gc bd` commands are refused. If an older
+  bd comes earlier there (for example one an earlier install script put in
+  `~/.local/bin`), `gc start` fails with `bd (found v1.3.4; this gc supports
+  bd >= 1.4.0 and < 1.6.0)`. Upgrade or remove the older binary, or point
+  the symlink at the new one. Sessions that kept running across the upgrade
+  keep the `GC_BIN` and `BD_BIN` they started with until they respawn.
 
 - **`dolt-remotes-patrol` now fails on proxied scopes whose remote had already
   diverged.** `gc dolt sync`, which the `dolt-remotes-patrol` order runs, now
@@ -231,6 +236,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database gc reports as current, and its own message names the schema it
   needs.
 
+- **A store whose Dolt remote other clones also use needs one designated
+  migrator.** bd 1.5's consented migration must run on exactly one clone of a
+  database that has a Dolt remote: migrate there, then publish with `bd dolt
+  push`. Every other clone of that remote, including another city's or a
+  developer's checkout, takes the migrated database by pulling instead of
+  migrating its own: run `bd dolt pull` there with its current bd before
+  installing 1.5, or adopt with bd 1.5's `bd dolt pull`. Migrating more than
+  one clone independently forks the schema. See bd's upgrade guide,
+  "Remote-backed databases and multiple clones".
+
 - **gc init and gc start refuse a bd outside >= 1.4.0, < 1.6.0; gc 1.6.0
   needs bd 1.4.0 or newer and is tested with bd 1.5 (v1.5.0-rc.3).** gc now
   links the beads 1.5 library, so the supported bd is the 1.5 series and the
@@ -289,8 +304,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     session provider other than tmux, acp or subprocess), the v2 session
     reconciler.
   - Its mail, session, workflow and order rows live in the infrastructure
-    store, with ids that start `gcg-`; queued nudges live there too, with ids
-    that start `gcnq-`. Work beads keep the city prefix.
+    store, with ids that start `gcg-`; queued nudges live there too, as
+    conversation-lane operations (`gc nudge status` lists them). Work beads
+    keep the city prefix.
   - Raw `bd` shows only the work ledger. Use `gc session list`, `gc mail`,
     `gc ready`, and `gc bd show` or `gc bd dep tree` on an infrastructure id
     for the rest; `gc bd ready` refuses.
@@ -298,11 +314,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     creates lives in the infrastructure store, so `gc sling <target> <root>`
     refuses it and names the launch to use instead: `gc sling <target>
     <formula> --formula`, or `--on <formula>` against a work bead.
-  - Its bd must be one a split city's `gc bd` runs: bd 1.3.2, 1.3.3, 1.3.4 or
-    1.4.0, or the pinned Enterprise 1.3.0 build, reached directly rather than
-    through a shim or wrapper script. With OSS bd 1.3.0 or 1.3.1, or a bd gc
-    cannot match to a pinned command tree, `gc init` starts the city
-    single-store and says why.
+  - Its bd must be one a split city's `gc bd` runs, reached directly rather
+    than through a shim or wrapper script: bd 1.4.0, 1.4.1, 1.4.2 or 1.5.0,
+    whose command trees gc pins, or a later 1.4 or 1.5 release that keeps
+    every command and flag `gc bd` forwards. With a bd gc cannot match to a
+    pinned command tree, `gc init` starts the city single-store and says why.
   - Its bead prefix may not be one its infrastructure store mints ids under
     (`gcg`, `gcm`, `gcs`, `gco`, `gcn`, `gcnq`), and a name derives its
     prefix from its initials (`gas-city-ops` derives `gco`). A plain
@@ -1926,6 +1942,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store, and the cross-store check judges a ready row by the edges the
   store's own ready read already fetched, so it sends no extra request.
 
+- **`gc hook --claim` no longer claims work whose blocker closed with
+  `gc.work_outcome=blocked` when its work query reads through bd**, as the
+  default query on a single-store city does: it judges each candidate just
+  before claiming it, and a candidate it cannot judge is not claimed. Where
+  withheld beads fill the default query's windows, the claim reads the store
+  again past them, in at most three bounded reads, so the work the controller
+  counts behind them is claimed. A custom `work_query` is not read again, so
+  the controller can still count work behind withheld beads that such a query
+  never serves. Scope: the veto applies to gc hook claims and gc dispatch;
+  explicit sling and raw bd claims are operator-directed and not vetoed.
+
+- **gc's ready read applies the `gc.work_outcome=blocked` check from its first
+  read of a bd store.** It skipped the check until a listed row carried a
+  `blocks` edge, so on a store whose blocking edges were all `waits-for` or
+  `conditional-blocks`, `gc ready` served, and the controller counted, a
+  dependent whose blocker closed blocked. Each candidate is now judged with the
+  dependencies its own row carries where bd serves the store from its own Dolt
+  engine, and with a dependency read elsewhere, by the same rule `gc hook
+  --claim` applies. A candidate whose check cannot be read is withheld on its
+  own, and the read returns the rest as a partial result.
+
 - **A pending bd schema migration is named on proxied scopes too.** gc start,
   gc reload and gc doctor's bd-schema check now cover proxied-server scopes
   (the default for a new city) and scopes bd owns in direct mode. A proxy
@@ -3336,6 +3373,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   store, so an unreachable server or a refused credential is still an error.
 
 ### Known Issues
+
+- **On a busy Beads Cloud cell, an order or a one-shot gc command can fail to
+  open the work store.** When the cell turns an open away with a 503, gc makes
+  one more attempt only when the wait the cell asks for (its `Retry-After`)
+  and the attempt fit in a 15-second budget; otherwise the open fails with
+  the 503. A skipped order runs again on its next tick; rerun a failed
+  command.
 
 - **A suspended rig or city can still take reads and writes from gc's
   maintenance orders for up to 15 minutes (30 on a large city) after `gc rig

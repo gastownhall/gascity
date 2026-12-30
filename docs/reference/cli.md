@@ -2348,6 +2348,33 @@ at the head of the queue never hides the work behind it. An exclusion does
 not take back a claim the session already started: with --drain-ack it is
 still the started claim the session must finish.
 
+A bead whose blocking dependency (blocks, waits-for or conditional-blocks)
+closed with gc.work_outcome=blocked is not ready to gc, unless that
+dependency is a formula step whose gc.outcome is pass. bd's ready does not
+know the key, so where bd serves the work query (the default query on a city
+that relocates no class reads bd ready), --claim checks each candidate just
+before claiming it, as gc's own ready read does. On a store bd serves from
+its own Dolt engine the default query's rows carry their dependencies, so a
+candidate costs one read of its blockers when it has a blocking one;
+elsewhere, and for a custom work_query, its dependencies are read first.
+Once a candidate is passed over, the rest of the store's rows are checked
+together, so a claim makes at most two reads of each kind per store, and a
+read that fails is retried as the work query is. A candidate whose check
+cannot be read is not claimed, and only it; when nothing is then claimed,
+--claim exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when
+the store did not answer, else 1) and writes no drain result. Work the
+session already holds in progress is resumed without the check.
+
+The default query cuts each tier to a window before the check runs, so
+withheld beads can fill a window and hide the work behind it. A store whose
+read claimed nothing because of them is read again past them, with every
+window grown by the withheld beads and one page, up to three times; then
+--claim drains no_work and says why. A read past them that found nothing is
+not repeated for one patrol interval while the store's answer is unchanged.
+A custom work_query is not read again. The check applies to gc hook claims
+and to gc's dispatch; explicit sling and raw bd claims are operator-directed
+and not checked.
+
 The agent is determined from $GC_AGENT or a positional argument.
 
 ```

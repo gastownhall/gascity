@@ -49,7 +49,7 @@ const (
 	// trees; bump the pin (and append the old value to
 	// SupersededBundledPackImportVersions) when cutting a release whose
 	// bundled core/bd/dolt content changed.
-	BundledPackImportVersion = "sha:a0522d1104c6f59eee1b9b17a5b4628dfeb6b3b5"
+	BundledPackImportVersion = "sha:efc491039c42c1044c37de43c152163472682df6"
 )
 
 // SupersededBundledPackImportVersions lists previous canonical pins for the
@@ -84,6 +84,8 @@ var SupersededBundledPackImportVersions = []string{
 	"sha:e38ce9cc55d15fa351199c042f0d07aba1a347af",
 	// The pin v1.6.0-rc1 shipped from release/v1.6.0 ([release-only] re-pin, #10346).
 	"sha:f5ced5344f4df3bc70f28bf25a84bce55191d5a2",
+	// The pin v1.6.0-rc2 shipped from release/v1.6.0 ([release-only] re-pin, #10415).
+	"sha:a0522d1104c6f59eee1b9b17a5b4628dfeb6b3b5",
 }
 
 // SupersededPublicGastownPackVersions lists previous canonical pins for the
