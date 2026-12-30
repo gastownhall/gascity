@@ -517,9 +517,10 @@ func TestReadyServingFrameLeavesOutOnlyAStorelessRig(t *testing.T) {
 // gc ready's open end: the store-less rig is never opened, the healthy rig is,
 // and a rig whose store exists but will not open still fails the query, named.
 func TestReadyRigLegStoresNeverOpensAStorelessRigAndStillFailsLoud(t *testing.T) {
+	prev := readyRigStoreOpener
+	t.Cleanup(func() { readyRigStoreOpener = prev })
 	for name, cityPath := range storelessRigCityPaths(t) {
 		opened := map[string]int{}
-		prev := readyRigStoreOpener
 		readyRigStoreOpener = func(*config.City) rigStoreOpener {
 			return func(rigPath, _ string) (beads.Store, error) {
 				opened[filepath.Base(rigPath)]++
@@ -546,7 +547,6 @@ func TestReadyRigLegStoresNeverOpensAStorelessRigAndStillFailsLoud(t *testing.T)
 		if _, err := readyRigLegStores(cfg, cityPath); err == nil || !strings.Contains(err.Error(), `rig "stored" store:`) {
 			t.Errorf("%s: readyRigLegStores with a rig whose store will not open = %v, want the loud failure naming it", name, err)
 		}
-		readyRigStoreOpener = prev
 	}
 }
 
