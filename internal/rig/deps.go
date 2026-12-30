@@ -123,6 +123,12 @@ type Deps struct {
 	StoreContract func(cityPath string) bool
 	// DoltSkip reports GC_DOLT=skip (cmd/gc gcDoltSkip). nil = false.
 	DoltSkip func() bool
+	// CheckRigStore refuses a rig whose directory the city cannot give a
+	// readable store (cmd/gc rigAddHostedCityRefusal: on a city whose work
+	// store is a hosted bd project, a rig must bring its own connected
+	// project). Provision calls it before the clone and before anything is
+	// created or written; a non-nil error refuses the add. nil = skip.
+	CheckRigStore func(rigPath string) error
 	// CheckSharedStore asks whether another live city uses the store the rig
 	// add just initialized or attached (cmd/gc checkSharedRigStore). Provision
 	// calls it after the store init and before city.toml changes, unless the

@@ -1900,6 +1900,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc rig add` no longer registers a rig with no store in a Beads Cloud
+  city.** In a city whose work store is a Beads Cloud project (a `bd
+  connect`ed directory), `gc rig add` printed "Rig added." but created no
+  store. The rig's census and every read of its store then failed with "no
+  beads database found", work slung to it failed, and while it was registered
+  no new session started anywhere in the city. `gc rig add`, and a rig created
+  through the API, now refuse such a rig and write nothing unless its
+  directory is connected to a Beads Cloud project of its own; the refusal
+  names the steps. They also refuse a rig connected to the city's own project,
+  and one whose project mints bead IDs under the city project's prefix. See
+  "Rigs in a Beads Cloud city" in the Beads Cloud credentials guide.
+
 - **New agent sessions no longer wait on Claude Code 2.1.358's workspace-trust
   dialog.** In a folder Claude had not trusted yet, gc did not recognize
   2.1.358's trust dialog and sent no keys, so the session waited on it. gc now
@@ -3412,6 +3424,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole `.gc/store` is restored before its first start. See "Starting a split
   city on a store that already has beads" in
   `docs/runbooks/split-storage-classes.md`.
+
+- **`gc rig add` refuses a rig on a second Beads Cloud project that mints
+  the same issue prefix as the city's project.** Gas City routes a bead to
+  its store by the prefix of its ID, and `bd` cannot change a Beads Cloud
+  project's prefix. Beads Cloud projects currently all mint `bdp`, so until
+  each project carries a prefix of its own, a Beads Cloud city cannot add a
+  rig.
+
+- **A rig whose store gc cannot open stops new pool sessions across the whole
+  city.** Before gc creates a pool session, it checks the store of every
+  open, unsuspended rig for a session that already holds the new session's
+  name, and it refuses while any of those stores cannot be read. Such a rig
+  can be one that an earlier gc added to a Beads Cloud city without a project
+  of its own (`gc rig list` shows `Beads: not initialized`). It can also be
+  one that reached `city.toml` without `gc rig add`, such as through
+  `gc init --from`, an include fragment or a hand edit. Remove it with
+  `gc rig remove <rig>`, then add it again with a store gc can open.
 
 - **On a busy Beads Cloud cell, an order or a one-shot gc command can fail to
   open the work store.** When the cell turns an open away with a 503, gc makes
