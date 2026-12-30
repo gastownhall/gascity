@@ -10,8 +10,9 @@
 #
 # This order is exactly that workaround, shipped. It subscribes to
 # bead.updated events; whenever a bead carries a gc.routed_to target it
-# nudges one active member of that target, or the target itself when no
-# members can be resolved (see nudge_routed_target).
+# nudges one active member of that target, one that holds no work when there
+# is one, or the target itself when no members can be resolved (see
+# nudge_routed_target).
 # Idempotent: a given (bead, routed_to) pair is handled at most once.
 # Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
@@ -42,6 +43,13 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
+# A native Windows jq ends its lines with a carriage return, which would become
+# part of every bead id, target and member name read below. pipefail keeps jq's
+# own exit status.
+jq() {
+    command jq "$@" | tr -d '\r'
+}
+
 CITY="${GC_CITY:-.}"
 # Upper bound on how far back one run reads. The real cut is the persisted
 # high-water seq; this only bounds the read (and is the lookback on the very
@@ -71,11 +79,27 @@ duration_to_seconds() {
 }
 
 # Resolve active pool members once per target per run, ordered by last activity
-# (unknown last activity last) and name. Each new routing picks the next member
-# cyclically. wait-idle requests a safe boundary; a queued nudge also counts as
-# handled. If no member can be resolved, try the target directly. A failed
-# nudge is not recorded, and no second member is tried for that pair.
+# (unknown last activity last) and name. Members that hold an in-progress bead
+# are left out while another member is free: a holder does not take a second
+# bead, and the routing counts as handled once one member was told. Each new
+# routing picks the next member cyclically. wait-idle requests a safe boundary;
+# a queued nudge also counts as handled. If no member can be resolved, try the
+# target directly. A failed nudge is not recorded, and no second member is tried
+# for that pair.
 TARGET_LOOKUPS='{}'
+
+# Assignees of every in-progress bead in the city, read at most once per run
+# and only when a target has more than one member to choose from. `gc ready`
+# reads every store a member can hold work in; `gc bd list` reads only one. A
+# failed read leaves the list empty, so every member counts as free.
+HELD_BY=""
+load_held_by() {
+    [ -z "$HELD_BY" ] || return 0
+    HELD_BY="$(gc ready --status in_progress --json 2>/dev/null | jq -ce '
+        if type != "array" then error("invalid claims list") else
+          [.[] | .assignee? // empty | strings | select(. != "")] | unique
+        end' 2>/dev/null)" || HELD_BY='[]'
+}
 
 lookup_target() {
     _target="$1"
@@ -86,11 +110,19 @@ lookup_target() {
     _raw="$(gc session list --json --state active --template "$_target" 2>/dev/null)" || _raw=""
     _members="$(printf '%s\n' "$_raw" | jq -ce '
         if type != "object" or (.sessions | type) != "array" then error("invalid session list") else
-          [.sessions[] | {name: (.name // .id // ""), last: (.last_active // "")}]
+          [.sessions[] | {name: (.name // .id // ""), last: (.last_active // ""),
+                          ids: [.id, .name, .session_name, .alias, .agent_name]}]
           | if any(.[]; (.name | type) != "string" or .name == "" or (.last | type) != "string")
             then error("invalid session") else . end
-          | sort_by([(.last == ""), .last, .name]) | map(.name)
+          | sort_by([(.last == ""), .last, .name])
         end' 2>/dev/null)" || _members='[]'
+    if printf '%s\n' "$_members" | jq -e 'length > 1' >/dev/null 2>&1; then
+        load_held_by
+    fi
+    # agent_name can be the target itself, which names no single member.
+    _members="$(printf '%s\n' "$_members" | jq -c --arg t "$_target" --argjson held "${HELD_BY:-[]}" '
+        map(select((.ids - [$t]) - $held == (.ids - [$t]))) as $free
+        | (if ($free | length) > 0 then $free else . end) | map(.name)')"
     TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
         --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0}')"
 }
@@ -146,15 +178,18 @@ fi
 # (.payload.bead // .payload): the API envelope wraps the bead under
 # .payload.bead while the `gc events` local fallback emits the bead fields
 # directly under .payload (#5968) — same normalization as the sibling
-# notify-on-human-gate-creation.sh.
+# notify-on-human-gate-creation.sh. A bead whose newest event says it is no
+# longer open is left out: its claim or close also emits bead.updated with the
+# route, and nobody needs to be woken for it.
 PAIRS="$(printf '%s\n' "$EVENTS" \
-    | jq -r --argjson last "$LAST_SEQ" '
+    | jq -c --argjson last "$LAST_SEQ" '
         select((.seq // 0) > $last
                and (.type == "bead.created" or .type == "bead.updated"))
         | (.payload.bead // .payload) as $b
         | select($b.metadata."gc.routed_to" != null
                  and $b.metadata."gc.routed_to" != "")
-        | [$b.id, $b.metadata."gc.routed_to"] | @tsv' 2>/dev/null \
+        | {seq: (.seq // 0), id: $b.id, to: $b.metadata."gc.routed_to", status: ($b.status // "open")}' 2>/dev/null \
+    | jq -rs 'group_by(.id)[] | select(max_by(.seq).status == "open") | .[] | [.id, .to] | @tsv' 2>/dev/null \
     | sort -u)" || PAIRS=""
 
 # Advance the high-water mark to the newest event seen, regardless of type,

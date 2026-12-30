@@ -41,7 +41,8 @@ cycle. This order ships that workaround.
 
 **Event contract.** Triggers on `bead.updated`. For each event whose bead
 carries a non-empty `metadata.gc.routed_to`, nudges that target with
-`check for assigned work`.
+`check for assigned work`. A bead whose newest event says it is no longer open
+is skipped: a claim or a close emits `bead.updated` with the route too.
 
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a
@@ -51,8 +52,14 @@ pool-routed bead's `routed_to` is the members' `template`, not a name
 them by `last_active`, oldest first, with missing timestamps last and ties by
 name, then sends one `--delivery=wait-idle` nudge. For multiple new routings
 to the same target it cycles through that order. When no members can be
-resolved, including a failed lookup, it nudges the target directly. A nudge
-is a wake-up, not an assignment: the selected member may have other work.
+resolved, including a failed lookup, it nudges the target directly.
+
+With more than one member to choose from, it also reads the city's in-progress
+beads once per run (`gc ready --status in_progress`) and leaves out members that
+hold one, as long as another member is free. When every member holds work, or
+that read fails, the member that has been quiet longest is nudged. A nudge is a
+wake-up, not an assignment: a member that already holds work gets it at its next
+idle boundary and may not take the bead, and the routing is not nudged again.
 
 **Idempotence.** A `(bead, routed_to)` pair is recorded only after its nudge
 is delivered or queued. A failed nudge is not recorded, so the next run retries it. The
