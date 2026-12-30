@@ -79,7 +79,7 @@ func TestBdGuardReadsAliasesAndLeadingFlagsAsTheCanonicalVerb(t *testing.T) {
 	}
 }
 
-// bdInventoryWithRootBool returns a copy of the bd-1.5.0-rc.2 inventory whose
+// bdInventoryWithRootBool returns a copy of the bd-1.5.0-rc.3 inventory whose
 // root declares one more persistent bool flag, --extra-bool, that gc's global
 // flag tables do not know.
 func bdInventoryWithRootBool(t *testing.T) *bdflags.Inventory {
@@ -139,7 +139,7 @@ func TestBdGuardArgvLeavesAReadBehindInlineGlobalFlags(t *testing.T) {
 }
 
 // TestBdGuardArgvReadsTheShapesBdRuns pins the shapes real bd (1.4.0, 1.4.2,
-// 1.5.0-rc.2) runs as a guarded command, with each pinned inventory and with
+// 1.5.0-rc.3) runs as a guarded command, with each pinned inventory and with
 // none: command flags before the verb, done's reason positional, empty
 // arguments and all-bool shorthand clusters.
 func TestBdGuardArgvReadsTheShapesBdRuns(t *testing.T) {
@@ -346,7 +346,7 @@ func TestBdGlobalFlagTablesMatchEveryPinnedRoot(t *testing.T) {
 // reads as the value of a command flag written before the verb stays that
 // flag's value, whatever it looks like (empty, or spelled as a root flag), so
 // the operand after the verb is still read. Real bd 1.4.0, 1.4.2 and
-// 1.5.0-rc.2 run each of these as a close of X.
+// 1.5.0-rc.3 run each of these as a close of X.
 func TestBdGuardArgvKeepsAFlagsValueBeforeTheVerb(t *testing.T) {
 	for _, argv := range [][]string{
 		{"--reason", "", "close", "X"},

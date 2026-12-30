@@ -117,8 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the permission options of its last launch too, where it used to come
   back without them.
 
-- **gc links the beads 1.5 library (release/1.5.0, v1.5.0-rc.2), and CI,
-  the k8s agent image and the pinned installer move to bd v1.5.0-rc.2.** The
+- **gc links the beads 1.5 library (release/1.5.0, v1.5.0-rc.3), and CI,
+  the k8s agent image and the pinned installer move to bd v1.5.0-rc.3.** The
   linked library's schema is v75/32 (main and ignored migration lanes), up
   from v74/31 for beads 1.4 and v66/26 for the beads 1.3 library gc 1.5.x
   linked. Beads 1.5's new migrations (main 0075 and ignored 0032) add no
@@ -136,8 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bd migrate schema --force` with its clients stopped (`gc stop`, the
   command, then `gc start`). That is one-way: back up first with the bd you
   have now, and afterwards a bd 1.4.x refuses the store. See bd's
-  [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0-rc.2/docs/getting-started/upgrading.md#database-migrations)
-  and the [v1.5.0-rc.2 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0-rc.2/CHANGELOG.md#upgrade-notes)
+  [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0-rc.3/docs/getting-started/upgrading.md#database-migrations)
+  and the [v1.5.0-rc.3 upgrade notes](https://github.com/gastownhall/beads/blob/v1.5.0-rc.3/CHANGELOG.md#upgrade-notes)
   for every consent form and for stores shared by several clients. gc does
   not migrate such a store itself: a store a bd 1.4.x created stays at
   v74/31, and gc's native store declines it and serves it through the city's
@@ -148,7 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.6.0, including external servers gc does not manage: upgrade such a server
   to Dolt 2.6.0 or newer and restart it. A gc-managed server started by an
   older Dolt keeps running it until `gc stop` and `gc start`. A split city's
-  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.2, and later
+  `gc bd` now also runs bd 1.4.0, 1.4.1, 1.4.2 and 1.5.0-rc.3, and later
   bd 1.5.x and 1.4.x builds as described below. Until they are
   vetted it refuses there bd 1.4's `versions`, 1.4.1's `dolt secure-root`,
   bd 1.5's new `auth`, `bdp`, `call`, `pull`, `reflect`, `asbuilt`, `stdlib`,
@@ -160,8 +160,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent session answers. bd 1.4.1 and later set a Dolt root password on each
   proxied-server workspace they create, and a bd older than 1.4.1 cannot open
   such a workspace; an existing one keeps its passwordless root.
+  In bd 1.5.0-rc.3, beads#9033 rewrote the adopt stop's remedy (the stop for
+  a remote another clone already migrated) to name the pull that adopts the
+  migration. gc's adopt notice now defers to the pull bd names, and keeps its
+  `bd bootstrap` caveat only for builds whose message still names it.
 
-- **Split cities admit later bd 1.5.x builds (1.5.0-rc.2 or later) and
+- **Split cities admit later bd 1.5.x builds (1.5.0-rc.3 or later) and
   1.4.x builds (1.4.2 or later) that keep every command and flag `gc bd`
   forwards, and every word and flag bd's
   command lookup uses to reach them, unchanged.** Each command must answer
@@ -228,7 +232,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs.
 
 - **gc init and gc start refuse a bd outside >= 1.4.0, < 1.6.0; gc 1.6.0
-  needs bd 1.4.0 or newer and is tested with bd 1.5 (v1.5.0-rc.2).** gc now
+  needs bd 1.4.0 or newer and is tested with bd 1.5 (v1.5.0-rc.3).** gc now
   links the beads 1.5 library, so the supported bd is the 1.5 series and the
   1.4 series before it: a bd 1.3.x cannot serve a store a bd 1.4 migrated,
   and gc has not been qualified against bd 1.6. Linking 1.5 does not raise

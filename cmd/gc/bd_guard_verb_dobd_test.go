@@ -102,7 +102,7 @@ func TestGcBdWriteGuardAndCloseGateReadAliasesAsTheCanonicalVerb(t *testing.T) {
 }
 
 // TestGcBdWriteGuardAndCloseGateReadTheArgvBdRuns: argvs real bd (1.4.0,
-// 1.4.2, 1.5.0-rc.2) runs as a guarded command reach the write guard and the
+// 1.4.2, 1.5.0-rc.3) runs as a guarded command reach the write guard and the
 // close gate exactly as the argv bd treats them as does: done's reason
 // positional, command flags before the verb, empty arguments, and, without
 // an inventory, flags gc reads both ways.
