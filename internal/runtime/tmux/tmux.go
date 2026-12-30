@@ -2793,7 +2793,7 @@ func (t *Tmux) sendHiddenAttachedText(ctx context.Context, target, text string) 
 	}
 	look := t.pendingPromptRecheck(target)
 	if err := look(target); err != nil {
-		return true, err
+		return true, notSentByLook(err)
 	}
 	// A hidden attach client injects gc's own keystrokes just like NudgeSession,
 	// so record a poke here too (the residual NudgeNow gap): capture the
@@ -3568,6 +3568,17 @@ func isLookRefusal(err error) bool {
 	return errors.Is(err, runtime.ErrPendingInteraction) || errors.Is(err, errPromptLookFailed)
 }
 
+// notSentByLook marks err, from a look taken before any of a message's text
+// was sent, with runtime.ErrNudgeNotSent when the look could not read the
+// pane: nothing of the message reached the session. A look taken after the
+// text must not be marked, since the text is in the input box by then.
+func notSentByLook(err error) error {
+	if errors.Is(err, errPromptLookFailed) {
+		return fmt.Errorf("%w: %w", runtime.ErrNudgeNotSent, err)
+	}
+	return err
+}
+
 // nudgePromptGuard takes a nudge's looks for a permission prompt (#2892) or
 // question dialog (#8150): under the nudge lock before the first key,
 // immediately before every key of the composer clear, immediately before the
@@ -3700,7 +3711,7 @@ func (t *Tmux) nudgeSession(
 		if noPendingPrompt != nil && t.shadowing() {
 			t.shadowTypingGateNow(session, err, firstLookAt)
 		}
-		return err
+		return notSentByLook(err)
 	}
 
 	// 0. Dismiss any blocking mid-session dialog first. The token-ceiling
@@ -3738,7 +3749,7 @@ func (t *Tmux) nudgeSession(
 	// (#8150).
 	if attached, err := t.SessionAttachedWithError(session); err == nil && !attached {
 		if err := t.clearInputBeforePaste(ctx, session, target, prompt.check); err != nil {
-			return err
+			return notSentByLook(err)
 		}
 	}
 
@@ -3774,7 +3785,7 @@ func (t *Tmux) nudgeSession(
 		shadowBase, shadowed = shadowReading.Baseline(), lookErr == nil
 	}
 	if lookErr != nil {
-		return lookErr
+		return notSentByLook(lookErr)
 	}
 	// The provider's own record of this delivery is read from here on (see
 	// unobservedSubmitVerdict).

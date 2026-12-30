@@ -133,9 +133,10 @@ func HeldReceipt(until, now time.Time) Receipt {
 	return Receipt{State: ReceiptHeld, RetryAt: until}
 }
 
-// BlockedReceipt holds an op typed before whose retype a tool call or the
-// input box blocks, until it has waited UnconfirmedAfter since its last
-// typing, when it fails as unconfirmed.
+// BlockedReceipt holds an op typed before whose retype is blocked (by a tool
+// call, the runtime refusing it, or a conversation it would now go into that
+// cannot be read), until it has waited UnconfirmedAfter since its last typing,
+// when it fails as unconfirmed.
 func BlockedReceipt(prior Typing, now time.Time) Receipt {
 	if now.Sub(prior.At) >= UnconfirmedAfter {
 		return Receipt{State: ReceiptFailed, Reason: ReasonDeliveryUnconfirmed}

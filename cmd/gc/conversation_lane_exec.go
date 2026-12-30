@@ -1019,7 +1019,7 @@ func laneDeliveryResult(res worker.NudgeResult, err error, at time.Time, unfence
 		return opjournal.Rejected{KeyRejected: true, Reason: err.Error()}
 	case errors.Is(err, runtime.ErrSessionBusy):
 		return opjournal.NotDelivered{Transient: true, Cause: err}
-	case errors.Is(err, runtime.ErrNudgeDeliveryUnconfirmed), errors.As(err, &miss) && miss.Partial:
+	case laneSubmitUnconfirmed(err):
 		return opjournal.Unknown{Cause: err}
 	case errors.As(err, &miss):
 		return opjournal.NotDelivered{Transient: true, Cause: err}
@@ -1032,6 +1032,14 @@ func laneDeliveryResult(res worker.NudgeResult, err error, at time.Time, unfence
 	default:
 		return opjournal.Unknown{Cause: err}
 	}
+}
+
+// laneSubmitUnconfirmed reports that err says input reached the session and
+// its delivery is not known: a submit the runtime could not confirm, or a
+// fenced input that missed after part of it was sent.
+func laneSubmitUnconfirmed(err error) bool {
+	var miss *runtime.FenceMismatchError
+	return errors.Is(err, runtime.ErrNudgeDeliveryUnconfirmed) || errors.As(err, &miss) && miss.Partial
 }
 
 // laneFence is the fence of view conv.

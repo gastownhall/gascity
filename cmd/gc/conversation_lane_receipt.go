@@ -77,12 +77,19 @@ func blockedRetype(d opjournal.Delivery, result opjournal.DeliveryResult, now ti
 }
 
 // deliverUnsourced is Deliver to a pane whose session has no source of
-// receipts: each op closes as delivered, and says no receipt could be had
-// (opjournal.ReceiptUnavailable).
+// receipts: after a delivery, or a submit the runtime could not confirm, each
+// op closes as delivered, and says no receipt could be had
+// (opjournal.ReceiptUnavailable). Any other result stands, since no look can
+// tell later whether its text arrived.
 func (e *conversationLaneExec) deliverUnsourced(ctx context.Context, d opjournal.Delivery) opjournal.DeliveryResult {
-	dv, result, typed := e.sendTyped(ctx, d, false, e.deps.clk.Now())
-	if !typed {
-		return result
+	at := e.deps.clk.Now()
+	result := e.send(ctx, d, false)
+	dv, delivered := result.(opjournal.Delivered)
+	if !delivered {
+		if unknown, ok := result.(opjournal.Unknown); !ok || !laneSubmitUnconfirmed(unknown.Cause) {
+			return result
+		}
+		dv = laneTyped(d, at, nil)
 	}
 	dv.Receipts = map[string]opjournal.Receipt{}
 	for _, op := range d.Ops {
@@ -151,7 +158,13 @@ func (e *conversationLaneExec) lookBeforeRetype(ctx context.Context, fence opjou
 		// The text would now go into another conversation: whether that one
 		// is settled, and has a call open, is read from it.
 		if scan, err = e.typedInput(ctx, "", prior.Since, op); err != nil {
-			return opjournal.HeldReceipt(time.Time{}, now), false
+			// A conversation may have no transcript before its first
+			// prompt, so this hold ends at the cutoff. A canceled pass
+			// says nothing about the transcript.
+			if ctx.Err() != nil {
+				return opjournal.HeldReceipt(time.Time{}, now), false
+			}
+			return opjournal.BlockedReceipt(prior, now), false
 		}
 		if laneInputVerdict(scan) == worker.InputFound {
 			return laneRecorded(scan), false

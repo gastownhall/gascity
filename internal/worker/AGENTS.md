@@ -201,7 +201,9 @@ transcript recording it as user input, not on the keys having been sent
   decided before any read, with no fallback to another transcript. The lane
   decides it before it plans (`TurnCapabilities.InputReceipts`): without a
   source no typing is recorded, so an expired at-most-once op is never typed
-  again, and a delivery is only labeled `receipt_unavailable`.
+  again, and only a delivery or an unconfirmed submit closes, labeled
+  `receipt_unavailable`. Any other result stands: nothing can tell later
+  whether that text arrived.
 - The typing is recorded on the op before any key, and a typed op is looked
   for before anything else is done with it.
 - The text is typed again only from an absence that every retype gate passes,
@@ -209,10 +211,12 @@ transcript recording it as user input, not on the keys having been sent
   marked `NudgeRequest.Retype`. A runtime that cannot see the provider's input
   box refuses that nudge with `runtime.ErrNudgeNotSent`.
 - `opjournal.UnconfirmedAfter` bounds only a retype that is blocked, by an
-  open tool call or a runtime that refuses it. A look that comes late for any
+  open tool call, a runtime that refuses it, or a moved-to conversation that
+  cannot be read (it may have no transcript before its first prompt). A look that comes late for any
   other reason still retypes; `start_by` bounds the other holds.
 - A send the runtime reports as never made is not a typing. The lane maps it
-  to `NotDelivered`, never `Unknown` (`laneDeliveryResult`).
+  to `NotDelivered`, never `Unknown` (`laneDeliveryResult`). tmux reports a
+  failed pane read that way only before the text is sent (`notSentByLook`).
 
 ## Codex activity
 
