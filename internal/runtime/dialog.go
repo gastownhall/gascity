@@ -1710,14 +1710,8 @@ func dismissRateLimitDialog(
 		}
 
 		if ContainsRateLimitDialog(content) {
-			// Select "Stop" (option 2). The menu has "Keep trying" selected
-			// by default, so press Down then Enter.
 			budget.observe()
-			if err := sendKeys("Down"); err != nil {
-				return err
-			}
-			sleep(ctx, bypassDialogConfirmDelay)
-			return sendKeys("Enter")
+			return sendDialogKeys(ctx, sendKeys, rateLimitDialogKeys(content), bypassDialogConfirmDelay)
 		}
 
 		if containsPromptIndicator(content) {
@@ -1737,11 +1731,23 @@ func dismissRateLimitDialogFromStream(
 	sendKeys func(keys ...string) error,
 ) (bool, error) {
 	return acceptDialogFromStream(ctx, timeout, snapshots, sendKeys, streamDialogSpec{
-		match:      ContainsRateLimitDialog,
-		matchKeys:  []string{"Down", "Enter"},
+		match: ContainsRateLimitDialog,
+		matchKeysFor: func(content string) ([]string, bool) {
+			return rateLimitDialogKeys(content), true
+		},
 		matchDelay: bypassDialogConfirmDelay,
 		ready:      containsPromptIndicator,
 	})
+}
+
+// rateLimitDialogKeys returns the keys that pick "Stop" in a startup rate-limit
+// dialog. Menus that highlight "Keep trying" need Down first. Claude's limit
+// choosers highlight "Stop and wait" already.
+func rateLimitDialogKeys(content string) []string {
+	if strings.Contains(content, "❯ 1. Stop and wait") {
+		return []string{"Enter"}
+	}
+	return []string{"Down", "Enter"}
 }
 
 type streamDialogSpec struct {
@@ -2026,11 +2032,18 @@ func ContainsRateLimitDialog(content string) bool {
 	if containsCodexBanner(content) && codexStartupSettled(content) {
 		return false
 	}
-	return strings.Contains(content, "Usage limit reached") ||
-		strings.Contains(content, "You've hit your limit") ||
-		strings.Contains(content, "/rate-limit-options") ||
+	return containsUsageLimitNotice(content) ||
 		strings.Contains(content, "rate limit") ||
 		strings.Contains(content, "Rate limit")
+}
+
+// containsUsageLimitNotice reports the texts that on their own show a spent
+// provider usage limit. Both rate-limit matchers use it.
+func containsUsageLimitNotice(content string) bool {
+	return strings.Contains(content, "Usage limit reached") ||
+		strings.Contains(content, "You've hit your limit") ||
+		strings.Contains(content, "You've hit your weekly limit") ||
+		strings.Contains(content, "/rate-limit-options")
 }
 
 // ContainsModelSwitchModal reports whether pane content shows the mid-session
@@ -2067,9 +2080,7 @@ func ContainsFeedbackSurveyModal(content string) bool {
 // ContainsProviderRateLimitScreen reports whether pane content has
 // high-confidence provider rate-limit screen evidence.
 func ContainsProviderRateLimitScreen(content string) bool {
-	if strings.Contains(content, "Usage limit reached") ||
-		strings.Contains(content, "You've hit your limit") ||
-		strings.Contains(content, "/rate-limit-options") {
+	if containsUsageLimitNotice(content) {
 		return true
 	}
 	if containsClaudeSpendLimitModal(content) {
