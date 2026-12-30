@@ -657,7 +657,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// it is nil, and records nothing, without a trace.
 	pass := newDemandPassTrace(trace, cfg)
 	subPhaseStart := trace.demandNow()
-	allOpenSessionInfos, openSessionBeadsErr := collectAllOpenSessionInfos(cityPath, cfg, store, rigStores, suspendedRigPaths, pass)
+	allOpenSessionInfos, openSessionFailures, openSessionBeadsErr := collectOpenSessionInfos(cityPath, cfg, store, rigStores, suspendedRigPaths, true, false, pass)
+	if openSessionBeadsErr == nil {
+		openSessionBeadsErr = openSessionFailures.joined()
+		bp.sessionCensusStorelessRigs, bp.sessionCensusOnlyStorelessGaps = storelessRigCensusGaps(cityPath, cfg, openSessionFailures)
+	}
 	bp.sessionOccupancyInfos = allOpenSessionInfos
 	recordDemandSubPhase(trace, "demand_snapshot.collect_open_session_beads", subPhaseStart, map[string]any{
 		"beads":   len(allOpenSessionInfos),
@@ -666,6 +670,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	if openSessionBeadsErr != nil {
 		bp.sessionSnapshotComplete = false
 		fmt.Fprintf(stderr, "collectAllOpenSessionInfos: PARTIAL — %v (cold-pool detection may undercount running sessions)\n", openSessionBeadsErr) //nolint:errcheck
+		if bp.sessionCensusOnlyStorelessGaps {
+			fmt.Fprintf(stderr, "collectAllOpenSessionInfos: rig %s has no bead store; only its own templates hold new pool sessions, and the city and the other rigs proceed\n", strings.Join(sortedRigNames(bp.sessionCensusStorelessRigs), ", ")) //nolint:errcheck
+		}
 	}
 
 	desired := make(map[string]TemplateParams)
@@ -1712,9 +1719,12 @@ func collectAllOpenSessionInfos(
 	cityStore beads.Store,
 	rigStores map[string]beads.Store,
 	suspendedRigPaths map[string]bool,
-	pass *demandPassTrace,
 ) ([]session.Info, error) {
-	return collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, true, false, pass)
+	infos, failures, err := collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, true, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	return infos, failures.joined()
 }
 
 // collectAllOpenSessionAvailabilityInfos preserves distinct identifier
@@ -1732,9 +1742,49 @@ func collectAllOpenSessionAvailabilityInfos(
 	// This read runs only inside the complete identifier lock set. Live bypasses
 	// production CachingStore snapshots so an external store mutation committed
 	// after the planning census participates in the lock-time proof.
-	return collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, false, true, nil)
+	infos, failures, err := collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, false, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	return infos, failures.joined()
 }
 
+// sessionCensusLegFailure is one session-census leg that did not answer
+// completely: its ref, the resolver's error policy for it, and its error.
+type sessionCensusLegFailure struct {
+	ref     string
+	onError storeref.ErrPolicy
+	err     error
+}
+
+// sessionCensusLegFailures are the legs of one census read that failed.
+type sessionCensusLegFailures []sessionCensusLegFailure
+
+// joined is the census error every consumer has always seen: each failed leg,
+// named, in plan order; nil when every leg answered. A degraded (rig) leg's
+// failure is a hard error here, as before, so no consumer can read an
+// unreadable leg as an empty one.
+func (f sessionCensusLegFailures) joined() error {
+	if len(f) == 0 {
+		return nil
+	}
+	errs := make([]error, 0, len(f))
+	for _, leg := range f {
+		ref := strings.TrimSpace(leg.ref)
+		if ref == "" {
+			ref = "<unscoped>"
+		}
+		errs = append(errs, fmt.Errorf("session census leg %q: %w", ref, leg.err))
+	}
+	return errors.Join(errs...)
+}
+
+// collectOpenSessionInfos reads every session-census leg and reports each
+// failed leg on its own, with the error policy the resolver gave it, so the
+// pool-create decision can tell a store-less rig's gap from any other
+// (storelessRigCensusGaps). Every other caller folds the failures into the
+// joined error (sessionCensusLegFailures.joined). err is the leg-set refusal,
+// which answers nothing.
 func collectOpenSessionInfos(
 	cityPath string,
 	cfg *config.City,
@@ -1744,7 +1794,7 @@ func collectOpenSessionInfos(
 	firstLegWins bool,
 	live bool,
 	pass *demandPassTrace,
-) ([]session.Info, error) {
+) ([]session.Info, sessionCensusLegFailures, error) {
 	// Sessions arm of the reconciler frame, over the Plan(Session) leg set: the
 	// sessions binding, the city work store, then the serving rigs.
 	// CachingStore-wrapped stores are used when available.
@@ -1752,13 +1802,14 @@ func collectOpenSessionInfos(
 	if legErr != nil {
 		// A refused city. Undercounting running sessions misclassifies a pool as
 		// cold, so this is reported rather than answered with zero.
-		return nil, legErr
+		return nil, nil, legErr
 	}
 
 	type storeResult struct {
-		infos []session.Info
-		err   error
-		ref   string
+		infos   []session.Info
+		err     error
+		ref     string
+		onError storeref.ErrPolicy
 	}
 	results := make([]storeResult, len(stores))
 	tier := demandReadTierCached
@@ -1781,13 +1832,13 @@ func collectOpenSessionInfos(
 			start := pass.now()
 			infos, err := sessionFrontDoor(source.store).ListAll(session.ListAllOptions{Live: live})
 			pass.read(demandStoreRead{point: demandReadPointSessionCensus, leg: label, op: "list_sessions", tier: tier}, start, len(infos), err)
-			results[idx] = storeResult{infos: infos, err: err, ref: source.ref}
+			results[idx] = storeResult{infos: infos, err: err, ref: source.ref, onError: source.onError}
 		}()
 	}
 	wg.Wait()
 
 	var allInfos []session.Info
-	var errs []error
+	var failures sessionCensusLegFailures
 	seen := make(map[string]struct{})
 	keep := func(infos []session.Info) {
 		for _, info := range infos {
@@ -1805,11 +1856,7 @@ func collectOpenSessionInfos(
 	}
 	for _, r := range results {
 		if r.err != nil {
-			ref := strings.TrimSpace(r.ref)
-			if ref == "" {
-				ref = "<unscoped>"
-			}
-			errs = append(errs, fmt.Errorf("session census leg %q: %w", ref, r.err))
+			failures = append(failures, sessionCensusLegFailure{ref: r.ref, onError: r.onError, err: r.err})
 			if beads.IsPartialResult(r.err) {
 				keep(r.infos)
 			}
@@ -1817,10 +1864,7 @@ func collectOpenSessionInfos(
 		}
 		keep(r.infos)
 	}
-	if len(errs) > 0 {
-		return allInfos, errors.Join(errs...)
-	}
-	return allInfos, nil
+	return allInfos, failures, nil
 }
 
 // cloneSessionCensusRigStores freezes a constructor INPUT for a later
@@ -6209,7 +6253,7 @@ func selectPreferredPoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent
 // planFreshPoolSessionBead reserves a fresh slot for request and returns the
 // create plan, or the reason no fresh session can start this tick.
 func planFreshPoolSessionBead(bp *agentBuildParams, cfgAgent *config.Agent, template string, request SessionRequest, usedSlots map[int]bool) (*poolSessionCreatePlan, error) {
-	if !bp.hasCompleteSessionSnapshot() {
+	if !bp.hasCompleteSessionSnapshotForCreate(cfgAgent) {
 		return nil, errPoolSessionCreatePartial
 	}
 	slot, err := claimFreshPoolSlotInfo(bp, cfgAgent, usedSlots)
@@ -6339,14 +6383,13 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 // stable bead ID with different alias/name/identity fields are deliberately
 // retained: either spelling may still be observed by a concurrent runtime and
 // must continue to reserve its namespace for this build.
-func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, error) {
-	fresh, err := collectAllOpenSessionAvailabilityInfos(
-		v.cityPath,
-		v.city,
-		v.store,
-		v.rigStores,
-		v.suspendedRigPaths,
-	)
+func freshPoolAvailabilityInfos(v poolCreateView, cfgAgent *config.Agent) ([]session.Info, error) {
+	// This read runs only inside the complete identifier lock set, and Live
+	// bypasses CachingStore snapshots (collectAllOpenSessionAvailabilityInfos).
+	fresh, failures, err := collectOpenSessionInfos(v.cityPath, v.city, v.store, v.rigStores, v.suspendedRigPaths, false, true, nil)
+	if err == nil {
+		err = storelessRigCensusGapRefusal(v.cityPath, v.city, failures, cfgAgent)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("refreshing complete pool session availability: %w", err)
 	}
@@ -6795,7 +6838,7 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		// but the pre-lock planning census is not current enough to prove absence.
 		// Re-read the full session topology under the lock. Any partial leg makes
 		// both alias and runtime-name answers unprovable, so fail before mutation.
-		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v)
+		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v, cfgAgent)
 		lockedStart = seg.since(poolCreateSegmentCensus, lockedStart)
 		if availabilityErr != nil {
 			return fmt.Errorf("checking locked pool availability for template %q: %w", template, availabilityErr)
@@ -8229,7 +8272,7 @@ func selectOrPlanDependencyPoolSessionBead(
 		normalized, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, info)
 		return normalized, slot, nil, err
 	}
-	if !bp.hasCompleteSessionSnapshot() {
+	if !bp.hasCompleteSessionSnapshotForCreate(cfgAgent) {
 		return session.Info{}, 0, nil, errPoolSessionCreatePartial
 	}
 	slot, err := claimFreshPoolSlotInfo(bp, cfgAgent, make(map[int]bool))
