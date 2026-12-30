@@ -126,7 +126,7 @@ gc init --template minimal --default-provider claude --no-start ~/mycity
 |---|---|
 | The orchestrator's in-process bead store | Your home directory's default path, `~/.config/beads/credentials`. The supervisor service carries `HOME`. |
 | Agents' `bd` on the controller's machine | The same file, passed to each session by its absolute path. |
-| Gates and conditions | The same file by its absolute path, because gates run with `HOME` set to the city directory. |
+| Gates and conditions | The same file by its absolute path. Gates run with the supervisor's `HOME`. |
 | Orders | The same file by its absolute path. |
 | A credentials file somewhere else | Name it in `BEADS_CREDENTIALS_FILE`, with an absolute path, in the environment `gc start` runs in. Gas City passes it on to the supervisor, gates, orders and the sessions on the controller's machine. |
 | Agents in Kubernetes pods, on ssh boxes, or under an exec runtime whose `protocol` handshake does not declare `"locality": "local"` (the bundled `gc-session-k8s` and `gc-session-docker` among them) | Not from the controller. See [Sessions that run elsewhere](#sessions-that-run-elsewhere). |
