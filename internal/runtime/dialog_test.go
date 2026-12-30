@@ -1741,6 +1741,63 @@ func TestAcceptStartupDialogsWithTimeoutRefreshesBudgetOnProgress(t *testing.T) 
 	}
 }
 
+// claudeWeeklyLimitPane is Claude Code 2.1.357 at its weekly limit: the notice
+// in the transcript and the chooser it opens by itself.
+const claudeWeeklyLimitPane = "❯ hello\n" +
+	"  ⎿  You've hit your weekly limit · resets Jan 2, 2027, 7:14am\n" +
+	"     (America/Los_Angeles)\n\n" +
+	"▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n" +
+	"  What do you want to do?\n\n" +
+	"  ❯ 1. Stop and wait for limit to reset\n" +
+	"    2. Wait here, then continue automatically at Jan 2, 2027, 7:14am\n\n" +
+	"  enter to confirm · esc to cancel"
+
+// The chooser highlights "Stop and wait" already, so Down would pick "Wait
+// here".
+func TestAcceptStartupDialogsStopsAtClaudeWeeklyLimit(t *testing.T) {
+	withZeroDialogTimings(t)
+
+	var sent []string
+	if err := AcceptStartupDialogsWithTimeout(
+		context.Background(),
+		500*time.Millisecond,
+		func(_ int) (string, error) { return claudeWeeklyLimitPane, nil },
+		func(keys ...string) error {
+			sent = append(sent, keys...)
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("AcceptStartupDialogsWithTimeout() error = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(sent, []string{"Enter"}) {
+		t.Fatalf("sent keys = %v, want [Enter]", sent)
+	}
+}
+
+func TestAcceptStartupDialogsFromStreamStopsAtClaudeWeeklyLimit(t *testing.T) {
+	withZeroDialogTimings(t)
+
+	snapshots := make(chan string, 1)
+	snapshots <- claudeWeeklyLimitPane
+	close(snapshots)
+
+	var sent []string
+	if err := AcceptStartupDialogsFromStream(
+		context.Background(),
+		500*time.Millisecond,
+		snapshots,
+		func(keys ...string) error {
+			sent = append(sent, keys...)
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("AcceptStartupDialogsFromStream() error = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(sent, []string{"Enter"}) {
+		t.Fatalf("sent keys = %v, want [Enter]", sent)
+	}
+}
+
 func TestContainsRateLimitDialog(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -1750,6 +1807,8 @@ func TestContainsRateLimitDialog(t *testing.T) {
 	}{
 		{name: "gemini usage limit", content: "Usage limit reached for gemini-3-flash-preview.", want: true},
 		{name: "claude hit limit", content: "You've hit your limit, Pro plan", want: true},
+		{name: "claude weekly limit", content: "  ⎿  You've hit your weekly limit · resets Jan 2, 2027, 7:14am", want: true},
+		{name: "prose about a weekly limit", content: "We gave each team a weekly limit on build minutes.", want: false},
 		{name: "claude rate limit options", content: "/rate-limit-options", want: true},
 		{name: "generic rate limit", content: "rate limit exceeded", want: true},
 		{name: "Rate limit caps", content: "Rate limit: try again later", want: true},
@@ -1810,6 +1869,8 @@ func TestContainsProviderRateLimitScreen(t *testing.T) {
 	}{
 		{name: "gemini usage limit", content: "Usage limit reached for gemini-3-flash-preview.", want: true},
 		{name: "claude hit limit", content: "You've hit your limit, Pro plan", want: true},
+		{name: "claude weekly limit", content: "  ⎿  You've hit your weekly limit · resets Jan 2, 2027, 7:14am", want: true},
+		{name: "prose about a weekly limit", content: "We gave each team a weekly limit on build minutes.", want: false},
 		{name: "claude rate limit options", content: "/rate-limit-options", want: true},
 		{name: "provider menu shape", content: "Rate limit reached\n1. Keep trying\n2. Stop", want: true},
 		{name: "claude spend limit modal", content: claudeSpendLimitModal, want: true},
