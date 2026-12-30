@@ -171,6 +171,13 @@ func TestHandlesFenceNudges(t *testing.T) {
 			if calls := typedCalls(b.sp, b.name); len(calls) != 0 {
 				t.Fatalf("a refused nudge typed %+v", calls)
 			}
+			// A retype never goes out unfenced, whatever AllowUnfenced says.
+			for label, fence := range map[string]runtime.InputFence{"unfenceable runtime": b.f, "no fence": {}} {
+				_, err := b.h.Nudge(ctx, b.actor, NudgeRequest{Text: "hi", Wake: NudgeWakeLiveOnly, Fence: fence, AllowUnfenced: true, Retype: true})
+				if !errors.Is(err, runtime.ErrNudgeNotSent) || len(typedCalls(b.sp, b.name)) != 0 {
+					t.Fatalf("retype, %s: %v, calls %+v; want ErrNudgeNotSent and nothing typed", label, err, typedCalls(b.sp, b.name))
+				}
+			}
 			res, err := b.h.Nudge(ctx, b.actor, NudgeRequest{Text: "hi", Wake: NudgeWakeLiveOnly, Fence: b.f, AllowUnfenced: true})
 			if err != nil || !res.Delivered || !res.Unfenced {
 				t.Fatalf("AllowUnfenced: %+v, %v; want delivered, Unfenced", res, err)

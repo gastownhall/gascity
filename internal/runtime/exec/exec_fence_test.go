@@ -116,6 +116,15 @@ esac
 // Kills an exec provider that sends fenced input outside the carrier guard,
 // or reports a nudge delivered when the agent was respawned as another
 // incarnation between the fence read and the send.
+// The carrier reads no input box, so a retype is refused before anything is
+// asked of the pack.
+func TestExecFencedRetypeIsRefusedUnsent(t *testing.T) {
+	err := NewProvider("/nonexistent/pack").NudgeFenced(context.Background(), "s", runtime.TextContent("hi"), runtime.FencedNudge{Fence: execFence, Retype: true})
+	if !errors.Is(err, runtime.ErrNudgeNotSent) {
+		t.Fatalf("NudgeFenced retype = %v, want ErrNudgeNotSent", err)
+	}
+}
+
 func TestExecFencedNudgeRespawnBetweenCheckAndSendIsRefused(t *testing.T) {
 	other := runtime.InputFence{Generation: 3, Epoch: 3, Token: "next"}
 	script, calls := boxScript(t, ownRead(execFence), "gc-fence-miss:"+ownRead(other), false)

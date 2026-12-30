@@ -223,6 +223,42 @@ func TestLaneReceiptSwallowedPasteIsRetypedOnce(t *testing.T) {
 	}
 }
 
+// When the session has since moved to another conversation, the retype would
+// go there, so that one is read too before any key.
+func TestLaneReceiptRetypeReadsTheConversationItWouldTypeInto(t *testing.T) {
+	const next = "5b1c0d2e-0000-4000-8000-0000000000bb"
+	for name, tc := range map[string]struct {
+		rows   func(at time.Time) []map[string]any
+		closed bool
+	}{
+		"records the text": {rows: func(at time.Time) []map[string]any { return []map[string]any{userRow("n1", at, "hi")} }, closed: true},
+		"has a tool call open": {rows: func(at time.Time) []map[string]any {
+			return []map[string]any{userRow("n1", at, "a human question"), toolCallRow("n2", at)}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReceiptLaneFixture(t)
+			l, st, id := f.proposeHi(t)
+			f.pass(t, l, st)
+			f.wantWaiting(t, st, id)
+			if err := f.store.SetMetadata(f.id, "session_key", next); err != nil {
+				t.Fatalf("moving the session to another conversation: %v", err)
+			}
+			f.path = filepath.Join(filepath.Dir(f.path), next+".jsonl")
+			f.append(t, tc.rows(f.at())...)
+			f.passAfter(t, time.Minute, l, st)
+			if tc.closed {
+				f.wantClosed(t, st, id, opjournal.ArmSucceeded, "", "", 1)
+				return
+			}
+			f.wantWaiting(t, st, id)
+			if got := f.nudges(); len(got) != 1 {
+				t.Fatalf("runtime nudges = %+v, want none over an unanswered tool call", got)
+			}
+		})
+	}
+}
+
 func TestLaneReceiptLateRecordTypesNothingMore(t *testing.T) {
 	for name, row := range map[string]func(string, time.Time, string) map[string]any{
 		"user row": userRow, "queued command": queuedCommandRow,
