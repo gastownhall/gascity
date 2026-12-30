@@ -259,6 +259,114 @@ func TestRecoverManagedDolt_StreakReachingWindowIsConsumedByOneRecovery(t *testi
 	}
 }
 
+func TestRecoverManagedDolt_SparseFailuresReachWindow(t *testing.T) {
+	for _, gap := range []time.Duration{10 * time.Minute, time.Hour} {
+		t.Run(gap.String(), func(t *testing.T) {
+			f := newUnresponsiveRecoveryFixture(t)
+			first := f.now
+			_, err := f.recover()
+			var deferred *managedDoltRecoveryDeferredError
+			if !errors.As(err, &deferred) || deferred.Elapsed != 0 || f.destructiveCalls() != 0 {
+				t.Fatalf("first failure: err=%v destructive=%d, want fresh deferral without restart", err, f.destructiveCalls())
+			}
+
+			var diag bytes.Buffer
+			ops := f.ops()
+			ops.diag = &diag
+			f.now = first.Add(gap)
+			report, err := recoverManagedDoltProcessWithOps(f.cityPath, "127.0.0.1", "3306", "root", "warning", 2*time.Second, ops)
+			if err != nil {
+				t.Fatalf("failure after %s: err=%v, want restart after the 180s window", gap, err)
+			}
+			if f.stopCalls != 1 || f.startCalls != 1 || f.cleanupCalls != 0 || !report.Restarted {
+				t.Fatalf("stop=%d start=%d cleanup=%d restarted=%v, want exactly one restart", f.stopCalls, f.startCalls, f.cleanupCalls, report.Restarted)
+			}
+			if streak := f.history().Streak; streak != nil {
+				t.Errorf("streak after restart = %+v, want consumed", streak)
+			}
+			if diag.Len() != 0 {
+				t.Errorf("continued streak diagnostics = %q, want none", diag.String())
+			}
+			lines := f.journal()
+			if len(lines) != 2 {
+				t.Fatalf("journal = %q, want only the first deferral and the stop", lines)
+			}
+			assertJournalLine(t, lines[1], f.now, "action=stop", "elapsed="+gap.String(), "window=3m0s")
+		})
+	}
+}
+
+func TestRecoverManagedDolt_LongWindowUsesWindowAsGapLimit(t *testing.T) {
+	for _, gap := range []time.Duration{90 * time.Minute, 2*time.Hour + time.Second} {
+		t.Run(gap.String(), func(t *testing.T) {
+			f := newUnresponsiveRecoveryFixture(t)
+			f.window = 2 * time.Hour
+			first := f.now
+			_, err := f.recover()
+			var deferred *managedDoltRecoveryDeferredError
+			if !errors.As(err, &deferred) || deferred.Elapsed != 0 {
+				t.Fatalf("first failure: err=%v, want fresh deferral", err)
+			}
+
+			var diag bytes.Buffer
+			ops := f.ops()
+			ops.diag = &diag
+			f.now = first.Add(gap)
+			report, err := recoverManagedDoltProcessWithOps(f.cityPath, "127.0.0.1", "3306", "root", "warning", 2*time.Second, ops)
+			wantElapsed, wantFirst, wantFailures := gap, first, 2
+			if gap > f.window {
+				wantElapsed, wantFirst, wantFailures = 0, f.now, 1
+			}
+			if !errors.As(err, &deferred) || deferred.Elapsed != wantElapsed || deferred.Window != f.window {
+				t.Fatalf("failure after %s: err=%v, want deferral elapsed=%s window=%s", gap, err, wantElapsed, f.window)
+			}
+			if f.destructiveCalls() != 0 || report.Restarted {
+				t.Fatalf("destructive=%d restarted=%v, want no restart", f.destructiveCalls(), report.Restarted)
+			}
+			streak := f.history().Streak
+			if streak == nil || streak.managedDoltServerIdentity != f.identity || !streak.FirstFailedAt.Equal(wantFirst) || !streak.LastFailedAt.Equal(f.now) || streak.Failures != wantFailures {
+				t.Fatalf("streak = %+v, want first=%s last=%s failures=%d for the same identity", streak, wantFirst, f.now, wantFailures)
+			}
+			if gap > f.window {
+				assertUnresponsiveGapDiagnostic(t, f, diag.String(), gap, f.window)
+			} else {
+				if diag.Len() != 0 {
+					t.Errorf("continued streak diagnostics = %q, want none", diag.String())
+				}
+				lines := f.journal()
+				if len(lines) != 2 {
+					t.Fatalf("journal = %q, want only two deferrals", lines)
+				}
+				assertJournalLine(t, lines[1], f.now, "action=defer", "elapsed="+gap.String(), "window=2h0m0s")
+			}
+		})
+	}
+}
+
+func assertUnresponsiveGapDiagnostic(t *testing.T, f *unresponsiveRecoveryFixture, diag string, gap, limit time.Duration) {
+	t.Helper()
+	if lines := strings.Split(strings.TrimSpace(diag), "\n"); len(lines) != 1 || lines[0] == "" {
+		t.Errorf("stderr diagnostics = %q, want exactly one gap-reset line", diag)
+	}
+	for _, duration := range []time.Duration{gap, limit} {
+		if !strings.Contains(diag, duration.String()) {
+			t.Errorf("stderr diagnostics = %q, want gap %s and limit %s", diag, gap, limit)
+		}
+	}
+	lines := f.journal()
+	diagnostics := 0
+	for _, line := range lines {
+		if strings.Contains(line, "action=history-diagnostic") {
+			diagnostics++
+			assertJournalLine(t, line, f.now, gap.String(), limit.String())
+		}
+	}
+	if diagnostics != 1 {
+		t.Errorf("journal = %q, want exactly one action=history-diagnostic with gap %s and limit %s", lines, gap, limit)
+	}
+	assertJournalLine(t, lines[len(lines)-1], f.now, "action=defer", "elapsed=0s")
+}
+
 func TestRecoverManagedDolt_ReplacementInstanceDoesNotInheritStreak(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -287,6 +395,21 @@ func TestRecoverManagedDolt_ReplacementInstanceDoesNotInheritStreak(t *testing.T
 			}
 			if streak := f.history().Streak; streak == nil || streak.managedDoltServerIdentity != tt.replacement || streak.Failures != 1 {
 				t.Fatalf("streak = %+v, want a fresh streak for the replacement", streak)
+			}
+
+			// Even an excessive gap must stay quiet when the server identity
+			// changes; the previous instance's history is simply irrelevant.
+			f.identity.PID++
+			f.now = f.now.Add(time.Hour + time.Second)
+			var diag bytes.Buffer
+			ops := f.ops()
+			ops.diag = &diag
+			_, err = recoverManagedDoltProcessWithOps(f.cityPath, "127.0.0.1", strconv.Itoa(f.identity.Port), "root", "warning", 2*time.Second, ops)
+			if !errors.As(err, &deferred) || deferred.Elapsed != 0 || deferred.Identity != f.identity || f.destructiveCalls() != 0 {
+				t.Fatalf("replacement after a long gap: err=%v destructive=%d, want fresh deferral", err, f.destructiveCalls())
+			}
+			if diag.Len() != 0 || strings.Contains(strings.Join(f.journal(), "\n"), "action=history-diagnostic") {
+				t.Errorf("changed identity produced gap-reset diagnostics: stderr=%q journal=%q", diag.String(), f.journal())
 			}
 		})
 	}
@@ -327,10 +450,12 @@ func TestManagedDoltRecoveryState_InvalidHistoryNeverAuthorizesRestart(t *testin
 		name     string
 		history  string
 		wantDiag string
+		gap      time.Duration
+		limit    time.Duration
 	}{
 		{name: "corrupt", history: "{not json", wantDiag: "discarding"},
 		{name: "unsupported version", history: strings.Replace(streakJSON(base.Add(-time.Hour), base.Add(-time.Minute), 9), `"version":1`, `"version":99`, 1), wantDiag: "version"},
-		{name: "stale gap beyond max(window, 5m)", history: streakJSON(base.Add(-400*time.Second), base.Add(-390*time.Second), 2)},
+		{name: "gap one second beyond one hour", history: streakJSON(base.Add(-time.Hour-11*time.Second), base.Add(-time.Hour-time.Second), 2), wantDiag: "gap", gap: time.Hour + time.Second, limit: time.Hour},
 		{name: "last failure in the future", history: streakJSON(base.Add(-200*time.Second), base.Add(10*time.Second), 3), wantDiag: "clock"},
 		{name: "first after last", history: streakJSON(base.Add(-250*time.Second), base.Add(-260*time.Second), 2), wantDiag: "clock"},
 		{name: "no failures recorded", history: streakJSON(base.Add(-250*time.Second), base.Add(-60*time.Second), 0), wantDiag: "discarding"},
@@ -363,6 +488,9 @@ func TestManagedDoltRecoveryState_InvalidHistoryNeverAuthorizesRestart(t *testin
 			}
 			if tt.wantDiag != "" && !strings.Contains(diag.String(), tt.wantDiag) {
 				t.Errorf("diagnostics = %q, want mention of %q", diag.String(), tt.wantDiag)
+			}
+			if tt.gap > 0 {
+				assertUnresponsiveGapDiagnostic(t, f, diag.String(), tt.gap, tt.limit)
 			}
 			if tt.wantDiag != "" {
 				lines := f.journal()
