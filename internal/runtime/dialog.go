@@ -703,7 +703,14 @@ func acceptClaudeResumeDialog(
 func containsClaudeResumeDialog(content string) bool {
 	return strings.Contains(content, "Resume from summary") &&
 		strings.Contains(content, "Resume full session as-is") &&
-		strings.Contains(content, "Enter to confirm")
+		containsClaudeConfirmFooter(content)
+}
+
+// containsClaudeConfirmFooter reports whether content carries Claude's
+// "Enter to confirm" footer in either case: Claude Code 2.1.358 renders its
+// dialog footers lowercase ("enter to confirm · esc to cancel").
+func containsClaudeConfirmFooter(content string) bool {
+	return strings.Contains(strings.ToLower(content), "enter to confirm")
 }
 
 func acceptClaudeResumeDialogFromStream(
