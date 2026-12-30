@@ -26,7 +26,7 @@ exchanges (see [Sessions that run elsewhere](#sessions-that-run-elsewhere)).
 | Need | Why |
 |---|---|
 | `gc` 1.6.0 or newer | Its in-process bead store reads the credentials-file `method` sections. |
-| `bd` 1.5.0 or newer (1.5.0-rc.3 until 1.5.0 ships) for every `bd` the city runs, including copies elsewhere on your `PATH` (`which -a bd`) | An older `bd` reads only `password` from a section and sends no credential. Upgrade `beads` and `gascity` together. |
+| `bd` 1.5.0 or newer for every `bd` the city runs, including copies elsewhere on your `PATH` (`which -a bd`) | An older `bd` reads only `password` from a section and sends no credential. Upgrade `beads` and `gascity` together. |
 | A Beads Cloud API key, and its key id | The key id is shown next to the key in the Beads Cloud console. |
 
 The city's workspace must already be connected to Beads Cloud with
@@ -83,10 +83,11 @@ workspace, and never a credential.
    env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
      bd auth login https://api.gascity.com          # exchanges the key once and prints when the token expires
    env -u BEADS_HTTP_TOKEN -u BEADS_HTTP_TOKEN_COMMAND BD_NO_PERSONAL_REMOTES=1 \
-     bd auth status https://api.gascity.com --check # which section and method answer, and whether the server accepts them
+     bd auth status https://api.gascity.com/beads/api/v0/projects/<project-id> --check # which section and method answer, and whether the server accepts them
    ```
 
-   `gc bd auth status --check` does the same for the city's own workspace,
+   `bd auth status --check` needs your project's URL, as above: on the bare
+   host it gets a 404. `gc bd auth status --check` does the same for the city's own workspace,
    without naming the URL. It runs in your shell's environment, so it checks
    what the city sees only when your shell and the supervisor read the same
    credentials file and set no token variable.
