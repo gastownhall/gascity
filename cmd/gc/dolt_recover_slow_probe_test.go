@@ -211,7 +211,8 @@ func recoveryOpsRefusingStart(counts *countedRecoveryOps) managedDoltRecoveryOps
 }
 
 func TestRecoverManagedDoltDoesNotStopServerWhenPortHolderIsUnknown(t *testing.T) {
-	skipSlowCmdGCTest(t, "runs recovery against a listening dolt stand-in")
+	// Runs recovery against a listening dolt stand-in.
+	skipSlowCmdGCTest(t, "spawns real processes; run via make test-cmd-gc-process")
 	tests := []struct {
 		name string
 		// hide makes the holder lookup inconclusive and returns how the
@@ -255,7 +256,8 @@ func TestRecoverManagedDoltDoesNotStopServerWhenPortHolderIsUnknown(t *testing.T
 }
 
 func TestRecoverManagedDoltStillRecoversOwnedServerThatRefusesConnections(t *testing.T) {
-	skipSlowCmdGCTest(t, "runs recovery against a dolt stand-in that is not listening")
+	// Runs recovery against a dolt stand-in that is not listening.
+	skipSlowCmdGCTest(t, "spawns real processes; run via make test-cmd-gc-process")
 	cityPath := setupRecoveryTestCity(t)
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
@@ -385,7 +387,8 @@ func TestRecoverManagedDoltStillCleansUpReplacementThatIsNotRetainable(t *testin
 // SQL probe, listener inspection and failed-start cleanup against a started
 // process that listens but does not answer.
 func TestRecoverManagedDoltFirstSlowHealthCheckOfStartedProcess(t *testing.T) {
-	skipSlowCmdGCTest(t, "starts a listening dolt stand-in and waits out SQL timeouts")
+	// Waits out SQL timeouts.
+	skipSlowCmdGCTest(t, "spawns real processes; run via make test-cmd-gc-process")
 	tests := []struct {
 		name        string
 		window      time.Duration
@@ -495,7 +498,8 @@ func newSilentDoltBdCity(t *testing.T) (string, *silentDoltListener) {
 // TestBeadsHealthProcessesKeepFrozenManagedDolt freezes a real private managed
 // dolt server and runs separate `gc beads health` processes against it.
 func TestBeadsHealthProcessesKeepFrozenManagedDolt(t *testing.T) {
-	skipSlowCmdGCTest(t, "starts a real managed dolt server and waits out SQL timeouts")
+	// Waits out SQL timeouts.
+	skipSlowCmdGCTest(t, "spawns real processes; run via make test-cmd-gc-process")
 	home := t.TempDir()
 	if err := writeTestDoltIdentity(home); err != nil {
 		t.Fatalf("write dolt identity: %v", err)
@@ -626,7 +630,8 @@ func TestBeadsHealthProcessesKeepFrozenManagedDolt(t *testing.T) {
 // TestBdRetryAfterDeferredManagedDoltRecovery runs the production recover
 // script, so a deferral crosses the same process boundary it does in a city.
 func TestBdRetryAfterDeferredManagedDoltRecovery(t *testing.T) {
-	skipSlowCmdGCTest(t, "runs the gc-beads-bd recover operation against a listening dolt stand-in")
+	// The recover operation runs against a listening dolt stand-in.
+	skipSlowCmdGCTest(t, "spawns real processes; run via make test-cmd-gc-process")
 	tests := []struct {
 		name          string
 		retryErr      string

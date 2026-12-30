@@ -442,7 +442,8 @@ func TestRecoverManagedDoltProcess_ReboundReuseClearsStreakOnlyWhenMeasured(t *t
 // while it keeps listening.
 func startLockHoldingListenerProcessInDir(t *testing.T, lockFile string, port int, dir string, hold time.Duration) *exec.Cmd {
 	t.Helper()
-	skipSlowCmdGCTest(t, "spawns a lock-holding TCP listener process to emulate a concurrent managed dolt lifecycle; run make test-cmd-gc-process for full coverage")
+	// The listener emulates a concurrent managed dolt lifecycle.
+	skipSlowCmdGCTest(t, "spawns real processes; run via make test-cmd-gc-process")
 	readyFile := filepath.Join(t.TempDir(), "listening.ready")
 	cmd := exec.Command("python3", "-c", `
 import fcntl, os, signal, socket, sys, time
