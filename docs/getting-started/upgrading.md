@@ -24,11 +24,12 @@ been running:
 
 | `bd` it ran | Beads schema step |
 |---|---|
-| 1.3.0 or newer | None. The current `bd` keeps the 1.3.0 schema. |
-| 1.2.2 or older | Run `migrate schema` once for the city and once for each rig (see [Migrate the Beads schema](#migrate-the-beads-schema)). |
+| 1.5.0 or newer | None. |
+| 1.3.0 to 1.4.x | `bd` 1.5 needs a one-time, one-way consented migration of each database: the city's and each rig's. Back up first. `gc start` and `gc doctor` print a `bd schema:` line with the command for each database. On a proxied-server scope, Gas City's default, stop the city first (`gc stop`); if the database has a Dolt remote, run `bd list` first and follow any stop it prints instead of forcing; then run `bd migrate schema --force`, and start the city. See the Beads [upgrade guide](https://github.com/gastownhall/beads/blob/v1.5.0/docs/getting-started/upgrading.md#database-migrations). |
+| 1.2.2 or older | Run `migrate schema` once for the city and once for each rig (see [Migrate the Beads schema](#migrate-the-beads-schema)), then the `bd` 1.5 step above. |
 
-If you are not sure, run the migration step anyway. On a database that is
-already current it changes nothing and reports `Schema already at v66`.
+If you are not sure, run `gc doctor`: its `bd-schema` check prints a
+`bd schema:` line for each database that still needs `bd migrate schema`.
 
 ## Stop the city and back it up
 
@@ -316,7 +317,14 @@ gc doctor
 ```
 
 `gc start` registers the city with the supervisor again. If the supervisor is
-still running the old binary, `gc start` restarts it on the new one. If you
+still running the old binary from the same path, `gc start` restarts it on the
+new one. If the new `gc` is at a different path, `gc start` refuses with
+"refusing to hand the city to a supervisor running a different gc
+installation": run `gc supervisor install --force` with the new `gc`, then
+`gc start` again. The supervisor keeps running across `gc stop`, and on Linux
+its service usually runs the binary's resolved path, so a Homebrew upgrade, whose path
+names the version, needs this step. The supervisor serves every city
+registered on the machine, so this moves all of them to the new `gc`. If you
 upgraded without stopping the city, sessions that kept running keep the
 `GC_BIN` and `BD_BIN` they started with until they respawn. `gc doctor`
 reports anything left to repair; `gc doctor --fix` applies the fixes it can

@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the symlink at the new one. Sessions that kept running across the upgrade
   keep the `GC_BIN` and `BD_BIN` they started with until they respawn.
 
+- **If `gc start` refuses with "refusing to hand the city to a supervisor
+  running a different gc installation", run `gc supervisor install --force`
+  with the new gc, then `gc start`.** The supervisor keeps running across
+  `gc stop`, and its service runs the gc it was installed from. On Linux that
+  is usually the binary's resolved path, so an upgrade that puts the new gc at a
+  different path, such as a Homebrew upgrade, whose path names the version,
+  leaves the service on the old binary. `gc supervisor install --force`
+  repoints the service at the new gc and restarts it; it serves every city
+  registered on the machine.
+
 - **`dolt-remotes-patrol` now fails on proxied scopes whose remote had already
   diverged.** `gc dolt sync`, which the `dolt-remotes-patrol` order runs, now
   checks bd-owned proxied scopes instead of skipping them. Earlier builds
