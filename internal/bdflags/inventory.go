@@ -94,7 +94,10 @@ type InventoryGraphPlan struct {
 type Inventory struct {
 	// Name is the inventory file's base name ("bd-1.3.2"), the id a city
 	// vouches for.
-	Name       string              `json:"-"`
+	Name string `json:"-"`
+	// Version is the exact version the dumped build reports (`bd
+	// version`): bd's Version variable at Provenance.Commit, which bd's
+	// release builds set to the same value. PinnedVersion returns it.
 	Version    string              `json:"version"`
 	Build      string              `json:"build"`
 	Provenance InventoryProvenance `json:"provenance"`
@@ -198,6 +201,24 @@ func InventoryByName(name string) *Inventory {
 		}
 	}
 	return nil
+}
+
+// PinnedVersion returns the exact version of the bd build this inventory was
+// dumped from (Version, bd's own Version variable at the dumped commit, which
+// `bd version` reports), the version a refusal or remedy names: "bd
+// 1.5.0-rc.3", never the inventory id "bd-1.5.0", which reads as a match.
+func (inv *Inventory) PinnedVersion() string { return inv.Version }
+
+// Enterprise reports whether the inventory was dumped from an Enterprise bd
+// build (its build tags carry "enterprise"). An Enterprise build's version
+// says little about its tree: the pinned one reports 1.3.0, like OSS 1.3.0.
+func (inv *Inventory) Enterprise() bool {
+	for _, tag := range strings.Split(inv.Provenance.BuildTags, ",") {
+		if strings.TrimSpace(tag) == "enterprise" {
+			return true
+		}
+	}
+	return false
 }
 
 // Command returns the command at path, or nil.
@@ -318,11 +339,15 @@ type Resolved struct {
 // (Changed, values) on the flag objects, so a shared tree would leak one
 // argv's flags into the next.
 func (inv *Inventory) Resolve(argv []string) (Resolved, error) {
-	root, byCmd := inv.buildCobra()
+	root, byCmd := inv.buildCobraLookup()
 	cmd, rest, err := root.Find(argv)
 	if err != nil {
 		return Resolved{}, err
 	}
+	// cobra adds its default help flag to the command Find returned, after
+	// the lookup (execute's InitDefaultHelpFlag), so only that command's
+	// parse knows -h and --help.
+	cmd.InitDefaultHelpFlag()
 	res := Resolved{Path: byCmd[cmd], DisableFlagParsing: cmd.DisableFlagParsing, Flags: map[string][]string{}}
 	if cmd.DisableFlagParsing {
 		res.Positionals = rest
@@ -347,10 +372,31 @@ func (inv *Inventory) Resolve(argv []string) (Resolved, error) {
 	return res, nil
 }
 
-// buildCobra builds the mirror tree. Every command is runnable (a no-op) so
-// Find never needs bd's Run functions, and Args is left nil as in bd, so
-// Find's legacyArgs check behaves as bd's does.
+// buildCobra builds the mirror tree as bd's help shows it: every command
+// carries the default help flag the inventory recorded. Every command is
+// runnable (a no-op) so Find never needs bd's Run functions, and Args is left
+// nil as in bd, so Find's legacyArgs check behaves as bd's does.
 func (inv *Inventory) buildCobra() (*cobra.Command, map[*cobra.Command]string) {
+	return inv.buildMirrorTree(false)
+}
+
+// buildCobraLookup builds the mirror tree as bd's command lookup sees it:
+// without cobra's default help flag, which the inventory generator
+// initialized on every command before dumping but bd's cobra adds only to
+// the command its lookup found. During the lookup a leading -h or --help is
+// then an unknown flag, as in bd. A help flag a command defines itself is
+// kept.
+func (inv *Inventory) buildCobraLookup() (*cobra.Command, map[*cobra.Command]string) {
+	return inv.buildMirrorTree(true)
+}
+
+// isCobraDefaultHelpFlag reports whether f is the help flag cobra's
+// InitDefaultHelpFlag declares: -h, --help, a bool with usage "help for ...".
+func isCobraDefaultHelpFlag(f InventoryFlag) bool {
+	return f.Name == "help" && f.Shorthand == "h" && f.Type == "bool" && strings.HasPrefix(f.Usage, "help for ")
+}
+
+func (inv *Inventory) buildMirrorTree(lookup bool) (*cobra.Command, map[*cobra.Command]string) {
 	byCmd := map[*cobra.Command]string{}
 	byPath := map[string]*cobra.Command{}
 	for _, ic := range inv.Commands {
@@ -373,6 +419,9 @@ func (inv *Inventory) buildCobra() (*cobra.Command, map[*cobra.Command]string) {
 			c.Use = "bd"
 		}
 		for _, f := range ic.Local {
+			if lookup && isCobraDefaultHelpFlag(f) {
+				continue
+			}
 			addMirrorFlag(c.Flags(), f)
 		}
 		for _, f := range ic.Persistent {

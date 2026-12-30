@@ -66,6 +66,7 @@ var startOutcomeClassification = map[string]startOutcomeClass{
 	"deferred_by_runtime_lease":          {reason: "clause (a): its own runtime name is leased by another holder"},
 	"deferred_by_endpoint_capacity":      {reason: "own hold: endpointCapacityGuard.HoldsPendingCreate already keeps the row"},
 	"user_held":                          {reason: "clause (a): the session's own state, held by the user"},
+	"skipped_session_busy":               {reason: "clause (a): the session's own mutation lock is held by another goroutine; the skip writes nothing and the next pass retries"},
 	"context_canceled":                   {reason: "the cancel rule: a canceled run commits nothing"},
 	"abandoned_at_wave":                  {reason: "lifecycle result after gate admission: wave abandonment is not an admission gate and may commit lifecycle cleanup"},
 	"start_boundary_liveness_unanswered": {reason: "lifecycle result after gate admission: an unanswered runtime observation may commit a store-only deferral"},
@@ -683,6 +684,7 @@ func startGateNegativeDrivers() map[string]func(t *testing.T) {
 		"deferred_by_on_death_hook":     driveOnDeathHookRecordsNothing,
 		"deferred_by_runtime_lease":     driveRuntimeLeaseRecordsNothing,
 		"deferred_by_endpoint_capacity": driveEndpointCapacityRecordsNothing,
+		"skipped_session_busy":          driveSessionBusyRecordsNothing,
 	}
 }
 

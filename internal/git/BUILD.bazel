@@ -21,6 +21,7 @@ go_test(
         "clone_scrub_test.go",
         "clone_test.go",
         "git_test.go",
+        "junction_safety_test.go",
         "revision_test.go",
         "runctx_orphan_unix_test.go",
         "sshkeepalive_test.go",

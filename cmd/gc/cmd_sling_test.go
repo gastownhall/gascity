@@ -2114,7 +2114,7 @@ func installCaptureBdRunner(t *testing.T) func() []bdInvocation {
 			case len(args) >= 2 && args[0] == "create" && args[1] == "--json":
 				title := ""
 				if len(args) > 2 {
-					title = args[2]
+					title = strings.TrimPrefix(args[2], "--title=")
 				}
 				return []byte(fmt.Sprintf(`{"id":"FE-abc","title":%q,"status":"open","issue_type":"task","created_at":"2026-04-22T00:00:00Z","assignee":"","from":"","parent":"","ref":"","needs":null,"description":"","labels":null}`, title)), nil
 			case len(args) >= 2 && args[0] == "update" && args[1] == "--json":

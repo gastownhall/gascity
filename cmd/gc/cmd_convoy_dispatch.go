@@ -2278,8 +2278,16 @@ func workflowDeleteRunnerForPath(cfg *config.City, cityPath, scopePath string) b
 // The binding is deleted through the store handle rather than a `bd` invocation
 // and is swept first, for sweepOrder's reason.
 func deleteWorkflowMatches(matches []workflowStoreMatch) (int, error) {
+	ordered := sweepOrder(matches)
+	// Every match is checked before the first delete, so a refusal deletes
+	// nothing rather than part of the workflow.
+	for _, m := range ordered {
+		if err := checkWorkflowMatchDeletable(m); err != nil {
+			return 0, err
+		}
+	}
 	deleted := 0
-	for _, m := range sweepOrder(matches) {
+	for _, m := range ordered {
 		ids := workflowBeadIDs(m.beads)
 		if m.role == convoyViewClassBinding {
 			// No directory, so no bd invocation. The store handle is the whole
@@ -2292,17 +2300,35 @@ func deleteWorkflowMatches(matches []workflowStoreMatch) (int, error) {
 			}
 			continue
 		}
-		if m.runner == nil {
-			return deleted, refusePartialSweep("deleting beads in", m.label, errors.New("delete runner missing"))
-		}
-		args := append([]string{"delete"}, ids...)
-		args = append(args, "--cascade", "--force")
+		// bd reads its operands after "--", so an id cannot pass for a flag.
+		args := append([]string{"delete", "--cascade", "--force", "--"}, ids...)
 		if _, err := m.runner(m.path, "bd", args...); err != nil {
 			return deleted, refusePartialSweep("deleting beads in", m.label, err)
 		}
 		deleted += len(ids)
 	}
 	return deleted, nil
+}
+
+// checkWorkflowMatchDeletable reports why deleteWorkflowMatches cannot delete
+// m through bd: no runner, or an id bd would not read back as a bead id (one
+// holding '/' or '@', or starting with '-'). A class binding deletes through
+// its store handle and needs neither.
+func checkWorkflowMatchDeletable(m workflowStoreMatch) error {
+	if m.role == convoyViewClassBinding {
+		return nil
+	}
+	if m.runner == nil {
+		return refusePartialSweep("deleting beads in", m.label,
+			errors.New("delete runner missing"))
+	}
+	for _, id := range workflowBeadIDs(m.beads) {
+		if !beads.IsBdIDSelector(id) {
+			return refusePartialSweep("deleting beads in", m.label,
+				fmt.Errorf("%q is %w", id, beads.ErrNotBeadID))
+		}
+	}
+	return nil
 }
 
 type sourceWorkflowStoreMatch struct {

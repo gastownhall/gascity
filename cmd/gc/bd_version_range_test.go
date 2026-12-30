@@ -49,15 +49,18 @@ func runBDVersionLineRows(t *testing.T, minVersion, maxExclusive string, rows []
 const bdEnterpriseVersionLine = "bd version 1.3.4 (Enterprise 2026.11.7.1, product com.gascity.bd-enterprise)"
 
 // The version-line table of PHASE3 §8 against the range main supports after
-// the link (>= 1.4.0, < 1.5.0). A prerelease counts as its release.
+// the link (>= 1.4.0, < 1.6.0). A prerelease counts as its release.
 func TestBDVersionPolicyClassifiesVersionLinesAgainstTheLinkedRange(t *testing.T) {
-	runBDVersionLineRows(t, "1.4.0", "1.5.0", []bdVersionLineRow{
+	runBDVersionLineRows(t, "1.4.0", "1.6.0", []bdVersionLineRow{
 		{line: "bd version 1.3.4", wantVersion: "1.3.4", wantParsed: true, wantBelow: true, wantSeries: "1.3"},
 		{line: "bd version 1.4.0-rc.4 (Build: release/1.4.0@7c0e969e2)", wantVersion: "1.4.0-rc.4", wantParsed: true, wantSeries: "1.4"},
 		{line: "bd version 1.4.0", wantVersion: "1.4.0", wantParsed: true, wantSeries: "1.4"},
 		{line: "bd version 1.4.9", wantVersion: "1.4.9", wantParsed: true, wantSeries: "1.4"},
-		{line: "bd version 1.5.0-rc.1", wantVersion: "1.5.0-rc.1", wantParsed: true, wantAbove: true, wantSeries: "1.5"},
-		{line: "bd version 1.5.0", wantVersion: "1.5.0", wantParsed: true, wantAbove: true, wantSeries: "1.5"},
+		{line: "bd version 1.5.0-rc.1", wantVersion: "1.5.0-rc.1", wantParsed: true, wantSeries: "1.5"},
+		{line: "bd version 1.5.0", wantVersion: "1.5.0", wantParsed: true, wantSeries: "1.5"},
+		{line: "bd version 1.5.9", wantVersion: "1.5.9", wantParsed: true, wantSeries: "1.5"},
+		{line: "bd version 1.6.0-rc.1", wantVersion: "1.6.0-rc.1", wantParsed: true, wantAbove: true, wantSeries: "1.6"},
+		{line: "bd version 1.6.0", wantVersion: "1.6.0", wantParsed: true, wantAbove: true, wantSeries: "1.6"},
 		{line: "bd version dev"},
 		{line: ""},
 		// Every bd-enterprise build at 74/31 reports its OSS base, 1.3.4.
@@ -102,8 +105,8 @@ func TestBDVersionPolicyConstants(t *testing.T) {
 	if bdMinVersion != "1.4.0" {
 		t.Fatalf("bdMinVersion = %q, want 1.4.0 (PHASE3 OD-P3-2)", bdMinVersion)
 	}
-	if bdSupportedMaxExclusive != "1.5.0" {
-		t.Fatalf("bdSupportedMaxExclusive = %q, want 1.5.0", bdSupportedMaxExclusive)
+	if bdSupportedMaxExclusive != "1.6.0" {
+		t.Fatalf("bdSupportedMaxExclusive = %q, want 1.6.0", bdSupportedMaxExclusive)
 	}
 	if bdVersionGuardEnv != "GC_BD_VERSION_GUARD" {
 		t.Fatalf("bdVersionGuardEnv = %q, want the v1.5.2 name GC_BD_VERSION_GUARD", bdVersionGuardEnv)
@@ -111,7 +114,7 @@ func TestBDVersionPolicyConstants(t *testing.T) {
 	if bdVersionFailureRetryAfter != 10*time.Minute {
 		t.Fatalf("bdVersionFailureRetryAfter = %s, want 10m", bdVersionFailureRetryAfter)
 	}
-	for _, line := range []string{"bd version 1.2.0", "bd version 1.3.4", "bd version 1.4.0", "bd version 1.5.0", "bd version dev"} {
+	for _, line := range []string{"bd version 1.2.0", "bd version 1.3.4", "bd version 1.4.0", "bd version 1.5.0", "bd version 1.6.0", "bd version dev"} {
 		if got, want := classifyBDVersionLine(line), classifyVersionLineInRange(line, bdSupportedMin, bdSupportedMaxExclusive); got != want {
 			t.Fatalf("classifyBDVersionLine(%q) = %+v, want the supported-range verdict %+v", line, got, want)
 		}
@@ -128,6 +131,7 @@ func TestBDVersionPolicySupportedSeriesText(t *testing.T) {
 	for _, tt := range []struct{ minVersion, maxExclusive, want string }{
 		{"1.4.0", "1.5.0", "1.4.x"},
 		{"1.3.0", "1.5.0", "1.3.x or 1.4.x"},
+		{"1.4.0", "1.6.0", "1.4.x or 1.5.x"},
 		{"1.2.0", "1.5.0", "1.2.x, 1.3.x or 1.4.x"},
 		{"1.4.2", "1.5.0", "1.4.x"},
 		{"1.4.0", "2.0.0", ">= 1.4.0 and < 2.0.0"},
@@ -146,6 +150,9 @@ func TestBDVersionPolicySupportedSeriesText(t *testing.T) {
 func TestBDVersionPolicyRefusalMessagesAndHints(t *testing.T) {
 	series := supportedSeriesText(bdSupportedMin, bdSupportedMaxExclusive)
 	ceiling := strings.TrimSuffix(bdSupportedMaxExclusive, ".0")
+	if series != "1.4.x or 1.5.x" || ceiling != "1.6" {
+		t.Fatalf("live range names series %q and ceiling %q, want \"1.4.x or 1.5.x\" and \"1.6\"", series, ceiling)
+	}
 	below := bdVersionVerdict{Version: "1.2.9", Parsed: true, BelowMin: true, Series: "1.2"}
 	above := classifyBDVersionLine("bd version " + bdSupportedMaxExclusive + "-rc.1")
 	if !above.AtOrAboveMax {
@@ -377,6 +384,8 @@ func TestBDVersionPolicyJudge(t *testing.T) {
 	}{
 		{name: "in range", binary: "bd", line: inRange},
 		{name: "in range prerelease", binary: "bd", line: inRange + "-rc.1"},
+		{name: "top series prerelease", binary: "bd", line: "bd version 1.5.0-rc.1"},
+		{name: "top series", binary: "bd", line: "bd version 1.5.4"},
 		{name: "below the floor", binary: "bd", line: tooOld, wantRefused: true, wantBelow: true},
 		{name: "at the ceiling", binary: "bd", line: "bd version " + bdSupportedMaxExclusive, wantRefused: true},
 		{name: "ceiling prerelease", binary: "bd", line: "bd version " + bdSupportedMaxExclusive + "-rc.1", wantRefused: true},

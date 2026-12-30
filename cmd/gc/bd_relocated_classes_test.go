@@ -1926,12 +1926,8 @@ func TestBdCreateClassifiesARelativeGraphPlanAgainstTheScopeRoot(t *testing.T) {
 // the store root, naming the plan the way bd itself will read it, still exits
 // non-zero without spawning bd.
 //
-// The second invocation pins the same refusal behind bd's own `-C/--directory`.
-// bd's help text reads like a cwd change ("like git -C"), but `-C` selects the
-// beads PROJECT bd opens, not the base for a relative path argument, so the
-// scope root remains the only root either side resolves against. That is the
-// claim the guard's doc comment makes, and without this row it rests on observed
-// bd behavior with nothing in the build behind it.
+// The second invocation adds bd's own `-C/--directory`, which selects the
+// beads project bd opens: gc bd refuses it outright, so nothing runs.
 func TestGcBdCreateRefusesARelativeGraphPlanFromAnotherDirectory(t *testing.T) {
 	capture := bdSQLRefusalCity(t, bdSQLRefusalSplitStorage)
 	scopeRoot := os.Getenv("GC_CITY_PATH")
@@ -1956,19 +1952,17 @@ func TestGcBdCreateRefusesARelativeGraphPlanFromAnotherDirectory(t *testing.T) {
 		t.Fatalf("bd was invoked despite the refusal: %q", body)
 	}
 
-	// A `-C` directory that is neither the cwd nor the scope root, and that no
-	// rig claims: resolveRigForDir finds no match and leaves the scope root
-	// unchanged, so the guard reads the same plan and refuses the same way. The
-	// refusal fires before bd is invoked, so no subprocess runs and no mint is
-	// possible regardless of how bd would have read the path.
+	// A `-C` directory that is neither the cwd nor the scope root: gc bd
+	// refuses bd's -C/--directory itself (it always works on the city's own
+	// store), before the graph guard or bd runs, so no mint is possible.
 	otherDir := t.TempDir()
 	stdout.Reset()
 	stderr.Reset()
 	if code := doBd([]string{"create", "-C", otherDir, "--graph", "plan.json"}, &stdout, &stderr); code == 0 {
 		t.Fatalf("doBd exited 0 on the same stranded graph mint behind `-C`; stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "graph-class") {
-		t.Errorf("refusal behind `-C` is missing the class; stderr=%q", stderr.String())
+	if !strings.Contains(stderr.String(), "-C/--directory selects another bd store or workspace") {
+		t.Errorf("refusal behind `-C` is not the -C/--directory refusal; stderr=%q", stderr.String())
 	}
 	if _, err := os.Stat(capture); err == nil {
 		body, _ := os.ReadFile(capture) //nolint:errcheck // diagnostic only

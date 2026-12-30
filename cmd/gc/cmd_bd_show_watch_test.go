@@ -15,6 +15,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/bdflags"
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 func TestParseBdShowWatchArgs(t *testing.T) {
@@ -32,7 +35,7 @@ func TestParseBdShowWatchArgs(t *testing.T) {
 			args:     []string{"show", "mp-ff9", "--watch"},
 			ok:       true,
 			id:       "mp-ff9",
-			display:  []string{"show", "mp-ff9"},
+			display:  []string{"show", "--id=mp-ff9"},
 			snapshot: []string{"show", "--json", "--id=mp-ff9"},
 		},
 		{
@@ -40,7 +43,7 @@ func TestParseBdShowWatchArgs(t *testing.T) {
 			args:     []string{"view", "mp-ff9", "-w"},
 			ok:       true,
 			id:       "mp-ff9",
-			display:  []string{"show", "mp-ff9"},
+			display:  []string{"show", "--id=mp-ff9"},
 			snapshot: []string{"show", "--json", "--id=mp-ff9"},
 		},
 		{
@@ -49,8 +52,16 @@ func TestParseBdShowWatchArgs(t *testing.T) {
 			args:     []string{"show", "-w", "--long", "--json", "--short", "--refs", "--children", "mp-ff9"},
 			ok:       true,
 			id:       "mp-ff9",
-			display:  []string{"show", "mp-ff9"},
+			display:  []string{"show", "--id=mp-ff9"},
 			snapshot: []string{"show", "--json", "--id=mp-ff9"},
+		},
+		{
+			name:     "a //-prefixed --id stays a literal id",
+			args:     []string{"view", "-w", "--id", "//work/x"},
+			ok:       true,
+			id:       "//work/x",
+			display:  []string{"show", "--id=//work/x"},
+			snapshot: []string{"show", "--json", "--id=//work/x"},
 		},
 		{
 			name:     "--id flag and --watch=true",
@@ -65,7 +76,7 @@ func TestParseBdShowWatchArgs(t *testing.T) {
 			args:     []string{"--db", "/x", "show", "mp-1", "--watch"},
 			ok:       true,
 			id:       "mp-1",
-			display:  []string{"--db", "/x", "show", "mp-1"},
+			display:  []string{"--db", "/x", "show", "--id=mp-1"},
 			snapshot: []string{"--db", "/x", "show", "--json", "--id=mp-1"},
 		},
 		{
@@ -73,7 +84,7 @@ func TestParseBdShowWatchArgs(t *testing.T) {
 			args:     []string{"show", "mp-1", "--watch", "--db", "/p", "--actor=me", "--no-color"},
 			ok:       true,
 			id:       "mp-1",
-			display:  []string{"--db", "/p", "--actor=me", "--no-color", "show", "mp-1"},
+			display:  []string{"--db", "/p", "--actor=me", "--no-color", "show", "--id=mp-1"},
 			snapshot: []string{"--db", "/p", "--actor=me", "--no-color", "show", "--json", "--id=mp-1"},
 		},
 		{
@@ -267,8 +278,8 @@ for a in "$@"; do
   esac
 done
 case "$*" in
-  "show --json --id=mp-1") printf '[{"id":"mp-1","status":"%s","updated_at":"%s"}]\n' "$status" "$status" ;;
-  "show mp-1") printf 'mp-1 · hello [%s]\n' "$status" ;;
+  "show --json --id="*) printf '[{"id":"%s","status":"%s","updated_at":"%s"}]\n' "${*#show --json --id=}" "$status" "$status" ;;
+  "show --id="*) printf '%s · hello [%s]\n' "${*#show --id=}" "$status" ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
 `
@@ -344,6 +355,97 @@ func TestGcBdShowWatchIsServedByGCOnProxiedScope(t *testing.T) {
 	}
 }
 
+// A gc-served watch names the bead to bd with --id=, never as a positional,
+// so an id that starts with // or - stays a literal local id in every bd
+// call the watch makes. gc bd itself refuses such an --id before any watch
+// starts (bdOtherServiceRefusal); runBdShowWatch is checked on its own.
+func TestGcBdShowWatchNeverPassesTheIDPositionally(t *testing.T) {
+	for _, argv := range [][]string{
+		{"show", "--watch", "--id", "//work/x"},
+		{"show", "--watch", "--id=//work/x"},
+		{"view", "-w", "--id", "//work/x"},
+	} {
+		t.Run(strings.Join(argv, " "), func(t *testing.T) {
+			req, ok := parseBdShowWatchArgs(argv)
+			if !ok || req.ID != "//work/x" {
+				t.Fatalf("parse = %+v, %v", req, ok)
+			}
+			var mu sync.Mutex
+			var calls [][]string
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			run := func(_ context.Context, args []string, stdout, _ io.Writer) int {
+				mu.Lock()
+				calls = append(calls, slices.Clone(args))
+				n := len(calls)
+				mu.Unlock()
+				if slices.Contains(args, "--json") {
+					_, _ = io.WriteString(stdout, `[{"id":"//work/x","status":"open","updated_at":"t"}]`)
+				} else {
+					_, _ = io.WriteString(stdout, "x\n")
+				}
+				if n >= 3 {
+					cancel()
+				}
+				return 0
+			}
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				runBdShowWatch(ctx, req, run, time.Millisecond, newSyncBuffer(), newSyncBuffer())
+			}()
+			select {
+			case <-finished:
+			case <-time.After(10 * time.Second):
+				cancel()
+				t.Fatal("the watch did not stop")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) == 0 {
+				t.Fatal("the watch made no bd call")
+			}
+			for _, args := range calls {
+				for _, tok := range args {
+					if strings.HasPrefix(tok, "//") {
+						t.Errorf("bd got //work/x as a positional: %q", args)
+					}
+				}
+			}
+		})
+		t.Run("gc bd refuses "+strings.Join(argv, " "), func(t *testing.T) {
+			cityPath, _ := proxiedEnvTestCity(t)
+			logPath, _ := showWatchFakeBdSetup(t, cityPath)
+			prev := bdSplitInventoryResolver
+			t.Cleanup(func() { bdSplitInventoryResolver = prev })
+			bdSplitInventoryResolver = func(string, *config.City, execStoreTarget) (bdSplitAdmission, error) {
+				return bdExactAdmission(bdflags.InventoryByName("bd-1.5.0")), nil
+			}
+			// Were the argv not refused, gc would serve the watch until
+			// canceled: bound it so a regression fails instead of hanging.
+			origCtx := bdShowWatchContext
+			t.Cleanup(func() { bdShowWatchContext = origCtx })
+			bdShowWatchContext = func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 2*time.Second)
+			}
+			stdout, stderr := newSyncBuffer(), newSyncBuffer()
+			done := make(chan int, 1)
+			go func() { done <- doBd(argv, stdout, stderr) }()
+			select {
+			case code := <-done:
+				if code != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
+					t.Errorf("exit = %d, stderr = %q; want the qualified-operand refusal", code, stderr.String())
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("gc bd served the watch instead of refusing it")
+			}
+			if log, _ := os.ReadFile(logPath); len(log) != 0 {
+				t.Errorf("bd ran:\n%s", log)
+			}
+		})
+	}
+}
+
 // Every scope bd serves watch on itself keeps the unchanged passthrough.
 func TestGcBdShowWatchPassesThroughOnNonProxiedScope(t *testing.T) {
 	silentFallbackTestSetup(t, "#!/bin/sh\nexit 0\n")
@@ -394,7 +496,7 @@ func TestRunBdShowWatchResolvesCurrentOnce(t *testing.T) {
 			case polled <- struct{}{}:
 			case <-ctx.Done():
 			}
-		case "--db /p show mp-7":
+		case "--db /p show --id=mp-7":
 			_, _ = io.WriteString(stdout, "mp-7 [OPEN]\n")
 		default:
 			t.Errorf("unexpected bd call %q", joined)

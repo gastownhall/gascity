@@ -108,6 +108,7 @@ func OpenNativeDoltStoreAtProxied(parent context.Context, scopeRoot string, env 
 	}
 	store := newNativeDoltStoreWithStorageAndPrefix(storage, nativeDoltStoreActor, prefix)
 	store.localStrings = newLocalSidecar(filepath.Join(scopeRoot, ".beads", "local-strings.json"))
+	store.servedRows = scopeServedByLibraryBackend(scopeRoot)
 	// Structural, not optional: every handle this function produces is serving a
 	// database bd's proxy owns, so its read path may name an endpoint fact as a
 	// typed verdict. A caller cannot forget to ask for it, because a proxied

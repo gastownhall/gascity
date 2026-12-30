@@ -48,7 +48,7 @@ type humanGateFake struct {
 	gateList  string            // gc bd gate list [--rig r] --limit 0 --json
 	ready     string            // gc ready --status open --metadata-field ... --json
 	readyFail bool              // gc ready prints readyFailure to stderr and exits 1
-	shows     map[string]string // gc bd show <id> ... --json, keyed by id
+	shows     map[string]string // gc bd show ... --json -- <id>, keyed by id
 }
 
 // install writes the fake's answers under a fresh dir and returns the shell
@@ -81,7 +81,14 @@ ready) ` + readyAnswer + ` ;;
 mail) exit 0 ;;
 bd)
     case "$2" in
-    show) [ -f "$D/show-$3" ] || exit 1; cat "$D/show-$3" ;;
+    show)
+        # The id is the one argument after a whole "--".
+        id=''; seen=''
+        for a in "$@"; do
+            if [ -n "$seen" ]; then id="$a"; break; fi
+            [ "$a" = "--" ] && seen=1
+        done
+        [ -n "$id" ] && [ -f "$D/show-$id" ] || exit 1; cat "$D/show-$id" ;;
     gate) cat "$D/gatelist" ;;
     esac ;;
 esac
@@ -297,7 +304,7 @@ func TestRenudgeStaleHumanGatesCoversFormulaGates(t *testing.T) {
 				shows:    map[string]string{"gcg-1": `[` + formulaHumanGateRow + `]`},
 			},
 			wantTo:    map[string]bool{"gcg-1": true},
-			wantShows: []string{"gc bd show gcg-1 --json"},
+			wantShows: []string{"gc bd show --json -- gcg-1"},
 		},
 		{
 			// A zero re-nudge interval disables the cadence gate, so only
@@ -310,7 +317,7 @@ func TestRenudgeStaleHumanGatesCoversFormulaGates(t *testing.T) {
 			},
 			env:       []string{"GC_STALE_GATE_RENUDGE_INTERVAL=0s"},
 			wantTo:    map[string]bool{"gcg-1": true},
-			wantShows: []string{"gc bd show gcg-1 --json"},
+			wantShows: []string{"gc bd show --json -- gcg-1"},
 		},
 		{
 			name: "bd human gate",

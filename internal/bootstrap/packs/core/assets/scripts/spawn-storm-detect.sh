@@ -182,7 +182,7 @@ while IFS= read -r bead_id; do
     fi
     if { [ "$COUNTED" -eq 1 ] && [ "$NEW" -eq "$THRESHOLD" ]; } \
         || { [ "$CHANGED" -eq 1 ] && [ "$NEW" -gt 0 ] && [ "$NEW" -ge "$THRESHOLD" ]; }; then
-        TITLE_JSON=$(gc bd show "$bead_id" --json 2>/dev/null || true)
+        TITLE_JSON=$(gc bd show --json -- "$bead_id" 2>/dev/null || true)
         TITLE=$(echo "$TITLE_JSON" | jq -r 'if type == "array" then (.[0].title // "unknown") else "unknown" end' 2>/dev/null || echo "unknown")
         if ! gc mail send "$ESCALATION_TARGET" \
             -s "SPAWN_STORM: bead $bead_id reset ${NEW}x" \
@@ -267,9 +267,9 @@ while IFS= read -r tid; do
     # warnings), and merging them into the JSON makes every jq parse fail and
     # every bead read as "unknown", so nothing is ever pruned. The error path
     # re-reads with stderr merged, since that is where the not-found text is.
-    if BEAD_OUTPUT=$(gc bd show "$tid" --json 2>/dev/null); then
+    if BEAD_OUTPUT=$(gc bd show --json -- "$tid" 2>/dev/null); then
         BEAD_STATUS=$(echo "$BEAD_OUTPUT" | jq -r 'if type == "array" then (.[0].status // "deleted") elif type == "object" and ((.error // "") | test("not found|no issue found"; "i")) then "deleted" else "unknown" end' 2>/dev/null || echo "unknown")
-    elif BEAD_OUTPUT=$(gc bd show "$tid" --json 2>&1 || true); grep -qiE 'not found|no issue found' <<<"$BEAD_OUTPUT"; then
+    elif BEAD_OUTPUT=$(gc bd show --json -- "$tid" 2>&1 || true); grep -qiE 'not found|no issue found' <<<"$BEAD_OUTPUT"; then
         BEAD_STATUS="deleted"
     else
         BEAD_STATUS="unknown"

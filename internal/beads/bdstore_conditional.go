@@ -460,6 +460,9 @@ func conditionalWriteBackoff(attempt int) time.Duration {
 // so a fenced assignee edit to another done status still carries --force, and
 // with it the close-policy waiver.
 func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error {
+	if err := refuseNonBdIDs("conditional update", id); err != nil {
+		return err
+	}
 	noteSessionKeysByID(s.Get, id, opts.Metadata)
 	if err := validateConditionalUpdateOpts(opts, false); err != nil {
 		return fmt.Errorf("conditional update %s: %w", id, err)
@@ -470,14 +473,15 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return err
 	}
-	args := bdUpdateArgs(id, opts)
-	if len(args) == 3 {
+	var guard []string
+	if opts.Assignee != nil && (opts.Status == nil || *opts.Status != "closed") {
+		guard = append(guard, "--force")
+	}
+	guard = append(guard, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
+	args, ok := bdUpdateArgs(id, opts, guard...)
+	if !ok {
 		return nil
 	}
-	if opts.Assignee != nil && (opts.Status == nil || *opts.Status != "closed") {
-		args = append(args, "--force")
-	}
-	args = append(args, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -486,19 +490,25 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 // honesty guard: for a fenced write a precondition or gate result must surface,
 // not be masked by a status re-read.
 func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
+	if err := refuseNonBdIDs("conditional close", id); err != nil {
+		return err
+	}
 	if capable, _ := s.conditionalWritesCapable(); !capable {
 		return s.conditionalWriteUnsupported()
 	}
-	args := append(bdCloseArgs("", id), conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
+	args := bdCloseArgs("", []string{id}, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
 // DeleteIfMatch deletes id only if its revision still equals expectedRevision.
 func (s *BdStore) DeleteIfMatch(id string, expectedRevision int64) error {
+	if err := refuseNonBdIDs("conditional delete", id); err != nil {
+		return err
+	}
 	if capable, _ := s.conditionalWritesCapable(); !capable {
 		return s.conditionalWriteUnsupported()
 	}
-	args := []string{"delete", "--force", "--json", id, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}
+	args := withBdIDs([]string{"delete", "--force", "--json", conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}, id)
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -610,6 +620,9 @@ func (s *BdStore) finalizeConditionalWrite(id, verb string, expectedRevision int
 // genuine value loss ((false,nil)) or a precondition — so consumers re-enter
 // level-triggered instead of stranding a reservation (DESIGN §8.4).
 func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
+	if err := refuseNonBdIDs("compare-and-set metadata", id); err != nil {
+		return false, err
+	}
 	if err := bdSplitSafeKeys(map[string]string{key: next}); err != nil {
 		return false, err
 	}
@@ -632,7 +645,7 @@ func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool
 		// the same --json envelope (and future flag handling) as the *IfMatch
 		// verbs; the classifier is body-based and a plain-text error body would
 		// misclassify a precondition into the surface-as-is default.
-		args := append(bdUpdateArgs(id, UpdateOpts{Metadata: map[string]string{key: next}}),
+		args, _ := bdUpdateArgs(id, UpdateOpts{Metadata: map[string]string{key: next}},
 			conditionalWriteFlag, strconv.FormatInt(b.Revision, 10))
 		err = s.runConditionalWrite(id, b.Revision, args...)
 		switch {

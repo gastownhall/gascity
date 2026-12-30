@@ -349,6 +349,14 @@ func Publish(store Store, snap Snapshot, self Self, scope Scope, now time.Time, 
 	}
 	if rewrite != "" {
 		err := store.SetMetadata(rewrite, beadmeta.CityPresenceMetadataKey, value)
+		// A store that refuses the record's id as not a bead id it addresses
+		// (beads.ErrNotBeadID) will refuse it on every refresh, and the record
+		// keeps winning own() while its SeenAt lies ahead. Rewrite prevID, the
+		// bead this writer created, instead of creating another each refresh.
+		if errors.Is(err, beads.ErrNotBeadID) && prevID != "" && prevID != rewrite {
+			rewrite = prevID
+			err = store.SetMetadata(rewrite, beadmeta.CityPresenceMetadataKey, value)
+		}
 		if err == nil {
 			rec.BeadID = rewrite
 			return rec, nil

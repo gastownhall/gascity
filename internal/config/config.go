@@ -1489,21 +1489,24 @@ type BeadsConfig struct {
 	// value through internal/rollout.Flags.AllowSchemaBehindMigrate, never
 	// this field directly.
 	AllowSchemaBehindMigrate *bool `toml:"allow_schema_behind_migrate,omitempty" jsonschema:"default=false"`
-	// MigrateCommand is the command gc's notices name for migrating an existing
-	// bd database whose schema is behind the beads library linked into gc (gc
+	// MigrateCommand is the migrate step gc's notices name for an existing bd
+	// database whose schema is behind the beads library linked into gc (gc
 	// start, gc reload and gc doctor's bd-schema check). gc never runs it:
 	// migrating an existing database is the operator's consent. It is a
 	// one-line Go text/template rendered per database with the fields
 	// {{.City}}, {{.Rig}}, {{.ScopeDir}}, {{.BeadsDir}}, {{.Database}},
-	// {{.Host}}, {{.Port}}, {{.Socket}} and {{.Bd}}, and a shq function that
-	// quotes a value for a POSIX shell. Set it when the city's pinned bd is not
-	// the binary to migrate with, so the notice names the migrator the operator
-	// trusts. Its bd must migrate to the schema of the bd the city pins and no
-	// further: the pinned bd refuses a database migrated past its own schema.
-	// Empty uses gc's default: gc bd ... migrate schema, or the pinned bd with
-	// BEADS_DIR in a city whose gc bd refuses migrate. A template that does not
-	// parse, or that does not render a single line for sample databases, fails
-	// config load.
+	// {{.Host}}, {{.Port}}, {{.Socket}}, {{.Bd}} and {{.Force}} ("--force"
+	// where bd takes only the forced verb, else empty; a template without it
+	// names the bare verb there, which bd refuses), and a shq function that
+	// quotes a value for a POSIX shell. Set it when the city's pinned bd is
+	// not the binary to migrate with. Its bd must migrate to the schema of the
+	// bd the city pins and no further. Empty uses gc's default: the pinned
+	// bd's own `bd migrate schema` (with --force where bd requires it), run
+	// from the scope directory with BEADS_DIR pinned to it. Either way the
+	// notice keeps bd's other steps around it (stopping and restarting a
+	// proxied city, publishing a remote-backed database). A template that does
+	// not parse, or that does not render a single line for sample databases,
+	// fails config load.
 	MigrateCommand string `toml:"migrate_command,omitempty"`
 	// ProxiedIdleTimeout is how long a bd-owned proxied scope's proxy and Dolt
 	// child stay up with no connections before bd retires them; the next bd
@@ -1920,8 +1923,11 @@ type SessionConfig struct {
 	// a desired, alive, claim-less session on a healthy provider whose last
 	// provider-reported activity is older than this duration is restarted fresh.
 	// Such a session has likely parked (e.g. its turn ended on a provider auth
-	// error) and will not self-recover. Set this above the longest legitimate
-	// alive-idle period for the city; values below 5m are clamped to 5m.
+	// error) and will not self-recover. A stalled session parked on a blocking
+	// dialog its runtime recognizes, such as the provider session-limit
+	// chooser, has the dialog dismissed instead, up to three times per stall.
+	// Set this above the longest legitimate alive-idle period for the city;
+	// values below 5m are clamped to 5m.
 	// Duration string (e.g. "30m"). Unset/zero disables it. Legacy only:
 	// deprecated and ignored under the v2 reconciler, whose work ladder
 	// replaces it.
@@ -2666,9 +2672,12 @@ type OrdersConfig struct {
 	// gates still run for them (unless the order sets no_work_gate), but
 	// those gates are keyed per order and only hold back a redispatch of an
 	// order whose previous run is still moving, so they do not bound the pass
-	// as a whole: a pass launches at most this budget plus one dispatch per
-	// condition order whose check passed on that pass. That second term grows
-	// with how many condition orders a city defines, not with this setting,
+	// as a whole: a pass launches at most this budget, plus up to three
+	// reserved_dispatch orders (their own lane, which this budget does not
+	// size and which gains nothing when the budget goes unspent), plus one
+	// dispatch per condition order whose check passed on that pass. That last
+	// term grows with how many condition orders a city defines, not with this
+	// setting,
 	// and at cold start, before any tracking bead exists, neither gate holds
 	// a simultaneously-due set back.
 	MaxDispatchesPerTick *int `toml:"max_dispatches_per_tick,omitempty"`
@@ -4235,8 +4244,15 @@ type Agent struct {
 	// are manually installed (e.g., merged into the project's own hook config)
 	// and auto-installation via install_agent_hooks is not desired. When true,
 	// the agent is treated as hook-enabled for startup behavior: no prime
-	// instruction in beacon and no delayed nudge. Interacts with
-	// install_agent_hooks — set this instead when hooks are pre-installed.
+	// instruction in the beacon, and on providers whose hook supplies the role
+	// prompt to every generation, a resume delivers at most the beacon and
+	// configured nudge. Interacts with install_agent_hooks — set this instead
+	// when hooks are pre-installed. Agents on builtin opencode or mimocode
+	// (or a provider wrapped over them) are hook-enabled by default because
+	// gc stages their overlay plugin for every launch; set this to false for
+	// such a provider whose overridden command does not load the staged
+	// plugin directory, otherwise a session without the plugin would resume
+	// unprimed.
 	HooksInstalled *bool `toml:"hooks_installed,omitempty"`
 	// SessionSetup is a list of shell commands run after session creation.
 	// Each command is a template string supporting placeholders:

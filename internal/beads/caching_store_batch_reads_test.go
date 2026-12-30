@@ -305,7 +305,7 @@ func TestBdStoreDepListBatchOneIDReadsTheRawRecords(t *testing.T) {
 	if len(got) != 1 || !slices.Equal(sortedDeps(got[b.ID]), sortedDeps(want)) {
 		t.Fatalf("DepListBatch(%s) = %#v, want the raw records %v", b.ID, got, want)
 	}
-	if wantCall := "dep list " + b.ID + " " + b.ID + " --json"; len(fake.calls) != 1 || strings.Join(fake.calls[0], " ") != wantCall {
+	if wantCall := "dep list --json -- " + b.ID + " " + b.ID; len(fake.calls) != 1 || strings.Join(fake.calls[0], " ") != wantCall {
 		t.Fatalf("a one-id batch ran %v, want the one command `bd %s`", fake.calls, wantCall)
 	}
 }
@@ -425,7 +425,7 @@ func TestCachingStoreCloseAllRefreshesWithOneBatchedRead(t *testing.T) {
 			for _, call := range fake.calls[closeAt+1:] {
 				refreshes = append(refreshes, strings.Join(call, " "))
 			}
-			if want := "show --json " + strings.Join(ids, " "); len(refreshes) != 1 || refreshes[0] != want {
+			if want := "show --json -- " + strings.Join(ids, " "); len(refreshes) != 1 || refreshes[0] != want {
 				t.Fatalf("refresh after close = %q, want one batched %q", refreshes, want)
 			}
 			fake.calls = nil
