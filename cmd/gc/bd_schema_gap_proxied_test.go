@@ -555,7 +555,7 @@ func TestBdSchemaRefusalRemediationFollowsTheMessageAndTopology(t *testing.T) {
 			want := "Follow the stop bd printed; do not migrate or force a migration here."
 			if decision != "fork-skew" {
 				// The linked library's adopt bodies name the pull that
-				// adopts (beads 1.5.0-rc.3), so gc defers to it.
+				// adopts (from beads 1.5.0-rc.3), so gc defers to it.
 				want = "Do not migrate or force a migration here: adopt it with the pull bd's message names"
 			}
 			if !strings.Contains(gc, want) || strings.Contains(gc, "migrate schema") {
