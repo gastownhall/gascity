@@ -32,7 +32,7 @@ print-test-env-git:
 
 	cmd := makeCommand("--no-print-directory", "-f", testMakefile, "print-test-env-git")
 	cmd.Dir = repoRoot
-	cmd.Env = []string{
+	cmd.Env = withSharedGoModuleCache([]string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"USER=" + os.Getenv("USER"),
@@ -43,7 +43,7 @@ print-test-env-git:
 		// defeat t.TempDir cleanup.
 		"GOTOOLCHAIN=local",
 		"GOMODCACHE=" + filepath.Join(os.TempDir(), "gc-makefile-git-gomodcache"),
-	}
+	})
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("make print-test-env-git failed: %v\n%s", err, out)

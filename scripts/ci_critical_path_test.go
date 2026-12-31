@@ -234,7 +234,7 @@ func TestCmdGCProcessTimingEnvCrossesMakeIsolation(t *testing.T) {
 		"EXTRA_TEST_ENV="+cmdGCProcessExtraTestEnv,
 	)
 	cmd.Dir = fixture.repoRoot
-	cmd.Env = []string{
+	cmd.Env = withSharedGoModuleCache([]string{
 		"PATH=" + fixture.binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + fixture.homeDir,
 		"SHELL=/bin/sh",
@@ -255,7 +255,7 @@ func TestCmdGCProcessTimingEnvCrossesMakeIsolation(t *testing.T) {
 		"RUNNER_NAME=runner name with spaces",
 		"RUNNER_OS=Linux",
 		"RUNNER_ARCH=X64",
-	}
+	})
 	status, output := runShardCommand(t, cmd)
 	if status == 0 || !strings.Contains(string(output), "Error 23") {
 		t.Fatalf("make status = %d, want product failure 23 to remain authoritative\n%s", status, output)

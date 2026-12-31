@@ -391,7 +391,7 @@ func (f affectedFixture) run(vars ...string) (string, error) {
 	}
 	cmd := makeCommand(append(args, "check-affected")...)
 	cmd.Dir = f.repo
-	cmd.Env = append(f.env(), env...)
+	cmd.Env = withSharedGoModuleCache(append(f.env(), env...))
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

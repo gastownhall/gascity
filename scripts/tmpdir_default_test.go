@@ -87,6 +87,9 @@ print-test-env-tmpdir:
 		"HOME=" + os.Getenv("HOME"),
 		"USER=" + os.Getenv("USER"),
 		"SHELL=/bin/sh",
+		"GOPATH=" + goEnvValue(t, "GOPATH"),
+		"GOMODCACHE=" + goEnvValue(t, "GOMODCACHE"),
+		"GOPROXY=off",
 	}
 	env = append(env, extraEnv...)
 

@@ -19,6 +19,26 @@ import (
 	"time"
 )
 
+func TestGoTestScriptEnvKeepsModuleCacheOutsideTestTmpDir(t *testing.T) {
+	testTmpDir := os.Getenv("TEST_TMPDIR")
+	if testTmpDir == "" {
+		t.Skip("Bazel supplies TEST_TMPDIR")
+	}
+
+	env := goTestScriptEnv(t, t.TempDir())
+	for _, name := range []string{"GOMODCACHE", "GOPATH"} {
+		value := envValue(env, name)
+		if value == "" {
+			t.Fatalf("go test environment has no %s", name)
+		}
+		for _, path := range filepath.SplitList(value) {
+			if pathWithinDir(testTmpDir, path) {
+				t.Fatalf("%s %q is inside TEST_TMPDIR %q", name, path, testTmpDir)
+			}
+		}
+	}
+}
+
 func TestGoTestObservableDefaultLogPathIsUnique(t *testing.T) {
 	repoRoot := repoRoot(t)
 	tmpDir := t.TempDir()
@@ -316,15 +336,6 @@ exit 99
 
 func scriptCommand(repoRoot, name string, args ...string) *exec.Cmd {
 	return exec.Command(filepath.Join(repoRoot, "scripts", name), args...)
-}
-
-func goEnvValue(t *testing.T, key string) string {
-	t.Helper()
-	out, err := exec.Command("go", "env", key).Output()
-	if err != nil {
-		t.Fatalf("go env %s: %v", key, err)
-	}
-	return strings.TrimSpace(string(out))
 }
 
 func runObservableTestLogPath(t *testing.T, repoRoot, tmpDir string) string {

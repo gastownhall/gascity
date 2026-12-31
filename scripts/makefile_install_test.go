@@ -69,10 +69,10 @@ exit 1
 		"BINARY=gc",
 	)
 	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
+	cmd.Env = withSharedGoModuleCache(append(os.Environ(),
 		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"HOME="+filepath.Join(tmp, "home"),
-	)
+	))
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("make install succeeded after cp failure:\n%s", out)
@@ -142,11 +142,11 @@ fi
 
 			cmd := exec.Command("make", "--no-print-directory", "-f", filepath.Join(repoRoot, "Makefile"), "install-oapi-codegen")
 			cmd.Dir = repoRoot
-			cmd.Env = append(os.Environ(),
+			cmd.Env = withSharedGoModuleCache(append(os.Environ(),
 				"PATH="+binDir+string(os.PathListSeparator)+pathWithoutCommand("oapi-codegen"),
 				"GO_INSTALL_ATTEMPTS_DIR="+attemptsDir,
 				"GO_INSTALL_FAILURES="+strconv.Itoa(tc.failures),
-			)
+			))
 			out, err := cmd.CombinedOutput()
 			if tc.wantSuccess && err != nil {
 				t.Fatalf("make install-oapi-codegen failed on a transient go install error: %v\n%s", err, out)

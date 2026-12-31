@@ -80,7 +80,7 @@ func TestFastParallelForwardsTimeoutOverridePastEnvScrub(t *testing.T) {
 	const override = "37m"
 	cmd := makeCommand("-n", "test-fast-parallel")
 	cmd.Dir = repoRoot(t)
-	cmd.Env = append(os.Environ(), "GO_TEST_TIMEOUT="+override)
+	cmd.Env = withSharedGoModuleCache(append(os.Environ(), "GO_TEST_TIMEOUT="+override))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("make -n test-fast-parallel failed: %v\n%s", err, out)
@@ -97,7 +97,7 @@ func TestFastParallelForwardsTimeoutOverridePastEnvScrub(t *testing.T) {
 func TestFastParallelLeavesTimeoutDefaultToTheRunner(t *testing.T) {
 	cmd := makeCommand("-n", "test-fast-parallel")
 	cmd.Dir = repoRoot(t)
-	cmd.Env = append(os.Environ(), "GO_TEST_TIMEOUT=")
+	cmd.Env = withSharedGoModuleCache(append(os.Environ(), "GO_TEST_TIMEOUT="))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("make -n test-fast-parallel failed: %v\n%s", err, out)

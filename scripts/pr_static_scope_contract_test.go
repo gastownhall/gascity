@@ -266,7 +266,7 @@ init:
 	@git commit -qm baseline
 `)
 	cmd := makeCommand("--no-print-directory", "-C", repo, "-f", setupMakefile, "init")
-	cmd.Env = fixture.commandEnv()
+	cmd.Env = withSharedGoModuleCache(fixture.commandEnv())
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("initialize temporary Git repository: %v\n%s", err, output)
 	}
@@ -453,7 +453,7 @@ func runGitFixtureCommands(t *testing.T, repo string, env []string, commands ...
 	}
 	writeTestFile(t, makefile, body.String())
 	cmd := makeCommand("--no-print-directory", "-C", repo, "-f", makefile, "run")
-	cmd.Env = env
+	cmd.Env = withSharedGoModuleCache(env)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("run Git fixture command: %v\n%s", err, output)

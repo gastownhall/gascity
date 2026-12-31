@@ -163,7 +163,7 @@ printf '%s\n' 'unexpected writable formatter resolution' >> go.sum
 			env[index] = "GOFLAGS=-tags=quality -mod=mod"
 		}
 	}
-	cmd.Env = env
+	cmd.Env = withSharedGoModuleCache(env)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("fmt-check failed: %v\n%s", err, output)

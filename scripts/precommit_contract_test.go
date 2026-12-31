@@ -125,6 +125,7 @@ func TestTestFastParallelUsesSanitizedEnvironmentAndMachineAwareConcurrency(t *t
 			if tt.cgroup != "" {
 				cmd.Env = append(cmd.Env, localTestCgroupEnv(t, tt.cgroup, tt.limit, tt.current)...)
 			}
+			cmd.Env = withSharedGoModuleCache(cmd.Env)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("make -n test-fast-parallel failed: %v\n%s", err, out)
@@ -742,7 +743,7 @@ func TestNativeDoltliteBeadsTargetRunsTaggedSuite(t *testing.T) {
 	// The Makefile's Linux CGO fallback probes the host's cc and ICU headers
 	// at parse time and prints a line when it fires; off, the dry run is the
 	// recipe alone on any host.
-	cmd.Env = append(os.Environ(), "SYS_USR_CGO_FALLBACK=0")
+	cmd.Env = withSharedGoModuleCache(append(os.Environ(), "SYS_USR_CGO_FALLBACK=0"))
 	// The recipe is on stdout. stderr carries parse-time noise such as the
 	// Makefile's $(shell go env ...) printing "go: downloading go1.x" on a
 	// fresh remote worker, which is not a command.

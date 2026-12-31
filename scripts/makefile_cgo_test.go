@@ -330,7 +330,11 @@ print-cgo-flags:
 }
 
 func makeCommand(args ...string) *exec.Cmd {
-	return testCommand("make", args...)
+	cmd := testCommand("make", args...)
+	if os.Getenv("TEST_TMPDIR") != "" {
+		cmd.Env = withSharedGoModuleCache(os.Environ())
+	}
+	return cmd
 }
 
 func testCommand(name string, args ...string) *exec.Cmd {

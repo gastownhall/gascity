@@ -33,9 +33,9 @@ func TestMakeDryRunPackageListsAreNonEmpty(t *testing.T) {
 
 			cmd := exec.Command("make", "--no-print-directory", "-n", target)
 			cmd.Dir = repoRoot
-			cmd.Env = append(os.Environ(),
+			cmd.Env = withSharedGoModuleCache(append(os.Environ(),
 				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-			)
+			))
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("make -n %s failed: %v\n%s", target, err, out)
@@ -79,9 +79,9 @@ func TestMakeDryRunFailsLoudlyWhenGoListFails(t *testing.T) {
 
 			cmd := exec.Command("make", "--no-print-directory", "-n", target)
 			cmd.Dir = repoRoot
-			cmd.Env = append(os.Environ(),
+			cmd.Env = withSharedGoModuleCache(append(os.Environ(),
 				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-			)
+			))
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				t.Fatalf("make -n %s must fail loudly when go list fails, but exited 0:\n%s", target, out)
