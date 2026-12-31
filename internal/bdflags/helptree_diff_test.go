@@ -63,7 +63,7 @@ func assertOneLineDiffs(t *testing.T, diffs []string) {
 // difference on its own line, named by command and flag, from the parsed
 // blocks (CompareFlagEntries), never as a raw block.
 func TestDiffHelpTreesOneLinePerFlag(t *testing.T) {
-	const base = "bd-1.5.0"
+	const base = "bd-1.5.1"
 	live := mutatedInventory(t, base, func(c map[string]*InventoryCommand, _ *Inventory) {
 		localFlag(t, c["list"], "limit").Default = "100"
 		localFlag(t, c["ready"], "sort").Shorthand = ""
@@ -115,7 +115,7 @@ func TestDiffHelpTreesReportsGlobalFlags(t *testing.T) {
 // TestDiffHelpTreesOneLinePerCommandChange: commands, subcommands and
 // aliases each give one line per difference.
 func TestDiffHelpTreesOneLinePerCommandChange(t *testing.T) {
-	pinned := InventoryByName("bd-1.5.0").HelpTree()
+	pinned := InventoryByName("bd-1.5.1").HelpTree()
 	live := cloneHelpTree(pinned)
 	delete(live, "graph")
 	root := live[""]
@@ -130,7 +130,7 @@ func TestDiffHelpTreesOneLinePerCommandChange(t *testing.T) {
 	live["list"] = list
 	show := live["show"]
 	if len(show.Aliases) == 0 {
-		t.Fatal("the bd-1.5.0 show command has no alias to drop")
+		t.Fatal("the bd-1.5.1 show command has no alias to drop")
 	}
 	dropped := show.Aliases[0]
 	show.Aliases = show.Aliases[1:]
@@ -156,7 +156,7 @@ func TestDiffHelpTreesOneLinePerCommandChange(t *testing.T) {
 // TestDiffHelpTreesNeverEmbedsAnUnreadableBlock: a live flag block gc cannot
 // parse is reported as one line, not printed.
 func TestDiffHelpTreesNeverEmbedsAnUnreadableBlock(t *testing.T) {
-	pinned := InventoryByName("bd-1.5.0").HelpTree()
+	pinned := InventoryByName("bd-1.5.1").HelpTree()
 	live := cloneHelpTree(pinned)
 	v := live["list"]
 	v.Flags += "\n      --misaligned string   a flag whose text is not at the block's column"
@@ -171,7 +171,7 @@ func TestDiffHelpTreesNeverEmbedsAnUnreadableBlock(t *testing.T) {
 // command or alias twice (ParseHelp sorts but keeps duplicates) differs from
 // the pinned listing and matches no inventory (fail closed).
 func TestDiffHelpTreesRefusesADuplicatedListing(t *testing.T) {
-	pinned := InventoryByName("bd-1.5.0").HelpTree()
+	pinned := InventoryByName("bd-1.5.1").HelpTree()
 	for _, tc := range []struct {
 		name, want string
 		mutate     func(HelpTree)

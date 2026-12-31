@@ -22,7 +22,8 @@ import (
 const doctorGateSandboxReadTimeout = 5 * time.Second
 
 // gateSandboxEnv reproduces the environment convergence hands a gate command:
-// HOME sandboxed to the city and an explicit whitelist, nothing inherited.
+// an explicit whitelist with the running process's HOME, nothing else
+// inherited.
 //
 // One deliberate addition: BEADS_DOLT_AUTO_START=0. A gate inherits whatever
 // the controller has set, but a diagnostic must never start a Dolt server as a
@@ -126,13 +127,13 @@ func applyGateSandboxLegacyCityManagedEnv(cityPath string, env map[string]string
 // gateSandboxReadCheck verifies that a bead read succeeds inside the gate
 // sandbox, not just inside the controller's own environment.
 //
-// Convergence gates run with HOME=<CityPath> so a gate command cannot see the
-// controller's home directory (.ssh, .gnupg). Anything a gc/bd read resolves
-// from HOME therefore has to be threaded into the whitelist explicitly; when
-// something is missed, every read inside every gate fails while the same read
-// from the controller succeeds. That asymmetry is invisible without a probe —
-// it surfaced only as workflows burning their retry attempts on gates that
-// could not see the store (ga-pqlgh).
+// Convergence gates run with an explicit env whitelist, not the controller's
+// environment. Anything a gc/bd read resolves from the environment therefore
+// has to be threaded into the whitelist explicitly; when something is missed,
+// every read inside every gate fails while the same read from the controller
+// succeeds. That asymmetry is invisible without a probe — it surfaced only as
+// workflows burning their retry attempts on gates that could not see the store
+// (ga-pqlgh, when gates also ran with HOME=<CityPath>).
 //
 // The probe is the differential: it runs the same read the store preflight
 // already ran, changing only the environment. The preflight is the control, so
@@ -223,13 +224,13 @@ func (c *gateSandboxReadCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		res.Status = doctor.StatusError
 		res.Message = fmt.Sprintf("bead read failed inside the gate sandbox (the same read succeeded for the controller): %v", err)
 		res.Details = gateSandboxBlindDetails(env)
-		res.FixHint = "gate commands get HOME=<city> plus an explicit env whitelist, so anything gc/bd resolves from HOME must be threaded in: " +
+		res.FixHint = "gate commands get the controller's HOME plus an explicit env whitelist, so anything else gc/bd resolves from the environment must be threaded in: " +
 			"check that BEADS_CREDENTIALS_FILE and GC_HOME in the details above point at real, readable paths " +
 			"(gc threads the resolved beads credentials file into the gate env; set BEADS_CREDENTIALS_FILE in the controller's environment to override). " +
 			"Those four are not the whole delta — the controller's read is built by bdRuntimeEnvWithErrorRecoveryContext, so if they look right, " +
 			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough). " +
-			"For an http (`bd connect`) store, the gate runs BEADS_HTTP_TOKEN_COMMAND with HOME=<city> and a narrow PATH, and bd stops when a configured credential fails: " +
-			"name the helper by an absolute path and make sure it does not read $HOME or ~"
+			"For an http (`bd connect`) store, the gate runs BEADS_HTTP_TOKEN_COMMAND with a narrow PATH, and bd stops when a configured credential fails: " +
+			"name the helper by an absolute path"
 		return res
 	}
 	res.Status = doctor.StatusOK

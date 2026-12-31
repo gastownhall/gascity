@@ -54,6 +54,10 @@ var beadCopyExemptFields = map[string]string{
 		"agree on the Status this stage does compare, and the field itself is json:\"-\" while SQLiteStore persists " +
 		"beads through bead_json — so comparing it would refuse EVERY copy of an infra row bd records as anything but " +
 		"open, in_progress or closed, identically on each retry. What does not cross is bd's richer status itself.",
+	"DependenciesComplete": "not a property of the copy but of READING the source, like SourceStatus. It says the read " +
+		"that returned the row also read the row's edges (a native store's Get), and it is json:\"-\", so it is " +
+		"structurally absent from the destination; every copy a store keeps drops it (beads.cloneBead). The edges " +
+		"themselves are witnessed through the source's materialized dep rows, as Dependencies' are.",
 }
 
 // infraEqualityFixture is a source row with every durable field populated to a
@@ -157,6 +161,9 @@ func beadCopyExemptMutations() map[string]func(beads.Bead) beads.Bead {
 		// the mutation that must NOT be refused, or the migration wedges.
 		"IndefinitelyDeferred": func(b beads.Bead) beads.Bead { b.IndefinitelyDeferred = false; return b },
 		"SourceStatus":         func(b beads.Bead) beads.Bead { b.SourceStatus = ""; return b },
+		// A source read that vouched for the row's edges, against a destination
+		// row that carries no such mark: a faithful copy either way.
+		"DependenciesComplete": func(b beads.Bead) beads.Bead { b.DependenciesComplete = true; return b },
 	}
 }
 

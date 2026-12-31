@@ -257,10 +257,11 @@ func (rt *plannerRuntime) start(parent context.Context) bool {
 
 // wakeReads asks the lane for a pass, so a poke or a reload reaches the
 // legs and custom scale_checks it reads without waiting out the patrol. It
-// never blocks, and does nothing before start.
+// never blocks, and does nothing before start. It is a poke: a source paced
+// after a late read may start its next read sooner (externalReadsLane.poke).
 func (rt *plannerRuntime) wakeReads() {
 	if l := rt.lane.Load(); l != nil {
-		l.wake()
+		l.poke()
 	}
 }
 

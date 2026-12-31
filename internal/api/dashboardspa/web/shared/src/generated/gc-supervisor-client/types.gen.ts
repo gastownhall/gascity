@@ -1261,6 +1261,12 @@ export type ConversationTranscriptRecord = {
     Sequence: number;
     SourceSessionID: string;
     Text: string;
+    /**
+     * Original adapter-asserted attribution strings; trusted only as far as the submitting adapter.
+     */
+    attribution?: {
+        [key: string]: string;
+    };
 };
 
 export type ConvoyAddInputBody = {
@@ -1773,6 +1779,12 @@ export type ExternalAttachment = {
 export type ExternalInboundMessage = {
     actor: ExternalActor;
     attachments?: Array<ExternalAttachment> | null;
+    /**
+     * Adapter-defined attribution strings, asserted by the adapter; not independently verified.
+     */
+    attribution?: {
+        [key: string]: string;
+    };
     conversation: ConversationRef;
     dedup_key?: string;
     explicit_target?: string;
@@ -6981,6 +6993,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeSessionCreated) | ({
     type: 'session.demand_claim_divergence';
 } & TypedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_dismissed';
+} & TypedEventStreamEnvelopeSessionDialogDismissed) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -8701,6 +8715,24 @@ export type TypedEventStreamEnvelopeSessionDemandClaimDivergence = {
 };
 
 /**
+ * TypedEventStreamEnvelope session.dialog_dismissed
+ */
+export type TypedEventStreamEnvelopeSessionDialogDismissed = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionLifecyclePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_dismissed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export type TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = {
@@ -9748,6 +9780,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeSessionCreated) | ({
     type: 'session.demand_claim_divergence';
 } & TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_dismissed';
+} & TypedTaggedEventStreamEnvelopeSessionDialogDismissed) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -11554,6 +11588,25 @@ export type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = {
     subject?: string;
     ts: string;
     type: 'session.demand_claim_divergence';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope session.dialog_dismissed
+ */
+export type TypedTaggedEventStreamEnvelopeSessionDialogDismissed = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionLifecyclePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_dismissed';
     workflow?: WorkflowEventProjection;
 };
 
@@ -16344,6 +16397,10 @@ export type GetV0CityByCityNameExtmsgTranscriptData = {
          * Conversation ID.
          */
         conversation_id?: string;
+        /**
+         * Exact provider message ID within the conversation. Returns at most one persisted entry, including its adapter-asserted attribution; the sequence cursor still applies.
+         */
+        provider_message_id?: string;
         /**
          * Parent conversation ID.
          */

@@ -28,15 +28,29 @@ package main
 // So among one-shots at most one full check runs per binding at a time, and
 // about one per freshness window.
 //
-// A one-shot waits for the lock at most containmentVerdictLockWait. A holder
+// A one-shot waits for the lock at most containmentVerdictLockWait, once per
+// process: after one wait ran out, a later resolution in the same process
+// tries the lock once without waiting (containmentVerdictWaitSpent). A holder
 // still checking past that — a census of a slow remote store may run for
 // minutes — gets a transient refusal back, naming the check in progress,
 // rather than a census of the waiter's own beside it (a second concurrent
 // census of the store is what this file exists to prevent) or a block that
 // outlasts the hook that ran it. Agent hooks retry, and by then the holder's
-// verdict, or the controller's lease, usually answers. That transient refusal
-// is the only one this file produces; it is never memoized
-// (storageGateTransientFault).
+// verdict, or the controller's lease, usually answers. While it waits it asks
+// the controller for its lease again every containmentLeaseRefetchInterval,
+// and once more before refusing, so a lease the controller publishes during
+// the wait answers it at once.
+//
+// A process that could not finish a census does not start one. On a remote
+// work store, a process whose parent handed it a deadline less than
+// containmentCensusMinRunway away (a hook child of gc hook run, an order's
+// condition check) takes no lock and runs no census: it would be killed
+// mid-census, leaving no verdict, after holding the lock against every other
+// process. It waits for the controller's lease or a shared verdict until just
+// before its deadline instead, and otherwise refuses transiently too.
+//
+// Those transient refusals are the only ones this file produces; they are
+// never memoized (storageGateTransientFault).
 //
 // Nothing else here decides a refusal or fails a command. A verdict is
 // accepted only when it is serving or degraded-serving; anything else, and
@@ -63,8 +77,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/platform/filelock"
@@ -105,6 +122,20 @@ var workStoreReadsRemotely = func(cityPath string) bool {
 	backend, _, err := contract.ReadMetadataBackend(fsys.OSFS{}, scopeMetadataJSONPath(cityPath))
 	return err == nil && contract.BackendServesRemotely(backend)
 }
+
+// containmentVerdictWaitSpent is set once this process has waited out a
+// whole containmentVerdictLockWait behind another process's census. A command
+// resolves its storage routes again after an unsettled answer expires
+// (cliStorageRoutesUnsettledTTL), and each resolution used to wait the full
+// bound again, so one command could stall for several of them before
+// refusing. Once it is set, a later resolution tries the lock once, without
+// waiting, and still accepts a lease or a shared verdict that has landed
+// meanwhile, and takes the lock and runs the check if it finds the lock free;
+// otherwise it refuses at once. The flag is process-wide, not per binding: one
+// wait that ran out gives up the wait for every binding the process resolves
+// after it. A one-shot process normally resolves one city, so that costs it
+// little.
+var containmentVerdictWaitSpent atomic.Bool
 
 // containmentVerdictLockPoll is how often a waiting one-shot retries the lock.
 const containmentVerdictLockPoll = 25 * time.Millisecond
@@ -170,6 +201,14 @@ func containmentVerdictLockPath(target infraBindingTarget) string {
 // check (confirmInfraContainment), taken at most one at a time per binding
 // among one-shots. The kill switch (containmentLeaseDisabled) turns the
 // sharing off with the lease: every caller then runs its own full check.
+//
+// A process whose own deadline cannot hold a census of its remote work store
+// (shortContainmentDeadline) never takes the lock or runs the check: it waits
+// for the controller's lease or a shared verdict instead
+// (awaitContainmentVerdict). While a process waits for the lock it re-fetches
+// the controller's lease every containmentLeaseRefetchInterval, and once more
+// before it refuses, so a lease the controller publishes meanwhile answers it
+// at once.
 func sharedContainmentReport(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, lease containmentLeaseAnswer) infraMigrationReport {
 	if containmentLeaseDisabled() || !classifierBuildIdentityTrusted() {
 		return confirmInfraContainment(cityPath, target, logPrefix, stderr)
@@ -177,8 +216,28 @@ func sharedContainmentReport(cityPath string, target infraBindingTarget, logPref
 	if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
 		return report
 	}
-	release, outcome := acquireContainmentVerdictLock(target, containmentVerdictLockWait)
+	if deadline, short := shortContainmentDeadline(cityPath, time.Now()); short {
+		return awaitContainmentVerdict(cityPath, target, logPrefix, stderr, lease, deadline)
+	}
+	var leased infraMigrationReport
+	refetch := func() bool {
+		report, answer, ok := leasedContainmentReport(cityPath, target)
+		if answer.answered {
+			lease = answer
+		}
+		if ok {
+			leased = report
+		}
+		return ok
+	}
+	wait := containmentVerdictLockWait
+	if containmentVerdictWaitSpent.Load() {
+		wait = 0
+	}
+	release, outcome := acquireContainmentVerdictLock(target, wait, refetch)
 	switch outcome {
+	case containmentVerdictLeased:
+		return leased
 	case containmentVerdictLocked:
 		defer release()
 		if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
@@ -189,9 +248,14 @@ func sharedContainmentReport(cityPath string, target infraBindingTarget, logPref
 		recordSharedContainmentVerdict(target, report, takenAt, time.Since(takenAt))
 		return report
 	case containmentVerdictBusy:
-		// Another one-shot is still checking past the wait. Its verdict may
-		// have landed meanwhile; otherwise this refuses for now rather than
-		// census the store beside it.
+		// Another one-shot is still checking past the wait. Its verdict, or
+		// the controller's lease, may have landed meanwhile; otherwise this
+		// refuses for now rather than census the store beside it. This
+		// process has had its wait: a later resolution tries the lock once.
+		containmentVerdictWaitSpent.Store(true)
+		if refetch() {
+			return leased
+		}
 		if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
 			return report
 		}
@@ -202,6 +266,107 @@ func sharedContainmentReport(cityPath string, target infraBindingTarget, logPref
 		// only a lock holder writes the verdict.
 		return confirmInfraContainment(cityPath, target, logPrefix, stderr)
 	}
+}
+
+// containmentCensusMinRunway is the least time a process must have left
+// before its own deadline to start a census of a remote work store itself. A
+// census of a busy remote store runs for tens of seconds to minutes, so a
+// process with less (a hook child of gc hook run, an order's condition
+// check) would be killed or discarded mid-census, leaving no verdict for the
+// next process and having held the verdict lock against every other one the
+// whole time.
+const containmentCensusMinRunway = 60 * time.Second
+
+// containmentDeadlineReserveMax caps the time a short-deadline process keeps
+// back from its deadline, after it stops waiting, to refuse and exit: a third
+// of the time it had left when it began waiting, at most this.
+const containmentDeadlineReserveMax = 3 * time.Second
+
+// containmentLeaseFetchBudget is the longest one lease fetch can take: its
+// dial, write and read timeouts together (fetchContainmentLease).
+const containmentLeaseFetchBudget = containmentLeaseDialTimeout + containmentLeaseWriteTimeout + containmentLeaseReadTimeout
+
+// containmentLeaseRefetchInterval is how often a waiting process asks the
+// controller for its lease again, and a short-deadline process reads the
+// shared verdict again. Each fetch is bounded by the lease's own socket
+// timeouts (fetchContainmentLease). A var so a test can shorten it.
+var containmentLeaseRefetchInterval = time.Second
+
+// containmentProcessDeadline is the earliest deadline a parent handed this
+// process: beads.StoreOpenDeadlineEnv and hookDeadlineEnv, each an absolute
+// RFC 3339 time (UTC, nanosecond precision) by which the parent kills or
+// discards it. ok is false when neither is set. A value that does not parse
+// leaves no time, as it does for the store open and the hook's archive
+// margin: the deadline is now.
+func containmentProcessDeadline(now time.Time) (deadline time.Time, ok bool) {
+	for _, name := range []string{beads.StoreOpenDeadlineEnv, hookDeadlineEnv} {
+		raw := strings.TrimSpace(os.Getenv(name))
+		if raw == "" {
+			continue
+		}
+		d, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			d = now
+		}
+		if !ok || d.Before(deadline) {
+			deadline, ok = d, true
+		}
+	}
+	return deadline, ok
+}
+
+// shortContainmentDeadline reports whether, at now, this process must not
+// start a census of cityPath's work store: the store is remote
+// (workStoreReadsRemotely) and the process's own deadline
+// (containmentProcessDeadline) leaves less than containmentCensusMinRunway.
+// A local store, or a process without a deadline, is never short.
+func shortContainmentDeadline(cityPath string, now time.Time) (time.Time, bool) {
+	deadline, ok := containmentProcessDeadline(now)
+	if !ok || deadline.Sub(now) >= containmentCensusMinRunway {
+		return time.Time{}, false
+	}
+	if !workStoreReadsRemotely(cityPath) {
+		return time.Time{}, false
+	}
+	return deadline, true
+}
+
+// awaitContainmentVerdict is a short-deadline process's whole fallback: it
+// takes no lock and runs no census, but asks the controller for its lease and
+// reads the shared verdict every containmentLeaseRefetchInterval until its
+// deadline less a reserve, accepting either the moment one is usable, and
+// otherwise returns the transient refusal. It starts a poll only while a
+// whole lease fetch (containmentLeaseFetchBudget) still fits before that end,
+// so a controller that never answers cannot carry it past its deadline.
+// lease is the controller's last answer, kept current so the shared verdict
+// never stands in for a newer one (containmentLeaseAnswer.supersedes).
+func awaitContainmentVerdict(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, lease containmentLeaseAnswer, deadline time.Time) infraMigrationReport {
+	start := time.Now()
+	reserve := min(containmentDeadlineReserveMax, max(deadline.Sub(start), 0)/3)
+	end := deadline.Add(-reserve)
+	for {
+		// Each poll ends with a lease fetch, which a controller that accepts
+		// the connection and never answers holds for its whole socket budget;
+		// the poll starts only while that still fits before end.
+		remaining := time.Until(end) - containmentLeaseFetchBudget
+		if remaining <= 0 {
+			break
+		}
+		<-time.NewTimer(min(containmentLeaseRefetchInterval, remaining)).C
+		report, answer, ok := leasedContainmentReport(cityPath, target)
+		if ok {
+			return report
+		}
+		if answer.answered {
+			lease = answer
+		}
+		if report, ok := acceptSharedContainmentVerdict(cityPath, target, lease); ok {
+			return report
+		}
+	}
+	fault := fmt.Errorf("a storage containment check of binding %q does not fit in this process's deadline (%s left; a check of a remote work store needs at least %s), and no controller lease or shared verdict arrived while it waited; retry shortly", target.Binding, max(deadline.Sub(start), 0).Round(time.Millisecond), containmentCensusMinRunway)
+	fmt.Fprintf(stderr, "%s: %v\n", logPrefix, fault) //nolint:errcheck // best-effort stderr
+	return infraMigrationReport{Outcome: infraMigrationUncheckable, Fault: fault, Transient: true}
 }
 
 // containmentCheckInProgressReport is the transient refusal a one-shot gets
@@ -312,6 +477,9 @@ const (
 	// containmentVerdictUnavailable: the lock could not be taken at all — a
 	// lock file that cannot be opened or a lock call that failed.
 	containmentVerdictUnavailable
+	// containmentVerdictLeased: the wait's answered callback reported an
+	// answer, so the wait ended without the lock.
+	containmentVerdictLeased
 )
 
 // acquireContainmentVerdictLock is lockContainmentVerdict behind a seam, so a
@@ -323,8 +491,10 @@ var acquireContainmentVerdictLock = lockContainmentVerdict
 // containmentVerdictBusy is another one-shot still holding it when the wait
 // ran out; containmentVerdictUnavailable is a lock that cannot be taken at
 // all: a binding root it cannot create the lock file in, or a lock call that
-// failed.
-func lockContainmentVerdict(target infraBindingTarget, wait time.Duration) (release func(), outcome containmentVerdictLockOutcome) {
+// failed. While the lock is busy, answered, when non-nil, is called every
+// containmentLeaseRefetchInterval; once it reports true the wait ends without
+// the lock (containmentVerdictLeased).
+func lockContainmentVerdict(target infraBindingTarget, wait time.Duration, answered func() bool) (release func(), outcome containmentVerdictLockOutcome) {
 	path := containmentVerdictLockPath(target)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -334,6 +504,7 @@ func lockContainmentVerdict(target infraBindingTarget, wait time.Duration) (rele
 	// from a lock call that failed, and a wait that is not positive is a
 	// single attempt rather than filelock's unbounded blocking wait.
 	deadline := time.Now().Add(wait)
+	nextAsk := time.Now().Add(containmentLeaseRefetchInterval)
 	for {
 		lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
 		if err == nil {
@@ -350,6 +521,14 @@ func lockContainmentVerdict(target infraBindingTarget, wait time.Duration) (rele
 		if remaining <= 0 {
 			_ = f.Close()
 			return nil, containmentVerdictBusy
+		}
+		if answered != nil && !time.Now().Before(nextAsk) {
+			if answered() {
+				_ = f.Close()
+				return nil, containmentVerdictLeased
+			}
+			nextAsk = time.Now().Add(containmentLeaseRefetchInterval)
+			continue
 		}
 		time.Sleep(min(containmentVerdictLockPoll, remaining))
 	}

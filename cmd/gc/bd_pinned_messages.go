@@ -11,8 +11,8 @@ import (
 
 // How split-city messages name the bd builds gc pins and summarize what a
 // refused binary changed (#10351): a pinned build is named by the exact
-// version it reports (Inventory.PinnedVersion, "bd 1.5.0-rc.2"), never by its
-// inventory id ("bd-1.5.0" reads as a match), and a refused binary's
+// version it reports (Inventory.PinnedVersion, "bd 1.5.1"), never by its
+// inventory id ("bd-1.5.1" reads as a match), and a refused binary's
 // differences are one line each (bdflags.DiffHelpTrees), at most
 // bdRefusalDiffLimit in a refusal and bdDoctorDiffLimit in doctor, never a
 // raw flag block.
@@ -27,7 +27,7 @@ const (
 )
 
 // bdPinnedBuildLabel names a pinned build by the version it reports, with
-// "Enterprise" for an Enterprise build: "1.5.0-rc.2", or "1.3.0 Enterprise"
+// "Enterprise" for an Enterprise build: "1.5.1", or "1.3.0 Enterprise"
 // for the pinned Enterprise inventory, which reports 1.3.0. (Other
 // Enterprise builds report other versions; the label is the pinned one's.)
 func bdPinnedBuildLabel(inv *bdflags.Inventory) string {
@@ -55,7 +55,7 @@ func bdPinnedBuilds() []*bdflags.Inventory {
 }
 
 // bdPinnedVersionList names the pinned builds a remedy may recommend
-// (bdSupportedPinnedBuilds), newest first: "bd 1.5.0-rc.2, 1.4.2 or 1.4.0".
+// (bdSupportedPinnedBuilds), newest first: "bd 1.5.1, 1.4.2 or 1.4.0".
 func bdPinnedVersionList() string {
 	builds := bdSupportedPinnedBuilds()
 	labels := make([]string, 0, len(builds))
@@ -107,11 +107,11 @@ func bdSupportedPinnedBuilds() []*bdflags.Inventory {
 // bdInstallRemedy is what to install, for a bd reporting version that gc
 // cannot admit, naming only supported pins (bdSupportedPinnedBuilds):
 //   - a version gc cannot read or order: "install a bd build gc supports:
-//     bd 1.5.0-rc.2, 1.4.2 or 1.4.0";
-//   - a newer series than every pin (1.6.x): "install bd 1.5.0-rc.2 or
+//     bd 1.5.1, 1.4.2 or 1.4.0";
+//   - a newer series than every pin (1.6.x): "install bd 1.5.1 or
 //     upgrade gc" (a store a newer bd has touched may not reopen under the
 //     older one, so upgrading gc can be the only way);
-//   - older than every supported pin: "upgrade bd to 1.5.0-rc.2";
+//   - older than every supported pin: "upgrade bd to 1.5.1";
 //   - otherwise the closest pin when it is supported, else the newest:
 //     "install bd 1.4.2", or "install the released bd 1.4.2" when bd reports
 //     exactly that version.
@@ -222,17 +222,104 @@ type bdUninventoriedError struct {
 // reported version, path and short sha256, then at most
 // bdRefusalDiffLimit differences from the closest pinned build.
 func newBdUninventoriedError(path string, v bdTrustVerdict) *bdUninventoriedError {
+	return newBdUninventoriedErrorFor(path, "", v)
+}
+
+// newBdUninventoriedErrorFor is newBdUninventoriedError for the scope of
+// rig ("" for the city), which the override command a remedy offers names.
+func newBdUninventoriedErrorFor(path, rig string, v bdTrustVerdict) *bdUninventoriedError {
+	if bdSubsetRuleRefused(v) {
+		return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdSubsetRefusalRemedy(path, rig, v)}
+	}
 	return &bdUninventoriedError{msg: bdRefusalSummary(path, v), remedy: bdInstallRemedy(v.Version)}
 }
 
-// bdRefusalSummary names a refused binary and its first differences from
-// the closest pinned build. A binary reporting exactly that build's version
-// is told so: "bd 1.4.2 at … reports 1.4.2 but its commands differ from the
-// pinned 1.4.2 build: …".
+// newBdUninventoriedErrorForScope is gc bd's refusal of the scope's bd: the
+// refusal (newBdUninventoriedErrorFor), saying, after its key facts, when
+// an override no longer admits the binary: its record was removed
+// (revoked), or it names the path under another digest, because the bytes
+// at that path have changed since.
+func newBdUninventoriedErrorForScope(cityPath, bdPath, rig string, v bdTrustVerdict, revoked bool) *bdUninventoriedError {
+	e := newBdUninventoriedErrorFor(bdPath, rig, v)
+	switch {
+	case revoked:
+		e.msg += "; its override is no longer recorded, so gc bd no longer admits it"
+	default:
+		if id, err := statBdBinary(bdPath); err == nil {
+			if o, stale := bdStaleOverrideFor(cityPath, id.Path, v.SHA256); stale {
+				e.msg += fmt.Sprintf("; the override recorded for %s is for another build (sha256 %s): the bd at that path has other bytes now, so the override no longer applies", id.Path, shortSHA(o.SHA256))
+			}
+		}
+	}
+	return e
+}
+
+// bdSubsetRuleRefused reports a refusal the pinned-subset rule judged: a
+// binary reporting a version in a pinned OSS series, at or above that
+// series' newest pin, whose changes reach what gc bd forwards (or whose
+// cobra or pflag differ from gc's).
+func bdSubsetRuleRefused(v bdTrustVerdict) bool {
+	return v.Match == "" && v.Subset != nil && v.Subset.Gate == "" && v.Judged != ""
+}
+
+// bdSubsetRefusalRemedy is what to do about a binary the pinned-subset rule
+// refused (bdSubsetRuleRefused): install the series' pinned build, or, for a
+// build an override may admit (a supported OSS series at or above its pin,
+// built with gc's cobra and pflag, not Enterprise: bdSubsetRecord's
+// Overridable), accept it by its full digest with the copy-paste override
+// command, after its --dry-run. It is the one place an override is offered:
+// never for parser drift, another series, a version below the pin or
+// unreadable, or an Enterprise build. rig is the scope's rig, "" for the
+// city.
+func bdSubsetRefusalRemedy(_, rig string, v bdTrustVerdict) string {
+	remedy := bdInstallRemedy(v.Version)
+	if v.Subset == nil || !v.Subset.Overridable || len(v.SHA256) != 64 {
+		return remedy
+	}
+	return remedy + ", accept this exact build from a terminal with `" + bdOverrideCommand(v.SHA256, rig) + "` (run it with --dry-run first to see what gc bd would still refuse)"
+}
+
+// bdOverrideCommand is the override command for the build with digest sum,
+// on the scope of rig ("" for the city).
+func bdOverrideCommand(sum, rig string) string {
+	cmd := "gc storage vouch-bd --override --sha256 " + sum
+	if rig != "" {
+		cmd += " --rig " + rig
+	}
+	return cmd
+}
+
+// bdRefusalSummary names a refused binary and why it is refused, then its
+// first reasons: a binary whose visible tree matched a pinned build but
+// that failed the identity or build-info check is told that ("… has the
+// commands of the pinned bd 1.4.2 build, but gc cannot admit it: …"); a
+// later build of a pinned series the pinned-subset rule refused is told
+// that; a binary reporting exactly the closest build's version is told so
+// ("bd 1.4.2 at … reports 1.4.2 but its commands differ from the pinned
+// 1.4.2 build: …"); any other matches no pinned build.
 func bdRefusalSummary(path string, v bdTrustVerdict) string {
 	closest := bdVerdictClosest(v)
 	label := bdPinnedBuildLabel(closest)
 	msg := bdBinaryLabel(v.Version, path, v.SHA256)
+	if v.TreeMatched {
+		if judged := bdflags.InventoryByName(v.Judged); judged != nil && !judged.Enterprise() {
+			msg += " has the commands of the pinned bd " + bdPinnedBuildLabel(judged) + " build, but gc cannot admit it"
+		} else {
+			msg += " has the commands of a pinned bd build, but gc cannot admit it"
+		}
+		if len(v.Diffs) > 0 {
+			msg += ": " + bdVerdictDiffSummary(v)
+		}
+		return msg
+	}
+	if c, err := bdflags.CompareBdVersions(v.Version, closest.PinnedVersion()); bdSubsetRuleRefused(v) && err == nil && c > 0 {
+		series, _ := bdflags.BdVersionSeries(v.Version)
+		msg += " is a later bd " + series + " build than the pinned bd " + label + ", and gc cannot admit it"
+		if len(v.Diffs) > 0 {
+			msg += ": " + bdVerdictDiffSummary(v)
+		}
+		return msg
+	}
 	if c, err := bdflags.CompareBdVersions(v.Version, closest.PinnedVersion()); err == nil && c == 0 {
 		msg += " reports " + v.Version + " but its commands differ from the pinned " + label + " build"
 		if len(v.Diffs) > 0 {
@@ -259,7 +346,7 @@ func bdVerdictDiffSummary(v bdTrustVerdict) string {
 }
 
 // bdInventoryLabel names a pinned inventory id by its build's version
-// ("1.5.0-rc.2"), or "none" for no inventory.
+// ("1.5.1"), or "none" for no inventory.
 func bdInventoryLabel(name string) string {
 	if name == "" {
 		return "none"

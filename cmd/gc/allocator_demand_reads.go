@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,11 @@ var (
 	errDemandRecordingStale   = errors.New("external-reads recording is stale")
 	errDemandRecordingUngated = errors.New("external-reads recording of this split-city leg's Ready was not gated")
 	errDemandLegUncached      = errors.New("leg has no cache to read")
+	// errDemandRecordingBeforeRepairs: the recorded read started before the
+	// demand repairs step's last run ended, so it may not show that run's
+	// writes.
+	errDemandRecordingBeforeRepairs = errors.New("external-reads recording predates the last demand repairs run")
+	errDemandRecordingFailed        = errors.New("external-reads recording of this leg holds a failed read")
 )
 
 // demandReads answers the controller-demand reads for one pass. Results are
@@ -96,14 +102,38 @@ func newReadyDemandCacheWithReads(reads demandReads) *readyDemandCache {
 type legacyDemandReads struct {
 	backoff *demandLiveBackoff
 	patrol  time.Duration
+	// run, set by rawOpenRunReads, is one demand repairs run's memo of its
+	// good open Lists.
+	run *rawOpenRun
+	// lane, set by the demand repairs step, serves a lane-fed leg's open List
+	// and Ready from the external-reads recording when it can.
+	lane *laneRecordedReads
 }
 
 func (r legacyDemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
-	read := func() ([]beads.Bead, error) { return listOpenForControllerDemandLive(store) }
-	if r.backoff == nil {
-		return read()
+	var key rawOpenKey
+	if v := reflect.ValueOf(store); store != nil && v.Kind() == reflect.Pointer {
+		key = rawOpenKey{typ: v.Type(), ptr: v.Pointer()}
 	}
-	return r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadOpen, r.patrol, read)
+	if rows, ok := r.run.replayed(key); ok {
+		return rows, nil
+	}
+	if _, exact := demandLegCache(store); !exact && r.lane != nil {
+		if rows, ok := r.lane.rawOpen(r.lane.rec.lookup(sourceDemand, store, r.lane.now)); ok {
+			r.run.keep(key, rows, nil)
+			return rows, nil
+		}
+	}
+	read := func() ([]beads.Bead, error) { return listOpenForControllerDemandLive(store) }
+	var rows []beads.Bead
+	var err error
+	if r.backoff == nil {
+		rows, err = read()
+	} else {
+		rows, err = r.backoff.read(beads.PhysicalStoreKey(demandLabelKey(store)), demandLiveReadOpen, r.patrol, read)
+	}
+	r.run.keep(key, rows, err)
+	return rows, err
 }
 
 func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
@@ -111,6 +141,9 @@ func (legacyDemandReads) Cached(store beads.Store, query beads.ListQuery) ([]bea
 }
 
 func (r legacyDemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
+	if _, exact := demandLegCache(store); !exact && r.lane != nil && r.lane.rec != nil {
+		return r.lane.ready(r.lane.rec.lookup(sourceDemand, store, r.lane.now))
+	}
 	read := func() ([]beads.Bead, error) {
 		return beads.HandlesFor(store).Live.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
 	}
@@ -130,6 +163,116 @@ func (legacyDemandReads) ReadyLimit(cfg *config.City) int {
 
 func (legacyDemandReads) ClosedNamedIndex(store beads.Store) (session.ClosedNamedSessionBeadIndex, error) {
 	return session.BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: store})
+}
+
+// rawOpenRun is one demand repairs run's memo of the assigned collection's
+// good live open Lists (runBackstopDemandRepairs), keyed by store identity.
+// Until replay it keeps; from replay on, legacyDemandReads.RawOpen serves a
+// kept store's rows and reads any other store live. A failed read is never
+// kept, nor a read of a store with no pointer identity. A value lives for one
+// run.
+type rawOpenRun struct {
+	mu     sync.Mutex
+	kept   map[rawOpenKey][]beads.Bead
+	replay bool
+}
+
+// rawOpenKey is a store's identity: its dynamic type and pointer. The zero
+// key is a store with no pointer identity, which is never kept.
+type rawOpenKey struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// replayed returns a kept read once the run replays. A nil run has none.
+func (m *rawOpenRun) replayed(key rawOpenKey) ([]beads.Bead, bool) {
+	if m == nil || key == (rawOpenKey{}) {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows, ok := m.kept[key]
+	return rows, ok && m.replay
+}
+
+// keep keeps a good read until the run replays. A nil run keeps nothing.
+func (m *rawOpenRun) keep(key rawOpenKey, rows []beads.Bead, err error) {
+	if m == nil || key == (rawOpenKey{}) || err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.replay {
+		m.kept[key] = rows
+	}
+}
+
+// rawOpenRunReads splits reads for one demand repairs run: the assigned
+// collection's reads, which keep each good open List, and, given the writes
+// the assigned repairs made, the routed collection's. With no writes nothing
+// this run did can have moved a row into or out of a kept open List, so the
+// routed collection replays them; with any, it gets reads itself less any
+// recording (laneRecordedReads), so every store is read live, as before. Only
+// legacy's reads keep; any other reads are returned unchanged for both.
+func rawOpenRunReads(reads demandReads) (assigned demandReads, routed func(writes int) demandReads) {
+	legacy, ok := demandReadsOrLegacy(reads).(legacyDemandReads)
+	if !ok || legacy.run != nil {
+		return reads, func(int) demandReads { return reads }
+	}
+	live := legacy
+	live.lane = nil
+	legacy.run = &rawOpenRun{kept: make(map[rawOpenKey][]beads.Bead)}
+	return legacy, func(writes int) demandReads {
+		if writes != 0 {
+			return live
+		}
+		legacy.run.mu.Lock()
+		legacy.run.replay = true
+		legacy.run.mu.Unlock()
+		return legacy
+	}
+}
+
+// laneRecordedReads serves a demand repairs run's live reads of a lane-fed
+// leg from the external-reads recording, as of now: a read the recording
+// holds good and fresh, that started after the step's last run ended (after),
+// so it saw that run's writes. An open List it cannot serve is read live
+// through the backoff (legacyDemandReads); a Ready it cannot serve is a
+// partial result with no rows, never a live read: a lane-fed leg's Ready is
+// the read too slow to repeat in the step, and the rows it adds to the
+// assigned collection wait for a later run. With no recording yet, both are
+// read live. An exact leg is never served from it: the lane does not record
+// its open List.
+type laneRecordedReads struct {
+	rec   *externalReadsRecording
+	now   time.Time
+	after time.Time
+}
+
+// rawOpen serves the leg's open List unless it failed, now or in the read a
+// kept result stands in for. A kept result's open List is the last good one,
+// within its freshness.
+func (l *laneRecordedReads) rawOpen(s sourceResult, err error) ([]beads.Bead, bool) {
+	if err != nil || !s.StartedAt.After(l.after) || s.rawOpenFailing() {
+		return nil, false
+	}
+	return s.Leg.RawOpen, true
+}
+
+// ready serves the leg's Ready only from a result whose every read answered
+// (goodDemand) with no failure kept on it. On a split city's gate leg that is
+// the gated Ready: it holds back the rows the cross-store rule blocks.
+func (l *laneRecordedReads) ready(s sourceResult, err error) ([]beads.Bead, error) {
+	switch {
+	case err != nil:
+	case !s.StartedAt.After(l.after):
+		err = errDemandRecordingBeforeRepairs
+	case s.FailedRead != nil || !s.goodDemand():
+		err = errDemandRecordingFailed
+	default:
+		return s.Leg.ReadyAll, nil
+	}
+	return nil, &beads.PartialResultError{Op: "demand repairs ready", Err: err}
 }
 
 // demandLegCache classifies a demand leg: its CachingStore, behind the

@@ -4056,8 +4056,9 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		allBeads[i] = issues[i].toBead()
 	}
 	// Witness dependency-inlining from this store's own unfiltered rows too,
-	// not just List()'s — filterReadyByWorkOutcome relies on the same latch
-	// to decide whether candidates' own Dependencies field is trustworthy.
+	// not just List()'s: the work-outcome veto below, like the cache, relies
+	// on the same latch to decide whether candidates' own edges are
+	// trustworthy.
 	s.noteInlineDependencyProjection(issues, allBeads)
 	candidates := make([]Bead, 0, len(issues))
 	now := time.Now().UTC()
@@ -4076,19 +4077,27 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		}
 		candidates = append(candidates, bead)
 	}
-	filtered, filterErr := s.filterReadyByWorkOutcome(candidates)
-	if filterErr != nil {
-		return nil, fmt.Errorf("bd ready: %w", filterErr)
+	// The gc.work_outcome=blocked veto, before the limit. Each candidate is
+	// judged with what its own row says about its edges: rows vouch on bd's own
+	// Dolt engine (listingScopeCarriesEdges) or once this store has seen its
+	// listing carry edges inline (listIncludesCompleteDependencies), and every
+	// other candidate's edges are read (withholdByWorkOutcome). This is the
+	// judgement `gc hook --claim` applies to the rows its work query printed.
+	// A candidate whose verdict could not be read is withheld, and only it: the
+	// rest are served with a partial result.
+	rows := listingRowsFrom(issues, s.listingScopeCarriesEdges() || s.listIncludesCompleteDependencies())
+	result, unjudgedErr := s.withholdByWorkOutcome(candidates, rows)
+	if unjudgedErr != nil {
+		unjudgedErr = fmt.Errorf("checking blocking dependency outcomes: %w", unjudgedErr)
 	}
-	result := filtered
 	if q.Limit > 0 && len(result) > q.Limit {
 		result = result[:q.Limit]
 	}
-	if parseErr != nil {
+	if incomplete := errors.Join(parseErr, unjudgedErr); incomplete != nil {
 		if len(result) == 0 {
-			return nil, fmt.Errorf("bd ready: %w", parseErr)
+			return nil, fmt.Errorf("bd ready: %w", incomplete)
 		}
-		return result, &PartialResultError{Op: "bd ready", Err: parseErr}
+		return result, &PartialResultError{Op: "bd ready", Err: incomplete}
 	}
 	if len(result) == 0 && readyReadIsWholeFrontier(q) {
 		s.noticeIfStoreCannotSeeItsLedger("bd ready")
@@ -4113,26 +4122,25 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 // offered the candidate despite — that would silently override bd's answer
 // instead of narrowly extending it. DependencySatisfied (the canonical rule)
 // is for stores with no prior bd verdict to layer onto; it is deliberately
-// NOT reused here for that reason.
+// NOT reused here for that reason. Ready's own veto (withholdByWorkOutcome)
+// is the same override.
 //
-// Dependency edges come from whichever source is trustworthy. When this
-// store has witnessed bd projecting complete dependency data inline onto
-// list/ready rows (listIncludesCompleteDependencies), each candidate's own
-// Dependencies field — already fetched by the very "bd ready" call that
-// produced candidates — is used directly, at zero extra subprocess cost.
-// Otherwise this check is skipped entirely: candidates pass through
-// unfiltered rather than paying for an extra "bd dep list" subprocess call
-// just to find out. listIncludesCompleteDependencies exists specifically so
-// this narrow override never has to fetch its own dependency data — a
-// ledger with no dependencies at all (a common case) can never become
-// witnessed, and forcing a live fetch in that case would defeat the whole
-// point of the witnessing mechanism (see bdstore_inline_deps.go's "adds
-// ZERO subprocesses" design note and TestCachingStoreBdPrimeAndReconcileSkipFullDepScan,
-// which pins the zero-dep-scan invariant this fallback used to violate).
-// This mirrors the "unsupported backend degrades to no evidence of
-// blocking" reasoning already used for DepListBatch callers elsewhere
-// (e.g. the Postgres backend's IssueRelations gap, ga-7i7ts), just applied
-// before spending the subprocess call instead of after.
+// This one is the cache's (vetoReadyProjectionWorkOutcomes), over rows the
+// cache holds, which carry no testimony of their own about their edges. Their
+// Dependencies field is used once this store has witnessed bd projecting
+// complete dependency data inline onto list/ready rows
+// (listIncludesCompleteDependencies), at zero extra subprocess cost. Otherwise
+// this check is skipped: candidates pass through unfiltered rather than paying
+// for an extra "bd dep list" subprocess call. That is safe because the same
+// witness is what the cache's readiness answers need (depsComplete), so
+// without it the cache declines every readiness read and takes the live Ready,
+// which judges every candidate. A ledger with no dependencies at all (a common
+// case) can never become witnessed, and forcing a live fetch in that case would
+// defeat the whole point of the witnessing mechanism (see bdstore_inline_deps.go's
+// "adds ZERO subprocesses" design note and TestCachingStoreBdPrimeAndReconcileSkipFullDepScan,
+// which pins the zero-dep-scan invariant this fallback used to violate). A
+// candidate whose blockers could not be read fails the whole filter: the
+// projection's cycle keeps its rows without the column (ga-2h0q6q).
 //
 // The blocker-status lookup itself (blockerStatuses) still costs a real
 // subprocess call, unlike the dependency edges above — but a targeted one:
@@ -4149,56 +4157,110 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for _, c := range candidates {
 		depsByID[c.ID] = c.Dependencies
 	}
-	// A ':'-holding target whose bd prefix is not its dependent's
-	// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
-	// such as "discovered-from:<id>" stored as a blocks target) is one bd
-	// files as external and never blocks on, so bd's verdict never judged it
-	// closed and the veto has nothing to extend. It is not looked up, and
-	// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
-	// would read as absent at best, and at worst fail the whole lookup, and
-	// with it every Ready, on each read. A same-prefix target is looked up
-	// whatever it holds: bd accepts an explicit id with a ':'. A target holding
-	// '/' or '@' (isBdIDOperand) gets the same treatment from blockerStatuses,
-	// which never hands it to bd show.
-	vetoes := func(dependentID string, d Dep) bool {
+	vetoedBy, unjudged := s.workOutcomeJudgement(depsByID)
+	if err := firstWorkOutcomeError(unjudged); err != nil {
+		return nil, err
+	}
+	if len(vetoedBy) == 0 {
+		return candidates, nil
+	}
+	result := make([]Bead, 0, len(candidates))
+	for _, c := range candidates {
+		if _, vetoed := vetoedBy[c.ID]; !vetoed {
+			result = append(result, c)
+		}
+	}
+	return result, nil
+}
+
+// firstWorkOutcomeError is the error of the lowest id in unjudged, or nil.
+func firstWorkOutcomeError(unjudged map[string]error) error {
+	ids := make([]string, 0, len(unjudged))
+	for id := range unjudged {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		return unjudged[id]
+	}
+	return nil
+}
+
+// workOutcomeJudgement is the gc.work_outcome=blocked veto itself, shared by
+// filterReadyByWorkOutcome and ReadyWorkOutcomeVerdicts. Given each
+// candidate's dependency edges, it maps every candidate the veto withholds to
+// the first blocker, in its edge order, that withholds it: a dependency of a
+// ready-blocking type (IsReadyBlockingDependencyType: blocks, waits-for and
+// conditional-blocks alike) whose target is closed with the readiness work
+// outcome blocked (ReadinessWorkOutcome). The judged edges' targets cost one
+// blocker lookup (blockerStatuses) for every candidate together, and
+// none when no candidate has a judged edge.
+//
+// A candidate is left unjudged, with why, when the lookup could not confirm a
+// blocker of one of its judged edges and no confirmed blocker withholds it; a
+// lookup that failed outright leaves every candidate with a judged edge
+// unjudged. A candidate with no judged edge is never unjudged.
+//
+// A ':'-holding target whose bd prefix is not its dependent's
+// (BlockingTargetIsExternalLiteral: an "external:" ref, or a typed literal
+// such as "discovered-from:<id>" stored as a blocks target) is one bd
+// files as external and never blocks on, so bd's verdict never judged it
+// closed and the veto has nothing to extend. It is not looked up, and
+// vetoes nothing, as an absent blocker vetoes nothing: sent to bd show it
+// would read as absent at best, and at worst fail the whole lookup, and
+// with it every Ready, on each read. A same-prefix target is looked up
+// whatever it holds: bd accepts an explicit id with a ':'. A target holding
+// '/' or '@' (isBdIDOperand) gets the same treatment from the lookup, which
+// never hands it to bd show.
+func (s *BdStore) workOutcomeJudgement(depsByID map[string][]Dep) (withheld map[string]string, unjudged map[string]error) {
+	judged := func(dependentID string, d Dep) bool {
 		return IsReadyBlockingDependencyType(d.Type) && !BlockingTargetIsExternalLiteral(dependentID, d.DependsOnID)
 	}
 	blockerIDSet := make(map[string]bool)
 	for id, deps := range depsByID {
 		for _, d := range deps {
-			if vetoes(id, d) {
+			if judged(id, d) {
 				blockerIDSet[d.DependsOnID] = true
 			}
 		}
 	}
+	withheld, unjudged = map[string]string{}, map[string]error{}
 	if len(blockerIDSet) == 0 {
-		return candidates, nil
+		return withheld, unjudged
 	}
 	blockerIDs := make([]string, 0, len(blockerIDSet))
 	for id := range blockerIDSet {
 		blockerIDs = append(blockerIDs, id)
 	}
-	statusByID, workOutcomeByID, err := s.blockerStatuses(blockerIDs)
+	slices.Sort(blockerIDs)
+	statusByID, workOutcomeByID, unread, err := s.blockerStatuses(blockerIDs)
 	if err != nil {
-		return nil, fmt.Errorf("checking blocking dependency outcomes: fetching blockers: %w", err)
+		err = fmt.Errorf("checking blocking dependency outcomes: fetching blockers: %w", err)
 	}
-	result := make([]Bead, 0, len(candidates))
-	for _, c := range candidates {
-		blocked := false
-		for _, d := range depsByID[c.ID] {
-			if !vetoes(c.ID, d) {
+	for id, deps := range depsByID {
+		var pending error
+		for _, d := range deps {
+			if !judged(id, d) {
 				continue
 			}
-			if statusByID[d.DependsOnID] == "closed" && workOutcomeByID[d.DependsOnID] == beadmeta.WorkOutcomeBlocked {
-				blocked = true
+			if err != nil {
+				pending = err
 				break
 			}
+			if statusByID[d.DependsOnID] == "closed" && workOutcomeByID[d.DependsOnID] == beadmeta.WorkOutcomeBlocked {
+				withheld[id] = d.DependsOnID
+				pending = nil
+				break
+			}
+			if failure := unread[d.DependsOnID]; failure != nil && pending == nil {
+				pending = fmt.Errorf("checking blocking dependency outcomes: blocker %s: %w", d.DependsOnID, failure)
+			}
 		}
-		if !blocked {
-			result = append(result, c)
+		if pending != nil {
+			unjudged[id] = pending
 		}
 	}
-	return result, nil
+	return withheld, unjudged
 }
 
 // blockerStatuses looks up status and gc.work_outcome for ids via a single
@@ -4221,14 +4283,23 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 // an ID it does not return is confirmed again with the explicit
 // "ephemeral=true AND id=…" clause getEphemeralByID uses. Both quote the ID,
 // so they also reach the dotted child IDs molecule steps carry ("ga-abc.1").
+// Two or more such IDs are confirmed together, by the same two queries with
+// their clauses OR'd (confirmBlockersTogether), so a lookup costs at most two
+// confirmation requests however many blockers bd show left out; a bd that
+// refuses the OR'd clause has each ID confirmed on its own as before.
 // Only a bead-level miss from both queries (isBdNoIssueMatch,
 // isBdBeadNotFound, or on the wisp leg isBdQueryUnsupported) or an empty
 // result counts as absent, and a blocker absent from both tiers is the
 // no-evidence-of-blocking degrade filterReadyByWorkOutcome documents. A lookup
-// that failed (bd or its database unreachable, a query bd does not support, an
-// undecodable reply, an ID no exact query can carry) proves nothing about the
-// blocker, and serving the dependent on it would fail the
-// gc.work_outcome=blocked veto open, so it fails the whole lookup instead.
+// that failed proves nothing about the blocker, and serving the dependent on
+// it would fail the gc.work_outcome=blocked veto open. So unread names each
+// blocker whose own lookup failed, with why: an ID no exact query can carry
+// (ErrWorkOutcomeUnjudgeable), a confirmation that failed for it (bd or its
+// database unreachable, a query bd does not support, an undecodable reply), or
+// a batched confirmation that failed for every blocker it named. err is a
+// lookup that failed outright, bd show itself, which leaves every blocker
+// unread. The veto then withholds exactly the candidates those failures leave
+// unjudged (workOutcomeJudgement).
 //
 // The ids follow "--", so one that begins with "-" reaches bd as an argument,
 // not as a flag. So unlike the other BdStore reads, this one does look up a
@@ -4238,9 +4309,10 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 // selector mixed with bd IDs, so one such edge would fail the whole lookup,
 // and with it every Ready, on each read. It is absent and vetoes nothing, the
 // treatment filterReadyByWorkOutcome gives a target bd files as external.
-func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map[string]string, err error) {
+func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map[string]string, unread map[string]error, err error) {
 	statusByID = make(map[string]string, len(ids))
 	workOutcomeByID = make(map[string]string, len(ids))
+	unread = make(map[string]error)
 	found := make(map[string]bool, len(ids))
 
 	// A blocker id bd 1.5 does not read as a bd ID is absent, never asked.
@@ -4252,7 +4324,7 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 	}
 	ids = operands
 	if len(ids) == 0 {
-		return statusByID, workOutcomeByID, nil
+		return statusByID, workOutcomeByID, unread, nil
 	}
 	args := withBdIDs([]string{"show", "--json"}, ids...)
 	out, showErr := s.runBDTransientRead(args...)
@@ -4260,7 +4332,7 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 	case showErr == nil:
 		issues, parseErr := parseIssuesTolerant(extractJSON(out))
 		if parseErr != nil {
-			return nil, nil, fmt.Errorf("bd show (blockers): %w", parseErr)
+			return nil, nil, nil, fmt.Errorf("bd show (blockers): %w", parseErr)
 		}
 		for _, issue := range issues {
 			b := issue.toBead()
@@ -4276,7 +4348,7 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 		// bd show resolved nothing, but the envelope alone does not prove the
 		// issues table lacks these IDs; each is confirmed below.
 	default:
-		return nil, nil, fmt.Errorf("bd show (blockers): %w", showErr)
+		return nil, nil, nil, fmt.Errorf("bd show (blockers): %w", showErr)
 	}
 
 	record := func(b Bead) {
@@ -4284,24 +4356,49 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 		found[b.ID] = true
 	}
+	var missing []string
 	for _, id := range ids {
 		if found[id] {
 			continue
 		}
 		if !isExactIDQueryable(id) {
-			return nil, nil, fmt.Errorf("blocker %q cannot be looked up: no exact bd query can carry its ID", id)
+			unread[id] = fmt.Errorf("blocker %q cannot be looked up: no exact bd query can carry its ID: %w", id, ErrWorkOutcomeUnjudgeable)
+			continue
 		}
+		missing = append(missing, id)
+	}
+	// Several blockers bd show left out are confirmed together, two requests
+	// however many there are (confirmBlockersTogether). One keeps its own
+	// exact queries below, as does a batch whose clause bd refuses.
+	if len(missing) > 1 {
+		confirmed, err := s.confirmBlockersTogether(missing)
+		if err == nil {
+			for _, b := range confirmed {
+				record(b)
+			}
+			return statusByID, workOutcomeByID, unread, nil
+		}
+		if !errors.Is(err, errBlockerQueryBatchRefused) {
+			for _, id := range missing {
+				unread[id] = err
+			}
+			return statusByID, workOutcomeByID, unread, nil
+		}
+	}
+	for _, id := range missing {
 		// isExactIDQueryable admits only printable ASCII without '"' or '\',
 		// which strconv.Quote leaves unescaped, so this is exactly id="<id>".
 		quoted := strconv.Quote(id)
 		b, ok, err := s.confirmBlocker(id, "id="+quoted, "bd query", false)
 		if err != nil {
-			return nil, nil, err
+			unread[id] = err
+			continue
 		}
 		if !ok {
 			b, ok, err = s.confirmBlocker(id, "ephemeral=true AND id="+quoted, "bd query (wisp tier)", true)
 			if err != nil {
-				return nil, nil, err
+				unread[id] = err
+				continue
 			}
 			b.Ephemeral = true
 		}
@@ -4309,7 +4406,7 @@ func (s *BdStore) blockerStatuses(ids []string) (statusByID, workOutcomeByID map
 			record(b)
 		}
 	}
-	return statusByID, workOutcomeByID, nil
+	return statusByID, workOutcomeByID, unread, nil
 }
 
 // confirmBlocker runs one exact-ID bd query leg of blockerStatuses for id

@@ -9,8 +9,8 @@ databases that the new `bd` may need to migrate. This page walks through an
 upgrade of a running city, using a city at `~/my-city` with one rig,
 `my-project`, at `~/my-project`.
 
-The Homebrew `gascity` formula depends on `beads`, so `brew upgrade gascity`
-upgrades both to the latest release.
+The Homebrew `gascity` formula depends on `beads` but names no version, so
+Homebrew does not keep the two in step for you. Upgrade `gc` first, then `bd`.
 
 ## Check what you are upgrading from
 
@@ -24,11 +24,15 @@ been running:
 
 | `bd` it ran | Beads schema step |
 |---|---|
-| 1.3.0 or newer | None. The current `bd` keeps the 1.3.0 schema. |
-| 1.2.2 or older | Run `migrate schema` once for the city and once for each rig (see [Migrate the Beads schema](#migrate-the-beads-schema)). |
+| 1.5.0 or newer, or a 1.5.0 release candidate | None. |
+| 1.3.0 to 1.4.x | `bd` 1.5 needs a one-time, one-way consented migration of each database: the city's and each rig's. Back up first. `gc start` and `gc doctor` print a `bd schema:` line with the command for each database. On a proxied-server scope, Gas City's default, stop the city first (`gc stop`); if the database has a Dolt remote, run `bd list` first and follow any stop it prints instead of forcing; then run `bd migrate schema --force`, and start the city. Coming from 1.3.x, `gc start` fails with `schema version mismatch` and names only the city's database: migrate every rig the same way before you start the city again. See the Beads [upgrade guide](https://github.com/gastownhall/beads/blob/main/docs/getting-started/upgrading.md#upgrading-to-15). |
+| 1.2.2 or older | Run `migrate schema` once for the city and once for each rig (see [Migrate the Beads schema](#migrate-the-beads-schema)). With `bd` 1.5, that one run covers every step up to its schema. |
 
-If you are not sure, run the migration step anyway. On a database that is
-already current it changes nothing and reports `Schema already at v66`.
+If you are not sure, carry on with the upgrade. When you start the city on the
+new `gc` and `bd`, `gc start` prints a `bd schema:` line for each database that
+still needs `bd migrate schema`, and the `bd-schema` check of `gc doctor`
+repeats it. Coming from `bd` 1.3.x or older, `gc start` fails until you migrate.
+A `gc` older than 1.6.0 has no `bd-schema` check.
 
 ## Stop the city and back it up
 
@@ -37,14 +41,16 @@ Note each rig's path, then stop the city:
 ```bash
 gc rig list                 # rigs and their paths; their .beads go in the backup too
 gc stop ~/my-city
-pgrep -fl "my-city/.gc/runtime/packs/dolt"   # prints nothing once Dolt is down
+ps -A -o pid=,args= | grep '[d]olt sql-server'   # wait until none names ~/my-city or a rig's path
 ```
 
-`gc stop` stops the agents and then the city's Dolt server. A copy of the Dolt
-data is only consistent once that server has exited, so wait for the `pgrep`
-check to come back empty. `gc stop` also unregisters the city from the
-supervisor, so name the city by its directory, not its name, until
-`gc start ~/my-city` registers it again.
+`gc stop` stops the agents and then the city's Dolt servers. A city born on bd's
+proxied server, a new city's default, runs one Dolt server per scope, from the
+city's and each rig's `.beads/dolt`; a city created by an older release runs one
+shared server. A copy of the Dolt data is only consistent once those servers
+have exited, so wait until that listing shows none for the city or its rigs.
+`gc stop` also unregisters the city from the supervisor, so name the city by its
+directory, not its name, until `gc start ~/my-city` registers it again.
 
 Back up the city directory and each rig's `.beads` directory:
 
@@ -55,7 +61,7 @@ tar -czf ~/my-project-beads-backup.tgz -C ~/my-project .beads   # repeat for eac
 
 | What | Why it matters |
 |---|---|
-| `~/my-city/.beads/dolt` | The Dolt data for the city **and every rig**. A city created by an older release runs one Dolt server whose data directory holds one database per scope. |
+| `~/my-city/.beads/dolt` | The city's Dolt data. On a city created by an older release, which runs one shared Dolt server, it holds every rig's database too. On a city born on bd's proxied server, each rig keeps its own in `<rig>/.beads/dolt`, which the rig's `.beads` backup covers. |
 | `~/my-city/.beads` | The city's Beads identity and connection settings. |
 | `~/my-city/.gc/site.toml` | Where each rig lives on this machine. |
 | `~/my-city/city.toml`, `pack.toml`, packs and lock files | Your city's configuration. |
@@ -72,8 +78,10 @@ previous `gc` and `bd`.
 
 ```bash
 brew update
-brew upgrade gascity        # also upgrades beads
+brew upgrade gascity
 gc version                  # the latest release
+brew unpin beads            # only if you pinned it
+brew upgrade beads
 bd version
 ```
 
@@ -82,6 +90,46 @@ With a direct download, install the latest `bd` from the
 as well as the new `gc`. Upgrade every `bd` that reaches these databases,
 including copies elsewhere on your `PATH` (`which -a bd`). An older `bd` cannot
 open a migrated database.
+
+Install `bd` 1.5.1 or newer, not 1.5.0. It fixes a race that can lock `bd` out
+of a workspace that it opens under more than one `HOME`. `gc` 1.6.0 still builds
+in beads 1.5.0, so see
+[Root password on proxied-server workspaces](https://github.com/gastownhall/beads/blob/main/docs/getting-started/upgrading.md#root-password-on-proxied-server-workspaces)
+for who is affected and the workaround.
+
+If your city uses the `gastown` or `gascity` pack, re-pin it before you start
+the city:
+
+```bash
+cd ~/my-city
+gc doctor --fix             # exits 1 the first time, after re-pinning the packs
+gc doctor --fix             # the pack checks now pass
+```
+
+Each `gc` release serves only the pack releases it pins. Until you re-pin,
+`gc start` fails with `pinned at superseded canonical`.
+
+Upgrade `gc` and `bd` before you migrate anything. Then start the city (see
+[Start the city and check it](#start-the-city-and-check-it)): `gc start` prints a
+`bd schema:` line naming the command for each database that still needs
+`bd migrate schema`. Run each one the way the table under
+[Check what you are upgrading from](#check-what-you-are-upgrading-from) says,
+then start the city again.
+
+Check for older copies of `gc` too. The orders the supervisor runs call the
+first `gc` on the supervisor's `PATH`, which need not be the binary the
+supervisor itself runs. When `gc start` installs the supervisor as a service,
+it puts `~/.local/bin` and `~/bin` at the front of that `PATH`, ahead of your
+shell's, so look in those two directories as well as at `which -a gc`. An
+older `gc` found first, such as a `~/.local/bin/gc` symlink left by an earlier
+install, runs this release's orders, and they fail with errors such as
+`unknown flag: --check-budget` or, on a city that splits its storage, a
+`gc bd` refusal. Point the symlink at the new `gc`, or remove it. The same goes
+for `bd`: an older `bd` found first there makes `gc start` fail with
+`bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)`. `gc start`,
+`gc restart` and `gc supervisor install` rewrite the service unit each time, so
+editing its `PATH` does not last: a stale `gc` or `bd` in `~/.local/bin` or
+`~/bin` keeps winning until you remove or upgrade it.
 
 <Note>
 A city on Beads Cloud can replace its token command with an API key in the
@@ -92,14 +140,16 @@ credentials file once it runs `gc` 1.6.0 or newer and every `bd` it runs is
 
 ## Migrate the Beads schema
 
-Skip this section if your city was already running `bd` 1.3.0 or newer.
+This section is for a city that ran `bd` 1.2.2 or older. A city that ran `bd`
+1.3.0 to 1.4.x skips it and follows its own row in the table under
+[Check what you are upgrading from](#check-what-you-are-upgrading-from).
 
-Beads 1.3 moves the database schema from v53 to v66. Migrating is one-way: a
+Beads 1.5 moves a v53 database straight to v75. Migrating is one-way: a
 `bd` built for the older schema refuses a migrated database. A city's
 databases live on the Dolt server Gas City manages, where any agent, order or
 `bd` on the machine may still run an older `bd`, so `bd` migrates one only when
-you ask by name. Until you do, `bd` refuses every write, and most reads fail
-too: `bd list`, `bd show` and `bd ready` stop with `table not found: leases`.
+you ask by name. Until you do, `bd` refuses the database, reads included, with
+`schema version mismatch: database is at v53, binary expects v75`.
 
 Gas City does not run this migration for you; see
 [Databases Gas City leaves to you](#databases-gas-city-leaves-to-you).
@@ -113,16 +163,23 @@ that splits its storage, `gc bd` refuses `migrate`: run the command the
 cd ~/my-city
 gc dolt restart                                # Dolt only; no agents yet
 gc dolt status                                 # Dolt server: running (managed, …)
-gc bd --city ~/my-city migrate schema          # the city's own database
-gc bd --rig my-project migrate schema          # repeat for each rig
+gc bd --city ~/my-city dolt commit             # the city's own database
+gc bd --city ~/my-city migrate schema
+gc bd --rig my-project dolt commit             # repeat both for each rig
+gc bd --rig my-project migrate schema
 ```
+
+`dolt commit` saves changes the older `bd` left uncommitted. Without it, the
+migration can stop with
+`pending schema migrations alter pre-existing dirty tables`. It also warns that
+migrations are pending, which is expected here.
 
 Use `gc dolt restart` here: `gc stop` removes the Dolt runtime state that
 `gc dolt start` needs, so `gc dolt start` fails on a stopped city.
 
-Each run prints a warning that it is applying the pending schema migrations
-to a shared server database and that older `bd` clients will refuse the
-database, then `✓ Schema already at v66`. The last line says "already" even on
+Each `migrate schema` prints a warning that it is applying the pending schema
+migrations to a shared server database and that older `bd` clients will refuse
+the database, then `✓ Schema already at v75`. The last line says "already" even on
 the run that migrates, because `bd` applies the migrations as it opens the
 database. Once every `bd` is upgraded, the warning needs no action.
 
@@ -133,10 +190,11 @@ remote's other clones must not migrate on their own. Run
 push the result with `gc bd --rig my-project dolt push` so the other clones
 can pull it.
 
-If you start the city before migrating, `gc start` fails with
-`city failed to start: … table not found: leases`, but it leaves Dolt running
-and the city registered. Run the two `migrate schema` commands; the supervisor
-retries and the city comes up on its own, with no second `gc start`.
+If you start the city before migrating, `gc start` fails with `bd`'s schema
+version mismatch, but it leaves Dolt running and the city registered. Run the
+`dolt commit` and `migrate schema` commands above, then `gc stop ~/my-city` and
+`gc start ~/my-city`. Without the `gc stop`, `gc start` repeats the old error:
+the supervisor waits an hour before it checks a schema failure again.
 </Note>
 
 ## Databases Gas City leaves to you
@@ -306,15 +364,36 @@ gc doctor
 ```
 
 `gc start` registers the city with the supervisor again. If the supervisor is
-still running the old binary, `gc start` restarts it on the new one. `gc doctor`
+still running the old binary from the same path, `gc start` restarts it on the
+new one. If the new `gc` is at a different path, `gc start` refuses with
+"refusing to hand the city to a supervisor running a different gc
+installation": run `gc supervisor install --force` with the new `gc`, then
+`gc start` again. The supervisor keeps running across `gc stop`, and on Linux
+its service usually runs the binary's resolved path, so a Homebrew upgrade, whose path
+names the version, needs this step. The supervisor serves every city
+registered on the machine, so this moves all of them to the new `gc`. If you
+upgraded without stopping the city, sessions that kept running keep the
+`GC_BIN` and `BD_BIN` they started with until they respawn. `gc doctor`
 reports anything left to repair; `gc doctor --fix` applies the fixes it can
 make safely, such as renaming an `[imports.gascity]` pack import to
 `[imports.gc]`. A `✗ beads-store` or `✗ rig:<name>:beads` failure that
-mentions `leases` means that scope still needs `migrate schema`.
+mentions a schema version mismatch means that scope still needs `migrate schema`.
 
-Then repair blocked flags. A Beads 1.3 schema migration can mark beads as
-blocked when they are not, which hides them from `bd ready` and stops Gas City
-dispatching them ([beads#7037](https://github.com/gastownhall/beads/issues/7037)).
+<Note>
+From `gc` 1.6.0, `gc dolt sync`, which the `dolt-remotes-patrol` order runs,
+also syncs the scopes whose Dolt store `bd` owns. Earlier releases skipped
+them, printing "nothing to do" and reporting success while their remotes went
+stale. A database whose remote had already diverged now fails the order with
+`diverged (N ahead / M behind) — manual reconcile`, on each run until it is
+reconciled. The divergence predates the upgrade; only the report is new.
+Decide which side to keep and reconcile it by hand: `gc dolt sync` never
+pushes a diverged database without `--force`.
+</Note>
+
+On `bd` 1.5, the migration also repairs blocked flags, so skip this step. If you
+stay on `bd` 1.4.x, repair them by hand. A Beads 1.3 schema migration can mark
+beads as blocked when they are not, which hides them from `bd ready` and stops
+Gas City dispatching them ([beads#7037](https://github.com/gastownhall/beads/issues/7037)).
 Any database that has migrated to Beads 1.3, whether during this upgrade or
 when it first ran `bd` 1.3.0, can carry the bad flags. The repair recomputes
 them from the dependency graph and is safe to run on any database:
@@ -337,8 +416,10 @@ its work ledger and runs as it did.
 
 To move an existing city's infrastructure beads onto their own store, follow
 [Move a City's Infrastructure Classes onto Their Own Store](/runbooks/split-storage-classes):
-author the section, rehearse with `gc storage preflight`, stop the city, run
-`gc storage migrate --from-work --fleet-stopped`, then start it again.
+finish any schema migration above, rehearse with `gc storage split --dry-run`,
+stop the city, run `gc storage split --fleet-stopped`, then start it again. For
+what the split changes, see
+[Understanding Sessions and Split Storage](/guides/understanding-sessions).
 
 ## Optional: hand the city's Dolt process to Beads
 

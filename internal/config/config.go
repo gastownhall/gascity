@@ -1923,8 +1923,11 @@ type SessionConfig struct {
 	// a desired, alive, claim-less session on a healthy provider whose last
 	// provider-reported activity is older than this duration is restarted fresh.
 	// Such a session has likely parked (e.g. its turn ended on a provider auth
-	// error) and will not self-recover. Set this above the longest legitimate
-	// alive-idle period for the city; values below 5m are clamped to 5m.
+	// error) and will not self-recover. A stalled session parked on a blocking
+	// dialog its runtime recognizes, such as the provider session-limit
+	// chooser, has the dialog dismissed instead, up to three times per stall.
+	// Set this above the longest legitimate alive-idle period for the city;
+	// values below 5m are clamped to 5m.
 	// Duration string (e.g. "30m"). Unset/zero disables it. Legacy only:
 	// deprecated and ignored under the v2 reconciler, whose work ladder
 	// replaces it.
@@ -4241,8 +4244,15 @@ type Agent struct {
 	// are manually installed (e.g., merged into the project's own hook config)
 	// and auto-installation via install_agent_hooks is not desired. When true,
 	// the agent is treated as hook-enabled for startup behavior: no prime
-	// instruction in beacon and no delayed nudge. Interacts with
-	// install_agent_hooks — set this instead when hooks are pre-installed.
+	// instruction in the beacon, and on providers whose hook supplies the role
+	// prompt to every generation, a resume delivers at most the beacon and
+	// configured nudge. Interacts with install_agent_hooks — set this instead
+	// when hooks are pre-installed. Agents on builtin opencode or mimocode
+	// (or a provider wrapped over them) are hook-enabled by default because
+	// gc stages their overlay plugin for every launch; set this to false for
+	// such a provider whose overridden command does not load the staged
+	// plugin directory, otherwise a session without the plugin would resume
+	// unprimed.
 	HooksInstalled *bool `toml:"hooks_installed,omitempty"`
 	// SessionSetup is a list of shell commands run after session creation.
 	// Each command is a template string supporting placeholders:

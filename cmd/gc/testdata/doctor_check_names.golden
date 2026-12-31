@@ -90,6 +90,7 @@ route-recovery-quarantine
 cross-store-gates
 storage-rigs
 storage-split
+work-store-full-scan
 dangling-blocking-edges
 hold-label-routed-to
 pool-idle-routed-work

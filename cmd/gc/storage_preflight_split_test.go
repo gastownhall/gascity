@@ -1103,11 +1103,11 @@ func TestSplitBdVouchStatus(t *testing.T) {
 		want           string
 	}{
 		{inv, set, true, "matched pinned bd " + bdInventoryLabel(inv)},
-		{"", set, false, "matches no pinned inventory"},
+		{"", set, false, "matches no bd build gc pins"},
 		// N11: a verdict judged against another inventory set says nothing.
 		{inv, "another-set", false, "not checked"},
 	} {
-		v := newBdRefusedVerdict(sum, []string{"a diff"})
+		v := newBdRefusedVerdict(sum, nil, []string{"a diff"})
 		if tc.inventory != "" {
 			v = newBdExactVerdict(sum, bdflags.InventoryByName(tc.inventory))
 		}

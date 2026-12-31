@@ -60,6 +60,9 @@ type FlagEntry struct {
 	Shorthand string
 	// Head is what pflag renders before the padding, leading spaces
 	// trimmed: "-s, --sort string", "--limit n[=5]", "--deps string[=\"scheduling\"]".
+	// A backticked value name that ends in blanks loses them here (the
+	// head ends at the gap before the text); both sides of a comparison
+	// lose them alike, so this is cosmetic.
 	Head string
 	// Usage is the usage prose, continuation lines joined by "\n", with the
 	// default and deprecation suffixes removed.
@@ -186,9 +189,14 @@ func ParseFlagEntries(block string) ([]FlagEntry, error) {
 			// pflag's text starts at col. Text that starts with a blank there
 			// means the head was cut short (a value name or NoOptDefVal with a
 			// run of spaces) and the rest of the head would slide into the
-			// ignored usage, unless it is an empty usage's suffix.
+			// ignored usage, unless it is an empty usage's suffix. The column
+			// itself comes from the longest head, so a cut-short head can
+			// also move it; the check relies on one entry whose head cannot
+			// be cut short and whose text is non-blank (cobra's -h/--help,
+			// in every block that has it) to pin the column, and the error
+			// names the column, not the entry that happens to show it.
 			if strings.HasPrefix(t0, " ") && !strings.HasPrefix(t0, defaultMarker) && !strings.HasPrefix(t0, deprecatedMarker) {
-				return nil, fmt.Errorf("flag --%s: text at the block's column %d starts with a blank, so the head is ambiguous: %q", e.Long, col, p.first)
+				return nil, fmt.Errorf("flag block: the block's text column is ambiguous (a head was likely cut short); column %d, at --%s: %q", col, e.Long, p.first)
 			}
 			text = append(text, t0)
 		} else {
@@ -230,14 +238,8 @@ func ParseFlagEntries(block string) ([]FlagEntry, error) {
 // marker lands in Usage, which comparisons ignore. pflag gives no way to
 // tell; a %q string default is split exactly.
 func splitFlagText(t string) (usage, defaultSuffix, deprecated string, err error) {
-	if strings.HasSuffix(t, ")") {
-		if i := strings.LastIndex(t, deprecatedMarker); i >= 0 {
-			deprecated = t[i+len(deprecatedMarker) : len(t)-1]
-			t = t[:i]
-			if strings.Contains(t, deprecatedMarker) || strings.Contains(deprecated, defaultMarker) {
-				return "", "", "", fmt.Errorf("ambiguous deprecation suffix in %q", t+deprecatedMarker+deprecated+")")
-			}
-		}
+	if t, deprecated, err = splitDeprecation(t); err != nil {
+		return "", "", "", err
 	}
 	if !strings.HasSuffix(t, ")") {
 		return t, "", deprecated, nil
@@ -264,6 +266,24 @@ func splitFlagText(t string) (usage, defaultSuffix, deprecated string, err error
 		return t[:at], t[at:], deprecated, nil
 	}
 	return t, "", deprecated, nil
+}
+
+// splitDeprecation splits an entry's text into what precedes its
+// deprecation suffix and the deprecation message (splitFlagText's rule,
+// which every reader of an entry's text must share): the text after the last
+// " (DEPRECATED: " marker of a text ending in ")". A second marker, or a
+// default marker inside the message, is ambiguous and an error.
+func splitDeprecation(t string) (rest, deprecated string, err error) {
+	if strings.HasSuffix(t, ")") {
+		if i := strings.LastIndex(t, deprecatedMarker); i >= 0 {
+			deprecated = t[i+len(deprecatedMarker) : len(t)-1]
+			t = t[:i]
+			if strings.Contains(t, deprecatedMarker) || strings.Contains(deprecated, defaultMarker) {
+				return "", "", fmt.Errorf("ambiguous deprecation suffix in %q", t+deprecatedMarker+deprecated+")")
+			}
+		}
+	}
+	return t, deprecated, nil
 }
 
 // FlagEntries returns the entries of the inventory's projection of path:

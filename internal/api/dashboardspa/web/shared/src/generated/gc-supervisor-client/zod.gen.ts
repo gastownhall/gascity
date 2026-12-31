@@ -853,6 +853,7 @@ export const zExternalAttachment = z.object({
 export const zExternalInboundMessage = z.object({
     actor: zExternalActor,
     attachments: z.array(zExternalAttachment).nullish(),
+    attribution: z.record(z.string(), z.string()).optional(),
     conversation: zConversationRef,
     dedup_key: z.string().optional(),
     explicit_target: z.string().optional(),
@@ -3969,7 +3970,8 @@ export const zConversationTranscriptRecord = z.object({
     SchemaVersion: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     Sequence: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     SourceSessionID: z.string(),
-    Text: z.string()
+    Text: z.string(),
+    attribution: z.record(z.string(), z.string()).optional()
 });
 
 export const zInboundResult = z.object({
@@ -5962,6 +5964,24 @@ export const zTypedEventStreamEnvelopeSessionDemandClaimDivergence = z.object({
 });
 
 /**
+ * TypedEventStreamEnvelope session.dialog_dismissed
+ */
+export const zTypedEventStreamEnvelopeSessionDialogDismissed = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zSessionLifecyclePayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('session.dialog_dismissed'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export const zTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = z.object({
@@ -6920,6 +6940,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeSessionCrashed.extend({ type: z.literal('session.crashed') }),
     zTypedEventStreamEnvelopeSessionCreated.extend({ type: z.literal('session.created') }),
     zTypedEventStreamEnvelopeSessionDemandClaimDivergence.extend({ type: z.literal('session.demand_claim_divergence') }),
+    zTypedEventStreamEnvelopeSessionDialogDismissed.extend({ type: z.literal('session.dialog_dismissed') }),
     zTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.extend({ type: z.literal('session.drain_acked_with_assigned_work') }),
     zTypedEventStreamEnvelopeSessionDrainFenceUnavailable.extend({ type: z.literal('session.drain_fence_unavailable') }),
     zTypedEventStreamEnvelopeSessionDrainStopEscalated.extend({ type: z.literal('session.drain_stop_escalated') }),
@@ -8706,6 +8727,25 @@ export const zTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = z.obj
 });
 
 /**
+ * TypedTaggedEventStreamEnvelope session.dialog_dismissed
+ */
+export const zTypedTaggedEventStreamEnvelopeSessionDialogDismissed = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zSessionLifecyclePayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('session.dialog_dismissed'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedTaggedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export const zTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = z.object({
@@ -9712,6 +9752,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeSessionCrashed.extend({ type: z.literal('session.crashed') }),
     zTypedTaggedEventStreamEnvelopeSessionCreated.extend({ type: z.literal('session.created') }),
     zTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence.extend({ type: z.literal('session.demand_claim_divergence') }),
+    zTypedTaggedEventStreamEnvelopeSessionDialogDismissed.extend({ type: z.literal('session.dialog_dismissed') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.extend({ type: z.literal('session.drain_acked_with_assigned_work') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainFenceUnavailable.extend({ type: z.literal('session.drain_fence_unavailable') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainStopEscalated.extend({ type: z.literal('session.drain_stop_escalated') }),
@@ -10650,6 +10691,7 @@ export const zGetV0CityByCityNameExtmsgTranscriptQuery = z.object({
     provider: z.string().optional(),
     account_id: z.string().optional(),
     conversation_id: z.string().optional(),
+    provider_message_id: z.string().optional(),
     parent_conversation_id: z.string().optional(),
     kind: z.string().optional(),
     after_sequence: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),

@@ -42,10 +42,17 @@ func inProcessBd(inv *bdflags.Inventory, mutate bdMirrorMutation, post func(path
 				calls.Add(1)
 			}
 			_, out, err := inProcessBdExec(inv, mutate, append(append([]string(nil), path...), "--help"))
+			if err != nil {
+				// bd prints cobra's error and exits 1: a completed run.
+				out += fmt.Sprintf("Error: %v\n", err)
+			}
 			if post != nil {
 				out = post(path, out)
 			}
-			return out, err
+			if err != nil {
+				return out, bdHelpExitError{code: 1}
+			}
+			return out, nil
 		}
 	}
 }
@@ -153,21 +160,21 @@ func identityFailuresText(r bdflags.IdentityResult) string {
 	return strings.Join(out, "\n")
 }
 
-// rc2 is the pinned rc.2 inventory gc 1.6 links (bd-1.5.0.json).
-func rc2(t *testing.T) *bdflags.Inventory {
+// pinned151 is the pinned 1.5.1 inventory gc 1.6 links (bd-1.5.1.json).
+func pinned151(t *testing.T) *bdflags.Inventory {
 	t.Helper()
-	inv := bdflags.InventoryByName("bd-1.5.0")
-	if inv == nil || inv.Version != "1.5.0-rc.2" {
-		t.Fatalf("bd-1.5.0 inventory = %+v; want the 1.5.0-rc.2 dump", inv)
+	inv := bdflags.InventoryByName("bd-1.5.1")
+	if inv == nil || inv.Version != "1.5.1" {
+		t.Fatalf("bd-1.5.1 inventory = %+v; want the 1.5.1 dump", inv)
 	}
 	return inv
 }
 
-// TestBdTrustAliasProbeSetIsPinned pins rc.2's alias probes: every pinned
+// TestBdTrustAliasProbeSetIsPinned pins 1.5.1's alias probes: every pinned
 // alias of every command on a route to an allowlisted path, spelled under its
 // canonical parent. The walk runs exactly these beyond the tree itself.
 func TestBdTrustAliasProbeSetIsPinned(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	_, probes := bdSplitIdentitySets(inv, inv.HelpTree())
 	var got []string
 	for _, p := range probes {
@@ -184,11 +191,11 @@ func TestBdTrustAliasProbeSetIsPinned(t *testing.T) {
 		"view -> show",
 	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("rc.2 identity probes = %q, want %q", got, want)
+		t.Fatalf("1.5.1 identity probes = %q, want %q", got, want)
 	}
 	required, parents := inv.RouteSets(bdSplitAllowlistPaths())
 	if len(required) != 103 || !slices.Equal(parents, []string{"comments", "graph", "human", "mol wisp", "state"}) {
-		t.Fatalf("rc.2 R has %d paths (want 103), F = %v", len(required), parents)
+		t.Fatalf("1.5.1 R has %d paths (want 103), F = %v", len(required), parents)
 	}
 	identity := inv.IdentitySet(required, parents)
 	for _, p := range []string{"graph check", "human dismiss", "human list", "human respond", "human stats", "mol wisp list"} {
@@ -221,7 +228,7 @@ func TestBdTrustExactFixturesPassIdentity(t *testing.T) {
 // Visible, it changes the root's listing; hidden, it still answers as
 // "bd aa". Either way the binary is refused, and identity names the capture.
 func TestBdTrustRootAliasCaptureFailsIdentity(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	for _, hidden := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hidden=%v", hidden), func(t *testing.T) {
 			capture := func(root *cobra.Command, cmds map[string]*cobra.Command) {
@@ -241,16 +248,16 @@ func TestBdTrustRootAliasCaptureFailsIdentity(t *testing.T) {
 
 // TestBdTrustHiddenAliasCaptureHardensTheExactRule: a hidden root command
 // with alias done, registered first, leaves every walked help byte-identical
-// (the tree matches rc.2 exactly), but `bd done` now runs it. Only the alias
+// (the tree matches 1.5.1 exactly), but `bd done` now runs it. Only the alias
 // probe sees that, and today's exact rule now refuses the binary.
 func TestBdTrustHiddenAliasCaptureHardensTheExactRule(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, func(root *cobra.Command, cmds map[string]*cobra.Command) {
 		registerFirst(root, cloneFlagsOf(cmds["close"], "aa", true, "done"))
 	}, nil)
 	w, err := walkBdHelpTree(f.city, f.bin)
 	if err != nil || w.inv != inv {
-		t.Fatalf("walk matched %v (%v); the visible tree should still match rc.2 exactly", w.inv, err)
+		t.Fatalf("walk matched %v (%v); the visible tree should still match 1.5.1 exactly", w.inv, err)
 	}
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil || v.Inventory != "" || v.Match != "" {
@@ -260,18 +267,22 @@ func TestBdTrustHiddenAliasCaptureHardensTheExactRule(t *testing.T) {
 		t.Fatalf("diffs = %q, want %q", v.Diffs, want)
 	}
 	// The refusal has the shape of every refusal: the matched build as the
-	// closest, the reported version, the count, and a message naming
-	// versions, never inventory ids.
-	if v.Closest != inv.Name || v.Version != "1.5.3" || v.DiffCount != len(v.Diffs) || v.Policy != bdTrustPolicy(nil) {
+	// closest, the reported version, the count, the policy of the build it
+	// was judged against, and a message naming versions, never inventory
+	// ids.
+	if v.Closest != inv.Name || v.Version != "1.5.3" || v.DiffCount != len(v.Diffs) || v.Judged != inv.Name || v.Policy != bdTrustPolicy(inv) {
 		t.Fatalf("refusal = %+v", v)
 	}
 	msg := newBdUninventoriedError(f.bin, v).Error()
-	for _, want := range []string{"bd 1.5.3 at " + f.bin, "differences from bd 1.5.0-rc.2: identity: \"done\""} {
+	if !v.TreeMatched {
+		t.Fatalf("refusal = %+v; the tree matched", v)
+	}
+	for _, want := range []string{"bd 1.5.3 at " + f.bin, "has the commands of the pinned bd 1.5.1 build, but gc cannot admit it: identity: \"done\""} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal %q lacks %q", msg, want)
 		}
 	}
-	if strings.Contains(msg, "bd-1.5.0") {
+	if strings.Contains(msg, "bd-1.5.1") {
 		t.Errorf("refusal %q names an inventory id", msg)
 	}
 }
@@ -279,25 +290,40 @@ func TestBdTrustHiddenAliasCaptureHardensTheExactRule(t *testing.T) {
 // TestBdTrustRefusalsAreCachedUnderThePolicy: every refusal carries the
 // policy, so a refused binary is answered from the cache on the next call
 // instead of being walked again (seconds on a real bd) — for an identity
-// failure, a tree that matches nothing, and a build-info failure.
+// failure, a tree the pinned-subset rule refuses, a tree no rule applies
+// to (a series gc pins no build of), and a build-info failure. A refusal
+// judged against a pinned build carries that build's policy, any other
+// the policy of no build.
 func TestBdTrustRefusalsAreCachedUnderThePolicy(t *testing.T) {
-	inv := rc2(t)
-	for name, mutate := range map[string]bdMirrorMutation{
-		"identity": func(root *cobra.Command, cmds map[string]*cobra.Command) {
+	inv := pinned151(t)
+	for _, tc := range []struct {
+		name    string
+		mutate  bdMirrorMutation
+		version string
+		judged  *bdflags.Inventory
+	}{
+		{"identity", func(root *cobra.Command, cmds map[string]*cobra.Command) {
 			registerFirst(root, cloneFlagsOf(cmds["close"], "aa", true, "done"))
-		},
-		"tree": func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+		}, "1.5.3", inv},
+		{"subset", func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			cmds["close"].Flags().Lookup("reason").DefValue = "done"
+		}, "1.5.3", inv},
+		{"tree", func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 			cmds["close"].Flags().Lookup("reason").Usage = "changed"
-		},
-		"build info": nil,
+		}, "1.6.0", nil},
+		{"build info", nil, "1.5.3", inv},
+		{"build info of a subset candidate", func(_ *cobra.Command, cmds map[string]*cobra.Command) {
+			cmds["close"].Flags().Lookup("reason").Usage = "changed"
+		}, "1.5.3", inv},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newBdIdentityFixture(t, inv, mutate, nil)
-			if name == "build info" {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBdIdentityFixture(t, inv, tc.mutate, nil)
+			stubBdVerdictVersion(t, tc.version)
+			if strings.HasPrefix(tc.name, "build info") {
 				bdBuildInfoCheck = func(string, *bdflags.Inventory) error { return errors.New("built with pflag v9") }
 			}
 			v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
-			if err != nil || v.Inventory != "" || v.Source != "walk" || v.Policy != bdTrustPolicy(nil) || len(v.Diffs) == 0 {
+			if err != nil || v.Inventory != "" || v.Match != "" || v.Source != "walk" || v.Policy != bdTrustPolicy(tc.judged) || !v.currentPolicy() || len(v.Diffs) == 0 {
 				t.Fatalf("first verdict = %+v, %v; want a refusal under the policy", v, err)
 			}
 			walks := f.calls.Load()
@@ -314,7 +340,7 @@ func TestBdTrustRefusalsAreCachedUnderThePolicy(t *testing.T) {
 // switched to DisableFlagParsing runs its code on --help and prints
 // no Usage section: identity fails, and the binary is refused.
 func TestBdTrustDisableFlagParsingFailsIdentity(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	for _, path := range []string{"close", "graph check"} {
 		t.Run(path, func(t *testing.T) {
 			dfp := func(_ *cobra.Command, cmds map[string]*cobra.Command) {
@@ -337,7 +363,7 @@ func TestBdTrustDisableFlagParsingFailsIdentity(t *testing.T) {
 // Usage section (the flag blocks and listing otherwise intact, so the tree
 // matches exactly) is refused: gc cannot tell which command answered.
 func TestBdTrustMissingUsageFailsIdentity(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	usage := regexp.MustCompile(`(?s)Usage:\n.*?\n\n`)
 	f := newBdIdentityFixture(t, inv, nil, func(path []string, out string) string {
 		if strings.Join(path, " ") == "list" {
@@ -359,7 +385,7 @@ func TestBdTrustMissingUsageFailsIdentity(t *testing.T) {
 // does not rescue a command that answers as another: every Usage block must
 // name the path.
 func TestBdTrustUsageBlockInLongTextFailsIdentity(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	res := fullFakeWalk(t, inv, func(root *cobra.Command, cmds map[string]*cobra.Command) {
 		aa := cloneFlagsOf(cmds["show"], "aa", true, "show")
 		aa.Long = "Shows an issue.\n\nUsage:\n  bd show [id...] [flags]\n\nMore prose."
@@ -374,7 +400,7 @@ func TestBdTrustUsageBlockInLongTextFailsIdentity(t *testing.T) {
 // `gc bd` would no longer run bd's root) leaves every flag block and listing
 // equal, so the tree matches exactly; I2 refuses it.
 func TestBdTrustRootRunnableStateIsI2(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, func(root *cobra.Command, _ map[string]*cobra.Command) { root.Run = nil }, nil)
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil || v.Inventory != "" || v.Identity == nil || v.Identity.RootUsageOK {
@@ -388,7 +414,7 @@ func TestBdTrustRootRunnableStateIsI2(t *testing.T) {
 // TestBdTrustDuplicateNamesFailIdentity: a second visible "show"
 // registered first is the one bd runs; the root's listing names it twice.
 func TestBdTrustDuplicateNamesFailIdentity(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	res := fullFakeWalk(t, inv, func(root *cobra.Command, cmds map[string]*cobra.Command) {
 		registerFirst(root, cloneFlagsOf(cmds["show"], "show", false))
 	})
@@ -401,7 +427,7 @@ func TestBdTrustDuplicateNamesFailIdentity(t *testing.T) {
 // keeps the rest of its block in the parse, equal to pflag's own rendering of
 // it, and the Global Flags after it stay their own block.
 func TestBdTrustBlankLineInFlagUsageParses(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	var mutated *cobra.Command
 	run := inProcessBd(inv, func(_ *cobra.Command, cmds map[string]*cobra.Command) {
 		cmds["close"].Flags().Lookup("reason").Usage = "Reason for closing\n\nsecond paragraph"
@@ -432,7 +458,7 @@ func TestBdTrustBlankLineInFlagUsageParses(t *testing.T) {
 // allowlist (R and F change) or by an older gc (no policy recorded) is
 // re-judged by a walk.
 func TestBdTrustPolicyHashInvalidates(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, nil, nil)
 	if v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{}); err != nil || v.Source != "walk" || v.Inventory != inv.Name {
 		t.Fatalf("first verdict = %+v, %v", v, err)
@@ -502,7 +528,7 @@ func TestBdTrustPolicyHashInvalidates(t *testing.T) {
 // path and digest; a copy of the bytes elsewhere is walked, never admitted
 // on it.
 func TestBdTrustOverrideVerdictIsNeverReusedAcrossPaths(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, nil, nil)
 	id, _ := statBdBinary(f.bin)
 	sum, _ := fileSHA256(f.bin)
@@ -531,7 +557,7 @@ func TestBdTrustOverrideVerdictIsNeverReusedAcrossPaths(t *testing.T) {
 
 // TestBdVouchHoldsExactMatchesOnly: only an exact verdict becomes a vouch.
 func TestBdVouchHoldsExactMatchesOnly(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	sum := strings.Repeat("a", 64)
 	if _, err := bdVouchFromVerdict("/bin/bd", newBdExactVerdict(sum, inv)); err != nil {
 		t.Fatalf("an exact verdict: %v", err)
@@ -541,7 +567,7 @@ func TestBdVouchHoldsExactMatchesOnly(t *testing.T) {
 	for name, v := range map[string]bdTrustVerdict{
 		"subset":    newBdNonExactVerdict(sum, bdMatchSubset, inv),
 		"override":  newBdNonExactVerdict(sum, bdMatchOverride, inv),
-		"refused":   newBdRefusedVerdict(sum, []string{"x"}),
+		"refused":   newBdRefusedVerdict(sum, nil, []string{"x"}),
 		"malformed": malformed,
 	} {
 		if vouch, err := bdVouchFromVerdict("/bin/bd", v); err == nil {
@@ -670,7 +696,7 @@ func legacyResolve(t *testing.T, city string, id bdBinaryID, sum string) (admitt
 // file, or reused under another path — is read by the frozen legacy logic as
 // "not admitted". The positive controls prove the snapshot can admit.
 func TestBdTrustNewRecordsRefusedByLegacyGc(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bd")
 	if err := os.WriteFile(bin, []byte("a bd binary\n"), 0o755); err != nil {
@@ -725,12 +751,12 @@ func TestBdTrustNewRecordsRefusedByLegacyGc(t *testing.T) {
 			saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{entry(id, newBdNonExactVerdict(sum, bdMatchOverride, inv))}})
 		}},
 		{name: "format-2 refusal with closest", lookup: id, write: func(city string) {
-			v := newBdRefusedVerdict(sum, []string{"identity: x"})
+			v := newBdRefusedVerdict(sum, nil, []string{"identity: x"})
 			v.DiffCount, v.Closest, v.Version = 1, inv.Name, "1.5.3"
 			saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: v}}})
 		}},
 		{name: "format-2 refusal with closest under another path", lookup: otherPath, write: func(city string) {
-			v := newBdRefusedVerdict(sum, []string{"identity: x"})
+			v := newBdRefusedVerdict(sum, nil, []string{"identity: x"})
 			v.DiffCount, v.Closest, v.Version = 1, inv.Name, "1.5.3"
 			saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{{bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: v}}})
 		}},
@@ -795,6 +821,9 @@ func TestBdTrustNewRecordsRefusedByLegacyGc(t *testing.T) {
 	if _, ok := findBdVouch(city, id.Path, sum, set); ok {
 		t.Fatal("this gc read an override file as a vouch")
 	}
+	// A real override, written by gc storage vouch-bd --override, with the
+	// override verdict its admission cached.
+	t.Run("a real override record and verdict", assertRealOverrideRefusedByLegacyGc)
 }
 
 // TestBdTrustNeverCachesAKilledProbe: an identity probe that
@@ -802,7 +831,7 @@ func TestBdTrustNewRecordsRefusedByLegacyGc(t *testing.T) {
 // walk error, remembered for bdWalkErrorTTL like any other, never a cached
 // refusal; the next healthy walk admits the binary.
 func TestBdTrustNeverCachesAKilledProbe(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, nil, nil)
 	healthy := bdWalkRunnerFor
 	var kill atomic.Bool
@@ -837,24 +866,24 @@ func TestBdTrustNeverCachesAKilledProbe(t *testing.T) {
 }
 
 // TestBdTrustPolicyHashCoversEveryInput: each input of the policy
-// hash — the rule version, R, F, J and the parser set — changes it, and so
-// does moving an element from one input to another.
+// hash — the rule version, R, F, J, the tripwire's words, the supported
+// pins and the parser set — changes it, and so does moving an element from one input to another.
 func TestBdTrustPolicyHashCoversEveryInput(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	required, parents := inv.RouteSets(bdSplitAllowlistPaths())
-	base := []any{bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.VettedParserSet()}
+	base := []any{bdTrustRuleVersion, required, parents, bdSplitJudgeReads(), bdflags.TripwirePolicy(), bdSupportedPinNames(), bdflags.VettedParserSet()}
 	hash := func(in []any) string {
-		return bdTrustPolicyHash(in[0].(string), in[1].([]string), in[2].([]string), in[3].([]string), in[4].([]string))
+		return bdTrustPolicyHash(in[0].(string), in[1].([]string), in[2].([]string), in[3].([]string), in[4].([]string), in[5].([]string), in[6].([]string))
 	}
 	want := hash(base)
 	if got := bdTrustPolicy(inv); got != want {
 		t.Fatalf("bdTrustPolicy = %s, its pure hash %s", got, want)
 	}
-	if got := bdTrustPolicy(nil); got != bdTrustPolicyHash(bdTrustRuleVersion, nil, nil, bdSplitJudgeReads(), bdflags.VettedParserSet()) {
+	if got := bdTrustPolicy(nil); got != bdTrustPolicyHash(bdTrustRuleVersion, nil, nil, bdSplitJudgeReads(), bdflags.TripwirePolicy(), bdSupportedPinNames(), bdflags.VettedParserSet()) {
 		t.Fatalf("a refusal's policy = %s", got)
 	}
 	extra := func(s []string) []string { return append(slices.Clone(s), "x") }
-	for i, name := range []string{"rule version", "R", "F", "J", "parsers"} {
+	for i, name := range []string{"rule version", "R", "F", "J", "tripwire words", "supported pins", "parsers"} {
 		in := slices.Clone(base)
 		if i == 0 {
 			in[0] = bdTrustRuleVersion + "+1"
@@ -878,11 +907,11 @@ func TestBdTrustPolicyHashCoversEveryInput(t *testing.T) {
 
 // TestBdTrustHiddenChildOfForwardingParentFailsIdentity: a pinned
 // HIDDEN child of a forwarding parent (graph check, made hidden in a
-// synthetic rc.2) is never listed, so the walk does not read it; the live
+// synthetic 1.5.1) is never listed, so the walk does not read it; the live
 // build switched it to DisableFlagParsing with a new alias. Its self-probe
 // must fail identity. This kills an identity set of visible children only.
 func TestBdTrustHiddenChildOfForwardingParentFailsIdentity(t *testing.T) {
-	data, err := json.Marshal(rc2(t))
+	data, err := json.Marshal(pinned151(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -898,7 +927,7 @@ func TestBdTrustHiddenChildOfForwardingParentFailsIdentity(t *testing.T) {
 		}
 	}
 	if !hid {
-		t.Fatal("rc.2 has no graph check")
+		t.Fatal("1.5.1 has no graph check")
 	}
 	data, _ = json.Marshal(raw)
 	syn, err := bdflags.ParseInventory("bd-syn", data)
@@ -934,11 +963,11 @@ func TestBdTrustHiddenChildOfForwardingParentFailsIdentity(t *testing.T) {
 
 // TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine: a hidden
 // root command registered first, with alias done and a newline in its Use
-// that makes its usage section also print "bd close [flags]", passes the
-// usage check and leaves the visible tree exact. Its Aliases line still
-// starts with its own name, so identity refuses it.
+// that makes its usage section also print "bd close [flags]", leaves the
+// visible tree exact. The help reader records the unindented line, and its
+// Aliases line still starts with its own name, so identity refuses it.
 func TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	namesClose := func(root *cobra.Command, cmds map[string]*cobra.Command) {
 		aa := cloneFlagsOf(cmds["close"], "aa", true, "done")
 		aa.Use = "aa\nbd close"
@@ -949,16 +978,19 @@ func TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view := bdflags.ParseHelp(out, false); !view.AnswersAs("close") {
-		t.Fatalf("the fixture's usage section does not name bd close, so it tests nothing: %q", view.Usage)
+	// The newline prints "bd close [flags]" unindented: the help reader
+	// records it as a line outside cobra's sections, and the Aliases line
+	// still starts with the command's own name. Both refuse it.
+	if view := bdflags.ParseHelp(out, false); len(view.Problems) == 0 || view.Name != "aa" {
+		t.Fatalf("the fixture reaches neither check, so it tests nothing: %+v", view)
 	}
 	f := newBdIdentityFixture(t, inv, namesClose, nil)
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil || v.Inventory != "" {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 	}
-	if want := `identity: "done" answers as "aa" by its Aliases line, not "bd close"`; !slices.Contains(v.Diffs, want) {
-		t.Fatalf("diffs = %q, want %q", v.Diffs, want)
+	if !slices.ContainsFunc(v.Diffs, func(d string) bool { return strings.HasPrefix(d, `identity: "done" `) }) {
+		t.Fatalf("diffs = %q, want an identity failure for done", v.Diffs)
 	}
 }
 
@@ -966,11 +998,11 @@ func TestBdTrustUsageLineNamingAnotherPathFailsByTheAliasesLine(t *testing.T) {
 // fields contradict its match is never honored — by the cache, by
 // cross-path reuse, or as a vouch — and the binary is walked again.
 func TestBdTrustContradictoryVerdictsAreIgnored(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	sum := strings.Repeat("b", 64)
 	exact := newBdExactVerdict(sum, inv)
 	subset := newBdNonExactVerdict(sum, bdMatchSubset, inv)
-	refused := newBdRefusedVerdict(sum, nil)
+	refused := newBdRefusedVerdict(sum, nil, nil)
 	mut := func(v bdTrustVerdict, f func(*bdTrustVerdict)) bdTrustVerdict { f(&v); return v }
 	for _, tc := range []struct {
 		name string
@@ -1022,12 +1054,12 @@ func TestBdTrustContradictoryVerdictsAreIgnored(t *testing.T) {
 // bump need not change the policy), by the cache lookup and by cross-path
 // reuse; an admission is usable in any format.
 func TestBdTrustFormatIsCheckedBesideThePolicy(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	f := newBdIdentityFixture(t, inv, nil, nil)
 	id, _ := statBdBinary(f.bin)
 	sum, _ := fileSHA256(f.bin)
 	set := bdflags.InventorySetFingerprint()
-	oldRefusal := bdTrustCacheEntry{bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat - 1, bdTrustVerdict: newBdRefusedVerdict(sum, []string{"an old-format diff"})}
+	oldRefusal := bdTrustCacheEntry{bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat - 1, bdTrustVerdict: newBdRefusedVerdict(sum, nil, []string{"an old-format diff"})}
 	if bdTrustCacheEntrySame(oldRefusal, id, set) || bdTrustCacheEntryReusable(oldRefusal, set, sum) {
 		t.Fatal("an old-format refusal under the current policy was honored")
 	}
@@ -1058,7 +1090,7 @@ func TestBdTrustFormatIsCheckedBesideThePolicy(t *testing.T) {
 // done is not listed. The visible tree matches exactly. The alias probe's
 // answer must list the alias, so identity refuses it.
 func TestBdTrustUseStartingWithTheCanonicalNameFailsIdentity(t *testing.T) {
-	inv := rc2(t)
+	inv := pinned151(t)
 	for _, use := range []string{"close\nx y", "close\nbd close"} {
 		t.Run(strings.ReplaceAll(use, "\n", `\n`), func(t *testing.T) {
 			startsWithClose := func(root *cobra.Command, cmds map[string]*cobra.Command) {
@@ -1079,8 +1111,11 @@ func TestBdTrustUseStartingWithTheCanonicalNameFailsIdentity(t *testing.T) {
 			if err != nil || v.Inventory != "" {
 				t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 			}
-			if want := `identity: "done" answers as "bd close" but its Aliases line does not list "done"`; !slices.Contains(v.Diffs, want) {
-				t.Fatalf("diffs = %q, want %q", v.Diffs, want)
+			// The usage-shape check (a Use holding a newline prints a usage
+			// line that is not the pinned shape) refuses it first; the
+			// Aliases-line check is its second layer.
+			if !slices.ContainsFunc(v.Diffs, func(d string) bool { return strings.HasPrefix(d, `identity: "done" `) }) {
+				t.Fatalf("diffs = %q, want an identity failure for done", v.Diffs)
 			}
 		})
 	}
@@ -1102,13 +1137,13 @@ func TestSplitBdVouchStatusChecksPolicyAndFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum, _ := fileSHA256(bd)
-	inv := rc2(t)
+	inv := pinned151(t)
 	set := bdflags.InventorySetFingerprint()
 	noPolicy := newBdExactVerdict(sum, inv)
 	noPolicy.Policy = ""
 	for name, e := range map[string]bdTrustCacheEntry{
 		"policy-less exact verdict": {bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat, bdTrustVerdict: noPolicy},
-		"old-format refusal":        {bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat - 1, bdTrustVerdict: newBdRefusedVerdict(sum, []string{"a diff"})},
+		"old-format refusal":        {bdBinaryID: id, InventorySet: set, CheckedAt: time.Now(), Format: bdTrustVerdictFormat - 1, bdTrustVerdict: newBdRefusedVerdict(sum, nil, []string{"a diff"})},
 	} {
 		saveBdTrustCache(city, bdTrustCache{Entries: []bdTrustCacheEntry{e}})
 		if got, ok := splitBdVouchStatus(city); ok || !strings.HasPrefix(got, "not checked") {
@@ -1160,7 +1195,7 @@ func TestBdRefusalClosestNeverStoresEnterprise(t *testing.T) {
 			t.Errorf("version %q: closest is the Enterprise build %s", version, c.Name)
 		}
 	}
-	if c := bdRefusalClosest(rc2(t), "1.5.3"); c != rc2(t) {
+	if c := bdRefusalClosest(pinned151(t), "1.5.3"); c != pinned151(t) {
 		t.Errorf("an OSS match's closest = %s, want itself", c.Name)
 	}
 	f := newBdIdentityFixture(t, ent, func(root *cobra.Command, _ map[string]*cobra.Command) { root.Run = nil }, nil)

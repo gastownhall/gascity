@@ -48,13 +48,13 @@ func TestBlockerStatusesAsksBdOnlyAboutBdIDOperands(t *testing.T) {
 		return nil, errors.New("unexpected")
 	})
 
-	status, _, err := s.blockerStatuses([]string{"a/b", "/a", "a//b", "a@b"})
+	status, _, _, err := s.blockerStatuses([]string{"a/b", "/a", "a//b", "a@b"})
 	if err != nil || len(status) != 0 || len(shows) != 0 {
 		t.Fatalf("blockerStatuses(path or pinned) = %v, %v with %d bd show(s); want absent and no bd",
 			status, err, len(shows))
 	}
 
-	status, _, err = s.blockerStatuses([]string{"tst-1", "rig/agent.name", "-tst-2"})
+	status, _, _, err = s.blockerStatuses([]string{"tst-1", "rig/agent.name", "-tst-2"})
 	if err != nil {
 		t.Fatalf("blockerStatuses: %v", err)
 	}

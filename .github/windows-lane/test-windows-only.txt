@@ -1,4 +1,7 @@
 ./internal/convergence
+./internal/doctor
+./internal/fsys
 ./internal/mail/exec
+./internal/materialize
 ./internal/session
 ./internal/sling

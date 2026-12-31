@@ -165,11 +165,17 @@ func TestFlagEntriesRoundTripEveryInventory(t *testing.T) {
 						if want != "" || !strings.HasSuffix(usage, e.DefaultSuffix) {
 							t.Errorf("%s --%s: default suffix %q, want %q", where, e.Long, e.DefaultSuffix, want)
 						}
-						// A bool cannot hide a default change behind it (its
-						// only non-zero default renders "(default true)"),
-						// but any other type could: a regenerated inventory
-						// with one must be looked at.
-						if f.Type != "bool" {
+						// Any type can hide a default change behind it. A
+						// bool's only non-zero default renders "(default
+						// true)", so a bool whose usage ends in "(default
+						// true)" hides a false-to-true change (the subset
+						// rule refuses such a flag as ambiguous), and every
+						// other type hides a change to the value its usage
+						// names. A regenerated inventory with one must be
+						// looked at. A bool whose usage ends in other
+						// default-like text ("(default behavior)") reads as
+						// false either way.
+						if f.Type != "bool" || e.DefaultSuffix == " (default true)" {
 							t.Errorf("%s --%s: %s flag with a zero default whose usage ends in %q reads that text as its default suffix, so a real default of the same value would compare equal", where, e.Long, f.Type, e.DefaultSuffix)
 						}
 						ambiguous++
@@ -188,7 +194,7 @@ func TestFlagEntriesRoundTripEveryInventory(t *testing.T) {
 }
 
 func TestFlagEntriesUnknownPath(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	if _, _, err := inv.FlagEntries("no such command"); err == nil {
 		t.Fatal("FlagEntries of an unknown path succeeded")
 	}
@@ -552,6 +558,9 @@ func TestParseFlagEntriesTruncatedHeadFailsClosed(t *testing.T) {
 		},
 		"usage that starts with a blank": func(fs *pflag.FlagSet) {
 			fs.String("mode", "", " Mode")
+		},
+		`usage that starts with " ("`: func(fs *pflag.FlagSet) {
+			fs.String("mode", "", " (beta) Mode")
 		},
 	}
 	for name, spec := range cases {

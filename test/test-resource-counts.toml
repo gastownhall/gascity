@@ -1520,6 +1520,11 @@ resource = "net_listen"
 calls = 1
 
 [[count]]
+path = "cmd/gc/symlink_preflight_test.go"
+resource = "listener_helper"
+calls = 1
+
+[[count]]
 path = "cmd/gc/telemetry_lifecycle_metrics_test.go"
 resource = "listener_helper"
 calls = 1
@@ -2240,6 +2245,18 @@ tagged = true
 path = "internal/beads/native_dolt_store_reconnect_test.go"
 resource = "fixed_sleep"
 calls = 4
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "fixed_sleep"
+calls = 1
+tagged = true
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
 
 [[count]]
 path = "internal/beads/native_list_remote_one_read_test.go"

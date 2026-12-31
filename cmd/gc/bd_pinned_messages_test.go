@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,12 +88,12 @@ func writeFakeBdVersion(t *testing.T, bin, line string) {
 func stubBdVerdictVersion(t *testing.T, version string) {
 	t.Helper()
 	prev := bdVerdictVersionProbe
-	bdVerdictVersionProbe = func(string, string) string { return version }
+	bdVerdictVersionProbe = func(context.Context, string, string) (string, error) { return version, nil }
 	t.Cleanup(func() { bdVerdictVersionProbe = prev })
 }
 
 // assertNamesNoInventoryID fails when msg names a pinned inventory by id
-// ("bd-1.5.0"), which reads as a match.
+// ("bd-1.5.1"), which reads as a match.
 func assertNamesNoInventoryID(t *testing.T, what, msg string) {
 	t.Helper()
 	for _, inv := range bdflags.Inventories() {
@@ -129,7 +130,7 @@ func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 			t.Errorf("%s is above the supported bd range", inv.PinnedVersion())
 		}
 	}
-	if want := "bd 1.5.0-rc.2, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.0-rc.2,1.4.2,1.4.0" {
+	if want := "bd 1.5.1, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.1,1.4.2,1.4.0" {
 		t.Errorf("list = %q (%v), want %q", list, labels, want)
 	}
 }
@@ -157,11 +158,11 @@ func TestBdClosestPinned(t *testing.T) {
 }
 
 // TestBdSplitRefusalNamesPinnedVersionsAndThreeDifferences: a later bd
-// 1.5.x that changes five flags gc forwards is refused with its version,
-// path and short sha256, three one-line differences from the closest pinned
-// build plus "(and 2 more; run `gc doctor`)", the pinned builds by version,
-// and the closest build to install; never an inventory id, a raw flag block
-// or an override.
+// 1.5.x that changes five flags gc forwards is refused by the pinned-subset
+// rule with its version, path and short sha256, the pinned build of its
+// series, three one-line reasons plus "(and 2 more; run `gc doctor`)", the
+// pinned builds by version, the closest build to install, and the override
+// command for its exact digest; never an inventory id or a raw flag block.
 func TestBdSplitRefusalNamesPinnedVersionsAndThreeDifferences(t *testing.T) {
 	newest := bdOSSPinnedBuilds()[0]
 	f := newTrustFixture(t, mutatedBdTree(t, newest.Name, fiveFlagChanges))
@@ -179,8 +180,7 @@ func TestBdSplitRefusalNamesPinnedVersionsAndThreeDifferences(t *testing.T) {
 	}
 	refusal := bdUninventoriedRefusal(uerr)
 	for _, want := range []string{
-		"gc bd: refused on this split city: bd 1.5.3 at " + f.bin + " (sha256 " + shortSHA(v.SHA256) + ") matches no bd build gc pins",
-		"differences from bd " + newest.PinnedVersion() + ": ",
+		"gc bd: refused on this split city: bd 1.5.3 at " + f.bin + " (sha256 " + shortSHA(v.SHA256) + ") is a later bd 1.5 build than the pinned bd " + newest.PinnedVersion() + ", and gc cannot admit it: ",
 		`"list": --limit default 50 → 100`,
 		"(and 2 more; run `gc doctor`)",
 		bdPinnedVersionList(),
@@ -201,8 +201,10 @@ func TestBdSplitRefusalNamesPinnedVersionsAndThreeDifferences(t *testing.T) {
 	if shown != bdRefusalDiffLimit {
 		t.Errorf("refusal shows %d differences, want %d:\n%s", shown, bdRefusalDiffLimit, refusal)
 	}
-	if strings.Contains(strings.ToLower(refusal), "override") {
-		t.Errorf("refusal mentions an override, which does not exist: %s", refusal)
+	// A later build of the pinned series offers the override for its full
+	// digest, after the install remedy.
+	if !strings.Contains(refusal, "accept this exact build from a terminal with `gc storage vouch-bd --override --sha256 "+v.SHA256+"` (run it with --dry-run first") {
+		t.Errorf("refusal does not offer the override: %s", refusal)
 	}
 	if strings.Contains(refusal, "\n") {
 		t.Errorf("refusal spans lines: %q", refusal)
@@ -270,15 +272,21 @@ func TestBdDoctorShowsTwentyOneLineDifferences(t *testing.T) {
 	})
 	bin := filepath.Join(c.bin, "bd")
 	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help"), filepath.Join(c.scratch, "log"), tree)
-	writeFakeBdVersion(t, bin, "bd version 1.5.1 (dev)")
+	// A newer series than any pin: the pinned-subset rule does not apply,
+	// so the binary is refused (a 1.5.x build with only these additions
+	// would be admitted; TestBdDoctorWarnsAboutASubsetAdmission).
+	writeFakeBdVersion(t, bin, "bd version 1.6.1 (dev)")
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
-	if r.Status != doctor.StatusError || len(r.Details) != 1+bdDoctorDiffLimit+1 {
-		t.Fatalf("doctor = %+v; want a header, %d differences and a tail", r, bdDoctorDiffLimit)
+	if r.Status != doctor.StatusError || len(r.Details) != 2+bdDoctorDiffLimit+1 {
+		t.Fatalf("doctor = %+v; want a header, the scope gate's line, %d differences and a tail", r, bdDoctorDiffLimit)
 	}
-	if want := "bd 1.5.1 at " + bin; !strings.Contains(r.Details[0], want) || !strings.Contains(r.Details[0], "differences from bd "+newest.PinnedVersion()) {
+	if want := "bd 1.6.1 at " + bin; !strings.Contains(r.Details[0], want) || !strings.Contains(r.Details[0], "differences from bd "+newest.PinnedVersion()) {
 		t.Errorf("header %q does not name %q and the closest build", r.Details[0], want)
 	}
-	for _, d := range r.Details[1 : 1+bdDoctorDiffLimit] {
+	if want := "  (gc pins no bd build of the series it reports, so only an exact match admits it)"; r.Details[1] != want {
+		t.Errorf("gate line %q, want %q", r.Details[1], want)
+	}
+	for _, d := range r.Details[2 : 2+bdDoctorDiffLimit] {
 		if !strings.HasPrefix(d, "  ") || !strings.HasSuffix(d, ": adds --zz-new") {
 			t.Errorf("detail %q is not a one-line difference", d)
 		}
@@ -454,7 +462,12 @@ func TestBdVerdictClosestNeverNamesTheEnterpriseBuild(t *testing.T) {
 // directory, nothing from the caller), the scratch directory as cwd, and a
 // timed-out probe killed with its whole process group.
 func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
-	city := t.TempDir()
+	// The probe's `pwd` prints the physical path, so resolve the temp dir
+	// first: on macOS t.TempDir() is under /var, a symlink to /private/var.
+	city, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bd")
 	dump := filepath.Join(dir, "dump")
@@ -463,8 +476,8 @@ func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
 	t.Setenv("DO_NOT_TRACK", "")
 	t.Setenv("BEADS_DIR", city)
 	t.Setenv("GC_PROBE_LEAK", "1")
-	if got := bdVerdictVersionProbe(city, bin); got != "1.5.3" {
-		t.Fatalf("probe = %q, want 1.5.3", got)
+	if got, err := bdVerdictVersionProbe(context.Background(), city, bin); got != "1.5.3" || err != nil {
+		t.Fatalf("probe = %q, %v; want 1.5.3", got, err)
 	}
 	cwdData, err := os.ReadFile(dump + ".cwd")
 	if err != nil {
@@ -507,8 +520,10 @@ func TestBdVersionProbeRunsInTheWalkSandbox(t *testing.T) {
 	prev := bdWalkCommandTimeout
 	bdWalkCommandTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { bdWalkCommandTimeout = prev })
-	if got := bdVerdictVersionProbe(city, bin); got != "" {
-		t.Fatalf("a hung probe = %q, want none", got)
+	// It did not run to completion, so it is an error, not an unreadable
+	// version.
+	if got, err := bdVerdictVersionProbe(context.Background(), city, bin); got != "" || err == nil {
+		t.Fatalf("a hung probe = %q, %v; want none, and an error", got, err)
 	}
 	pidData, err := os.ReadFile(pidFile)
 	if err != nil {
@@ -558,7 +573,7 @@ func TestBdBuildInfoRefusalNamesVersionsNotIDs(t *testing.T) {
 	f := newTrustFixture(t, enterprise.HelpTree())
 	bdBuildInfoCheck = func(_ string, inv *bdflags.Inventory) error {
 		return checkBdBuildInfo(&debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
-			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion},
+			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion, Sum: bdflags.VettedParsers()[0].Sum},
 			{Path: "github.com/spf13/pflag", Version: "v1.0.11"},
 		}}, inv)
 	}
@@ -617,7 +632,7 @@ func TestBdVouchRefusalNamesVersionsNotIDs(t *testing.T) {
 // TestBdTrustRefusesADuplicatedListing: a bd whose root help lists a
 // command twice matches no pinned build, end to end.
 func TestBdTrustRefusesADuplicatedListing(t *testing.T) {
-	oss := bdflags.InventoryByName("bd-1.5.0")
+	oss := bdflags.InventoryByName("bd-1.5.1")
 	tree := bdflags.HelpTree{}
 	for p, v := range oss.HelpTree() {
 		tree[p] = v
@@ -628,6 +643,21 @@ func TestBdTrustRefusesADuplicatedListing(t *testing.T) {
 	f := newTrustFixture(t, tree)
 	stubBdVerdictVersion(t, oss.PinnedVersion())
 	v, err := resolveBdInventory(f.city, f.bin, bdTrustOpts{})
+	if err != nil || v.Inventory != "" {
+		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
+	}
+	// The binary reports the pinned version, so the pinned-subset rule
+	// judges it too, and its duplicate-word check refuses it.
+	if want := `identity: "show" is listed twice under "bd": bd runs whichever was registered first`; !slices.Contains(v.Diffs, want) {
+		t.Errorf("diffs = %q, want %q", v.Diffs, want)
+	}
+	// Below the pin the subset rule does not apply, and the exact
+	// comparison names the listing.
+	stubBdVerdictVersion(t, "1.5.0-rc.1")
+	if err := os.Remove(bdTrustCachePath(f.city)); err != nil {
+		t.Fatal(err)
+	}
+	v, err = resolveBdInventory(f.city, f.bin, bdTrustOpts{})
 	if err != nil || v.Inventory != "" {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 	}

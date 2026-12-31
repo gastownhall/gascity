@@ -912,6 +912,20 @@ func bdSplitJudgeReads() []string {
 	}
 }
 
+// bdSplitJudgeNeeds is, for a judged verb, the bd reads in J its judge
+// runs, with placeholder ids: a quarantine that covers any of them refuses
+// the verb (resolveBdSplitCommandFor), because gc could not trust what
+// the read answers.
+func bdSplitJudgeNeeds(path string) [][]string {
+	switch path {
+	case "mol burn":
+		return [][]string{bdBurnChildrenArgs("<id>"), bdDependentsArgs([]string{"<id>"})}
+	case "mol wisp gc":
+		return [][]string{bdDryRunJSONArgs([]string{"mol", "wisp", "gc"})}
+	}
+	return nil
+}
+
 // bdDryRunJSONArgs is argv re-run as a dry run with JSON output, as
 // bdWispGCCandidates asks bd which wisps a mol wisp gc would delete.
 func bdDryRunJSONArgs(argv []string) []string {
