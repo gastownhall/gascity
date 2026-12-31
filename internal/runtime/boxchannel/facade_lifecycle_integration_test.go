@@ -81,7 +81,10 @@ func facadeClientTLS(t *testing.T, rig *facadeRig) *tls.Config {
 func TestHubFacadeDropsStalledTLSAndHeadersBeforeUpgrade(t *testing.T) {
 	for _, stage := range []string{"TLS handshake", "HTTP headers"} {
 		t.Run(stage, func(t *testing.T) {
-			rig := newFacadeRig(t, func(c *HubConfig) { c.HandshakeDeadline = 100 * time.Millisecond })
+			rig := newFacadeRig(t, func(c *HubConfig) {
+				c.HandshakeDeadline = 100 * time.Millisecond
+				c.MaxPreAuth = 1
+			})
 			var connection net.Conn
 			var err error
 			if stage == "TLS handshake" {
@@ -108,6 +111,7 @@ func TestHubFacadeDropsStalledTLSAndHeadersBeforeUpgrade(t *testing.T) {
 			if errors.As(err, &timeout) && timeout.Timeout() {
 				t.Fatalf("hub retained stalled %s past its configured pre-upgrade deadline", stage)
 			}
+			preAuthTransportPeer(t, rig, "tls")
 		})
 	}
 }

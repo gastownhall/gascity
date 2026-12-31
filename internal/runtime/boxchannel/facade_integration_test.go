@@ -34,11 +34,14 @@ func newFacadeRig(t *testing.T, mutate func(*HubConfig)) *facadeRig {
 	return newFacadeRigWithClock(t, mutate, nil)
 }
 
-func newFacadeRigWithClock(t *testing.T, mutate func(*HubConfig), testClock clock.Clock) *facadeRig {
+func newFacadeRigWithClock(t *testing.T, mutate func(*HubConfig), testClock clock.Clock, wrap ...func(net.Listener) net.Listener) *facadeRig {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, wrapper := range wrap {
+		listener = wrapper(listener)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	cfg := facadeConfig(t)

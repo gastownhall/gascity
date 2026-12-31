@@ -56,6 +56,7 @@ go_test(
         "facade_dispatch_integration_test.go",
         "facade_integration_test.go",
         "facade_lifecycle_integration_test.go",
+        "facade_preauth_transport_integration_test.go",
         "facade_test.go",
         "handshake_vectors_test.go",
         "hub_preauth_integration_test.go",
