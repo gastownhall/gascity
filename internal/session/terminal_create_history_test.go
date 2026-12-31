@@ -204,3 +204,28 @@ func TestLatestEphemeralTerminalFailuresSurfacesStoreError(t *testing.T) {
 		t.Fatalf("err = %v, want wrapped sentinel", err)
 	}
 }
+
+type terminalHistoryQueryStore struct {
+	beads.Store
+	queries []beads.ListQuery
+}
+
+func (s *terminalHistoryQueryStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.queries = append(s.queries, q)
+	return s.Store.List(q)
+}
+
+func TestLatestEphemeralTerminalFailuresPushesKey(t *testing.T) {
+	store := &terminalHistoryQueryStore{Store: beads.NewMemStore()}
+	if _, err := NewStore(beads.SessionStore{Store: store}).LatestEphemeralTerminalFailures(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.queries) != 2 {
+		t.Fatalf("got %d queries, want 2", len(store.queries))
+	}
+	for _, q := range store.queries {
+		if q.HasMetadataKey != "provider_terminal_error" || q.Metadata["session_origin"] != "ephemeral" || !q.IncludeClosed {
+			t.Errorf("unexpected query: %+v", q)
+		}
+	}
+}

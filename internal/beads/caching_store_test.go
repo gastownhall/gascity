@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
 
 func TestCachingStoreReadThrough(t *testing.T) {
@@ -3219,4 +3220,8 @@ func TestCachingStoreAppliesRoutedMetadataEventAfterPriorEventMutation(t *testin
 		t.Fatalf("gc.routed_to after sling-stamp event = %q, want %q (event dropped; pool demand stranded — #2210)",
 			got.Metadata["gc.routed_to"], "pool/polecat")
 	}
+}
+
+func TestCachingStoreMetadataKeyConformance(t *testing.T) {
+	beadstest.RunListHasMetadataKey(t, func() beads.Store { return beads.NewCachingStore(beads.NewMemStore(), nil) })
 }

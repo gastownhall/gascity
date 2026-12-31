@@ -5,6 +5,7 @@ package beadstest
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -29,6 +30,56 @@ type Options struct {
 	SkipTxApplyConformance bool
 }
 
+// RunListHasMetadataKey checks key-presence semantics across a store.
+func RunListHasMetadataKey(t *testing.T, newStore func() beads.Store) {
+	t.Helper()
+	t.Run("ListHasMetadataKey", func(t *testing.T) {
+		s := newStore()
+		var wantOpen, wantClosed string
+		for _, tc := range []struct {
+			title    string
+			metadata map[string]string
+			close    bool
+		}{
+			{"present", map[string]string{"marker": "value"}, false},
+			{"empty", map[string]string{"marker": ""}, true},
+			{"absent", map[string]string{"other": "value"}, false},
+		} {
+			b, err := s.Create(beads.Bead{Title: tc.title, Metadata: tc.metadata})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.close {
+				if err := s.Close(b.ID); err != nil {
+					t.Fatal(err)
+				}
+				wantClosed = b.ID
+			} else if tc.title == "present" {
+				wantOpen = b.ID
+			}
+		}
+		for _, tc := range []struct {
+			closed bool
+			want   map[string]bool
+		}{
+			{false, map[string]bool{wantOpen: true}},
+			{true, map[string]bool{wantOpen: true, wantClosed: true}},
+		} {
+			rows, err := s.List(beads.ListQuery{HasMetadataKey: "marker", IncludeClosed: tc.closed})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]bool)
+			for _, row := range rows {
+				got[row.ID] = true
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("IncludeClosed=%v: got %v, want %v", tc.closed, got, tc.want)
+			}
+		}
+	})
+}
+
 // RunStoreTests runs the full conformance suite against a Store implementation.
 // The newStore function must return a fresh, empty store for each call.
 func RunStoreTests(t *testing.T, newStore func() beads.Store) {
@@ -40,6 +91,8 @@ func RunStoreTests(t *testing.T, newStore func() beads.Store) {
 // dependency rather than in the Store implementation itself.
 func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Options) {
 	t.Helper()
+
+	RunListHasMetadataKey(t, newStore)
 
 	t.Run("CreateAssignsUniqueNonEmptyID", func(t *testing.T) {
 		s := newStore()

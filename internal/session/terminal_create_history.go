@@ -23,7 +23,8 @@ func (s *Store) LatestEphemeralTerminalFailures(notAfter time.Time) (map[string]
 		return latestByTemplate, nil
 	}
 	rows, err := ListAllSessionBeads(s.store, beads.ListQuery{
-		IncludeClosed: true,
+		IncludeClosed:  true,
+		HasMetadataKey: "provider_terminal_error",
 		Metadata: map[string]string{
 			"session_origin": "ephemeral",
 		},
