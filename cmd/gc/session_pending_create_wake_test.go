@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 func TestPendingCreateExplicitWake(t *testing.T) {
@@ -151,5 +152,41 @@ func TestPendingCreateWakeConfigUncertain(t *testing.T) {
 				t.Fatalf("uncertain config rollback = %+v, want refusal", step)
 			}
 		})
+	}
+}
+
+// A config-drift restart can remain held past the create lease. The first
+// reconcile after the operator wakes it must start that same session.
+func TestPendingCreateWakeAfterHeldConfigDrift(t *testing.T) {
+	h := newSessionChaosHarness(t, 20261231)
+	h.createSessionIntent()
+	markConfiguredNamedPendingCreate(t, h, nil)
+	h.reconcileTick()
+	h.assertStarted()
+
+	front := sessionFrontDoor(h.env.store)
+	if _, err := front.OperatorSuspend(h.sessionID, h.env.clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.env.sp.Stop(h.sessionName); err != nil {
+		t.Fatal(err)
+	}
+	patch := resetConfiguredNamedSessionForConfigDriftInfo(h.env.city, h.env.sessionInfo(h.sessionID), h.templateParams(), h.env.store, h.env.sp, h.sessionName, false, string(session.StateStartPending), h.env.clk.Now(), &h.env.stderr)
+	if patch == nil {
+		t.Fatal("config drift reset did not record a pending create")
+	}
+	before := h.mustBead()
+	if before.Metadata["pending_create_claim"] != "true" || before.Metadata["sleep_intent"] != "user-hold" || before.Metadata["last_woke_at"] != "" {
+		t.Fatalf("reset did not preserve the hold and create claim: %v", before.Metadata)
+	}
+
+	h.env.clk.Advance(pendingCreateNeverStartedTimeout + time.Minute)
+	if _, err := front.WakeSession(h.sessionID, h.env.clk.Now(), session.WakeOpts{}); err != nil {
+		t.Fatalf("wake after hold: %v", err)
+	}
+	h.reconcileTick()
+	h.assertStarted()
+	if h.mustBead().Metadata["wake_request"] != "" {
+		t.Fatal("start did not consume the explicit wake")
 	}
 }
