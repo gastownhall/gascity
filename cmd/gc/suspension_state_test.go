@@ -191,3 +191,32 @@ func TestLoadAndSaveSuspensionState_RoundTrip(t *testing.T) {
 		t.Error("round-tripped state should preserve foo suspended")
 	}
 }
+
+func TestStampStartupRigSuspensions(t *testing.T) {
+	city := t.TempDir()
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "cold", SuspendedOnStart: true},
+		{Name: "warm"},
+		{Name: "resumed", SuspendedOnStart: true},
+	}}
+	resume := false
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, city, "resumed", &resume); err != nil {
+		t.Fatal(err)
+	}
+	if err := stampStartupRigSuspensions(city, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st, err := suspensionstate.Load(fsys.OSFS{}, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := suspensionstate.RigSuspendedAt(st, "cold"); !ok || st.Rigs["cold"].Suspended != nil {
+		t.Fatalf("cold startup state: %+v", st.Rigs["cold"])
+	}
+	if _, ok := st.Rigs["warm"]; ok {
+		t.Fatal("active rig acquired startup state")
+	}
+	if _, ok := suspensionstate.RigSuspendedAt(st, "resumed"); ok {
+		t.Fatal("explicit resume acquired timestamp")
+	}
+}

@@ -710,3 +710,45 @@ func TestBdBackupFreshnessSuspendedScope(t *testing.T) {
 		}
 	})
 }
+
+func TestBdBackupFreshnessStartupSuspension(t *testing.T) {
+	at := time.Date(2026, 10, 30, 22, 28, 14, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		sync *time.Time
+		safe bool
+	}{
+		{name: "caught up", sync: func() *time.Time { v := at.Add(time.Hour); return &v }(), safe: true},
+		{name: "gap", sync: func() *time.Time { v := at.Add(-time.Hour); return &v }()},
+		{name: "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city, rig := writeExplicitlySuspendedRig(t, "cold", at)
+			body := fmt.Sprintf("[workspace]\nname = \"test\"\n\n[[rigs]]\nname = \"cold\"\npath = %q\nprefix = \"co\"\nsuspended_on_start = true\n", rig)
+			if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			st := suspensionstate.State{Rigs: map[string]suspensionstate.Override{"cold": {SuspendedAt: &at}}}
+			if err := suspensionstate.Save(fsys.OSFS{}, city, st); err != nil {
+				t.Fatal(err)
+			}
+			writeDoltBackupRegistration(t, rig)
+			if tc.sync != nil {
+				writeDoltBackupState(t, rig, tc.sync.Format(time.RFC3339))
+			}
+			now := at.Add(72 * time.Hour)
+			r := NewBdBackupFreshnessCheckForScopeRoots(city, []string{rig}, 24*time.Hour, func() time.Time { return now }).Run(nil)
+			if (r.Status == StatusOK) != tc.safe {
+				t.Fatalf("status=%v message=%s", r.Status, r.Message)
+			}
+			cfg, err := config.Load(fsys.OSFS{}, filepath.Join(city, "city.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			safe, reason := BulkDeleteSafe(city, cfg, 24*time.Hour, now)
+			if safe != tc.safe {
+				t.Fatalf("safe=%v reason=%s", safe, reason)
+			}
+		})
+	}
+}

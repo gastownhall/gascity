@@ -91,3 +91,16 @@ func buildEffectiveSuspendedRigNames(cfg *config.City, st suspensionstate.State)
 	}
 	return names
 }
+
+// stampStartupRigSuspensions preserves the no-preference state while recording
+// when startup defaults first make rigs cold.
+func stampStartupRigSuspensions(cityPath string, cfg *config.City) error {
+	if cityPath == "" || cfg == nil {
+		return nil
+	}
+	defaults := make(map[string]bool, len(cfg.Rigs))
+	for i := range cfg.Rigs {
+		defaults[cfg.Rigs[i].Name] = cfg.Rigs[i].EffectiveSuspendedOnStart()
+	}
+	return suspensionstate.StampStartupRigSuspensions(fsys.OSFS{}, cityPath, defaults)
+}
