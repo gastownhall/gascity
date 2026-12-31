@@ -106,3 +106,37 @@ func TestRestartAcrossDrainCommittedReset(t *testing.T) {
 		}
 	}
 }
+
+// A restart request does not lift an operator's hold: the session stays down
+// in the pass that stops its old runtime, and in the one after it.
+func TestRestartKeepsStandingHold(t *testing.T) {
+	for _, marker := range []string{"restart_requested", "continuation_reset_pending"} {
+		t.Run(marker, func(t *testing.T) {
+			e, b, name := newLiveRestartRequestScenario(t)
+			d := newFakeDrainOps()
+			if err := e.sp.RemoveMeta(name, "GC_RESTART_REQUESTED"); err != nil {
+				t.Fatal(err)
+			}
+			md := map[string]string{
+				"state": "suspended", "sleep_intent": "user-hold", "sleep_reason": "user-hold",
+				"held_until": e.clk.Now().Add(time.Hour).Format(time.RFC3339),
+				marker:       "true",
+			}
+			if marker == "continuation_reset_pending" {
+				md["reset_committed_at"] = e.clk.Now().Format(time.RFC3339)
+			}
+			e.setSessionMetadata(&b, md)
+			before := e.sp.CountCalls("Start", name)
+			for pass := 1; pass <= 2; pass++ {
+				row, err := e.store.Get(b.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.reconcileWithDrainOps([]beads.Bead{row}, d)
+				if got := e.sp.CountCalls("Start", name); got != before {
+					t.Fatalf("pass %d: %d starts of a held session; stdout=%s stderr=%s", pass, got-before, e.stdout.String(), e.stderr.String())
+				}
+			}
+		})
+	}
+}
