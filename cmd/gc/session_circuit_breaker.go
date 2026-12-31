@@ -12,6 +12,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -242,14 +243,30 @@ func (b *sessionCircuitBreaker) RecordRestart(identity string, now time.Time) ci
 }
 
 func (b *sessionCircuitBreaker) recordRestartLocked(identity string, now time.Time) circuitBreakerStateKind {
+	state, _, _ := b.recordRestartWithSnapshotLocked(identity, now)
+	return state
+}
+
+// recordRestartWithSnapshotLocked records one start attempt and returns the
+// state immediately before it. The snapshot is taken after an automatic
+// cooldown reset, so undoing a start cannot resurrect history that had already
+// expired. recorded is false when the breaker was already open and no marker
+// was added.
+func (b *sessionCircuitBreaker) recordRestartWithSnapshotLocked(identity string, now time.Time) (circuitBreakerStateKind, sessionCircuitBreakerEntrySnapshot, bool) {
 	e := b.entries[identity]
+	hadEntry := e != nil
 	if e == nil {
 		e = &circuitBreakerEntry{}
 		b.entries[identity] = e
 	}
 	b.maybeAutoResetLocked(e, now)
+	snapshot := sessionCircuitBreakerEntrySnapshot{
+		entry:           cloneCircuitBreakerEntry(e),
+		existed:         hadEntry,
+		resetGeneration: b.resetGenerationLocked(identity),
+	}
 	if e.state == circuitOpen {
-		return e.state
+		return e.state, snapshot, false
 	}
 	e.restarts = append(e.restarts, now)
 	e.lastRestart = now
@@ -264,7 +281,7 @@ func (b *sessionCircuitBreaker) recordRestartLocked(identity string, now time.Ti
 			e.openRestartCnt = len(e.restarts)
 		}
 	}
-	return e.state
+	return e.state, snapshot, true
 }
 
 // RecordProgress records an observable progress signal (a bead state
@@ -577,6 +594,9 @@ func (b *sessionCircuitBreaker) metadataLocked(identity string, now time.Time) (
 	if identity == "" {
 		return out, nil
 	}
+	if generation := b.resetGenerationLocked(identity); generation > 0 {
+		out[sessionCircuitResetGenerationMetadata] = strconv.FormatUint(generation, 10)
+	}
 
 	e := b.entries[identity]
 	if e == nil {
@@ -603,9 +623,6 @@ func (b *sessionCircuitBreaker) metadataLocked(identity string, now time.Time) (
 	if e.state == circuitOpen {
 		out[sessionCircuitOpenedAtMetadata] = formatCircuitTime(e.openedAt)
 		out[sessionCircuitOpenRestartCountMetadata] = strconv.Itoa(e.openRestartCnt)
-	}
-	if generation := b.resetGenerationLocked(identity); generation > 0 {
-		out[sessionCircuitResetGenerationMetadata] = strconv.FormatUint(generation, 10)
 	}
 	return out, nil
 }
@@ -654,25 +671,19 @@ func persistSessionCircuitBreakerMetadata(
 	return nil
 }
 
-// recordSessionCircuitBreakerRestart records a restart of identity at now and
-// persists the row's breaker metadata. It returns the state after the record
-// and the record itself, which undoRestart takes back for a start that never
-// ran. When nothing was recorded (no store, row or identity) the record is the
-// zero value; when the persist fails, the restart is rolled back and the error
-// returned.
 func recordSessionCircuitBreakerRestart(
 	sessFront *session.Store,
 	id string,
 	cb *sessionCircuitBreaker,
 	identity string,
 	now time.Time,
-) (circuitBreakerStateKind, sessionCircuitBreakerRestart, error) {
+) (circuitBreakerStateKind, sessionCircuitBreakerEntrySnapshot, bool, error) {
 	if sessFront == nil || strings.TrimSpace(id) == "" {
-		return circuitClosed, sessionCircuitBreakerRestart{}, nil
+		return circuitClosed, sessionCircuitBreakerEntrySnapshot{}, false, nil
 	}
 	identity = strings.TrimSpace(identity)
 	if identity == "" {
-		return circuitClosed, sessionCircuitBreakerRestart{}, nil
+		return circuitClosed, sessionCircuitBreakerEntrySnapshot{}, false, nil
 	}
 	if cb == nil {
 		cb = defaultSessionCircuitBreaker()
@@ -680,46 +691,40 @@ func recordSessionCircuitBreakerRestart(
 
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	before := cb.entrySnapshotLocked(identity)
-	state := cb.recordRestartLocked(identity, now)
+	state, previous, recorded := cb.recordRestartWithSnapshotLocked(identity, now)
 	metadata, err := cb.metadataLocked(identity, now)
 	if err != nil {
-		cb.restoreEntryLocked(identity, before.entry, before.existed)
-		return state, sessionCircuitBreakerRestart{}, err
+		cb.restoreEntryLocked(identity, previous.entry, previous.existed)
+		return state, previous, false, err
 	}
 	current, err := sessFront.CircuitState(id)
 	if err != nil {
-		cb.restoreEntryLocked(identity, before.entry, before.existed)
-		return state, sessionCircuitBreakerRestart{}, fmt.Errorf("loading session circuit breaker metadata for %s: %w", id, err)
+		cb.restoreEntryLocked(identity, previous.entry, previous.existed)
+		return state, previous, false, fmt.Errorf("loading session circuit breaker metadata for %s: %w", id, err)
 	}
-	if current != session.CircuitStateFromMetadata(metadata) {
-		if err := sessFront.ApplyPatch(id, metadata); err != nil {
-			cb.restoreEntryLocked(identity, before.entry, before.existed)
-			return state, sessionCircuitBreakerRestart{}, fmt.Errorf("persisting session circuit breaker metadata for %s: %w", id, err)
-		}
+	if current == session.CircuitStateFromMetadata(metadata) {
+		return state, previous, recorded, nil
 	}
-	return state, sessionCircuitBreakerRestart{identity: identity, before: before, after: cb.entrySnapshotLocked(identity)}, nil
+	if err := sessFront.ApplyPatch(id, metadata); err != nil {
+		cb.restoreEntryLocked(identity, previous.entry, previous.existed)
+		return state, previous, false, fmt.Errorf("persisting session circuit breaker metadata for %s: %w", id, err)
+	}
+	return state, previous, recorded, nil
 }
 
-// sessionCircuitBreakerEntrySnapshot is an identity's breaker entry and reset
-// generation at one instant.
+// sessionCircuitBreakerEntrySnapshot is an identity's breaker entry before a
+// restart was recorded.
 type sessionCircuitBreakerEntrySnapshot struct {
-	entry   *circuitBreakerEntry
-	existed bool
-	// resetGeneration is identity's reset generation when the snapshot was
-	// taken; a manual Reset after it advances the generation.
+	entry           *circuitBreakerEntry
+	existed         bool
 	resetGeneration uint64
 }
 
-// entrySnapshot captures identity's entry and reset generation.
+// entrySnapshot captures identity's entry, to undo a restart that turned out
+// not to happen (restoreEntrySnapshot).
 func (b *sessionCircuitBreaker) entrySnapshot(identity string) sessionCircuitBreakerEntrySnapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.entrySnapshotLocked(identity)
-}
-
-// entrySnapshotLocked is entrySnapshot for a caller that holds b.mu.
-func (b *sessionCircuitBreaker) entrySnapshotLocked(identity string) sessionCircuitBreakerEntrySnapshot {
 	return sessionCircuitBreakerEntrySnapshot{
 		entry:           cloneCircuitBreakerEntry(b.entries[identity]),
 		existed:         b.entries[identity] != nil,
@@ -727,84 +732,198 @@ func (b *sessionCircuitBreaker) entrySnapshotLocked(identity string) sessionCirc
 	}
 }
 
-// sessionCircuitBreakerRestart is one restart recordSessionCircuitBreakerRestart
-// recorded: identity's entry and reset generation just before and just after
-// it, both taken in the same hold of the breaker's lock as the record, so no
-// Reset or observation lands between either snapshot and the record. The zero
-// value recorded nothing.
-type sessionCircuitBreakerRestart struct {
-	identity string
-	before   sessionCircuitBreakerEntrySnapshot
-	after    sessionCircuitBreakerEntrySnapshot
-}
-
-// undoRestart takes back restart, recorded for a start that never ran (its
-// PreWake was refused), while identity's reset generation and restart
-// accounting still equal the record's after-snapshot: the entry goes back to
-// the record's before-snapshot. A manual Reset, another restart, a progress
-// observation or a trip since the record wins, and the current entry stands,
-// so a phantom restart may stay counted, which only errs toward tripping. An
-// observation that found no progress does not block the undo
-// (restartAccountingUnchangedLocked); its bookkeeping goes back with the
-// entry. The comparison and the restore are one hold of the breaker's lock, so
-// nothing lands between them; the row's breaker metadata then follows the
-// entry, written after the lock is released. A zero restart is a no-op.
-func (b *sessionCircuitBreaker) undoRestart(sessFront *session.Store, id string, restart sessionCircuitBreakerRestart, now time.Time, stderr io.Writer) {
-	if b == nil || restart.identity == "" {
+// restoreEntrySnapshot removes only this attempt's restart marker. The
+// process-local undo always happens under b.mu, even when the row is closed or
+// its runtime-name lease moved. The lease fences only the row patch; that patch
+// removes this marker from the fresh persisted state and leaves concurrent
+// progress, restart and reset metadata intact.
+func (b *sessionCircuitBreaker) restoreEntrySnapshot(sessFront *session.Store, lease *session.RuntimeLease, id, identity string, snap sessionCircuitBreakerEntrySnapshot, recordedAt time.Time, stderr io.Writer) {
+	if b == nil || identity == "" {
 		return
 	}
 	b.mu.Lock()
-	if b.restartAccountingUnchangedLocked(restart.identity, restart.after) {
-		b.restoreEntryLocked(restart.identity, cloneCircuitBreakerEntry(restart.before.entry), restart.before.existed)
+	if b.resetGenerationLocked(identity) != snap.resetGeneration {
+		b.mu.Unlock()
+		return
 	}
+	e := b.entries[identity]
+	if e == nil || !removeRestartTimestamp(e, recordedAt) {
+		b.mu.Unlock()
+		return
+	}
+	if e.lastRestart.Equal(recordedAt) {
+		e.lastRestart = snapshotLastRestart(snap)
+	}
+	if e.state == circuitOpen && e.openedAt.Equal(recordedAt) {
+		e.state = snapshotState(snap)
+		e.openedAt = snapshotOpenedAt(snap)
+		e.openRestartCnt = snapshotOpenRestartCount(snap)
+		e.loggedOpenOnce = snapshotLoggedOpenOnce(snap)
+	}
+	if !snap.existed && circuitBreakerEntryEmpty(e) {
+		delete(b.entries, identity)
+	}
+	if sessFront == nil || strings.TrimSpace(id) == "" || lease == nil || !lease.HeldAt(time.Now()) {
+		b.mu.Unlock()
+		return
+	}
+
+	var patchErr error
+	undoPatchNeeded := false
+	applied, err := lease.UpdateMetadataFenced(3, func(_ session.Info, persisted session.PersistedResponse) session.MetadataPatch {
+		undoPatchNeeded = false
+		if persisted.Status == "closed" || !lease.HeldAt(time.Now()) || !lease.HoldsMeta(persisted.Metadata) {
+			return nil
+		}
+		patch, changed, err := circuitBreakerRestartUndoPatch(persisted.Metadata, snap, recordedAt)
+		if err != nil {
+			patchErr = err
+			return nil
+		}
+		if !changed {
+			return nil
+		}
+		undoPatchNeeded = true
+		return patch
+	})
 	b.mu.Unlock()
-	if err := persistSessionCircuitBreakerMetadata(sessFront, id, b, restart.identity, now); err != nil {
-		fmt.Fprintf(stderr, "session reconciler: %v\n", err) //nolint:errcheck // best-effort stderr
+	if patchErr != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: restoring session circuit breaker for %s: %v\n", id, patchErr) //nolint:errcheck // best-effort stderr
+		}
+		return
 	}
-}
-
-// restartAccountingUnchangedLocked reports whether identity's reset generation
-// and restart accounting still equal after's. Restart accounting is the
-// restart history, the last restart, the progress stamp the trip decision
-// reads, and the circuit's state. It leaves out the bookkeeping an
-// observation that finds no progress moves: lastObserved, observedSig and
-// progressSig (a signature moves without a progress stamp only on its first
-// observation, which counts as no progress), and loggedOpenOnce, which moves
-// only while the circuit is open. A history that lost restarts off its front,
-// trimmed out of the rolling window (trimLocked), gained none. The caller
-// holds b.mu.
-func (b *sessionCircuitBreaker) restartAccountingUnchangedLocked(identity string, after sessionCircuitBreakerEntrySnapshot) bool {
-	if b.resetGenerationLocked(identity) != after.resetGeneration {
-		return false
+	if err == nil && !applied && undoPatchNeeded {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: restoring session circuit breaker for %s: conditional undo remained contended after 3 attempts; kept the in-memory undo\n", id) //nolint:errcheck // best-effort stderr
+		}
+		return
 	}
-	current := b.entries[identity]
-	if after.existed != (current != nil) {
-		return false
-	}
-	if current == nil {
-		return true
-	}
-	return current.lastRestart.Equal(after.entry.lastRestart) &&
-		current.lastProgress.Equal(after.entry.lastProgress) &&
-		current.state == after.entry.state &&
-		current.openedAt.Equal(after.entry.openedAt) &&
-		current.openRestartCnt == after.entry.openRestartCnt &&
-		restartHistoryTrimmedFrom(current.restarts, after.entry.restarts)
-}
-
-// restartHistoryTrimmedFrom reports whether history is from with zero or more
-// of its oldest restarts trimmed off: a suffix of from.
-func restartHistoryTrimmedFrom(history, from []time.Time) bool {
-	if len(history) > len(from) {
-		return false
-	}
-	tail := from[len(from)-len(history):]
-	for i := range history {
-		if !history[i].Equal(tail[i]) {
-			return false
+	if err != nil && !errors.Is(err, session.ErrRuntimeLeaseLost) && !errors.Is(err, session.ErrRuntimeLeaseAfterRelease) {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: restoring session circuit breaker for %s after keeping the in-memory undo: %v\n", id, err) //nolint:errcheck // best-effort stderr
 		}
 	}
-	return true
+}
+
+func removeRestartTimestamp(entry *circuitBreakerEntry, recordedAt time.Time) bool {
+	for i, restart := range entry.restarts {
+		if restart.Equal(recordedAt) {
+			entry.restarts = append(entry.restarts[:i], entry.restarts[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotLastRestart(snap sessionCircuitBreakerEntrySnapshot) time.Time {
+	if snap.entry == nil {
+		return time.Time{}
+	}
+	return snap.entry.lastRestart
+}
+
+func snapshotState(snap sessionCircuitBreakerEntrySnapshot) circuitBreakerStateKind {
+	if snap.entry == nil {
+		return circuitClosed
+	}
+	return snap.entry.state
+}
+
+func snapshotOpenedAt(snap sessionCircuitBreakerEntrySnapshot) time.Time {
+	if snap.entry == nil {
+		return time.Time{}
+	}
+	return snap.entry.openedAt
+}
+
+func snapshotOpenRestartCount(snap sessionCircuitBreakerEntrySnapshot) int {
+	if snap.entry == nil {
+		return 0
+	}
+	return snap.entry.openRestartCnt
+}
+
+func snapshotLoggedOpenOnce(snap sessionCircuitBreakerEntrySnapshot) bool {
+	if snap.entry == nil {
+		return false
+	}
+	return snap.entry.loggedOpenOnce
+}
+
+func circuitBreakerEntryEmpty(entry *circuitBreakerEntry) bool {
+	return entry != nil && len(entry.restarts) == 0 && entry.lastRestart.IsZero() &&
+		entry.lastProgress.IsZero() && entry.lastObserved.IsZero() && entry.progressSig == "" &&
+		!entry.observedSig && entry.state == circuitClosed && entry.openedAt.IsZero() &&
+		entry.openRestartCnt == 0 && !entry.loggedOpenOnce
+}
+
+func circuitBreakerRestartUndoPatch(metadata map[string]string, snap sessionCircuitBreakerEntrySnapshot, recordedAt time.Time) (session.MetadataPatch, bool, error) {
+	current := session.CircuitStateFromMetadata(metadata)
+	resetGeneration, err := parseCircuitResetGeneration(current.ResetGeneration)
+	if err != nil {
+		return nil, false, err
+	}
+	if resetGeneration != snap.resetGeneration {
+		return nil, false, nil
+	}
+	restarts, changed, err := removePersistedRestartTimestamp(current.Restarts, recordedAt)
+	if err != nil || !changed {
+		return nil, false, err
+	}
+	patch := session.MetadataPatch{sessionCircuitRestartsMetadata: restarts}
+	lastRestart, err := parseCircuitTime(current.LastRestart)
+	if err != nil {
+		return nil, false, fmt.Errorf("parsing %s: %w", sessionCircuitLastRestartMetadata, err)
+	}
+	if lastRestart.Equal(recordedAt) {
+		patch[sessionCircuitLastRestartMetadata] = formatCircuitTime(snapshotLastRestart(snap))
+	}
+	if current.State == circuitOpen.String() {
+		openedAt, err := parseCircuitTime(current.OpenedAt)
+		if err != nil {
+			return nil, false, fmt.Errorf("parsing %s: %w", sessionCircuitOpenedAtMetadata, err)
+		}
+		if openedAt.Equal(recordedAt) {
+			patch[sessionCircuitStateMetadata] = snapshotState(snap).String()
+			patch[sessionCircuitOpenedAtMetadata] = formatCircuitTime(snapshotOpenedAt(snap))
+			if count := snapshotOpenRestartCount(snap); count > 0 {
+				patch[sessionCircuitOpenRestartCountMetadata] = strconv.Itoa(count)
+			} else {
+				patch[sessionCircuitOpenRestartCountMetadata] = ""
+			}
+		}
+	}
+	return patch, true, nil
+}
+
+func removePersistedRestartTimestamp(value string, recordedAt time.Time) (string, bool, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", false, nil
+	}
+	var encoded []string
+	if err := json.Unmarshal([]byte(value), &encoded); err != nil {
+		return "", false, fmt.Errorf("parsing %s: %w", sessionCircuitRestartsMetadata, err)
+	}
+	for i, raw := range encoded {
+		restart, err := parseCircuitTime(raw)
+		if err != nil {
+			return "", false, fmt.Errorf("parsing %s: %w", sessionCircuitRestartsMetadata, err)
+		}
+		if restart.Equal(recordedAt) {
+			encoded = append(encoded[:i], encoded[i+1:]...)
+			if len(encoded) == 0 {
+				return "", true, nil
+			}
+			updated, err := json.Marshal(encoded)
+			if err != nil {
+				return "", false, err
+			}
+			return string(updated), true, nil
+		}
+	}
+	return "", false, nil
 }
 
 func cloneCircuitBreakerEntry(e *circuitBreakerEntry) *circuitBreakerEntry {

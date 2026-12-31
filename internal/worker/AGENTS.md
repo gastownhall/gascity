@@ -98,7 +98,7 @@ a kill on the reconciler tick or a start on its async slot before the operation
 ran (`SESSION-RUNTIME-034`). An async start holds that slot and its runtime
 lease from admission through its preparation, which runs on its own goroutine
 off the tick, and dependency liveness counts it as in-flight from admission
-(`SESSION-RUNTIME-036`). Do not add a provider call to
+(`SESSION-RUNTIME-042`). Do not add a provider call to
 `populateOperationEventIdentity`.
 
 ## Turn sources
@@ -222,6 +222,38 @@ hook must not make an unchanged transcript appear to be a different stream.
 The one exception is a provider with a session-id flag whose start the Manager
 launched without its key: its identity takes the key once one is written,
 normally by the provider's hook.
+
+## Fresh-cycle kill guard
+
+The legacy reconciler cycles a live `wake_mode=fresh` session whose assigned
+bead changed (`cycleAliveSessionForFreshReassign`, `cmd/gc/session_reconciler.go`)
+from a tick snapshot that can be minutes old, so the kill is gated on live
+reads first. Keep every gate before the kill or the stamp:
+
+- Q1: no in-progress claim still assigned to the session
+  (`sessionHasFreshInProgressClaim`). An unreadable store defers the cycle.
+- Q2: the anchor, resolved over live topology legs (`freshAnchorBeadTerminal`), is not
+  closed and is still owned by the session. An unassigned anchor (a blank or
+  whitespace assignee included) or one assigned outside
+  `sessionAssignmentIdentifiersForConfigInfo`, which excludes pool-slot
+  aliases, `alias_history` and pool templates, was released or handed off, so
+  the session is not cycled onto it. Status and assignee come from that one
+  row: a second read can disagree with it. A not-found is definite only after
+  every planned leg misses live; a stale cached owner cannot hide another leg.
+- Q3: the cycle is deferred while the previous bead is still open and owned by
+  the session, or when it closed before this incarnation started
+  (`awake_started_at` is after its `closed_at`, so the session is already
+  fresh). A previous bead handed to another owner, or closed since this
+  incarnation woke, does not defer it.
+
+A definite not-found anchor skips the cycle. Other anchor read errors are
+"could not tell", and the cycle proceeds, since Q1 already ruled out a claim
+a kill could cost. A drained session is never cycled; re-read its row live at
+the kill boundary and report a failed read while withholding the cycle.
+Drained means `state=drained`, or `state=asleep` with `sleep_reason=drained`
+(`isDrainedSessionInfo`): the awake heals leave `sleep_reason` behind, so the
+reason alone does not mean drained. A refused or failed cycle does not stamp
+the new bead as current, so the next tick still sees the reassignment.
 
 ## Worker sites
 
@@ -372,3 +404,12 @@ which waits for CN-1b2.
 The worker reads work beads and other state it does not own through lookups
 injected as func values (for example `FactoryConfig.ResolveBead`), and never
 enumerates stores itself.
+
+## Legacy pool creation waves
+
+Legacy demand realization may overlap fresh creates across independent pools,
+bounded by `poolRealizeParallelism`. Keep planning and finalization in pool
+order, serialize creates with intersecting identifier lock sets, and preserve
+each create's authoritative availability proof under those locks. A failed
+create refunds its budget for later pools. The v2 allocator does not call this
+realization wave; its shared guarded-create helper retains the same proof.

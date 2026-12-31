@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // --- helper lookPath functions ---
@@ -1549,23 +1550,22 @@ func TestResolveProviderCodexAgentSuggestArgsReplaceUnrestrictedDefault(t *testi
 	}
 }
 
-func TestResolveProviderCodexAgentNeverArgsStayAsWritten(t *testing.T) {
+func TestResolveProviderCodexAgentNeverArgs(t *testing.T) {
 	// --ask-for-approval never is one group of the auto-edit pair, so without
-	// --sandbox workspace-write it selects no permission_mode. Stripped, it
-	// would leave the unrestricted default to launch the bypass flag, beside
-	// a --sandbox read-only that the bypass overrides. Kept as written, it
-	// sits beside the bypass flag in the session template, and codex refuses
-	// to start with both. That holds for the session template only: the
-	// launch builder, which gc session new and API-created sessions use,
-	// still strips every schema flag group and launches the bypass flag
-	// (ga-kg2mqb), so its line is deliberately not asserted here.
+	// --sandbox workspace-write it selects no permission_mode. Beside a sandbox
+	// both compositions pass what the agent wrote and leave out the unrestricted
+	// default, which would win over --sandbox. Alone it restricts nothing: the
+	// default stays, without the flag, since codex refuses to start with both.
+	const bypass = "--dangerously-bypass-approvals-and-sandbox"
 	tests := []struct {
-		name string
-		args []string
+		name     string
+		args     []string
+		wantArgs []string // on the launch line
+		wantMode string
 	}{
-		{name: "lone never", args: []string{"--ask-for-approval", "never"}},
-		{name: "never with read-only", args: []string{"--ask-for-approval", "never", "--sandbox", "read-only"}},
-		{name: "read-only before never", args: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
+		{name: "lone never", args: []string{"--ask-for-approval", "never"}, wantArgs: []string{bypass}, wantMode: "unrestricted"},
+		{name: "never with read-only", args: []string{"--ask-for-approval", "never", "--sandbox", "read-only"}, wantArgs: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
+		{name: "read-only before never", args: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}, wantArgs: []string{"--sandbox", "read-only", "--ask-for-approval", "never"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1577,17 +1577,27 @@ func TestResolveProviderCodexAgentNeverArgsStayAsWritten(t *testing.T) {
 			if !slices.Equal(rp.Args, tt.args) {
 				t.Fatalf("Args = %v, want the agent args kept as written %v", rp.Args, tt.args)
 			}
-			if got := rp.EffectiveDefaults["permission_mode"]; got != "unrestricted" {
-				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want the unrestricted default", got)
+			if got := rp.EffectiveDefaults["permission_mode"]; got != tt.wantMode {
+				t.Fatalf("EffectiveDefaults[permission_mode] = %q, want %q", got, tt.wantMode)
 			}
 			// --sandbox read-only selects sandbox on its own, but the args
 			// are kept whole, so nothing is inferred from them.
 			if got := rp.EffectiveDefaults["sandbox"]; got != "" {
 				t.Fatalf("EffectiveDefaults[sandbox] = %q, want nothing inferred from args kept as written", got)
 			}
-			templateLine := rp.CommandString() + " " + strings.Join(rp.ResolveDefaultArgs(), " ")
-			if !strings.Contains(templateLine, "--ask-for-approval never") {
-				t.Fatalf("CommandString()+ResolveDefaultArgs() = %q, dropped --ask-for-approval never from beside the bypass flag", templateLine)
+			launch, err := BuildProviderLaunchCommand("", rp, nil, "")
+			if err != nil {
+				t.Fatalf("BuildProviderLaunchCommand: %v", err)
+			}
+			template, err := ProviderTemplateCommand(rp, "", nil, nil)
+			if err != nil {
+				t.Fatalf("ProviderTemplateCommand: %v", err)
+			}
+			want := "codex " + shellquote.Join(tt.wantArgs)
+			for source, command := range map[string]string{"BuildProviderLaunchCommand()": launch.Command, "ProviderTemplateCommand()": template} {
+				if command != want {
+					t.Fatalf("%s = %q, want %q", source, command, want)
+				}
 			}
 		})
 	}
@@ -2054,6 +2064,78 @@ func TestResolveProviderOpenCodeStartupDialogPolicyInheritedByWrapper(t *testing
 	}
 }
 
+// TestResolvedProviderHookSuppliesRolePerTurn pins the per-turn role-hook
+// capability as a family fact: builtin opencode/mimocode carry it, a wrapped
+// custom provider inherits it through BuiltinAncestor, providers whose hooks
+// deliver context once at SessionStart (pi) or have no hook (zcode) do not,
+// and a fully custom provider with no builtin ancestor never claims it.
+func TestResolvedProviderHookSuppliesRolePerTurn(t *testing.T) {
+	var nilProvider *ResolvedProvider
+	if nilProvider.HookSuppliesRolePerTurn() {
+		t.Fatal("nil ResolvedProvider must report false")
+	}
+
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{
+		{provider: "opencode", want: true},
+		{provider: "mimocode", want: true},
+		{provider: "pi", want: false},
+		{provider: "claude", want: false},
+		{provider: "codex", want: false},
+		{provider: "zcode", want: false},
+	} {
+		agent := &Agent{Name: "worker", Provider: tc.provider}
+		providers := map[string]ProviderSpec{tc.provider: BuiltinProviderAlias(tc.provider)}
+		rp, err := ResolveProvider(agent, nil, providers, func(string) (string, error) { return "/usr/bin/x", nil })
+		if err != nil {
+			t.Fatalf("ResolveProvider(%s): %v", tc.provider, err)
+		}
+		if got := rp.HookSuppliesRolePerTurn(); got != tc.want {
+			t.Errorf("%s HookSuppliesRolePerTurn() = %v, want %v", tc.provider, got, tc.want)
+		}
+	}
+
+	base := "builtin:opencode"
+	wrapped := map[string]ProviderSpec{"wrapped-opencode": {Base: &base}}
+	rp, err := ResolveProvider(&Agent{Name: "worker", Provider: "wrapped-opencode"}, nil, wrapped, lookPathOnly("opencode"))
+	if err != nil {
+		t.Fatalf("ResolveProvider(wrapped-opencode): %v", err)
+	}
+	if !rp.HookSuppliesRolePerTurn() {
+		t.Errorf("wrapped base=builtin:opencode HookSuppliesRolePerTurn() = false, want true (inherited via BuiltinAncestor %q)", rp.BuiltinAncestor)
+	}
+
+	standalone := ""
+	custom := map[string]ProviderSpec{"custom": {Base: &standalone, Command: "custom-agent", SupportsHooks: boolPtr(true)}}
+	rp, err = ResolveProvider(&Agent{Name: "worker", Provider: "custom"}, nil, custom, lookPathOnly("custom-agent"))
+	if err != nil {
+		t.Fatalf("ResolveProvider(custom): %v", err)
+	}
+	if rp.HookSuppliesRolePerTurn() {
+		t.Error("fully custom provider with no builtin ancestor must not claim a per-turn role hook")
+	}
+
+	// An explicit standalone provider (base = "") that happens to carry a
+	// builtin NAME is not the builtin: BuiltinFamily is empty even though
+	// resolveProviderKind still reports the name. The capability is a fact
+	// about the builtin overlay, so it must follow BuiltinAncestor alone.
+	for _, name := range []string{"opencode", "mimocode"} {
+		shadow := map[string]ProviderSpec{name: {Base: &standalone, Command: name + "-custom", SupportsHooks: boolPtr(true)}}
+		rp, err := ResolveProvider(&Agent{Name: "worker", Provider: name}, nil, shadow, lookPathOnly(name+"-custom"))
+		if err != nil {
+			t.Fatalf("ResolveProvider(standalone %s): %v", name, err)
+		}
+		if rp.BuiltinAncestor != "" {
+			t.Fatalf("standalone %s BuiltinAncestor = %q, want empty", name, rp.BuiltinAncestor)
+		}
+		if rp.HookSuppliesRolePerTurn() {
+			t.Errorf("standalone provider named %q (base = \"\") must not claim a per-turn role hook (Kind=%q Name=%q)", name, rp.Kind, rp.Name)
+		}
+	}
+}
+
 // --- Tri-state capability bool tests ---
 //
 // These verify the three-way *bool semantics for SupportsHooks,
@@ -2217,6 +2299,48 @@ func TestAgentHasHooks_ClaudeAlways(t *testing.T) {
 	}
 }
 
+// TestAgentHasHooks_ManagedOverlayHooksByDefault pins the default for
+// builtins whose bundled overlay hook gc stages for the launch family
+// unconditionally and which primes the session on its own (opencode and
+// mimocode): the agent is hook-enabled without install_agent_hooks or
+// hooks_installed. hooks_installed = false stays the explicit opt-out, an
+// explicit standalone provider (base = "") that carries the builtin name has
+// no builtin family and is not covered, and a wrapped provider inherits the
+// default through its ancestor.
+func TestAgentHasHooks_ManagedOverlayHooksByDefault(t *testing.T) {
+	ws := &Workspace{Name: "test"}
+	for _, name := range []string{"opencode", "mimocode"} {
+		if !AgentHasHooks(&Agent{Name: "worker"}, ws, name, nil) {
+			t.Errorf("%s with no install_agent_hooks should have hooks by default (overlay staged unconditionally)", name)
+		}
+		if !AgentHasHooks(&Agent{Name: "worker"}, ws, name, map[string]ProviderSpec{name: BuiltinProviderAlias(name)}) {
+			t.Errorf("%s via builtin alias should have hooks by default", name)
+		}
+		no := false
+		if AgentHasHooks(&Agent{Name: "worker", HooksInstalled: &no}, ws, name, nil) {
+			t.Errorf("%s with hooks_installed = false must opt out", name)
+		}
+		standalone := ""
+		shadow := map[string]ProviderSpec{name: {Base: &standalone, Command: name + "-custom"}}
+		if AgentHasHooks(&Agent{Name: "worker"}, ws, name, shadow) {
+			t.Errorf("standalone [providers.%s] base = \"\" has no builtin family and must not be hook-enabled by default", name)
+		}
+	}
+	base := "builtin:opencode"
+	wrapped := map[string]ProviderSpec{"wrapped-opencode": {Base: &base}}
+	if !AgentHasHooks(&Agent{Name: "worker"}, ws, "wrapped-opencode", wrapped) {
+		t.Error("wrapped base=builtin:opencode should inherit the managed-overlay default")
+	}
+	// Providers whose staged hook primes once at SessionStart and defers to
+	// the launch-time prompt keep the pre-existing default: not hook-enabled
+	// unless install_agent_hooks or hooks_installed says so.
+	for _, name := range []string{"pi", "codex", "antigravity", "gemini", "kimi", "kiro", "cursor", "copilot", "omp"} {
+		if AgentHasHooks(&Agent{Name: "worker"}, ws, name, nil) {
+			t.Errorf("%s must not be hook-enabled by default", name)
+		}
+	}
+}
+
 func TestAgentHasHooks_InstallHooksMatch(t *testing.T) {
 	agent := &Agent{Name: "worker"}
 	ws := &Workspace{InstallAgentHooks: []string{"gemini", "opencode"}}
@@ -2267,8 +2391,10 @@ func TestAgentHasHooks_AgentLevelInstallHooks(t *testing.T) {
 	if !AgentHasHooks(agent, ws, "copilot", nil) {
 		t.Error("agent install_agent_hooks should be checked")
 	}
-	if AgentHasHooks(agent, ws, "opencode", nil) {
-		t.Error("opencode not in agent install_agent_hooks")
+	// codex has no managed-overlay default (unlike opencode, which is
+	// hook-enabled regardless of the list), so it is the right negative.
+	if AgentHasHooks(agent, ws, "codex", nil) {
+		t.Error("codex not in agent install_agent_hooks")
 	}
 }
 
@@ -2452,6 +2578,8 @@ func TestMergeProviderOverBuiltinFieldSync(t *testing.T) {
 		TitleModel:             "haiku",
 		ACPCommand:             "custom-acp",
 		ACPArgs:                []string{"acp-mode"},
+		optionFlags:            map[string][]string{"sandbox": {"-s", "read-only"}},
+		readFlags:              map[string][]string{"sandbox": {"--sandbox", "read-only"}},
 	}
 
 	// Verify every field on city is non-zero (catches new fields not added to test data).

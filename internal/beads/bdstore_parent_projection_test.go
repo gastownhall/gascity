@@ -39,14 +39,14 @@ func (f *fakeBdProjection) run(_, _ string, args ...string) ([]byte, error) {
 	defer f.mu.Unlock()
 	all := containsArg(args, "--all")
 	switch {
-	case len(args) == 3 && args[0] == "show":
+	case len(args) == 4 && args[0] == "show" && args[2] == "--":
 		f.shows++
 		for _, row := range f.rows {
-			if row.ID == args[2] && !row.Ephemeral {
+			if row.ID == args[3] && !row.Ephemeral {
 				return encodeFakeBdRows([]Bead{row}), nil
 			}
 		}
-		return nil, fmt.Errorf("issue %s not found", args[2])
+		return nil, fmt.Errorf("issue %s not found", args[3])
 	case len(args) > 2 && args[0] == "query" && strings.HasPrefix(args[2], "ephemeral=true AND id="):
 		if f.wispQueryErr != nil {
 			return nil, f.wispQueryErr

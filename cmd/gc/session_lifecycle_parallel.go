@@ -197,6 +197,10 @@ type startCandidate struct {
 	// (preWakeCommitUnder); the runtime-only start runs under it. Zero for a
 	// start with no session row, which has none.
 	inc sessionpkg.Incarnation
+	// reuseExistingRuntime means preparation found an already-live, attributed
+	// runtime. Its successful warm-reuse commit still records the resolved
+	// configuration and awake state without minting.
+	reuseExistingRuntime bool
 }
 
 // name reads the RAW session_name metadata off the typed twin
@@ -227,10 +231,20 @@ func startLeaseName(c startCandidate) string {
 // sleep->re-wake fairness (a SleepPatch clears last_woke_at before the append,
 // so the fallback kicks in) is pinned by TestWakeFairnessInfoTwinCharacterization
 // — the slept_at middle tier keeps a session that slept recently from jumping
-// the queue ahead of one that has been waiting since creation.
+// the queue ahead of one that has been waiting since creation. A reset-pending
+// session (a fresh cycle or restart handoff: RestartRequestPatch clears
+// last_woke_at) ranks by reset_committed_at, when its last incarnation stopped,
+// ahead of the slept_at and creation fallbacks. A long-lived named session that
+// cycles on every patrol then cannot outrank pool sessions created since that
+// reset by a stale slept_at or its CreatedAt.
 func wakeFairnessTime(c startCandidate) time.Time {
 	if t, err := time.Parse(time.RFC3339, c.info.LastWokeAt); err == nil {
 		return t
+	}
+	if strings.TrimSpace(c.info.ContinuationResetPending) == "true" {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(c.info.ResetCommittedAt)); err == nil {
+			return t
+		}
 	}
 	if t, err := time.Parse(time.RFC3339, c.info.SleptAt); err == nil {
 		return t
@@ -278,7 +292,7 @@ type preparedStart struct {
 	// consumed the prompt (gastownhall/gascity#5236). It is the pure
 	// promptDelivery decision AND-ed with the fresh-launch condition, i.e. the
 	// exact complement of the resume override below — so a resume that swaps in
-	// restartPromptNudge and re-sets GC_STARTUP_PROMPT_DELIVERED for hooks stamps
+	// resumeStartupPromptPlan and re-sets GC_STARTUP_PROMPT_DELIVERED for hooks stamps
 	// no priming marker. promptHash is the sha256 of the rendered startup template
 	// prompt (tp.Prompt) only — it excludes the one-shot initial_message override
 	// appended to the delivered payload, so the stored hash still matches a later
@@ -289,9 +303,21 @@ type preparedStart struct {
 	// nil when the endpoint is unguarded. Every path that holds one resolves
 	// it exactly once (resolveStartCapacity / abandonCapacityTicket).
 	capacityTicket *capacityTicket
+	// circuitBreakerBefore is the identity's breaker entry before this attempt
+	// was recorded. It travels with the prepared start so a completed store-only
+	// result can undo restart accounting when Provider.Start was not reached.
+	circuitBreaker           *sessionCircuitBreaker
+	circuitBreakerIdentity   string
+	circuitBreakerBefore     sessionCircuitBreakerEntrySnapshot
+	circuitBreakerRecordedAt time.Time
 	// preWakeUndo is what a capacity refusal needs to undo this attempt's
 	// PreWake (restorePreWakeState). Zero when the start had no persisted row.
 	preWakeUndo preWakeUndo
+	// preWakeLivenessUnanswered records that bounded liveness before PreWake
+	// timed out or joined an outstanding observation. If no Provider.Start is
+	// witnessed, the whole attempt is store-only even if a later probe answers.
+	preWakeLivenessUnanswered    bool
+	preWakeLivenessUnansweredErr error
 	// transcriptRoots is launchTranscriptRoots of the launch the start was
 	// prepared for, for commitStartFailure's conversation probe.
 	transcriptRoots []string
@@ -303,6 +329,10 @@ type preparedStart struct {
 	// manual conversation, which the caller records as
 	// session.conversation_reset (staleKeyConversationResetEvent).
 	conversationReset bool
+	// workPermissions are the permission options the launch takes from the
+	// session's work, encoded for the row (session.WorkPermissionsMetadataKey);
+	// what the row holds already when the launch reads no work.
+	workPermissions string
 	// runtimeBinding is the patch recording the thread the runtime hosts
 	// the session in, read once the start succeeded (startedRuntimeBinding);
 	// the start commit applies it.
@@ -423,12 +453,27 @@ type startResult struct {
 	// providerStartCalled reports that the attempt reached provider Start (a
 	// warm reuse does not). Only such a start can prove endpoint capacity.
 	providerStartCalled bool
+	// providerStartMayHaveBeenCalled is true when the wave abandoned a launched
+	// start before it could report whether the session layer reached Provider.Start.
+	// Its commit must not wait on the session mutation lock the abandoned call may
+	// still hold.
+	providerStartMayHaveBeenCalled bool
 	// abandoned reports that the wave stopped waiting for this start (its
-	// deadline lapsed or its ctx ended) or never launched it. The result is a
-	// Deferred with no error: nothing is known about the runtime, so the
-	// commit touches only the store (clears the pending-start lease) and the
-	// planner leaves the runtime alone. Set only by executePreparedStartWaveForCity.
+	// deadline lapsed or its ctx ended), or never launched it. A synthetic
+	// unfinished launched call also sets providerStartMayHaveBeenCalled; a
+	// completed result keeps that false. Abandoned results defer through
+	// store-only commit. Set only by the wave.
 	abandoned bool
+	// startBoundaryLivenessUnanswered records a completed start that could not
+	// answer its start-boundary liveness observation and whose session-layer
+	// start witness is Unknown. The planner treats it as store-only: the same
+	// key may still have a wedged observation in flight, so no provider call by
+	// session name is safe yet.
+	startBoundaryLivenessUnanswered bool
+	// storeOnly records an unanswered bounded observation or unverifiable
+	// runtime identity before Provider.Start. The planner must not make another
+	// provider call by session name while the same observation may be wedged.
+	storeOnly bool
 	// capacityRefused selects the capacity commit arm: the endpoint refused
 	// the start (runtime.ErrProviderCapacity), a guard admitted it, and the
 	// poison valve did not trip. Set only by resolveStartCapacity.
@@ -469,6 +514,17 @@ type startResult struct {
 	// the row back (releaseRowOwnedRuntime). Nil on test-built results, which
 	// keeps their rollback behavior unchanged.
 	provider runtime.Provider
+	// restorePreWakeIdentity marks a completed path that positively attributes
+	// the runtime to the prior incarnation (including an explicit initializing
+	// response with a matching prior token), or an unavailable pre-start return
+	// after unanswered pre-PreWake liveness. The full prior identity can then be
+	// restored under the PreWake fence and held runtime-name lease.
+	restorePreWakeIdentity bool
+	// restorePreWakeIdentityRequiresFence marks the unanswered pre-PreWake
+	// liveness case, whose T1 restore is permitted only with a conditional-write
+	// backed runtime-name lease. Positive attribution keeps its legacy held-lease
+	// behavior on stores without conditional writes.
+	restorePreWakeIdentityRequiresFence bool
 	// phases captures sub-phase wall-clock so the lifecycle log can pinpoint
 	// where a slow start spent its time. See gc-67o for context.
 	phases startPhaseTimings
@@ -571,6 +627,9 @@ type startExecutionOptions struct {
 	// probe across every leg the session can claim from. The zero value reads the
 	// session store only.
 	dispatchOptionSources dispatchOptionSources
+	// parkRefusedWork takes a work bead out of dispatch whose options refused a
+	// start; nil parks nothing.
+	parkRefusedWork func(*startRefusal) error
 	// capacityGuard gates starts per serving endpoint. Nil leaves every
 	// endpoint unguarded (legacy failure accounting).
 	capacityGuard *endpointCapacityGuard
@@ -693,12 +752,30 @@ func withTriggerBeadResolver(resolve warmClaimTriggerResolver) startExecutionOpt
 	}
 }
 
-// withClaimedWorkProbe installs the claimed-work probe that keeps a session
-// holding claimed work on any leg from launching with its trigger bead's opt_*
-// pins. Nil (or the option omitted) consults the session store only.
+// withNamedStampResolver installs the reader of a named session's trigger stamp
+// check (legsNamedStampResolver). Nil (or the option omitted) reads the session
+// store.
+func withNamedStampResolver(resolve warmClaimTriggerResolver) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.dispatchOptionSources.namedStamp = resolve
+	}
+}
+
+// withClaimedWorkProbe installs the claimed-work probe: a session launches with
+// the opt_* pins of the work it has claimed on any leg, not with its trigger
+// bead's. Nil (or the option omitted) consults the session store only.
 func withClaimedWorkProbe(probe claimedWorkProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.dispatchOptionSources.claimedWork = probe
+	}
+}
+
+// withRefusedWorkParker installs what takes a work bead out of dispatch whose
+// options refused a start (WorkLegs.parkRefusedWork). Nil (or the option omitted)
+// parks nothing: the start is refused again, at the pace of repeated failures.
+func withRefusedWorkParker(park func(*startRefusal) error) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.parkRefusedWork = park
 	}
 }
 
@@ -1057,12 +1134,11 @@ type asyncAdmittedStart struct {
 	// ticket is the endpoint capacity admission; preparation hands it to the
 	// prepared start, and undoPrepared returns it when preparation fails.
 	ticket *capacityTicket
-	// undoPrepared rolls back an admission whose preparation failed with err:
-	// a superseded PreWake takes the breaker restart back (no restart
-	// happened), anything else clears the row's in-flight marker, then the
-	// admission's ticket, lease and slot are released, the start counted
-	// done, and the failed outcome logged with the preparation's phases.
-	// Call it at most once.
+	// finishPreparation transfers the breaker record to the prepared start.
+	finishPreparation func(*preparedStart)
+	undoRestart       func()
+	// undoPrepared settles a skipped, deferred or failed preparation and
+	// releases this admission. Call it at most once.
 	undoPrepared func(err error, phases ...startPhaseTimings)
 	// drop releases the admission — ticket, lease, slot, done count — logging
 	// outcome ("" logs nothing) with the phases it is given, and writing
@@ -1239,7 +1315,7 @@ func dependencyTemplateAlive(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
-	admitted admittedStartLookup,
+	pass *dependencyProbePass,
 ) bool {
 	if cfg == nil || template == "" {
 		return false
@@ -1248,57 +1324,53 @@ func dependencyTemplateAlive(
 	if cfgAgent == nil {
 		return false
 	}
+	// probeAlive asks, at most once per pass, whether a dependency session is
+	// alive: by the id of its one open bead, bounded, under the session's key.
+	var list listOpenSessions
+	if store != nil {
+		list = func() ([]sessionpkg.Info, error) { return loadOpenSessionInfos(store) }
+	}
+	probeAlive := func(name string, processNames []string) bool {
+		return pass.sessionAlive(list, name, func(target string) (bool, error) {
+			obs, err := workerObserveSessionTargetWithRuntimeHintsWithConfig(pass.cityPath, store, sp, cfg, target, processNames)
+			return obs.Alive, err
+		})
+	}
 	if isMultiSessionCfgAgent(cfgAgent) {
 		for name, tp := range desiredState {
 			if tp.TemplateName != template {
 				continue
 			}
-			if dependencySessionStartInFlight(store, name, cfg, clk) || admitted.inFlight(name) {
+			if pass.admitted.inFlight(name) || dependencySessionStartInFlight(store, name, cfg, clk, pass) {
 				continue
 			}
-			if alive, err := workerSessionTargetAliveWithConfig(store, sp, cfg, name, tp.Hints.ProcessNames); err == nil && alive {
+			if probeAlive(name, tp.Hints.ProcessNames) {
 				return true
 			}
 		}
 	}
 	sessionName := lookupSessionNameOrLegacy(store, cityName, template, cfg.Workspace.SessionTemplate)
-	if dependencySessionStartInFlight(store, sessionName, cfg, clk) || admitted.inFlight(sessionName) {
+	if pass.admitted.inFlight(sessionName) || dependencySessionStartInFlight(store, sessionName, cfg, clk, pass) {
 		return false
 	}
 	depTP := desiredState[sessionName]
-	alive, err := workerSessionTargetAliveWithConfig(store, sp, cfg, sessionName, depTP.Hints.ProcessNames)
-	return err == nil && alive
+	return probeAlive(sessionName, depTP.Hints.ProcessNames)
 }
 
-func dependencySessionStartInFlight(store beads.Store, sessionName string, cfg *config.City, clk clock.Clock) bool {
-	sessionName = strings.TrimSpace(sessionName)
-	if store == nil || sessionName == "" {
-		return false
-	}
-	// WI-6 R1: the session-name match moves from a raw ListByMetadata query to the
-	// canonical open-session Info union (loadOpenSessionInfos == ListAll's type+label
-	// union, closed excluded, IsSessionBeadOrRepairable-filtered). Exact session_name
-	// equality is preserved by comparing the verbatim Info.SessionNameMetadata mirror,
-	// so a padded/mismatched name still misses just as ListByMetadata's exact-value
-	// match did. This is a desired-state read, so the Live tier is not required; a
-	// list error stays fail-safe (treat the dependency as still starting).
-	infos, err := loadOpenSessionInfos(store)
-	if err != nil {
-		return true
-	}
+// dependencySessionStartInFlight reports whether a create of sessionName is
+// still in flight. The open sessions are listed once per pass (the first check
+// of the pass pays for it); a list error stays fail-safe and answers true
+// (still starting).
+func dependencySessionStartInFlight(store beads.Store, sessionName string, cfg *config.City, clk clock.Clock, pass *dependencyProbePass) bool {
 	var startupTimeout time.Duration
 	if cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
-	for _, info := range infos {
-		if info.SessionNameMetadata != sessionName {
-			continue
-		}
-		if pendingCreateStartInFlightInfo(info, clk, startupTimeout) {
-			return true
-		}
+	var list listOpenSessions
+	if store != nil {
+		list = func() ([]sessionpkg.Info, error) { return loadOpenSessionInfos(store) }
 	}
-	return false
+	return pass.startInFlight(list, sessionName, startupTimeout, clk)
 }
 
 func isSessionBead(session beads.Bead) bool {
@@ -1321,7 +1393,7 @@ func candidateWaveOrder(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
-	admitted admittedStartLookup,
+	pass *dependencyProbePass,
 ) (map[int]int, bool) {
 	if len(candidates) == 0 {
 		return map[int]int{}, true
@@ -1346,7 +1418,7 @@ func candidateWaveOrder(
 			continue
 		}
 		for _, dep := range cfgAgent.DependsOn {
-			if dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, admitted) {
+			if dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, pass) {
 				continue
 			}
 			if candidateTemplates[dep] {
@@ -1379,15 +1451,86 @@ func prepareStartCandidate(
 	return prepared, err
 }
 
+// tickSessionLockWait bounds how long the tick goroutine waits for one
+// session's mutation lock at the start gate, the pending-create rollback and
+// pending-create recovery. A session whose lock is still held after it is
+// skipped for this tick and retried on the next, so one slow holder cannot
+// stall the loop for every other session.
+const tickSessionLockWait = 250 * time.Millisecond
+
+// tickSessionLockContext returns the context that bounds one tick-side wait
+// for a session mutation lock: ctx cut off after tickSessionLockWait. A nil ctx
+// is treated as context.Background().
+func tickSessionLockContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, tickSessionLockWait)
+}
+
+// startSessionLockBusy reports whether candidate's session mutation lock is
+// still held by another goroutine after tickSessionLockWait. It decides only
+// that: a free lock is released again at once, so the answer is a hint, and
+// prepare's own bounded acquire stays the authority. Candidates without a
+// session bead or front door are never busy, and an acquire failing for any
+// other reason is left for prepare to report.
+func startSessionLockBusy(ctx context.Context, candidate startCandidate, sessFront *sessionpkg.Store) bool {
+	id := strings.TrimSpace(candidate.info.ID)
+	if id == "" || sessFront == nil {
+		return false
+	}
+	lockCtx, cancel := tickSessionLockContext(ctx)
+	defer cancel()
+	err := sessionpkg.WithSessionMutationLockContext(lockCtx, id, func() error { return nil })
+	return errors.Is(err, sessionpkg.ErrSessionMutationBusy)
+}
+
+// errStartUserHeld refuses a legacy start whose locked re-read shows an
+// operator's user hold (sleep_intent=user-hold).
+var errStartUserHeld = errors.New("an operator holds the session (user-hold); start skipped")
+
+// errStartCandidateDeferred means preparation could not safely establish
+// whether the runtime belongs to this row. Like a start-time unavailable
+// observation, it is a retryable deferral rather than a failed restart.
+var errStartCandidateDeferred = errors.New("session start preparation deferred")
+
+// errStartCandidateReusePriorIdentity signals that a live runtime still has
+// the incarnation this attempt replaced during PreWake. The caller commits
+// successful reuse while restoring the complete prior input fence.
+var errStartCandidateReusePriorIdentity = errors.New("live runtime retains prior session identity")
+
+var errStartRuntimeIdentityUnavailable = errors.New("start runtime identity unavailable")
+
+// plannerStartProbeBound caps pre-wake liveness and identity reads so a slow
+// runtime cannot hold the mutation lock for the full observation window.
+var plannerStartProbeBound = 3 * time.Second
+
+// unansweredBoundedObservation reports that a bounded observation produced no
+// answer, either because its context ended or the same key was already
+// outstanding.
+func unansweredBoundedObservation(err error) bool {
+	return errors.Is(err, worker.ErrObservationUnanswered) || errors.Is(err, worker.ErrObservationOutstanding)
+}
+
+func startResultRequiresStoreOnlyCommit(result startResult) bool {
+	// Every planner check after a result must use this predicate before making
+	// any provider call by session name. Deferred commits remain store-only too.
+	return result.abandoned || result.startBoundaryLivenessUnanswered || result.storeOnly
+}
+
+func startRuntimeIdentityUnavailable(reason string, identity pendingCreateIdentity) error {
+	err := fmt.Errorf("%w: %s: %w", errStartRuntimeIdentityUnavailable, reason, runtime.ErrRuntimeUnavailable)
+	if identity.unansweredErr != nil {
+		err = fmt.Errorf("%w: %w", err, identity.unansweredErr)
+	}
+	return err
+}
+
 // prepareStartCandidateForCity prepares a start for candidate within the city at
 // cityPath, timing its phases on clk for the start's trace record and lifecycle
 // line. workDirResolver resolves the task work dir; dispatchSources read the
 // session's trigger bead for opt_* pins when it holds no claimed work, and the
 // zero value reads the session store only, for a same-store trigger stamp.
-// errStartUserHeld refuses a legacy start whose locked re-read shows an
-// operator's user hold (sleep_intent=user-hold).
-var errStartUserHeld = errors.New("an operator holds the session (user-hold); start skipped")
-
 func prepareStartCandidateForCity(
 	candidate startCandidate,
 	cityPath string,
@@ -1408,8 +1551,28 @@ func prepareStartCandidateForCity(
 		}
 	}()
 	var undo preWakeUndo
+	runtimeAlreadyAlive := false
+	preWakeLivenessUnanswered := false
+	var preWakeLivenessUnansweredErr error
+	if candidate.lease != nil && sp != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), plannerStartProbeBound)
+		running, alive, err := observeRuntimeProviderLivenessBounded(ctx, cityPath, sp, candidate.name(), startCandidateProcessNames(candidate, cfg))
+		cancel()
+		if err != nil && !unansweredBoundedObservation(err) {
+			return nil, timings, fmt.Errorf("%w: observing runtime %q before pre-wake: %w", errStartCandidateDeferred, candidate.name(), err)
+		}
+		preWakeLivenessUnanswered = unansweredBoundedObservation(err)
+		if preWakeLivenessUnanswered {
+			preWakeLivenessUnansweredErr = err
+		}
+		runtimeAlreadyAlive = err == nil && running && alive
+	}
 	if id := strings.TrimSpace(candidate.info.ID); id != "" && store != nil {
-		if err := sessionpkg.WithSessionMutationLock(id, func() error {
+		// Bound the mutation lock wait on both paths. A busy lock
+		// returns an error wrapping ErrSessionMutationBusy with nothing written.
+		lockCtx, cancelLock := tickSessionLockContext(context.Background())
+		defer cancelLock()
+		if err := sessionpkg.WithSessionMutationLockContext(lockCtx, id, func() error {
 			sessFront := sessionFrontDoor(store)
 			// GENUINE store re-Get (WI-6 R4): the whole bead is reloaded through the
 			// session front door AS Info (template_overrides can change out of band,
@@ -1430,6 +1593,36 @@ func prepareStartCandidateForCity(
 			// controller never starts a row the operator holds.
 			if sessionpkg.DispositionOfInfo(current).KeepsSlot() {
 				return errStartUserHeld
+			}
+			if persisted.Status == "closed" {
+				return fmt.Errorf("%w: %w", errPreWakeSuperseded, sessionpkg.ErrMintClosed)
+			}
+			if runtimeAlreadyAlive {
+				identityCtx, identityCancel := context.WithTimeout(context.Background(), plannerStartProbeBound)
+				identity := readPendingCreateIdentityBounded(identityCtx, cityPath, current, candidate.name(), sp)
+				identityCancel()
+				if identity.unansweredErr != nil {
+					return fmt.Errorf("%w: %w", errStartCandidateDeferred,
+						startRuntimeIdentityUnavailable(fmt.Sprintf("live runtime %q identity is unverifiable", candidate.name()), identity))
+				}
+				if identity.matchesExpectedInstanceToken() {
+					// An already-live runtime must be attributed by its exact
+					// instance token before it can be nudged or committed. Reuse it
+					// without PreWake; the success commit below still converges its
+					// lifecycle and configuration metadata.
+					candidate.info = current
+					candidate.reuseExistingRuntime = true
+					return nil
+				}
+				if identity.attribution() == pendingCreateRuntimeUnknown {
+					return fmt.Errorf("%w: live runtime %q identity is unverifiable: %s", errStartCandidateDeferred, candidate.name(), strings.Join(identity.failed, "; "))
+				}
+				if !current.PendingCreateClaim {
+					return fmt.Errorf("%w: live runtime %q does not carry this session incarnation", errStartCandidateDeferred, candidate.name())
+				}
+				// Let a pending create reach the start boundary. Its explicit
+				// ErrSessionExists guard records the collision and rolls the create
+				// back without nudging or stopping a foreign live runtime.
 			}
 			// preWakeCommit persists its PreWakePatch through the front door and returns
 			// the batch; folding it onto the freshly re-read Info keeps the twin
@@ -1460,7 +1653,7 @@ func prepareStartCandidateForCity(
 	}
 	if store != nil && refreshesNamedStartCandidate(candidate, cfg) {
 		namedSnapshotBegin := prepareClockNow(clk)
-		candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, clk, stderr)
+		candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, dispatchSources.namedStamp, clk, stderr)
 		timings.record(preparePhaseNamedSnapshot, prepareElapsed(clk, namedSnapshotBegin))
 	}
 	// buildPreparedStart folds its own post-append mutations (stale-resume clears,
@@ -1473,9 +1666,13 @@ func prepareStartCandidateForCity(
 	buildBegin := prepareClockNow(clk)
 	prepared, _, err = buildPreparedStartWithWorkDirResolver(candidate, cityPath, cfg, store, workDirResolver, dispatchSources)
 	timings.record(preparePhaseBuild, prepareElapsed(clk, buildBegin))
-	if prepared != nil && undo.written != nil {
-		undo.token = prepared.candidate.info.InstanceToken
-		prepared.preWakeUndo = undo
+	if prepared != nil {
+		prepared.preWakeLivenessUnanswered = preWakeLivenessUnanswered
+		prepared.preWakeLivenessUnansweredErr = preWakeLivenessUnansweredErr
+		if undo.written != nil {
+			undo.token = prepared.candidate.info.InstanceToken
+			prepared.preWakeUndo = undo
+		}
 	}
 	return prepared, timings, err
 }
@@ -1509,6 +1706,7 @@ func refreshConfiguredNamedStartCandidate(
 	cfg *config.City,
 	sp runtime.Provider,
 	store beads.Store,
+	trigger warmClaimTriggerResolver,
 	clk clock.Clock,
 	stderr io.Writer,
 ) startCandidate {
@@ -1525,7 +1723,7 @@ func refreshConfiguredNamedStartCandidate(
 		}
 		return candidate
 	}
-	refreshed, refreshedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, snapshot.OpenInfos(), candidate.info, clk, stderr)
+	refreshed, refreshedInfo, err := resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, trigger, snapshot.OpenInfos(), candidate.info, clk, stderr)
 	if err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: refreshing named session start %s: %v\n", candidate.name(), err) //nolint:errcheck
@@ -1542,6 +1740,20 @@ func refreshConfiguredNamedStartCandidate(
 	// demand-spawned for the stamp the clear just removed.
 	candidate.info = refreshedInfo
 	return candidate
+}
+
+// startCandidateProcessNames returns the best available configured process
+// hints before the full named-session refresh runs. The first liveness check
+// happens before that refresh, so fall back to the configured template's hints
+// when the planner snapshot has not carried them yet.
+func startCandidateProcessNames(candidate startCandidate, cfg *config.City) []string {
+	if len(candidate.tp.Hints.ProcessNames) != 0 || cfg == nil {
+		return candidate.tp.Hints.ProcessNames
+	}
+	if agent := findAgentByTemplate(cfg, candidate.logicalTemplate(cfg)); agent != nil {
+		return agent.ProcessNames
+	}
+	return nil
 }
 
 func buildPreparedStart(
@@ -1605,11 +1817,16 @@ func buildPreparedStartWithTranscript(
 	// Apply template_overrides from bead metadata. These are per-session
 	// schema option overrides (e.g., {"model":"opus","effort":"high"}) that
 	// override the agent's default CLI flags for specific options.
-	// Build complete options: effective defaults + explicit overrides so
-	// unoverridden defaults are preserved when replaceSchemaFlags strips all
-	// schema flags.
-	sessionOverrides := parseSessionTemplateOverridesForLaunch(candidate.info)
-	applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, sessionOverrides)
+	// The defaults they leave alone stay on the command line; one that an
+	// override replaces does not.
+	sessionOverrides, err := parseSessionTemplateOverridesForLaunch(candidate.info)
+	if err != nil {
+		return nil, candidate.info, &startRefusal{seat: candidate.info, err: err}
+	}
+	if err := applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, sessionOverrides); err != nil {
+		return nil, candidate.info, &startRefusal{seat: candidate.info, err: err}
+	}
+	agentCfg.PermissionRestriction = tp.ResolvedProvider.WrittenRestriction(sessionOverrides)
 
 	coreHash := runtime.CoreFingerprint(agentCfg)
 	coreBreakdown := runtime.CoreFingerprintBreakdown(agentCfg)
@@ -1625,21 +1842,39 @@ func buildPreparedStartWithTranscript(
 
 	// Work beads may carry one-shot provider option overrides as opt_<key>
 	// metadata, where <key> is an OptionsSchema key such as "model" or
-	// "effort". The source is the session's claimed in-progress bead, or —
+	// "effort". The source is the session's claimed in-progress work, or —
 	// when it holds none, as a pool slot spawned on unassigned demand does —
 	// its trigger bead. Apply them after core/live hash calculation because
 	// they are dispatch inputs from the current work bead, not durable session
-	// config. Explicit session template_overrides still win per key.
-	dispatchOptions := resolveDispatchOptionOverrides(candidate, cityPath, cfg, store, tp.ResolvedProvider, dispatchSources)
-	if len(dispatchOptions) > 0 {
-		launchOverrides := make(map[string]string, len(dispatchOptions))
-		for k, v := range dispatchOptions {
-			launchOverrides[k] = v
+	// config. Explicit session template_overrides still win per key. A runtime
+	// that already runs keeps the options it was launched with.
+	workPermissions := candidate.info.WorkPermissions
+	if !candidate.reuseExistingRuntime && !dispatchSources.adopts {
+		work, err := resolveDispatchOptionOverrides(candidate, cityPath, cfg, store, tp.ResolvedProvider, sessionOverrides, dispatchSources)
+		if err != nil {
+			return nil, candidate.info, err
 		}
-		for k, v := range sessionOverrides {
-			launchOverrides[k] = v
+		if len(work.values) > 0 {
+			launchOverrides := maps.Clone(work.values)
+			maps.Copy(launchOverrides, sessionOverrides)
+			agentCfg.Command = tp.Command
+			if err := applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, launchOverrides); err != nil {
+				// Each of its beads could be launched alone, so none is at fault.
+				return nil, candidate.info, &startRefusal{seat: candidate.info, err: fmt.Errorf("options of the work it has claimed: %w", err)}
+			}
+			agentCfg.PermissionRestriction = tp.ResolvedProvider.WrittenRestriction(launchOverrides)
 		}
-		applySchemaOptionOverridesForLaunch(&agentCfg, &tp, candidate.info.ID, launchOverrides)
+		// Recorded before the launch, for the starts that read no work
+		// (session.WithWorkPermissions). A v2 effect writes them itself.
+		workPermissions = sessionpkg.EncodeWorkPermissions(work.permissions)
+		if transcript == nil && workPermissions != candidate.info.WorkPermissions {
+			if store != nil && candidate.info.ID != "" {
+				if err := sessionFrontDoor(store).SetMarker(candidate.info.ID, sessionpkg.WorkPermissionsMetadataKey, workPermissions); err != nil {
+					return nil, candidate.info, fmt.Errorf("storing the permission options of its work: %w", err)
+				}
+			}
+			candidate.info = candidate.info.ApplyPatch(sessionpkg.MetadataPatch{sessionpkg.WorkPermissionsMetadataKey: workPermissions})
+		}
 	}
 
 	preOverrideWorkDir := agentCfg.WorkDir
@@ -1771,6 +2006,7 @@ func buildPreparedStartWithTranscript(
 			return nil, candidate.info, err
 		}
 	}
+	agentCfg.FreshCommand = agentCfg.Command
 	if sk := candidate.info.SessionKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
 		agentCfg.Command = resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
 		resumed = sessionCommandResumes(parentSID, tp.ResolvedProvider, firstStart, forceFresh)
@@ -1779,7 +2015,7 @@ func buildPreparedStartWithTranscript(
 	// S19 priming confirmation (write-only in Stage 2): a marker is stamped only
 	// when the pure delivery decision holds AND this incarnation is a fresh
 	// launch — the exact complement of the resume override below, which swaps in
-	// restartPromptNudge and delivers nothing. Reading the env marker instead
+	// resumeStartupPromptPlan and delivers nothing. Reading the env marker instead
 	// would mis-stamp every resume (it is re-set to "1" for hook consumption).
 	promptDelivered := delivery.Delivered && (firstStart || forceFresh || !hasResumeKey)
 	// prompt_hash is the sha256 of the rendered startup TEMPLATE prompt (tp.Prompt)
@@ -1790,7 +2026,7 @@ func buildPreparedStartWithTranscript(
 	// make the stored hash never match the re-derivation and re-prime forever.
 	promptHash := sessionpkg.PromptHash(tp.Prompt)
 	if !firstStart && !forceFresh && hasResumeKey {
-		resumeStartupPromptPlan(tp.Prompt, tp.Hints.Nudge).applyTo(&agentCfg)
+		resumeStartupPromptPlan(tp.startupPromptSource()).applyTo(&agentCfg)
 	}
 	// Initial message: append to prompt on first start only, reusing the
 	// overrides parsed once by parseSessionTemplateOverridesForLaunch above.
@@ -1867,6 +2103,7 @@ func buildPreparedStartWithTranscript(
 		transcriptRoots:        transcriptRoots,
 		conversationReset:      conversationReset,
 		resumed:                resumed,
+		workPermissions:        workPermissions,
 	}, candidate.info, nil
 }
 
@@ -2026,47 +2263,46 @@ func sessionDemandSpawnEnv(info sessionpkg.Info) map[string]string {
 // parseSessionTemplateOverridesForLaunch decodes the per-session template_overrides
 // off the typed twin (Info.TemplateOverrides, verbatim) instead of re-projecting the
 // raw bead. template_overrides is not mutated on the start-prep path, so the
-// append-captured Info is coherent here.
-func parseSessionTemplateOverridesForLaunch(info sessionpkg.Info) map[string]string {
+// append-captured Info is coherent here. Overrides that cannot be read are an
+// error: a launch without them could leave out a restriction.
+func parseSessionTemplateOverridesForLaunch(info sessionpkg.Info) (map[string]string, error) {
 	overrides, err := sessionpkg.ParseTemplateOverridesFromInfo(info)
 	if err != nil {
-		log.Printf("session %s: invalid template_overrides JSON: %v", info.ID, err)
-		return nil
+		return nil, fmt.Errorf("session %s: reading template_overrides: %w", info.ID, err)
 	}
-	return overrides
+	return overrides, nil
 }
 
-func applySchemaOptionOverridesForLaunch(agentCfg *runtime.Config, tp *TemplateParams, sessionID string, overrides map[string]string) {
+// applySchemaOptionOverridesForLaunch applies option overrides to the launch and
+// resume commands. Overrides that cannot be applied are logged and left out,
+// except that a launch may not go ahead without a permission setting somebody
+// asked for: those are an error.
+func applySchemaOptionOverridesForLaunch(agentCfg *runtime.Config, tp *TemplateParams, sessionID string, overrides map[string]string) error {
 	if agentCfg == nil || tp == nil || len(overrides) == 0 {
-		return
+		return nil
 	}
 	resolved := tp.ResolvedProvider
-	if resolved == nil || len(resolved.OptionsSchema) == 0 {
-		return
+	if resolved == nil {
+		return nil
 	}
-	fullOptions := make(map[string]string, len(resolved.EffectiveDefaults))
-	for k, v := range resolved.EffectiveDefaults {
-		fullOptions[k] = v
+	if err := resolved.CheckPermissions(overrides); err != nil {
+		return fmt.Errorf("session %s: applying option overrides: %w", sessionID, err)
 	}
-	for k, v := range overrides {
-		if k == "initial_message" {
-			continue
-		}
-		fullOptions[k] = v
+	if len(resolved.OptionsSchema) == 0 {
+		return nil
 	}
-	args, resolveErr := config.ResolveExplicitOptions(resolved.OptionsSchema, fullOptions)
+	launch, resolveErr := resolved.ApplyOptions(agentCfg.Command, tp.IsACP, overrides)
 	if resolveErr != nil {
 		log.Printf("WARNING: session %s: unhonored template option pin (%v); schema flags not applied", sessionID, resolveErr)
-		return
+		return nil
 	}
-	if len(args) > 0 {
-		agentCfg.Command = replaceSchemaFlags(agentCfg.Command, resolved.OptionsSchema, args)
-	}
+	agentCfg.Command = launch
 	if command, err := config.BuildProviderResumeCommand(resolved, overrides); err == nil && strings.TrimSpace(command) != "" {
 		dup := *resolved
 		dup.ResumeCommand = command
 		tp.ResolvedProvider = &dup
 	}
+	return nil
 }
 
 // trigger, when non-nil, is the residency-correct by-id reader the start path
@@ -2160,26 +2396,57 @@ func retargetPreStartWorkDir(preStart []string, oldWorkDir, newWorkDir string) [
 	return retargeted
 }
 
+// taskWorkDirAssignees lists the assignee identities whose in-progress work
+// names the candidate's launch directory. The bare logical template is one of
+// them, except for a concrete pool session of a template that also backs a
+// configured named session: that bare name is the named session's identity, so
+// its claim would hand the named session's directory to every pool instance.
 func taskWorkDirAssignees(candidate startCandidate, cfg *config.City) []string {
 	if strings.TrimSpace(candidate.info.ID) == "" {
 		return nil
 	}
-	return []string{
+	assignees := []string{
 		candidate.info.ID,
 		candidate.name(),
 		strings.TrimSpace(candidate.info.Alias),
-		candidate.logicalTemplate(cfg),
 	}
+	template := candidate.logicalTemplate(cfg)
+	if isPoolManagedSessionInfo(candidate.info) && !isNamedSessionInfo(candidate.info) && config.FindNamedSession(cfg, template) != nil {
+		return assignees
+	}
+	return append(assignees, template)
 }
 
+// The longest serial observation chain after the provider's startup budget is
+// spent is pre-Start liveness, ErrStateSync recovery, post-start liveness,
+// postStartDeathPane, the shared failure-probe budget and runtime binding on
+// an attributed convergence. Keep one additional observation bound of slack
+// above that maximum; retry/reuse paths are shorter once duplicate
+// runtime-binding reads are removed.
+const maxStartPathObservationBounds = 6
+
 // waveDeadlineSlack is what a start wave may run past its startup timeout
-// before the caller stops waiting for it. A healthy slow start finishes inside
-// startupTimeout plus the serial waits that follow provider Start: the
-// ErrStateSync recovery observation, the post-startup observation and the
-// failure probes. The slack must clear all three
-// (TestWaveDeadlineSlackOutgrowsEveryStartPathBound); it is a variable so
-// tests can shrink it.
-var waveDeadlineSlack = 4 * postStartObservationBound
+// before the caller stops waiting for it. It strictly exceeds the longest
+// serial chain (TestWaveDeadlineSlackOutgrowsEveryStartPathBound); it is a
+// variable so tests can shrink it.
+var waveDeadlineSlack = (maxStartPathObservationBounds + 1) * postStartObservationBound
+
+// startRuntimeLeaseTTL covers the planner's preparation allowance and the
+// complete start-wave deadline. Preparation is charged cumulatively across the
+// planner call and starts are admitted in batches of at most
+// defaultStartDependencyRecheckBatchSize; each admitted batch is prepared
+// before its sync wave runs or async starts are enqueued. Reserve the default
+// 60-second allowance even for direct callers that do not enable the planner's
+// prepare-budget gate; a larger explicit budget takes precedence. This only
+// lengthens the lease and does not change which starts the gate defers.
+// RuntimeLeaseTTL supplies its ordinary margin; include the skew allowance it
+// subtracts from SafeUntil so the full margin remains after the bounded
+// preparation and wave window.
+func startRuntimeLeaseTTL(startupTimeout, prepareBudget time.Duration) time.Duration {
+	prepareWindow := max(defaultStartPrepareBudget, prepareBudget)
+	workWindow := max(startupTimeout, 0) + prepareWindow + waveDeadlineSlack
+	return sessionpkg.RuntimeLeaseTTL(workWindow + sessionpkg.RuntimeLeaseSkewAllowance)
+}
 
 // waveCtxGrace is how long a wave keeps waiting for in-flight starts after its
 // ctx ends. A start that honors ctx reports its own canceled result inside it;
@@ -2197,7 +2464,12 @@ var waveCtxGrace = time.Second
 // TraceOutcomeDeferred, no error) and every start the wave had not yet
 // launched is returned the same way and never launched. Abandoned goroutines
 // keep running and write only to the wave's own slice, never to the returned
-// one. startupTimeout <= 0 sets no deadline; ctx still ends the wait.
+// one. A result that finished after the wave deadline is discarded; during
+// caller-context grace, completed results keep their real outcomes and
+// unanswered-observation markers even if caller cancellation races their done
+// notification. Only starts the wave still waits for when its bound lapses are
+// abandoned.
+// startupTimeout <= 0 sets no deadline; ctx still ends the wait.
 func executePreparedStartWaveForCity(
 	ctx context.Context,
 	prepared []preparedStart,
@@ -2223,12 +2495,23 @@ func executePreparedStartWaveForCity(
 	}
 	stabilityWaiter := resolveStartStabilityWaiter(startOpts.stabilityWaiter)
 	waveStarted := time.Now()
+	waveCtx := ctx
+	if waveCtx == nil {
+		waveCtx = context.Background()
+	}
+	var cancelWave context.CancelFunc
 	var deadline <-chan time.Time
+	var waveDeadlineAt time.Time
 	if startupTimeout > 0 {
-		timer := time.NewTimer(startupTimeout + waveDeadlineSlack)
+		waveDeadlineAt = waveStarted.Add(startupTimeout + waveDeadlineSlack)
+		waveCtx, cancelWave = context.WithDeadline(waveCtx, waveDeadlineAt)
+		timer := time.NewTimer(time.Until(waveDeadlineAt))
 		defer timer.Stop()
 		deadline = timer.C
+	} else {
+		waveCtx, cancelWave = context.WithCancel(waveCtx)
 	}
+	defer cancelWave()
 	var ctxDone <-chan struct{}
 	if ctx != nil {
 		ctxDone = ctx.Done()
@@ -2276,7 +2559,7 @@ launch:
 				<-sem
 				done <- i
 			}()
-			watched, unwatch := watchStartLease(ctx, item)
+			watched, unwatch := watchStartLease(waveCtx, item)
 			defer unwatch()
 			results[i] = runPreparedStartCandidate(watched, item, cityPath, sp, store, cfg, startupTimeout, stabilityWaiter, startOpts.sessionStaleKeyDetectionWaiter, startOpts.warmClaimProbe)
 		}()
@@ -2286,6 +2569,9 @@ collect:
 	for received < launched && !gaveUp {
 		select {
 		case i := <-done:
+			if !waveDeadlineAt.IsZero() && results[i].finished.After(waveDeadlineAt) {
+				break collect
+			}
 			out[i], finished[i] = results[i], true
 			received++
 		case <-deadline:
@@ -2300,6 +2586,9 @@ collect:
 	for drained := false; !drained && received < launched; {
 		select {
 		case i := <-done:
+			if !waveDeadlineAt.IsZero() && results[i].finished.After(waveDeadlineAt) {
+				continue
+			}
 			out[i], finished[i] = results[i], true
 			received++
 		default:
@@ -2311,14 +2600,17 @@ collect:
 		if finished[i] {
 			continue
 		}
+		restoreUnlaunchedIdentity := i >= launched && prepared[i].preWakeLivenessUnanswered && prepared[i].preWakeUndo.written != nil
 		out[i] = startResult{
-			prepared:  prepared[i],
-			outcome:   TraceOutcomeDeferred,
-			started:   waveStarted,
-			finished:  abandonedAt,
-			abandoned: true,
-			// The wave gave up before this start ran; its preparation did.
-			phases: startPhaseTimings{Prepare: prepared[i].prepare},
+			prepared:                            prepared[i],
+			outcome:                             TraceOutcomeDeferred,
+			started:                             waveStarted,
+			finished:                            abandonedAt,
+			abandoned:                           true,
+			providerStartMayHaveBeenCalled:      i < launched,
+			restorePreWakeIdentity:              restoreUnlaunchedIdentity,
+			restorePreWakeIdentityRequiresFence: restoreUnlaunchedIdentity,
+			phases:                              startPhaseTimings{Prepare: prepared[i].prepare},
 		}
 	}
 	return out
@@ -2372,7 +2664,12 @@ func runPreparedStartCandidate(
 				phases:   startPhaseTimings{Prepare: item.prepare},
 			}
 		}
+		result.finished = time.Now()
 	}()
+	var sessFront *sessionpkg.Store
+	if store != nil {
+		sessFront = sessionFrontDoor(store)
+	}
 
 	startCtx := ctx
 	cancel := func() {}
@@ -2382,8 +2679,29 @@ func runPreparedStartCandidate(
 	defer cancel()
 	phases := startPhaseTimings{Prepare: item.prepare}
 	startCallBegin := time.Now()
-	startedFresh, err := startPreparedStartCandidate(startCtx, item, cityPath, store, sp, cfg, &phases, sessionStaleKeyDetectionWaiter, warmClaim)
+	startWitness, err := startPreparedStartCandidate(ctx, startCtx, item, cityPath, store, sp, cfg, &phases, sessionStaleKeyDetectionWaiter, warmClaim)
+	startedFresh := startWitness == sessionpkg.StartRuntimeWitnessProviderStart
+	startBoundaryErr := err
+	startBoundaryUnavailable := errors.Is(startBoundaryErr, runtime.ErrRuntimeUnavailable)
+	startBoundaryLivenessUnanswered := startWitness == sessionpkg.StartRuntimeWitnessUnknown &&
+		unansweredBoundedObservation(startBoundaryErr) &&
+		!errors.Is(startBoundaryErr, errStartRuntimeIdentityUnavailable)
+	preStartUnanswered := item.preWakeLivenessUnanswered
+	preStartUnansweredErr := item.preWakeLivenessUnansweredErr
+	markPreStartUnanswered := func(err error) {
+		if startWitness != sessionpkg.StartRuntimeWitnessProviderStart && unansweredBoundedObservation(err) {
+			preStartUnanswered = true
+			preStartUnansweredErr = errors.Join(preStartUnansweredErr, err)
+		}
+	}
+	markPreStartUnanswered(startBoundaryErr)
+	markPreStartIdentity := func(identity pendingCreateIdentity) {
+		markPreStartUnanswered(identity.unansweredErr)
+	}
+	storeOnly := startWitness != sessionpkg.StartRuntimeWitnessProviderStart &&
+		(preStartUnanswered || errors.Is(startBoundaryErr, errStartRuntimeIdentityUnavailable))
 	startCtxErr := startCtx.Err()
+	currentIdentityPositiveMatch := false
 	// A startup nudge the runtime handed back (one held behind a dialog
 	// under program_status = "on", row A20, or an un-welded exec launch's
 	// first turn) is queued, never typed or failed.
@@ -2399,6 +2717,77 @@ func runPreparedStartCandidate(
 	// it true for the other detection path; neither path ever resets it back
 	// to false.
 	diedDuringStartup := errors.Is(err, runtime.ErrSessionDiedDuringStartup)
+	restorePreWakeIdentity := false
+	restorePreWakeIdentityRequiresFence := false
+	if errors.Is(err, runtime.ErrExistingSessionInitializing) && item.preWakeUndo.written != nil {
+		// The provider's explicit existing-initializing response says it found
+		// an already-created Pod and did not create this attempt's runtime. Its
+		// configured environment can still identify the prior incarnation, so
+		// keep that fence only when the token exactly matches the pre-PreWake
+		// identity; otherwise leave the attempted identity in place.
+		prior := item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{
+			"generation":         item.preWakeUndo.before["generation"],
+			"instance_token":     item.preWakeUndo.before["instance_token"],
+			"continuation_epoch": item.preWakeUndo.before["continuation_epoch"],
+		})
+		identityCtx, cancelIdentity := startAttributionProbeContext(ctx)
+		defer cancelIdentity()
+		priorIdentity := readPendingCreateIdentityBounded(identityCtx, cityPath, prior, item.candidate.name(), sp)
+		restorePreWakeIdentity = priorIdentity.unansweredErr == nil && priorIdentity.matchesExpectedInstanceToken()
+	}
+	if errors.Is(err, errStartCandidateReusePriorIdentity) {
+		err = nil
+		restorePreWakeIdentity = true
+	}
+	// A failed identity attribution is already the reason this result must be
+	// store-only. Do not make another by-name provider call that could turn the
+	// same unverifiable runtime into a commit decision.
+	if !startedFresh && err != nil && !errors.Is(err, errStartRuntimeIdentityUnavailable) &&
+		item.preWakeUndo.written != nil && errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		// The start boundary refused before calling the provider. Re-probe once
+		// through the error-bearing seam; only a proven prior runtime (or a
+		// confirmed absence) permits withdrawing PreWake. Unknown or foreign
+		// state keeps the minted identity so a process that appeared meanwhile
+		// cannot be fenced out.
+		retryProbeCtx, cancelRetryProbe := startAttributionProbeContext(ctx)
+		defer cancelRetryProbe()
+		running, alive, observeErr := observeRuntimeProviderLivenessBounded(retryProbeCtx, cityPath, sp, item.candidate.name(), item.cfg.ProcessNames)
+		markPreStartUnanswered(observeErr)
+		storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart && unansweredBoundedObservation(observeErr)
+		if observeErr == nil {
+			prior := item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{
+				"generation":         item.preWakeUndo.before["generation"],
+				"instance_token":     item.preWakeUndo.before["instance_token"],
+				"continuation_epoch": item.preWakeUndo.before["continuation_epoch"],
+			})
+			priorIdentity := readPendingCreateIdentityBounded(retryProbeCtx, cityPath, prior, item.candidate.name(), sp)
+			currentIdentity := readPendingCreateIdentityBounded(retryProbeCtx, cityPath, item.candidate.info, item.candidate.name(), sp)
+			markPreStartIdentity(priorIdentity)
+			markPreStartIdentity(currentIdentity)
+			storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart &&
+				(unansweredBoundedObservation(priorIdentity.unansweredErr) || unansweredBoundedObservation(currentIdentity.unansweredErr))
+			priorIdentityMatches := priorIdentity.unansweredErr == nil && priorIdentity.matchesExpectedInstanceToken()
+			currentIdentityMatches := currentIdentity.unansweredErr == nil && currentIdentity.matchesExpectedInstanceToken()
+			currentIdentityPositiveMatch = currentIdentityMatches
+			switch {
+			case running && alive && currentIdentityMatches:
+				// A positive match for the minted identity takes precedence over a
+				// prior-identity match from an earlier read. The still-held runtime
+				// lease excludes another supported starter from creating that fence
+				// before cleanup, but it cannot make a current positive observation
+				// safe to roll back.
+				err = nil
+			case priorIdentityMatches:
+				if running && alive {
+					err = nil
+					if !preStartUnanswered {
+						deliverWarmReuseClaimNudge(ctx, sessFront, sp, cfg, prior, warmClaim)
+					}
+				}
+				restorePreWakeIdentity = true
+			}
+		}
+	}
 	// Split start_call into provider.Start and the ErrStateSync recovery
 	// branch (gc-9ha). The recovery branch hits the worker observation
 	// API which can dominate start_call when the runtime is wedged.
@@ -2426,9 +2815,46 @@ func runPreparedStartCandidate(
 	var sessionExistsObservation worker.LiveObservation
 	var sessionExistsObservationErr error
 	if err != nil && errors.Is(err, runtime.ErrSessionExists) && startCtxErr == nil && !errors.Is(err, runtime.ErrRuntimeUnavailable) {
-		sessionExistsObservation, sessionExistsObservationErr = workerObserveSessionTargetBounded(ctx, cityPath, store, sp, cfg, item.candidate.name(), item.cfg.ProcessNames)
-		if errors.Is(sessionExistsObservationErr, runtime.ErrRuntimeUnavailable) {
-			err = fmt.Errorf("observing session %q after start collision: %w", item.candidate.name(), sessionExistsObservationErr)
+		collisionProbeCtx, cancelCollisionProbe := startAttributionProbeContext(ctx)
+		defer cancelCollisionProbe()
+		sessionExistsObservation, sessionExistsObservationErr = workerObserveSessionTargetBounded(collisionProbeCtx, cityPath, store, sp, cfg, item.candidate.name(), item.cfg.ProcessNames)
+		markPreStartUnanswered(sessionExistsObservationErr)
+		storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart &&
+			unansweredBoundedObservation(sessionExistsObservationErr)
+		if sessionExistsObservationErr != nil {
+			err = fmt.Errorf("observing session %q after start collision: %w: %w", item.candidate.name(), runtime.ErrRuntimeUnavailable, sessionExistsObservationErr)
+		}
+		if err != nil && sessionExistsObservationErr == nil && runtimeObservationLive(sessionExistsObservation) && item.preWakeUndo.written != nil {
+			prior := item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{
+				"generation":         item.preWakeUndo.before["generation"],
+				"instance_token":     item.preWakeUndo.before["instance_token"],
+				"continuation_epoch": item.preWakeUndo.before["continuation_epoch"],
+			})
+			priorIdentity := readPendingCreateIdentityBounded(collisionProbeCtx, cityPath, prior, item.candidate.name(), sp)
+			markPreStartIdentity(priorIdentity)
+			storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart &&
+				unansweredBoundedObservation(priorIdentity.unansweredErr)
+			if priorIdentity.unansweredErr == nil && priorIdentity.matchesExpectedInstanceToken() {
+				// Start found the same live incarnation that existed before
+				// PreWake. Withdraw the complete mint in the successful commit.
+				restorePreWakeIdentity = true
+				err = nil
+				if !preStartUnanswered {
+					deliverWarmReuseClaimNudge(ctx, sessFront, sp, cfg, prior, warmClaim)
+				}
+			}
+		}
+		if err != nil && sessionExistsObservationErr == nil && runtimeObservationLive(sessionExistsObservation) && !restorePreWakeIdentity {
+			currentIdentity := readPendingCreateIdentityBounded(collisionProbeCtx, cityPath, item.candidate.info, item.candidate.name(), sp)
+			markPreStartIdentity(currentIdentity)
+			storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart &&
+				unansweredBoundedObservation(currentIdentity.unansweredErr)
+			switch {
+			case currentIdentity.unansweredErr == nil && currentIdentity.matchesExpectedInstanceToken():
+				err = nil
+			case currentIdentity.attribution() == pendingCreateRuntimeUnknown:
+				err = startRuntimeIdentityUnavailable(fmt.Sprintf("observing existing session %q identity", item.candidate.name()), currentIdentity)
+			}
 		}
 	}
 	// Stale session key detection: if the session was started
@@ -2473,8 +2899,21 @@ func runPreparedStartCandidate(
 		}
 		phases.PostStartObserve = time.Since(postStartBegin)
 	}
-	finished := time.Now()
 	livenessUnavailable := errors.Is(err, runtime.ErrRuntimeUnavailable)
+	if item.preWakeLivenessUnanswered && item.preWakeUndo.written != nil &&
+		startWitness == sessionpkg.StartRuntimeWitnessUnknown && startBoundaryUnavailable &&
+		!currentIdentityPositiveMatch {
+		// The pre-PreWake probe could not answer, and the start-boundary probe
+		// returned unavailable before the session layer decided whether to reuse
+		// or call the provider. A later positive match for the minted identity
+		// blocks T1 restoration even if an earlier read matched T1; the held
+		// runtime-name lease excludes another supported starter from creating
+		// that minted identity before the fenced cleanup. Later unanswered probes
+		// do not establish this restoration case.
+		restorePreWakeIdentity = true
+		restorePreWakeIdentityRequiresFence = true
+	}
+	finished := time.Now()
 	capacityRefused := !livenessUnavailable && runtime.IsProviderCapacity(err)
 	rollbackPending := err != nil && !livenessUnavailable && shouldRollbackPendingCreateInfo(item.candidate.info)
 	// The two probes that classify a failed start, the rate-limit screen peek
@@ -2484,7 +2923,7 @@ func runPreparedStartCandidate(
 	// defers without a rollback.
 	probeCtx, cancelProbes := ctx, func() {}
 	if err != nil {
-		probeCtx, cancelProbes = context.WithTimeout(ctx, startFailureProbeBudget)
+		probeCtx, cancelProbes = startAttributionProbeContext(ctx)
 	}
 	defer cancelProbes()
 	// A capacity refusal never peeks for a rate-limit screen: the launcher
@@ -2494,9 +2933,26 @@ func runPreparedStartCandidate(
 	var identity pendingCreateIdentity
 	if err != nil && rollbackPending && !rateLimitScreen {
 		identity = readPendingCreateIdentityBounded(probeCtx, cityPath, item.candidate.info, item.candidate.name(), sp)
+		markPreStartIdentity(identity)
+		storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart &&
+			unansweredBoundedObservation(identity.unansweredErr)
 		attribution = identity.attribution()
+		if errors.Is(err, runtime.ErrSessionExists) {
+			// Shared attribution intentionally keeps its historical ID/generation
+			// compatibility rules. A pending create has a narrower convergence
+			// gate: an occupied live runtime is ours only when its exact token
+			// matches. A failed token read remains unknown and is left alone; a
+			// stale identity stamp on a runtime that is no longer live cannot
+			// converge the create either.
+			if runtimeObservationLive(sessionExistsObservation) {
+				attribution = pendingCreateCollisionAttribution(identity)
+			} else if sessionExistsObservationErr == nil && attribution != pendingCreateRuntimeUnknown {
+				attribution = pendingCreateRuntimeForeign
+			}
+		}
 	}
-	if attribution == pendingCreateRuntimeOurs {
+	storeOnly = storeOnly || startWitness != sessionpkg.StartRuntimeWitnessProviderStart && preStartUnanswered
+	if attribution == pendingCreateRuntimeOurs && !restorePreWakeIdentity && !storeOnly {
 		item.runtimeBinding = startedRuntimeBinding(ctx, cityPath, sp, item.candidate.name())
 		return startResult{
 			prepared:            item,
@@ -2540,12 +2996,12 @@ func runPreparedStartCandidate(
 		unattributedErr = liveIncarnationStartError(err, item.candidate.info, identity)
 		err = nil
 		rollbackPending = false
-	case startCtxErr == context.DeadlineExceeded:
+	case startCtxErr == context.DeadlineExceeded && !restorePreWakeIdentity:
 		outcome = TraceOutcomeDeadlineExceeded
 		if err == nil {
 			err = fmt.Errorf("session %q startup: %w", item.candidate.name(), context.DeadlineExceeded)
 		}
-	case startCtxErr == context.Canceled:
+	case startCtxErr == context.Canceled && !restorePreWakeIdentity:
 		outcome = TraceOutcomeCanceled
 		if err == nil {
 			err = fmt.Errorf("session %q startup: %w", item.candidate.name(), context.Canceled)
@@ -2558,12 +3014,33 @@ func runPreparedStartCandidate(
 			outcome = TraceOutcomeProviderError
 		case rollbackPending:
 			outcome = TraceOutcomeSessionExists
+		case item.preWakeUndo.written != nil:
+			// Do not commit an occupied runtime whose identity does not match
+			// either the attempt or the pre-PreWake incarnation. Keep this as a
+			// retryable deferral until the owner can attribute it or it exits.
+			outcome = TraceOutcomeDeferred
+			unattributedErr = err
+			err = nil
 		default:
+			// Legacy and runtime-only rows have no minted fence to protect. Keep
+			// their established live-collision convergence behavior.
 			outcome = TraceOutcomeSessionExists
 			err = nil
 		}
 	default:
 		outcome = TraceOutcomeProviderError
+	}
+	if storeOnly {
+		if err != nil && unattributedErr == nil {
+			unattributedErr = err
+		}
+		if preStartUnansweredErr != nil {
+			unattributedErr = errors.Join(unattributedErr, fmt.Errorf("pre-start observation unanswered: %w", preStartUnansweredErr))
+		}
+		outcome = TraceOutcomeDeferred
+		err = nil
+		rollbackPending = false
+		rateLimitScreen = false
 	}
 	if err == nil {
 		rateLimitScreen = false
@@ -2572,24 +3049,64 @@ func runPreparedStartCandidate(
 		item.runtimeBinding = startedRuntimeBinding(ctx, cityPath, sp, item.candidate.name())
 	}
 	return startResult{
-		prepared:            item,
-		err:                 err,
-		outcome:             outcome,
-		started:             started,
-		finished:            finished,
-		rollbackPending:     rollbackPending,
-		rateLimitScreen:     rateLimitScreen,
-		providerStartCalled: startedFresh,
-		diedDuringStartup:   diedDuringStartup,
-		diedPane:            diedPane,
-		unattributedErr:     unattributedErr,
-		provider:            sp,
-		phases:              phases,
+		prepared:                            item,
+		err:                                 err,
+		outcome:                             outcome,
+		started:                             started,
+		finished:                            finished,
+		rollbackPending:                     rollbackPending,
+		rateLimitScreen:                     rateLimitScreen,
+		providerStartCalled:                 startedFresh,
+		diedDuringStartup:                   diedDuringStartup,
+		diedPane:                            diedPane,
+		unattributedErr:                     unattributedErr,
+		provider:                            sp,
+		restorePreWakeIdentity:              restorePreWakeIdentity,
+		restorePreWakeIdentityRequiresFence: restorePreWakeIdentityRequiresFence,
+		startBoundaryLivenessUnanswered:     startBoundaryLivenessUnanswered && outcome == TraceOutcomeDeferred,
+		storeOnly:                           storeOnly,
+		phases:                              phases,
 	}
 }
 
 func startOutcomeDefersCommit(outcome TraceOutcomeCode) bool {
 	return outcome == TraceOutcomeSessionInitializing || outcome == TraceOutcomeDeferred
+}
+
+func startResultRestoresPreWakeIdentity(result startResult) bool {
+	// The restore flag carries positive evidence that the prior runtime still
+	// owns the name. A wave-abandoned launched call may still have reached
+	// Provider.Start before reporting, so that uncertainty blocks restoration.
+	return result.restorePreWakeIdentity && !result.providerStartMayHaveBeenCalled
+}
+
+func startResultRequiresFencedIdentityRestore(result startResult) bool {
+	return result.restorePreWakeIdentityRequiresFence && startResultRestoresPreWakeIdentity(result)
+}
+
+// restoreUnattemptedStartCircuitBreaker removes this attempt's restart record
+// when its result is store-only, or it safely restores the prior incarnation,
+// and the session layer never reached Provider.Start. A launched call
+// abandoned by the wave may still have started the runtime, so it keeps its
+// breaker record.
+func restoreUnattemptedStartCircuitBreaker(result startResult, sessFront *sessionpkg.Store, stderr io.Writer) {
+	if result.providerStartCalled || result.providerStartMayHaveBeenCalled ||
+		(!startResultRequiresStoreOnlyCommit(result) && !startResultRestoresPreWakeIdentity(result)) {
+		return
+	}
+	prepared := result.prepared
+	if prepared.circuitBreaker == nil || prepared.circuitBreakerIdentity == "" {
+		return
+	}
+	prepared.circuitBreaker.restoreEntrySnapshot(
+		sessFront,
+		prepared.candidate.lease,
+		prepared.candidate.info.ID,
+		prepared.circuitBreakerIdentity,
+		prepared.circuitBreakerBefore,
+		prepared.circuitBreakerRecordedAt,
+		stderr,
+	)
 }
 
 // appendInitialMessageToStartupNudge composes the startup nudge that carries
@@ -2773,13 +3290,21 @@ func enqueuePreparedStartWaveForCity(
 				// failure exit leaves the record observable before it
 				// releases.
 				recordFailure(TraceOutcomeContextCanceled, ctx.Err(), startPhaseTimings{})
+				if reserved.undoRestart != nil {
+					reserved.undoRestart()
+				}
 				reserved.drop("context_canceled", ctx.Err())
 			} else if prepared, timings, err := prepareAsyncStart(prepare, reserved.candidate); err != nil {
 				// The hold lands before the undo gives back the lease, slot
 				// and registry entry, so a pass that can admit the session
 				// again finds it held.
-				failedAt := prepareClockNow(clk)
-				held = reserved.tracker.holdFailedPreparation(reserved.candidate.info.ID, failedAt, failedAt.Add(asyncPrepareFailureHold(cfg)))
+				// Refusals park the offending work or use startup health backoff.
+				// A session-wide hold would also block corrected or unrelated work.
+				var refusal *startRefusal
+				if !errors.As(err, &refusal) && !errors.Is(err, sessionpkg.ErrSessionMutationBusy) && !errors.Is(err, errStartCandidateDeferred) {
+					failedAt := prepareClockNow(clk)
+					held = reserved.tracker.holdFailedPreparation(reserved.candidate.info.ID, failedAt, failedAt.Add(asyncPrepareFailureHold(cfg)))
+				}
 				if errors.Is(err, errPreparePanicked) {
 					// Preparation stopped between its own writes, so its
 					// row gets the marker clear a failed prepare gets (a
@@ -2800,10 +3325,16 @@ func enqueuePreparedStartWaveForCity(
 				// release with context_canceled.
 				phases := startPhaseTimings{Prepare: timings}
 				recordFailure(TraceOutcomeContextCanceled, ctx.Err(), phases)
-				restorePreWakeState(*prepared, sessFront, stderr)
+				if reserved.finishPreparation != nil {
+					reserved.finishPreparation(prepared)
+				}
+				cleanupNeverLaunchedPreparedStarts([]preparedStart{*prepared}, sessFront, clk, rec, wave, stdout, stderr, trace)
 				reserved.drop("context_canceled", ctx.Err(), phases)
 			} else {
 				item = prepared
+				if reserved.finishPreparation != nil {
+					reserved.finishPreparation(item)
+				}
 			}
 			if item == nil {
 				// Nothing launched: the undo restored or cleared the row and
@@ -2921,7 +3452,7 @@ func commitAsyncStartResultWithContext(
 		return false
 	}
 	if refreshed.err != nil && refreshed.rollbackPending {
-		identity := readPendingCreateIdentity(refreshed.prepared.candidate.info, refreshed.prepared.candidate.name(), sp)
+		identity := readPendingCreateIdentityBounded(context.Background(), refreshed.prepared.cfg.Env["GC_CITY_PATH"], refreshed.prepared.candidate.info, refreshed.prepared.candidate.name(), sp)
 		switch identity.attribution() {
 		case pendingCreateRuntimeOurs:
 			refreshed.err = nil
@@ -2948,7 +3479,7 @@ func commitAsyncStartResultWithContext(
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
-		if startOutcomeDefersCommit(refreshed.outcome) {
+		if startOutcomeDefersCommit(refreshed.outcome) || startResultRequiresStoreOnlyCommit(refreshed) {
 			return commitStartResultTraced(refreshed, sessFront, clk, rec, wave, stdout, stderr, trace) == startCommitSucceeded
 		}
 		if refreshed.err != nil && refreshed.rollbackPending {
@@ -2964,12 +3495,12 @@ func commitAsyncStartResultWithContext(
 		if refreshed.err == nil && shouldRollbackPendingCreateInfo(refreshed.prepared.candidate.info) &&
 			releaseRowOwnedRuntime(refreshed.prepared.candidate.info, sp, stderr, nil, nil) {
 			stopStaleAsyncStartRuntime(refreshed, sp, stderr)
-			rollbackPendingCreate(refreshed.prepared.candidate.info, sessFront, clk.Now().UTC(), stderr)
+			rollbackPendingCreate(context.Background(), refreshed.prepared.candidate.info, sessFront, clk.Now().UTC(), stderr)
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, template, "context_canceled", refreshed.started, time.Now(), ctx.Err(), refreshed.phases)
 		return false
 	}
-	if sp != nil && refreshed.err == nil && !startOutcomeDefersCommit(refreshed.outcome) {
+	if sp != nil && refreshed.err == nil && !startOutcomeDefersCommit(refreshed.outcome) && !startResultRequiresStoreOnlyCommit(refreshed) {
 		_ = clearReconcilerDrainAckMetadata(sp, refreshed.prepared.candidate.name())
 	}
 	verdict := commitStartResultTraced(refreshed, sessFront, clk, rec, wave, stdout, stderr, trace)
@@ -2990,9 +3521,13 @@ func commitAsyncStartResultWithContext(
 // close a bead and free an alias from. It keeps the lease handling below and
 // retries next tick.
 func settleUncommittedAsyncStart(result startResult, refresh asyncStartRefreshVerdict, sp runtime.Provider, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) string {
+	restoreUnattemptedStartCircuitBreaker(result, sessFront, stderr)
+	if startResultRestoresPreWakeIdentity(result) {
+		restorePreWakeStateWithIdentity(result.prepared, sessFront, stderr, true, startResultRequiresFencedIdentityRestore(result))
+	}
 	// A capacity refusal holds its row like a deferral: the endpoint, not
 	// this session, failed.
-	deferred := startOutcomeDefersCommit(result.outcome) || result.capacityRefused
+	deferred := startOutcomeDefersCommit(result.outcome) || startResultRequiresStoreOnlyCommit(result) || result.capacityRefused
 	switch {
 	case refresh.rollbackPendingCreate && !deferred:
 		// The rollback frees the alias, so it waits until the runtime this
@@ -3018,7 +3553,9 @@ func settleUncommittedAsyncStart(result startResult, refresh asyncStartRefreshVe
 			restorePreWakeState(result.prepared, sessFront, stderr)
 			return string(TraceOutcomeCapacityRefused)
 		}
-		clearPendingStartInFlightLease(result.prepared.candidate.info.ID, sessFront, stderr)
+		if !startResultRestoresPreWakeIdentity(result) {
+			clearPendingStartInFlightLease(result.prepared.candidate.info.ID, sessFront, stderr)
+		}
 		return "async_start_refresh_failed"
 	}
 	return "stale_async_start"
@@ -3202,7 +3739,8 @@ func asyncStartIdentityMatchesInfo(prepared, current sessionpkg.Info) bool {
 }
 
 func startPreparedStartCandidate(
-	ctx context.Context,
+	observationCtx context.Context,
+	startCtx context.Context,
 	item preparedStart,
 	cityPath string,
 	store beads.Store,
@@ -3211,17 +3749,93 @@ func startPreparedStartCandidate(
 	phases *startPhaseTimings,
 	staleKeyDetectionWaiter sessionpkg.StaleKeyDetectionWaiter,
 	warmClaim warmClaimTriggerProbe,
-) (bool, error) {
+) (sessionpkg.StartRuntimeWitness, error) {
+	if observationCtx == nil {
+		observationCtx = context.Background()
+	}
+	if startCtx == nil {
+		startCtx = observationCtx
+	}
 	name := item.candidate.name()
+	var sessFront *sessionpkg.Store
+	if store != nil {
+		sessFront = sessionFrontDoor(store)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(observationCtx, postStartObservationBound)
+	defer cancelProbe()
 	if sp != nil {
-		running, alive, err := observeRuntimeProviderLiveness(sp, name, item.cfg.ProcessNames)
+		running, alive, err := observeRuntimeProviderLivenessBounded(probeCtx, cityPath, sp, name, item.cfg.ProcessNames)
+		if probeCtx.Err() != nil {
+			return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf(
+				"start boundary for runtime %q ended before it could be used: %w: %w: %w",
+				name, worker.ErrObservationUnanswered, runtime.ErrRuntimeUnavailable, probeCtx.Err(),
+			)
+		}
 		if err != nil {
-			return false, err
+			return sessionpkg.StartRuntimeWitnessUnknown, err
+		}
+		if item.candidate.reuseExistingRuntime {
+			if !running || !alive {
+				// Preparation deliberately skipped PreWake. If the runtime stopped
+				// meanwhile, retry from the planner so the next attempt can mint
+				// before Start.
+				return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("runtime %q changed during warm reuse: %w", name, runtime.ErrRuntimeUnavailable)
+			}
+			identity := readPendingCreateIdentityBounded(probeCtx, cityPath, item.candidate.info, name, sp)
+			if identity.unansweredErr != nil {
+				return sessionpkg.StartRuntimeWitnessUnknown, startRuntimeIdentityUnavailable(
+					fmt.Sprintf("runtime %q identity changed during warm reuse", name), identity)
+			}
+			if !identity.matchesExpectedInstanceToken() {
+				return sessionpkg.StartRuntimeWitnessUnknown, startRuntimeIdentityUnavailable(
+					fmt.Sprintf("runtime %q identity changed during warm reuse", name), identity)
+			}
+			if !item.preWakeLivenessUnanswered {
+				deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, item.candidate.info, warmClaim)
+			}
+			return sessionpkg.StartRuntimeWitnessUnknown, nil
 		}
 		if running {
 			if alive {
-				if shouldRollbackPendingCreateInfo(item.candidate.info) && attributePendingCreateRuntime(item.candidate.info, name, sp) != pendingCreateRuntimeOurs {
-					return false, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
+				if item.preWakeUndo.written != nil {
+					prior := item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{
+						"generation":         item.preWakeUndo.before["generation"],
+						"instance_token":     item.preWakeUndo.before["instance_token"],
+						"continuation_epoch": item.preWakeUndo.before["continuation_epoch"],
+					})
+					priorIdentity := readPendingCreateIdentityBounded(probeCtx, cityPath, prior, name, sp)
+					if priorIdentity.unansweredErr != nil {
+						return sessionpkg.StartRuntimeWitnessUnknown, startRuntimeIdentityUnavailable(
+							fmt.Sprintf("runtime %q prior identity is unverifiable after pre-wake", name), priorIdentity)
+					}
+					if priorIdentity.matchesExpectedInstanceToken() {
+						if !item.preWakeLivenessUnanswered {
+							deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, prior, warmClaim)
+						}
+						return sessionpkg.StartRuntimeWitnessUnknown, errStartCandidateReusePriorIdentity
+					}
+					if priorIdentity.attribution() == pendingCreateRuntimeUnknown {
+						return sessionpkg.StartRuntimeWitnessUnknown, startRuntimeIdentityUnavailable(
+							fmt.Sprintf("runtime %q prior identity is unverifiable after pre-wake", name), priorIdentity)
+					}
+				}
+				// Identity is required when this start minted an incarnation or
+				// when a pending create owns the runtime name. A legacy/runtime-only
+				// target has no persisted fence to compare, so preserve its historic
+				// already-running behavior.
+				if item.preWakeUndo.written != nil || shouldRollbackPendingCreateInfo(item.candidate.info) {
+					currentIdentity := readPendingCreateIdentityBounded(probeCtx, cityPath, item.candidate.info, name, sp)
+					if currentIdentity.unansweredErr != nil {
+						return sessionpkg.StartRuntimeWitnessUnknown, startRuntimeIdentityUnavailable(
+							fmt.Sprintf("runtime %q identity is unverifiable at start boundary", name), currentIdentity)
+					}
+					if !currentIdentity.matchesExpectedInstanceToken() {
+						if currentIdentity.attribution() == pendingCreateRuntimeUnknown {
+							return sessionpkg.StartRuntimeWitnessUnknown, startRuntimeIdentityUnavailable(
+								fmt.Sprintf("runtime %q identity is unverifiable at start boundary", name), currentIdentity)
+						}
+						return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("%w: session %q has a live runtime with a different identity", runtime.ErrSessionExists, name)
+					}
 				}
 				// Warm reuse: the slot is already up, so cold Start's startup nudge
 				// never fires. If on-demand work was bound to it since it last Started
@@ -3232,12 +3846,10 @@ func startPreparedStartCandidate(
 				// item.cfg.Nudge: that can carry the startup prompt ahead of it, to
 				// re-prime a resumed or prompt-less launch, which a running slot
 				// already has.
-				if store != nil {
-					if raw, err := store.Get(item.candidate.info.ID); err == nil {
-						deliverWarmBindClaimNudge(ctx, sp, store, cfg, &raw, warmBindClaimText(cfg, raw), warmClaim)
-					}
+				if !item.preWakeLivenessUnanswered {
+					deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, item.candidate.info, warmClaim)
 				}
-				return false, nil
+				return sessionpkg.StartRuntimeWitnessUnknown, nil
 			}
 			// Zombie: the runtime container (e.g. tmux pane) is up but the
 			// agent process is gone — typically a session that survived a
@@ -3266,7 +3878,7 @@ func startPreparedStartCandidate(
 				phases.ZombieRecycle = time.Since(recycleBegin)
 			}
 			if stopErr != nil && !runtime.IsSessionGone(stopErr) {
-				return false, fmt.Errorf("recycling session %q with dead agent process: %w", name, stopErr)
+				return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("recycling session %q with dead agent process: %w", name, stopErr)
 			}
 			// Recording after a successful Stop bounds this to one datapoint
 			// per recycle even when a failed Stop sends the start back for retry.
@@ -3278,7 +3890,7 @@ func startPreparedStartCandidate(
 	if rigName := strings.TrimSpace(item.candidate.tp.RigName); rigName != "" {
 		st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
 		if err != nil {
-			return false, fmt.Errorf("loading suspension state before starting session %q: %w", name, err)
+			return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("loading suspension state before starting session %q: %w", name, err)
 		}
 		suspendedOnStart := false
 		if cfg != nil {
@@ -3291,13 +3903,25 @@ func startPreparedStartCandidate(
 			}
 		}
 		if suspensionstate.EffectiveRigSuspended(st, rigName, suspendedOnStart) {
-			return false, fmt.Errorf("rig %q is suspended", rigName)
+			return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("rig %q is suspended", rigName)
 		}
 	}
 	// The start runs under the candidate's lease (the controller's), which
 	// the runtime-only handle borrows instead of taking the name's flock.
 	by := sessionActor(sessionpkg.ActorController, cityPath)
 	by.Lease = item.candidate.lease
+	if err := observationCtx.Err(); err != nil {
+		return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf(
+			"start boundary for runtime %q ended before Provider.Start: %w: %w: %w",
+			name, worker.ErrObservationUnanswered, runtime.ErrRuntimeUnavailable, err,
+		)
+	}
+	if err := startCtx.Err(); err != nil {
+		return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf(
+			"start context for runtime %q ended before Provider.Start: %w: %w: %w",
+			name, worker.ErrObservationUnanswered, runtime.ErrRuntimeUnavailable, err,
+		)
+	}
 	if store == nil || strings.TrimSpace(item.candidate.info.ID) == "" {
 		handle, err := runtimeWorkerHandleWithConfig(
 			cityPath,
@@ -3310,15 +3934,91 @@ func startPreparedStartCandidate(
 			nil,
 		)
 		if err != nil {
-			return false, err
+			return sessionpkg.StartRuntimeWitnessUnknown, err
 		}
-		return true, handle.StartResolved(ctx, by, sessionpkg.Incarnation{}, item.cfg.Command, item.cfg)
+		witnessed, ok := handle.(worker.StartResolvedWitnessHandle)
+		if !ok {
+			return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("worker handle %T does not expose a start witness", handle)
+		}
+		return witnessed.StartResolvedWithWitness(startCtx, by, sessionpkg.Incarnation{}, item.cfg.Command, item.cfg)
 	}
 	handle, err := workerHandleForSessionWithStaleKeyDetectionWaiter(cityPath, store, sp, cfg, item.candidate.info.ID, staleKeyDetectionWaiter)
 	if err != nil {
-		return true, err
+		return sessionpkg.StartRuntimeWitnessUnknown, err
 	}
-	return true, handle.StartResolved(ctx, by, item.candidate.inc, item.cfg.Command, item.cfg)
+	witnessed, ok := handle.(worker.StartResolvedWitnessHandle)
+	if !ok {
+		return sessionpkg.StartRuntimeWitnessUnknown, fmt.Errorf("worker handle %T does not expose a start witness", handle)
+	}
+	witness, err := witnessed.StartResolvedWithWitness(startCtx, by, item.candidate.inc, item.cfg.Command, item.cfg)
+	if err == nil && item.preWakeUndo.written != nil && witness == sessionpkg.StartRuntimeWitnessReused {
+		// The session layer's locked IsRunning check says no Provider.Start was
+		// attempted. Runtime identity then distinguishes reuse of the prior
+		// incarnation from an unrelated runtime that appeared after preflight.
+		identityCtx, cancelIdentity := startAttributionProbeContext(observationCtx)
+		defer cancelIdentity()
+		prior := item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{
+			"generation":         item.preWakeUndo.before["generation"],
+			"instance_token":     item.preWakeUndo.before["instance_token"],
+			"continuation_epoch": item.preWakeUndo.before["continuation_epoch"],
+		})
+		priorIdentity := readPendingCreateIdentityBounded(identityCtx, cityPath, prior, name, sp)
+		if priorIdentity.unansweredErr != nil {
+			return witness, startRuntimeIdentityUnavailable(
+				fmt.Sprintf("runtime %q prior identity is unverifiable after session-layer reuse", name), priorIdentity)
+		}
+		if priorIdentity.runtimeMetadataGone() {
+			return witness, startRuntimeIdentityUnavailable(
+				fmt.Sprintf("runtime %q disappeared during session-layer reuse attribution", name), priorIdentity)
+		}
+		if priorIdentity.matchesExpectedInstanceToken() {
+			if !item.preWakeLivenessUnanswered {
+				deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, prior, warmClaim)
+			}
+			return witness, errStartCandidateReusePriorIdentity
+		}
+		currentIdentity := readPendingCreateIdentityBounded(identityCtx, cityPath, item.candidate.info, name, sp)
+		if currentIdentity.unansweredErr != nil {
+			return witness, startRuntimeIdentityUnavailable(
+				fmt.Sprintf("runtime %q identity is unverifiable after session-layer reuse", name), currentIdentity)
+		}
+		if currentIdentity.runtimeMetadataGone() {
+			return witness, startRuntimeIdentityUnavailable(
+				fmt.Sprintf("runtime %q disappeared during session-layer reuse attribution", name), currentIdentity)
+		}
+		if currentIdentity.matchesExpectedInstanceToken() {
+			return witness, nil
+		}
+		if currentIdentity.hasConflictingInstanceIdentity() {
+			return witness, fmt.Errorf("%w: session %q has a runtime with a different identity", runtime.ErrSessionExists, name)
+		}
+		if currentIdentity.attribution() == pendingCreateRuntimeUnknown {
+			return witness, startRuntimeIdentityUnavailable(
+				fmt.Sprintf("runtime %q identity is unverifiable after session-layer reuse", name), currentIdentity)
+		}
+		// Providers without identity metadata keep their legacy already-running
+		// behavior; only a positive conflict or an unreadable required key refuses.
+	}
+	return witness, err
+}
+
+// deliverWarmReuseClaimNudge preserves the warm-start behavior when a
+// candidate's initially absent runtime is found healthy under its start lease.
+func deliverWarmReuseClaimNudge(
+	ctx context.Context,
+	sessFront *sessionpkg.Store,
+	sp runtime.Provider,
+	cfg *config.City,
+	info sessionpkg.Info,
+	warmClaim warmClaimTriggerProbe,
+) {
+	if sessFront == nil || strings.TrimSpace(info.ID) == "" {
+		return
+	}
+	store := sessFront.Store()
+	if raw, err := store.Get(info.ID); err == nil {
+		deliverWarmBindClaimNudge(ctx, sp, store, cfg, &raw, warmBindClaimText(cfg, raw), warmClaim)
+	}
 }
 
 func runtimeObservationLive(obs worker.LiveObservation) bool {
@@ -3638,6 +4338,7 @@ func commitStartResultTraced(
 	info := result.prepared.candidate.info
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
+	restoreUnattemptedStartCircuitBreaker(result, sessFront, stderr)
 	// A capacity refusal is checked first, ahead of every failure arm
 	// including the terminal-error classifier: the endpoint refused, so
 	// nothing about this session is terminal or crash-looping.
@@ -3652,8 +4353,29 @@ func commitStartResultTraced(
 	}
 	// Session startup is not yet safe to decide — back off silently without
 	// recording failure. The reconciler will retry on the next patrol tick.
-	if startOutcomeDefersCommit(result.outcome) {
-		clearPendingStartInFlightLease(info.ID, sessFront, stderr)
+	if startOutcomeDefersCommit(result.outcome) || startResultRequiresStoreOnlyCommit(result) {
+		switch {
+		case startResultRestoresPreWakeIdentity(result):
+			// The runtime was not created by this attempt. Restore lifecycle
+			// facts and its full prior incarnation in one fenced write.
+			restorePreWakeStateWithIdentity(result.prepared, sessFront, stderr, true, startResultRequiresFencedIdentityRestore(result))
+		case result.prepared.preWakeUndo.written != nil && !result.providerStartCalled && !result.providerStartMayHaveBeenCalled:
+			// The attempted identity stays minted, but lifecycle fields and the
+			// in-flight marker return to their pre-wake state only when this
+			// attempt did not call the provider. If an abandoned call may still
+			// hold the session mutation lock or may have created a runtime, preserve
+			// PreWake lifecycle state and release only its lease.
+			restorePreWakeState(result.prepared, sessFront, stderr)
+			clearPendingStartInFlightLease(info.ID, sessFront, stderr)
+		case result.prepared.preWakeUndo.written != nil:
+			clearPendingStartInFlightLease(info.ID, sessFront, stderr)
+		}
+		if result.prepared.preWakeUndo.written == nil && !startResultRestoresPreWakeIdentity(result) {
+			// This path did not run PreWake, so the failed start does not own an
+			// in-flight marker to restore. Release the lease and keep the retry
+			// from being blocked behind this completed attempt.
+			clearPendingStartInFlightLease(info.ID, sessFront, stderr)
+		}
 		// A deferral on unknown attribution spares the runtime, not the
 		// crash-loop accounting: a provider Start that failed still delays the
 		// next one. A collision with an existing session is not a start failure.
@@ -3668,6 +4390,17 @@ func commitStartResultTraced(
 		return startCommitFailed
 	}
 	metadata := startCommitPatch(&result.prepared, info, clk.Now())
+	if startResultRestoresPreWakeIdentity(result) {
+		// The start result either attributed reuse to the pre-PreWake
+		// incarnation or deferred before any provider-start decision after
+		// unanswered pre-PreWake liveness. Unmint its full input fence and wake
+		// marker in the same fenced success commit, while applying the normal
+		// awake/configuration convergence patch.
+		for _, key := range []string{"generation", "instance_token", "continuation_epoch", "continuation_reset_pending", "last_woke_at"} {
+			metadata[key] = result.prepared.preWakeUndo.before[key]
+		}
+		maps.Copy(metadata, sessionpkg.ClearWakeRequestPatch())
+	}
 	mcp, err := startCommitMCPPatch(&result.prepared, info)
 	if err != nil {
 		clearPendingStartInFlightLease(info.ID, sessFront, stderr)
@@ -3812,6 +4545,12 @@ func startCommitPatch(prepared *preparedStart, info sessionpkg.Info, now time.Ti
 		PromptHash:          promptHash,
 		RuntimeBinding:      prepared.runtimeBinding,
 	})
+	if prepared.candidate.reuseExistingRuntime {
+		// This warm reuse skipped PreWake, so the success commit consumes the
+		// request that admitted it in the same atomic write as awake state and
+		// configuration hashes.
+		maps.Copy(patch, sessionpkg.ClearWakeRequestPatch())
+	}
 	// The resume backstop (mc-bm1af): whether this incarnation was launched
 	// as a resume, for a later rapid crash; a fresh launch starts a new
 	// conversation, which ends the old one's run of resume failures. Written
@@ -3866,9 +4605,9 @@ func commitCapacityRefusal(result startResult, sessFront *sessionpkg.Store, wave
 }
 
 // preWakeRestoredKeys are the lifecycle keys PreWake overwrites that a
-// capacity refusal restores. continuation_epoch is among them so a refused
-// attempt does not invalidate queued nudges. The incarnation identity
-// (instance_token, generation) stays bumped: the token fences the restore.
+// capacity refusal or a start that never reached the provider restores. The
+// generation and token stay minted unless the caller positively attributes the
+// live runtime to the exact prior incarnation.
 var preWakeRestoredKeys = []string{
 	"state", "sleep_reason", "detached_at", "continuation_reset_pending",
 	"continuation_epoch", "wake_request", "wake_requested_at",
@@ -3930,28 +4669,82 @@ func newPreWakeUndo(current sessionpkg.Info, persisted map[string]string, writte
 // landing after the re-read is not overwritten; on stores without conditional
 // writes only that read-to-write window stays unfenced.
 func restorePreWakeState(prepared preparedStart, sessFront *sessionpkg.Store, stderr io.Writer) {
+	restorePreWakeStateWithIdentity(prepared, sessFront, stderr, false, false)
+}
+
+// restorePreWakeStateWithIdentity restores lifecycle fields and, when
+// requested, the complete prior incarnation in one write. A full unmint is
+// required because runtime input fences include generation, token and
+// continuation epoch together. Positive attribution keeps the historical
+// held-lease behavior on no-CAS stores; the stricter T1 restore requires the
+// same held runtime-name lease to be fenced by a conditional write. If that
+// conditional writer is unavailable, the T1 path restores lifecycle fields
+// and clears the in-flight marker while retaining the attempted identity.
+func restorePreWakeStateWithIdentity(prepared preparedStart, sessFront *sessionpkg.Store, stderr io.Writer, restoreIdentity, requireFencedIdentity bool) {
 	id := strings.TrimSpace(prepared.candidate.info.ID)
 	undo := prepared.preWakeUndo
 	if id == "" || sessFront == nil || undo.written == nil {
 		return
 	}
+	identityLeaseRefused := false
+	identityFenceUnavailable := false
 	err := sessionpkg.WithSessionMutationLock(id, func() error {
 		_, err := sessFront.UpdateMetadataFenced(id, preWakeRestoreAttempts, func(current sessionpkg.Info, persisted sessionpkg.PersistedResponse) sessionpkg.MetadataPatch {
 			if persisted.Status == "closed" || current.InstanceToken != undo.token {
 				return nil
 			}
+			identityWriteAllowed := restoreIdentity
+			if restoreIdentity {
+				// A later supported starter of the minted identity cannot race this
+				// rollback while the runtime-name lease is held. Every full restore
+				// requires the record on this deciding row revision; only the strict
+				// T1 mode additionally requires conditional-write fencing.
+				lease := prepared.candidate.lease
+				if lease == nil || !lease.HeldAt(time.Now()) || !lease.HoldsMeta(persisted.Metadata) {
+					identityLeaseRefused = true
+					return nil
+				}
+				if requireFencedIdentity && !lease.Fenced() {
+					identityFenceUnavailable = true
+					identityWriteAllowed = false
+				}
+				attemptedFence, attemptedOK := sessionpkg.InputFenceFor(prepared.candidate.info)
+				currentFence, currentOK := sessionpkg.InputFenceFor(current)
+				if !attemptedOK || !currentOK || currentFence != attemptedFence {
+					return nil
+				}
+				for _, key := range []string{"continuation_reset_pending", "last_woke_at"} {
+					if written, ok := undo.written[key]; ok && persisted.Metadata[key] != written {
+						return nil
+					}
+				}
+			}
 			patch := make(sessionpkg.MetadataPatch, len(undo.restore))
 			for key, value := range undo.restore {
+				if requireFencedIdentity && !identityWriteAllowed && key == "continuation_epoch" {
+					continue
+				}
 				if written := undo.written[key]; persisted.Metadata[key] == written && value != written {
 					patch[key] = value
 				}
 			}
-			return sessionpkg.UndoDisposition(undo.before, undo.class, persisted.Metadata).Into(id, patch)
+			patch = sessionpkg.UndoDisposition(undo.before, undo.class, persisted.Metadata).Into(id, patch)
+			if identityWriteAllowed {
+				for _, key := range []string{"generation", "instance_token", "continuation_epoch", "continuation_reset_pending", "last_woke_at"} {
+					patch[key] = undo.before[key]
+				}
+			}
+			return patch
 		})
 		return err
 	})
-	if err != nil {
+	switch {
+	case err != nil:
 		fmt.Fprintf(stderr, "session reconciler: restoring pre-wake state for %s: %v\n", prepared.candidate.name(), err) //nolint:errcheck
+	case identityLeaseRefused:
+		fmt.Fprintf(stderr, "session reconciler: restoring prior identity for %s: runtime lease is not held on the row\n", prepared.candidate.name()) //nolint:errcheck
+	case identityFenceUnavailable:
+		fmt.Fprintf(stderr, "session reconciler: restoring prior identity for %s: conditional-write fence unavailable; restored lifecycle state only\n", prepared.candidate.name()) //nolint:errcheck
 	}
 }
 
@@ -4016,7 +4809,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			// preceding it: the mark clears pending_create_claim, which the rollback
 			// fence (PendingCreateLease.CanRollback) requires, so a mark written
 			// first turns the rollback into a silent no-op (ga-z8yi2j).
-			rollbackPendingCreateMarkingTerminal(info, sessFront, clk.Now().UTC(), reason, stderr)
+			rollbackPendingCreateMarkingTerminal(context.Background(), info, sessFront, clk.Now().UTC(), reason, stderr)
 		} else if _, markErr := markProviderTerminalError(result.prepared.candidate.info, sessFront, clk, reason); markErr != nil {
 			fmt.Fprintf(stderr, "session reconciler: marking terminal provider error for %s: %v\n", name, markErr) //nolint:errcheck
 		}
@@ -4090,7 +4883,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			// must clear for a fresh attempt next tick, matching base's fast
 			// recovery — see TestGastown_Reconciler_SessionRestartsAfterExit.
 			if releaseRowOwnedRuntime(info, result.provider, stderr, nil, nil) {
-				rollbackPendingCreate(info, sessFront, clk.Now().UTC(), stderr)
+				rollbackPendingCreate(context.Background(), info, sessFront, clk.Now().UTC(), stderr)
 			}
 		} else {
 			// The preserved row keeps its claim and identity, not this
@@ -4103,20 +4896,15 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
 	}
-	// The failed attempt is over: undo its PreWake (restorePreWakeState), as a
-	// capacity refusal does, so a claimless row is not left creating with its
-	// in-flight marker cleared, which the stuck-creating reaper ages from
-	// CreatedAt and closes as stale-session (mc-ydyvj). The wake failure below
-	// still accrues and bounds a crash loop. A PreWake that found the row
-	// already creating was a relaunch of a start a crashed holder abandoned
-	// (mc-5a1ma): restoring would put back that creating row with no marker,
-	// the same reaped shape, so this attempt's marker stays. Its holder is
-	// gone once this start releases the lease, so the next pass reads it
-	// abandoned and relaunches it, and the reaper's claimless exemption
-	// spares it meanwhile.
+	// The failed attempt is over: restore the lifecycle fields PreWake changed,
+	// but retain its newly minted token/generation unless attribution proved the
+	// prior runtime is still alive. A relaunch of an abandoned creating row must
+	// keep its marker so the stale-creating reaper cannot close it before retry.
 	undo := result.prepared.preWakeUndo
 	relaunched := sessionpkg.State(strings.TrimSpace(undo.restore["state"])) == sessionpkg.StateCreating
 	switch {
+	case startResultRestoresPreWakeIdentity(result):
+		restorePreWakeStateWithIdentity(result.prepared, sessFront, stderr, true, startResultRequiresFencedIdentityRestore(result))
 	case undo.written != nil && !relaunched:
 		restorePreWakeState(result.prepared, sessFront, stderr)
 	case undo.written == nil:
@@ -4130,9 +4918,9 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// The candidate.info twin is coherent for the reads recordWakeFailure makes
 	// (WakeAttemptsMetadata / SessionKey / StartedConfigHash — the last two reflecting
 	// buildPreparedStart's stale-resume clears / session_key mint via the
-	// prepareStartCandidateForCity + refreshAsyncStartResult coherence refresh). The
-	// SetMarker of last_woke_at="" above is not one of those reads, so the twin need
-	// not carry it. Terminal failure arm; discard the fold (never assign back into
+	// prepareStartCandidateForCity + refreshAsyncStartResult coherence refresh).
+	// The start lease is released by the async caller after this commit. Terminal
+	// failure arm; discard the fold (never assign back into
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
@@ -4222,13 +5010,13 @@ func recoverRunningPendingCreate(
 		defer release()
 		lease = held
 	}
-	// buildPreparedStart reads template_overrides / trigger-bead env + the
+	// The rebuild reads template_overrides / trigger-bead env + the
 	// start-prep metadata off the candidate's typed twin, so thread the caller's
 	// coherent infoByID snapshot in. It returns the post-mutation Info even on error:
 	// any persisted start-prep mutation (a stale-resume started_config_hash clear
 	// before a session-key/instance-token mint error) is folded onto it the moment it
 	// lands, so the abort residue below matches the store.
-	prepared, partialInfo, err := buildPreparedStart(startCandidate{info: info, tp: tp}, cfg, store)
+	prepared, partialInfo, err := buildPreparedStartWithWorkDirResolver(startCandidate{info: info, tp: tp}, "", cfg, store, nil, dispatchOptionSources{adopts: true})
 	if err != nil {
 		if trace != nil {
 			trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonPendingCreateRebuildFailed, TraceOutcomeFailed, tp.TemplateName, tp.SessionName, traceRecordPayload{
@@ -4301,7 +5089,19 @@ func recoverRunningPendingCreate(
 		// session in, as every confirmed start does.
 		RuntimeBinding: startedRuntimeBinding(context.Background(), cityPath, sp, prepared.candidate.name()),
 	})
-	applied, err := sessionFrontDoor(store).CommitStartedIfCurrentUnder(context.Background(), prepared.candidate.info, metadata, lease, sessionpkg.StartCommitRefusingHolds())
+	lockCtx, cancelLock := tickSessionLockContext(context.Background())
+	defer cancelLock()
+	applied, err := sessionFrontDoor(store).CommitStartedIfCurrentUnder(lockCtx, prepared.candidate.info, metadata, lease, sessionpkg.StartCommitRefusingHolds())
+	if errors.Is(err, sessionpkg.ErrSessionMutationBusy) {
+		// Another goroutine holds the session's mutation lock past the tick's
+		// bounded wait, and the commit did not run. As on the commit-error path,
+		// the start-prep residue buildPreparedStart already persisted (an
+		// instance_token mint, a stale-resume clear) is folded so the snapshot
+		// matches the store; only the commit is deferred to the next tick.
+		fmt.Fprintf(stderr, "session reconciler: pending-create recovery of %s skipped: session mutation lock busy\n", tp.SessionName) //nolint:errcheck
+		trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonPendingCreateRecoveryLockBusy, TraceOutcomeSkipped, tp.TemplateName, tp.SessionName, nil)
+		return false, pendingCreateResidueFold(prepared.candidate.info)
+	}
 	if errors.Is(err, sessionpkg.ErrStartCommitHeld) {
 		// An operator suspended the row before its start committed (CONTRACT
 		// S1 v5.6, §12.2 row 65): the heal never stamps the start over the
@@ -4344,9 +5144,7 @@ func recoverRunningPendingCreate(
 	if tok := prepared.candidate.info.InstanceToken; tok != "" {
 		metadata["instance_token"] = tok
 	}
-	if trace != nil {
-		trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonPendingCreateHealed, TraceOutcomeHealed, tp.TemplateName, tp.SessionName, nil)
-	}
+	trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonPendingCreateHealed, TraceOutcomeHealed, tp.TemplateName, tp.SessionName, nil)
 	return true, metadata
 }
 
@@ -4427,12 +5225,16 @@ type pendingCreateIdentity struct {
 	epoch string
 	// failed names each unverifiable key with its read error.
 	failed []string
+	// unansweredErr retains the bounded-observation marker from an unreadable
+	// identity key. The formatted failed entries above are diagnostic only and
+	// cannot preserve errors.Is for ErrObservationUnanswered or Outstanding.
+	unansweredErr error
 }
 
 // readPendingCreateIdentity reads the identity keys of the runtime under
 // sessionName that attribution needs. The session reads are the id (Info.ID),
-// instance_token (Info.InstanceToken) and generation (Info.Generation). The
-// generation is read only to settle a token that differs or cannot be read.
+// instance_token (Info.InstanceToken) and, when needed, generation
+// (Info.Generation). Generation settles a token that differs or cannot be read.
 func readPendingCreateIdentity(info sessionpkg.Info, sessionName string, sp runtime.Provider) pendingCreateIdentity {
 	return readPendingCreateIdentityVia(info, sp, func(key string) (string, error) {
 		return sp.GetMeta(sessionName, key)
@@ -4457,6 +5259,9 @@ func readPendingCreateIdentityVia(info sessionpkg.Info, sp runtime.Provider, get
 		verdict := classifyRuntimeInstanceToken(actual, err, expected)
 		if verdict == runtimeTokenUnverifiable {
 			r.failed = append(r.failed, fmt.Sprintf("%s: %v", key, err))
+			if unansweredBoundedObservation(err) {
+				r.unansweredErr = errors.Join(r.unansweredErr, err)
+			}
 		}
 		return verdict, strings.TrimSpace(actual)
 	}
@@ -4519,6 +5324,44 @@ func (r pendingCreateIdentity) attribution() pendingCreateAttribution {
 	return pendingCreateRuntimeForeign
 }
 
+// matchesExpectedInstanceToken is deliberately stricter than shared runtime
+// attribution. Warm reuse must prove the exact incarnation before it nudges or
+// commits lifecycle state; other classifier clients retain their established
+// ID/generation compatibility semantics.
+func (r pendingCreateIdentity) matchesExpectedInstanceToken() bool {
+	return r.token == runtimeTokenMatch && r.id != runtimeTokenMismatch && r.id != runtimeTokenGone
+}
+
+// runtimeMetadataGone reports an explicit ErrSessionNotFound while reading
+// the runtime's identity. A Reused witness cannot turn that vanished runtime
+// into a successful start.
+func (r pendingCreateIdentity) runtimeMetadataGone() bool {
+	return r.id == runtimeTokenGone || r.token == runtimeTokenGone
+}
+
+// hasConflictingInstanceIdentity reports only positive evidence that the
+// runtime belongs to another session or incarnation. Missing and temporarily
+// unreadable metadata do not prove a conflict; fresh-start success retains its
+// prior behavior for providers that do not expose identity metadata.
+func (r pendingCreateIdentity) hasConflictingInstanceIdentity() bool {
+	return r.id == runtimeTokenMismatch || r.token == runtimeTokenMismatch
+}
+
+// pendingCreateCollisionAttribution is deliberately local to a live
+// ErrSessionExists collision. The shared classifier preserves its established
+// compatibility behavior for teardown, adoption and other attribution users;
+// a create may converge on a live runtime only with the exact minted token.
+func pendingCreateCollisionAttribution(identity pendingCreateIdentity) pendingCreateAttribution {
+	if identity.id == runtimeTokenMismatch || identity.id == runtimeTokenGone ||
+		identity.token == runtimeTokenMismatch || identity.token == runtimeTokenGone || identity.token == runtimeTokenAbsent {
+		return pendingCreateRuntimeForeign
+	}
+	if identity.matchesExpectedInstanceToken() {
+		return pendingCreateRuntimeOurs
+	}
+	return pendingCreateRuntimeUnknown
+}
+
 // unstamped reports that the runtime carries neither a session ID nor an
 // instance token (unset or unsupported), which attribution reads as foreign
 // for want of any attribution rather than on positive evidence. A row that
@@ -4556,7 +5399,11 @@ func attributePendingCreateRuntime(info sessionpkg.Info, sessionName string, sp 
 // unattributedStartError is the start error a deferral on unknown attribution
 // sets aside, annotated with the identity reads that failed.
 func unattributedStartError(err error, identity pendingCreateIdentity) error {
-	return fmt.Errorf("%w (attribution_unknown: %s)", err, strings.Join(identity.failed, "; "))
+	result := fmt.Errorf("%w (attribution_unknown: %s)", err, strings.Join(identity.failed, "; "))
+	if identity.unansweredErr != nil {
+		result = fmt.Errorf("%w: %w", result, identity.unansweredErr)
+	}
+	return result
 }
 
 // liveIncarnationStartError is the start error a deferral over a live
@@ -4615,11 +5462,14 @@ func liveIncarnationStartError(err error, info sessionpkg.Info, identity pending
 // claim cleared before the fenced read makes PendingCreateLease.CanRollback
 // refuse the rollback (ga-z8yi2j).
 //
-// It returns the applied clears and true on success, or (nil, false) when the
-// snapshot was superseded, the bead was already closed, or a store operation
-// failed. The session_name clear is left out of the returned clears when the
-// row was reopened before it could land.
-func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, commitMsg string, preClose map[string]string, stderr io.Writer) (map[string]string, bool) {
+// ctx bounds the wait for the session's mutation lock. It returns the applied
+// clears and ok=true on success, or (nil, false, false) when the snapshot was
+// superseded, the bead was already closed, or a store operation failed. When
+// the lock stayed held past ctx it returns (nil, false, true) with nothing read
+// or written, so the caller can retry the whole rollback. The session_name clear
+// is left out of the returned clears when the row was reopened before it could
+// land.
+func rollbackPendingCreateClears(ctx context.Context, info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, commitMsg string, preClose map[string]string, stderr io.Writer) (clears map[string]string, ok, busy bool) {
 	store := sessFront.Store()
 	preCloseClears := map[string]string{"last_woke_at": ""}
 	for k, v := range preClose {
@@ -4646,14 +5496,17 @@ func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Sto
 	for k, v := range failedCreateClosePatch(info, now) {
 		closePatch[k] = v
 	}
-	applied, postClosed, txErr := sessFront.RollbackPendingCreateAtomically(context.Background(), info, closePatch, postCloseClears)
+	applied, postClosed, txErr := sessFront.RollbackPendingCreateAtomically(ctx, info, closePatch, postCloseClears)
+	if errors.Is(txErr, sessionpkg.ErrSessionMutationBusy) {
+		return nil, false, true
+	}
 	if !applied && beads.IsConditionalWriteUnsupported(txErr) {
 		// No atomic close on this store (BdStore, exec, plain MemStore, a legacy
 		// sqlite layout), or it refused at call time and wrote nothing: keep the
 		// historical Tx. Tx has no read operation, so hold the same per-session
 		// lock used by start completion and preWakeCommit across the fresh read
 		// AND the transaction.
-		applied, txErr = sessFront.WithPendingCreateRollback(context.Background(), info, func() error {
+		applied, txErr = sessFront.WithPendingCreateRollback(ctx, info, func() error {
 			return store.Tx(commitMsg, func(tx beads.Tx) error {
 				if err := tx.SetMetadataBatch(info.ID, preCloseClears); err != nil {
 					return err
@@ -4668,6 +5521,9 @@ func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Sto
 			})
 		})
 		postClosed = applied && txErr == nil
+		if errors.Is(txErr, sessionpkg.ErrSessionMutationBusy) {
+			return nil, false, true
+		}
 	}
 	if txErr != nil {
 		fmt.Fprintf(stderr, "session beads: %s: %v\n", commitMsg, txErr) //nolint:errcheck
@@ -4684,10 +5540,10 @@ func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Sto
 		if snapshot, err := store.Get(info.ID); err == nil && snapshot.Status == "closed" {
 			cancelStateAssignedToRetiredSessionBead(store.Store, info.ID, now, stderr)
 		}
-		return nil, false
+		return nil, false, false
 	}
 	if !applied {
-		return nil, false
+		return nil, false, false
 	}
 	cancelStateAssignedToRetiredSessionBead(store.Store, info.ID, now, stderr)
 	// Mirror the union of both clears onto the typed snapshot. The post-close
@@ -4698,7 +5554,7 @@ func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Sto
 			batch[k] = v
 		}
 	}
-	return batch, true
+	return batch, true, false
 }
 
 // startupHealthEpisodeKey is the key a session's startup-health episode
@@ -5173,16 +6029,38 @@ func staleAsyncStartRuntimeAttribution(info sessionpkg.Info, name string, sp run
 // STORE-ONLY (it never sets *session.Status), so the raw bead stays open and the
 // returned batch deliberately carries NO Closed change — matching what a raw
 // re-projection of *session sees. The Closed reconstruction is the separate
-// Get-cutover concern, not a pre-pass fold.
-func rollbackPendingCreate(info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, stderr io.Writer) map[string]string {
-	if strings.TrimSpace(info.ID) == "" || sessFront == nil {
-		return nil
-	}
-	batch, ok := rollbackPendingCreateClears(info, sessFront, now, "gc: rollback pending-create session "+info.ID, nil, stderr)
-	if !ok {
-		return nil
-	}
+// Get-cutover concern, not a pre-pass fold. ctx bounds the wait for the
+// session's mutation lock; a nil batch means the rollback did not apply.
+func rollbackPendingCreate(ctx context.Context, info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, stderr io.Writer) map[string]string {
+	batch, _ := rollbackPendingCreateReportingBusy(ctx, info, sessFront, now, false, stderr)
 	return batch
+}
+
+// rollbackPendingCreateReportingBusy is rollbackPendingCreate, or
+// rollbackPendingCreateClearingClaim when clearClaim is set, and also reports
+// busy=true when ctx ended while another goroutine still held the session's
+// mutation lock. A busy rollback read and wrote nothing, so the caller can
+// retry it on a later tick.
+func rollbackPendingCreateReportingBusy(ctx context.Context, info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, clearClaim bool, stderr io.Writer) (batch map[string]string, busy bool) {
+	if strings.TrimSpace(info.ID) == "" || sessFront == nil {
+		return nil, false
+	}
+	commitMsg := "gc: rollback pending-create session "
+	if clearClaim {
+		commitMsg = "gc: rollback pending-create session clearing claim "
+	}
+	batch, ok, busy := rollbackPendingCreateClears(ctx, info, sessFront, now, commitMsg+info.ID, nil, stderr)
+	if !ok {
+		return nil, busy
+	}
+	if clearClaim {
+		// The store received the failed-create ClosePatch and claim clears via
+		// closeFailedCreateBeadInTx; mirror them onto the snapshot too (still NO
+		// Closed change — the close is store-only).
+		batch = mergeMetadataPatch(batch, sessionpkg.ClosePatch(now.UTC(), string(sessionpkg.StateFailedCreate)))
+		batch = mergeMetadataPatch(batch, map[string]string{"pending_create_claim": "", "pending_create_started_at": ""})
+	}
+	return batch, false
 }
 
 // rollbackPendingCreateMarkingTerminal is rollbackPendingCreate for a start that
@@ -5192,11 +6070,11 @@ func rollbackPendingCreate(info sessionpkg.Info, sessFront *sessionpkg.Store, no
 // close is written (ga-z8yi2j: a mark written before the rollback clears
 // pending_create_claim, which the fence requires, turning the rollback into a
 // silent no-op).
-func rollbackPendingCreateMarkingTerminal(info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, reason string, stderr io.Writer) {
+func rollbackPendingCreateMarkingTerminal(ctx context.Context, info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, reason string, stderr io.Writer) {
 	if strings.TrimSpace(info.ID) == "" || sessFront == nil {
 		return
 	}
-	rollbackPendingCreateClears(info, sessFront, now, "gc: rollback pending-create session on terminal provider error "+info.ID, providerTerminalErrorPatch(strings.TrimSpace(reason), now), stderr)
+	rollbackPendingCreateClears(ctx, info, sessFront, now, "gc: rollback pending-create session on terminal provider error "+info.ID, providerTerminalErrorPatch(strings.TrimSpace(reason), now), stderr)
 }
 
 // rollbackPendingCreateClearingClaim is rollbackPendingCreate plus the
@@ -5207,19 +6085,8 @@ func rollbackPendingCreateMarkingTerminal(info sessionpkg.Info, sessFront *sessi
 // boundary (one fenced atomic close, or one Tx), so the pre-close clears and
 // the failed-create close land or fail together (ga-igcny0.1.1) instead of
 // leaving an open creating bead with its runtime name already cleared.
-func rollbackPendingCreateClearingClaim(info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, stderr io.Writer) map[string]string {
-	if strings.TrimSpace(info.ID) == "" || sessFront == nil {
-		return nil
-	}
-	batch, ok := rollbackPendingCreateClears(info, sessFront, now, "gc: rollback pending-create session clearing claim "+info.ID, nil, stderr)
-	if !ok {
-		return nil
-	}
-	// The store received the failed-create ClosePatch and claim clears via
-	// closeFailedCreateBeadInTx; mirror them onto the snapshot too (still NO
-	// Closed change — the close is store-only).
-	batch = mergeMetadataPatch(batch, sessionpkg.ClosePatch(now.UTC(), string(sessionpkg.StateFailedCreate)))
-	batch = mergeMetadataPatch(batch, map[string]string{"pending_create_claim": "", "pending_create_started_at": ""})
+func rollbackPendingCreateClearingClaim(ctx context.Context, info sessionpkg.Info, sessFront *sessionpkg.Store, now time.Time, stderr io.Writer) map[string]string {
+	batch, _ := rollbackPendingCreateReportingBusy(ctx, info, sessFront, now, true, stderr)
 	return batch
 }
 
@@ -5287,6 +6154,74 @@ func (m *prepareMeter) deferIfSpent(stderr io.Writer, trace *sessionReconcilerTr
 	return true
 }
 
+// cleanupNeverLaunchedPreparedStarts unwinds candidates that reached PreWake
+// but were canceled before their sync wave started or their async start was
+// enqueued. The ordinary store-only commit removes each candidate's breaker
+// delta and restores its PreWake state without making provider calls. An
+// unanswered pre-PreWake liveness probe also asks for a fenced T1 restore;
+// stores without conditional writes keep the attempted identity.
+func cleanupNeverLaunchedPreparedStarts(
+	prepared []preparedStart,
+	sessFront *sessionpkg.Store,
+	clk clock.Clock,
+	rec events.Recorder,
+	wave int,
+	stdout, stderr io.Writer,
+	trace *sessionReconcilerTraceCycle,
+) {
+	cleanup := func(item preparedStart) {
+		now := time.Now()
+		restorePreWakeIdentity := item.preWakeLivenessUnanswered && item.preWakeUndo.written != nil
+		commitStartResultTraced(startResult{
+			prepared:                            item,
+			outcome:                             TraceOutcomeDeferred,
+			started:                             now,
+			finished:                            now,
+			abandoned:                           true,
+			storeOnly:                           true,
+			restorePreWakeIdentity:              restorePreWakeIdentity,
+			restorePreWakeIdentityRequiresFence: restorePreWakeIdentity,
+		}, sessFront, clk, rec, wave, stdout, stderr, trace)
+	}
+	for _, item := range prepared {
+		cleanup(item)
+	}
+}
+
+// settlePrepareFailure undoes what a failed prepare left in flight. A PreWake
+// refused because the row moved (or the lease was taken over) is no restart and
+// leaves the row's in-flight marker to whoever moved it, so only a recorded
+// breaker restart is restored: the marker may belong to the holder that
+// superseded this attempt, including when breaker accounting was disabled. A
+// refused start is settled by settleStartRefusal; any other failure clears the
+// marker.
+func settlePrepareFailure(
+	err error,
+	candidate startCandidate,
+	cbRecorded bool,
+	cb *sessionCircuitBreaker,
+	identity string,
+	cbBefore sessionCircuitBreakerEntrySnapshot,
+	cbNow time.Time,
+	park func(*startRefusal) error,
+	sessFront *sessionpkg.Store,
+	clk clock.Clock,
+	rec events.Recorder,
+	stderr io.Writer,
+) {
+	var refusal *startRefusal
+	switch {
+	case errors.Is(err, errPreWakeSuperseded):
+		if cbRecorded {
+			cb.restoreEntrySnapshot(sessFront, candidate.lease, candidate.info.ID, identity, cbBefore, cbNow, stderr)
+		}
+	case errors.As(err, &refusal):
+		settleStartRefusal(refusal, candidate, park, sessFront, clk, rec, stderr)
+	default:
+		clearPendingStartInFlightLease(candidate.info.ID, sessFront, stderr)
+	}
+}
+
 func executePlannedStartsTraced(
 	ctx context.Context,
 	candidates []startCandidate,
@@ -5350,7 +6285,12 @@ func executePlannedStartsTraced(
 	if admittedLookup == nil && startOpts.async {
 		admittedLookup = startOpts.asyncTracker.startInFlight
 	}
-	waveByCandidate, ok := candidateWaveOrder(candidates, cfg, desiredState, sp, cityName, store, clk, admittedLookup)
+	newPass := func() *dependencyProbePass {
+		pass := newDependencyProbePass(ctx, cityPath, stderr)
+		pass.admitted = admittedLookup
+		return pass
+	}
+	waveByCandidate, ok := candidateWaveOrder(candidates, cfg, desiredState, sp, cityName, store, clk, newPass())
 	if !ok {
 		fmt.Fprintln(stderr, "session reconciler: dependency graph fallback to serial start order") //nolint:errcheck
 	}
@@ -5393,6 +6333,7 @@ func executePlannedStartsTraced(
 	var asyncAdmitted []asyncAdmittedStart
 	defer func() {
 		for i := range asyncAdmitted {
+			asyncAdmitted[i].undoRestart()
 			asyncAdmitted[i].drop("", nil)
 		}
 	}()
@@ -5421,6 +6362,7 @@ func executePlannedStartsTraced(
 			continue
 		}
 		var ready []startCandidate
+		firstFilter := newPass()
 		for _, candidate := range waveCandidates {
 			if ctx != nil && ctx.Err() != nil {
 				return wakeCount
@@ -5430,7 +6372,7 @@ func executePlannedStartsTraced(
 			if startOpts.async && deferHeldAsyncStart(startOpts.asyncTracker, candidate, clk.Now(), wave, cfg, stderr, trace) {
 				continue
 			}
-			if !allDependenciesAliveForTemplateWithClock(candidate.logicalTemplate(cfg), cfg, desiredState, sp, cityName, store, clk, admittedLookup) {
+			if !allDependenciesAliveForTemplateWithClock(candidate.logicalTemplate(cfg), cfg, desiredState, sp, cityName, store, clk, firstFilter) {
 				logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "blocked_on_dependencies", time.Time{}, time.Time{}, nil)
 				continue
 			}
@@ -5458,11 +6400,13 @@ func executePlannedStartsTraced(
 			end := min(offset+batchSize, len(ready))
 			batchCandidates := ready[offset:end]
 			var prepared []preparedStart
+			recheck := newPass()
 			for _, candidate := range batchCandidates {
 				if ctx != nil && ctx.Err() != nil {
+					cleanupNeverLaunchedPreparedStarts(prepared, sessFront, clk, rec, wave, stdout, stderr, trace)
 					return wakeCount
 				}
-				if !allDependenciesAliveForTemplateWithClock(candidate.logicalTemplate(cfg), cfg, desiredState, sp, cityName, store, clk, admittedLookup) {
+				if !allDependenciesAliveForTemplateWithClock(candidate.logicalTemplate(cfg), cfg, desiredState, sp, cityName, store, clk, recheck) {
 					logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "blocked_on_dependencies", time.Time{}, time.Time{}, nil)
 					continue
 				}
@@ -5471,15 +6415,21 @@ func executePlannedStartsTraced(
 				// ticket, budget or write.
 				if startOpts.onDeathGate.Pending(candidate.name()) {
 					logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), string(TraceOutcomeDeferredByOnDeathHook), time.Time{}, time.Time{}, nil)
-					if trace != nil {
-						trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonOnDeathHookPending, TraceOutcomeDeferredByOnDeathHook, candidate.tp.TemplateName, candidate.name(), nil)
-					}
+					trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonOnDeathHookPending, TraceOutcomeDeferredByOnDeathHook, candidate.tp.TemplateName, candidate.name(), nil)
 					continue
 				}
 				// A planner call that has spent its prepare budget defers the
 				// rest before any slot, lease, ticket, breaker accounting or write.
 				if prepareSpend.deferIfSpent(stderr, trace, wave, candidate, cfg) {
 					deferrals.noteGateDeferred(candidate.info.ID)
+					continue
+				}
+				// A session another goroutine holds the mutation lock of is
+				// skipped here, ahead of every slot, ticket, lease and breaker
+				// restart, so the skip writes nothing and the next pass retries.
+				if startSessionLockBusy(ctx, candidate, sessFront) {
+					logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "skipped_session_busy", time.Time{}, time.Time{}, nil)
+					trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonSessionLockBusy, TraceOutcomeSkipped, candidate.tp.TemplateName, candidate.name(), nil)
 					continue
 				}
 				var release func()
@@ -5528,12 +6478,14 @@ func executePlannedStartsTraced(
 						logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "deferred_by_runtime_lease", time.Time{}, time.Time{}, err)
 						continue
 					}
+					var leaseReleaseOnce sync.Once
+					releaseLease := func() { leaseReleaseOnce.Do(dropLease) }
 					candidate.lease, leased = lease, true
-					leases = append(leases, dropLease)
+					leases = append(leases, releaseLease)
 					if slot := release; slot != nil {
-						release = func() { dropLease(); slot() }
+						release = func() { releaseLease(); slot() }
 					} else {
-						release = dropLease
+						release = releaseLease
 					}
 				}
 				var unmark func()
@@ -5618,7 +6570,7 @@ func executePlannedStartsTraced(
 				}
 				if leased && candidate.lease != nil && store != nil && strings.TrimSpace(candidate.info.ID) != "" {
 					if err := candidate.lease.TakeRecord(sessFront, sessionpkg.RuntimeLeaseRequest{
-						City: cityPath, Name: candidate.info.SessionName, ID: candidate.info.ID, TTL: sessionpkg.RuntimeLeaseTTL(startupTimeout),
+						City: cityPath, Name: candidate.info.SessionName, ID: candidate.info.ID, TTL: startRuntimeLeaseTTL(startupTimeout, startOpts.prepareBudget),
 					}); err != nil {
 						outcome := "failed"
 						if errors.Is(err, sessionpkg.ErrRuntimeLeaseBusy) {
@@ -5628,15 +6580,12 @@ func executePlannedStartsTraced(
 						continue
 					}
 				}
-				// cbRestart is the restart this admission recorded, for the undo
-				// of a PreWake refused because the row moved: no restart
-				// happened. The undo takes it back only while the identity's
-				// restart accounting is unchanged since the record, so a
-				// progress observation or Reset that lands before it wins; an
-				// async start's refusal lands a whole prepare later.
-				var cbRestart sessionCircuitBreakerRestart
+				var cbBefore sessionCircuitBreakerEntrySnapshot
+				cbRecorded := false
 				if identity != "" {
-					state, restart, err := recordSessionCircuitBreakerRestart(sessFront, candidate.info.ID, cb, identity, cbNow)
+					state, before, recorded, err := recordSessionCircuitBreakerRestart(sessFront, candidate.info.ID, cb, identity, cbNow)
+					cbBefore = before
+					cbRecorded = recorded
 					if err != nil {
 						fmt.Fprintf(stderr, "session reconciler: %v\n", err) //nolint:errcheck // best-effort stderr
 						drop("circuit_metadata_failed", err)
@@ -5652,39 +6601,68 @@ func executePlannedStartsTraced(
 						}
 						continue
 					}
-					cbRestart = restart
+				}
+				undoRestart := func() {
+					if cbRecorded {
+						cb.restoreEntrySnapshot(sessFront, candidate.lease, candidate.info.ID, identity, cbBefore, cbNow, stderr)
+					}
+				}
+				finishPreparation := func(item *preparedStart) {
+					if item.candidate.reuseExistingRuntime {
+						undoRestart()
+					} else if cbRecorded {
+						item.circuitBreaker = cb
+						item.circuitBreakerIdentity = identity
+						item.circuitBreakerBefore = cbBefore
+						item.circuitBreakerRecordedAt = cbNow
+					}
+				}
+				undoPrepared := func(err error, phases ...startPhaseTimings) {
+					if errors.Is(err, sessionpkg.ErrSessionMutationBusy) {
+						fmt.Fprintf(stderr, "session reconciler: pre-wake %s: skipped: session mutation lock busy\n", candidate.name()) //nolint:errcheck
+						drop("skipped_session_busy", nil, phases...)
+						trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonSessionLockBusy, TraceOutcomeSkipped, candidate.tp.TemplateName, candidate.name(), nil)
+						return
+					}
+					if errors.Is(err, errStartCandidateDeferred) {
+						undoRestart()
+						if trace != nil {
+							trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonWake, TraceOutcomeDeferred, candidate.tp.TemplateName, candidate.name(), traceRecordPayload{
+								"preparation_error": err.Error(),
+							})
+						}
+						if unansweredBoundedObservation(err) {
+							drop("", err)
+							if stderr != nil {
+								fmt.Fprintf(stderr, "session lifecycle: op=start wave=%d session=%s bead=%s outcome=start_store_only err=%s\n", //nolint:errcheck // best-effort diagnostics
+									wave, candidate.name(), candidate.info.ID, formatLifecycleError(err))
+							}
+						} else {
+							drop(string(TraceOutcomeDeferred), err, phases...)
+						}
+						return
+					}
+					fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
+					settlePrepareFailure(err, candidate, cbRecorded, cb, identity, cbBefore, cbNow, startOpts.parkRefusedWork, sessFront, clk, rec, stderr)
+					drop("failed", err, phases...)
 				}
 				if startOpts.async {
-					// An async start prepares on its own goroutine, under its
-					// slot and runtime lease, off this tick. Its failures run
-					// the same undo this pass once ran inline.
-					undoPrepared := func(err error, phases ...startPhaseTimings) {
-						// A PreWake refused because the row moved (or the lease
-						// was taken over) is no restart and leaves the row's
-						// in-flight marker to whoever moved it; the next pass
-						// decides again.
-						if errors.Is(err, errPreWakeSuperseded) {
-							cb.undoRestart(sessFront, candidate.info.ID, cbRestart, cbNow, stderr)
-						} else {
-							clearPendingStartInFlightLease(candidate.info.ID, sessFront, stderr)
-						}
-						fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
-						drop("failed", err, phases...)
-					}
 					// The probe is handed to the start goroutine here, at
 					// admission: it owns the ticket from now on.
 					if ticket != nil && ticket.probe {
 						probed[endpoint] = true
 					}
 					asyncAdmitted = append(asyncAdmitted, asyncAdmittedStart{
-						candidate:    candidate,
-						ticket:       ticket,
-						undoPrepared: undoPrepared,
-						drop:         drop,
-						release:      slotRelease,
-						unmark:       unmark,
-						done:         done,
-						tracker:      startOpts.asyncTracker,
+						candidate:         candidate,
+						ticket:            ticket,
+						undoPrepared:      undoPrepared,
+						finishPreparation: finishPreparation,
+						undoRestart:       undoRestart,
+						drop:              drop,
+						release:           slotRelease,
+						unmark:            unmark,
+						done:              done,
+						tracker:           startOpts.asyncTracker,
 					})
 					continue
 				}
@@ -5694,18 +6672,10 @@ func executePlannedStartsTraced(
 				if err != nil {
 					phases := startPhaseTimings{Prepare: timings}
 					recordStartPrepareFailure(trace, TraceOutcomeFailed, err, candidate.tp.TemplateName, candidate.name(), timings.Total, timings, prepareSpend.charge())
-					// A PreWake refused because the row moved (or the lease was
-					// taken over) is no restart and leaves the row's in-flight
-					// marker to whoever moved it; the next pass decides again.
-					if errors.Is(err, errPreWakeSuperseded) {
-						cb.undoRestart(sessFront, candidate.info.ID, cbRestart, cbNow, stderr)
-					} else {
-						clearPendingStartInFlightLease(candidate.info.ID, sessFront, stderr)
-					}
-					fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
-					drop("failed", err, phases)
+					undoPrepared(err, phases)
 					continue
 				}
+				finishPreparation(item)
 				if item.conversationReset && rec != nil {
 					rec.Record(staleKeyConversationResetEvent(item.candidate.info, item.candidate.tp))
 				}
@@ -5718,6 +6688,7 @@ func executePlannedStartsTraced(
 			offset = end
 			var results []startResult
 			if ctx != nil && ctx.Err() != nil {
+				cleanupNeverLaunchedPreparedStarts(prepared, sessFront, clk, rec, wave, stdout, stderr, trace)
 				return wakeCount
 			}
 			if startOpts.async {
@@ -5767,18 +6738,26 @@ func executePlannedStartsTraced(
 					wakeCount++
 					continue
 				}
-				if result.abandoned {
-					// The wave stopped waiting for this start and nothing is known
-					// about its runtime: commit the store-only deferral and leave
-					// the runtime alone (no drain-ack clear, no stale stop).
+				if startResultRequiresStoreOnlyCommit(result) {
+					// The wave abandoned this start or a bounded pre-start
+					// observation could not attribute its runtime. Commit only the
+					// store-side deferral; leave the runtime alone (no drain-ack
+					// clear, stale stop or other provider call by name).
+					outcome := "abandoned_at_wave"
+					switch {
+					case result.startBoundaryLivenessUnanswered:
+						outcome = "start_boundary_liveness_unanswered"
+					case result.storeOnly && !result.abandoned:
+						outcome = "start_store_only"
+					}
 					if stderr != nil {
-						fmt.Fprintf(stderr, "session lifecycle: op=start wave=%d session=%s bead=%s outcome=abandoned_at_wave_deadline waited=%s\n", //nolint:errcheck // best-effort diagnostics
-							wave, result.prepared.candidate.name(), result.prepared.candidate.info.ID, result.finished.Sub(result.started).Round(time.Millisecond))
+						fmt.Fprintf(stderr, "session lifecycle: op=start wave=%d session=%s bead=%s outcome=%s waited=%s\n", //nolint:errcheck // best-effort diagnostics
+							wave, result.prepared.candidate.name(), result.prepared.candidate.info.ID, outcome, result.finished.Sub(result.started).Round(time.Millisecond))
 					}
 					commitStartResultTraced(result, sessFront, clk, rec, wave, stdout, stderr, trace)
 					continue
 				}
-				if result.err == nil && result.outcome != TraceOutcomeSessionInitializing {
+				if result.err == nil && !startOutcomeDefersCommit(result.outcome) && !startResultRequiresStoreOnlyCommit(result) {
 					_ = clearReconcilerDrainAckMetadata(sp, result.prepared.candidate.name())
 				}
 				switch commitStartResultTraced(result, sessFront, clk, rec, wave, stdout, stderr, trace) {
@@ -5804,7 +6783,7 @@ func executePlannedStartsTraced(
 			// state. Each start of the batch requests the follow-up pass that
 			// runs the rest: a start that reached provider Start once its
 			// commit returns, a failed preparation once its session is held
-			// (SESSION-RUNTIME-036); a canceled start requests none.
+			// (SESSION-RUNTIME-042); a canceled start requests none.
 			return wakeCount
 		}
 	}

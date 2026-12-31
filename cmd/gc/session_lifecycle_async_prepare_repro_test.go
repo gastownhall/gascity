@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -82,25 +83,28 @@ func TestAsyncPlannedStartsSecondCallDefersWhilePrepareHoldsTheLease(t *testing.
 	e := newCapacityEnv(t, false, "worker-a")
 	c := e.pendingCreate(t, "worker-a", "", nil)
 	writes := newWriteCountingStore(e.store)
-	store := &prepareBlockingStore{Store: writes, entered: make(chan struct{}), unblock: make(chan struct{})}
-	var unblockOnce sync.Once
-	release := func() { unblockOnce.Do(func() { close(store.unblock) }) }
+	// Pause after the mutation lock is released so the second call reaches
+	// the lease gate instead of skipping a busy session.
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
 	defer release()
-
 	var tracker asyncStartTracker
 	opts := append([]startExecutionOption(nil), e.startOptions...)
-	opts = append(opts, withAsyncStartExecution(), withAsyncStartTracker(&tracker))
-
+	opts = append(opts, withAsyncStartExecution(), withAsyncStartTracker(&tracker), withTaskWorkDirResolver(func(startCandidate, *config.City) string {
+		close(entered)
+		<-unblock
+		return ""
+	}))
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		executePlannedStartsTraced(context.Background(), []startCandidate{c}, e.cfg, e.desiredState, e.sp, store, "", e.city, e.clk, e.rec, 0, &e.log, &e.log, e.trace, opts...)
+		executePlannedStartsTraced(context.Background(), []startCandidate{c}, e.cfg, e.desiredState, e.sp, writes, "", e.city, e.clk, e.rec, 0, &e.log, &e.log, e.trace, opts...)
 	}()
 	select {
-	case <-store.entered:
+	case <-entered:
 	case <-time.After(hangBudget):
 		release()
-		t.Fatal("preparation never reached the store")
+		t.Fatal("preparation never reached the work directory resolver")
 	}
 	// The first call is back: its preparation runs off its tick, holding the
 	// name's lease from admission through the commit.
@@ -114,7 +118,7 @@ func TestAsyncPlannedStartsSecondCallDefersWhilePrepareHoldsTheLease(t *testing.
 	}
 	before := writes.count(c.info.ID)
 	logFrom := len(e.log.String())
-	if woken := executePlannedStartsTraced(context.Background(), []startCandidate{c}, e.cfg, e.desiredState, e.sp, store, "", e.city, e.clk, e.rec, 0, &e.log, &e.log, e.trace, opts...); woken != 0 {
+	if woken := executePlannedStartsTraced(context.Background(), []startCandidate{c}, e.cfg, e.desiredState, e.sp, writes, "", e.city, e.clk, e.rec, 0, &e.log, &e.log, e.trace, opts...); woken != 0 {
 		t.Fatalf("second planner call woken = %d, want 0 (the name is deferred by the runtime lease)", woken)
 	}
 	if !strings.Contains(e.log.String()[logFrom:], "outcome=deferred_by_runtime_lease") {

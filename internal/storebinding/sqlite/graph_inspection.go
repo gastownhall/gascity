@@ -882,7 +882,7 @@ func graphTargetPath(target storebinding.FenceTarget) (string, storebinding.Fenc
 	if err != nil || parsed.Scheme != "file" || parsed.Host != "" || parsed.RawQuery != "" || parsed.Path == "" {
 		return "", storebinding.FenceComponentTarget{}, ErrInvalidGraphTarget
 	}
-	path := filepath.Clean(parsed.Path)
+	path := filepath.Clean(pathutil.FileURIPath(parsed.Path))
 	if !filepath.IsAbs(path) || filepath.Base(path) != graphFilename || filepath.Base(filepath.Dir(path)) != graphDirectoryName {
 		return "", storebinding.FenceComponentTarget{}, ErrInvalidGraphTarget
 	}
@@ -898,7 +898,7 @@ func graphLocator(path string) (storebinding.ComponentLocator, error) {
 	if err != nil {
 		return "", err
 	}
-	return storebinding.ComponentLocator((&url.URL{Scheme: "file", Path: filepath.Clean(abs)}).String()), nil
+	return storebinding.ComponentLocator(pathutil.FileURI(filepath.Clean(abs), nil)), nil
 }
 
 func graphClasses() (storebinding.ClassSet, error) {
@@ -1102,7 +1102,7 @@ func graphReadOnlyDSN(path string, immutable bool) string {
 	if immutable {
 		query.Set("immutable", "1")
 	}
-	return (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String()
+	return pathutil.FileURI(path, query)
 }
 
 // graphPrivateSnapshotDSN opens an already-copied private snapshot read-write.
@@ -1111,7 +1111,7 @@ func graphReadOnlyDSN(path string, immutable bool) string {
 func graphPrivateSnapshotDSN(path string) string {
 	query := url.Values{}
 	query.Set("mode", "rw")
-	return (&url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}).String()
+	return pathutil.FileURI(path, query)
 }
 
 func copyGraphSnapshot(ctx context.Context, _ string, destinationDir string, state graphSourceState, pinned sqliteSnapshotFiles) error {

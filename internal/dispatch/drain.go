@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
@@ -891,9 +892,20 @@ const (
 // edge was dropped as unprojectable (ga-cu12x). The ambient store is asked
 // first, above, and that read is the co-residency question — a different one
 // from residency, and the only reason it stays hand-written here.
-func classifyDrainBlocker(store beads.GraphStore, blockerID string, opts ProcessOptions) (drainBlockerResidence, error) {
+//
+// A blocker that holds a ':' and that bd files as external to the member,
+// its bd prefix not the member's (beads.BlockingTargetIsExternalLiteral: a
+// typed literal such as "discovered-from:<id>" stored as a blocks target), is
+// read from no store: it is drainBlockerUnresolved, the answer a blocker this
+// frame finds in no store gets, so its item waits behind a gate the release
+// pass holds as unresolved. A store that refuses an id holding a ':' (a remote
+// one, a ':' in a URL path) would otherwise fail the drain on every pass.
+func classifyDrainBlocker(store beads.GraphStore, memberID, blockerID string, opts ProcessOptions) (drainBlockerResidence, error) {
 	if !opts.MemberTail {
 		return drainBlockerProjectable, nil
+	}
+	if beads.BlockingTargetIsExternalLiteral(memberID, blockerID) {
+		return drainBlockerUnresolved, nil
 	}
 	if _, err := store.Get(blockerID); err == nil {
 		return drainBlockerProjectable, nil
@@ -983,7 +995,7 @@ func drainProjectedBlockerIDs(store beads.GraphStore, control beads.Bead, member
 			projection.BlockerIDs = append(projection.BlockerIDs, blockerID)
 			continue
 		}
-		residence, err := classifyDrainBlocker(store, blockerID, opts)
+		residence, err := classifyDrainBlocker(store, memberID, blockerID, opts)
 		if err != nil {
 			return drainBlockerProjection{}, err
 		}
@@ -2165,7 +2177,16 @@ func closeDrainReservationFailure(store beads.GraphStore, bead beads.Bead, manif
 }
 
 func closeDrainItemFormulaFailure(store beads.GraphStore, bead beads.Bead, manifest drainManifest, err error, opts ProcessOptions) (ControlResult, error) {
-	const failureReason = "invalid_drain_item_formula"
+	failureReason := "invalid_drain_item_formula"
+	failureSubject := manifest.Formula
+	var groupErr *graphroute.IndependentStepsGroupError
+	if errors.As(err, &groupErr) {
+		// A shared drain stamps a continuation group on every item step, and a
+		// one-shot pool cannot honor it (ga-sj2h8f.1). Name that conflict
+		// apart from a broken item formula, with the offending step as subject.
+		failureReason = "drain_item_one_shot_continuation_group"
+		failureSubject = groupErr.StepID
+	}
 	if closeErr := closeOpenDrainItemRoots(store, &manifest, failureReason); closeErr != nil {
 		return ControlResult{}, fmt.Errorf("%s: closing partial drain item roots after %w: %w", bead.ID, err, closeErr)
 	}
@@ -2181,8 +2202,8 @@ func closeDrainItemFormulaFailure(store beads.GraphStore, bead beads.Bead, manif
 		beadmeta.FailureReasonMetadataKey: failureReason,
 		drainManifestMetadataKey:          string(data),
 	}
-	if manifest.Formula != "" {
-		metadata[beadmeta.FailureSubjectMetadataKey] = manifest.Formula
+	if failureSubject != "" {
+		metadata[beadmeta.FailureSubjectMetadataKey] = failureSubject
 	}
 	if releaseErr := releaseDrainReservations(store, bead.ID, manifest, opts); releaseErr != nil {
 		return ControlResult{}, fmt.Errorf("%s: releasing reservations after %w: %w", bead.ID, err, releaseErr)

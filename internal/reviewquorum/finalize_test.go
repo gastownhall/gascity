@@ -358,6 +358,103 @@ func TestFinalizeSoftFailsTransientLaneWithoutAwaitingFinalize(t *testing.T) {
 	}
 }
 
+func TestFinalizeSoftFailsTransientLaneWithoutReadOnlyProof(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Provider:      "local",
+			Model:         "model-a",
+			Verdict:       VerdictBlocked,
+			FailureClass:  FailureClassTransient,
+			FailureReason: "provider_rate_limited",
+		},
+	})
+
+	if got.Verdict != VerdictBlocked {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictBlocked)
+	}
+	if got.FailureClass != FailureClassTransient {
+		t.Fatalf("FailureClass = %q, want transient", got.FailureClass)
+	}
+	if got.FailureReason != "lane=primary reason=provider_rate_limited" {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=provider_rate_limited", got.FailureReason)
+	}
+	if strings.Contains(got.FailureReason, "read_only") {
+		t.Fatalf("FailureReason = %q, want no read-only failure for transient blocked lane", got.FailureReason)
+	}
+}
+
+func TestFinalizeTransientLaneWithObservedMutationHardFails(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:         lanePrimary,
+			Verdict:        VerdictBlocked,
+			FailureClass:   FailureClassTransient,
+			FailureReason:  "provider_timeout",
+			MutationsDelta: MutationsDelta{Changed: []StatusEntry{{Path: "main.go", Status: "M"}}},
+		},
+	})
+
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictFail)
+	}
+	if got.FailureClass != FailureClassHard {
+		t.Fatalf("FailureClass = %q, want hard", got.FailureClass)
+	}
+	if !strings.Contains(got.FailureReason, "lane=primary reason=read_only_mutation_detected") {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=read_only_mutation_detected", got.FailureReason)
+	}
+}
+
+func TestFinalizeTransientLaneWithFailedReadOnlyProofHardFailsWithCleanPeer(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:              lanePrimary,
+			Verdict:             VerdictBlocked,
+			FailureClass:        FailureClassTransient,
+			FailureReason:       "provider_timeout",
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: false},
+		},
+		{
+			LaneID:              laneSecondary,
+			Verdict:             VerdictPass,
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: true},
+		},
+	})
+
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictFail)
+	}
+	if got.FailureClass != FailureClassHard {
+		t.Fatalf("FailureClass = %q, want hard", got.FailureClass)
+	}
+	if !strings.Contains(got.FailureReason, "lane=primary reason=read_only_mutation_detected") {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=read_only_mutation_detected", got.FailureReason)
+	}
+	if got.ReadOnlyEnforcement.Passed {
+		t.Fatalf("ReadOnlyEnforcement.Passed = true, want false when a lane observed a mutation")
+	}
+}
+
+func TestFinalizeTransientLaneUsageStillCounted(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Verdict:       VerdictBlocked,
+			FailureClass:  FailureClassTransient,
+			FailureReason: "provider_rate_limited",
+			Usage:         &Usage{TotalTokens: 7},
+		},
+	})
+
+	if got.Verdict != VerdictBlocked {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictBlocked)
+	}
+	if got.Usage == nil || got.Usage.TotalTokens != 7 {
+		t.Fatalf("Usage = %#v, want TotalTokens 7", got.Usage)
+	}
+}
+
 func TestFinalizeFindingsRequestChanges(t *testing.T) {
 	got := finalize([]LaneOutput{
 		{
@@ -829,6 +926,37 @@ func TestFinalizeUnknownVerdictFailsWithHardContractFailure(t *testing.T) {
 	}
 }
 
+func TestFinalizeUnknownVerdictContributesNoFindingsEvidenceOrUsage(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Verdict:       "approve",
+			FindingsCount: 1,
+			Findings: []Finding{
+				{Title: "bug", File: "main.go", Start: 12},
+			},
+			Evidence:            []Evidence{{Kind: "file", Path: "main.go"}},
+			Usage:               &Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: true},
+		},
+	})
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want fail", got.Verdict)
+	}
+	if got.FailureReason != "lane=primary reason=unknown_verdict_value" {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=unknown_verdict_value", got.FailureReason)
+	}
+	if got.FindingsCount != 0 || len(got.Findings) != 0 {
+		t.Fatalf("Findings = %#v (count %d), want none from unknown-verdict lane", got.Findings, got.FindingsCount)
+	}
+	if len(got.Evidence) != 0 {
+		t.Fatalf("Evidence = %#v, want none from unknown-verdict lane", got.Evidence)
+	}
+	if got.Usage != nil {
+		t.Fatalf("Usage = %#v, want nil from unknown-verdict lane", got.Usage)
+	}
+}
+
 func TestFinalizeTransientFailureOutranksFindings(t *testing.T) {
 	got := finalize([]LaneOutput{
 		{
@@ -975,5 +1103,50 @@ func TestFinalizeKeepsLaneMutationsOutOfSummaryDelta(t *testing.T) {
 	want := MutationsDelta{Changed: []StatusEntry{{Path: "same.go", Status: "M"}}}
 	if !reflect.DeepEqual(got.Lanes[0].MutationsDelta, want) {
 		t.Fatalf("primary lane MutationsDelta = %+v, want %+v", got.Lanes[0].MutationsDelta, want)
+	}
+}
+
+func TestFinalizeUnknownVerdictWithTransientMetadataHardFails(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Verdict:       "approve",
+			FailureClass:  FailureClassTransient,
+			FailureReason: "provider_timeout",
+			Usage:         &Usage{TotalTokens: 7},
+		},
+	})
+
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictFail)
+	}
+	if got.FailureClass != FailureClassHard {
+		t.Fatalf("FailureClass = %q, want hard", got.FailureClass)
+	}
+	if !strings.Contains(got.FailureReason, "unknown_verdict_value") {
+		t.Fatalf("FailureReason = %q, want unknown_verdict_value", got.FailureReason)
+	}
+	if got.Usage != nil {
+		t.Fatalf("Usage = %#v, want nil from unknown-verdict lane", got.Usage)
+	}
+}
+
+func TestFinalizeWhitespaceFailureReasonDoesNotDoubleCountUsage(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:              lanePrimary,
+			Verdict:             VerdictPass,
+			FailureClass:        FailureClassNone,
+			FailureReason:       "  ",
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: true},
+			Usage:               &Usage{TotalTokens: 7},
+		},
+	})
+
+	if got.Verdict != VerdictPass {
+		t.Fatalf("Verdict = %q, want %q (reason %q)", got.Verdict, VerdictPass, got.FailureReason)
+	}
+	if got.Usage == nil || got.Usage.TotalTokens != 7 {
+		t.Fatalf("Usage = %#v, want TotalTokens 7", got.Usage)
 	}
 }

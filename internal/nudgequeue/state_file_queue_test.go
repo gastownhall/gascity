@@ -2,6 +2,7 @@ package nudgequeue
 
 import (
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,6 +79,44 @@ func TestStateFileQueueEnqueueDeferredDoesNotDeduplicate(t *testing.T) {
 	}
 	if len(state.Pending) != 2 {
 		t.Fatalf("pending = %d entries, want 2", len(state.Pending))
+	}
+}
+
+// Items enqueued in sequence for one session keep their enqueue order when the
+// clock stamps them with one instant (a coarse clock, here a frozen one): the
+// ids run against the enqueue order, so only the queue's own stamping can keep
+// it. An item for another session is not restamped.
+func TestStateFileQueueEnqueueDeferredKeepsEnqueueOrderOnAFrozenClock(t *testing.T) {
+	frozen := time.Date(2026, 12, 2, 3, 3, 17, 837811200, time.UTC)
+	city := t.TempDir()
+	queue := StateFileQueue{CityPath: city}
+	other := deferredTestItem("nudge-other", frozen)
+	other.SessionID = "s-2"
+	sequence := []Item{
+		deferredTestItem("nudge-c", frozen),
+		deferredTestItem("nudge-b", frozen),
+		deferredTestItem("nudge-a", frozen),
+	}
+	for _, item := range append([]Item{other}, sequence...) {
+		if err := queue.EnqueueDeferred(item); err != nil {
+			t.Fatalf("EnqueueDeferred(%s): %v", item.ID, err)
+		}
+	}
+	state, err := LoadState(city)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	var got []string
+	for _, item := range state.Pending {
+		if item.SessionID == "s-1" {
+			got = append(got, item.ID)
+		}
+		if item.ID == other.ID && !item.CreatedAt.Equal(frozen) {
+			t.Errorf("%s created at %s, want it left at %s", item.ID, item.CreatedAt, frozen)
+		}
+	}
+	if want := []string{"nudge-c", "nudge-b", "nudge-a"}; !slices.Equal(got, want) {
+		t.Fatalf("pending order for s-1 = %v, want the enqueue order %v", got, want)
 	}
 }
 

@@ -10,6 +10,7 @@ package readywork
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"slices"
 	"sort"
@@ -664,6 +665,163 @@ func TestReadHoldsABdRowOnAMigratedRelicTheBindingHoldsOpen(t *testing.T) {
 	}
 }
 
+// TestReadHoldsABdRowOnASamePrefixRelicHoldingAColon is
+// TestReadHoldsABdRowOnAMigratedRelicTheBindingHoldsOpen for a relic whose id
+// holds a ':'. bd accepts such an id (`bd create --id gc-relic:1`), and with
+// the row's own prefix it is an issues-table edge, a bead id: the binding is
+// asked for it, and its open copy holds the row.
+func TestReadHoldsABdRowOnASamePrefixRelicHoldingAColon(t *testing.T) {
+	work := beads.NewMemStore()
+	binding := sqliteBinding(t)
+	relic, err := binding.(beads.ForeignIDCreator).CreateWithForeignID(beads.Bead{ID: "gc-relic:1", Title: "relic step", Type: "task", Priority: intRef(4)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := mustCreate(t, work, beads.Bead{Title: "row", Type: "task"})
+	if beads.BdIDPrefix(row.ID) != beads.BdIDPrefix(relic.ID) {
+		t.Fatalf("fixture: %s and %s do not share bd's prefix", row.ID, relic.ID)
+	}
+	if err := work.DepAdd(row.ID, relic.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	legs := []Leg{testLeg("work", externalBlockerStore{Store: work}), {Label: "graph", Store: binding, ClassBinding: true, ReservedPrefixes: []string{"gcg"}}}
+	if got := readyIDs(t, legs, Query{}); slices.Contains(got, row.ID) {
+		t.Fatalf("ready = %v served %s while its relic blocker %s is open in the binding", got, row.ID, relic.ID)
+	}
+	closeBead(t, binding, relic.ID)
+	if got := readyIDs(t, legs, Query{}); !slices.Contains(got, row.ID) {
+		t.Fatalf("ready = %v withholds %s after its relic blocker closed", got, row.ID)
+	}
+}
+
+// TestReadInProgressReportsASamePrefixBlockerHoldingAColon: on a city with no
+// binding the in-progress tier reports each blocker the serving store holds.
+// A blocker whose id holds a ':' and shares the row's prefix is a bead id bd
+// accepts, so it is read and reported open, and the resumed holder sees its
+// row gated.
+func TestReadInProgressReportsASamePrefixBlockerHoldingAColon(t *testing.T) {
+	city := beads.NewMemStore()
+	city.HonorExplicitIDs = true
+	blocker := mustCreate(t, city, beads.Bead{ID: "gc-a:b", Title: "explicit id", Type: "task"})
+	row := mustCreate(t, city, beads.Bead{Title: "row", Type: "task"})
+	setInProgress(t, city, row.ID, "w1")
+	if err := city.DepAdd(row.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := Read([]Leg{testLeg("city", city)}, Query{Status: StatusInProgress, Assignee: "w1"})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("Read = %+v, %v", rows, err)
+	}
+	if got := rows[0].BlockedBy; len(got) != 1 || got[0].ID != blocker.ID || got[0].Status != "open" {
+		t.Fatalf("blocked_by = %+v; want %s open", got, blocker.ID)
+	}
+}
+
+// errColonRoute is how a remote store answers a by-id read of an id holding a
+// ':' (a ':' in a URL path): not a not-found, so a read carrying such an id
+// fails whole.
+var errColonRoute = errors.New("show: bd serve at https://bd.example answered 404 ROUTE_NOT_FOUND")
+
+// colonRefusingStore refuses every by-id read of an id holding a ':' with
+// errColonRoute.
+type colonRefusingStore struct{ beads.Store }
+
+func (s colonRefusingStore) Get(id string) (beads.Bead, error) {
+	if strings.Contains(id, ":") {
+		return beads.Bead{}, errColonRoute
+	}
+	return s.Store.Get(id)
+}
+
+// TestReadHoldsARowOnAnExternalLiteralWithoutReadingIt: a blocks edge to a
+// typed literal ("discovered-from:<id>"), which bd files as external to the
+// row and never blocks on. On a split city it gets the answer a target no
+// store holds gets, unresolved, which holds the row, and no store is asked
+// for it: a store that refuses such an id would fail the whole read, every
+// read.
+func TestReadHoldsARowOnAnExternalLiteralWithoutReadingIt(t *testing.T) {
+	mem := beads.NewMemStore()
+	row := mustCreate(t, mem, beads.Bead{Title: "row", Type: "task"})
+	clean := mustCreate(t, mem, beads.Bead{Title: "clean", Type: "task"})
+	if err := mem.DepAdd(row.ID, "discovered-from:gc-77", "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	legs := splitLegs(externalBlockerStore{Store: colonRefusingStore{Store: mem}}, sqliteBinding(t))
+	for _, q := range []Query{{}, {Limit: 1}} {
+		got := readyIDs(t, legs, q)
+		if slices.Contains(got, row.ID) {
+			t.Errorf("ready(%+v) = %v served %s, whose blocker no store holds", q, got, row.ID)
+		}
+		if !slices.Contains(got, clean.ID) {
+			t.Errorf("ready(%+v) = %v dropped the clean row %s", q, got, clean.ID)
+		}
+	}
+}
+
+// TestReadNeverAsksABindingForAnExternalLiteral: a stranding store served a
+// row whose blocks target is a typed literal (it holds a bead under that very
+// id, closed). bd files the literal as external to the row, so no binding is
+// asked whether it holds a migrated copy: none can, and the serving store's
+// own judgment stands. A binding that refuses such an id would fail the read.
+func TestReadNeverAsksABindingForAnExternalLiteral(t *testing.T) {
+	work := beads.NewMemStore()
+	work.HonorExplicitIDs = true
+	const literal = "discovered-from:gc-77"
+	mustCreate(t, work, beads.Bead{ID: literal, Title: "explicit id", Type: "task"})
+	closeBead(t, work, literal)
+	row := mustCreate(t, work, beads.Bead{Title: "row", Type: "task"})
+	if err := work.DepAdd(row.ID, literal, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	legs := []Leg{
+		testLeg("work", work),
+		{Label: "graph", Store: colonRefusingStore{Store: sqliteBinding(t)}, ClassBinding: true, ReservedPrefixes: []string{"gcg"}},
+	}
+	if got := readyIDs(t, legs, Query{}); !slices.Contains(got, row.ID) {
+		t.Fatalf("ready = %v withholds %s; its own store holds its target closed", got, row.ID)
+	}
+}
+
+// TestReadInProgressAnswersAnExternalLiteralWithoutReadingIt: the in-progress
+// tier answers a typed-literal blocker as one no store holds without asking a
+// store for it: unresolved on a split city, which gates the row, and omitted
+// on a city with no binding, as bd never blocks on it. A store that refuses
+// such an id fails neither.
+func TestReadInProgressAnswersAnExternalLiteralWithoutReadingIt(t *testing.T) {
+	const literal = "discovered-from:gc-77"
+	seed := func(t *testing.T) (beads.Store, beads.Bead) {
+		t.Helper()
+		mem := beads.NewMemStore()
+		row := mustCreate(t, mem, beads.Bead{Title: "row", Type: "task"})
+		setInProgress(t, mem, row.ID, "w1")
+		if err := mem.DepAdd(row.ID, literal, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+		return colonRefusingStore{Store: mem}, row
+	}
+	q := Query{Status: StatusInProgress, Assignee: "w1"}
+	t.Run("split city", func(t *testing.T) {
+		work, row := seed(t)
+		rows, err := Read(splitLegs(work, sqliteBinding(t)), q)
+		if err != nil || len(rows) != 1 || rows[0].ID != row.ID {
+			t.Fatalf("Read = %+v, %v; want %s served", rows, err, row.ID)
+		}
+		if got := rows[0].BlockedBy; len(got) != 1 || got[0].ID != literal || got[0].Status != BlockerUnresolved {
+			t.Fatalf("blocked_by = %+v; want %s %q", got, literal, BlockerUnresolved)
+		}
+	})
+	t.Run("no binding", func(t *testing.T) {
+		city, row := seed(t)
+		rows, err := Read([]Leg{testLeg("city", city)}, q)
+		if err != nil || len(rows) != 1 || rows[0].ID != row.ID {
+			t.Fatalf("Read = %+v, %v; want %s served", rows, err, row.ID)
+		}
+		if got := rows[0].BlockedBy; len(got) != 0 {
+			t.Fatalf("blocked_by = %+v; bd never blocks on %s", got, literal)
+		}
+	})
+}
+
 // TestReadInProgressOmitsAnExternalRefToTheServingStoresOwnBead: bd treats an
 // "external:" target as external even when it names a bead the serving store
 // holds, and never blocks on it; on a city with no binding gc does the same.
@@ -845,13 +1003,15 @@ func TestReadHoldsAStrandingLegsRowOnACopyItDidNotJudge(t *testing.T) {
 	})
 }
 
-// TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker: a
-// cache's own ready projection reads a target it does not hold as no blocker
-// (the in-memory engine stamps no verdict of its own on its rows), so a cached
-// snapshot carries the row its backing store strands. That row reaches the
-// gate as a row the leg served, and the listing names it: it is judged in
-// full, and held until its blocker closes in the store that holds it, even
-// though no class binding holds that blocker.
+// TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker: a cached
+// snapshot may carry a row whose blocker lives in another store, because a
+// backing whose ready projection reads a target it does not hold as no blocker
+// (or one that stamps no verdict) leaves the cache nothing to hold the row
+// back with. The snapshot is built by hand: a MemStore-backed cache now
+// withholds such a row itself, so it no longer produces this case. That row
+// reaches the gate as a row the leg served, and the listing names it: it is
+// judged in full, and held until its blocker closes in the store that holds
+// it, even though no class binding holds that blocker.
 func TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker(t *testing.T) {
 	mem := beads.NewMemStore()
 	rig := beads.NewMemStore()
@@ -869,13 +1029,7 @@ func TestLegGateJudgesInFullARowACacheServesPastItsAbsentBlocker(t *testing.T) {
 	if err := work.Prime(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	cached, err := beads.HandlesFor(work).Cached.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
-	if err != nil {
-		t.Fatalf("cached ready: %v", err)
-	}
-	if countID(cached, row.ID) != 1 {
-		t.Fatalf("fixture: the cache's ready projection = %v does not serve %s; the case does not arise", cached, row.ID)
-	}
+	cached := []beads.Bead{row}
 	legs := []Leg{testLeg("work", work), testLeg("rig:rg", rig), {Label: "graph", Store: binding, ClassBinding: true, ReservedPrefixes: []string{"gcg"}}}
 	q := beads.ReadyQuery{TierMode: beads.TierBoth}
 	gated, err := NewLegGate(legs, q).Gate(context.Background(), 0, cached)

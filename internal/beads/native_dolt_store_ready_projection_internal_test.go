@@ -483,6 +483,34 @@ func TestCachedReadyOverNativeBackingHonorsAnEvictedBlockersWorkOutcome(t *testi
 	}
 }
 
+// TestCachedReadyOverNativeBackingNeverLooksUpAnExternalLiteral: the cache's
+// ready projection runs the backing's work-outcome veto for a row whose
+// blocking edge leaves the snapshot. A typed literal ("discovered-from:<id>")
+// bd files as external to its row is not looked up, so a backing that
+// refuses such an id does not cost the cycle its is_blocked column.
+func TestCachedReadyOverNativeBackingNeverLooksUpAnExternalLiteral(t *testing.T) {
+	storage := &nativeBlockedColumnStorage{nativeDoltMemStorage: newNativeDoltMemStorage(), blocked: map[string]bool{}}
+	native := newNativeDoltStoreForTest(storage)
+	row, err := native.Create(Bead{Type: "task", Status: "open", Title: "row"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := storage.store.DepAdd(row.ID, "discovered-from:gc-origin", "blocks"); err != nil {
+		t.Fatalf("DepAdd: %v", err)
+	}
+	storage.failLookups(errors.New("show: bd serve at https://bd.example answered 404 ROUTE_NOT_FOUND"))
+	cache := NewCachingStoreForTest(native, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if lookups := storage.blockerLookups(); len(lookups) != 0 {
+		t.Fatalf("the prime looked up blockers %v, want none: a typed literal bd files as external is never read", lookups)
+	}
+	if blocked := cachedIsBlockedForTest(cache, row.ID); blocked == nil || *blocked {
+		t.Fatalf("cached is_blocked for %s = %s, want false: the column says unblocked and nothing vetoes it", row.ID, ptrStr(blocked))
+	}
+}
+
 // nativeProjectionlessStorage is a native backing whose beadslib Storage does
 // not expose BlockedQuerier, so the is_blocked column is unreachable. The core
 // beads.Storage interface does not declare IsBlockedBatch (only DoltStorage

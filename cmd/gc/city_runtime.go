@@ -106,6 +106,10 @@ type CityRuntime struct {
 	// beadsQuiescent is true while the city is suspended and no session runs:
 	// the controller then touches no bead store (beads_quiescence.go).
 	beadsQuiescent atomic.Bool
+	// presence keeps this city's presence records in its bead stores while
+	// run() runs (startCityPresence); nil until then, and when the city's
+	// identity could not be read.
+	presence atomic.Pointer[cityPresenceKeeper]
 	// retiredScopes are the suspended scopes whose bd-owned proxy and Dolt
 	// this controller already stopped; a scope leaves the set when it resumes.
 	retiredScopes suspendedScopeRetirements
@@ -764,6 +768,13 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// rows after boot becomes a storage.binding.stranded event.
 	stopStrandRecheck := cr.startStrandRecheck(ctx)
 	defer stopStrandRecheck()
+
+	// Publish this city's presence in each of its bead stores and keep it
+	// fresh while the city runs, warning when another live city appears on
+	// one of them (city_presence_keeper.go). The stop runs before shutdown,
+	// which retires the records once the city's sessions are stopped.
+	stopPresence := cr.startCityPresence(ctx)
+	defer stopPresence()
 
 	// Record bead store health metric.
 	telemetry.RecordBeadStoreHealth(context.Background(), cr.cityName, cr.cityBeadStore() != nil)
@@ -1728,14 +1739,24 @@ func (cr *CityRuntime) tickLoadSessionSnapshot(p *tickPass) bool {
 // session is dead before loading demand so stale names cannot block
 // desired-state computation (#742).
 //
+// A cleanup that closed or reaped anything reloads the snapshot, as the stale
+// bead reap does: the demand build reads it, and a row closed here that is
+// still inside its post-create protection window would otherwise count as a
+// fresh session and mint a successor for a pool that has no demand.
+//
 // Session bead sync runs BEFORE reconciliation (one-tick state lag; see
 // run()). Post-reconcile sync was intentionally removed: the daemon's next
 // tick corrects bead state, and the pre-reconcile sync is sufficient for the
 // reconciler to read/write hashes during reconciliation.
 func (cr *CityRuntime) phaseCleanupDeadRuntimeSessionCorpses(p *tickPass) bool {
 	phaseStart := time.Now()
-	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
+	cleaned := cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
 	p.recordPhase(TraceSiteControllerTickPhase, "cleanup_dead_runtime_session_corpses", phaseStart, p.inv.corpsePhaseFields())
+	if cleaned > 0 {
+		phaseStart = time.Now()
+		p.sessionBeads = cr.loadSessionBeadSnapshot()
+		p.recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_corpse_cleanup", phaseStart, traceSessionSnapshotFields(p.sessionBeads))
+	}
 	return false
 }
 
@@ -2902,7 +2923,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		newProviderName = sessionProviderRuntimeDefault
 	}
 	compositionChanged := sessionTransportCompositionChanged(cr.cfg, nextCfg, newProviderName)
-	if newProviderName != *lastProviderName || packRuntimeDeclarationChanged(cr.cfg, nextCfg, newProviderName) || compositionChanged {
+	if sessionProviderRebuildNeeded(cr.cfg, nextCfg, *lastProviderName, newProviderName) || compositionChanged {
 		// Build through the transport resolver, not the bare registry, so a city
 		// that routes some sessions to ACP keeps its auto composition. Legs the
 		// swap leaves unchanged carry over, so their runtimes stay reachable
@@ -3045,13 +3066,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		if rErr != nil {
 			return swapFailed(fmt.Errorf("provider swap: %w", rErr))
 		}
-		providerSwapSummary = fmt.Sprintf("%s → %s", displayProviderName(*lastProviderName), displayProviderName(pendingProviderName))
-		if pendingProviderName == *lastProviderName {
-			providerSwapSummary = fmt.Sprintf("%s runtime declaration changed", displayProviderName(pendingProviderName))
-			if compositionChanged {
-				providerSwapSummary = fmt.Sprintf("%s ACP composition changed", displayProviderName(pendingProviderName))
-			}
-		}
+		providerSwapSummary = providerSwapSummaryFor(cr.cfg, nextCfg, *lastProviderName, pendingProviderName, compositionChanged)
 		// Stop only what the new provider cannot reach, and write no row
 		// (CONTRACT P7, F2): the next pass reads those rows' runtimes gone and
 		// restarts or frees them as after any other death. A failed stop
@@ -4431,6 +4446,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 		cfgNames,
 		filteredCfg,
 		clock.Real{},
+		cr.rec,
 		cr.stderr,
 		true,
 		sessionBeads,
@@ -4634,7 +4650,7 @@ func (cr *CityRuntime) syncBeadsAndUpdateIndex(sw *SeatWork, desiredState map[st
 	store := cr.sessionsBeadStore()
 	cfgNames := configuredSessionNamesWithSnapshot(cr.cfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
-		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
+		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.rec, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
 	)
 	return updated
 }
@@ -5009,6 +5025,10 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 		_, _ = io.WriteString(h, err.Error())
 		return fmt.Sprintf("%x", h.Sum64())
 	}
+	// A leg whose live Ready just failed is not read again until the city's
+	// live-read backoff lets it (demand_live_backoff.go): the skip hashes its
+	// error, which holds for the backoff's window, as a stable failure does.
+	backoff, patrol := demandLiveBackoffFor(cr.cityPath), demandPatrol(cfg)
 	_, _ = storeref.Walk(plan, func(leg storeref.Leg) (bool, error) {
 		ref := demandFingerprintRef(cr.cityName, leg.Ref)
 		_, _ = io.WriteString(h, ref)
@@ -5019,12 +5039,16 @@ func (cr *CityRuntime) readyDemandSnapshotFingerprint(trace *sessionReconcilerTr
 			return false, nil
 		}
 		start := trace.demandNow()
-		ready, err := beads.ReadyLive(leg.Store, beads.ReadyQuery{TierMode: beads.TierBoth})
+		ready, err := backoff.read(beads.PhysicalStoreKey(demandLabelKey(leg.Store)), demandLiveReadReady, patrol, func() ([]beads.Bead, error) {
+			return beads.ReadyLive(leg.Store, beads.ReadyQuery{TierMode: beads.TierBoth})
+		})
 		// The record takes the leg's canonical label, not the spelling the hash
 		// and log line use: the hash input must not change.
 		recordDemandStoreRead(trace, demandStoreRead{point: demandReadPointFingerprint, leg: censusRef(cfg, leg.Ref, censusRefScoped), op: "ready", tier: demandReadTierLive}, start, len(ready), err)
 		if err != nil {
-			log.Printf("readyDemandSnapshotFingerprint: store %s: %v", ref, err)
+			if !errors.Is(err, errDemandLiveReadBackedOff) { // the backoff logs its skip once per window
+				log.Printf("readyDemandSnapshotFingerprint: store %s: %v", ref, err)
+			}
 			_, _ = io.WriteString(h, "error:")
 			_, _ = io.WriteString(h, err.Error())
 			_, _ = io.WriteString(h, "\x00")
@@ -5477,6 +5501,15 @@ func (cr *CityRuntime) shutdown() {
 				gracefulStopAllWithForceSignal(lateRunning, nil, cr.sp, 0, cr.rec, cr.cfg, store, cr.stdout, cr.stderr, cr.forceStopRequested)
 			}
 		}
+		// The city's sessions are stopped, so its presence records no longer
+		// hold its stores: retire them, and another city may start on those
+		// stores at once rather than after the records expire. Not for a
+		// runtime that never owned the city (it published none of its own),
+		// a stop that could not list the fleet (sessions may still run), or a
+		// forced stop (no time for store writes): those records expire.
+		if cr.ownedCity.Load() && sweepEnumerated && !cr.forceStopRequested() {
+			cr.retireCityPresence()
+		}
 		// With every enumerated session stopped, tear down the provider's
 		// shared server, exactly like the standalone stop path (cmdStopBody
 		// -> teardownServerForStop). Without this, a supervisor-managed stop
@@ -5517,7 +5550,7 @@ func (cr *CityRuntime) shutdown() {
 // bounded parallel) decides, and a probe that fails keeps the name (unknown
 // is not absent; the stop reports it as unknown). That holds only where the
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
-// one that does not (ssh, herdr), or an exec pack that is not v2-ready
+// one that does not, or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
 // probe reads as not running, and the row is passed over like a stopped
 // one. A session recorded creating is skipped: it is its start's to finish

@@ -251,7 +251,7 @@ check.
 | Tool | Min version | macOS | Linux |
 |------|-------------|-------|-------|
 | dolt | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | 1.3.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
+| bd | >= 1.4.0, < 1.6.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
 | flock | -- | `brew install flock` | `apt install util-linux` |
 
 ### Optional for GitHub gates
@@ -296,25 +296,34 @@ Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` 1.3.0 or newer. `gc init` and `gc start` refuse an
-older `bd` with `bd (found vX, need v1.3.0+)`, and `gc doctor`'s `check-bd`
-check reports `bd X is too old (need >= 1.3.0)`.
+Gas City requires `bd` >= 1.4.0 and < 1.6.0: the 1.5 series, whose beads
+library it links, and the 1.4 series before it. `gc init` and `gc start` judge
+the bd the city runs (its `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on
+`PATH`) and refuse one outside that range:
 
-1.3.0 is the first tested release with the `bd update --if-assignee
---if-status` conditional release, which Gas City uses to release a stale
-work assignment without clobbering a concurrent re-claim. A `bd` without
-those flags gets a typed "conditional assignment release unsupported" error,
-and Gas City releases no stale assignment through it: work orphaned by a dead
-session stays assigned to that session until you upgrade `bd`. A 1.2.x version
-number is not enough: bd 1.2.0 and 1.2.1 were accidental, untested releases,
-and bd 1.2.2 re-released the 1.1.2 code without the flags. Check your
-version:
+```text
+bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)
+```
+
+Below 1.4.0, install a bd 1.4.x or 1.5.x release. Back up each store with the
+bd you have now first: bd 1.4 refuses `bd export` and `bd backup` on a store
+bd 1.3 left behind. After the upgrade, `gc start` and `gc doctor` list each
+store that needs `bd migrate schema`, which is one-way. At 1.6.0 or above,
+install a bd 1.4.x or 1.5.x release, or a Gas City release that supports bd
+1.6. A prerelease counts as its release (`1.5.0-rc.1` is accepted,
+`1.6.0-rc.1` is refused), and a bd whose version is not a release version
+(`dev`) is allowed with a warning.
+
+To run an unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn` (exactly that
+value) in gc's environment: gc then warns instead of refusing. `gc doctor`'s
+`check-bd` check reports a bd below 1.4.0 as `bd X is too old (need >=
+1.4.0)`. Check your version:
 
 ```bash
 bd version
 ```
 
-Upgrade via Homebrew (`brew upgrade beads`) or download a newer release from
+Upgrade via Homebrew (`brew upgrade beads`) or download a release from
 [gastownhall/beads/releases](https://github.com/gastownhall/beads/releases).
 
 ## `gc init` Created a Single-Store City
@@ -324,7 +333,7 @@ prints the reason on stderr. The HTTP city create follows the same rules.
 
 | Notice names | Why | To get the split |
 |---|---|---|
-| bd older than v1.3.2, or a bd tree that matches no pinned inventory | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with `gc storage migrate` |
+| a bd whose command tree gc cannot match to a release it supports | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with [`gc storage split`](/runbooks/split-storage-classes) |
 | a session runtime that runs sessions on remote hosts | A split city's remote sessions refuse mail, nudges, sessions, orders and workflows until worker-site transport exists | Keep the city single-store for now |
 | a bead prefix, derived from the city name, in the reserved namespace (`gas-city-ops` derives `gco`) | A split city's infrastructure store mints its ids under `gcg`, `gcm`, `gcs`, `gco`, `gcn` and `gcnq`, so the city's own beads cannot use one | Init the city under another name, or with a non-reserved prefix: `gc init --prefix gops ~/gas-city-ops` |
 
@@ -378,6 +387,19 @@ single-store instead (previous section). These are refused:
 | `gc init --storage=split ~/gas-city-ops` | Pass a non-reserved prefix: `gc init --storage=split --prefix gops ~/gas-city-ops` |
 | `gc init --file` of a split config, or `gc init --from` of a split source whose copy keeps the split, into a name that derives a reserved prefix | `--prefix` is refused with both; give the city another name: `gc init --from examples/gastown --name city-ops ~/gas-city-ops` |
 | `gc rig add` on a split city, for a rig whose prefix is reserved | Give the rig a prefix of its own: `gc rig add --prefix gqlgen ~/src/graphql-code-generator`, or the `prefix` field of an HTTP rig create |
+
+## `gc start` Refuses: Another Live City Uses a Bead Store
+
+`another live city uses a bead store of city "..."` means a store this city
+uses (its city store or a rig's) holds the presence record of another running
+city, as the same rig or as a city store. Two cities on one store adopt each
+other's sessions and claim each other's work, so `gc start` refuses, and
+`gc rig add` refuses a rig the same way. The message names the other city, its
+host and directory, and the fix: rename the rig in one city, attach one city to
+a store of its own, or stop the other city. A city that crashed stops counting
+ten minutes after its last refresh, at the time the message shows. `gc doctor`
+reports the same thing as its `shared-bead-store` check. See
+[One live city per store](/guides/sharing-a-rig-store#one-live-city-per-store).
 
 ## `gc bd` Refuses a Command on a Split City
 
@@ -713,6 +735,17 @@ These values also reach the `bd` commands and agent sessions that inherit the
 supervisor's environment, where they take precedence over the per-workspace
 `.beads/` settings.
 
+For a Beads Cloud (`bd connect`) store, the service file also carries the
+inputs `gc`'s in-process client and `bd` read from the environment, each only
+when it is set in the shell that regenerates the file:
+`BEADS_CREDENTIALS_FILE` (made absolute), `BEADS_HTTP_TOKEN_COMMAND`,
+`BEADS_HTTP_CA_FILE`, `BEADS_HTTP_ALLOW_INSECURE`, and `HTTP_PROXY`,
+`HTTPS_PROXY` and `NO_PROXY` in upper and lower case. The raw
+`BEADS_HTTP_TOKEN` is never written unless you name it in
+`GC_SUPERVISOR_ENV`. A proxy set this way applies to all of the supervisor's
+outbound HTTP, not only the bead store, and it stays in the service file until
+the file is regenerated from a shell without it.
+
 Apply the change by regenerating the service file:
 
 ```bash
@@ -766,6 +799,84 @@ MY_CUSTOM_VAR = "/path/to/thing"
 MY_CUSTOM_VAR = "$MY_CUSTOM_VAR"
 ```
 
+## Store Initialization Fails on an Init Lock or a Migration That Never Settles
+
+Symptom: initializing a store with the built-in `bd` provider stops with one
+of these errors:
+
+```text
+could not open init lock for database '<db>' (<lock file>): <error>; set GC_DOLT_INIT_LOCK_DIR to a directory this user can write to.
+```
+
+```text
+could not acquire init lock for database '<db>' (<lock file>) within <N>s; a concurrent initializer may be stuck. inspect the store with 'bd dolt status' before retrying, or raise GC_DOLT_INIT_LOCK_TIMEOUT_MS.
+```
+
+```text
+database '<db>' has a schema_migrations cursor in progress but it never settled; refusing to force-reinitialize (data-safety).
+```
+
+Cause: initializers of one database coordinate through a per-database lock
+file. A schema migration holds it shared, so migrations can overlap. A
+destructive step (resetting an interrupted bootstrap or forcing a reinit) holds
+it exclusive, so a reset never lands on another initializer's migration in
+flight. Three settings govern that, and each error points at one:
+
+| Variable | Default | What it controls |
+|---|---|---|
+| `GC_DOLT_INIT_LOCK_DIR` | `/tmp/gc-beads-bd-init-locks-<uid>` | The directory holding the lock files. The default is one directory per OS user. It does not depend on the city path or on `TMPDIR`, so every initializer of a database finds the same file. |
+| `GC_DOLT_INIT_LOCK_TIMEOUT_MS` | `60000` | How long init waits for a lock another initializer holds before it gives up with an error. |
+| `GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS` | `120000` | The longest init waits between observed advances of a mid-migration database's `schema_migrations` cursor. |
+
+- The first error means this OS user cannot create the lock directory or file,
+  for example because another user or a `sudo` run created it.
+- The second means another initializer has held the lock past the wait budget.
+- The third means the database was left partway through a migration. The wait
+  is progress-based: every observed advance of the cursor resets the cap, so a
+  migration that keeps advancing is waited out in full. A migration that stops
+  advancing is given up on sooner, after 8 consecutive reads that show no
+  advance. A read that fails counts as one of those. With the default backoff
+  that takes a few seconds. The cap bounds the wait only when the reads
+  themselves are slow enough to reach it first.
+
+Fix: inspect the store before changing anything. From the affected city or rig
+directory:
+
+```bash
+bd dolt status
+```
+
+If a concurrent initializer is still working, let it finish and rerun the
+command. Then, by error:
+
+- **Could not open the lock:** make the directory named in the error writable by
+  the user running init, or set `GC_DOLT_INIT_LOCK_DIR` to a directory that user
+  can write to. Initializers of one database that run as different OS users
+  share a lock only when every one of them names the same directory they can
+  all write to. Initializers that see different `/tmp` directories, such as a
+  service with a private `/tmp`, share no lock at all.
+- **Could not acquire the lock:** raise `GC_DOLT_INIT_LOCK_TIMEOUT_MS` only when
+  `bd dolt status` shows the other initializer is making progress.
+- **Cursor never settled:** raising `GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS` does not
+  help a migration that has stopped advancing. Inspect the stalled migration
+  with `bd dolt status`.
+
+Do not delete lock files, and do not point initializers of one database at
+different lock directories: either one removes the exclusion the lock provides.
+
+These settings apply to the built-in `bd` provider's init only. Set them in the
+environment of the process that runs init:
+
+```bash
+export GC_DOLT_INIT_LOCK_TIMEOUT_MS=120000
+```
+
+then rerun the command that failed. When the supervisor runs init, the variable
+has to be in the supervisor's own environment: see
+[A Custom Environment Variable Doesn't Reach Agent Sessions](#a-custom-environment-variable-doesnt-reach-agent-sessions)
+for setting it there and keeping it across a restart with `GC_SUPERVISOR_ENV`
+and `gc supervisor install`.
+
 ## Supervisor Log Written Twice (journald + supervisor.log)
 
 `gc supervisor run` tees its output into `${GC_HOME}/supervisor.log`
@@ -816,6 +927,31 @@ Scope and caveats:
   Note that `gc start` regenerates the service file with the file-redirect
   defaults, so a hand-edited unit at gc's service path stays journal-only
   only on hosts where gc never manages the unit.
+
+## Supervisor in a Container Stops Forking (`newosproc`, zombie `bd`)
+
+A container whose entrypoint is `gc supervisor run` makes gc PID 1. Every
+process whose parent exits is reparented to PID 1, and gc does not reap
+processes it did not start, so they stay as `<defunct>` (state `Z`) zombies.
+Most are `bd` and `dolt`. They use no CPU or memory, but each holds a PID,
+and once the cgroup `pids.max` or `ulimit -u` is reached gc cannot fork:
+
+```
+runtime: failed to create new OS thread (have 4 already; errno=11)
+runtime: may need to increase max user processes (ulimit -u)
+fatal error: newosproc
+```
+
+`gc supervisor run` prints a warning at startup when it is PID 1. Run it
+under an init that reaps orphans instead:
+
+```dockerfile
+# tini as PID 1, gc as its child (contrib/k8s/Dockerfile.controller uses this ENTRYPOINT)
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["gc", "supervisor", "run"]
+```
+
+or start the container with `docker run --init`.
 
 ## Delegating the Supervisor Lifecycle to an Operator-Managed systemd Unit
 
@@ -1058,6 +1194,28 @@ check the free space first:
 git -C "$ARCHIVE" -c pack.windowMemory=64m -c pack.threads=1 gc
 ```
 
+### Leftover export temp files
+
+Each run writes its work files into one scratch directory,
+`<archive>/.jsonl-export.tmp.XXXXXX`, and removes it when the run exits,
+including on `TERM`, `INT` and `HUP`. A run that is killed outright (`SIGKILL`,
+a power loss) leaves the directory behind, and the next run removes any such
+directory older than 60 minutes. A directory that holds a path Git tracks is
+kept whole, and the run prints one line naming it. Older versions wrote their
+temp files inside each scope directory; the next run also deletes any
+untracked `*/export.jsonl.tmp.*`, `*/issues.jsonl.tmp.*` and
+`*/.~export.jsonl.tmp.*` it finds in a scope directory (never inside a
+`.jsonl-export.tmp.*` run directory). If an old snapshot already committed such a
+file, remove it by hand:
+
+```bash
+git -C <archive> rm --ignore-unmatch -- '*/export.jsonl.tmp.*' '*/issues.jsonl.tmp.*' '*/.~export.jsonl.tmp.*'
+git -C <archive> commit -m "remove committed export temp files"
+```
+
+This removes the files from the current snapshot only. Earlier commits, and any
+remote the archive was already pushed to, still contain them.
+
 ### Enabling off-box backup
 
 Pick a repository that only this host will push to (the archive contains
@@ -1251,7 +1409,7 @@ terminal emulator.
 
 ## Build From Source Fails
 
-Building from source requires `make` and Go 1.27.4 or newer:
+Building from source requires `make` and Go 1.27.5 or newer:
 
 ```bash
 make --version

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 func TestInternalProjectMCPProjectsGeminiConfigWithIdentityExpansion(t *testing.T) {
@@ -98,6 +100,88 @@ AGENT = "{{.AgentName}}"
 	// gc ignores the file it projected, and only that file.
 	if !strings.Contains(string(gitignore), "\n/.gemini/settings.json\n") || strings.Contains(string(gitignore), ".mcp.json") {
 		t.Fatalf(".gitignore = %q, want only the projected /.gemini/settings.json", string(gitignore))
+	}
+}
+
+func TestInternalProjectMCPCityNameUsesRegisteredName(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		registerName string
+		want         string
+	}{
+		{name: "unregistered", want: "test-city"},
+		{name: "registered alias", registerName: "alias-city", want: "alias-city"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGCEnv(t)
+			cityDir := t.TempDir()
+			t.Setenv("GC_CITY", cityDir)
+			t.Setenv("GC_HOME", t.TempDir())
+			for _, dir := range []string{".gc", filepath.Join("agents", "mayor")} {
+				if err := os.MkdirAll(filepath.Join(cityDir, dir), 0o755); err != nil {
+					t.Fatalf("MkdirAll(%s): %v", dir, err)
+				}
+			}
+			for path, content := range map[string]string{
+				"city.toml": `[workspace]
+provider = "gemini"
+
+[beads]
+provider = "file"
+
+[providers.gemini]
+command = "echo"
+prompt_mode = "none"
+`,
+				"pack.toml":                                    "[pack]\nname = \"test\"\nversion = \"0.1.0\"\nschema = 2\n",
+				filepath.Join(".gc", "site.toml"):              "workspace_name = \"test-city\"\n",
+				filepath.Join("agents", "mayor", "agent.toml"): "provider = \"gemini\"\n",
+			} {
+				if err := os.WriteFile(filepath.Join(cityDir, path), []byte(content), 0o644); err != nil {
+					t.Fatalf("WriteFile(%s): %v", path, err)
+				}
+			}
+			writeMCPSource(t, filepath.Join(cityDir, "mcp", "notes.template.toml"), `
+name = "notes"
+command = "uvx"
+args = ["notes-mcp"]
+
+[env]
+CITY = "{{.CityName}}"
+`)
+			if tc.registerName != "" {
+				if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityDir, tc.registerName); err != nil {
+					t.Fatalf("Register: %v", err)
+				}
+			}
+
+			workdir := t.TempDir()
+			var stdout, stderr bytes.Buffer
+			code := run([]string{
+				"internal", "project-mcp",
+				"--agent", "mayor",
+				"--workdir", workdir,
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("exit %d: stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+			}
+
+			data, err := os.ReadFile(filepath.Join(workdir, ".gemini", "settings.json"))
+			if err != nil {
+				t.Fatalf("ReadFile(settings.json): %v", err)
+			}
+			var doc struct {
+				MCPServers map[string]struct {
+					Env map[string]string `json:"env"`
+				} `json:"mcpServers"`
+			}
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatalf("unmarshal settings.json: %v", err)
+			}
+			if got := doc.MCPServers["notes"].Env["CITY"]; got != tc.want {
+				t.Fatalf("env.CITY = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

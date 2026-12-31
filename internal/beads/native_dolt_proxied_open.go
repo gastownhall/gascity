@@ -29,16 +29,16 @@ const bdEnvPrefix = "BD_"
 //
 // They fall into two groups with opposite purposes.
 //
-// The first five are UNLOCKS, and they are listed so they are guaranteed
+// The first six are UNLOCKS, and they are listed so they are guaranteed
 // UNSET: a key in an open-env key list whose value the projected map omits is
 // actively unset for the window (see withProjectedOpenEnvLocked). bd reads
-// BD_ALLOW_REMOTE_MIGRATE and BD_IGNORE_SCHEMA_SKEW to bypass exactly the gate
-// gc runs before it admits a proxied database, BD_SMART_GATE and
+// BD_ALLOW_MIGRATE, BD_ALLOW_REMOTE_MIGRATE and BD_IGNORE_SCHEMA_SKEW to bypass
+// exactly the gate gc runs before it admits a proxied database, BD_SMART_GATE and
 // BD_EVENTS_JOURNAL change behavior gc has not accounted for, and
 // BEADS_TEST_MODE relaxes the library. gc must not be able to migrate or
 // schema-skew somebody else's shared database because the operator's shell
 // exported an unlock for an unrelated bd command. The BEADS_/BD_ prefix
-// withholding already removes all five, so naming them here is belt and braces
+// withholding already removes all six, so naming them here is belt and braces
 // rather than the load-bearing scrub — but it makes the list a complete written
 // statement of what the window decides, which is what a reader auditing the
 // hermetic claim needs.
@@ -52,6 +52,7 @@ const bdEnvPrefix = "BD_"
 // them would attribute a gc write to whoever last ran a git command in that
 // shell. PR2 serves no writes, but the pin is what PR3's authorship stands on.
 var proxiedOnlyOpenEnvKeys = []string{
+	"BD_ALLOW_MIGRATE",
 	"BD_ALLOW_REMOTE_MIGRATE",
 	"BD_EVENTS_JOURNAL",
 	"BD_IGNORE_SCHEMA_SKEW",
@@ -107,6 +108,7 @@ func OpenNativeDoltStoreAtProxied(parent context.Context, scopeRoot string, env 
 	}
 	store := newNativeDoltStoreWithStorageAndPrefix(storage, nativeDoltStoreActor, prefix)
 	store.localStrings = newLocalSidecar(filepath.Join(scopeRoot, ".beads", "local-strings.json"))
+	store.servedRows = scopeServedByLibraryBackend(scopeRoot)
 	// Structural, not optional: every handle this function produces is serving a
 	// database bd's proxy owns, so its read path may name an endpoint fact as a
 	// typed verdict. A caller cannot forget to ask for it, because a proxied

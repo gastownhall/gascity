@@ -1,10 +1,49 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
+
+// listResponse decodes the envelope of a list response body (ListBody's
+// JSON fields) for a test that reads its items generically.
+type listResponse struct {
+	Items         any      `json:"items"`
+	Total         int      `json:"total"`
+	NextCursor    string   `json:"next_cursor,omitempty"`
+	Partial       bool     `json:"partial,omitempty"`
+	PartialErrors []string `json:"partial_errors,omitempty"`
+}
+
+// newTestActiveWorkLookup is a list response's active-work lookup for a test
+// that resolves rows directly.
+func newTestActiveWorkLookup(t testing.TB) *activeWorkLookup {
+	t.Helper()
+	return newActiveWorkLookup(context.Background())
+}
+
+// isActiveWorkSetQuery reports whether query is a list response's one read of
+// a store's in_progress work (activeWorkSetQuery), which its rows share in
+// place of one assignee-scoped read each.
+func isActiveWorkSetQuery(query beads.ListQuery) bool {
+	return query.Status == activeWorkSetQuery.Status &&
+		query.Sort == activeWorkSetQuery.Sort &&
+		query.Assignee == "" && len(query.Assignees) == 0 &&
+		query.Limit == 0 && !query.Live && query.Type == "" && query.Label == ""
+}
+
+// disableActiveWorkBackoff turns off the backoff of failed live active-work
+// reads for a test that reads a store again as soon as it recovers.
+func disableActiveWorkBackoff(t testing.TB) {
+	t.Helper()
+	old := activeWorkBackoffBase
+	activeWorkBackoffBase = 0
+	t.Cleanup(func() { activeWorkBackoffBase = old })
+}
 
 // newTestCityHandler returns an http.Handler that wraps a single State
 // in a SupervisorMux, using the State's CityName() as the registered

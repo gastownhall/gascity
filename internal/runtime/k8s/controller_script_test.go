@@ -38,6 +38,20 @@ func TestControllerScriptDeployProjectsOnlyExplicitCanonicalDoltTarget(t *testin
 	assertCallContains(t, result.callLog, "gc bd --rig 'frontend' init -p 'fe' --skip-hooks")
 }
 
+// TestControllerScriptBootstrapInitsOptOutOfOriginAdoption pins
+// BD_NO_REMOTE_ADOPT=1 onto each bootstrap `gc bd ... init`, which gc bd hands
+// on to bd: given no remote, bd 1.5 derives one from git origin and refuses a
+// non-interactive init whose origin already has Dolt history.
+func TestControllerScriptBootstrapInitsOptOutOfOriginAdoption(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	assertCallContains(t, result.callLog, "cd /city && BD_NO_REMOTE_ADOPT=1 gc bd init -p 'gc' --skip-hooks")
+	assertCallContains(t, result.callLog, "cd /city && BD_NO_REMOTE_ADOPT=1 gc bd --rig 'frontend' init -p 'fe' --skip-hooks")
+}
+
 func TestControllerScriptDeployDoesNotProjectDeprecatedK8sDoltTarget(t *testing.T) {
 	clearDoltAndCityEnv(t)
 	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
@@ -151,7 +165,7 @@ func TestControllerScriptDeployBootstrapsAfterStartSignalAndLogProbe(t *testing.
 	}
 	startIdx := lineIndexContaining(result.callLog, "exec gc-controller -- touch /city/.gc-start")
 	logIdx := lineIndexContaining(result.callLog, "logs gc-controller --tail=50")
-	initIdx := lineIndexContaining(result.callLog, "exec gc-controller -- sh -c cd /city && gc bd init -p 'gc' --skip-hooks")
+	initIdx := lineIndexContaining(result.callLog, "exec gc-controller -- sh -c cd /city && BD_NO_REMOTE_ADOPT=1 gc bd init -p 'gc' --skip-hooks")
 	if startIdx == -1 || logIdx == -1 || initIdx == -1 {
 		t.Fatalf("missing expected startup calls in log:\n%s", result.callLog)
 	}
@@ -253,6 +267,29 @@ func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.
 		if !volumes[mount.Name] {
 			t.Fatalf("volumeMount %q (at %q) has no matching entry in spec.volumes %v",
 				mount.Name, mount.MountPath, result.podVolumeNames)
+		}
+	}
+}
+
+func TestControllerScriptDeployPassesOptionalAgentPodIdentity(t *testing.T) {
+	clearDoltAndCityEnv(t)
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+		Env: map[string]string{
+			"GC_K8S_RUN_AS_USER":  "23456",
+			"GC_K8S_RUN_AS_GROUP": "0",
+			"GC_K8S_FS_GROUP":     "34567",
+		},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	for name, want := range map[string]string{
+		"GC_K8S_RUN_AS_USER":  "23456",
+		"GC_K8S_RUN_AS_GROUP": "0",
+		"GC_K8S_FS_GROUP":     "34567",
+	} {
+		if got := result.manifestEnv[name]; got != want {
+			t.Errorf("controller env %s = %q, want %q", name, got, want)
 		}
 	}
 }

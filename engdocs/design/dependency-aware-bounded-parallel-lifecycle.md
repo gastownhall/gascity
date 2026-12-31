@@ -135,13 +135,13 @@ The start pipeline is:
    in-flight admitted starts block dependents ahead of liveness, so a
    dependent never starts against an older incarnation of a dependency
    whose replacement start is still preparing
-   (SESSION-RUNTIME-036).
+   (SESSION-RUNTIME-042).
 9. An async start whose preparation fails holds its session out of
    async admission for one patrol interval and then requests a
    follow-up pass. That pass runs the rest of a wave whose
    dependency-sensitive batch yielded on the failed start, and the
    starts its wake or slot deferred, without admitting the failed
-   session again (`deferred_by_prepare_failure`; SESSION-RUNTIME-036).
+   session again (`deferred_by_prepare_failure`; SESSION-RUNTIME-042).
 
 This matches current semantics for both singleton and pool dependencies:
 dependents only need “an alive instance” of the dependency template.

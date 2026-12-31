@@ -72,6 +72,15 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 		emit(ProvisionStep{Name: "rig-path-durability", Detail: durabilityWarning, Warn: true})
 	}
 
+	// Step 2.2: refuse a rig the city cannot give a readable store (a hosted
+	// work store with no connected project in the rig's directory). It runs
+	// before the clone and every write, so a refusal leaves nothing behind.
+	if deps.CheckRigStore != nil {
+		if err := deps.CheckRigStore(rigPath, req.Adopt); err != nil {
+			return config.Rig{}, result, err
+		}
+	}
+
 	// Step 2.5: clone from --git-url when the caller supports it.
 	rigPathExists, err = maybeCloneRig(deps, req, rigPath, rigPathExists)
 	if err != nil {
@@ -101,7 +110,7 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 	}
 
 	// Step 10: create the rig directory when missing.
-	if err := createRigDirIfMissing(fs, rigPath, rigPathExists); err != nil {
+	if err := createRigDirIfMissing(fs, deps.BeforeMkdir, rigPath, rigPathExists); err != nil {
 		return config.Rig{}, result, err
 	}
 
@@ -140,6 +149,25 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 		return config.Rig{}, result, removePartialBeadsStore(fs, rigPath, err)
 	}
 	result.Deferred = deferred
+
+	// Step 13.5: refuse a store another live city already uses as the same
+	// rig, or as its city store, before city.toml changes: on a running city
+	// the reload that follows puts the rig's agents to work at once. The
+	// refusal rolls the store init back like a failed one. A deferred store
+	// cannot be read yet; once it exists the running controller warns about
+	// it, but nothing refuses it.
+	if !deferred && deps.CheckSharedStore != nil {
+		warnings, err := deps.CheckSharedStore(req.Name, rigPath)
+		if err != nil {
+			if beadsDirPreexisting {
+				return config.Rig{}, result, found.restoreAfterFailedInit(fs, err)
+			}
+			return config.Rig{}, result, removePartialBeadsStore(fs, rigPath, err)
+		}
+		for _, w := range warnings {
+			emit(ProvisionStep{Name: "shared-bead-store", Detail: w, Warn: true})
+		}
+	}
 
 	// Step 14: snapshot the topology before the first config write. The
 	// pre-init snapshot of a store that was already there goes last:
@@ -560,10 +588,16 @@ func resolveGitDefaultBranch(deps Deps, req ProvisionRequest, rigPath string) (h
 }
 
 // createRigDirIfMissing creates the rig directory when the earlier stat (or a
-// clone) did not already materialize it.
-func createRigDirIfMissing(fs fsys.FS, rigPath string, rigPathExists bool) error {
+// clone) did not already materialize it. beforeMkdir (nil = skip) runs right
+// before the MkdirAll and may refuse the creation; see Deps.BeforeMkdir.
+func createRigDirIfMissing(fs fsys.FS, beforeMkdir func(rigPath string) error, rigPath string, rigPathExists bool) error {
 	if rigPathExists {
 		return nil
+	}
+	if beforeMkdir != nil {
+		if err := beforeMkdir(rigPath); err != nil {
+			return err
+		}
 	}
 	if err := fs.MkdirAll(rigPath, 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", rigPath, err)

@@ -490,13 +490,8 @@ func (d *directAdmission) assertTraced(t *testing.T, tr *asyncPrepareTrace, want
 	t.Fatalf("no durable reconciler.start.execute record with outcome %s for %s", want, d.candidate.name())
 }
 
-// TestAsyncPrepareSupersededBreakerUndo: an async start's superseded-PreWake
-// refusal lands a whole prepare after the restart was recorded, so the undo
-// takes the restart back only while the identity's restart accounting is
-// unchanged since the record: a progress observation or a manual Reset in
-// between wins. A pass that observes no progress there (no assigned work, a
-// first signature, an unchanged one) and a trim of restarts that aged out of
-// the window do not block the undo. The row's breaker metadata follows.
+// A superseded async start removes its own restart and preserves observations
+// and resets made while it was preparing.
 func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 	const identity = "rig-a/session-a"
 	for _, tc := range []struct {
@@ -508,8 +503,9 @@ func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 		// wantRestarts is the identity's restart count once the start ended,
 		// read 2s after the admission; -1 wants no entry at all.
 		wantRestarts int
-		// wantKept wants the admission's restart to stay counted.
-		wantKept bool
+		// wantProgress checks that a concurrent observation survived.
+		wantProgress bool
+		reset        bool
 	}{
 		{name: "restores_without_interference", wantRestarts: -1},
 		{
@@ -518,7 +514,7 @@ func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 			interfere: func(cb *sessionCircuitBreaker, now time.Time) {
 				cb.ObserveProgressSignature(identity, "", now.Add(time.Second))
 			},
-			wantRestarts: -1,
+			wantRestarts: 0,
 		},
 		{
 			// A first signature primes the comparison and is no progress.
@@ -526,7 +522,7 @@ func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 			interfere: func(cb *sessionCircuitBreaker, now time.Time) {
 				cb.ObserveProgressSignature(identity, "sig-1", now.Add(time.Second))
 			},
-			wantRestarts: -1,
+			wantRestarts: 0,
 		},
 		{
 			name: "restores_after_unchanged_signature",
@@ -559,19 +555,18 @@ func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 				cb.ObserveProgressSignature(identity, "sig-1", now)
 				cb.ObserveProgressSignature(identity, "sig-2", now)
 			},
-			wantRestarts: 1,
-			wantKept:     true,
+			wantRestarts: 0,
+			wantProgress: true,
 		},
 		{
 			// One restart from before the admission, so an undo that ignored
 			// the Reset would show it coming back.
-			name: "keeps_after_reset",
+			name:  "keeps_after_reset",
+			reset: true,
 			seed: func(cb *sessionCircuitBreaker, now time.Time) {
 				cb.RecordRestart(identity, now.Add(-time.Minute))
 			},
-			interfere: func(cb *sessionCircuitBreaker, _ time.Time) {
-				cb.Reset(identity)
-			},
+
 			wantRestarts: -1,
 		},
 	} {
@@ -614,6 +609,12 @@ func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 			if tc.interfere != nil {
 				tc.interfere(cb, now)
 			}
+			if tc.reset {
+				cb.Reset(identity)
+				if err := persistSessionCircuitBreakerMetadata(sessionFrontDoor(e.store), named.ID, cb, identity, now); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := sessionFrontDoor(e.store).ApplyPatch(c.info.ID, sessionpkg.MetadataPatch{"generation": "99"}); err != nil {
 				t.Fatalf("moving the row: %v", err)
 			}
@@ -642,13 +643,13 @@ func TestAsyncPrepareSupersededBreakerUndo(t *testing.T) {
 			case tc.wantRestarts >= 0 && snap.RestartCount != tc.wantRestarts:
 				t.Fatalf("restart count = %d, want %d", snap.RestartCount, tc.wantRestarts)
 			}
-			if tc.wantKept && snap.LastProgress.IsZero() {
+			if tc.wantProgress && snap.LastProgress.IsZero() {
 				t.Fatal("the progress observation that landed between admission and refusal was reverted")
 			}
 			// The row's breaker metadata follows the entry the undo left.
 			persisted := e.bead(t, named.ID).Metadata[sessionCircuitRestartsMetadata]
-			if kept := strings.Contains(persisted, formatCircuitTime(now)); kept != tc.wantKept {
-				t.Fatalf("persisted restart history %q holds the admission's restart = %t, want %t", persisted, kept, tc.wantKept)
+			if strings.Contains(persisted, formatCircuitTime(now)) {
+				t.Fatalf("persisted restart history %q still contains the superseded restart", persisted)
 			}
 		})
 	}
@@ -937,7 +938,9 @@ func TestAsyncStartLeavesTheRegistryBeforeItsFollowUp(t *testing.T) {
 		withAsyncStartFollowUp(func() {
 			// What the requested pass's dependency check reads.
 			registered = tracker.startInFlight("db")
-			dependencyAlive = allDependenciesAliveForTemplateWithClock("app", e.cfg, e.desiredState, e.sp, "", e.store, e.clk, tracker.startInFlight)
+			pass := newDependencyProbePass(context.Background(), e.city, io.Discard)
+			pass.admitted = tracker.startInFlight
+			dependencyAlive = allDependenciesAliveForTemplateWithClock("app", e.cfg, e.desiredState, e.sp, "", e.store, e.clk, pass)
 			close(followedUp)
 		}))
 	if woken := executePlannedStartsTraced(context.Background(), []startCandidate{db}, e.cfg, e.desiredState, e.sp, e.store, "", e.city, e.clk, e.rec, 0, &e.log, &e.log, e.trace, opts...); woken != 1 {
