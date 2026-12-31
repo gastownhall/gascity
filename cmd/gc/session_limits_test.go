@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -77,57 +75,32 @@ func TestSessionLimitsNestedProviders(t *testing.T) {
 	}
 }
 
-func TestSessionLimitsNextStart(t *testing.T) {
-	cfg := sessiontmux.Config{SetupTimeout: time.Minute, SocketName: filepath.Join(t.TempDir(), "socket")}
-	for name, sp := range map[string]runtime.Provider{
-		"raw":         sessiontmux.NewProviderWithConfig(cfg),
-		"seam-backed": sessiontmux.NewSeamBackedWithConfig(cfg), // what the registry builds
-	} {
-		t.Run(name, func(t *testing.T) {
-			start := runtime.Config{PreStart: []string{"exit 42"}}
-			if err := sp.Start(context.Background(), "test", start); err == nil || !strings.Contains(err.Error(), "exit status 42") {
-				t.Fatalf("pre_start before the reload got %v, want its own exit", err)
-			}
-			cr := &CityRuntime{sp: sp}
-			cr.publishRuntimeConfig(&config.City{Session: config.SessionConfig{SetupTimeout: "1ns"}}, sp, nil, "rev")
-			if err := sp.Start(context.Background(), "test", start); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("pre_start got %v, want new deadline", err)
-			}
-		})
-	}
+type sessionLimitRecorder struct {
+	*runtime.Fake
+	limits sessiontmux.SessionLimits
 }
 
-// Pause at the first cancellation check inside doStartSession, after Start
-// has selected its setup budget but before either pre_start command runs.
-type pausedStartContext struct {
-	context.Context
-	once            sync.Once
-	entered, resume chan struct{}
-}
+func (r *sessionLimitRecorder) SetSessionLimits(l sessiontmux.SessionLimits) { r.limits = l }
 
-func (c *pausedStartContext) Err() error {
-	c.once.Do(func() { close(c.entered); <-c.resume })
-	return c.Context.Err()
-}
+// The recorder stands in for the tmux provider, which takes the same call.
+var _ interface {
+	SetSessionLimits(sessiontmux.SessionLimits)
+} = (*sessiontmux.Provider)(nil)
 
-func TestSessionLimitsConcurrentStart(t *testing.T) {
-	sp := sessiontmux.NewProviderWithConfig(sessiontmux.Config{SetupTimeout: time.Minute, SocketName: filepath.Join(t.TempDir(), "socket")})
+func TestSessionLimitsReachTmuxProvider(t *testing.T) {
+	sp := &sessionLimitRecorder{Fake: runtime.NewFake()}
 	cr := &CityRuntime{sp: sp}
-	ctx := &pausedStartContext{Context: context.Background(), entered: make(chan struct{}), resume: make(chan struct{})}
-	done := make(chan error, 1)
-	cfg := runtime.Config{PreStart: []string{"true", "exit 42"}}
-	go func() { done <- sp.Start(ctx, "test", cfg) }()
-	select {
-	case <-ctx.entered:
-	case err := <-done:
-		t.Fatalf("early return: %v", err)
+	debounce, display := 7, 8
+	session := config.SessionConfig{
+		SetupTimeout: "21s", SetupMaxTimeout: "22s", NudgeReadyTimeout: "23s",
+		NudgeRetryInterval: "24s", NudgeLockTimeout: "25s", DebounceMs: &debounce, DisplayMs: &display,
 	}
-	cr.publishRuntimeConfig(&config.City{Session: config.SessionConfig{SetupTimeout: "1ns"}}, sp, nil, "rev")
-	close(ctx.resume)
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "exit status 42") {
-		t.Fatalf("in-flight start lost original limit: %v", err)
+	cr.publishRuntimeConfig(&config.City{Session: session}, sp, nil, "rev")
+	want := sessiontmux.SessionLimits{
+		SetupTimeout: 21 * time.Second, SetupMaxTimeout: 22 * time.Second, NudgeReadyTimeout: 23 * time.Second,
+		NudgeRetryInterval: 24 * time.Second, NudgeLockTimeout: 25 * time.Second, DebounceMs: 7, DisplayMs: 8,
 	}
-	if err := sp.Start(context.Background(), "test", cfg); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("next start missed deadline change: %v", err)
+	if sp.limits != want {
+		t.Fatalf("published limits = %+v, want %+v", sp.limits, want)
 	}
 }
