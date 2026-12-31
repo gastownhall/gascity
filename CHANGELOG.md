@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc dolt compact` keeps `file://` backup remotes current.** A backup push
+  that failed left a `compact-pending-push-backup` marker that nothing ever
+  retried. Compact now retries it on the next run, before the threshold check,
+  with the same age limit and ancestry checks as the main remote. A backup also
+  went stale from the second flatten on with no failure at all, because its
+  position was never checked before the flatten squashed the commit it was on.
+  Compact now checks it first. A backup failure still never fails the run, and
+  a backup with commits of its own is still not overwritten. (#10239)
+
 - **gc commands keep using the controller's storage containment check while a
   Beads Cloud work store is refusing or timing out reads.** When the
   controller's recheck fails only because the work store answered 503 or 429,
