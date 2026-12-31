@@ -544,12 +544,15 @@ func armCurrentBead(r *rowFacts) (intent, bool) {
 	}
 	bead := strings.TrimSpace(e.AssignedWork.BeadID)
 	switch {
-	case bead == "" || info.CurrentlyProcessingBeadID == bead:
+	case bead == "" || (info.CurrentlyProcessingBeadID == bead && strings.TrimSpace(info.CurrentlyProcessingWorkflowRoot) == strings.TrimSpace(e.AssignedWork.WorkflowRoot)):
 		return intent{}, false
 	case e.AssignedWork.RequiresFreshCycle && info.WakeMode == "fresh" && strings.TrimSpace(info.CurrentClaimBeadID) != bead:
 		return intent{}, false
 	}
-	return r.heal(intentRowHeal, decideCurrentBead, session.MetadataPatch{session.CurrentBeadIDKey: bead})
+	return r.heal(intentRowHeal, decideCurrentBead, session.MetadataPatch{
+		session.CurrentBeadIDKey:       bead,
+		session.CurrentWorkflowRootKey: strings.TrimSpace(e.AssignedWork.WorkflowRoot),
+	})
 }
 
 // asleepHealPatch is legacy's heal patch (healStatePatchWithRollbackInfo)

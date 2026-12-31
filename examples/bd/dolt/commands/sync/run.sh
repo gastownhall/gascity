@@ -31,8 +31,12 @@
 # Remote resolution (per database):
 #   1. GC_DOLT_REMOTE_<DB_UPPER> env var override, naming a configured remote
 #      by name (same key derivation as GC_DOLT_REFSPEC_<DB_UPPER> above). This
-#      pins the remote regardless of scheme — an explicit override is by
-#      definition intentional, so it is honored even for a non-local remote.
+#      pins the remote. A file:// remote needs nothing more. A non-local
+#      remote additionally requires GC_DOLT_SYNC_ALLOW_REMOTE_<DB_UPPER>=1 (the
+#      push-side twin of pull's GC_DOLT_PULL_ALLOW_REMOTE_<DB_UPPER>): pushing
+#      private data to a network remote is the more dangerous direction, so
+#      naming the remote is not by itself enough. Without the flag the
+#      database fails with an error that names it.
 #   2. No override: the first file:// remote in name-sorted order wins,
 #      deterministically and independent of whatever order the database
 #      itself returns candidates in (gc-fqi7kq: an unordered SELECT made
@@ -51,12 +55,14 @@
 #   GC_DOLT_USER                          (default: root)
 #   GC_DOLT_PASSWORD                      (optional)
 #   GC_DOLT_REMOTE_<DB>                   (optional) — select which remote to
-#                     push to when a database has several, or to permit
-#                     pushing to a non-file:// remote (see Remote resolution).
+#                     push to when a database has several, or to name a
+#                     non-file:// remote (see Remote resolution).
 #                     On a proxied city DOLT_FETCH and DOLT_PUSH run inside
 #                     bd's db-proxy-child sql-server, so remote credentials
 #                     (ssh, git, aws) come from the environment of the process
 #                     that started that child, not from the gc dolt sync caller.
+#   GC_DOLT_SYNC_ALLOW_REMOTE_<DB>        (optional) — must be exactly 1 for
+#                     GC_DOLT_REMOTE_<DB> to push to a non-file:// remote.
 #   GC_DOLT_SYNC_PUSH_TIMEOUT_SECS
 #     (default: 1800) — wall-clock bound for SQL-mode remote push. Increase for
 #                     slow links or large first pushes (a multi-GB first push to
@@ -101,7 +107,8 @@ while [ $# -gt 0 ]; do
       echo ""
       echo "Environment:"
       echo "  GC_DOLT_REMOTE_<DB>              Select which remote to push to when a database has several"
-      echo "                                   (also the only way to push to a non-file:// remote)"
+      echo "                                   (a non-file:// remote also needs GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1)"
+      echo "  GC_DOLT_SYNC_ALLOW_REMOTE_<DB>   Set to 1 to let GC_DOLT_REMOTE_<DB> push to a non-file:// remote"
       echo "  GC_DOLT_SYNC_FETCH_TIMEOUT_SECS  pre-push fetch bound (default 60)"
       echo "  GC_DOLT_SYNC_PUSH_TIMEOUT_SECS   push bound (default 1800)"
       exit 0
@@ -268,6 +275,18 @@ remote_env_value() {
   eval "printf '%s' \"\${GC_DOLT_REMOTE_$key:-}\""
 }
 
+# remote_allow_enabled <db> — succeed only when GC_DOLT_SYNC_ALLOW_REMOTE_<DB_UPPER>
+# is exactly "1". select_remote requires it before an override may push to a
+# non-local remote; it is the push-side twin of pull's
+# GC_DOLT_PULL_ALLOW_REMOTE_<DB>. The value is compared in place and never
+# captured with $(...), which strips trailing line feeds and would let "1"+LF
+# pass as "1".
+remote_allow_enabled() {
+  key=$(db_env_key "$1") || return 1
+  [ -z "$key" ] && return 1
+  eval "[ \"\${GC_DOLT_SYNC_ALLOW_REMOTE_$key:-}\" = 1 ]"
+}
+
 warn_refspec_fallback() {
   printf '  %s: WARN: active branch unresolved; falling back to main\n' "$1" >&2
 }
@@ -366,7 +385,8 @@ classify_count() {
 # the winner is identical on every host, not merely stable per-locale) before
 # any policy rule is applied. Returns 1 (with its own stderr message) only when
 # GC_DOLT_REMOTE_<DB> is set but names a remote that is not among the
-# candidates.
+# candidates, or names a non-local remote without
+# GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1.
 select_remote() {
   sr_db="$1"
   sr_pairs="$2"
@@ -381,6 +401,16 @@ select_remote() {
       echo "  $sr_db: ERROR: GC_DOLT_REMOTE override '$sr_override' does not match any configured remote" >&2
       return 1
     fi
+    sr_url=${sr_match#*|}
+    case "$sr_url" in
+      file://*) ;;
+      *)
+        if ! remote_allow_enabled "$sr_db"; then
+          echo "  $sr_db: ERROR: GC_DOLT_REMOTE names non-local remote '$sr_override' ($sr_url) — set GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1 to allow pushing to it" >&2
+          return 1
+        fi
+        ;;
+    esac
     printf '%s\n' "$sr_match"
     return 0
   fi
@@ -410,6 +440,56 @@ find_remote_sql() {
   pairs=$(printf '%s\n' "$remote_csv" | awk -F, 'NR > 1 && $1 != "" {print $1 "|" $2}')
   # 2 = select_remote already printed a specific policy refusal; 1 = lookup failed.
   select_remote "$db" "$pairs" || return 2
+}
+
+# branch_tip_sql <db> <query> / branch_tip_cli <db-dir> <query> — emit the
+# single hash cell of a tip probe (a missing branch yields an empty string).
+# The SQL twin goes through the live server; the CLI twin runs an offline
+# `dolt sql` inside the database directory because no server is up in CLI
+# mode. Both stay under the metadata ceiling: a tip probe is a local read.
+branch_tip_sql() {
+  bt_out=$(db_sql "$1" "$2") || return 1
+  printf '%s\n' "$bt_out" | awk 'NR == 2 { gsub(/^"|"$/, ""); print; exit }'
+}
+
+branch_tip_cli() {
+  bt_out=$(cd "$1" && run_bounded 120 dolt sql --result-format csv -q "$2") || return 1
+  printf '%s\n' "$bt_out" | awk 'NR == 2 { gsub(/^"|"$/, ""); print; exit }'
+}
+
+# verify_pushed_tip <probe-fn> <probe-target> <db> <remote> <local> <remote-branch> <prepush-tip>
+#   After a push that exited 0, confirm remotes/<remote>/<remote-branch> now
+#   points at the local branch tip. The tip read before the push and the tip
+#   read after it are both accepted: a bd writer can commit after the push
+#   (the remote then matches the pre-push tip) or between the pre-push probe
+#   and the push (the remote then matches the post-push tip). Dolt advances that tracking ref only once
+#   the remote has accepted the push, so a zero exit whose tracking ref still
+#   lags is a push that never landed — seen in production when the proxied
+#   client outlived the managed sql-server's read_timeout and exited 0, which
+#   this command then reported as "pushed". Mismatch and probe failure both
+#   return 1 with an actionable ERROR: an unverifiable push is never reported
+#   as pushed.
+verify_pushed_tip() {
+  vp_probe="$1"
+  vp_target="$2"
+  vp_db="$3"
+  vp_remote="$4"
+  vp_local_branch="$5"
+  vp_remote_branch="$6"
+  vp_prepush="$7"
+  vp_local=$("$vp_probe" "$vp_target" "SELECT hash FROM dolt_branches WHERE name = '$vp_local_branch'") || {
+    echo "  $vp_db: ERROR: push returned 0 but the local $vp_local_branch tip could not be probed — push unverified" >&2
+    return 1
+  }
+  vp_remote_tip=$("$vp_probe" "$vp_target" "SELECT hash FROM dolt_remote_branches WHERE name = 'remotes/$vp_remote/$vp_remote_branch'") || {
+    echo "  $vp_db: ERROR: push returned 0 but remotes/$vp_remote/$vp_remote_branch could not be probed — push unverified" >&2
+    return 1
+  }
+  if [ -n "$vp_remote_tip" ] && { [ "$vp_remote_tip" = "$vp_prepush" ] || [ "$vp_remote_tip" = "$vp_local" ]; }; then
+    return 0
+  fi
+  echo "  $vp_db: ERROR: push returned 0 but remote HEAD=${vp_remote_tip:-<none>} does not match local HEAD=${vp_local:-<none>} (pre-push ${vp_prepush:-<none>}) — push did not land (retry; if it persists, raise the server read timeout or push directly with dolt push)" >&2
+  return 1
 }
 
 # resolve_refspec_sql <db> — emit two lines: local-branch and remote-branch.
@@ -503,7 +583,7 @@ resolve_refspec_cli() {
 # last_skip_reason for the order outcome declaration.
 report_remote_skip() {
   if [ "$2" = "AMBIGUOUS" ]; then
-    last_skip_reason="no local remote; set GC_DOLT_REMOTE_$(db_env_key "$1" 2>/dev/null) to push to a non-local remote"
+    last_skip_reason="no local remote; set GC_DOLT_REMOTE_$(db_env_key "$1" 2>/dev/null) and GC_DOLT_SYNC_ALLOW_REMOTE_$(db_env_key "$1" 2>/dev/null)=1 to push to a non-local remote"
   else
     last_skip_reason="no remote"
   fi
@@ -640,12 +720,15 @@ sync_database_sql() {
   if [ "$dry_run" = true ]; then
     if [ "$ff_decision" = "skip" ]; then
       echo "  $name: would skip $local_branch -> $remote_name:$remote_branch ($remote_url) [$ff_status]"
+      last_fail_reason="$ff_status"
+      return "$ff_rc"
     elif [ "$force" = true ]; then
       echo "  $name: would force-push $local_branch -> $remote_name:$remote_branch ($remote_url)"
+      return 0
     else
       echo "  $name: would push $local_branch -> $remote_name:$remote_branch ($remote_url) [$ff_status]"
+      return 0
     fi
-    return 0
   fi
 
   if [ "$ff_decision" = "skip" ]; then
@@ -670,6 +753,14 @@ sync_database_sql() {
   else
     push_query="CALL DOLT_PUSH('$remote_name', '$refspec_arg')"
   fi
+  # Read the tip about to be pushed so verify_pushed_tip can accept it even if
+  # a writer commits after the push. Without it the push could not be
+  # verified, so do not push at all.
+  prepush_tip=$(branch_tip_sql "$name" "SELECT hash FROM dolt_branches WHERE name = '$local_branch'") || {
+    echo "  $name: ERROR: could not probe the local $local_branch tip before push — not pushing" >&2
+    last_fail_reason="local tip probe before push failed"
+    return 1
+  }
   push_rc=0
   # Guard mktemp: under `set -e` a bare `$(mktemp)` failure (unwritable or
   # exhausted TMPDIR) would abort the whole multi-db sync run with an opaque
@@ -687,8 +778,12 @@ sync_database_sql() {
   db_sql "$name" "$push_query" "$push_timeout" >/dev/null 2>"$push_err_tmp" || push_rc=$?
 
   if [ "$push_rc" -eq 0 ]; then
-    echo "  $name: pushed $local_branch -> $remote_name:$remote_branch ($remote_url)"
     rm -f "$push_err_tmp"
+    verify_pushed_tip branch_tip_sql "$name" "$name" "$remote_name" "$local_branch" "$remote_branch" "$prepush_tip" || {
+      last_fail_reason="push reported success but the remote tip could not be verified"
+      return 1
+    }
+    echo "  $name: pushed $local_branch -> $remote_name:$remote_branch ($remote_url)"
     return 0
   fi
 
@@ -782,6 +877,11 @@ sync_database_cli() {
   # success test — a post-`if` `$?` would read the compound's 0 and silently lose
   # the failure code. `2>&1` is preserved so dolt's stderr still reaches the
   # terminal (CLI mode has no wall-clock ceiling; exit 124 cannot occur here).
+  prepush_tip=$(branch_tip_cli "$d" "SELECT hash FROM dolt_branches WHERE name = '$local_branch'") || {
+    echo "  $name: ERROR: could not probe the local $local_branch tip before push — not pushing" >&2
+    last_fail_reason="local tip probe before push failed"
+    return 1
+  }
   cli_rc=0
   if [ "$force" = true ]; then
     (cd "$d" && dolt push --force --set-upstream "$remote_name" "$refspec_arg" 2>&1) || cli_rc=$?
@@ -790,6 +890,10 @@ sync_database_cli() {
   fi
 
   if [ "$cli_rc" -eq 0 ]; then
+    verify_pushed_tip branch_tip_cli "$d" "$name" "$remote_name" "$local_branch" "$remote_branch" "$prepush_tip" || {
+      last_fail_reason="push reported success but the remote tip could not be verified"
+      return 1
+    }
     echo "  $name: pushed $local_branch -> $remote_name:$remote_branch ($remote)"
     return 0
   fi

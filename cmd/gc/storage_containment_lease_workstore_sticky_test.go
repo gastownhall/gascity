@@ -146,7 +146,7 @@ func TestStrandRecheckWorkStoreFlagIsStickyAcrossAFailingStreak(t *testing.T) {
 		t.Fatalf("fixture: first failing tick not flagged from-work-store: %+v", first)
 	}
 	// A second failing attempt, NOT attributed to the work store.
-	s.extendLeaseOnTransientFailure(time.Now(), infraMigrationReport{Outcome: infraMigrationUncheckable, Transient: true}.FaultFromWorkStore)
+	s.extendLeaseOnTransientFailure(time.Now(), infraMigrationReport{Outcome: infraMigrationUncheckable, Transient: true}.FaultFromWorkStore, false)
 	second := s.routes.lease.Load()
 	if !second.RecheckFailureFromWorkStore {
 		t.Fatalf("the work-store flag cleared after a later, unrelated failure: %+v", second)

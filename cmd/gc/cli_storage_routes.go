@@ -623,6 +623,13 @@ func (s refusedClassStore) ReleaseIfCurrent(string, string) (bool, error) { //no
 	return false, s.err
 }
 
+// UpdateIfAssignment is the guarded update a release or reassign tries
+// first. Without it the caller would report that the store cannot fence the
+// write, rather than that this city must not be served.
+func (s refusedClassStore) UpdateIfAssignment(string, string, string, beads.UpdateOpts) (bool, error) { //nolint:unparam // a refusing store returns the refusal and never a value
+	return false, s.err
+}
+
 func (s refusedClassStore) SetLocalString(string, string, string) error { return s.err }
 func (s refusedClassStore) GetLocalString(string, string) (string, error) {
 	return "", s.err

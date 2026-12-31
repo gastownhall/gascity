@@ -24,7 +24,9 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -631,8 +633,33 @@ func doSupervisorRun(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor run: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	warnSupervisorIsInit(stderr)
 	defaultSupervisorBeadsActor()
 	return runSupervisorFunc(stdout, stderr)
+}
+
+// supervisorGetpid is os.Getpid; tests replace it to exercise the PID 1
+// warning without running as init.
+var supervisorGetpid = os.Getpid
+
+// supervisorInitWarning is the line warnSupervisorIsInit writes.
+const supervisorInitWarning = "gc supervisor run: warning: running as PID 1. " +
+	"gc does not reap orphaned child processes, so bd and dolt processes whose parent exits " +
+	"stay as zombies until the process limit stops gc from forking. " +
+	"Run gc under an init that reaps them, such as `tini -- gc supervisor run` or `docker run --init`."
+
+// warnSupervisorIsInit writes supervisorInitWarning when this process is
+// PID 1, as when `gc supervisor run` is a container's entrypoint with no
+// init. Orphans reparent to PID 1, and gc never waits on processes it did
+// not start, so each one stays a zombie and holds a PID until the cgroup or
+// ulimit cap is reached (#4308). contrib/k8s/Dockerfile.controller runs gc
+// under tini for this reason; the warning makes a hand-built image that
+// skips the init visible at startup instead of hours later.
+func warnSupervisorIsInit(stderr io.Writer) {
+	if supervisorGetpid() != 1 {
+		return
+	}
+	fmt.Fprintln(stderr, supervisorInitWarning) //nolint:errcheck // best-effort stderr
 }
 
 // defaultSupervisorBeadsActor sets BEADS_ACTOR=controller in this
@@ -972,7 +999,7 @@ func supervisorForkEnv(parent []string) []string {
 		}
 	}
 	for _, kv := range parent {
-		if strings.HasPrefix(kv, "GC_SESSION_ID=") || strings.HasPrefix(kv, hookDeadlineEnv+"=") {
+		if strings.HasPrefix(kv, "GC_SESSION_ID=") || strings.HasPrefix(kv, hookDeadlineEnv+"=") || strings.HasPrefix(kv, beads.StoreOpenDeadlineEnv+"=") {
 			continue
 		}
 		if key, _, ok := strings.Cut(kv, "="); ok && (processenv.IsDemandSpawnEnv(key) || (omitProviderCreds && isProviderCredentialEnv(key))) {
@@ -1655,6 +1682,13 @@ preserved sessions, then retry uninstall.`,
 	}
 }
 
+// supervisorUninstallHomeGuard is the HOME-override check doSupervisorUninstall
+// applies. It is a var so a test that must reach the uninstall under a
+// throwaway HOME can stand it down: service unit paths derive only from $HOME,
+// so pinning the real HOME there would let the test remove the operator's real
+// unit.
+var supervisorUninstallHomeGuard = platformSupervisorHomeOverrideError
+
 func doSupervisorUninstall(stdout, stderr io.Writer) int {
 	delegation, delegated, derr := supervisorSystemdDelegation()
 	if derr != nil {
@@ -1666,6 +1700,13 @@ func doSupervisorUninstall(stdout, stderr io.Writer) int {
 		// unit after delegating), so warn rather than refuse: only
 		// gc-owned service files are touched, never the delegated unit.
 		fmt.Fprintf(stderr, "gc supervisor uninstall: warning: %s is set (delegated to unit %q); uninstall removes only gc's own service files and does not touch the delegated unit\n", supervisorSystemdUnitEnv, delegation.Unit) //nolint:errcheck // best-effort stderr
+	}
+	// Under an overridden HOME the unit paths resolve somewhere the service
+	// manager never looks, so uninstall would find nothing, report success, and
+	// leave the real unit installed. Refuse, as install and start do.
+	if msg, blocked := supervisorUninstallHomeGuard(); blocked {
+		fmt.Fprintf(stderr, "gc supervisor uninstall: %s\n", msg) //nolint:errcheck // best-effort stderr
+		return 1
 	}
 	data, err := buildSupervisorServiceData()
 	if err != nil {
@@ -1816,6 +1857,13 @@ var supervisorServiceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // passthroughEnv (cmd_start.go) to decide which non-GC_-prefixed vars reach
 // every spawned agent session — one list, not two that have to be kept in
 // sync by hand.
+//
+// GC_BD_VERSION_GUARD (bdVersionGuardEnv) is here because the supervisor's
+// bd range check (supervisorCheckBDRange) reads the override from its own
+// environment: `GC_BD_VERSION_GUARD=warn gc start` must reach the service
+// file, and units written by gc 1.5.2 carry it already. GC_SHARED_STORE_GUARD
+// (sharedStoreGuardEnv) is here for the same reason: the supervisor's shared
+// bead store check (checkSharedBeadStores) reads its override there.
 var supervisorServiceEnvKeys = map[string]bool{
 	// beads' pooled per-I/O deadline overrides (#1861 rationale, like the
 	// GC_DOLT_* keys). The supervisor's in-process store opens honor ONLY the
@@ -1836,6 +1884,9 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CODE_OAUTH_TOKEN":                  true,
 	"CLAUDE_CODE_SUBAGENT_MODEL":               true,
 	"CLAUDE_CONFIG_DIR":                        true,
+	bdVersionGuardEnv:                          true,
+	sharedStoreGuardEnv:                        true,
+	beads.RemoteListOneReadEnv:                 true, // the controller's http one-request list kill switch (#10321)
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,
@@ -1852,6 +1903,33 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"USER":                                     true,
 	"XDG_CONFIG_HOME":                          true,
 	"XDG_STATE_HOME":                           true,
+
+	// The non-secret inputs to the beads library's http credential ladder,
+	// plain-http consent and the proxy settings its client reads from env, so
+	// the controller's in-process `bd connect` (Beads Cloud) opens, and the
+	// bd, sessions and gates it spawns, authenticate under systemd/launchd
+	// (see bd_env_library_backend_credentials.go). Each is written only when
+	// set, and only when the unit is regenerated (`gc start` with a service
+	// manager, or `gc supervisor install`). BEADS_CREDENTIALS_FILE is made
+	// absolute (normalizeSupervisorServiceCredentialPaths).
+	// BEADS_HTTP_CA_FILE is written as set: bd refuses a relative CA path, and
+	// the in-process data plane trusts only the CA `bd connect --ca-file`
+	// recorded, so the variable serves gc-spawned bd and the token request.
+	// The proxy keys apply to all of the supervisor's outbound HTTP. The unit
+	// file is written 0600 (supervisorServiceFileMode), which matters because
+	// a proxy URL can carry credentials. The raw BEADS_HTTP_TOKEN is
+	// deliberately absent: a secret at rest in the unit is the explicit
+	// GC_SUPERVISOR_ENV opt-in.
+	beadsCredentialsFileEnv:   true,
+	beadsHTTPAllowInsecureEnv: true,
+	beadsHTTPCAFileEnv:        true,
+	beadsHTTPTokenCommandEnv:  true,
+	"HTTP_PROXY":              true,
+	"HTTPS_PROXY":             true,
+	"NO_PROXY":                true,
+	"http_proxy":              true,
+	"https_proxy":             true,
+	"no_proxy":                true,
 }
 
 var supervisorServiceFixedEnvKeys = map[string]bool{
@@ -1932,6 +2010,7 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 			env[key] = val
 		}
 	}
+	normalizeSupervisorServiceCredentialPaths(env)
 	// This process is a Gas City-owned recursive child. Assign the canonical
 	// fixed value after every inherited, explicit, secrets-file, and launchctl
 	// tier so none can re-enable product metrics in the service process.
@@ -1947,6 +2026,18 @@ func supervisorServiceExtraEnv() []supervisorServiceEnvVar {
 		out = append(out, supervisorServiceEnvVar{Name: key, Value: env[key]})
 	}
 	return out
+}
+
+// normalizeSupervisorServiceCredentialPaths makes the beads credentials file
+// absolute against the directory `gc start` ran in: the supervisor runs
+// elsewhere, and bd's client_credentials token cache, kept beside the
+// credentials file, is disabled for a relative path. A key no tier set stays
+// unset; the supervisor resolves bd's default credentials file from the HOME
+// the unit already carries.
+func normalizeSupervisorServiceCredentialPaths(env map[string]string) {
+	if value, ok := env[beadsCredentialsFileEnv]; ok {
+		env[beadsCredentialsFileEnv] = doltauth.ResolveCredentialsFile(value)
+	}
 }
 
 func shouldPersistSupervisorEnv(key string) bool {
@@ -2113,11 +2204,11 @@ RestartSec=5s
 # A duplicate supervisor that loses the shared API port exits with this code.
 # Restarting it would just crash-loop forever (see ga-ceq), so don't.
 RestartPreventExitStatus={{.PortInUseExitCode}}
-StandardOutput=append:{{.LogPath}}
-StandardError=append:{{.LogPath}}
-Environment=GC_HOME="{{.GCHome}}"
-{{if .XDGRuntimeDir}}Environment=XDG_RUNTIME_DIR="{{.XDGRuntimeDir}}"
-{{end}}Environment=PATH="{{.Path}}"
+StandardOutput=append:{{systemdspec .LogPath}}
+StandardError=append:{{systemdspec .LogPath}}
+Environment=GC_HOME="{{systemdspec .GCHome}}"
+{{if .XDGRuntimeDir}}Environment=XDG_RUNTIME_DIR="{{systemdspec .XDGRuntimeDir}}"
+{{end}}Environment=PATH="{{systemdspec .Path}}"
 Environment=GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL="1"
 {{range .ExtraEnv}}Environment={{systemdenv .Name .Value}}
 {{end}}
@@ -2132,7 +2223,17 @@ func xmlEscape(s string) string {
 }
 
 func systemdEnv(name, value string) string {
-	return name + "=" + strconv.Quote(value)
+	return name + "=" + strconv.Quote(systemdEscapeSpecifiers(value))
+}
+
+// systemdEscapeSpecifiers doubles every % so systemd reads it literally.
+// systemd resolves % specifiers in Environment=, ExecStart= and
+// StandardOutput=, and drops a line whose specifier does not resolve, so an
+// unescaped percent-encoded proxy password (p%40ss) or a path with a % in it
+// would vanish from the unit. Every value gc writes into the unit goes
+// through this; the launchd plist needs only XML escaping.
+func systemdEscapeSpecifiers(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
 }
 
 // supervisorSystemdQuotePath quotes a path for use in a systemd ExecStart line.
@@ -2140,6 +2241,7 @@ func systemdEnv(name, value string) string {
 // all others are wrapped in strconv.Quote to produce Go-style double-quoted strings,
 // which systemd unit parsers understand as the quoted-exec-path format.
 func supervisorSystemdQuotePath(s string) string {
+	s = systemdEscapeSpecifiers(s)
 	if strings.ContainsAny(s, " \"\\") {
 		return strconv.Quote(s)
 	}
@@ -2147,7 +2249,7 @@ func supervisorSystemdQuotePath(s string) string {
 }
 
 func renderSupervisorTemplate(tmplStr string, data *supervisorServiceData) (string, error) {
-	funcMap := template.FuncMap{"xmlesc": xmlEscape, "systemdenv": systemdEnv, "systemdpath": supervisorSystemdQuotePath}
+	funcMap := template.FuncMap{"xmlesc": xmlEscape, "systemdenv": systemdEnv, "systemdpath": supervisorSystemdQuotePath, "systemdspec": systemdEscapeSpecifiers}
 	tmpl, err := template.New("service").Funcs(funcMap).Parse(tmplStr)
 	if err != nil {
 		return "", err

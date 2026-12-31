@@ -41,7 +41,7 @@ func TestBdStoreUpdateReportingReadsTheWrittenRowFromUpdateOutput(t *testing.T) 
 	if len(calls) != 1 || calls[0][0] != "update" {
 		t.Fatalf("bd calls = %v, want exactly the one update (no read-back show)", calls)
 	}
-	if want := []string{"update", "--json", "bd-1", "--status", "closed", "--set-metadata", "gc.outcome=pass"}; !slices.Equal(calls[0], want) {
+	if want := []string{"update", "--json", "--status", "closed", "--set-metadata", "gc.outcome=pass", "--", "bd-1"}; !slices.Equal(calls[0], want) {
 		t.Fatalf("update args = %v, want %v (the same argv Update runs)", calls[0], want)
 	}
 }

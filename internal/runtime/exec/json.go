@@ -50,9 +50,18 @@ type startConfig struct {
 	FreshOnly bool `json:"fresh_only,omitempty"`
 }
 
-// marshalStartConfig converts a [runtime.Config] to JSON for the exec script.
-func marshalStartConfig(cfg runtime.Config) ([]byte, error) {
-	return json.Marshal(newStartConfig(cfg))
+// wiredConfig is a [runtime.Config] whose env is fit to leave the
+// controller for the pack's boxes (Provider.wireConfig). The marshalers take
+// nothing else, and outside tests only wire_env.go builds one, so every op
+// that sends a start config to the script goes through wireConfig.
+type wiredConfig struct {
+	runtime.Config
+}
+
+// marshalStartConfig converts a wired [runtime.Config] to JSON for the exec
+// script.
+func marshalStartConfig(cfg wiredConfig) ([]byte, error) {
+	return json.Marshal(newStartConfig(cfg.Config))
 }
 
 // marshalHostStagedStartConfig is marshalStartConfig for a pack sharing the
@@ -61,8 +70,8 @@ func marshalStartConfig(cfg runtime.Config) ([]byte, error) {
 // session_setup it runs after the launch are left out, so the pack does
 // exactly what the config carries. work_dir_exclude stays: it is the floor
 // of what an export of the work dir skips, not work gc did.
-func marshalHostStagedStartConfig(cfg runtime.Config) ([]byte, error) {
-	sc := newStartConfig(cfg)
+func marshalHostStagedStartConfig(cfg wiredConfig) ([]byte, error) {
+	sc := newStartConfig(cfg.Config)
 	sc.PackOverlayDirs, sc.OverlayDir, sc.CopyFiles = nil, "", nil
 	sc.PreStart, sc.SessionSetup, sc.SessionSetupScript = nil, nil, ""
 	return json.Marshal(sc)

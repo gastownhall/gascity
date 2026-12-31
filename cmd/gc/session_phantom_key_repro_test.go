@@ -69,6 +69,10 @@ func TestPhantomReplacementSessionKeyRepro(t *testing.T) {
 	// Patrol formula pours a fresh bead and points the witness's assignee at
 	// it — the real trigger for cycleAliveSessionForFreshReassign.
 	workBead := beads.Bead{ID: "wb-B", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 

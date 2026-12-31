@@ -24,6 +24,8 @@ var (
 	// agent-status instead of the host process-table walk (see
 	// provider.go ObserveLiveness).
 	_ runtime.LivenessObserver = (*Provider)(nil)
+	// No Fresh trait: herdr reports no object identity to compare.
+	_ runtime.LivenessObserverWithError = (*Provider)(nil)
 	// SessionEventProvider is implemented in events.go over the socket API's
 	// events.subscribe stream (see #4217 herdr-first-class).
 	_ runtime.SessionEventProvider = (*Provider)(nil)

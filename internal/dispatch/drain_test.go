@@ -18,6 +18,7 @@ import (
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/formulatest"
+	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 )
@@ -308,6 +309,76 @@ func TestDrainProjectedBlockerIDsRoutesMemberDepsToOwningStore(t *testing.T) {
 	}
 	if len(projection.Gated) != 0 {
 		t.Fatalf("gated = %v, want none: an in-manifest blocker projects onto an item root, which is co-resident with the item workflow by construction", projection.Gated)
+	}
+}
+
+// colonRefusingStore refuses every point read of an id holding a ':' with an
+// error that is not a not-found, the way a remote store answers such an id in
+// a URL path.
+type colonRefusingStore struct{ beads.Store }
+
+func (s colonRefusingStore) Get(id string) (beads.Bead, error) {
+	if strings.Contains(id, ":") {
+		return beads.Bead{}, errors.New("show: bd serve at https://bd.example answered 404 ROUTE_NOT_FOUND")
+	}
+	return s.Store.Get(id)
+}
+
+// TestDrainProjectionGatesAnExternalLiteralWithoutReadingIt: a split-city
+// member's blocks edge to a typed literal ("discovered-from:<id>"), which bd
+// files as external to the member, is gated as a blocker no store holds and
+// read from no store. A store that refuses such an id would otherwise fail
+// the drain on every pass.
+func TestDrainProjectionGatesAnExternalLiteralWithoutReadingIt(t *testing.T) {
+	ambient := beads.NewMemStore()
+	memberStore := beads.NewMemStore()
+	member, err := memberStore.Create(beads.Bead{Title: "member", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const literal = "discovered-from:gc-77"
+	mustDepAdd(t, memberStore, member.ID, literal, "blocks")
+	manifest := drainManifest{Version: 1, Rows: []drainManifestRow{{Index: 0, MemberID: member.ID, ItemRootID: "root-member"}}}
+	opts := ProcessOptions{Work: beadstest.Work(colonRefusingStore{Store: memberStore}), MemberTail: true}
+	projection, err := drainProjectedBlockerIDs(beadstest.Graph(colonRefusingStore{Store: ambient}), beads.Bead{ID: "drain"}, member.ID, manifest, opts)
+	if err != nil {
+		t.Fatalf("drainProjectedBlockerIDs: %v", err)
+	}
+	if !slices.Equal(projection.Gated, []string{literal}) || len(projection.BlockerIDs) != 1 {
+		t.Fatalf("projection = %+v; want the item behind one cross-store gate for %s", projection, literal)
+	}
+}
+
+// TestDrainProjectionReadsASamePrefixBlockerHoldingAColon: a ':'-holding
+// blocker with the member's own bd prefix is a bead id bd accepts
+// (`bd create --id gc-a:b`), so the drain reads it: closed, it constrains
+// nothing, and no gate is minted for it.
+func TestDrainProjectionReadsASamePrefixBlockerHoldingAColon(t *testing.T) {
+	ambient := beads.NewMemStore()
+	memberStore := beads.NewMemStore()
+	memberStore.HonorExplicitIDs = true
+	blocker, err := memberStore.Create(beads.Bead{ID: "gc-a:b", Title: "closed blocker", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := memberStore.Close(blocker.ID); err != nil {
+		t.Fatal(err)
+	}
+	member, err := memberStore.Create(beads.Bead{Title: "member", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beads.BdIDPrefix(member.ID) != beads.BdIDPrefix(blocker.ID) {
+		t.Fatalf("fixture: %s and %s do not share bd's prefix", member.ID, blocker.ID)
+	}
+	mustDepAdd(t, memberStore, member.ID, blocker.ID, "blocks")
+	manifest := drainManifest{Version: 1, Rows: []drainManifestRow{{Index: 0, MemberID: member.ID, ItemRootID: "root-member"}}}
+	projection, err := drainProjectedBlockerIDs(beadstest.Graph(ambient), beads.Bead{ID: "drain"}, member.ID, manifest, ProcessOptions{Work: beadstest.Work(memberStore), MemberTail: true})
+	if err != nil {
+		t.Fatalf("drainProjectedBlockerIDs: %v", err)
+	}
+	if len(projection.Gated) != 0 || len(projection.BlockerIDs) != 0 {
+		t.Fatalf("projection = %+v; want nothing: %s is closed", projection, blocker.ID)
 	}
 }
 
@@ -1449,6 +1520,67 @@ func TestProcessDrainExclusiveFailsClosedForInvalidItemFormula(t *testing.T) {
 		after := mustGetBead(t, store, member.ID)
 		if got := strings.TrimSpace(after.Metadata["gc.exclusive_drain_reservation"]); got != "" {
 			t.Fatalf("member %s reservation = %q, want released", member.ID, got)
+		}
+	}
+}
+
+// TestProcessDrainSharedFailsClosedForOneShotItemRoute: a shared drain stamps
+// every executable item step with its shared continuation group, and a
+// one-shot pool cannot honor "same session" (ga-sj2h8f.1). Routing the item
+// through the real graph binding must close the drain as a hard failure with
+// its own coded reason and the offending step as subject, not the generic
+// invalid_drain_item_formula, so an operator can tell the two apart.
+func TestProcessDrainSharedFailsClosedForOneShotItemRoute(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	store, drain := seedDrainWorkflow(t)
+	if err := store.SetMetadata(drain.ID, "gc.drain_context", "shared"); err != nil {
+		t.Fatalf("SetMetadata(shared): %v", err)
+	}
+	prepare := func(recipe *formula.Recipe, _ beads.Bead) error {
+		for i := range recipe.Steps {
+			step := &recipe.Steps[i]
+			if !isSharedDrainExecutableStep(step) {
+				continue
+			}
+			if err := graphroute.ApplyGraphRouteBinding(step, graphroute.GraphRouteBinding{
+				QualifiedName:     "worker",
+				MetadataOnly:      true,
+				ContinuationGroup: step.Metadata[beadmeta.ContinuationGroupMetadataKey],
+				IndependentSteps:  true,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	result, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, drain.ID), ProcessOptions{
+		Work:               beadstest.Work(store),
+		FormulaSearchPaths: []string{dir},
+		PrepareRecipe:      prepare,
+	})
+	if err != nil {
+		t.Fatalf("ProcessControl(one-shot shared drain): %v", err)
+	}
+	if result.Action != "drain-failed" {
+		t.Fatalf("Action = %q, want drain-failed", result.Action)
+	}
+	drain = mustGetBead(t, store, drain.ID)
+	if drain.Status != "closed" || drain.Metadata["gc.outcome"] != "fail" || drain.Metadata["gc.failure_class"] != "hard" {
+		t.Fatalf("drain = status %q outcome %q class %q, want closed/fail/hard", drain.Status, drain.Metadata["gc.outcome"], drain.Metadata["gc.failure_class"])
+	}
+	const wantReason = "drain_item_one_shot_continuation_group"
+	if got := drain.Metadata["gc.failure_reason"]; got != wantReason {
+		t.Fatalf("gc.failure_reason = %q, want %q", got, wantReason)
+	}
+	if got := drain.Metadata["gc.failure_subject"]; !strings.HasSuffix(got, "work") {
+		t.Fatalf("gc.failure_subject = %q, want the offending item step (…work)", got)
+	}
+	for _, row := range mustDrainManifest(t, drain).Rows {
+		if row.Status != "failed" || row.Failure != wantReason {
+			t.Fatalf("row = %+v, want failed with %s", row, wantReason)
 		}
 	}
 }
@@ -3355,11 +3487,11 @@ func seedCoResidentDrainMember(t *testing.T) (work, graph prefixDeclaringStore, 
 // unread leg reported as drainBlockerSatisfied omits one on the claim that a
 // blocker it never saw is terminal.
 func TestClassifyDrainBlockerFaultIsAnErrorNeverAnOmittedEdge(t *testing.T) {
-	work, graph, _, _ := seedCoResidentDrainMember(t)
+	work, graph, _, member := seedCoResidentDrainMember(t)
 	hardErr := errors.New("work store unavailable")
 	opts := ProcessOptions{Work: beadstest.Work(drainGetErrorStore{Store: work, prefix: "wrk", err: hardErr}), MemberTail: true}
 
-	residence, err := classifyDrainBlocker(beadstest.Graph(graph), "wrk-blocker-1", opts)
+	residence, err := classifyDrainBlocker(beadstest.Graph(graph), member.ID, "wrk-blocker-1", opts)
 	if !errors.Is(err, hardErr) {
 		t.Fatalf("classifyDrainBlocker error = %v, want %v", err, hardErr)
 	}

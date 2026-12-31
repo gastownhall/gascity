@@ -1,0 +1,24 @@
+
+● Declined to answer Claude's questions:
+  ⎿  · Which scope should the change cover? (Small / Large)
+
+❯ GO-REPRO ask-long
+
+● Done.
+
+✻ Brewed for 0s · done 12:36 PM
+
+❯ GO-REPRO ask-multiselect
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Parts
+
+  Which parts should the change cover?
+  ❯ 1. [ ] Small
+           Only the bug fix
+    2. [ ] Large
+           The whole module
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel

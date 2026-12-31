@@ -81,6 +81,11 @@ const (
 
 var hookClaimMutationTimeout = 10 * time.Second
 
+// hookClaimClock is the clock a `gc hook --claim` invocation reads its claim
+// window from: the start it stamps (cmdHookWithOptions) and the default
+// hookClaimOps.Now. A seam so tests can stall the invocation on a fake clock.
+var hookClaimClock = time.Now
+
 // hookClaimWindowDefault bounds how long after a `gc hook --claim` invocation
 // began a claim mutation may still run. Past it, the turn that invoked the
 // command is assumed gone and the claim would be born into nothing.
@@ -108,7 +113,7 @@ var hookClaimMutationTimeout = 10 * time.Second
 // GC_HOOK_CLAIM_WINDOW (resolveHookClaimWindow) still overrides this default.
 //
 // The window fences when a claim may START. A claim that starts inside it gets
-// its own reserved hookClaimMutationTimeout budget (claimMutationContext) rather
+// its own reserved hookClaimMutationTimeout budget (hookClaimMutationBudget) rather
 // than whatever sliver of the window the read left, so a found bead is always
 // claimable; the straddle unwind fires only past window + that reserve.
 var hookClaimWindowDefault = hookWorkQueryTimeout + hookClaimMutationTimeout
@@ -177,7 +182,8 @@ type hookClaimReleaseRecord struct {
 }
 
 type hookClaimOptions struct {
-	Assignee string
+	Assignee   string
+	RootBeadID string
 	// SessionID is this session's durable bead ID. Assignee is deliberately the
 	// alias/agent form that read paths query through GC_AGENT, but a continuation
 	// pin means "run this on THIS session", which only a session identity can
@@ -214,6 +220,28 @@ type hookClaimOptions struct {
 	// fence did not read the row, which turns the seat checks of the
 	// fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
+	// WorkOutcomeVeto reports that the work query's rows carry no
+	// gc.work_outcome=blocked veto: bd serves them, and bd treats every closed
+	// blocker as satisfied (hookClaimWorkQueryNeedsWorkOutcomeVeto). Both claim
+	// tiers then judge each candidate just before claiming it
+	// (hookClaimWorkOutcomeVetoed). It is false where the rows are already
+	// vetoed, and adoption never consults it.
+	WorkOutcomeVeto bool
+	// WorkQueryGenerated reports that the work query is the agent's generated
+	// one, not a custom work_query, so its rows are bd's own and may vouch for
+	// their edges (hookClaimWorkOutcomeRows).
+	WorkQueryGenerated bool
+	// WithheldContinuation is the generated query's withheld continuation
+	// (config.QueryTopology.WithheldContinuation), which reads a store past the
+	// rows the veto withheld there (hook_claim_withheld_continuation.go). Empty
+	// for a custom work_query, which has none, and wherever the veto is off.
+	WithheldContinuation string
+	// workOutcomeRows is what the rows of the store being claimed from say
+	// about their own edges, set by tryHookClaim for the veto's reads.
+	workOutcomeRows beads.ListingRows
+	// continuationRound is the round of a read past withheld rows these
+	// options claim from, and 0 for a store's first read.
+	continuationRound int
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -342,9 +370,10 @@ type hookClaimOps struct {
 	// InvokedAt is when this `gc hook --claim` invocation began, and ClaimWindow
 	// is how long after it a claim mutation may still run. Together they are the
 	// turn-binding fence: a claim reaching a CAS past InvokedAt+ClaimWindow has
-	// outlived the turn that asked for it. applyDefaults fills both, once per
-	// invocation, so every federated leg shares ONE window rather than getting a
-	// fresh one each time the loop copies the ops.
+	// outlived the turn that asked for it. `gc hook --claim` stamps InvokedAt when
+	// the command starts (hookCity.claimOps); applyDefaults fills whichever is
+	// still zero, once per invocation, so every federated leg shares ONE window
+	// rather than getting a fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
 	// ClassRoute is the relocated coordination-class binding these seams
@@ -405,6 +434,27 @@ type hookClaimOps struct {
 	// its result is written. Nil — the default — announces nothing; only
 	// claimHookWork installs it. Best-effort.
 	AnnounceBeadEvents func()
+	// ReadWorkOutcomeVerdicts judges, in one read, beadIDs the store at dir
+	// served against the gc.work_outcome=blocked veto
+	// (beads.BdStore.ReadyWorkOutcomeVerdicts): each withheld id with its
+	// blocker, and each id it could not judge with why. Consulted only under
+	// hookClaimOptions.WorkOutcomeVeto, once per candidate per invocation
+	// unless its read failed (workOutcomeVerdicts).
+	ReadWorkOutcomeVerdicts hookReadWorkOutcomeVerdictsFunc
+	// workOutcomeVerdicts holds this invocation's ReadWorkOutcomeVerdicts
+	// answers. It is a pointer so every copy of the ops, each tier's and each
+	// fan-out leg's, shares one; applyDefaults creates it.
+	workOutcomeVerdicts *hookWorkOutcomeVerdicts
+	// CallerDeadline is when the work this claim does must be done for its
+	// caller to keep its output, and false without one
+	// (hookClaimCallerDeadline). It bounds the veto's reads, their retries,
+	// and the claim budget they extend (claimCeiling).
+	CallerDeadline func() (time.Time, bool)
+	// WithheldMemo remembers, per store and session, a read past withheld rows
+	// that found nothing to claim, so the next claim does not repeat it while
+	// nothing changed (hookWithheldMemo). Nil remembers nothing; claimHookWork
+	// installs the city's.
+	WithheldMemo hookWithheldMemo
 }
 
 type (
@@ -443,6 +493,11 @@ type (
 	// hookWorkflowStoreFunc (ctx, dir, env, beadID, actor) opens the store
 	// that holds beadID's workflow, writing as actor.
 	hookWorkflowStoreFunc func(ctx context.Context, dir string, env []string, beadID, actor string) beads.Store
+	// hookReadWorkOutcomeVerdictsFunc (ctx, dir, env, beadIDs, rows) judges
+	// beadIDs against the gc.work_outcome=blocked veto. rows is what the
+	// work query's rows say about their own edges; a row that vouches for its
+	// edges costs no dependency read (beads.BdStore.ReadyWorkOutcomeVerdicts).
+	hookReadWorkOutcomeVerdictsFunc func(ctx context.Context, dir string, env []string, beadIDs []string, rows beads.ListingRows) beads.WorkOutcomeVerdicts
 )
 
 type hookClaimJSONResult struct {
@@ -492,15 +547,17 @@ type hookClaimResult struct {
 	// it only when the whole invocation claims nothing
 	// (reportHookClaimLeftToAnotherSession).
 	left []beads.Bead
-}
-
-func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps, stdout, stderr io.Writer) int {
-	res := tryHookClaim(workQuery, dir, &opts, &ops, stdout, stderr)
-	if res.terminal {
-		return res.code
-	}
-	reportHookClaimLeftToAnotherSession(res.left, opts.PoolSeat, stderr)
-	return writeHookClaimNoWork(opts, ops, res.claimsErrored, dir, stdout, stderr)
+	// vetoUnread is set on a NON-terminal result when a candidate was passed
+	// over because its gc.work_outcome=blocked veto could not be read
+	// (hookClaimWorkOutcomeVetoed): the first such read's error. An invocation
+	// that then claims nothing reports it as a failed store read, never as no
+	// work (reportHookClaimVetoUnread).
+	vetoUnread error
+	// lostRace is set on a NON-terminal result when a claim was lost to
+	// another claimant: a rejected CAS, or a re-stamp that found the bead had
+	// changed hands. A store that lost a race is not read past its withheld
+	// rows (claimPastWithheldRows): what it served was taken, not hidden.
+	lostRace bool
 }
 
 // tryHookClaim runs the work query for one store (dir, via ops.Runner) and
@@ -569,7 +626,9 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	// both already reports stale_session from F-A, which classifies `draining`
 	// through the default arm of hookClaimSessionEligibility; here F-D is
 	// redundant defense in depth.
-	if sessionID := hookClaimSessionID(opts.Env); sessionID != "" {
+	// A continuation round (claimPastWithheldRows) re-reads a store this
+	// invocation has already fenced, moments ago, so it does not probe again.
+	if sessionID := hookClaimSessionID(opts.Env); sessionID != "" && opts.continuationRound == 0 {
 		pending, err := ops.DrainPending(sessionID)
 		switch {
 		case hookDrainProbeFailsClosed(err):
@@ -578,6 +637,9 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 			hookEmitDrainFenceUnavailable(stderr, sessionID, hookClaimEnvValue(opts.Env, "GC_TEMPLATE"), err)
 			return hookClaimResult{terminal: true, code: reportHookDrainFenceClosed("gc hook --claim", sessionID, err, stderr)}
 		case err != nil:
+			if opts.RootBeadID != "" {
+				return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+			}
 			// Fail open on a transient fault. This probe is one store read on every agent turn in the
 			// city, so a store hiccup here must not idle every healthy seat; the
 			// drain lanes remain the backstop exactly as they are today. Name the
@@ -611,32 +673,97 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		fmt.Fprintf(stderr, "gc hook --claim: requires JSON work_query output to identify claim candidates: %v\n", err) //nolint:errcheck
 		return hookClaimResult{terminal: true, code: 1}
 	}
+	opts.workOutcomeRows = hookClaimWorkOutcomeRows(normalized, dir, *opts)
 	for _, skip := range skipped {
+		if opts.RootBeadID != "" {
+			return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(skip.Err, stderr)}
+		}
 		fmt.Fprintf(stderr, "gc hook --claim: skipping undecodable bead %s: %v\n", skip.ID, skip.Err) //nolint:errcheck
+	}
+	if opts.RootBeadID != "" {
+		candidates = slices.DeleteFunc(candidates, func(b beads.Bead) bool { return !hookRootContains(opts.RootBeadID, b) })
 	}
 	if len(candidates) == 0 {
 		return hookClaimResult{}
+	}
+
+	if opts.RootBeadID != "" {
+		// The frontier is federated, while domain checks and claim writes use
+		// this leg. Prove residence before consulting its workflow/input state.
+		// Absence permits another leg; a failed lookup proves nothing.
+		ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
+		local := make([]beads.Bead, 0, len(candidates))
+		for _, candidate := range candidates {
+			canonical, err := ops.ReadWorkMeta(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
+			if errors.Is(err, beads.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				cancel()
+				return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+			}
+			if hookRootContains(opts.RootBeadID, canonical) &&
+				(canonical.Status == "open" || canonical.Status == "in_progress") &&
+				!beadmeta.HasDispatchHold(canonical.Labels) {
+				local = append(local, canonical)
+			}
+		}
+		cancel()
+		candidates = local
 	}
 
 	// Retire, before any tier looks at them, the candidates whose workflow has
 	// nothing left to do because its input convoy work is already terminal or
 	// no longer exists anywhere.
-	candidates = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
+	candidates, err = retireDoneWorkflowCandidates(candidates, *opts, *ops, dir, stderr)
+	if err != nil {
+		return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+	}
 	if len(candidates) == 0 {
 		return hookClaimResult{}
 	}
+	if opts.continuationRound > 0 {
+		hookClaimPrefetchWorkOutcomes(candidates, *opts, *ops, dir)
+	}
 
 	if result, bead, ok := hookClaimExistingAssignment(candidates, *opts); ok {
+		var verdict hookAdoptionVerdict
+		var canonicalAssignee string
+		if opts.RootBeadID != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
+			canonical, err := ops.ReadWorkMeta(ctx, dir, opts.Env, bead.ID, opts.Assignee)
+			cancel()
+			if errors.Is(err, beads.ErrNotFound) {
+				return hookClaimResult{}
+			}
+			if err != nil {
+				return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+			}
+			if !hookRootContains(opts.RootBeadID, canonical) || canonical.Status != "in_progress" || !hookClaimHasIdentity(canonical.Assignee, opts.IdentityCandidates) || hookClaimExcludesSession(canonical, *opts) {
+				return hookClaimResult{}
+			}
+			bead = canonical
+			verdict, canonicalAssignee = hookAdoptionOwned, canonical.Assignee
+		} else {
+			verdict, canonicalAssignee = certifyHookAdoption(bead, *opts, *ops, dir, stderr)
+		}
 		// Adoption mints no CAS, so until now it minted its receipt on the word
 		// of the work query alone — and a stale caching-store row survives long
 		// enough to re-serve a bead the dispatcher already gave to a fresher
 		// seat. Certify against the canonical store before promising it.
-		verdict, canonicalAssignee := certifyHookAdoption(bead, *opts, *ops, dir, stderr)
 		// Holding a bead is no reason to resume it once its workflow stopped:
 		// the step a worker took before its root failed is exactly the one a
 		// re-poll would otherwise hand straight back. A stopped bead is closed
 		// and not adopted, and the claim tiers below look for live work.
-		if verdict != hookAdoptionRefused && !hookClaimStoppedAdoption(bead, canonicalAssignee, *opts, *ops, dir, stderr) {
+		stopped := false
+		if verdict != hookAdoptionRefused {
+			var err error
+			stopped, err = hookClaimStoppedAdoption(bead, canonicalAssignee, *opts, *ops, dir, stderr)
+			if err != nil {
+				return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+			}
+		}
+		if verdict != hookAdoptionRefused && !stopped {
 			if restamped, adopt := restampHookAdoption(bead, canonicalAssignee, verdict, *opts, *ops, dir, stderr); adopt {
 				bead = restamped
 				result.Assignee = restamped.Assignee
@@ -666,6 +793,16 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	// launder an assigned-tier write failure into a healthy no_work.
 	if !eligibleResult.terminal && readyResult.claimsErrored {
 		eligibleResult.claimsErrored = true
+	}
+	// So must an assigned candidate whose veto could not be read: the shared
+	// drain is not written for a store that could not be judged.
+	if !eligibleResult.terminal && eligibleResult.vetoUnread == nil {
+		eligibleResult.vetoUnread = readyResult.vetoUnread
+	}
+	// And a race the assigned tier lost: the store's answer was taken, not
+	// hidden by withheld rows.
+	if !eligibleResult.terminal && readyResult.lostRace {
+		eligibleResult.lostRace = true
 	}
 	return eligibleResult
 }
@@ -770,8 +907,17 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.EmitWorkStartedUnrecorded == nil {
 		ops.EmitWorkStartedUnrecorded = emitWorkStartedUnrecorded
 	}
+	if ops.ReadWorkOutcomeVerdicts == nil {
+		ops.ReadWorkOutcomeVerdicts = hookReadWorkOutcomeVerdictsWithBdStore
+	}
+	if ops.CallerDeadline == nil {
+		ops.CallerDeadline = hookClaimCallerDeadline
+	}
+	if ops.workOutcomeVerdicts == nil {
+		ops.workOutcomeVerdicts = &hookWorkOutcomeVerdicts{}
+	}
 	if ops.Now == nil {
-		ops.Now = time.Now
+		ops.Now = hookClaimClock
 	}
 	if ops.Sleep == nil {
 		ops.Sleep = time.Sleep
@@ -860,7 +1006,7 @@ func (ops *hookClaimOps) claimWindowOrDefault() time.Duration {
 // claimLandingWindowSpent reports whether a claim CAS landed too late to hand to
 // the invoking turn: past the claim window PLUS the reserved claim budget. The
 // window fences when a claim may START (claimWindowSpent); a claim started
-// inside it owns a separate, full mutation budget (claimMutationContext), so
+// inside it owns a separate, full mutation budget (hookClaimMutationBudget), so
 // only a CAS that overran that reserved budget is a straddle.
 //
 // landedAt is the instant the claim CAS returned, stamped by the tier that ran
@@ -888,8 +1034,10 @@ func (ops *hookClaimOps) claimLandingAge(landedAt time.Time) time.Duration {
 	return landedAt.Sub(ops.InvokedAt)
 }
 
-// claimMutationContext bounds a claim-write child by the reserved mutation
-// budget, hookClaimMutationTimeout, measured from when the claim tier starts.
+// hookClaimMutationBudget is a claim tier's shared mutation budget: the
+// reserved hookClaimMutationTimeout, started when the tier first reaches a
+// claim section rather than when the tier is entered, which bounds every
+// claim-write child of the tier.
 //
 // The claim budget is deliberately SEPARATE from the read budget. It used to be
 // min(mutation timeout, what remains of the claim window), which let a slow
@@ -897,14 +1045,73 @@ func (ops *hookClaimOps) claimLandingAge(landedAt time.Time) time.Duration {
 // bead a few milliseconds before the window closed passed the start fence and
 // then ran the CAS on an already-expired context, so bd failed it with
 // `claiming bead "<id>": timed out after 0s (caller deadline)` and the seat
-// drained claims_errored with its routed work unclaimed (maintainer-city,
-// 2026-09-22/23). A claim that passes the start fence now always gets the full
-// budget, and F-B still holds: the CAS runs in a bd child with its own 120s
-// ceiling, so this bound is what keeps a claim from writing long past the fence,
-// and the straddle unwind (claimLandingWindowSpent) releases one that lands
-// after window + reserve.
-func (ops *hookClaimOps) claimMutationContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), hookClaimMutationTimeout)
+// drained claims_errored with its routed work unclaimed. A claim that passes
+// the start fence now always gets the full budget, and F-B still holds: the
+// CAS runs in a bd child with its own 120s ceiling, so this bound is what keeps
+// a claim from writing long past the fence, and the straddle unwind
+// (claimLandingWindowSpent) releases one that lands after window + reserve.
+//
+// The work-outcome judgement (hookClaimWorkOutcomeVetoed) is a store read with
+// its own bound, and it runs before a candidate's claim section. Had the budget
+// started at the tier's entry, that read would spend the first claim's
+// reserved budget, which is the read/claim mixing the separate budget rules
+// out. Once started, the budget is shared by every later candidate of the
+// tier, as before, and extended by the time the judgement took for those
+// candidates (excuse): a candidate judged after an earlier one lost its claim race still
+// gets the budget the loss left, however slow the store was to judge it. The
+// excused time extends the budget no further than the claim's ceiling
+// (claimCeiling): where the straddle fence would unwind a claim landing later,
+// and the caller's deadline. The budget never ends before its own reserved
+// span.
+type hookClaimMutationBudget struct {
+	started time.Time
+	excused time.Duration
+	cancels []context.CancelFunc
+}
+
+// context returns a mutation context for the candidate about to be claimed,
+// starting the budget on the first call, and ending where the budget, with the
+// time it has excused, does.
+func (b *hookClaimMutationBudget) context(ops *hookClaimOps) context.Context {
+	now := ops.nowOrWallClock()
+	if b.started.IsZero() {
+		b.started = now
+	}
+	end := b.started.Add(hookClaimMutationTimeout)
+	if b.excused > 0 {
+		extended := end.Add(b.excused)
+		if ceiling, ok := ops.claimCeiling(); ok && extended.After(ceiling) {
+			extended = ceiling
+		}
+		if extended.After(end) {
+			end = extended
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), end.Sub(now))
+	b.cancels = append(b.cancels, cancel)
+	return ctx
+}
+
+// excuse takes d, time a veto read spent, off the budget once it has started.
+// Nil-safe, and a no-op before the budget starts: until then nothing has been
+// spent.
+func (b *hookClaimMutationBudget) excuse(d time.Duration) {
+	if b == nil || b.started.IsZero() || d <= 0 {
+		return
+	}
+	b.excused += d
+}
+
+// extended reports whether the budget has excused any veto read's time.
+func (b *hookClaimMutationBudget) extended() bool {
+	return b != nil && b.excused > 0
+}
+
+// release cancels every context the budget handed out.
+func (b *hookClaimMutationBudget) release() {
+	for _, cancel := range b.cancels {
+		cancel()
+	}
 }
 
 // refuseExpiredHookClaimWindow reports the spent-window refusal and returns the
@@ -931,6 +1138,16 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 	return hookClaimResult{terminal: true, code: 1}
 }
 
+// refuseSpentHookClaimBudget ends a claim tier whose budget, extended by the
+// time the veto's reads took, reached the claim's ceiling before candidateID,
+// which the veto let through, could be claimed. Exit 1 and no drain, as the
+// spent window refuses (refuseExpiredHookClaimWindow): the store served work
+// this invocation ran out of time to claim, so it is not idle.
+func refuseSpentHookClaimBudget(candidateID string, stderr io.Writer) hookClaimResult {
+	fmt.Fprintf(stderr, "gc hook --claim: refusing to claim %s: the claim budget is spent at the claim window's end or the caller's deadline; it is left for the next claim\n", candidateID) //nolint:errcheck
+	return hookClaimResult{terminal: true, code: 1}
+}
+
 // claimFirstReadyHookAssignment atomically promotes the first open candidate
 // already assigned to this session. Continuation preassignment deliberately
 // leaves later group members open, so a resumed session must still run the
@@ -947,17 +1164,28 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 // bead this session already owns, and claiming unrelated fresh work would
 // strand it.
 func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
+	var budget hookClaimMutationBudget
+	defer budget.release()
 	claimsErrored := false
+	lostRace := false
+	var vetoUnread error
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
-		if strings.TrimSpace(candidate.ID) == "" ||
+		if !hookRootContains(opts.RootBeadID, candidate) || strings.TrimSpace(candidate.ID) == "" ||
 			hookClaimCandidateIsMessage(candidate) ||
 			!strings.EqualFold(strings.TrimSpace(candidate.Status), "open") ||
 			!hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) ||
 			hookCandidateBudgetDeferred(candidate, now) ||
 			hookClaimExcludesSession(candidate, opts) {
+			continue
+		}
+		// An assigned row bd ready served is promoted only if the
+		// gc.work_outcome=blocked veto does not withhold it. One that cannot be
+		// judged is not promoted either; the error decides the drain.
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, &budget, stderr); skip {
+			if vetoUnread == nil {
+				vetoUnread = err
+			}
 			continue
 		}
 		// F-B. Promoting a ready assignment is a status CAS — a mutation — so it
@@ -967,6 +1195,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if ops.claimWindowSpent() {
 			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
+		ctx := budget.context(&ops)
 		if ctx.Err() != nil {
 			fmt.Fprintf(stderr, "gc hook --claim: ready assignment %s claim deadline exhausted: %v\n", candidate.ID, ctx.Err()) //nolint:errcheck
 			return hookClaimResult{terminal: true, code: 1}
@@ -976,7 +1205,11 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// or alias; bd's idempotent --claim path requires the actor to match the
 		// existing assignee exactly.
 		claimActor := strings.TrimSpace(candidate.Assignee)
-		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
+		stopped, err := hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr)
+		if err != nil {
+			return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+		}
+		if stopped {
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
@@ -1025,6 +1258,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// unresolved, so that branch fails closed instead.
 		if !ok {
 			reportHookClaimRejected(candidate, claimed, opts, ops)
+			lostRace = true
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(claimed.Status), "in_progress") ||
@@ -1055,6 +1289,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// claim, and refusing would strand it) with the manual recovery on stderr.
 		restamped, keep := restampHookAdoption(claimed, claimed.Assignee, hookClaimMinted, opts, ops, dir, stderr)
 		if !keep {
+			lostRace = true
 			continue
 		}
 		claimed = restamped
@@ -1062,7 +1297,11 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// The race window: the workflow can stop between the pre-claim check
 		// and the CAS landing. Re-check the claim just won rather than hand the
 		// worker a step under a root that settled in between.
-		if hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr) {
+		stopped, err = hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr)
+		if err != nil {
+			return hookClaimResult{terminal: true, code: unwindPostClaimAncestryFailure(claimed, err, opts, ops, dir, stderr)}
+		}
+		if stopped {
 			continue
 		}
 		result := hookClaimJSONResult{
@@ -1083,7 +1322,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		}
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
-	return hookClaimResult{claimsErrored: claimsErrored}
+	return hookClaimResult{claimsErrored: claimsErrored, vetoUnread: vetoUnread, lostRace: lostRace}
 }
 
 // hookClaimBeadIsElsewhere reports whether a failed claim proves the bead is not
@@ -1094,9 +1333,10 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 // agent's work-directory bd context, so a graph step in a relocated class store
 // is visible-but-unclaimable until the claim is class-routed (ga-601v2).
 // beads.ErrNotFound is the ONLY error that carries that proof: BdStore.Claim
-// wraps it when bd reports no such issue, and every other failure — a write
-// timeout, store contention, a controller-socket flap — leaves ownership
-// unresolved and must keep failing closed.
+// wraps it when bd reports no such issue, and settleFailedHookClaim wraps it
+// when the read-back of a failed claim finds no such bead. Every other failure
+// — a write timeout, store contention, a controller-socket flap — leaves
+// ownership unresolved, and is settled from the bead's row or fails closed.
 func hookClaimBeadIsElsewhere(err error) bool {
 	return errors.Is(err, beads.ErrNotFound)
 }
@@ -1105,16 +1345,20 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // candidate and returns a terminal result carrying the exit code of the
 // work-result write. A claim lost to a different live claimant is surfaced as a
 // bead.claim_rejected event before moving on. A candidate whose claim mutation
-// errors is logged and skipped so one unclaimable id cannot wedge the hook. When
+// errors is logged and skipped so one unclaimable id cannot wedge the hook,
+// unless its row shows the claim landed after all (it is claimed) or cannot be
+// read back (the hook stops: errHookClaimUnresolved). When
 // no candidate can be claimed — none match this session, every claimable one was
 // lost to another claimant, or every claimable one errored — it returns a
 // non-terminal result (no output written) so a federated caller can try a later
 // store before the shared no-work drain; the result's claimsErrored flag records
 // whether any skip was an error so that drain stays distinguishable from idle.
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
+	var budget hookClaimMutationBudget
+	defer budget.release()
 	claimsErrored := false
+	lostRace := false
+	var vetoUnread error
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
 		return hookSeatManaged(hookClaimLabel, opts.PoolSeat.WorkDir, ops.SeatInManagedWorktree, stderr)
@@ -1123,6 +1367,9 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 	// on stderr only if the invocation then claims nothing.
 	var leftToAnotherSession []beads.Bead
 	for _, candidate := range candidates {
+		if !hookRootContains(opts.RootBeadID, candidate) {
+			continue
+		}
 		if hookClaimSeatLeaves(candidate, opts.PoolSeat, seatManaged) {
 			// Work placed for another directory belongs to the seat the
 			// controller starts there; this seat would run it in the wrong
@@ -1139,20 +1386,36 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if hookClaimExcludesSession(candidate, opts) {
 			continue
 		}
-		if !hookCandidateClaimable(candidate, opts.RouteTargets, now) {
-			// ga-7rj87d FR1/FR2: a route-matched candidate whose ONLY claim
-			// blocker is an existing (possibly stale) assignee gets a scoped,
-			// opt-in reclaim attempt before being skipped. Off by default
-			// (NFR4/NFR5): the flag check short-circuits before
-			// hookCandidateReclaimEligible or ops.ReclaimStale ever run, so the
-			// flag-off path is byte-for-byte unchanged.
-			if !opts.AutoReclaimStaleClaims || !hookCandidateReclaimEligible(candidate, opts.RouteTargets, now) {
-				continue
+		claimable := hookCandidateClaimable(candidate, opts.RouteTargets, now)
+		// ga-7rj87d FR1/FR2: a route-matched candidate whose ONLY claim
+		// blocker is an existing (possibly stale) assignee gets a scoped,
+		// opt-in reclaim attempt before being skipped. Off by default
+		// (NFR4/NFR5): the flag check short-circuits before
+		// hookCandidateReclaimEligible or ops.ReclaimStale ever run, so the
+		// flag-off path is byte-for-byte unchanged.
+		if !claimable && (!opts.AutoReclaimStaleClaims || !hookCandidateReclaimEligible(candidate, opts.RouteTargets, now)) {
+			continue
+		}
+		// A row bd ready served is claimed only if the gc.work_outcome=blocked
+		// veto does not withhold it, and judged before the reclaim lane for the
+		// reason the seat check above is: a stale lease is never reverted on a
+		// bead this seat would then skip. One that cannot be judged is skipped
+		// too; the error decides the drain.
+		if skip, err := hookClaimWorkOutcomeVetoed(candidate, candidates, opts, ops, dir, &budget, stderr); skip {
+			if vetoUnread == nil {
+				vetoUnread = err
 			}
+			continue
+		}
+		ctx := budget.context(&ops)
+		if !claimable {
 			if ops.claimWindowSpent() {
 				return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 			}
 			if ctx.Err() != nil {
+				if budget.extended() {
+					return refuseSpentHookClaimBudget(candidate.ID, stderr)
+				}
 				break
 			}
 			reclaimed, previousOwner, err := ops.ReclaimStale(ctx, dir, opts.Env, candidate.ID)
@@ -1170,6 +1433,13 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
 		if ctx.Err() != nil {
+			// A budget the veto's reads extended is spent only at the claim's
+			// ceiling: the window's straddle fence or the caller's deadline.
+			// The candidate was judged claimable and is still unclaimed, so
+			// this is no idle store; refuse as the spent window does.
+			if budget.extended() {
+				return refuseSpentHookClaimBudget(candidate.ID, stderr)
+			}
 			// The shared claim budget is spent (an earlier slow-failing claim
 			// consumed it). Stop rather than attempting the remaining candidates
 			// with an already-expired context, which would only manufacture
@@ -1181,7 +1451,11 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// only link to its root is a non-blocking tracks edge, so a step under a
 		// failed or canceled root stays ready. This gate is what keeps it from
 		// minting a new obligation.
-		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
+		stopped, err := hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr)
+		if err != nil {
+			return hookClaimResult{terminal: true, code: reportClaimWorkQueryFailure(err, stderr)}
+		}
+		if stopped {
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
@@ -1194,6 +1468,15 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 				// Stop immediately: trying another candidate or draining would strand
 				// the assignment while falsely reporting idle work.
 				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
+				return hookClaimResult{terminal: true, code: 1}
+			}
+			if errors.Is(err, errHookClaimUnresolved) {
+				// The write failed and the bead could not be read back, so the
+				// claim may have landed. Stop for the same reason as above:
+				// claiming another candidate, or draining, would strand this
+				// one if it did. The next tick adopts it if it is ours.
+				fmt.Fprintf(stderr, "gc hook --claim: %v; stopping without claiming other work\n", err) //nolint:errcheck
+				ops.emitClaimFailed(candidate.ID, opts, err)
 				return hookClaimResult{terminal: true, code: 1}
 			}
 			// A single unclaimable candidate (a routed id whose bead was deleted,
@@ -1212,6 +1495,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		}
 		if !ok {
 			reportHookClaimRejected(candidate, claimed, opts, ops)
+			lostRace = true
 			continue
 		}
 		// Ownership readback, the same invariant the ready tier asserts one
@@ -1251,7 +1535,11 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		}
 		claimed = mergeHookClaimCandidateMetadata(candidate, claimed)
 		// Re-check across the CAS, as the ready tier does.
-		if hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr) {
+		stopped, err = hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr)
+		if err != nil {
+			return hookClaimResult{terminal: true, code: unwindPostClaimAncestryFailure(claimed, err, opts, ops, dir, stderr)}
+		}
+		if stopped {
 			continue
 		}
 		result := hookClaimJSONResult{
@@ -1279,7 +1567,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, hookClaimMinted, landedAt, stdout, stderr)}
 	}
 
-	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession}
+	return hookClaimResult{claimsErrored: claimsErrored, left: leftToAnotherSession, vetoUnread: vetoUnread, lostRace: lostRace}
 }
 
 // mergeHookClaimCandidateMetadata retains work-query metadata when bd update
@@ -1363,23 +1651,29 @@ func hookClaimWorkflowLinked(candidate beads.Bead) bool {
 // one of them takes it. actor is the identity the close writes as — the
 // assignee the bead carries, so bd's assignee fence admits it.
 //
-// A failed read of the ancestry fails open, the same trade the drain-pending
-// probe makes: one store hiccup must not idle every seat, and the claim CAS
-// that follows runs against the same store. A failed close still withholds the
-// bead; it stays visible to the next poll, which re-runs this gate.
-func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+// Scoped continuation propagates ancestry and close failures. Unscoped v1
+// retains its historical fail-open read behavior; a failed close withholds the
+// bead for the next invocation to retry.
+func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (bool, error) {
 	if !hookClaimWorkflowLinked(candidate) || ops.WorkflowStore == nil {
-		return false
+		return false, nil
 	}
 	store := ops.WorkflowStore(ctx, dir, opts.Env, candidate.ID, actor)
+	stopReason := molecule.WorkflowStopReason
+	if opts.RootBeadID != "" {
+		stopReason = molecule.WorkflowStopReasonStrict
+	}
 	// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
-	stop, err := molecule.WorkflowStopReason(beads.GraphMolecule(beads.GraphStore{Store: store}), candidate)
+	stop, err := stopReason(beads.GraphMolecule(beads.GraphStore{Store: store}), candidate)
 	if err != nil {
+		if opts.RootBeadID != "" {
+			return false, fmt.Errorf("checking workflow ancestry for %s: %w", candidate.ID, err)
+		}
 		fmt.Fprintf(stderr, "gc hook --claim: workflow stop check unavailable for %s: %v; proceeding\n", candidate.ID, err) //nolint:errcheck
-		return false
+		return false, nil
 	}
 	if !stop.Stopped() {
-		return false
+		return false, nil
 	}
 	reason := fmt.Sprintf("workflow root %s settled before this step started", stop.RootID)
 	if stop.Canceled {
@@ -1389,16 +1683,19 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 		beadmeta.OutcomeMetadataKey: stop.Outcome(),
 		"close_reason":              reason,
 	}); err != nil {
+		if opts.RootBeadID != "" {
+			return true, fmt.Errorf("closing stopped workflow step %s: %w", candidate.ID, err)
+		}
 		fmt.Fprintf(stderr, "gc hook --claim: not serving %s: %s; closing it failed: %v\n", candidate.ID, reason, err) //nolint:errcheck
-		return true
+		return true, nil
 	}
 	fmt.Fprintf(stderr, "gc hook --claim: closed %s as %s: %s\n", candidate.ID, stop.Outcome(), reason) //nolint:errcheck
-	return true
+	return true, nil
 }
 
 // hookClaimStoppedAdoption runs the stop gate over a bead offered for
 // adoption, writing as the canonical holder when the readback named one.
-func hookClaimStoppedAdoption(bead beads.Bead, canonicalAssignee string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+func hookClaimStoppedAdoption(bead beads.Bead, canonicalAssignee string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (bool, error) {
 	actor := strings.TrimSpace(canonicalAssignee)
 	if actor == "" {
 		actor = strings.TrimSpace(bead.Assignee)
@@ -1463,6 +1760,9 @@ func certifyHookAdoption(bead beads.Bead, opts hookClaimOptions, ops hookClaimOp
 	defer cancel()
 	canonical, err := ops.ReadWorkMeta(ctx, dir, opts.Env, beadID, opts.Assignee)
 	if err != nil {
+		if opts.RootBeadID != "" {
+			return hookAdoptionRefused, ""
+		}
 		fmt.Fprintf(stderr, "gc hook --claim: adopting %s without a canonical ownership readback: %v\n", beadID, err) //nolint:errcheck
 		return hookAdoptionUnverified, ""
 	}
@@ -1495,8 +1795,7 @@ func certifyHookAdoption(bead beads.Bead, opts hookClaimOptions, ops hookClaimOp
 //
 // It only rewrites when RuntimeActor == Assignee, i.e. when the rewrite makes
 // the stored assignee equal the actor bd will check. Otherwise (no actor in the
-// environment, or an unaliased manual session whose actor is still its
-// session_name) the bead is adopted untouched, exactly as before.
+// environment) the bead is adopted untouched, exactly as before.
 //
 // A lost CAS means the bead changed hands between the readback and the write,
 // so it is not adopted.
@@ -1567,7 +1866,7 @@ func adoptAfterFailedRestamp(beadID, current, target string, verdict hookAdoptio
 
 func hookClaimExistingAssignment(candidates []beads.Bead, opts hookClaimOptions) (hookClaimJSONResult, beads.Bead, bool) {
 	for _, candidate := range candidates {
-		if hookClaimCandidateIsMessage(candidate) {
+		if !hookRootContains(opts.RootBeadID, candidate) || hookClaimCandidateIsMessage(candidate) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(candidate.Status), "in_progress") &&
@@ -1618,6 +1917,20 @@ func hookClaimCandidateIsMessage(candidate beads.Bead) bool {
 // claimLandingWindowSpent); adoption passes the zero time.
 func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, verdict hookAdoptionVerdict, landedAt time.Time, stdout, stderr io.Writer) int {
 	minted := verdict == hookClaimMinted
+	if opts.RootBeadID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
+		canonical, err := ops.ReadWorkMeta(ctx, dir, opts.Env, bead.ID, opts.Assignee)
+		cancel()
+		if err != nil || !hookRootContains(opts.RootBeadID, canonical) || canonical.Status != "in_progress" || beadmeta.HasDispatchHold(canonical.Labels) || !hookClaimHasIdentity(canonical.Assignee, opts.IdentityCandidates) || hookClaimExcludesSession(canonical, opts) {
+			cause := fmt.Sprintf("scoped claim %s cannot be verified in root %s: %v", bead.ID, opts.RootBeadID, err)
+			if minted {
+				return unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, cause, bead, opts, ops, dir, hookStartedKeyFor(ops, dir, bead.ID, verdict), stderr)
+			}
+			return reportClaimWorkQueryFailure(errors.New(cause), stderr)
+		}
+		bead = canonical
+		result.SchemaVersion = "2"
+	}
 	// F-B straddle. The CAS was STARTED inside the window and LANDED outside the
 	// window plus its reserved claim budget: the claim-write child carries its own
 	// ceiling, so a claim can commit after the invoking turn is already gone. That
@@ -1640,14 +1953,52 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 	// open, as the pre-claim fence does.
 	if minted && ops.DrainPending != nil {
 		if sessionID := hookClaimSessionID(opts.Env); sessionID != "" {
-			if pending, err := ops.DrainPending(sessionID); err == nil && pending {
+			pending, err := ops.DrainPending(sessionID)
+			if opts.RootBeadID != "" && err != nil {
+				return unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, fmt.Sprintf("reading scoped session drain state: %v", err), bead, opts, ops, dir, hookStartedKeyFor(ops, dir, bead.ID, verdict), stderr)
+			}
+			if err == nil && pending {
 				cause := fmt.Sprintf("claim of %s landed on session %s after its drain began; releasing it rather than parking it", bead.ID, sessionID)
 				unwindUndeliveredHookClaim(hookClaimReleaseReasonDraining, cause, bead, opts, ops, dir, hookStartedKeyFor(ops, dir, bead.ID, verdict), stderr)
 				return writeHookClaimDrainPending(hookClaimLabel, sessionID, opts, ops, dir, stdout, stderr)
 			}
 		}
 	}
+	var assigned []string
+	if opts.RootBeadID != "" {
+		refuse := func(err error) int {
+			if minted {
+				return unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, err.Error(), bead, opts, ops, dir, hookStartedKeyFor(ops, dir, bead.ID, verdict), stderr)
+			}
+			return reportClaimWorkQueryFailure(err, stderr)
+		}
+		if ops.InputVerdict != nil && ops.RetireWorkflow != nil {
+			done, err := hookSkipIfInputDone(bead, opts, ops, dir, stderr)
+			if err != nil {
+				return refuse(err)
+			}
+			if done {
+				return refuse(fmt.Errorf("workflow input for %s became terminal before delivery", bead.ID))
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
+		stopped, err := hookClaimWorkflowStop(ctx, bead, bead.Assignee, opts, ops, dir, stderr)
+		cancel()
+		if err != nil {
+			return refuse(err)
+		}
+		if stopped {
+			return refuse(fmt.Errorf("workflow for %s stopped before delivery", bead.ID))
+		}
+		assigned, err = preassignHookContinuationGroup(bead, opts, ops, dir)
+		if err != nil {
+			return refuse(fmt.Errorf("preassigning continuation group for %s: %w", bead.ID, err))
+		}
+	}
 	result.RootBeadID = strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
+	if opts.RootBeadID != "" {
+		result.RootBeadID = opts.RootBeadID
+	}
 	result.ContinuationGroup = strings.TrimSpace(bead.Metadata[beadmeta.ContinuationGroupMetadataKey])
 	if ops.ProvisionWorktree != nil {
 		provisioned, updated, err := ops.ProvisionWorktree(bead, opts, ops, dir, stderr)
@@ -1679,6 +2030,9 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		if minted {
 			unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, fmt.Sprintf("refusing to hand %s to a closed session; giving it back", bead.ID), bead, opts, ops, dir, started, stderr)
 		}
+		if opts.RootBeadID != "" {
+			return reportClaimWorkQueryFailure(errors.New("scoped session closed during delivery"), stderr)
+		}
 		return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
 	case hookStartedStale:
 		// As for a closed row: no turn of another incarnation runs the claim.
@@ -1690,6 +2044,9 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 		} else {
 			fmt.Fprintf(stderr, "gc hook --claim: %s\n", cause) //nolint:errcheck
 		}
+		if opts.RootBeadID != "" {
+			return reportClaimWorkQueryFailure(errors.New("scoped session changed during delivery"), stderr)
+		}
 		return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(ops.DrainAck), stdout, stderr)
 	}
 	if stamped && hookClaimLifecycleCandidate(durable, opts) {
@@ -1697,10 +2054,13 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 	}
 	stampHookSessionCurrentClaim(bead, opts, ops, stderr)
 	publishHookClaimRunMap(bead, opts, ops, stderr)
-	assigned, err := preassignHookContinuationGroup(bead, opts, ops, dir)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc hook --claim: preassigning continuation group for %s: %v\n", bead.ID, err) //nolint:errcheck
-		return 1
+	if opts.RootBeadID == "" {
+		var err error
+		assigned, err = preassignHookContinuationGroup(bead, opts, ops, dir)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc hook --claim: preassigning continuation group for %s: %v\n", bead.ID, err) //nolint:errcheck
+			return 1
+		}
 	}
 	result.ContinuationAssigned = assigned
 	// The claim is kept (the landing check above is behind it) and stamped:
@@ -1809,6 +2169,9 @@ func refuseHookClaimBeingReleased(bead beads.Bead, opts hookClaimOptions, ops ho
 	} else {
 		fmt.Fprintf(stderr, "gc hook --claim: %s\n", cause) //nolint:errcheck
 	}
+	if opts.RootBeadID != "" {
+		return reportClaimWorkQueryFailure(errors.New(cause), stderr)
+	}
 	if opts.JSON {
 		if err := writeCLIJSONLine(stdout, hookClaimJSONResult{
 			SchemaVersion: "1",
@@ -1830,10 +2193,30 @@ func refuseHookClaimBeingReleased(bead beads.Bead, opts hookClaimOptions, ops ho
 // is precisely the shape a dead tool pipe takes.
 func writeHookClaimResultLine(result hookClaimJSONResult, jsonOut bool, stdout io.Writer) error {
 	if jsonOut {
+		if result.SchemaVersion == "2" {
+			return writeCLIJSONLine(stdout, hookRootJSONResult{
+				SchemaVersion: "2", OK: result.OK, Command: result.Command,
+				Action: result.Action, Reason: result.Reason, RootBeadID: result.RootBeadID, BeadID: result.BeadID,
+				Assignee: result.Assignee, Route: result.Route, ContinuationGroup: result.ContinuationGroup,
+				ContinuationAssigned: result.ContinuationAssigned,
+			})
+		}
 		return writeCLIJSONLine(stdout, result)
+	}
+	if result.SchemaVersion == "2" {
+		_, err := fmt.Fprintf(stdout, "work %s %s\n", result.RootBeadID, result.BeadID)
+		return err
 	}
 	_, err := fmt.Fprintln(stdout, result.BeadID)
 	return err
+}
+
+// unwindPostClaimAncestryFailure gives back a claim whose workflow ancestry
+// could not be read after the CAS landed. Only scoped continuation reports
+// that error; the bead is released rather than left in_progress undelivered.
+func unwindPostClaimAncestryFailure(claimed beads.Bead, err error, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) int {
+	cause := fmt.Sprintf("checking workflow ancestry after claiming %s: %v", claimed.ID, err)
+	return unwindUndeliveredHookClaim(hookClaimReleaseReasonUndelivered, cause, claimed, opts, ops, dir, hookStartedKeyFor(ops, dir, claimed.ID, hookClaimMinted), stderr)
 }
 
 // unwindUndeliveredHookClaim gives back a claim this invocation won but could
@@ -1992,6 +2375,9 @@ func writeHookClaimNoWork(opts hookClaimOptions, ops hookClaimOps, claimsErrored
 // drain on its behalf) and the exit code is 0 regardless, so a provider does not
 // retry the refusal on every prompt submit. Only a failed JSON write is an error.
 func writeHookClaimNonTurnDrain(marker string, opts hookClaimOptions, stdout, stderr io.Writer) int {
+	if opts.RootBeadID != "" {
+		return reportClaimWorkQueryFailure(fmt.Errorf("scoped continuation refused: %s", hookClaimReasonNonTurnContext), stderr)
+	}
 	_, _ = fmt.Fprintf(stderr,
 		"gc hook --claim: refusing to claim from a non-turn context (%s is set); a provider callback's result reaches no agent turn, so a claim minted here would be parked the instant it is won\n",
 		marker)
@@ -2035,6 +2421,9 @@ func writeHookClaimNonTurnDrain(marker string, opts hookClaimOptions, stdout, st
 // know which one answered. The JSON record is identical either way: the command
 // is "hook" for both, and a consumer should not have to care.
 func writeHookClaimDrainPending(label, sessionID string, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) int {
+	if opts.RootBeadID != "" {
+		return reportClaimWorkQueryFailure(fmt.Errorf("scoped continuation refused: %s", hookClaimReasonDrainPending), stderr)
+	}
 	if code, fenced := fenceHookDrainAck(label, hookClaimReasonDrainPending, opts, ops, dir, stdout, stderr); fenced {
 		return code
 	}
@@ -2158,6 +2547,9 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 // acknowledges drain and exits cleanly rather than seeing a bare exit 1 and
 // retrying the refusal forever.
 func writeHookClaimStaleSessionDrain(opts hookCommandOptions, stdout, stderr io.Writer) int {
+	if opts.RootBeadID != "" {
+		return reportClaimWorkQueryFailure(fmt.Errorf("scoped continuation refused: %s", hookClaimReasonStaleSession), stderr)
+	}
 	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonStaleSession, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
 }
 
@@ -2170,6 +2562,9 @@ func (opts hookCommandOptions) drainAckFn() hookDrainAckFunc {
 }
 
 func writeHookClaimSuspensionDrain(reason string, opts hookCommandOptions, stdout, stderr io.Writer) int {
+	if opts.RootBeadID != "" {
+		return reportClaimWorkQueryFailure(fmt.Errorf("scoped continuation refused: %s", reason), stderr)
+	}
 	return writeHookClaimDrain(hookClaimLabel, reason, opts.JSON, opts.DrainAck, opts.drainAckFn(), stdout, stderr)
 }
 
@@ -2181,6 +2576,9 @@ func writeHookClaimSuspensionDrain(reason string, opts hookCommandOptions, stdou
 // distinct reason so a wrapper or dashboard can tell "never registered" apart
 // from "registered, then went stale."
 func writeHookClaimMissingSessionRegistrationDrain(opts hookCommandOptions, stdout, stderr io.Writer) int {
+	if opts.RootBeadID != "" {
+		return reportClaimWorkQueryFailure(fmt.Errorf("scoped continuation refused: %s", hookClaimReasonMissingSessionRegistration), stderr)
+	}
 	return writeHookClaimDrain(hookClaimLabel, hookClaimReasonMissingSessionRegistration, opts.JSON, opts.DrainAck, tolerateDrainAckRefusal(opts.drainAckFn()), stdout, stderr)
 }
 
@@ -2241,6 +2639,9 @@ func writeHookClaimDrain(label, reason string, jsonOut, drainAck bool, drainAckF
 func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string) ([]string, error) {
 	rootID := strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
 	group := strings.TrimSpace(bead.Metadata[beadmeta.ContinuationGroupMetadataKey])
+	if !hookRootContains(opts.RootBeadID, bead) {
+		return nil, fmt.Errorf("continuation bead %s is outside root %s", bead.ID, opts.RootBeadID)
+	}
 	if rootID == "" || group == "" {
 		return nil, nil
 	}
@@ -2255,57 +2656,120 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 	// stop gate. The served bead passed that gate, but a teardown step passes it
 	// under a stopped root, and its group siblings are ordinary work under that
 	// same root. Siblings share the bead's root, so one ancestry read, made only
-	// once there is a sibling to pin, answers for all of them; a failed read
-	// fails open like the gate itself.
+	// once there is a sibling to pin, answers for all of them. Scoped reads
+	// must succeed before any sibling is reserved.
 	var workflowStore beads.MoleculeTarget
 	var ancestorStop molecule.WorkflowStop
 	ancestorRead := false
-	stoppedSibling := func(sibling beads.Bead) bool {
+	stoppedSibling := func(sibling beads.Bead) (bool, error) {
 		if ops.WorkflowStore == nil {
-			return false
+			return false, nil
 		}
 		if !ancestorRead {
 			ancestorRead = true
 			// ops.WorkflowStore(ctx, dir, opts.Env, bead.ID, "") may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
 			workflowStore = beads.GraphMolecule(beads.GraphStore{Store: ops.WorkflowStore(ctx, dir, opts.Env, bead.ID, "")})
-			if stop, err := molecule.StoppedWorkflowAncestor(workflowStore, bead); err == nil {
-				ancestorStop = stop
+			readAncestor := molecule.StoppedWorkflowAncestor
+			if opts.RootBeadID != "" {
+				readAncestor = molecule.StoppedWorkflowAncestorStrict
 			}
+			stop, err := readAncestor(workflowStore, bead)
+			if err != nil && opts.RootBeadID != "" {
+				return false, fmt.Errorf("reading continuation ancestry for %s: %w", bead.ID, err)
+			}
+			ancestorStop = stop
 		}
 		if !ancestorStop.Stopped() {
-			return false
+			return false, nil
 		}
-		teardown, err := molecule.IsTeardownTailMember(workflowStore, sibling)
-		return err != nil || !teardown
+		readTeardown := molecule.IsTeardownTailMember
+		if opts.RootBeadID != "" {
+			readTeardown = molecule.IsTeardownTailMemberStrict
+		}
+		teardown, err := readTeardown(workflowStore, sibling)
+		if err != nil && opts.RootBeadID != "" {
+			return false, fmt.Errorf("reading continuation teardown for %s: %w", sibling.ID, err)
+		}
+		return err != nil || !teardown, nil
 	}
 	assigned := make([]string, 0, len(siblings))
 	for _, sibling := range siblings {
-		if strings.TrimSpace(sibling.ID) == "" ||
-			sibling.ID == bead.ID ||
-			strings.TrimSpace(sibling.Assignee) != "" ||
-			!strings.EqualFold(strings.TrimSpace(sibling.Status), "open") ||
-			!hookClaimMatchesRoute(sibling, opts.RouteTargets) ||
-			// Pre-assignment is a decision about what to DO with a bead, and a
-			// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
-			// sibling's required next actor is, by construction, not this
-			// claimant — the same beadmeta.HasDispatchHold answer the hook's
-			// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
-			beadmeta.HasDispatchHold(sibling.Labels) ||
-			// A pin runs the sibling in this seat's directory, so a sibling
-			// whose evidence binds it to another managed worktree is left
-			// routed for a seat in that worktree, as a fresh claim leaves it.
-			hookClaimWorktreeHeldElsewhere(sibling, opts.PoolSeat.WorkDir) ||
-			stoppedSibling(sibling) ||
-			// An excluded sibling stays routed for an eligible seat.
-			hookClaimExcludesSession(sibling, opts) {
+		sibling, eligible, err := currentHookContinuationSibling(ctx, sibling, bead, opts, ops, dir)
+		if err != nil {
+			return assigned, err
+		}
+		if !eligible {
 			continue
 		}
-		if err := ops.AssignContinuation(ctx, dir, opts.Env, sibling.ID, pinAssignee); err != nil {
+		stopped, err := stoppedSibling(sibling)
+		if err != nil {
+			return assigned, err
+		}
+		if stopped {
+			continue
+		}
+		if opts.RootBeadID != "" {
+			reserved, err := molecule.ReserveContinuation(workflowStore, sibling, pinAssignee)
+			if err != nil {
+				return assigned, err
+			}
+			if !reserved {
+				continue
+			}
+		} else if err := ops.AssignContinuation(ctx, dir, opts.Env, sibling.ID, pinAssignee); err != nil {
 			return assigned, fmt.Errorf("assigning %s: %w", sibling.ID, err)
 		}
 		assigned = append(assigned, sibling.ID)
 	}
 	return assigned, nil
+}
+
+// hookContinuationSiblingEligible reports whether sibling is an open, unowned
+// member of the served bead's continuation group that this session may pin.
+func hookContinuationSiblingEligible(sibling, bead beads.Bead, opts hookClaimOptions) bool {
+	rootID := strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
+	group := strings.TrimSpace(bead.Metadata[beadmeta.ContinuationGroupMetadataKey])
+	if strings.TrimSpace(sibling.ID) == "" ||
+		(opts.RootBeadID != "" && (strings.TrimSpace(sibling.Metadata[beadmeta.RootBeadIDMetadataKey]) != rootID ||
+			strings.TrimSpace(sibling.Metadata[beadmeta.ContinuationGroupMetadataKey]) != group)) ||
+		sibling.Metadata[beadmeta.KindMetadataKey] == "workflow-finalize" ||
+		sibling.ID == bead.ID ||
+		strings.TrimSpace(sibling.Assignee) != "" ||
+		!strings.EqualFold(strings.TrimSpace(sibling.Status), "open") ||
+		!hookClaimMatchesRoute(sibling, opts.RouteTargets) ||
+		hookClaimExcludesSession(sibling, opts) ||
+		// Pre-assignment is a decision about what to DO with a bead, and a
+		// canonical dispatch hold (beadmeta.DispatchHoldLabels) means the
+		// sibling's required next actor is, by construction, not this
+		// claimant — the same beadmeta.HasDispatchHold answer the hook's
+		// serve filter (isHeldHookCandidate) gives (gas-kg6, #6026).
+		beadmeta.HasDispatchHold(sibling.Labels) ||
+		// A pin runs the sibling in this seat's directory, so a sibling
+		// whose evidence binds it to another managed worktree is left
+		// routed for a seat in that worktree, as a fresh claim leaves it.
+		hookClaimWorktreeHeldElsewhere(sibling, opts.PoolSeat.WorkDir) {
+		return false
+	}
+	return true
+}
+
+// currentHookContinuationSibling returns the row a reservation of sibling is
+// decided on, and whether that row is eligible. A scoped reservation is fenced
+// on the row's revision, which list rows may omit and which may have moved
+// since the listing, so it re-reads the sibling from the served bead's store
+// and re-checks eligibility there. Unscoped claims pin from the listed row.
+func currentHookContinuationSibling(ctx context.Context, sibling, bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string) (beads.Bead, bool, error) {
+	if !hookContinuationSiblingEligible(sibling, bead, opts) {
+		return beads.Bead{}, false, nil
+	}
+	if opts.RootBeadID == "" {
+		return sibling, true, nil
+	}
+	fresh, err := ops.WorkflowStore(ctx, dir, opts.Env, bead.ID, "").Get(sibling.ID)
+	if err != nil {
+		return beads.Bead{}, false, fmt.Errorf("reading continuation sibling %s: %w", sibling.ID, err)
+	}
+	return fresh, hookContinuationSiblingEligible(fresh, bead, opts), nil
 }
 
 // retireDoneWorkflowCandidates drops every candidate this session would serve
@@ -2321,9 +2785,9 @@ func preassignHookContinuationGroup(bead beads.Bead, opts hookClaimOptions, ops 
 // never-closable by contract) nor the reconciler (drain-ack leaves work
 // untouched, #2293) has a path to end it, so the claim path is where the
 // done-check belongs.
-func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) []beads.Bead {
+func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) ([]beads.Bead, error) {
 	if ops.InputVerdict == nil || ops.RetireWorkflow == nil {
-		return candidates
+		return candidates, nil
 	}
 	kept := candidates[:0:0]
 	for _, candidate := range candidates {
@@ -2334,48 +2798,58 @@ func retireDoneWorkflowCandidates(candidates []beads.Bead, opts hookClaimOptions
 		now := ops.nowOrWallClock()
 		served := hookClaimHasIdentity(candidate.Assignee, opts.IdentityCandidates) ||
 			hookCandidateClaimable(candidate, opts.RouteTargets, now)
-		if served && hookRetireIfInputSettled(candidate, opts, ops, dir, stderr) {
-			continue
+		if served {
+			done, err := hookSkipIfInputDone(candidate, opts, ops, dir, stderr)
+			if err != nil {
+				return nil, err
+			}
+			if done {
+				continue
+			}
 		}
 		kept = append(kept, candidate)
 	}
-	return kept
+	return kept, nil
 }
 
-// hookRetireIfInputSettled reports whether candidate belongs to a workflow
-// whose input convoy work is already terminal, or proven to exist in no store,
-// and, if so, retires that workflow (root + open steps closed as skipped, or
-// as a hard failure for purged input). Lookup and close failures, and an
-// absence proof that could not finish (a store that could hold the input left
-// unread), are logged and keep the candidate so a store hiccup can never
-// suppress real work.
-func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+// hookSkipIfInputDone retires workflows with complete or proven-purged input.
+// Scoped continuation propagates read and retirement errors; unscoped claims
+// log them and retain the candidate, preserving their acquisition behavior.
+func hookSkipIfInputDone(candidate beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
 	defer cancel()
-	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, opts.IdentityCandidates, ops.ProveInputAbsent)
+	// Input held under one of this seat's route targets is this lane's too: a
+	// pool that grew from one seat keeps its canonical seat's claims under the
+	// bare name, which IdentityCandidates leaves out for adoption (#9761).
+	lane := hookClaimIdentityCandidates(append(append([]string{}, opts.IdentityCandidates...), opts.RouteTargets...)...)
+	verdict, err := ops.InputVerdict(ctx, dir, opts.Env, candidate, lane, ops.ProveInputAbsent)
 	if err != nil {
+		if opts.RootBeadID != "" {
+			return false, fmt.Errorf("checking input convoy for %s: %w", candidate.ID, err)
+		}
 		fmt.Fprintf(stderr, "gc hook --claim: checking input convoy for %s: %v\n", candidate.ID, err) //nolint:errcheck
-		return false
+		return false, nil
 	}
-	switch verdict.State {
-	case workflowInputComplete:
-		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
+	if verdict.State != workflowInputComplete && verdict.State != workflowInputPurged {
+		return false, nil
+	}
+	if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
+		if opts.RootBeadID != "" {
+			return false, fmt.Errorf("retiring workflow %s: %w", verdict.RootID, err)
+		}
+		if verdict.State == workflowInputPurged {
+			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input %s no longer exists in any store: %v\n", verdict.RootID, strings.Join(verdict.MissingIDs, ", "), err) //nolint:errcheck
+		} else {
 			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input work is already terminal: %v\n", verdict.RootID, err) //nolint:errcheck
-			return false
 		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already terminal or handed off to another lane; root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
-		return true
-	case workflowInputPurged:
-		missing := strings.Join(verdict.MissingIDs, ", ")
-		if err := ops.RetireWorkflow(ctx, dir, opts.Env, verdict); err != nil {
-			fmt.Fprintf(stderr, "gc hook --claim: retiring workflow %s whose input %s no longer exists in any store: %v\n", verdict.RootID, missing, err) //nolint:errcheck
-			return false
-		}
-		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input %s no longer exists in any store; root and open steps closed as failed (%s)\n", candidate.ID, verdict.RootID, missing, workflowInputPurgedFailureReason) //nolint:errcheck
-		return true
-	default:
-		return false
+		return false, nil
 	}
+	if verdict.State == workflowInputPurged {
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input %s no longer exists in any store; root and open steps closed as failed (%s)\n", candidate.ID, verdict.RootID, strings.Join(verdict.MissingIDs, ", "), workflowInputPurgedFailureReason) //nolint:errcheck
+	} else {
+		fmt.Fprintf(stderr, "gc hook --claim: skipped %s: workflow %s input convoy work is already terminal or handed off to another lane; root and open steps closed as skipped\n", candidate.ID, verdict.RootID) //nolint:errcheck
+	}
+	return true, nil
 }
 
 // workflowInputDone resolves candidate to its workflow root (through
@@ -2571,10 +3045,12 @@ func hookClaimReclaimWithBdStore(ctx context.Context, dir string, env []string, 
 //
 // It is factored out rather than duplicated because the classification IS the
 // contract the caller reads — a lost race must be reported as a rejection and
-// not as an error, a stale projection must not be treated as ours, and a failed
+// not as an error, a stale projection must not be treated as ours, a failed
 // canonical readback must be surfaced with ok=true so the caller stops instead
-// of draining. Two copies of that would be two chances to disagree, and the
-// paths that disagree about ownership are this program's recurring bug class.
+// of draining, and a failed write is settled from the bead's own row, because
+// a write whose answer was lost may still have landed (settleFailedHookClaim).
+// Two copies of that would be two chances to disagree, and the paths that
+// disagree about ownership are this program's recurring bug class.
 //
 // claim and get are the store's own operations: the bd context's Claim takes the
 // assignee implicitly (BEADS_ACTOR in the subprocess env) while the class
@@ -2583,7 +3059,9 @@ func hookClaimReclaimWithBdStore(ctx context.Context, dir string, env []string, 
 func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bool, error), get func(string) (beads.Bead, error)) (beads.Bead, bool, error) {
 	claimed, ok, err := claim()
 	if err != nil {
-		return beads.Bead{}, false, err
+		// A failed write is not proof the claim failed: settle it from the
+		// bead's own row (claim_unknown_outcome.go).
+		return settleFailedHookClaim(beadID, assignee, err, get)
 	}
 	if !ok {
 		// Claim conflict: re-read the bead so the caller can surface who won
@@ -2696,8 +3174,9 @@ func hookClaimLifecycleCandidate(bead beads.Bead, opts hookClaimOptions) bool {
 // either key and only from the claiming session's own checkout, which is the one
 // case where the bead has named no workspace for the branch to come from. A bead
 // that records a checkout keeps it, even an unusable one, because overwriting the
-// canonical key while the legacy key disagrees is a state worktreeSpecForBead
-// refuses outright.
+// canonical key while the legacy key disagrees is a state the patch must not
+// create: worktreeSpecForBead refuses it outright whenever the bead carries
+// ownership evidence.
 //
 // gc.claimed_at (OBS-001) is differently shaped from all of those: it is
 // WRITE-ONCE, stamped only when absent from the bead's current metadata and never
@@ -2736,7 +3215,9 @@ func hookClaimIdentityPatch(bead beads.Bead, opts hookClaimOptions, ops hookClai
 	// and stamping the session dir there would write a canonical gc.work_dir while
 	// the legacy key keeps the store path. worktreeSpecForBead
 	// (pool_desired_state.go) treats a canonical/legacy disagreement as a hard
-	// error, so that write would starve the bead of a session rather than help it;
+	// error when the bead carries ownership evidence, so that write would starve
+	// such a bead of a session rather than help it, and it is still a state this
+	// patch must not create for any bead;
 	// workDirStampWouldClobberEvidence (pool_slot_workdir.go) refuses the same
 	// manufactured conflict on the reconciler side for the same reason. A bead that
 	// recorded the store under both keys is therefore left alone: it is stamped with
@@ -2979,8 +3460,10 @@ func hookClaimDirLooksLikeRepo(dir string) bool {
 
 // hookClaimPathOutside reports whether child can be SHOWN to name a directory that
 // is neither parent nor inside it. Symlinks are resolved on both sides so an aliased
-// spelling is compared as the directory it reaches; when a name cannot be resolved --
-// a recorded path that no longer exists -- the cleaned names are compared instead.
+// spelling is compared as the directory it reaches; a name whose leaf no longer exists
+// -- a recorded path that was removed -- resolves its nearest existing ancestor and
+// re-appends the missing tail. Only a name that cannot be resolved at all (a symlink
+// loop, a permission failure) is compared by its cleaned name instead.
 //
 // Every reading it cannot establish is false, because the caller admits on true. A
 // relative name is refused because it means nothing without the process directory it
@@ -2995,13 +3478,7 @@ func hookClaimPathOutside(child, parent string) bool {
 	if hookClaimPathFoldsDotDot(child) || hookClaimPathFoldsDotDot(parent) {
 		return false
 	}
-	resolve := func(path string) string {
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			return resolved
-		}
-		return filepath.Clean(path)
-	}
-	childPath, parentPath := resolve(child), resolve(parent)
+	childPath, parentPath := pathutil.NormalizePathForCompare(child), pathutil.NormalizePathForCompare(parent)
 	if childPath == parentPath {
 		return false
 	}

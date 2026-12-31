@@ -10,12 +10,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
@@ -1041,6 +1043,93 @@ func TestStartLongSocketPathUsesShortSocketName(t *testing.T) {
 	}
 	if len(p.sockPath(name)) >= len(p.legacySockPath(name)) {
 		t.Fatalf("short socket path = %q, legacy = %q; want shorter path", p.sockPath(name), p.legacySockPath(name))
+	}
+}
+
+func TestStartVeryLongSocketDirFallsBackToPrivateShortDir(t *testing.T) {
+	root := shortTempDir(t)
+
+	longDir := filepath.Join(root, strings.Repeat("p", 120), "runtime", "gc", "acp", "hash")
+	if err := os.MkdirAll(longDir, 0o755); err != nil {
+		t.Fatalf("mkdir longDir: %v", err)
+	}
+
+	p := NewProviderWithDir(longDir, Config{
+		HandshakeTimeout:  5 * time.Second,
+		NudgeBusyTimeout:  2 * time.Second,
+		OutputBufferLines: 100,
+	})
+	t.Cleanup(func() { _ = os.RemoveAll(p.fallbackDir()) })
+	name := "dog-gc-112"
+	localShort := filepath.Join(longDir, p.sockKey(name)+".sock")
+	if len(localShort) <= localsocket.PathLimit {
+		t.Fatalf("test setup failed: %q does not exceed socket path limit", localShort)
+	}
+	if got, want := filepath.Dir(p.sockPath(name)), p.fallbackDir(); got != want {
+		t.Fatalf("sockPath(%q) dir = %q, want fallback %q", name, got, want)
+	}
+	if !strings.HasPrefix(p.fallbackDir(), fallbackSocketRoot()+string(filepath.Separator)) {
+		t.Fatalf("fallbackDir() = %q, want under %q", p.fallbackDir(), fallbackSocketRoot())
+	}
+	if len(p.sockPath(name)) > localsocket.PathLimit {
+		t.Fatalf("sockPath(%q) = %q exceeds limit %d", name, p.sockPath(name), localsocket.PathLimit)
+	}
+
+	if err := p.Start(context.Background(), name, runtime.Config{
+		Command: fakeACPShellCommand(),
+		WorkDir: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Stop(name) })
+	if goruntime.GOOS != "windows" {
+		for _, dir := range []string{fallbackSocketRoot(), p.fallbackDir()} {
+			info, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatalf("Lstat(%q): %v", dir, err)
+			}
+			if got := info.Mode().Perm(); got != 0o700 {
+				t.Fatalf("%q mode = %04o, want 0700", dir, got)
+			}
+		}
+	}
+
+	p2 := NewProviderWithDir(longDir, Config{
+		HandshakeTimeout:  5 * time.Second,
+		NudgeBusyTimeout:  2 * time.Second,
+		OutputBufferLines: 100,
+	})
+	if !p2.socketAlive(name) {
+		t.Fatalf("fallback socket for %q should be visible cross-process", name)
+	}
+	got, err := p2.ListRunning("")
+	if err != nil {
+		t.Fatalf("ListRunning: %v", err)
+	}
+	if len(got) != 1 || got[0] != name {
+		t.Fatalf("ListRunning = %#v, want [%q]", got, name)
+	}
+}
+
+func TestEnsureSocketDirRejectsSymlinkedFallbackRoot(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := shortTempDir(t)
+	p := NewProviderWithDir(filepath.Join(base, "acp"), Config{})
+	target := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	root := filepath.Join(base, "root")
+	if err := os.Symlink(target, root); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := p.ensureSocketDir(filepath.Join(root, "leaf")); err == nil {
+		t.Fatal("ensureSocketDir accepted a fallback whose root is a symlink")
+	}
+	if _, err := os.Stat(filepath.Join(target, "leaf")); !os.IsNotExist(err) {
+		t.Fatalf("ensureSocketDir created a leaf through the symlink (stat err = %v)", err)
 	}
 }
 

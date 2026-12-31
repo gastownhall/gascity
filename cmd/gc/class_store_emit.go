@@ -807,6 +807,45 @@ func (s *emittingClassStore) TransferIfCurrent(id, fromAssignee, toAssignee stri
 	return moved, err
 }
 
+// UpdateIfAssignment forwards the status/assignee-guarded update to the
+// backing capability and emits only when it landed: a guard miss wrote
+// nothing. Discovery (beads.AssignmentGuardedUpdaterFor) stops at this
+// wrapper, because it declares a mode source rather than a resolve target, so
+// without the method a release or reassign over the in-process native engine
+// finds no guarded update and refuses. A backing without the capability
+// answers beads.ErrConditionalWriteUnsupported, which callers treat as "take
+// the next fence"; AssignmentGuardedUpdaterHandle keeps discovery from
+// finding it there at all.
+//
+// A landed update proves the bead had expectedStatus beforehand, so that is
+// the pre-write status the close edge is judged against; no extra read.
+func (s *emittingClassStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	updater, ok := beads.AssignmentGuardedUpdaterFor(s.Store)
+	if !ok {
+		return false, beads.ErrConditionalWriteUnsupported
+	}
+	updated, err := updater.UpdateIfAssignment(id, expectedStatus, expectedAssignee, opts)
+	if err != nil || !updated {
+		return false, err
+	}
+	s.emitAfterUpdate(id, opts, beadStatusIsClosed(expectedStatus))
+	return true, nil
+}
+
+// AssignmentGuardedUpdaterHandle keeps beads.AssignmentGuardedUpdaterFor
+// honest over this wrapper, as AtomicConditionalCloserHandle does for the
+// atomic close: TestEmittingClassStoreKeepsEveryEngineCapability makes the
+// wrapper carry UpdateIfAssignment for every engine, so a bare type assertion
+// would find it over a backing (a SQLite binding, a mem store) that has none.
+// It answers yes only when the backing has the capability, and hands back
+// this wrapper, so the write it discovers still emits.
+func (s *emittingClassStore) AssignmentGuardedUpdaterHandle() (beads.AssignmentGuardedUpdater, bool) {
+	if _, ok := beads.AssignmentGuardedUpdaterFor(s.Store); !ok {
+		return nil, false
+	}
+	return s, true
+}
+
 func (s *emittingClassStore) DeleteBatch(ids []string) error {
 	deleter, ok := s.Store.(beads.BatchDeleter)
 	if !ok {
@@ -825,6 +864,13 @@ func (s *emittingClassStore) DeleteBatch(ids []string) error {
 // by-id verdict read (beads.GetMany) of a CLI-held binding one Get at a time.
 // An engine without one (SQLite) reports beads.ErrExactBatchGetUnsupported, and
 // the caller reads per id, as over a wrapper without the method.
+// ListFullScan forwards a full scan its caller names as one
+// (beads.ListFullScan) to the engine, so a census through the emitter keeps
+// the engine's full-scan read deadline.
+func (s *emittingClassStore) ListFullScan(query beads.ListQuery) ([]beads.Bead, error) {
+	return beads.ListFullScan(s.Store, query)
+}
+
 func (s *emittingClassStore) GetExactBatch(ids []string) (map[string]beads.Bead, []string, error) {
 	getter, ok := s.Store.(beads.ExactBatchGetter)
 	if !ok {
