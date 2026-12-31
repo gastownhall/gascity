@@ -112,11 +112,12 @@ func TestProbeSessionReadsTheIgnoredLanesCursorReality(t *testing.T) {
 		},
 		{
 			// beads v1.4.0 (#7931): wisp_id_tombstones is created by
-			// ignored/0030, so a clone at the pinned ignored=31 that lost it is
-			// one the library believes at 29 and replays 0030-0031 against.
+			// ignored/0030, so a clone at the pinned ignored=32 (beads 1.5)
+			// that lost it is one the library believes at 29 and replays
+			// 0030-0032 against.
 			name:          "a missing wisp_id_tombstones floors the lane at 29",
 			absentTables:  map[string]bool{"wisp_id_tombstones": true},
-			ignored:       31,
+			ignored:       32,
 			wantLimited:   true,
 			wantFloor:     29,
 			wantMissing:   "wisp_id_tombstones",

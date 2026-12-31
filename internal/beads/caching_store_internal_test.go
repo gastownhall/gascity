@@ -3326,7 +3326,7 @@ func TestCachingStoreApplyEventRejectsStaleProjectedIsBlockedConflict(t *testing
 			t.Parallel()
 
 			currentBlocked := tc.currentBlocked
-			backing := NewMemStore()
+			backing := unprojectedMemStore{NewMemStore()}
 			bead, err := backing.Create(Bead{
 				Title:     "before event",
 				Status:    "open",
@@ -4510,24 +4510,26 @@ func (r *cachingStoreBdDepRunner) runDep(args ...string) ([]byte, error) {
 	if len(args) == 0 {
 		r.t.Fatal("empty bd dep command")
 	}
+	// BdStore passes its ids after "--": dep list --json -- <id>,
+	// dep add --type <t> -- <issue> <dependsOn>, dep remove -- <issue> <dependsOn>.
 	switch args[0] {
 	case "list":
-		if len(args) > 1 && args[1] == "bd-1" {
+		if len(args) == 4 && args[1] == "--json" && args[2] == "--" && args[3] == "bd-1" {
 			return r.depListOutput("bd-1"), nil
 		}
 		r.depScanCalls++
 		r.t.Fatalf("unexpected dep scan command: %v", args)
 	case "add":
-		if len(args) < 5 || args[3] != "--type" {
+		if len(args) != 6 || args[1] != "--type" || args[3] != "--" {
 			r.t.Fatalf("unexpected dep add args: %v", args)
 		}
-		r.addDep(args[1], args[2], args[4])
+		r.addDep(args[4], args[5], args[2])
 		return []byte(`[]`), nil
 	case "remove":
-		if len(args) < 3 {
+		if len(args) != 4 || args[1] != "--" {
 			r.t.Fatalf("unexpected dep remove args: %v", args)
 		}
-		r.removeDep(args[1], args[2])
+		r.removeDep(args[2], args[3])
 		return []byte(`[]`), nil
 	}
 	r.t.Fatalf("unexpected dep command: %v", args)

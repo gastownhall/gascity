@@ -61,6 +61,10 @@
                 "optional": true
               }
             }
+          },
+          {
+            "name": "GC_K8S_WORKER_POD",
+            "value": "true"
           }
         ],
         "resources": {

@@ -555,7 +555,12 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		suRemoteStageExports(p.cityName, ctrlCity),
 	)
 
-	// Build environment, remapping K8s-specific vars.
+	// Build environment, remapping K8s-specific vars. forwardedEnv keeps the
+	// controller's host context, including its http credential pointers, out
+	// of the pod and drops any raw BEADS_HTTP_TOKEN.
+	if carriesRawHTTPToken(cfg.Env, cfg.OperatorEnv) {
+		p.warnDroppedHTTPToken(agentName)
+	}
 	env, err := buildPodEnvWithSecretEnv(forwardedEnv(cfg.Env, cfg.OperatorEnv), podWorkDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
 	if err != nil {
 		return nil, err
@@ -797,17 +802,18 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
 	// projectedPodDoltEnv rewrites to the in-cluster service.
 	skip := map[string]bool{
-		"GC_BEADS":                 true,
-		"GC_RIG_PROJECTION_MARKER": true,
-		"GC_SESSION":               true,
-		"GC_EVENTS":                true,
-		"GC_K8S_DOLT_HOST":         true,
-		"GC_K8S_DOLT_PORT":         true,
-		"GC_DOLT_HOST":             true,
-		"GC_DOLT_PORT":             true,
-		"GC_DOLT_MANAGED_LOCAL":    true,
-		"BEADS_DOLT_SERVER_HOST":   true,
-		"BEADS_DOLT_SERVER_PORT":   true,
+		"GC_BEADS":                   true,
+		"GC_RIG_PROJECTION_MARKER":   true,
+		config.K8sWorkerPodMarkerEnv: true,
+		"GC_SESSION":                 true,
+		"GC_EVENTS":                  true,
+		"GC_K8S_DOLT_HOST":           true,
+		"GC_K8S_DOLT_PORT":           true,
+		"GC_DOLT_HOST":               true,
+		"GC_DOLT_PORT":               true,
+		"GC_DOLT_MANAGED_LOCAL":      true,
+		"BEADS_DOLT_SERVER_HOST":     true,
+		"BEADS_DOLT_SERVER_PORT":     true,
 		// cfgEnv carries the controller's own CLAUDE_CONFIG_DIR through
 		// ProviderProcessPassthroughEnv. That is a host path, so it must never
 		// reach the pod; the pod default is declared below.
@@ -883,6 +889,10 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 			},
 		})
 	}
+
+	// This marker is generated only by the controller-owned Kubernetes
+	// provider. It distinguishes agent Pods from local managed sessions.
+	env = append(env, corev1.EnvVar{Name: config.K8sWorkerPodMarkerEnv, Value: "true"})
 
 	return env, nil
 }

@@ -70,6 +70,7 @@ type ProfileBackend interface {
 	ListingAttestation
 	LivenessObserver
 	LivenessObserverWithError
+	MidSessionDialogDismisser
 	ProcessTableScanner
 	ProgramCaptureHealer
 	ProgramStatusHoldProvider
@@ -124,6 +125,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 			ListingAttestation:            b,
 			LivenessObserver:              b,
 			LivenessObserverWithError:     b,
+			MidSessionDialogDismisser:     b,
 			ProcessTableScanner:           b,
 			ProgramCaptureHealer:          b,
 			ProgramStatusHoldProvider:     b,
@@ -146,7 +148,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileSubprocess:
 		return subprocessProfile{core, b, b, b, b, freshTrait{}, sidecarTrait{}, timed, localTranscriptTrait{}}
 	case ProfileHerdr:
-		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
+		return herdrProfile{core, b, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
 		return k8sProfile{core, b, b, b, timed, sharedListingTrait{}}
 	case ProfileExec, ProfileExecV2:
@@ -268,6 +270,7 @@ type (
 		ListingAttestation
 		LivenessObserver
 		LivenessObserverWithError
+		MidSessionDialogDismisser
 		ProcessTableScanner
 		ProgramCaptureHealer
 		ProgramStatusHoldProvider
@@ -320,6 +323,7 @@ type (
 		IdleWaitProvider
 		ImmediateNudgeProvider
 		LivenessObserver
+		LivenessObserverWithError
 		ServerLifecycleProvider
 		SessionEventProvider
 		localTranscriptTrait

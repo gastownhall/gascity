@@ -8,10 +8,11 @@ import (
 	beadslib "github.com/steveyegge/beads"
 )
 
-// NativeDoltStore hands readiness to the cache — listIncludesCompleteDependencies
-// reports true, which latches depsComplete — so it must also supply the column
-// that makes the cache's answer equal its own. Losing this method silently
-// reverts readiness to the weaker dependency-derived predicate, so pin it.
+// A NativeDoltStore over the library's own engines hands readiness to the cache
+// — listIncludesCompleteDependencies reports true, which latches depsComplete —
+// so it must also supply the column that makes the cache's answer equal its
+// own. Losing this method silently reverts readiness to the weaker
+// dependency-derived predicate, so pin it.
 var _ readyProjectionEnrichmentStore = (*NativeDoltStore)(nil)
 
 // enrichReadyProjectionForCache fills bd's denormalized is_blocked column onto
@@ -19,8 +20,10 @@ var _ readyProjectionEnrichmentStore = (*NativeDoltStore)(nil)
 // the store's own Ready() uses.
 //
 // It is not an optimization; it is what makes the cache's answer EQUAL the
-// backing's. NativeDoltStore.listIncludesCompleteDependencies reports true, so
-// a CachingStore over it latches depsComplete and serves readiness itself. With
+// backing's. NativeDoltStore.listIncludesCompleteDependencies reports true over
+// the library's own engines, so a CachingStore over such a store latches
+// depsComplete and serves readiness itself. (Over a served backend it reports
+// false, and the cache's readiness reads take the store instead.) With
 // the column absent every Bead.IsBlocked is nil — beadFromNativeIssue cannot
 // set it, because beadslib's types.Issue carries no is_blocked field — and
 // cachedBeadReady then derives readiness from the bead's OWN direct

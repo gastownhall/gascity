@@ -567,8 +567,18 @@ func (c *CachingStore) ListOpen(status ...string) ([]Bead, error) {
 	return c.List(query)
 }
 
-// Get returns a single bead by ID from the cache or backing store.
+// Get returns a single bead by ID from the cache or backing store. The row
+// does not vouch for its edges (Bead.DependenciesComplete) even when a backing
+// read answered it: a cache read answers as the cache, which keeps the row's
+// edges beside it, and two reads of one bead must not differ by which path
+// answered them.
 func (c *CachingStore) Get(id string) (Bead, error) {
+	b, err := c.get(id)
+	b.DependenciesComplete = false
+	return b, err
+}
+
+func (c *CachingStore) get(id string) (Bead, error) {
 	// Deferred so it runs after every unlock below: a dirty-row refresh can be
 	// the first reader to see a close or a claim made by another process.
 	defer c.announceReadInstalls()
@@ -1141,7 +1151,7 @@ func (c *CachingStore) CachedReady() ([]Bead, bool) {
 	if c.state != cacheLive && c.state != cachePartial {
 		return nil, false
 	}
-	if c.primePartialErr != nil || len(c.dirty) > 0 || c.readyReadsMustGoLive() {
+	if c.primePartialErr != nil || len(c.dirty) > 0 || c.readyReadsMustGoLive() || c.cachedEdgesAreGuessesLocked() {
 		return nil, false
 	}
 

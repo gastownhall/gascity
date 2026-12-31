@@ -24,7 +24,9 @@ Session startup should include the claim protocol for assigned work. When you
 finish your current task or have no active work mid-session, run
 `gc hook --claim` to find and claim one routed work item in a single step. If
 you instead claim a bead `gc hook` returned with `gc bd update <id> --claim`, a
-failed claim means another agent holds that bead: do not work it.
+failed claim means another agent holds that bead: do not work it. When gc says
+the claim "may still have landed", run the same claim once more; if it
+succeeds, the bead is yours, and if it fails again, it is a failed claim.
 
 `gc hook --inject` is legacy compatibility for older Stop/session-end hook
 files. It exits successfully without checking or claiming work, and fresh

@@ -19,6 +19,7 @@ go_library(
     deps = [
         "//internal/beadmeta",
         "//internal/beads",
+        "//internal/config",
         "//internal/events",
         "//internal/runtime",
         "@com_github_google_uuid//:uuid",

@@ -1,5 +1,10 @@
 //go:build linux || darwin
 
+// This command builds on Linux and Darwin only, the same platforms
+// .goreleaser.yml ships it for; the relay subcommand's process and pty
+// implementation (internal/runtime/programstatus/relay) carries the same
+// constraint, though that package's bridge is portable.
+
 // Command gc-osc7501 is gc's OSC 7501 (Program Status Protocol) companion. It
 // ships next to gc and is pure Go, so one is small enough to run per agent
 // pane.

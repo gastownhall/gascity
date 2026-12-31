@@ -717,7 +717,9 @@ const (
 //     with no dial ever spent on it;
 //  4. read the record's data-port protocol: a live proxy whose data port
 //     accepts only bd's BDPROXY1 handshake (beads v1.4.0) is refused here
-//     too, because the probe and the library open both speak plain MySQL;
+//     too, because the probe and the library open both speak plain MySQL
+//     (the library's proxied arm speaks the handshake, but its open would
+//     replay the ignored lane with no step 7 before it);
 //  5. resolve the idle policy, because a finite-idle proxy cannot host a
 //     long-lived handle whatever its health;
 //  6. probe, once, for a live endpoint;
@@ -847,17 +849,19 @@ func admitOnce(ctx context.Context, in AdmissionInput, root, beadsDir string) (P
 	if ep.Record.RequiresDataAuth() {
 		// A live proxy of bd's that serves its data port to bd alone (beads
 		// v1.4.0, beads#7885): every connection must open with a BDPROXY1
-		// hello keyed by proxy.secret, which gc never reads and has no client
-		// for. The probe below speaks plain MySQL, so on this port it could
-		// only sit out its whole session budget waiting for a greeting the
-		// proxy withholds and come back indeterminate (budget_exhausted): a
-		// one-shot open paid that budget before taking the bd front door
-		// anyway, and a long-lived one paid it once per outer pass. The
-		// record answers the question before any dial does, so the lane
-		// declines here — no probe session, no bd verb — and terminally,
-		// because no retry can teach this binary the handshake. The bd front
-		// door is the designed store for a proxied scope, so the scope loses
-		// nothing it has with the flag off.
+		// hello keyed by proxy.secret, which gc never reads. The probe below
+		// speaks plain MySQL, so on this port it could only sit out its whole
+		// session budget waiting for a greeting the proxy withholds and come
+		// back indeterminate (budget_exhausted): a one-shot open paid that
+		// budget before taking the bd front door anyway, and a long-lived one
+		// paid it once per outer pass. The linked library's proxied arm does
+		// speak the handshake, but taking it would skip step 7: that open
+		// replays bd's ignored schema lane unchecked, and with no probe there
+		// are no cursors to gate it on first. The record answers the question
+		// before any dial does, so the lane declines here — no probe session,
+		// no bd verb — and terminally, because no retry changes either fact.
+		// The bd front door is the designed store for a proxied scope, so the
+		// scope loses nothing it has with the flag off.
 		return Pin{}, false, NewProxiedVerdictError(ProxiedVerdictDataAuthRequired,
 			fmt.Sprintf("the proxy record carries control_proto=%d: bd's proxy on data port %d accepts only bd's "+
 				"BDPROXY1 handshake, which this build cannot perform, so reads take the bd front door",

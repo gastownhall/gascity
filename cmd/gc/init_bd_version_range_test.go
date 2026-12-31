@@ -11,12 +11,12 @@ import (
 )
 
 // PHASE3 P3-05b: gc init and gc start judge the city's bd against the one
-// supported range (bd_version_range.go), >= 1.4.0 and < 1.5.0, through
+// supported range (bd_version_range.go), >= 1.4.0 and < 1.6.0, through
 // checkHardDependencies, and only for a city that uses bd.
 
 const (
 	bdRangeBelowHint = "back up each store with the bd you have now first; after the upgrade gc start and gc doctor list each store that needs `bd migrate schema` (one-way)"
-	bdRangeAboveHint = "or a Gas City release that supports bd 1.5"
+	bdRangeAboveHint = "or a Gas City release that supports bd 1.6"
 )
 
 // stubBdRangeDependencies makes every hard dependency present and in range
@@ -86,13 +86,16 @@ func TestCheckHardDependenciesJudgesBdAgainstTheSupportedRange(t *testing.T) {
 		wantHint    string
 		wantWarning string
 	}{
-		{line: "bd version 1.3.4", wantName: "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)", wantHint: "install a bd 1.4.x release; " + bdRangeBelowHint},
+		{line: "bd version 1.3.4", wantName: "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)", wantHint: "install a bd 1.4.x or 1.5.x release; " + bdRangeBelowHint},
 		{line: "bd version 1.4.0-rc.4 (Build: release/1.4.0@7c0e969e2)"},
 		{line: "bd version 1.4.0"},
 		{line: "bd version 1.4.9"},
-		{line: "bd version 1.5.0-rc.1", wantName: "bd (found v1.5.0-rc.1; this gc supports bd >= 1.4.0 and < 1.5.0)", wantHint: "install a bd 1.4.x release, " + bdRangeAboveHint},
-		{line: "bd version 1.5.0", wantName: "bd (found v1.5.0; this gc supports bd >= 1.4.0 and < 1.5.0)", wantHint: "install a bd 1.4.x release, " + bdRangeAboveHint},
-		{line: "bd version dev", wantWarning: `bd version "bd version dev" is not a release version; skipping the bd version range check (this gc supports bd >= 1.4.0 and < 1.5.0)`},
+		{line: "bd version 1.5.0-rc.1"},
+		{line: "bd version 1.5.0"},
+		{line: "bd version 1.5.9"},
+		{line: "bd version 1.6.0-rc.1", wantName: "bd (found v1.6.0-rc.1; this gc supports bd >= 1.4.0 and < 1.6.0)", wantHint: "install a bd 1.4.x or 1.5.x release, " + bdRangeAboveHint},
+		{line: "bd version 1.6.0", wantName: "bd (found v1.6.0; this gc supports bd >= 1.4.0 and < 1.6.0)", wantHint: "install a bd 1.4.x or 1.5.x release, " + bdRangeAboveHint},
+		{line: "bd version dev", wantWarning: `bd version "bd version dev" is not a release version; skipping the bd version range check (this gc supports bd >= 1.4.0 and < 1.6.0)`},
 		{line: "bd version 2026.11.7.1", wantWarning: "is not a release version"},
 		{line: "", wantWarning: `bd version "" is not a release version`},
 	} {
@@ -132,7 +135,7 @@ func TestCheckHardDependenciesBdVersionGuardExactWarn(t *testing.T) {
 		wantRefused bool
 		wantWarning string
 	}{
-		{guard: "warn", wantWarning: "bd v1.3.4 is not supported (this gc supports bd >= 1.4.0 and < 1.5.0); continuing because GC_BD_VERSION_GUARD=warn"},
+		{guard: "warn", wantWarning: "bd v1.3.4 is not supported (this gc supports bd >= 1.4.0 and < 1.6.0); continuing because GC_BD_VERSION_GUARD=warn"},
 		{guard: "WARN", wantRefused: true, wantWarning: `GC_BD_VERSION_GUARD="WARN" is not recognized and is ignored`},
 		{guard: " warn", wantRefused: true, wantWarning: `GC_BD_VERSION_GUARD=" warn" is not recognized and is ignored`},
 		{guard: "off", wantRefused: true, wantWarning: `GC_BD_VERSION_GUARD="off" is not recognized and is ignored`},
@@ -212,8 +215,9 @@ func TestCheckHardDependenciesJudgesThePinnedBdOnce(t *testing.T) {
 		wantHint string // "" = accepted
 	}{
 		{version: "1.3.4", wantHint: bdRangeBelowHint},
-		{version: "1.5.0", wantHint: bdRangeAboveHint},
+		{version: "1.6.0", wantHint: bdRangeAboveHint},
 		{version: "1.4.0"},
+		{version: "1.5.0"},
 	} {
 		t.Run(tt.version, func(t *testing.T) {
 			stubBdRangeDependencies(t, "bd version 1.4.0")
@@ -227,11 +231,11 @@ func TestCheckHardDependenciesJudgesThePinnedBdOnce(t *testing.T) {
 					}
 					continue
 				}
-				wantName := "bd (found v" + tt.version + "; this gc supports bd >= 1.4.0 and < 1.5.0)"
+				wantName := "bd (found v" + tt.version + "; this gc supports bd >= 1.4.0 and < 1.6.0)"
 				if len(found) != 1 || found[0].name != wantName {
 					t.Fatalf("bd findings = %#v, want %q", found, wantName)
 				}
-				for _, want := range []string{"this city runs its pinned bd " + bin, "pin a bd 1.4.x release instead", tt.wantHint} {
+				for _, want := range []string{"this city runs its pinned bd " + bin, "pin a bd 1.4.x or 1.5.x release instead", tt.wantHint} {
 					if !strings.Contains(found[0].installHint, want) {
 						t.Fatalf("hint = %q, want it to contain %q", found[0].installHint, want)
 					}
@@ -249,7 +253,7 @@ func TestCheckHardDependenciesJudgesThePinnedBdOnce(t *testing.T) {
 func TestFinalizeInitRefusesAnOutOfRangePinnedBd(t *testing.T) {
 	for _, tt := range []struct{ version, hint string }{
 		{version: "1.3.4", hint: bdRangeBelowHint},
-		{version: "1.5.0", hint: bdRangeAboveHint},
+		{version: "1.6.0", hint: bdRangeAboveHint},
 	} {
 		t.Run(tt.version, func(t *testing.T) {
 			configureIsolatedRuntimeEnv(t)
@@ -263,7 +267,7 @@ func TestFinalizeInitRefusesAnOutOfRangePinnedBd(t *testing.T) {
 			}
 			for _, want := range []string{
 				"gc init: missing required dependencies:",
-				"bd (found v" + tt.version + "; this gc supports bd >= 1.4.0 and < 1.5.0)",
+				"bd (found v" + tt.version + "; this gc supports bd >= 1.4.0 and < 1.6.0)",
 				tt.hint,
 			} {
 				if !strings.Contains(stderr.String(), want) {
@@ -279,7 +283,7 @@ func TestFinalizeInitRefusesAnOutOfRangePinnedBd(t *testing.T) {
 func TestDoStartRefusesAnOutOfRangePinnedBd(t *testing.T) {
 	for _, tt := range []struct{ version, hint string }{
 		{version: "1.3.4", hint: bdRangeBelowHint},
-		{version: "1.5.0", hint: bdRangeAboveHint},
+		{version: "1.6.0", hint: bdRangeAboveHint},
 	} {
 		t.Run(tt.version, func(t *testing.T) {
 			clearInheritedBeadsEnv(t)
@@ -301,7 +305,7 @@ func TestDoStartRefusesAnOutOfRangePinnedBd(t *testing.T) {
 			}
 			for _, want := range []string{
 				"gc start: missing required dependencies:",
-				"bd (found v" + tt.version + "; this gc supports bd >= 1.4.0 and < 1.5.0)",
+				"bd (found v" + tt.version + "; this gc supports bd >= 1.4.0 and < 1.6.0)",
 				tt.hint,
 			} {
 				if !strings.Contains(stderr.String(), want) {

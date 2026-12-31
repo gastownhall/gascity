@@ -342,9 +342,8 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 			// a database it is bootstrapping). Leave that rig unserved, as
 			// the runtime leaves any rig whose store will not open, rather
 			// than take the whole city down for it.
-			var unserved *bdSchemaUnservedError
-			if errors.As(err, &unserved) {
-				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved until its database is migrated\n", cfg.Rigs[i].Name, err) //nolint:errcheck // best-effort stderr
+			if until, ok := bdSchemaUnservedUntil(err); ok {
+				fmt.Fprintf(stderr, "init rig %q beads: %v; leaving the rig unserved %s\n", cfg.Rigs[i].Name, err, until) //nolint:errcheck // best-effort stderr
 				continue
 			}
 			return fmt.Errorf("init rig %q beads: %w", cfg.Rigs[i].Name, err)
@@ -767,6 +766,57 @@ func providerOwnedScopeCustomTypesEnv(cityPath, dir string) (map[string]string, 
 	return env, nil
 }
 
+// libraryExtensionScopeCustomTypesEnv builds registerScopeCustomTypes' env for
+// a scope the linked beads library opens in process as an extension backend
+// (scopeSelectsLibraryExtensionBackend: a `bd connect`ed folder once the http
+// backend is registered). It is the provider projection every other bd call in
+// this file uses, then the scope's OWN opaque binding over it: an http rig can
+// sit under a Dolt city, and the city's Dolt projection does not describe a
+// store bd reaches over http. bd then reads the scope's metadata.json, its
+// sidecar and its credentials itself, with no backend env forced on it.
+func libraryExtensionScopeCustomTypesEnv(cityPath, dir string) (map[string]string, error) {
+	env, err := providerOwnedScopeCustomTypesEnv(cityPath, dir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := applyCompleteNonDoltStorageBindingEnv(env, cityPath, dir); err != nil {
+		return nil, err
+	}
+	env["BEADS_DIR"] = filepath.Join(dir, ".beads")
+	return env, nil
+}
+
+// scopeSelectsLibraryExtensionBackend reports whether scopeRoot's own
+// .beads/metadata.json names a backend the linked beads library registered as
+// a self-sufficient extension (contract.IsLibraryExtensionBackend: "http" once
+// registerHTTPBackend ran) and carries no storage-binding fields. That is the
+// folder `bd connect` leaves, and the same test the store factory applies
+// before it opens the scope in process (internal/beads libraryExtensionBackend).
+// It answers from the scope's own file only: such a workspace is never
+// inherited, because bd resolves the remote target from the sidecar beside
+// that file.
+func scopeSelectsLibraryExtensionBackend(scopeRoot string) bool {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return false
+	}
+	data, err := fsys.OSFS{}.ReadFile(scopeMetadataJSONPath(scopeRoot))
+	if err != nil {
+		return false
+	}
+	var meta struct {
+		Backend         string          `json:"backend"`
+		StorageEndpoint json.RawMessage `json:"storage_endpoint"`
+		StorageDatabase json.RawMessage `json:"storage_database"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	if len(meta.StorageEndpoint) != 0 || len(meta.StorageDatabase) != 0 {
+		return false
+	}
+	return contract.IsLibraryExtensionBackend(strings.TrimSpace(meta.Backend))
+}
+
 // embeddedScopeCustomTypesEnv builds registerScopeCustomTypes' env for a scope
 // whose metadata.json records embedded Dolt: doctor's custom-types store
 // projection, the one `gc doctor --fix` registers under, which aims bd at the
@@ -1055,6 +1105,16 @@ func initAndHookDirResolvingDatabase(cityPath, dir, prefix string, bootStore *ci
 	if skipsManagedDolt, err := scopeSkipsManagedDoltForInit(cityPath, dir); err != nil {
 		return err
 	} else if skipsManagedDolt {
+		if scopeSelectsLibraryExtensionBackend(dir) {
+			// A hosted project (Beads Cloud, any `bd serve` reached through
+			// `bd connect`) validates issue types server-side and starts with
+			// none of gc's: register them through bd under the scope's own
+			// binding, as provider-owned scopes do, or convoy and molecule
+			// creation answer 400 until `gc doctor --fix` (#10096). bd init
+			// never runs here; it would disconnect the folder. Best-effort; the
+			// failure names `gc doctor --fix`.
+			registerScopeCustomTypes(cityPath, dir, libraryExtensionScopeCustomTypesEnv)
+		}
 		if err := installBeadHooks(dir, cityPath); err != nil {
 			return fmt.Errorf("install hooks at %s: %w", dir, err)
 		}
@@ -1485,7 +1545,16 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 		"BEADS_DIR":               filepath.Join(scopeRoot, ".beads"),
 		"GC_BEADS_PROVIDER_OWNED": "1",
 	})
-	return runProviderOwnedOpStrict(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op)
+	// bd's own schema message stays as bd wrote it: a refusal gets the
+	// scope's remediation appended, and a warning on a run that succeeded
+	// (bd's read-only `bd ping` reads through a pending migration) is kept
+	// for the notices gc start, the boot lifecycle and gc reload print.
+	stderr, err := runProviderOwnedOpStrictOutput(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op)
+	if err != nil {
+		return withBdSchemaRefusalRemediation(cityPath, scopeRoot, err)
+	}
+	noteBdSchemaOutput(cityPath, scopeRoot, liveBdSchemaDeps.binary(cityPath, scopeRoot), op, stderr)
+	return nil
 }
 
 func runProviderOwnedScopesLifecycleOp(cityPath, op string) error {
@@ -1678,9 +1747,11 @@ func runProviderOwnedScopeInit(cityPath, dir, prefix, script string) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	if err := runProviderOwnedOpStrict(context.Background(), providerOwnedOpTimeout("init", proxied), script, env, args...); err != nil {
-		return false, err
+	stderr, err := runProviderOwnedOpStrictOutput(context.Background(), providerOwnedOpTimeout("init", proxied), script, env, args...)
+	if err != nil {
+		return false, withBdSchemaRefusalRemediation(cityPath, dir, err)
 	}
+	noteBdSchemaOutput(cityPath, dir, liveBdSchemaDeps.binary(cityPath, dir), "init", stderr)
 	return true, nil
 }
 
@@ -1833,6 +1904,14 @@ func providerScriptTraceDir(environ []string) string {
 // Where the platform cannot exec the bundled gc-beads-bd script, gc's native
 // form of it runs in its place (builtinProviderOwnedOp).
 func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, script string, environ []string, args ...string) error {
+	_, err := runProviderOwnedOpStrictOutput(parent, timeout, script, environ, args...)
+	return err
+}
+
+// runProviderOwnedOpStrictOutput is runProviderOwnedOpStrict that also
+// returns what the op wrote to stderr when it succeeded, for the bd schema
+// warnings a read-only bd run prints and carries on past.
+func runProviderOwnedOpStrictOutput(parent context.Context, timeout time.Duration, script string, environ []string, args ...string) (string, error) {
 	op := "provider operation"
 	if len(args) > 0 {
 		op = args[0]
@@ -1857,7 +1936,7 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("provider-owned beads %s: %w", op, ctxErr)
+			return "", fmt.Errorf("provider-owned beads %s: %w", op, ctxErr)
 		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
@@ -1866,11 +1945,11 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 		text := fmt.Sprintf("provider-owned beads %s: %s", op, msg)
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return &providerOpExitError{text: text, exit: exitErr}
+			return "", &providerOpExitError{text: text, exit: exitErr}
 		}
-		return errors.New(text)
+		return "", errors.New(text)
 	}
-	return nil
+	return stderr.String(), nil
 }
 
 // providerOpExitError is a provider-owned op whose script RAN and exited
@@ -2173,7 +2252,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				return err
 			}
 			if strings.TrimSpace(cityPath) == "" {
-				baseEnv = beads.WithoutBDMigrateConsentEnv(os.Environ())
+				baseEnv = providerInitBaseEnvWithoutCity()
 			}
 			env := overlayEnvEntries(baseEnv, map[string]string{
 				"BEADS_DIR": filepath.Join(dir, ".beads"),
@@ -2261,6 +2340,13 @@ func initDefaultRigBdStore(cityPath, dir, prefix, doltDatabase string) error {
 	}
 	env := map[string]string{
 		"BEADS_DIR": filepath.Join(dir, ".beads"),
+		// A gc store never adopts a Dolt remote derived from git origin, and a
+		// rig is often a clone of a project whose origin has Dolt history:
+		// bd 1.5 refuses that non-interactive init without consent. The
+		// variable, not --no-adopt, because bd 1.4.x init has no such flag
+		// and ignores the variable. Only this init gets it; bd dolt push and
+		// bd sync read it too.
+		"BD_NO_REMOTE_ADOPT": "1",
 	}
 	if err := pinBdGCEnvironment(env); err != nil {
 		return err
@@ -3361,10 +3447,14 @@ func syncConfiguredDoltPortFiles(cityPath string, cityDolt config.DoltConfig, ci
 	}
 
 	for i := range rigs {
-		rig := normalizedRigConfig(cityPath, rigs[i])
-		if strings.TrimSpace(rig.Path) == "" {
+		// An unbound rig (no path on this machine) has no scope to reconcile.
+		// Test the raw path: normalizedRigConfig maps an empty path onto the
+		// city root, which would reconcile the rig AS the city scope and
+		// overwrite the city's own prefix with the rig's.
+		if strings.TrimSpace(rigs[i].Path) == "" {
 			continue
 		}
+		rig := normalizedRigConfig(cityPath, rigs[i])
 		rigProviderOwned, err := scopeProviderOwned(cityPath, rig.Path)
 		if err != nil {
 			return fmt.Errorf("classifying rig %q provider ownership: %w", rig.Name, err)
@@ -4312,4 +4402,12 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 		return fmt.Errorf("exec beads %s: %s", args[0], msg)
 	}
 	return nil
+}
+
+// providerInitBaseEnvWithoutCity is the env a provider's bd init runs with when
+// no city path is known: gc's process env without bd's migrate consent or a bd
+// remote selector, and with bd's personal-remote opt-out pinned on, as every
+// bd child env gc builds.
+func providerInitBaseEnvWithoutCity() []string {
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(os.Environ()))
 }

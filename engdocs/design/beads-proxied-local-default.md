@@ -30,11 +30,11 @@ and only from a city that is itself provider-owned (see below).
 Every **fresh** provider-owned init needs bd ≥ 1.4.0 — the default one as much
 as a selector-driven one. Since the beads 1.4 link every init that uses bd,
 the legacy `--dolt-host` alias included, is held to one supported range,
-bd ≥ 1.4.0 and < 1.5.0 (`bdMinVersion`, `bdFreshProviderMinVersion` and
+now bd ≥ 1.4.0 and < 1.6.0 (`bdMinVersion`, `bdFreshProviderMinVersion` and
 `bdSupportedMaxExclusive`, `cmd/gc/bd_version_range.go`), judged on the bd the
 city pins. On a bd outside it, `gc init` refuses typed before touching the
 store: `missing required dependencies: bd (found v1.3.4; this gc supports bd
->= 1.4.0 and < 1.5.0)`. There is no silent fallback to the legacy path.
+>= 1.4.0 and < 1.6.0)`. There is no silent fallback to the legacy path.
 `beads.bd_compatibility` in `city.toml` is a different knob: it selects which
 bd CLI *semantics* gc relies on at runtime and does not lower or raise this
 init floor.
@@ -305,7 +305,14 @@ served natively. A proxy whose `proxy.pid` carries bd 1.4's `control_proto`
 marker serves its data port to bd's BDPROXY1 handshake alone, so the lane
 declines every open on it, short- or long-lived, from the record and before
 any dial, with the terminal verdict `data_auth_required`; reads take the bd
-front door.
+front door. The linked beads library's own proxied arm (`OpenBestAvailable` on
+a proxied-server workspace) speaks that handshake, but the lane does not take
+it. That open replays bd's dolt-ignored schema lane
+(`ignored_schema_migrations`) without consulting it, and gc's cursor gate
+cannot read across the handshake to run first. The arm also starts a missing
+proxy from the first `bd` on gc's `PATH`, not the city's pinned bd. Serving
+these proxies natively needs a cursor read that runs before the open and
+migrates nothing.
 
 Readiness is a single `bd ping`, with no outer retry loop: bd's provider open
 already waits up to 15s for the proxy endpoint and then up to 30s for the Dolt

@@ -3023,6 +3023,12 @@ func (cs *controllerState) ProvisionRigFromGit(ctx context.Context, r config.Rig
 	if gitURL == "" {
 		return config.Rig{}, fmt.Errorf("%w: git_url is required", configedit.ErrValidation)
 	}
+	// A city whose work store is a hosted project refuses every API rig
+	// create (rigCreateHostedCityRefusal). Refuse here, before the host
+	// fence, the manifest and the clone, so nothing is fetched or created.
+	if err := rigCreateHostedCityRefusal(cs.cityPath); err != nil {
+		return config.Rig{}, err
+	}
 	rawPath := strings.TrimSpace(r.Path)
 	if rawPath == "" {
 		// Server-derived clone destination for git_url adds: rigs/<name> under
@@ -3551,7 +3557,19 @@ func (cs *controllerState) rigProvisionDeps(editCfg *config.City, r config.Rig, 
 		},
 		StoreContract: cityUsesBdStoreContract,
 		DoltSkip:      gcDoltSkip,
-		OnStep:        depOnStep,
+		// The API form of gc rig add's hosted-city refusal: a rig created
+		// here on a city whose work store is a hosted project would have no
+		// store, and the API cannot adopt a connected one.
+		CheckRigStore: func(string, bool) error {
+			return rigCreateHostedCityRefusal(cs.cityPath)
+		},
+		// The same shared bead store refusal as gc rig add: the rig this
+		// creates is worked as soon as the provision commits. The override
+		// is read from this process's environment, the supervisor's.
+		CheckSharedStore: func(rigName, rigPath string) ([]string, error) {
+			return checkSharedRigStore(cs.cityPath, cs.cityName, editCfg, rigName, rigPath, sharedStoreRigCreate, log.Writer(), "api: rig create")
+		},
+		OnStep: depOnStep,
 		PostProvision: func(pc rig.ProvisionContext) error {
 			cs.rigPostProvisionLocal(r.Name, pc)
 			return nil

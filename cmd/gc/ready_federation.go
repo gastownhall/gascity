@@ -44,6 +44,11 @@ package main
 //     (graphPlaneUnavailable), carrying any rig errors recorded before it.
 //   - A rig declared in city.toml with no .gc/site.toml binding has an empty
 //     rig.Path and is SKIPPED, with no store and no message.
+//   - A bound rig whose directory provably holds no store
+//     (rigScopeProvablyStoreless) is left out of this command's frame and of
+//     the controller's GET /work/ready, which share readyServingRigs. The
+//     beads API's GET /v0/beads/ready still reads it and names it in
+//     partial_errors, a Partial 200 that blocks nothing.
 //
 // A CLI work query has no `partial_errors` field: its whole output is the array,
 // and a short array is indistinguishable from "no work". So where the API can be
@@ -55,9 +60,12 @@ package main
 // valid-looking short array. That is the exact fail-open this command exists to
 // close, re-created one layer up.
 //
-// The UNBOUND rig is left skipped, matching the API. It is not a leg the city
-// failed to reach — it is a rig with no store at all, so no claimable row is
-// hiding behind it, and the acceptance criterion for this whole slice is CLI ==
+// The UNBOUND rig is left skipped, matching the API, and so is a bound rig whose
+// directory provably holds no store (rigScopeProvablyStoreless). For that one,
+// the controller's GET /work/ready matches (it shares this frame), while the
+// beads API's GET /v0/beads/ready still reads it and names it in
+// partial_errors. Neither rig is a leg the city failed to reach — it is a rig
+// with no store at all, so no claimable row is hiding behind it, and the acceptance criterion for this whole slice is CLI ==
 // API. Promoting it to an error is a defensible product decision, but it is a
 // behavior change that has to land on BOTH surfaces at once.
 //
@@ -319,7 +327,13 @@ var readyRigLegStoreFault func(rig string, store beads.Store) beads.Store
 // effective suspension state, the runtime `gc rig suspend` / `gc rig resume`
 // override layered on suspended_on_start — so the reader a seat claims through
 // and the census that minted the seat agree about which rigs exist
-// (TestReadyServingFrameIsTheCensusFrame). Over an unreadable one they part:
+// (TestReadyServingFrameIsTheCensusFrame). One rig is in the census's frame and
+// not in this one: a rig whose directory provably holds no store
+// (rigScopeProvablyStoreless). The census still reads its leg, and its create
+// gates excuse the failure (storelessRigCensusGaps); this frame leaves it out,
+// because reading it fails every query and it holds no row either side could
+// count or claim (TestReadyServingFrameLeavesOutOnlyAStorelessRig). Over an
+// unreadable suspension state they part:
 // the census's loader (buildSuspendedRigPathsForCity) drops the error and
 // falls back to the authored defaults, where this fails the query (below).
 //
@@ -359,6 +373,13 @@ func readyServingRigs(cfg *config.City, cityPath string) ([]config.Rig, error) {
 	serving := make([]config.Rig, 0, len(cfg.Rigs))
 	for _, rig := range cfg.Rigs {
 		if suspended[filepath.Clean(rig.Path)] {
+			continue
+		}
+		// A rig whose directory provably holds no store (rigScopeProvablyStoreless)
+		// is left out like the unbound rig above: no claimable row can hide
+		// behind it, and reading it fails every query, so one such rig would
+		// leave every seat in the city with nothing it could claim.
+		if rigScopeProvablyStoreless(cityPath, cfg, rig.Name) {
 			continue
 		}
 		serving = append(serving, rig)

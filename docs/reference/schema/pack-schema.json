@@ -50,7 +50,7 @@
         },
         "nudge": {
           "type": "string",
-          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. Claim\nrecovery never re-sends it: when a pool session's work stays unclaimed\nor unstarted past the 90-second recovery grace period, the controller\nsends its own built-in \"gc hook --claim\" instruction instead, whatever\nNudge says. The legacy continuation-claim and unstarted-claim backstops\nstill nudge only agents whose Nudge is non-empty; an empty or\nwhitespace-only Nudge leaves those two silent."
+          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. Claim\nrecovery never re-sends it: when a pool session's work stays unclaimed\nor unstarted past the 90-second recovery grace period, the controller\nsends its own built-in \"gc hook --claim\" instruction instead, whatever\nNudge says. The legacy continuation-claim backstop still nudges only\nagents whose Nudge is non-empty, and so does the legacy unstarted-claim\nbackstop for a one_shot agent; an empty or whitespace-only Nudge leaves\nthose silent."
         },
         "session": {
           "type": "string",
@@ -225,14 +225,14 @@
         },
         "hooks_installed": {
           "type": "boolean",
-          "description": "HooksInstalled overrides automatic hook detection. Set to true when hooks\nare manually installed (e.g., merged into the project's own hook config)\nand auto-installation via install_agent_hooks is not desired. When true,\nthe agent is treated as hook-enabled for startup behavior: no prime\ninstruction in beacon and no delayed nudge. Interacts with\ninstall_agent_hooks — set this instead when hooks are pre-installed."
+          "description": "HooksInstalled overrides automatic hook detection. Set to true when hooks\nare manually installed (e.g., merged into the project's own hook config)\nand auto-installation via install_agent_hooks is not desired. When true,\nthe agent is treated as hook-enabled for startup behavior: no prime\ninstruction in the beacon, and on providers whose hook supplies the role\nprompt to every generation, a resume delivers at most the beacon and\nconfigured nudge. Interacts with install_agent_hooks — set this instead\nwhen hooks are pre-installed. Agents on builtin opencode or mimocode\n(or a provider wrapped over them) are hook-enabled by default because\ngc stages their overlay plugin for every launch; set this to false for\nsuch a provider whose overridden command does not load the staged\nplugin directory, otherwise a session without the plugin would resume\nunprimed."
         },
         "session_setup": {
           "items": {
             "type": "string"
           },
           "type": "array",
-          "description": "SessionSetup is a list of shell commands run after session creation.\nEach command is a template string supporting placeholders:\n{{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},\n{{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}}.\n{{.DefaultBranch}} is the rig's configured default_branch (empty for\ncity-scoped agents and rigs that record none); it is never probed from\ngit, so scripts should keep their own origin/HEAD fallback.\nCommands run in gc's process (not inside the agent session) via sh -c.\nOn failure, the last 4 KiB of the command's stdout/stderr is included\nin the error and may appear in controller and reconciler logs; avoid\nset -x or echoing secrets in setup commands."
+          "description": "SessionSetup is a list of shell commands run after session creation.\nEach command is a template string supporting placeholders:\n{{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},\n{{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}},\n{{.GCBin}}.\n{{.DefaultBranch}} is the rig's configured default_branch (empty for\ncity-scoped agents and rigs that record none); it is never probed from\ngit, so scripts should keep their own origin/HEAD fallback.\n{{.GCBin}} starts a command that runs the gc binary GC_BIN names, in the\nplatform's shell language; the words after it are gc's arguments.\nCommands run in gc's process (not inside the agent session) via sh -c.\nOn failure, the last 4 KiB of the command's stdout/stderr is included\nin the error and may appear in controller and reconciler logs; avoid\nset -x or echoing secrets in setup commands."
         },
         "session_setup_script": {
           "type": "string",
@@ -1171,7 +1171,7 @@
         },
         "hold_mid_turn": {
           "type": "boolean",
-          "description": "HoldMidTurn declares that the program aborts its running turn when\ninput is typed into it mid-turn. It governs the conversation lane's\nkeystroke boundary and the bypass of the quiescence gate that a\ndelivery starved on a never-quiet session takes. Under the [session]\nprogram_status switch on, the lane's quiescence boundary stays closed,\nand a delivery at it is held right before it is typed, while a fresh\nread of the program's own record shows a live working record; the lane\ntakes the starved bypass only on such a read that decides and shows no\nlive working record. Under off and shadow the lane never takes the\nstarved bypass. Legacy delivery defers the bypass under on while such a\nread shows a live working record, and otherwise takes it as without\nthe declaration. Every other delivery is unchanged. It reaches a pane\nwhen its capture is armed (create, respawn, heal), and heal keeps it\ncurrent. Unset inherits."
+          "description": "HoldMidTurn declares that the program aborts its running turn when\ninput is typed into it mid-turn. It governs the conversation lane's\nkeystroke boundary and the bypass of the quiescence gate that a\ndelivery starved on a never-quiet session takes. Under the [session]\nprogram_status switch on, the lane's quiescence boundary stays closed,\nand a delivery at it is held right before it is typed, while a fresh\nread of the program's own record shows a live working record; the lane\ntakes the starved bypass only on such a read that decides and shows no\nlive working record. Under off and shadow the lane never takes the\nstarved bypass. Legacy delivery takes the starved bypass under on only\non such a read that decides and shows no live working record, and\nunder off and shadow never takes it either. Every other delivery is\nunchanged. It reaches a pane when its capture is armed (create,\nrespawn, heal), and heal keeps it current. Unset inherits."
         },
         "decide_startup": {
           "type": "boolean",

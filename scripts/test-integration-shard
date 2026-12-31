@@ -130,10 +130,12 @@ rest_smoke_tests=(
 # integration tag. Keep this manifest exact; scripts tests compare it with the
 # canonical linux/amd64 shard's tagged source declarations.
 cmd_gc_integration_tests=(
-  TestBoxAgentCommandProcessHelper
-  TestBoxAgentProcessBypassesHomeConfigAndNoticeHooks
+  TestBdStoreReadyVetoesAWaitsForOnlyLedgerAgainstRealBd
+  TestBdTrustRealPinnedBdPassesIdentity
   TestBlockedRepairOnRealBdIsHarmlessOnACleanStore
   TestBlockedRepairOnRealBdRestoresOverBlockedWork
+  TestBoxAgentCommandProcessHelper
+  TestBoxAgentProcessBypassesHomeConfigAndNoticeHooks
   TestCapstoneIntegrationRealMinter
   TestCityRestoreRoundTripsAManagedDoltSplitWithItsWisps
   TestCmdGCIntegrationNudgeStatusPreservesAvailableStore
@@ -143,6 +145,9 @@ cmd_gc_integration_tests=(
   TestGcBdCreateGraphJudgeFactsRealBd
   TestGcBdMolWispRootOnlyMintsOneWorkBead
   TestGcBdSplitJudgesMetadataAsTheStoresReadItBack
+  TestHookClaimReadsPastAWindowOfWithheldRowsAgainstRealBd
+  TestHookClaimReadsPastAWithheldAssignedHeadAgainstRealBd
+  TestHookClaimWorkOutcomeVetoAgainstRealBd
   TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd
   TestInitJudgeSplitBDMatchesGcBdVerdictOnRealBinaries
   TestInitializingARealEmbeddedRigLetsItCreateGcTypedBeads
@@ -158,6 +163,7 @@ cmd_gc_integration_tests=(
   TestPurgeStrandedBatchedEdgeReadMatchesThePerRowReadOnRealBd
   TestPurgeStrandedMessagesOnARealBdWorkStore
   TestPurgeStrandedResumesAfterTheEdgesWereRemovedOnARealBdWorkStore
+  TestRealBdAnswersALeadingHelpFlagAsGcResolvesIt
   TestRestorePurgeLeavesOutAParentThatIsGoneOrADifferentBeadOnARealBdWorkStore
   TestRestorePurgePutsAParentBackOnARealBdWorkStore
   TestRigAddIncludeResolvesScopedRegistryPackName

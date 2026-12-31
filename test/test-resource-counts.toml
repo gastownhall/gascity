@@ -67,6 +67,17 @@ resource = "net_listen"
 calls = 1
 
 [[count]]
+path = "cmd/gc/bd_help_flag_lookup_realbd_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
+path = "cmd/gc/bd_schema_gap_proxied_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
 path = "cmd/gc/beads_provider_lifecycle_initlock_unix_test.go"
 resource = "slow_process_gate"
 calls = 1
@@ -827,7 +838,7 @@ calls = 3
 [[count]]
 path = "cmd/gc/dolt_lifecycle_race_test.go"
 resource = "subprocess"
-calls = 2
+calls = 4
 
 [[count]]
 path = "cmd/gc/dolt_preflight_cleanup_test.go"
@@ -853,6 +864,11 @@ calls = 3
 path = "cmd/gc/dolt_project_id_test.go"
 resource = "subprocess"
 calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_managed_test.go"
+resource = "subprocess"
+calls = 2
 
 [[count]]
 path = "cmd/gc/dolt_runtime_test_helpers_test.go"
@@ -983,6 +999,11 @@ calls = 1
 path = "cmd/gc/gc_beads_bd_journal_recovery_test.go"
 resource = "subprocess"
 calls = 2
+
+[[count]]
+path = "cmd/gc/gc_beads_bd_refusal_test.go"
+resource = "subprocess"
+calls = 1
 
 [[count]]
 path = "cmd/gc/gc_beads_bd_server_reachable_test.go"
@@ -1502,6 +1523,11 @@ calls = 1
 [[count]]
 path = "cmd/gc/supervisor_tmux_sockets_test.go"
 resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "cmd/gc/symlink_preflight_test.go"
+resource = "listener_helper"
 calls = 1
 
 [[count]]
@@ -2199,6 +2225,18 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/beads/library_backend_delegated_auth_integration_test.go"
+resource = "fixed_sleep"
+calls = 2
+tagged = true
+
+[[count]]
+path = "internal/beads/library_backend_delegated_auth_integration_test.go"
+resource = "subprocess"
+calls = 6
+tagged = true
+
+[[count]]
 path = "internal/beads/native_dolt_store_claim_role_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -2213,6 +2251,23 @@ tagged = true
 path = "internal/beads/native_dolt_store_reconnect_test.go"
 resource = "fixed_sleep"
 calls = 4
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "fixed_sleep"
+calls = 1
+tagged = true
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
+
+[[count]]
+path = "internal/beads/native_list_remote_one_read_test.go"
+resource = "http_test_server"
+calls = 1
 
 [[count]]
 path = "internal/beads/proxied_admission_test.go"
@@ -2241,6 +2296,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/bootstrap/packs/core/scope_bd_script_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "internal/builtinpacks/filemode_windows_test.go"
 resource = "subprocess"
 calls = 1
@@ -2254,7 +2314,7 @@ calls = 13
 [[count]]
 path = "internal/config/config_test.go"
 resource = "subprocess"
-calls = 3
+calls = 2
 
 [[count]]
 path = "internal/config/pack_fetch_test.go"
@@ -2746,6 +2806,21 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/herdr/server_env_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/herdr/staleserver_test.go"
 resource = "net_listen"
 calls = 2
@@ -2952,6 +3027,11 @@ resource = "fixed_sleep"
 calls = 1
 
 [[count]]
+path = "internal/runtime/subprocess/start_ctx_unix_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/subprocess/subprocess_private_unix_test.go"
 resource = "fixed_sleep"
 calls = 2
@@ -3106,11 +3186,6 @@ path = "internal/runtime/tmux/socket_path_integration_test.go"
 resource = "subprocess"
 calls = 5
 tagged = true
-
-[[count]]
-path = "internal/runtime/tmux/startup_test.go"
-resource = "fixed_sleep"
-calls = 1
 
 [[count]]
 path = "internal/runtime/tmux/startup_test.go"
@@ -3269,7 +3344,7 @@ calls = 2
 [[count]]
 path = "internal/worker/adapters/zcode/adapter_test.go"
 resource = "fixed_sleep"
-calls = 14
+calls = 12
 
 [[count]]
 path = "internal/worker/adapters/zcode/adapter_test.go"
@@ -3419,7 +3494,7 @@ medium = 3
 [[count]]
 path = "scripts/go_test_observable_test.go"
 resource = "subprocess"
-calls = 2
+calls = 3
 
 [[count]]
 path = "scripts/gomod_replace_guard_test.go"
@@ -3575,7 +3650,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/beads_proxied_suspension_quiescence_test.go"
 resource = "fixed_sleep"
-calls = 2
+calls = 3
 tagged = true
 
 [[count]]

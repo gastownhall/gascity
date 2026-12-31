@@ -1438,6 +1438,22 @@ func TestBazelMultiLaneCoverageUploadsToCodecov(t *testing.T) {
 	}
 }
 
+// TestBazelMultiLaneCoverageRunsOnEightVCPU: the coverage job's Bazel client
+// gets 8 vCPU, as the unit lane that runs the same //... graph does. No other
+// job builds the coverage configuration, so the first nightly after a Go SDK
+// or worker-env bump re-executes the whole graph remotely, and a remote
+// client admits one remote action build or input upload per processor at a
+// time (Bazel's --experimental_throttle_remote_action_building). On 2 vCPU
+// that cold run needed about 100 minutes and was canceled at the job's
+// 90-minute budget after every such bump, 2026-10-09 to 2026-12-15, while the
+// farm's workers sat idle (ga-8pswprou).
+func TestBazelMultiLaneCoverageRunsOnEightVCPU(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	if got, want := wf.Jobs["coverage"].RunsOn, "blacksmith-8vcpu-ubuntu-2404"; got != want {
+		t.Errorf("coverage runs-on = %q, want %q: a cold-cache coverage run on a smaller client outlasts the job's budget", got, want)
+	}
+}
+
 // ciAnalyticsRunTemplateRE finds a GitHub Actions expression (${{ ... }})
 // inside a `run:` block: ci_analytics_extract.py's arguments must come from
 // $LANE/$MODE/$CHECK_RUN_ID/$PR_HINT shell variables (set in `env:`, which

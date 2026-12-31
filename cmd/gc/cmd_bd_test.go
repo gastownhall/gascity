@@ -1723,7 +1723,6 @@ printf '%s' "$*" > "$BD_CAPTURE"
 		{"whole metadata object", []string{"update", "scratch-1", "--metadata", `{"gc.routed_to":"saitoc/polecat-01"}`}},
 		{"unrelated non-string metadata", []string{"update", "scratch-1", "--metadata", `{"attempts":2}`}},
 		{"metadata-looking notes value", []string{"update", "scratch-1", "--notes", "--metadata=not-json"}},
-		{"metadata-looking positional after terminator", []string{"update", "scratch-1", "--", "--metadata=not-json"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.Remove(capture); err != nil && !os.IsNotExist(err) {
@@ -1738,6 +1737,27 @@ printf '%s' "$*" > "$BD_CAPTURE"
 				t.Fatalf("bd was not invoked for compatible actor: %v", err)
 			}
 		})
+	}
+
+	// A metadata-looking positional after --: the metadata guards stop at --
+	// and do not refuse it, and gc bd refuses it as a write id (a bead id
+	// never starts with -), so bd never runs.
+	terminated := []string{"update", "scratch-1", "--", "--metadata=not-json"}
+	if msg, refused := mistypedMetadataPairRefusal(terminated); refused {
+		t.Errorf("mistypedMetadataPairRefusal refused a positional after --: %q", msg)
+	}
+	if msg, refused := bdRigQualifiedMetadataRefusal(&config.City{Rigs: []config.Rig{{Name: "saitoc", Path: "saitoc", Prefix: "sa"}}}, cityDir, terminated); refused {
+		t.Errorf("bdRigQualifiedMetadataRefusal refused a positional after --: %q", msg)
+	}
+	if err := os.Remove(capture); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if got := doBd(append([]string{"--city", cityDir}, terminated...), &stdout, &stderr); got != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
+		t.Errorf("gc bd %v = %d, stderr %q; want exit 1 with the write-id refusal", terminated, got, stderr.String())
+	}
+	if _, err := os.Stat(capture); err == nil {
+		t.Errorf("bd ran for %v", terminated)
 	}
 }
 
@@ -3068,7 +3088,7 @@ prefix = "fe"
 	if err != nil {
 		t.Fatalf("read argv log: %v", err)
 	}
-	for _, want := range []string{"update fe-abc", "--if-assignee worker-1", "--if-status in_progress", "--status open"} {
+	for _, want := range []string{"update --if-assignee worker-1", "--if-status in_progress", "--status open", "-- fe-abc"} {
 		if !strings.Contains(string(argv), want) {
 			t.Errorf("bd argv %q does not contain %q", string(argv), want)
 		}

@@ -79,9 +79,10 @@ func TestSchemaCursorsMatchPinnedBeads(t *testing.T) {
 // pins a .0 release the floor must be that release's main cursor, which is
 // SchemaCursorMain. (Under a patch pin the floor cannot be read from the
 // module cache, which holds only the pinned release; it was restated by hand
-// at the series bump this test forced.)
+// at the series bump this test forced.) A pseudo-version pin is read as the
+// release deps.env BD_CURRENT_VERSION names (linkedBeadsRelease).
 func TestSchemaCursorSeriesFloorMatchesPinnedSeries(t *testing.T) {
-	version := beadstest.PinnedBeadsVersion(t)
+	version := linkedBeadsRelease(t)
 	major, minor, patch, ok := splitBeadsRelease(version)
 	if !ok {
 		t.Fatalf("go.mod pins beads %q, which is not a vMAJOR.MINOR.PATCH release; the series floor cannot be checked", version)
@@ -99,6 +100,37 @@ func TestSchemaCursorSeriesFloorMatchesPinnedSeries(t *testing.T) {
 		t.Fatalf("go.mod pins beads %s, a .0 release, so SchemaCursorSeriesFloor (%d) must equal its main cursor SchemaCursorMain (%d)",
 			version, beads.SchemaCursorSeriesFloor, beads.SchemaCursorMain)
 	}
+}
+
+// beadsPseudoVersionRE matches a Go pseudo-version's timestamp-and-commit
+// tail, the same shape scripts/bd_version_pin_test.go reads.
+var beadsPseudoVersionRE = regexp.MustCompile(`\d{14}-[0-9a-f]{12}$`)
+
+// linkedBeadsRelease is the beads release go.mod links: its pin, or, when the
+// pin is a pseudo-version (an untagged commit of a beads release branch),
+// deps.env BD_CURRENT_VERSION. A pseudo-version's base is the last tag the
+// commit can reach, which on a release branch cut from beads main is an older
+// series than the one the branch releases (release/1.5.0 pseudo-versions read
+// v1.3.1-0...), so the pin cannot name its own series. BD_CURRENT_VERSION
+// does: scripts/bd_version_pin_test.go ties BD_CURRENT_REF to the
+// pseudo-version's commit and reads the bd range's ceiling the same way.
+func linkedBeadsRelease(t *testing.T) string {
+	t.Helper()
+	pin := beadstest.PinnedBeadsVersion(t)
+	if !beadsPseudoVersionRE.MatchString(pin) {
+		return pin
+	}
+	data, err := os.ReadFile(filepath.Join(beadstest.RepositoryRoot(t), "deps.env"))
+	if err != nil {
+		t.Fatalf("go.mod pins beads to the pseudo-version %s, whose series only deps.env BD_CURRENT_VERSION names: %v", pin, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "BD_CURRENT_VERSION="); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	t.Fatalf("go.mod pins beads to the pseudo-version %s, but deps.env sets no BD_CURRENT_VERSION to name its series", pin)
+	return ""
 }
 
 // splitBeadsRelease splits a "vMAJOR.MINOR.PATCH[-pre]" module version.
