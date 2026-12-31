@@ -87,6 +87,8 @@ var SupersededBundledPackImportVersions = []string{
 	"sha:efc491039c42c1044c37de43c152163472682df6",
 	// The pin v1.6.0 shipped from release/v1.6.0 ([release-only] re-pin in #10445).
 	"sha:f303a89de847d5f186ef31d6604f04bd0ac48af0",
+	// The pin v1.6.1 shipped from release/v1.6.0 ([release-only] re-pin in #10464).
+	"sha:567d1e39c4f5382dca477449287c292298d3762c",
 }
 
 // SupersededPublicGastownPackVersions lists previous canonical pins for the
