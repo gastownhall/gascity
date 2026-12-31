@@ -26,6 +26,10 @@ Pre-PASS substitution required by that ruling is the rewatch command and importe
 Before closing or routing the merge request, mint both observations against the actual PR: (1)24h first qualifying rewatch job execution concludes success; no-op0 counts, event-guard skips do not; proven replacement of a pending run by its own concurrency group is neither pass nor fail; other cancellations or no qualifying run are inconclusive and escalate; failure is main-red P1. No synthetic dispatch/rerun/PR. (2)168h fork-PR bot watchdog rerun canary from the formal reviewed criterion. Both remain unmeasured. The24h observation also owns notifying mayor, after proving actual landing, that ga-53xcshp can start. The wider rerun-path program is separate and not a merge blocker.
 Security-policy holds raised by MPR on the workflow_run trust boundary belong to the operator; this gate and the mayor ruling do not resolve them. MPR must use the public PR title/body for a squash message and omit private ledger trailers from commit subjects. No squash was performed or certified here.
 
+### Known limitation: a re-run keeps the original label snapshot
+
+Re-running the watchdog replays its original `pull_request_target` event, so `NEEDS_MAC_LABEL` and `NEEDS_REVIEW_FORMULAS_LABEL` in `.github/workflows/pr-evidence-watchdog.yml` keep the values from when that event fired. The rewatch helper instead evaluates the PR's current labels (`scripts/prwatchdog/rewatch.go`). Removing `needs-mac` or `needs-review-formulas` after the event can therefore make the helper's evaluation pass and trigger a re-run that still requires the removed label's evidence and fails again. A "re-run" decision does not guarantee recovery in that case. A new watchdog event on the PR (a push, or closing and reopening it) takes a fresh label snapshot. This follows from the two label sources; it has not been observed on a real re-run.
+
 ## Fast lanes and runtime preparation
 
 - format: PASS. `/var/tmp/gc-gate-ga-7vzqz9b2-rerule-avsn5kv5/fast-format.log` (sha256 96320793f5eea99085a78362b6501498e6ddecb3d3accb2a540eb50bdea5028a)
