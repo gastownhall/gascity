@@ -4844,26 +4844,31 @@ func (t *Tmux) sessionPanesDead(session string) (bool, error) {
 	return true, nil
 }
 
-// sessionRunning is the three-valued form of IsSessionRunning.
-func (t *Tmux) sessionRunning(session string) (bool, error) {
-	return t.IsSessionRunning(session), nil
-}
-
 // IsSessionRunning reports whether the tmux session exists and its primary pane
 // still has a live process. Dead panes kept by remain-on-exit are treated as
 // not running.
 func (t *Tmux) IsSessionRunning(session string) bool {
+	running, _ := t.sessionRunning(session)
+	return running
+}
+
+// sessionRunning is IsSessionRunning reporting a has-session it cannot read as
+// an error wrapping runtime.ErrRuntimeUnavailable rather than as an answer.
+func (t *Tmux) sessionRunning(session string) (bool, error) {
 	has, err := t.HasSession(session)
-	if err != nil || !has {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("%w: checking session %q: %w", runtime.ErrRuntimeUnavailable, session, err)
+	}
+	if !has {
+		return false, nil
 	}
 	dead, err := t.IsPaneDead(session)
 	if err != nil {
 		// Fall back to session existence on query failures to avoid false
 		// negatives when tmux cannot report pane state.
-		return true
+		return true, nil
 	}
-	return !dead
+	return !dead, nil
 }
 
 // GetSessionActivity returns the last genuine agent activity time for a session.
@@ -5419,15 +5424,16 @@ func (t *Tmux) IsRuntimeRunning(session string, processNames []string) bool {
 	return running || err != nil
 }
 
-// runtimeRunning is IsRuntimeRunning reporting a process table it cannot read
-// as an error wrapping runtime.ErrRuntimeUnavailable rather than as an answer.
+// runtimeRunning is IsRuntimeRunning reporting a pane or a process table it
+// cannot read as an error wrapping runtime.ErrRuntimeUnavailable rather than as
+// an answer.
 func (t *Tmux) runtimeRunning(session string, processNames []string) (bool, error) {
 	if len(processNames) == 0 {
 		return false, nil
 	}
 	cmd, err := t.GetPaneCommand(session)
 	if err != nil {
-		return false, nil
+		return false, paneReadError(session, err)
 	}
 	// Check direct pane command match
 	for _, name := range processNames {
@@ -5440,8 +5446,11 @@ func (t *Tmux) runtimeRunning(session string, processNames []string) (bool, erro
 	// - Agents started with "bash -c 'export ... && agent ...'"
 	// - Claude Code showing version as argv[0] (e.g., "2.1.29")
 	pid, err := t.GetPanePID(session)
-	if err != nil || pid == "" {
-		return false, nil
+	if err != nil {
+		return false, paneReadError(session, err)
+	}
+	if pid == "" {
+		return false, nil // tmux answered: the pane has no process to judge.
 	}
 	// Judge the pane as the state cache does (paneRuntimeState.processAlive):
 	// a shell's descendants; otherwise the process itself, then its
@@ -5452,6 +5461,17 @@ func (t *Tmux) runtimeRunning(session string, processNames []string) (bool, erro
 		return false, fmt.Errorf("%w: reading the process table: %w", runtime.ErrRuntimeUnavailable, err)
 	}
 	return paneRuntimeState{Command: cmd, PID: pid}.processAlive(proctable.ProcessNameSet(processNames), processes), nil
+}
+
+// paneReadError is what runtimeRunning makes of a failed pane read. tmux saying
+// the session, the server or the agent pane is gone is a definitive "not
+// running", so nil; any other failure leaves the agent unverified.
+// runtime.IsSessionGone is not the test here: it also matches message text.
+func paneReadError(session string, err error) error {
+	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) || errors.Is(err, errAgentPaneGone) {
+		return nil
+	}
+	return fmt.Errorf("%w: reading the pane of session %q: %w", runtime.ErrRuntimeUnavailable, session, err)
 }
 
 // IsAgentAlive checks if an agent is running in the session using agent-agnostic detection.

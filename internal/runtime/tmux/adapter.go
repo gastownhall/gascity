@@ -2141,10 +2141,11 @@ func ignoreDeadlineIfSessionAlive(ops startOps, name, stage string, err error) e
 	if hasErr != nil {
 		return fmt.Errorf("verifying session after ready deadline: %w", hasErr)
 	}
-	if running, _ := ops.isSessionRunning(name); alive && running {
-		return nil
-	}
 	if alive {
+		// A failed has-session read counts as not running here.
+		if running, _ := ops.isSessionRunning(name); running {
+			return nil
+		}
 		return startupDeadSessionError(ops, name)
 	}
 	return fmt.Errorf("%s: %w", stage, err)
@@ -2196,10 +2197,11 @@ func failIfSessionDiedDuringStartupProbe(ops startOps, name string) error {
 	if err != nil {
 		return fmt.Errorf("verifying session after startup probe: %w", err)
 	}
-	if running, _ := ops.isSessionRunning(name); alive && running {
-		return nil
-	}
 	if alive {
+		// A failed has-session read counts as not running here.
+		if running, _ := ops.isSessionRunning(name); running {
+			return nil
+		}
 		return startupDeadSessionError(ops, name)
 	}
 	return nil
@@ -2391,6 +2393,7 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 	if !alive {
 		return startupSessionDiedError(name)
 	}
+	// A failed has-session read counts as not running here.
 	if running, _ := ops.isSessionRunning(name); !running {
 		return startupDeadSessionError(ops, name)
 	}
@@ -2776,8 +2779,13 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 	}
 
 	// Session exists but the pane is already dead (e.g. remain-on-exit corpse).
-	// Safe to recycle even when ProcessNames are unavailable.
-	if held, _ := ops.isSessionRunning(name); !held {
+	// Safe to recycle even when ProcessNames are unavailable, but only on a
+	// definitive answer: a read that fails refuses the name and kills nothing.
+	paneUp, paneErr := ops.isSessionRunning(name)
+	if paneErr != nil {
+		return cleanupPromptFileOnError(promptFile, fmt.Errorf("%w: session %q (liveness unknown): %w", runtime.ErrSessionExists, name, paneErr))
+	}
+	if !paneUp {
 		if err := ops.killSession(name); err != nil {
 			return cleanupPromptFileOnError(promptFile, fmt.Errorf("killing dead session: %w", err))
 		}
