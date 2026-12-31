@@ -8,11 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -287,5 +291,233 @@ func TestCityRuntimeProviderReloadAlreadySupersededSkipsProviderEffects(t *testi
 	}
 	if cr.sp != provider || cs.SessionProvider() != provider || lastProviderName != "fake" {
 		t.Fatal("stale provider reload published the candidate provider")
+	}
+}
+
+// pausingReadFS is the real filesystem with a hook on each side of every read
+// of one file, so a test can hold a reload's candidate load between two reads.
+type pausingReadFS struct {
+	fsys.OSFS
+	suffix string
+	reads  atomic.Int32
+	before func(read int32)
+	after  func(read int32)
+}
+
+func (f *pausingReadFS) ReadFile(name string) ([]byte, error) {
+	if !strings.HasSuffix(filepath.ToSlash(name), f.suffix) {
+		return f.OSFS.ReadFile(name)
+	}
+	read := f.reads.Add(1)
+	if f.before != nil {
+		f.before(read)
+	}
+	data, err := f.OSFS.ReadFile(name)
+	if f.after != nil {
+		f.after(read)
+	}
+	return data, err
+}
+
+// reloadPause is one point where a reload candidate load stops until the test
+// releases it.
+type reloadPause struct {
+	reached chan struct{}
+	release func()
+	wait    func()
+}
+
+func newReloadPause(t *testing.T) reloadPause {
+	t.Helper()
+	reached, released := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	t.Cleanup(release)
+	return reloadPause{
+		reached: reached,
+		release: release,
+		wait: func() {
+			close(reached)
+			<-released
+		},
+	}
+}
+
+func useReloadConfigFS(t *testing.T, fs fsys.FS) {
+	t.Helper()
+	previous := reloadConfigFS
+	reloadConfigFS = fs
+	t.Cleanup(func() { reloadConfigFS = previous })
+}
+
+// apiEditGrace is how long a test gives an API config edit to finish while a
+// candidate load is paused. An edit that is not fenced from the load finishes
+// well inside it; a fenced one cannot finish until the load is released.
+const apiEditGrace = time.Second
+
+// newReloadFenceRuntime boots a schema-2 city and creates the agent "helper"
+// through the API path, so the next reload is the first to load it from
+// agents/helper/agent.toml.
+func newReloadFenceRuntime(t *testing.T) (cs *controllerState, cr *CityRuntime, reload func() reloadControlReply) {
+	t.Helper()
+	cityPath := t.TempDir()
+	clearInheritedBeadsEnv(t)
+	cityToml := "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n\n[providers.claude]\ncommand = \"true\"\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "pack.toml"), []byte("[pack]\nname = \"test-city\"\nschema = 2\n"), 0o644); err != nil {
+		t.Fatalf("write pack.toml: %v", err)
+	}
+	stubReloadBeadsLifecycle(t, func(string, string, *config.City, cityStoreRecord, io.Writer) error { return nil })
+	cr, cs, _ = newPublicationTestRuntime(t, cityPath, runtime.NewFake(), io.Discard, io.Discard)
+	if err := cs.CreateAgent(config.Agent{Name: "helper", Provider: "claude"}); err != nil {
+		t.Fatalf("create helper: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cityPath, "agents", "helper", "agent.toml")); err != nil {
+		t.Fatalf("helper is not a convention agent: %v", err)
+	}
+	lastProviderName := "fake"
+	reload = func() reloadControlReply {
+		return cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceWatch)
+	}
+	return cs, cr, reload
+}
+
+func helperSuspended(t *testing.T, cfg *config.City) bool {
+	t.Helper()
+	for _, a := range cfg.Agents {
+		if a.Name == "helper" {
+			return a.Suspended
+		}
+	}
+	t.Fatalf("config has no agent helper: %+v", cfg.Agents)
+	return false
+}
+
+// A candidate load must not interleave with an API config edit: the load's
+// reads would mix two generations under one revision label.
+func TestControllerStateAPIEditWaitsOutReloadCandidateLoad(t *testing.T) {
+	cs, _, reload := newReloadFenceRuntime(t)
+	load := newReloadPause(t)
+	useReloadConfigFS(t, &pausingReadFS{suffix: "/agents/helper/agent.toml", before: func(read int32) {
+		if read == 1 {
+			load.wait()
+		}
+	}})
+
+	reloaded := make(chan reloadControlReply, 1)
+	go func() { reloaded <- reload() }()
+	awaitClose(t, load.reached, "the candidate load to read agents/helper/agent.toml")
+
+	var editErr error
+	edited := make(chan struct{})
+	suspended := true
+	go func() {
+		defer close(edited)
+		editErr = cs.UpdateAgent("helper", api.AgentUpdate{Suspended: &suspended})
+	}()
+	select {
+	case <-edited:
+		t.Errorf("API config edit completed (err = %v) while a reload candidate load was in flight", editErr)
+	case <-time.After(apiEditGrace):
+	}
+
+	load.release()
+	awaitClose(t, edited, "the API edit after the candidate load")
+	if editErr != nil {
+		t.Fatalf("suspend helper: %v", editErr)
+	}
+	select {
+	case <-reloaded:
+	case <-time.After(hangBudget):
+		t.Fatal("reload did not finish")
+	}
+	if !helperSuspended(t, cs.Config()) {
+		t.Fatal("API edit that waited out the candidate load was lost")
+	}
+}
+
+// A suspend and a resume around one candidate load return the files, and so
+// the revision, to what they were when the load labeled itself (ABA). The
+// publication check cannot see that, so the load must not read the suspend.
+func TestCityRuntimeReloadNeverRepublishesAResumedSuspend(t *testing.T) {
+	cs, cr, reload := newReloadFenceRuntime(t)
+	createdRevision, err := cs.currentConfigRevision()
+	if err != nil {
+		t.Fatalf("revision after create: %v", err)
+	}
+
+	// The load reads agent.toml twice: first to label the revision, then to
+	// parse it. Hold it on both sides of the parse read.
+	beforeParse, afterParse := newReloadPause(t), newReloadPause(t)
+	useReloadConfigFS(t, &pausingReadFS{
+		suffix: "/agents/helper/agent.toml",
+		before: func(read int32) {
+			if read == 2 {
+				beforeParse.wait()
+			}
+		},
+		after: func(read int32) {
+			if read == 2 {
+				afterParse.wait()
+			}
+		},
+	})
+
+	reloaded := make(chan reloadControlReply, 1)
+	go func() { reloaded <- reload() }()
+	awaitClose(t, beforeParse.reached, "the candidate load to parse agents/helper/agent.toml")
+
+	var suspendErr, resumeErr error
+	suspendDone, resumeDone := make(chan struct{}), make(chan struct{})
+	suspended := true
+	go func() {
+		defer close(resumeDone)
+		suspendErr = cs.UpdateAgent("helper", api.AgentUpdate{Suspended: &suspended})
+		close(suspendDone)
+		resumeErr = cs.ResumeAgent("helper")
+	}()
+
+	// Unfenced, the suspend lands before the parse read and the resume before
+	// publication. Fenced, both wait for the load.
+	select {
+	case <-suspendDone:
+	case <-time.After(apiEditGrace):
+	}
+	beforeParse.release()
+	awaitClose(t, afterParse.reached, "the candidate load to finish parsing agents/helper/agent.toml")
+	select {
+	case <-resumeDone:
+	case <-time.After(apiEditGrace):
+	}
+	afterParse.release()
+
+	awaitClose(t, resumeDone, "the suspend and resume")
+	if suspendErr != nil || resumeErr != nil {
+		t.Fatalf("suspend helper: %v; resume helper: %v", suspendErr, resumeErr)
+	}
+	select {
+	case <-reloaded:
+	case <-time.After(hangBudget):
+		t.Fatal("reload did not finish")
+	}
+	resumedRevision, err := cs.currentConfigRevision()
+	if err != nil {
+		t.Fatalf("revision after resume: %v", err)
+	}
+	if resumedRevision != createdRevision {
+		t.Fatalf("revision after resume = %s, want the post-create %s; the scenario no longer exercises ABA", resumedRevision, createdRevision)
+	}
+
+	// One more reload, as the pending dirty flag would run: it must converge
+	// both snapshots on the resumed agent.
+	if reply := reload(); reply.Outcome == reloadOutcomeFailed {
+		t.Fatalf("follow-up reload = %+v", reply)
+	}
+	if helperSuspended(t, cs.Config()) {
+		t.Error("controller state still has helper suspended after the resume succeeded")
+	}
+	if helperSuspended(t, cr.cfg) {
+		t.Error("runtime loop config still has helper suspended after the resume succeeded")
 	}
 }

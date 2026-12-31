@@ -996,6 +996,10 @@ func reloadWarningsFromError(err error) []string {
 	return nil
 }
 
+// reloadConfigFS is the filesystem a reload candidate is composed and
+// revision-labeled from. Tests wrap it to hold a load between two reads.
+var reloadConfigFS fsys.FS = fsys.OSFS{}
+
 // tryReloadConfig attempts to reload city.toml with includes and patches.
 // Returns the new config, provenance, revision, and load warnings on success,
 // or an error on failure. Some failures after composition also return warning
@@ -1020,7 +1024,7 @@ func tryReloadConfig(tomlPath, lockedWorkspaceName, cityRoot string) (*reloadRes
 	if err := ensureBuiltinPacksForConfigLoad(fsys.OSFS{}, tomlPath, resolveLoadCityConfigWarningWriter()); err != nil {
 		return nil, err
 	}
-	newCfg, prov, err := config.LoadWithIncludes(fsys.OSFS{}, tomlPath, extraConfigFiles...)
+	newCfg, prov, err := config.LoadWithIncludes(reloadConfigFS, tomlPath, extraConfigFiles...)
 	if err != nil {
 		return nil, fmt.Errorf("parsing city.toml: %w", err)
 	}
@@ -1080,7 +1084,7 @@ func tryReloadConfig(tomlPath, lockedWorkspaceName, cityRoot string) (*reloadRes
 	for _, w := range config.RigFederationWarnings(newCfg.Rigs) {
 		reloadWarnings = append(reloadWarnings, "config reload: "+w)
 	}
-	rev := config.Revision(fsys.OSFS{}, prov, newCfg, cityRoot)
+	rev := config.Revision(reloadConfigFS, prov, newCfg, cityRoot)
 	return &reloadResult{Cfg: newCfg, Prov: prov, Revision: rev, Warnings: reloadWarnings}, nil
 }
 
