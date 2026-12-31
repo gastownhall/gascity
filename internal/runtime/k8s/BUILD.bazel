@@ -46,6 +46,7 @@ go_library(
 go_test(
     name = "k8s_test",
     srcs = [
+        "attached_observe_test.go",
         "beads_script_test.go",
         "controller_script_test.go",
         "example_city_test.go",
