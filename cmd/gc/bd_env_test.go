@@ -5073,8 +5073,10 @@ func TestProjectedKeysCoverage(t *testing.T) {
 		parentKeys = append(parentKeys, key+"=PARENT")
 	}
 	stripped := mergeRuntimeEnv(parentKeys, nil)
-	if len(stripped) != 0 {
-		t.Errorf("mergeRuntimeEnv stripped projected keys = %d entries left, want 0; entries=%v", len(stripped), stripped)
+	// mergeRuntimeEnv always ends with bd's personal-remote opt-out
+	// (beads.WithoutBDAmbientRemotes); every projected key is stripped.
+	if len(stripped) != 1 || stripped[0] != beads.BDPersonalRemotesOptOutEnv+"=1" {
+		t.Errorf("mergeRuntimeEnv stripped projected keys = %d entries left, want only the bd personal-remote opt-out; entries=%v", len(stripped), stripped)
 	}
 
 	for _, key := range projectedBeadsBackendEnvKeys {
@@ -5120,6 +5122,34 @@ func TestMergeRuntimeEnvStripsInheritedBeadsBackend(t *testing.T) {
 	}
 	if !slices.Contains(result, "PATH=/usr/bin") {
 		t.Fatalf("PATH was not preserved in merged runtime env: %v", result)
+	}
+}
+
+// TestBdPassthroughEnvForwardsInheritedNoRemoteAdopt pins what the k8s
+// controller's store bootstrap (contrib/session-scripts/gc-controller-k8s)
+// rests on: `BD_NO_REMOTE_ADOPT=1 gc bd init ...` reaches bd with the
+// variable. gc bd builds bd's environment as mergeRuntimeEnv(os.Environ(), its
+// projection) (bdCommandEnv), then sets PWD (workQueryEnvForDir) and, for a
+// close only, BEADS_ACTOR (ownClaimCloseEnv); none may drop or rewrite an
+// inherited BD_NO_REMOTE_ADOPT.
+func TestBdPassthroughEnvForwardsInheritedNoRemoteAdopt(t *testing.T) {
+	for _, value := range []string{"1", "0"} {
+		env := mergeRuntimeEnv([]string{"PATH=/usr/bin", "BD_NO_REMOTE_ADOPT=" + value}, map[string]string{
+			"BEADS_DIR":      "/city/.beads",
+			"GC_STORE_ROOT":  "/city",
+			"BD_EXPORT_AUTO": "false",
+		})
+		env = workQueryEnvForDir(env, "/city")
+		env = ownClaimCloseEnv(env, []string{"init", "-p", "gc", "--skip-hooks"}, nil, func(string) string { return "" })
+		var got []string
+		for _, entry := range env {
+			if strings.HasPrefix(entry, "BD_NO_REMOTE_ADOPT=") {
+				got = append(got, entry)
+			}
+		}
+		if len(got) != 1 || got[0] != "BD_NO_REMOTE_ADOPT="+value {
+			t.Errorf("gc bd child env carries %q, want exactly BD_NO_REMOTE_ADOPT=%s", got, value)
+		}
 	}
 }
 

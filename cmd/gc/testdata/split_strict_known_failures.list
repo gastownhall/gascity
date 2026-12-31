@@ -128,6 +128,7 @@ TestFormulaCookGraphV2StaysOnTheOneStoreOnSingleStoreCity	fails under the gate: 
 TestFormulaCookRootOnlyLegacyWispStaysOnTheOneStoreOnSingleStoreCity	fails under the gate: root-only wisp gcg-1 is not resident in the single store: bead "gcg-1" is not in this store: bead not found
 TestFormulaCookStandaloneGraphV2StampsRunRootStoreScope	fails under the gate: get root gcg-1: bead "gcg-1" is not in this store: bead not found
 TestFormulaCookStandaloneGraphV2StampsRunRootStoreScopeForRig	fails under the gate: get root gcg-1: bead "gcg-1" is not in this store: bead not found
+TestFullScanHeadroomCheckAsGcDoctorRegistersIt	fails under the gate: the production opener returns *splittest.handlesView, the gate's work view over the bead-policy store, so the check's policy-layer unwrap cannot reach the http engine below the view and the count is never asked; production hands out the bead-policy store itself, which the check unwraps
 TestGraphPlacementRuleTable	fails under the gate: split=false city: graphPlacementForScope = *splittest.view(0x28a1790d2300), want *beads.FileStore(0x28a175ea0ee0)
 TestHookIdentityFallbackResolvesAsBefore	fails under the gate: session beads = 0, want 1
 TestHookRequestBudget	fails under the gate: session beads = 0, want 1

@@ -251,7 +251,7 @@ check.
 | Tool | Min version | macOS | Linux |
 |------|-------------|-------|-------|
 | dolt | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | >= 1.4.0, < 1.5.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
+| bd | >= 1.4.0, < 1.6.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
 | flock | -- | `brew install flock` | `apt install util-linux` |
 
 ### Optional for GitHub gates
@@ -296,22 +296,23 @@ Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` >= 1.4.0 and < 1.5.0, the bd series whose beads
-library it links. `gc init` and `gc start` judge the bd the city runs (its
-`workspace.env` `BD_BIN` or `PATH` pin, else `bd` on `PATH`) and refuse one
-outside that range:
+Gas City requires `bd` >= 1.4.0 and < 1.6.0: the 1.5 series, whose beads
+library it links, and the 1.4 series before it. `gc init` and `gc start` judge
+the bd the city runs (its `workspace.env` `BD_BIN` or `PATH` pin, else `bd` on
+`PATH`) and refuse one outside that range:
 
 ```text
-bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)
+bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)
 ```
 
-Below 1.4.0, install a bd 1.4.x release. Back up each store with the bd you
-have now first: bd 1.4 refuses `bd export` and `bd backup` on a store bd 1.3
-left behind. After the upgrade, `gc start` and `gc doctor` list each store that
-needs `bd migrate schema`, which is one-way. At 1.5.0 or above, install a bd
-1.4.x release, or a Gas City release that supports bd 1.5. A prerelease counts
-as its release (`1.4.0-rc.4` is accepted, `1.5.0-rc.1` is refused), and a bd
-whose version is not a release version (`dev`) is allowed with a warning.
+Below 1.4.0, install a bd 1.4.x or 1.5.x release. Back up each store with the
+bd you have now first: bd 1.4 refuses `bd export` and `bd backup` on a store
+bd 1.3 left behind. After the upgrade, `gc start` and `gc doctor` list each
+store that needs `bd migrate schema`, which is one-way. At 1.6.0 or above,
+install a bd 1.4.x or 1.5.x release, or a Gas City release that supports bd
+1.6. A prerelease counts as its release (`1.5.0-rc.1` is accepted,
+`1.6.0-rc.1` is refused), and a bd whose version is not a release version
+(`dev`) is allowed with a warning.
 
 To run an unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn` (exactly that
 value) in gc's environment: gc then warns instead of refusing. `gc doctor`'s
@@ -332,7 +333,7 @@ prints the reason on stderr. The HTTP city create follows the same rules.
 
 | Notice names | Why | To get the split |
 |---|---|---|
-| bd older than v1.3.2, or a bd tree that matches no pinned inventory | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with `gc storage migrate` |
+| a bd whose command tree gc cannot match to a release it supports | A split city's `gc bd` runs only a bd whose command tree gc pins | Upgrade bd, put the real binary (not a shim or wrapper script) on `PATH`, then split with [`gc storage split`](/runbooks/split-storage-classes) |
 | a session runtime that runs sessions on remote hosts | A split city's remote sessions refuse mail, nudges, sessions, orders and workflows until worker-site transport exists | Keep the city single-store for now |
 | a bead prefix, derived from the city name, in the reserved namespace (`gas-city-ops` derives `gco`) | A split city's infrastructure store mints its ids under `gcg`, `gcm`, `gcs`, `gco`, `gcn` and `gcnq`, so the city's own beads cannot use one | Init the city under another name, or with a non-reserved prefix: `gc init --prefix gops ~/gas-city-ops` |
 

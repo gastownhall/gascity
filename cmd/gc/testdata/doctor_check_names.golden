@@ -25,6 +25,7 @@ legacy-suspended-field
 daemon-session-reconciler
 beads-ledger-feed
 config-watcher
+v2-demand-ready
 city-suspension
 rollout:beads.conditional_writes
 rollout:beads.guarded_release
@@ -90,6 +91,7 @@ route-recovery-quarantine
 cross-store-gates
 storage-rigs
 storage-split
+work-store-full-scan
 dangling-blocking-edges
 hold-label-routed-to
 pool-idle-routed-work

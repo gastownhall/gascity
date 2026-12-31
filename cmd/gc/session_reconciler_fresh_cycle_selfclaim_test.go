@@ -171,8 +171,8 @@ func TestFreshCycleRepro_UnreadableClaimScanRetainsSession(t *testing.T) {
 // bead closed) stays keyed on the close time alone, so a previous bead closed
 // under ANOTHER assignee still defers: that is the normal handoff shape (the
 // next owner closes the bead), and the incarnation that started after the
-// close is already fresh whoever closed it. The new bead lives only in the
-// assigned-work snapshot, so Q1 and Q2 cannot defer it and row C alone decides.
+// close is already fresh whoever closed it. The new bead is stored open and
+// still the session's, so Q1 and Q2 cannot defer it and row C alone decides.
 func TestFreshCycleRepro_IncarnationStartedAfterCloseUnderOtherAssigneeDefers(t *testing.T) {
 	env, session, sessionName := freshCycleReproEnv(t, nil)
 	rig := reproMemStore()
@@ -184,6 +184,9 @@ func TestFreshCycleRepro_IncarnationStartedAfterCloseUnderOtherAssigneeDefers(t 
 		"awake_started_at":          awake.Format(time.RFC3339Nano),
 	})
 	anchor := beads.Bead{ID: "ga-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, rig, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
@@ -194,8 +197,8 @@ func TestFreshCycleRepro_IncarnationStartedAfterCloseUnderOtherAssigneeDefers(t 
 // THIS session. An open previous bead that was handed to another agent, or
 // released with no assignee, will close (if ever) on a timeline unrelated to
 // this session's work, so it must not pin the session to its old conversation.
-// The new bead lives only in the assigned-work snapshot, so Q1 finds no live
-// claim and Q2 finds no closed anchor: the guard must cycle. The positive twin
+// The new bead is stored open and still the session's, so Q1 finds no live
+// claim and Q2 finds a live, owned anchor: the guard must cycle. The positive twin
 // (open and still the session's own) is
 // TestReconcileSessionBeads_FreshCycleDefers_WhenPreviousBeadStillOpen.
 func TestFreshCycleRepro_OpenPreviousBeadNotOwnedBySessionCycles(t *testing.T) {
@@ -211,6 +214,9 @@ func TestFreshCycleRepro_OpenPreviousBeadNotOwnedBySessionCycles(t *testing.T) {
 			rig := reproMemStore()
 			reproCreate(t, rig, beads.Bead{ID: "ga-prev", Title: "open, but no longer this session's", Type: "task", Status: "open", Assignee: tc.assignee})
 			anchor := beads.Bead{ID: "ga-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+			liveAnchor := anchor
+			liveAnchor.Status = "open"
+			reproCreate(t, rig, liveAnchor)
 
 			reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
@@ -403,6 +409,9 @@ func TestFreshCycleRepro_ExternalHandoffThroughPrimedCacheDoesNotDefer(t *testin
 				t.Fatalf("handing ga-prev off: %v", err)
 			}
 			anchor := beads.Bead{ID: "ga-new", Title: "routed next", Type: "task", Status: "in_progress", Assignee: "witness"}
+			liveAnchor := anchor
+			liveAnchor.Status = "open"
+			reproCreate(t, backing, liveAnchor)
 
 			reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 

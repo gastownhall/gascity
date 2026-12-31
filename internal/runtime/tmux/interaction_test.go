@@ -577,6 +577,26 @@ func readApprovalFixture(t *testing.T, name string) string {
 	return string(data)
 }
 
+// A pane narrower than the footer wraps it. The prompt is still an approval,
+// with its options, not only a dialog gc cannot read.
+func TestParseApprovalPrompt_WrappedFooter(t *testing.T) {
+	for _, fixture := range []string{
+		"bash-manual-2.1.357-20x24.txt",
+		"bash-manual-2.1.357-28x24.txt",
+		"bash-unattended-2.1.357-28x24.txt",
+	} {
+		t.Run(fixture, func(t *testing.T) {
+			got := parseApprovalPrompt(readApprovalFixture(t, fixture))
+			if got == nil || len(got.Options) < 2 {
+				t.Fatalf("parseApprovalPrompt = %+v, want a prompt with its options", got)
+			}
+			if first, last := got.Options[0].Label, got.Options[len(got.Options)-1].Label; first != "Yes" || last != "No" {
+				t.Errorf("options run from %q to %q, want Yes to No", first, last)
+			}
+		})
+	}
+}
+
 func TestParseApprovalPrompt_ClaudeCodeFixtures(t *testing.T) {
 	cases := []struct {
 		fixture   string
@@ -663,6 +683,63 @@ func TestParseApprovalPrompt_ClaudeCodeFixtures(t *testing.T) {
 				"No",
 			},
 		},
+		{
+			// Claude Code 2.1.340 reordered the footer, and a later release
+			// lower-cased it:
+			// "tab to amend · esc to cancel".
+			fixture: "bash-manual-2.1.357-80x24.txt",
+			tool:    "Bash",
+			input:   "touch /var/tmp/aprcap.MNfgg6/ran.txt",
+			wantLabel: []string{
+				"Yes",
+				"Yes, and always allow access to /var/tmp/aprcap.MNfgg6 from this project",
+				"Yes, and switch to auto mode · auto mode handles these prompts for you",
+				"No",
+			},
+		},
+		{
+			fixture: "bash-manual-2.1.357-160x50.txt",
+			tool:    "Bash",
+			input:   "touch /var/tmp/aprcap.MNfgg6/ran.txt",
+			wantLabel: []string{
+				"Yes",
+				"Yes, and always allow access to /var/tmp/aprcap.MNfgg6 from this project",
+				"Yes, and switch to auto mode · auto mode handles these prompts for you",
+				"No",
+			},
+		},
+		{
+			fixture: "bash-manual-2.1.357-44x40.txt",
+			tool:    "Bash",
+			input:   "touch /var/tmp/aprcap.MNfgg6/ran.txt",
+			wantLabel: []string{
+				"Yes",
+				"Yes, and always allow access to /var/tmp/aprcap.MNfgg6 from this project",
+				"Yes, and switch to auto mode · auto mode handles these prompts for you",
+				"No",
+			},
+		},
+		{
+			fixture: "bash-manual-2.1.357-long-160x50.txt",
+			tool:    "Bash",
+			input:   `echo "step 1: compress the old build log number 1 and list it"; echo "step 2:`,
+			wantLabel: []string{
+				"Yes",
+				"Yes, and always allow access to /var/tmp/aprcap.MNfgg6 from this project",
+				"Yes, and switch to auto mode · auto mode handles these prompts for you",
+				"No",
+			},
+		},
+		{
+			fixture: "write-2.1.357-80x24.txt",
+			tool:    "Write",
+			input:   "notes.txt",
+			wantLabel: []string{
+				"Yes",
+				"Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+				"No",
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.fixture, func(t *testing.T) {
@@ -683,6 +760,60 @@ func TestParseApprovalPrompt_ClaudeCodeFixtures(t *testing.T) {
 	}
 }
 
+// Claude Code cuts the top off a request taller than the pane and says so
+// between the menu and the footer ("↑ 9 more lines"). Such a prompt still
+// blocks input, and it is only denied: nobody can tell from the pane what an
+// approval would run.
+func TestParseApprovalPrompt_ClippedRequestIsDenyOnly(t *testing.T) {
+	clipped := readApprovalFixture(t, "bash-manual-2.1.357-clipped-80x24.txt")
+	a := parseApprovalPrompt(clipped)
+	if a == nil {
+		t.Fatal("expected an approval prompt, got nil")
+	}
+	for _, action := range []string{"approve", "approve_always"} {
+		if err := approvalDenyOnly(a, action); !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+			t.Errorf("approvalDenyOnly(%q) = %v, want runtime.ErrInteractionActionUnavailable", action, err)
+		}
+	}
+	if err := approvalDenyOnly(a, "deny"); err != nil {
+		t.Errorf("approvalDenyOnly(deny) = %v, want nil", err)
+	}
+	if key, err := approvalOptionKey(a, "deny"); err != nil || key != "4" {
+		t.Errorf("approvalOptionKey(deny) = %q, %v, want 4", key, err)
+	}
+
+	// The same row also counts options that are off screen.
+	counted := parseApprovalPrompt(strings.Replace(clipped, "more lines", "more lines \u00b7 +2 more options", 1))
+	if counted == nil {
+		t.Fatal("row counting options: expected an approval prompt, got nil")
+	}
+	if err := approvalDenyOnly(counted, "approve"); !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+		t.Errorf("row counting options: approvalDenyOnly(approve) = %v, want runtime.ErrInteractionActionUnavailable", err)
+	}
+
+	// The rows an unattended session's prompt adds under the request, and the
+	// longer footer. The countdown changes every second; the request does not.
+	unattended := func(left string) string {
+		pane := strings.Replace(clipped, " Do you want to proceed?", " │ Dangerous operation on statically-unresolvable target\n"+
+			" ⚠ Claude Code will automatically block this request in "+left+", to avoid holding\n up an unattended session\n Do you want to proceed?", 1)
+		return strings.Replace(pane, "tab to amend · esc", "tab to amend · ctrl+x r to report unwanted prompt · esc", 1)
+	}
+	first, later := parseApprovalPrompt(unattended("1:21")), parseApprovalPrompt(unattended("0:09"))
+	if first == nil || later == nil {
+		t.Fatalf("unattended prompt: got %v and %v, want an approval prompt", first, later)
+	}
+	if approvalHash(first) != approvalHash(later) {
+		t.Errorf("the countdown changed the request ID: %+v vs %+v", first, later)
+	}
+	other := parseApprovalPrompt(strings.Replace(clipped, "touch /var/tmp/aprcap.MNfgg6/ran.txt", "touch /var/tmp/aprcap.MNfgg6/other.txt", 1))
+	if other == nil {
+		t.Fatal("other request: expected an approval prompt, got nil")
+	}
+	if approvalHash(a) == approvalHash(other) {
+		t.Error("two clipped requests share a request ID; an answer to one could reach the other")
+	}
+}
+
 func TestParseApprovalPrompt_RequestIDStableAcrossPaneWidths(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"bash-manual-80x24.txt", "bash-manual-160x50.txt"},
@@ -690,6 +821,8 @@ func TestParseApprovalPrompt_RequestIDStableAcrossPaneWidths(t *testing.T) {
 		{"bash-acceptedits-2.1.287-80x24.txt", "bash-acceptedits-2.1.287-100x30.txt"},
 		{"bash-acceptedits-2.1.288-long-80x30.txt", "bash-acceptedits-2.1.288-long-100x40.txt"},
 		{"bash-acceptedits-2.1.288-multiline-80x30.txt", "bash-acceptedits-2.1.288-multiline-100x40.txt"},
+		{"bash-manual-2.1.357-80x24.txt", "bash-manual-2.1.357-160x50.txt"},
+		{"bash-manual-2.1.357-44x40.txt", "bash-manual-2.1.357-160x50.txt"},
 	} {
 		narrow := parseApprovalPrompt(readApprovalFixture(t, pair[0]))
 		wide := parseApprovalPrompt(readApprovalFixture(t, pair[1]))
@@ -757,6 +890,9 @@ func TestApprovalOptionKey_ChoosesByLabel(t *testing.T) {
 		{"edit-80x24.txt", "approve_accept_edits", "2"},
 		{"edit-80x24.txt", "deny", "3"},
 		{"write-80x24.txt", "approve", "1"},
+		{"bash-manual-2.1.357-80x24.txt", "approve", "1"},
+		{"bash-manual-2.1.357-80x24.txt", "approve_always", "2"},
+		{"bash-manual-2.1.357-80x24.txt", "deny", "4"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.fixture+"/"+tc.action, func(t *testing.T) {

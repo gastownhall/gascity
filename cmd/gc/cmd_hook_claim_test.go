@@ -26,9 +26,9 @@ func TestHookClaimWithBdStoreReloadsCanonicalBeadAfterPartialMutation(t *testing
 			}
 			calls = append(calls, append([]string(nil), args...))
 			switch {
-			case reflect.DeepEqual(args, []string{"update", "work-1", "--claim", "--json"}):
+			case reflect.DeepEqual(args, []string{"update", "--claim", "--json", "--", "work-1"}):
 				return []byte(`[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"rig/worker"}}]`), nil
-			case reflect.DeepEqual(args, []string{"show", "--json", "work-1"}):
+			case reflect.DeepEqual(args, []string{"show", "--json", "--", "work-1"}):
 				return []byte(`[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"rig/worker","gc.root_bead_id":"root-1","gc.continuation_group":"review"}}]`), nil
 			default:
 				t.Fatalf("unexpected bd args: %#v", args)
@@ -569,8 +569,9 @@ func TestPreassignHookContinuationGroupSkipsHeldSiblings(t *testing.T) {
 }
 
 // TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim drives the production
-// bd claim op against bd's refusal for a candidate whose status changed after
-// the work query read it (here it was closed). The refusal wrote nothing and
+// bd claim op against bd's refusals by the bead's own state: a candidate whose
+// status changed after the work query read it (here it was closed), and, from
+// bd 1.5, one with a live local blocker. Each refusal wrote nothing and
 // nothing is left for this session to resolve, so it is a lost claim: the
 // routed tier must drain a healthy no_work without recording a claim failure,
 // and the assigned tier must not fail the whole hook. A candidate dropped
@@ -604,9 +605,9 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 					return func(_ string, name string, args ...string) ([]byte, error) {
 						ran = append(ran, name+" "+strings.Join(args, " "))
 						switch {
-						case name == "bd" && reflect.DeepEqual(args, []string{"update", "work-1", "--claim", "--json"}):
+						case name == "bd" && reflect.DeepEqual(args, []string{"update", "--claim", "--json", "--", "work-1"}):
 							return nil, errors.New(refusal.err)
-						case name == "bd" && reflect.DeepEqual(args, []string{"show", "--json", "work-1"}):
+						case name == "bd" && reflect.DeepEqual(args, []string{"show", "--json", "--", "work-1"}):
 							return []byte(`[{"id":"work-1","title":"work","status":"` + refusal.status + `","issue_type":"task","assignee":"` + tc.assignee + `","created_at":"2026-10-31T00:00:00Z","metadata":{"gc.routed_to":"worker"}}]`), nil
 						default:
 							t.Fatalf("unexpected command: %s %q", name, args)
@@ -648,12 +649,12 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 					t.Fatalf("claim result = %+v, want drain/%s; stderr=%s", result, hookClaimReasonNoWork, stderr.String())
 				}
 				if len(claimFailed) != 0 {
-					t.Fatalf("claim_failed recorded for %q: a status refusal is a lost claim, not a failed write", claimFailed)
+					t.Fatalf("claim_failed recorded for %q: a refusal by the bead's own state is a lost claim, not a failed write", claimFailed)
 				}
 				if strings.Contains(stderr.String(), "skipping") {
 					t.Fatalf("stderr reports a skipped claim for a lost one: %s", stderr.String())
 				}
-				if want := []string{"bd update work-1 --claim --json", "bd show --json work-1"}; !reflect.DeepEqual(ran, want) {
+				if want := []string{"bd update --claim --json -- work-1", "bd show --json -- work-1"}; !reflect.DeepEqual(ran, want) {
 					t.Fatalf("bd ran %q, want the refused claim, then one read naming the holder %q", ran, want)
 				}
 			})

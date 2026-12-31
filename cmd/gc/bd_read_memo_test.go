@@ -80,10 +80,14 @@ func (f *fixtureBd) run(_ string, name string, args ...string) ([]byte, error) {
 }
 
 func (f *fixtureBd) update(args []string) error {
+	// BdStore passes flags first and the bead id after "--".
 	var id string
+	if i := slices.Index(args, "--"); i >= 0 && i+1 < len(args) {
+		id = args[i+1]
+		args = args[:i]
+	}
 	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "--set-metadata" && i+1 < len(args):
+		if args[i] == "--set-metadata" && i+1 < len(args) {
 			k, v, _ := strings.Cut(args[i+1], "=")
 			for j := range f.rows {
 				if f.rows[j].ID == id {
@@ -92,8 +96,6 @@ func (f *fixtureBd) update(args []string) error {
 				}
 			}
 			return fmt.Errorf("fixture bd: no issue %q", id)
-		case !strings.HasPrefix(args[i], "-"):
-			id = args[i]
 		}
 	}
 	return fmt.Errorf("fixture bd: unsupported update %v", args)

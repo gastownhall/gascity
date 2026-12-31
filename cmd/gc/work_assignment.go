@@ -325,7 +325,8 @@ const (
 // fence is at the write:
 //
 //  1. Where the store has a guarded update (beads.AssignmentGuardedUpdaterFor:
-//     BdStore with `bd update --if-status --if-assignee`), the backend checks
+//     BdStore with `bd update --if-status --if-assignee`, or NativeDoltStore's
+//     lifecycle update with expected status and assignee), the backend checks
 //     wb's status and assignee in the same write. No re-read is needed, and a
 //     mismatch is fencedReleaseChanged.
 //  2. Otherwise, where the store resolves a conditional writer

@@ -72,6 +72,15 @@ func Provision(deps Deps, req ProvisionRequest) (config.Rig, ProvisionResult, er
 		emit(ProvisionStep{Name: "rig-path-durability", Detail: durabilityWarning, Warn: true})
 	}
 
+	// Step 2.2: refuse a rig the city cannot give a readable store (a hosted
+	// work store with no connected project in the rig's directory). It runs
+	// before the clone and every write, so a refusal leaves nothing behind.
+	if deps.CheckRigStore != nil {
+		if err := deps.CheckRigStore(rigPath, req.Adopt); err != nil {
+			return config.Rig{}, result, err
+		}
+	}
+
 	// Step 2.5: clone from --git-url when the caller supports it.
 	rigPathExists, err = maybeCloneRig(deps, req, rigPath, rigPathExists)
 	if err != nil {

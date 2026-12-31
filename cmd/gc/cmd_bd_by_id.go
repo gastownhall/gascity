@@ -1113,7 +1113,7 @@ func bdByIDMayNameATableVerb(bdArgs []string) bool {
 // bdByIDResolveTableArgv resolves bdArgs against one inventory and returns the
 // command path and its positionals; ok=false when the inventory rejects the
 // argv, it asks for help, or pflag reads the command words differently from
-// cobra's lookup (see resolveBdSplitCommand).
+// cobra's lookup (see resolveBdSplitCommandFor).
 func bdByIDResolveTableArgv(inv *bdflags.Inventory, bdArgs []string) (string, []string, bool) {
 	res, err := inv.Resolve(bdArgs)
 	if err != nil || res.Help || res.DisableFlagParsing {

@@ -93,7 +93,8 @@ func TestOrderGateReadsScaleWithStoresNotOrders(t *testing.T) {
 	counts := map[int]int{}
 	for _, n := range []int{1, 10} {
 		m, ledger, binding, _, cityPath := orderGateBudgetCity(t, n)
-		m.dispatch(context.Background(), cityPath, time.Now().Add(time.Hour))
+		// Past the 1ms cooldown, inside the 30m root-only wisp bound.
+		m.dispatch(context.Background(), cityPath, time.Now().Add(time.Minute))
 		drainOrderDispatch(t, m)
 		if ledger.roundTrips != 0 {
 			t.Fatalf("%d order(s): the gate issued %d work-ledger round trip(s), want 0", n, ledger.roundTrips)
@@ -113,7 +114,7 @@ func TestOrderGateReadsScaleWithStoresNotOrders(t *testing.T) {
 	m, _, binding, aa, _ := orderGateBudgetCity(t, 10)
 	before := binding.roundTrips
 	for _, a := range aa {
-		if _, err := m.hasOpenWorkStrict(binding, a.ScopedName()); err != nil {
+		if _, err := m.hasOpenWorkStrict(binding, a.ScopedName(), nil); err != nil {
 			t.Fatalf("strict fallback for %s: %v", a.ScopedName(), err)
 		}
 	}
@@ -127,7 +128,7 @@ func TestOrderGateReadsScaleWithStoresNotOrders(t *testing.T) {
 // infra binding and never the work ledger.
 func TestOrderGateIssuesZeroLedgerReadsOnASplitCity(t *testing.T) {
 	m, ledger, binding, _, cityPath := orderGateBudgetCity(t, 4)
-	m.dispatch(context.Background(), cityPath, time.Now().Add(time.Hour))
+	m.dispatch(context.Background(), cityPath, time.Now().Add(time.Minute))
 	drainOrderDispatch(t, m)
 	if ledger.roundTrips != 0 {
 		t.Fatalf("the dispatch tick issued %d work-ledger round trip(s), want 0 — that is %v of tick at maintainer-city's RTT",
@@ -171,7 +172,8 @@ func TestOrderGateStillReadsTheLedgerOnASingleStoreCity(t *testing.T) {
 		dispatchCtx:    dispatchCtx,
 		dispatchCancel: cancel,
 	}
-	m.dispatch(context.Background(), cityPath, time.Now().Add(time.Hour))
+	// Past the 15m cooldown, inside the 30m root-only wisp bound.
+	m.dispatch(context.Background(), cityPath, time.Now().Add(20*time.Minute))
 	drainOrderDispatch(t, m)
 	if store.roundTrips == 0 {
 		t.Fatal("a single-store city's gate read nothing; the runtime plane must degrade to \"the only store there is\", never to \"no store at all\"")

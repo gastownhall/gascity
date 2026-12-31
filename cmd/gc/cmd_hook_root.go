@@ -99,6 +99,9 @@ func claimRootHookWorkWithRunner(workDir string, env []string, stores []hookStor
 		return reportClaimWorkQueryFailure(errors.New("--root cannot be combined with --drain-ack"), stderr)
 	}
 	opts.RootBeadID = strings.TrimSpace(opts.RootBeadID)
+	// The scoped frontier below is read through `gc ready`, which already
+	// applies the gc.work_outcome=blocked veto.
+	opts.WorkOutcomeVeto = false
 	opts.IdentityCandidates = hookClaimIdentityCandidates(append([]string{opts.Assignee}, opts.IdentityCandidates...)...)
 	if opts.RootBeadID == "" || strings.TrimSpace(opts.Assignee) == "" {
 		return reportClaimWorkQueryFailure(errors.New("--root requires a root bead and a claiming identity"), stderr)

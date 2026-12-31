@@ -292,6 +292,7 @@ var soleMatchProbes = map[string]string{
 	".gc/dolt-database-id":             ".gc/dolt-database-id",
 	".gc/city-id":                      ".gc/city-id",
 	".gc/bd-inventory-vouch.json":      ".gc/bd-inventory-vouch.json",
+	".gc/bd-inventory-override.json":   ".gc/bd-inventory-override.json",
 	".gc/cache/bd-inventory.json":      ".gc/cache/bd-inventory.json",
 	".gc/cache/bd-inventory.json.lock": ".gc/cache/bd-inventory.json.lock",
 	".gc/cache/tmp/**":                 ".gc/cache/tmp/bd-walk-1/x",

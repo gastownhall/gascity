@@ -121,6 +121,15 @@ func resolvePasswordWithEnv(envPass, scopeRoot, host string, port int, overrideP
 	return ReadCredentialsPassword(lookupPath, host, port)
 }
 
+// ReadStoreLocalValue returns key's value from a scope-local .beads/.env
+// file, empty when the file or the key is absent.
+func ReadStoreLocalValue(scopeRoot, key string) string {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return ""
+	}
+	return readSimpleEnvValue(filepath.Join(scopeRoot, ".beads", ".env"), key)
+}
+
 // ReadStoreLocalPassword returns the BEADS_DOLT_PASSWORD from a scope-local .beads/.env file.
 func ReadStoreLocalPassword(scopeRoot string) string {
 	if strings.TrimSpace(scopeRoot) == "" {
@@ -185,7 +194,7 @@ func projectedPort(env map[string]string) (int, bool) {
 // nothing to name.
 //
 // The path must be absolute because the child may run elsewhere (a gate runs
-// with HOME=<city> in the store directory) and because bd keeps its
+// in the store directory) and because bd keeps its
 // client_credentials token cache beside the credentials file and disables it
 // for a relative path.
 func ResolveCredentialsFile(override string) string {

@@ -31,7 +31,7 @@ Plain `gc hook` only lists routed work; it claims nothing. If you instead
 claim a bead `gc hook` returned with `gc bd update <id> --claim`, a failed
 claim means another agent holds that bead: do not work it. When gc says the
 claim "may still have landed", run the same claim once more; if it succeeds,
-the bead is yours.
+the bead is yours, and if it fails again, it is a failed claim.
 
 ## Key commands
 

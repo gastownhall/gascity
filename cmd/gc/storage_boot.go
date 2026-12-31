@@ -1103,7 +1103,7 @@ func strandRecheckNextInterval(lastCheckDuration time.Duration) time.Duration {
 const strandRecheckRefreshMargin = time.Minute
 
 // strandRecheckRefreshAhead is how long a remote work store's recheck waits,
-// after a tick that took d and published a lease, before its next tick: early
+// after a tick that took d, before its next tick: early
 // enough that the next tick, up to strandRecheckRefreshMargin slower than this
 // one, publishes its lease before this one lapses. Such a lease is fresh for
 // strandRecheckFreshCap once d passes half a minute (strandRecheckFreshness
@@ -1205,16 +1205,11 @@ type strandRecheck struct {
 	// last printed, or "" once a definitive tick captured a basis again.
 	basisFault string
 	// remote is set when this city's work store answers remotely
-	// (workStoreReadsRemotely): its census may run for minutes, so after a
-	// tick that published a lease the next tick refreshes it ahead of its
-	// lapse (nextInterval). Read once at construction: a work store's backend
-	// does not change under a running controller.
+	// (workStoreReadsRemotely): its census may run for minutes, so the next
+	// tick refreshes the lease ahead of its lapse (nextInterval). Read once at
+	// construction: a work store's backend does not change under a running
+	// controller.
 	remote bool
-	// lastTickPublished is set by a tick that published a definitive lease,
-	// and cleared by every other tick: a failed, panicked or quiescent one.
-	// Only after one does a remote recheck refresh ahead; after any other the
-	// adaptive cadence spaces the next attempt (nextInterval).
-	lastTickPublished bool
 }
 
 // newStrandRecheck seeds the recheck with the verdict the gate served on, so
@@ -1237,17 +1232,19 @@ func newStrandRecheck(routes *storageRoutes, cityPath string, rec events.Recorde
 }
 
 // nextInterval is the wait before this recheck's next tick (run): the
-// adaptive cadence, strandRecheckNextInterval. On a remote work store, after
-// a tick that published a lease, it is shortened to strandRecheckRefreshAhead
-// so the next tick refreshes that lease before it lapses. After any other
-// tick — failed, panicked or skipped as quiescent — the adaptive cadence alone
-// applies: it spaces the next attempt in proportion to what the last one
-// cost, while the last good lease stays served within its own cap
-// (extendLeaseOnTransientFailure), never past it. A local work store keeps
-// the adaptive cadence always, as does the kill switch.
+// adaptive cadence, strandRecheckNextInterval. On a remote work store it is
+// shortened to strandRecheckRefreshAhead after every tick, so the next tick
+// refreshes the lease before it lapses — after a failed or panicked tick as
+// after one that published. The adaptive cadence there would wait ten times
+// as long as the failed attempt took: after a census that failed at three
+// minutes, half an hour, with the last good lease lapsing at its cap
+// (extendLeaseOnTransientFailure) long before and every one-shot left with no
+// lease to accept. The refresh-ahead is never shorter than the floor, nor than
+// the attempt itself, so a failing store is still not retried back to back. A
+// local work store keeps the adaptive cadence always, as does the kill switch.
 func (s *strandRecheck) nextInterval() time.Duration {
 	next := strandRecheckNextInterval(s.lastCheckDuration)
-	if !s.remote || !s.lastTickPublished || containmentLeaseDisabled() {
+	if !s.remote || containmentLeaseDisabled() {
 		return next
 	}
 	return min(next, strandRecheckRefreshAhead(s.lastCheckDuration))
@@ -1271,7 +1268,6 @@ func strandRecheckKey(report infraMigrationReport) string {
 // city, and a report-only probe must never take it down.
 func (s *strandRecheck) tick() {
 	takenAt := time.Now()
-	s.lastTickPublished = false
 	defer func() {
 		if r := recover(); r != nil {
 			if s.stderr != nil {
@@ -1284,7 +1280,7 @@ func (s *strandRecheck) tick() {
 			// as the report.Transient branch below, rather than left to age
 			// on the normal cadence as though nothing had gone wrong.
 			s.lastCheckDuration = time.Since(takenAt)
-			s.extendLeaseOnTransientFailure(takenAt, true)
+			s.extendLeaseOnTransientFailure(takenAt, true, false)
 		}
 	}()
 	if s.quiescent != nil && s.quiescent() {
@@ -1299,8 +1295,14 @@ func (s *strandRecheck) tick() {
 	report.Target = s.target
 	report.CheckedAt = takenAt
 	if report.Outcome == infraMigrationUncheckable {
-		if report.Transient || s.faulted {
-			if report.Transient && s.stderr != nil {
+		// A remote work store that refused or timed out the read gave no
+		// answer about the ledger (workStoreGaveNoAnswer). That is transient
+		// here even where the gate's own classification is not (a 429): the
+		// last good lease is kept within its cap, flagged as resting on a
+		// no-answer, rather than withdrawn.
+		noAnswer := s.remote && !containmentLeaseDisabled() && workStoreGaveNoAnswer(report.Fault)
+		if report.Transient || noAnswer || s.faulted {
+			if (report.Transient || noAnswer) && s.stderr != nil {
 				fmt.Fprintf(s.stderr, "%s: the strand recheck could not run this time: %v\n", s.logPrefix, report.Fault) //nolint:errcheck // best-effort stderr
 			}
 			// Q3: a transient failure must not drop the lease a definitive
@@ -1310,7 +1312,7 @@ func (s *strandRecheck) tick() {
 			// to strandRecheckFreshCap past its own TakenAt (owner decision
 			// Q3): a lease never outlives that cap no matter how long the
 			// recheck keeps failing.
-			s.extendLeaseOnTransientFailure(takenAt, report.FaultFromWorkStore)
+			s.extendLeaseOnTransientFailure(takenAt, report.FaultFromWorkStore, noAnswer)
 			return
 		}
 		// A standing (non-transient) fault is not a lease to keep stale: it
@@ -1335,7 +1337,6 @@ func (s *strandRecheck) tick() {
 	// from the capture (captureContainmentBasis).
 	s.noteBasisCapture(report.basisErr)
 	s.publishLease(report, takenAt)
-	s.lastTickPublished = s.routes != nil && s.routes.lease.Load() != nil
 	key := strandRecheckKey(report)
 	if key == s.last && !s.faulted {
 		return
@@ -1419,7 +1420,14 @@ func (s *strandRecheck) noteBasisCapture(basisErr error) {
 // work-store read could be followed by one attempt that fails for an
 // unrelated reason, and the caller would then accept a lease whose
 // staleness the work-store fault is still the true cause of.
-func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromWorkStore bool) {
+//
+// noAnswer, meaningful with fromWorkStore, says that work-store failure was a
+// no-answer from a remote work store (workStoreGaveNoAnswer). It carries onto
+// the lease as RecheckFailureNoAnswer only while every work-store failure in
+// the streak was one: the first work-store failure sets it from noAnswer,
+// and any later work-store failure that is not one clears it until a
+// definitive tick. A failure elsewhere leaves it as it was.
+func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromWorkStore, noAnswer bool) {
 	if s.routes == nil {
 		return
 	}
@@ -1431,6 +1439,13 @@ func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromW
 	extended.FreshMS = strandRecheckFreshCap.Milliseconds()
 	extended.RecheckFailing = true
 	extended.RecheckFailureFromWorkStore = current.RecheckFailureFromWorkStore || fromWorkStore
+	switch {
+	case !fromWorkStore:
+	case current.RecheckFailureFromWorkStore:
+		extended.RecheckFailureNoAnswer = current.RecheckFailureNoAnswer && noAnswer
+	default:
+		extended.RecheckFailureNoAnswer = noAnswer
+	}
 	extended.LastAttemptAt = attemptAt
 	s.routes.lease.Store(&extended)
 }
@@ -1439,7 +1454,7 @@ func (s *strandRecheck) extendLeaseOnTransientFailure(attemptAt time.Time, fromW
 // wait; after every tick the ticker is reset to nextInterval: the adaptive
 // cadence (strandRecheckNextInterval, design doc §4.3, carry-over 1),
 // computed from s.lastCheckDuration, refreshed ahead on a remote work store
-// after a tick that published a lease. A tick a quiescent city skipped (F3)
+// (nextInterval). A tick a quiescent city skipped (F3)
 // leaves s.lastCheckDuration untouched, so the cadence simply holds at
 // whatever it last measured; a tick that panicked (carry-over 6) DOES update
 // it (to the time spent before the panic), same as a normal check. Ticks run

@@ -1886,6 +1886,7 @@ var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CONFIG_DIR":                        true,
 	bdVersionGuardEnv:                          true,
 	sharedStoreGuardEnv:                        true,
+	beads.RemoteListOneReadEnv:                 true, // the controller's http one-request list kill switch (#10321)
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,

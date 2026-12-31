@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -325,6 +326,9 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		register(reconcilerCheck)
 		register(newLedgerFeedDoctorCheck(cfg, queryLedgerFeedStatus))
 		register(&configWatcherDoctorCheck{query: queryConfigWatcherStatus})
+		// Asks only the controller socket, so it opens no store and needs
+		// no store gate: a stopped city's state is unknown.
+		register(newV2DemandReadyDoctorCheck(queryDemandReadyStatus))
 		register(doctor.NewCitySuspensionCheck(cfg))
 		// Rollout gates section: one advisory line per registered gate (value +
 		// origin + notices). Never blocks the exit code.
@@ -431,6 +435,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	if bdBatchFileCheckApplies(cityPath) {
 		register(newBdBatchFileCheck(cityPath))
 	}
+	registerWindowsSymlinksCheck(register)
 
 	// Controller check + supervisor HTTP check + session checks. Session
 	// checks are read-only reporting and register regardless of controller
@@ -525,6 +530,17 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 			registerCityStoreCheck(newCrossStoreGatesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newStorageRigsCheck(cfg, cityPath))
 			registerCityStoreCheck(newStorageSplitCheck(cfg, cityPath))
+			registerCityStoreCheck(newFullScanHeadroomCheck(cityPath, func(ctx context.Context) (beads.FullScanHeadroom, bool, error) {
+				store, err := storeFactory(cityPath)
+				if err != nil {
+					return beads.FullScanHeadroom{}, false, fmt.Errorf("opening the city bead store: %w", err)
+				}
+				// The factory hands out the store under cmd/gc's bead-policy
+				// layer, which beads.As does not see through: count the engine
+				// below it.
+				base, _, _ := unwrapBeadPolicyStore(store)
+				return beads.FullScanHeadroomOf(ctx, base)
+			}))
 			registerCityStoreCheck(newDanglingBlockingEdgesCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newHoldLabelRoutedToCheck(cfg, cityPath, storeFactory))
 			registerCityStoreCheck(newPoolIdleRoutedWorkCheck(cfg, cityPath, storeFactory))

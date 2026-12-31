@@ -79,6 +79,16 @@ var SupersededBundledPackImportVersions = []string{
 	"sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae",
 	// The pin v1.5.2 shipped from hotfix/v1.5.2-bd140 ([release-only] a68586f27, #9934, after #9902).
 	"sha:5618ef7125124542c1765d6cfe50dfcd975b126a",
+	// The pin v1.6.0-rc1 shipped from release/v1.6.0 ([release-only] re-pin, #10346).
+	"sha:f5ced5344f4df3bc70f28bf25a84bce55191d5a2",
+	// The pin v1.6.0-rc2 shipped from release/v1.6.0 ([release-only] re-pin, #10415).
+	"sha:a0522d1104c6f59eee1b9b17a5b4628dfeb6b3b5",
+	// The pin of release/v1.6.0 after the bd v1.5.0-rc.3 pin (#10437), before the bd v1.5.0 pin ([release-only] re-pin in #10439).
+	"sha:efc491039c42c1044c37de43c152163472682df6",
+	// The pin v1.6.0 shipped from release/v1.6.0 ([release-only] re-pin in #10445).
+	"sha:f303a89de847d5f186ef31d6604f04bd0ac48af0",
+	// The pin v1.6.1 shipped from release/v1.6.0 ([release-only] re-pin in #10464).
+	"sha:567d1e39c4f5382dca477449287c292298d3762c",
 }
 
 // SupersededPublicGastownPackVersions lists previous canonical pins for the

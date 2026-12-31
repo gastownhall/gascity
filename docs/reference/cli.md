@@ -2348,6 +2348,33 @@ at the head of the queue never hides the work behind it. An exclusion does
 not take back a claim the session already started: with --drain-ack it is
 still the started claim the session must finish.
 
+A bead whose blocking dependency (blocks, waits-for or conditional-blocks)
+closed with gc.work_outcome=blocked is not ready to gc, unless that
+dependency is a formula step whose gc.outcome is pass. bd's ready does not
+know the key, so where bd serves the work query (the default query on a city
+that relocates no class reads bd ready), --claim checks each candidate just
+before claiming it, as gc's own ready read does. On a store bd serves from
+its own Dolt engine the default query's rows carry their dependencies, so a
+candidate costs one read of its blockers when it has a blocking one;
+elsewhere, and for a custom work_query, its dependencies are read first.
+Once a candidate is passed over, the rest of the store's rows are checked
+together, so a claim makes at most two reads of each kind per store, and a
+read that fails is retried as the work query is. A candidate whose check
+cannot be read is not claimed, and only it; when nothing is then claimed,
+--claim exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when
+the store did not answer, else 1) and writes no drain result. Work the
+session already holds in progress is resumed without the check.
+
+The default query cuts each tier to a window before the check runs, so
+withheld beads can fill a window and hide the work behind it. A store whose
+read claimed nothing because of them is read again past them, with every
+window grown by the withheld beads and one page, up to three times; then
+--claim drains no_work and says why. A read past them that found nothing is
+not repeated for one patrol interval while the store's answer is unchanged.
+A custom work_query is not read again. The check applies to gc hook claims
+and to gc's dispatch; explicit sling and raw bd claims are operator-directed
+and not checked.
+
 The agent is determined from $GC_AGENT or a positional argument.
 
 ```
@@ -2671,7 +2698,7 @@ gc init --template gascity --default-provider claude \
 | `--adopt-store` | bool |  | initialize even though the directory already holds a .gc/store binding (a previous city's infrastructure state); without it gc init refuses |
 | `--allow-supervisor-mismatch` | bool |  | register the city even when the running supervisor is a different gc installation than this binary |
 | `--beads-target` | string |  | beads target selector: local or external (or GC_BEADS_TARGET); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or GC_DOLT_HOST/GC_DOLT_PORT/GC_DOLT_DATABASE); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector |
-| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.5.0, selector or not, including the legacy --dolt-host alias |
+| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.6.0, selector or not, including the legacy --dolt-host alias |
 | `--bootstrap-profile` | string |  | bootstrap profile to apply for hosted/container defaults |
 | `--default-provider` | string |  | default readiness-aware provider to select from --providers |
 | `--dolt-database` | string |  | hosted beads project database, e.g. bd_prj_… (or GC_DOLT_DATABASE); required with --dolt-host |
@@ -6108,13 +6135,29 @@ gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
 binary again.
 
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.
+
 ```
 gc storage vouch-bd [flags]
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dry-run` | bool |  | with --override: print what gc bd would refuse on the build, and write no record and no event |
+| `--note` | string |  | with --override: a note recorded with the override, which gc doctor shows |
+| `--override` | bool |  | record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only) |
 | `--rig` | string |  | vouch for this rig's bd instead of the city's |
+| `--sha256` | string |  | with --override: the full sha256 of the bd binary gc runs for the scope |
 
 ## gc supervisor
 

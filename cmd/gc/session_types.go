@@ -385,6 +385,18 @@ const (
 	// cheap pane read.
 	rateLimitPeekLines = 120
 
+	// stalledSessionDialogDismissMaxAttempts bounds how many reconcile ticks
+	// of one progress stall may dismiss a blocking dialog instead of letting
+	// the stall gates decide. A dismissal that takes leaves the dialog gone,
+	// so the budget is spent only on a dialog that keeps coming back; once it
+	// is spent no more keys are sent and the session is not parked forever.
+	stalledSessionDialogDismissMaxAttempts = 3
+
+	// dialogDismissAttemptsMetadataKey keeps the dismissals of the current
+	// stall on the session row, so the budget above survives the stateless
+	// per-tick reconciler. It is reset once the session progresses.
+	dialogDismissAttemptsMetadataKey = "dialog_dismiss_attempts"
+
 	// crashEventPaneOutputMaxLines bounds the pane capture embedded in a
 	// session.crashed event's Message field. Classifiers need the full
 	// rateLimitPeekLines capture, but the event log does not: an unbounded

@@ -22,8 +22,8 @@ import (
 // stores run (cityBDBinary), never an unrelated bd on PATH.
 //
 // The ceiling is exclusive: it is the first bd series this gc has never been
-// qualified against. A prerelease counts as its release, so 1.5.0-rc.1 is
-// refused and 1.4.0-rc.4 is accepted. Every message, hint and help string is
+// qualified against. A prerelease counts as its release, so 1.6.0-rc.1 is
+// refused and 1.5.0-rc.1 is accepted. Every message, hint and help string is
 // built from these two constants, so moving the range is a change to them
 // alone. scripts/bd_version_pin_test.go ties the floor to deps.env
 // BD_PREV_VERSION and the ceiling to the series gc links (go.mod's beads)
@@ -34,7 +34,7 @@ import (
 // bd here.
 const (
 	bdSupportedMin          = bdMinVersion
-	bdSupportedMaxExclusive = "1.5.0"
+	bdSupportedMaxExclusive = "1.6.0"
 
 	// bdVersionGuardEnv set to exactly "warn" downgrades an out-of-range bd
 	// from a refusal to a warning (the v1.5.2 name and semantics).
@@ -153,7 +153,7 @@ func majorMinor(version string) (major, minor int, ok bool) {
 const bdOutOfRangeMarker = "; this gc supports bd >= "
 
 // bdUnsupportedMessage states an out-of-range bd and the supported range:
-// "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.5.0)".
+// "bd (found v1.3.4; this gc supports bd >= 1.4.0 and < 1.6.0)".
 func bdUnsupportedMessage(v bdVersionVerdict) string {
 	return fmt.Sprintf("bd (found v%s; %s)", v.Version, bdSupportedRangeText())
 }

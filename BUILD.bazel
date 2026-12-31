@@ -293,6 +293,7 @@ go_library(
 # Repo-root metadata consumed as runfiles by repo-lint tests (//scripts,
 # //scripts/cipolicy, //scripts/prwatchdog, //test/qualification, ...).
 exports_files([
+    ".bazelignore",
     ".bazelrc",
     ".bazelversion",
     "MODULE.bazel",
@@ -311,6 +312,7 @@ exports_files([
 filegroup(
     name = "repo_meta",
     srcs = [
+        ":.bazelignore",
         ":.gitignore",
         ":.golangci.yml",
         ":.trivyignore.yaml",
@@ -586,6 +588,7 @@ filegroup(
         "//internal/testpolicy/waiverclock:bazel_repo_srcs",
         "//internal/testpolicy/waiverexpiry:bazel_repo_srcs",
         "//internal/testutil:bazel_repo_srcs",
+        "//internal/testutil/bdserve:bazel_repo_srcs",
         "//internal/testutil/providerledger:bazel_repo_srcs",
         "//internal/transcriptmeta:bazel_repo_srcs",
         "//internal/usage:bazel_repo_srcs",
@@ -886,6 +889,7 @@ filegroup(
         "//internal/testpolicy/waiverclock:bazel_go_srcs",
         "//internal/testpolicy/waiverexpiry:bazel_go_srcs",
         "//internal/testutil:bazel_go_srcs",
+        "//internal/testutil/bdserve:bazel_go_srcs",
         "//internal/testutil/providerledger:bazel_go_srcs",
         "//internal/transcriptmeta:bazel_go_srcs",
         "//internal/usage:bazel_go_srcs",
@@ -1183,6 +1187,7 @@ filegroup(
         "//internal/testpolicy/waiverclock:bazel_go_test_srcs",
         "//internal/testpolicy/waiverexpiry:bazel_go_test_srcs",
         "//internal/testutil:bazel_go_test_srcs",
+        "//internal/testutil/bdserve:bazel_go_test_srcs",
         "//internal/testutil/providerledger:bazel_go_test_srcs",
         "//internal/transcriptmeta:bazel_go_test_srcs",
         "//internal/usage:bazel_go_test_srcs",

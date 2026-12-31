@@ -503,7 +503,7 @@ func migrationSourceLaneRefusal(diag beads.BeadsDiagnostic) error {
 	case beads.BeadsGateBdHooks:
 		remedy = "Executable bd hooks in .beads/hooks must fire on every write, and only the bd CLI runs them. Remove or disable them for this run and put them back after, or wait for bd to report edge payloads (ga-qcpgy)"
 	case string(contract.PreflightCheckVersionCompat):
-		remedy = "bd's schema and this build disagree. Run `bd migrate` on the work store, then run this again"
+		remedy = "bd's schema and this build's beads library disagree. If the work store is behind, upgrade every bd that shares it to this build's beads series, then give bd's consent to migrate it: `bd migrate schema`, or the form bd asks for (a proxied-server store, gc's default, needs `bd migrate schema --force` with the city stopped). If it is ahead, use a gc build that links its series. Then run this again"
 	case beads.BeadsGateForceFallback:
 		remedy = "GC_BEADS_FORCE_FALLBACK=1 pins every store to the bd CLI. Unset it for this run"
 	case string(contract.PreflightCheckMetadataBackend):

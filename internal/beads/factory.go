@@ -636,6 +636,9 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 	if marker, ok := native.(libraryExtensionStoreMarker); ok {
 		marker.markLibraryExtensionStore()
 	}
+	if ledger, ok := native.(remoteLedgerNoter); ok {
+		ledger.noteRemoteLedger(libraryOpenRetryKey(opts.ScopeRoot))
+	}
 	return opts.stampedResult(StoreOpenResult{
 		Store: native,
 		Diagnostic: BeadsDiagnostic{
@@ -651,6 +654,14 @@ func (opts StoreOpenOptions) openLibraryExtensionStore(ctx context.Context, prov
 // succeeds. See NativeDoltStore.markLibraryExtensionStore.
 type libraryExtensionStoreMarker interface {
 	markLibraryExtensionStore()
+}
+
+// remoteLedgerNoter is implemented by a store that can be told which remote
+// ledger it reads (NativeDoltStore), so its full scans share the process's
+// one-request cool-down for that ledger with every other store of it. See
+// NativeDoltStore.noteRemoteLedger.
+type remoteLedgerNoter interface {
+	noteRemoteLedger(key string)
 }
 
 // openProxiedNative is the proxied-server arm.
