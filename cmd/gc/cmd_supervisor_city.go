@@ -29,7 +29,7 @@ var (
 	// supervisorCityAbsoluteCeiling bounds the outer wall-clock wait for
 	// `gc start` and `gc register`, measured once and never renewed —
 	// a hard backstop layered on top of supervisorCityReadyTimeout's
-	// per-tick budget. Cities needing a larger ceiling bump it via
+	// start_ready_timeout deadline. Cities needing a larger ceiling bump it via
 	// [daemon].start_ready_absolute_ceiling. Tests override this variable
 	// directly.
 	supervisorCityAbsoluteCeiling = config.DefaultStartReadyAbsoluteCeiling
@@ -115,7 +115,10 @@ func supervisorCityStartTimeout(cityPath string) time.Duration {
 // supervisorCityStartTimeout, it is never extended by
 // [session].startup_timeout: it is meant as a hard ceiling that catches a
 // wedged start regardless of cause, so one slow session escape-hatching the
-// per-tick budget must not also stretch the ceiling.
+// start_ready_timeout budget must not also stretch the ceiling. An explicit
+// [daemon].start_ready_absolute_ceiling always wins; without one, an explicit
+// [daemon].start_ready_timeout above the default ceiling raises the ceiling to
+// match.
 func supervisorCityStartAbsoluteCeiling(cityPath string) time.Duration {
 	ceiling := supervisorCityAbsoluteCeiling
 	cfg, err := loadCityConfig(cityPath, io.Discard)
@@ -126,7 +129,14 @@ func supervisorCityStartAbsoluteCeiling(cityPath string) time.Duration {
 	// Only honor an explicit value so tests can shrink the ceiling via the
 	// package variable without the daemon default silently dominating.
 	if cfg.Daemon.StartReadyAbsoluteCeiling != "" {
-		ceiling = cfg.Daemon.StartReadyAbsoluteCeilingDuration()
+		return cfg.Daemon.StartReadyAbsoluteCeilingDuration()
+	}
+	// With no explicit ceiling, an operator who already sized
+	// start_ready_timeout above the default keeps that full budget.
+	if cfg.Daemon.StartReadyTimeout != "" {
+		if ready := cfg.Daemon.StartReadyTimeoutDuration(); ready > ceiling {
+			ceiling = ready
+		}
 	}
 	return ceiling
 }
@@ -678,9 +688,9 @@ func waitForSupervisorCity(cityPath string, wantRunning bool, timeout time.Durat
 	deadline := time.Now().Add(timeout)
 	// The absolute ceiling is a hard wall-clock backstop scoped to the
 	// start/register wait only: it is computed once, up front, and never
-	// renewed, independently of the per-tick deadline above. The
+	// renewed, independently of the start_ready_timeout deadline above. The
 	// wantRunning=false stop/unregister wait is governed solely by the
-	// per-tick deadline.
+	// timeout its caller passes in.
 	var absDeadline time.Time
 	var absCeiling time.Duration
 	if wantRunning {
@@ -718,9 +728,9 @@ func waitForSupervisorCity(cityPath string, wantRunning bool, timeout time.Durat
 		}
 		if wantRunning && time.Now().After(absDeadline) {
 			if lastStatus == "" {
-				return fmt.Errorf("city did not become ready under supervisor within the %s absolute start ceiling (supervisor never reported any startup status for it; run 'gc trace' to inspect what stalled)", absCeiling)
+				return fmt.Errorf("city did not become ready under supervisor within the %s absolute start ceiling (supervisor never reported any startup status for it; run 'gc trace' to inspect what stalled, or increase [daemon].start_ready_absolute_ceiling if the city is still making progress)", absCeiling)
 			}
-			return fmt.Errorf("city did not become ready under supervisor within the %s absolute start ceiling (last known status %q; run 'gc trace' to inspect what stalled)", absCeiling, lastStatus)
+			return fmt.Errorf("city did not become ready under supervisor within the %s absolute start ceiling (last known status %q; run 'gc trace' to inspect what stalled, or increase [daemon].start_ready_absolute_ceiling if the city is still making progress)", absCeiling, lastStatus)
 		}
 		if time.Now().After(deadline) {
 			if wantRunning {

@@ -2975,6 +2975,57 @@ name = "mayor"
 	}
 }
 
+func TestSupervisorCityStartAbsoluteCeilingFollowsLongerStartReadyTimeout(t *testing.T) {
+	tests := []struct {
+		name   string
+		daemon string
+		want   time.Duration
+	}{
+		{
+			name:   "longer start_ready_timeout raises the unset ceiling",
+			daemon: `start_ready_timeout = "30m"`,
+			want:   30 * time.Minute,
+		},
+		{
+			name:   "shorter start_ready_timeout leaves the default ceiling",
+			daemon: `start_ready_timeout = "10m"`,
+			want:   20 * time.Minute,
+		},
+		{
+			name: "explicit ceiling wins over a longer start_ready_timeout",
+			daemon: `start_ready_timeout = "30m"
+start_ready_absolute_ceiling = "10m"`,
+			want: 10 * time.Minute,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`
+[workspace]
+name = "big-city"
+
+[daemon]
+`+tc.daemon+`
+
+[[agent]]
+name = "mayor"
+`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			oldCeiling := supervisorCityAbsoluteCeiling
+			supervisorCityAbsoluteCeiling = 20 * time.Minute
+			t.Cleanup(func() { supervisorCityAbsoluteCeiling = oldCeiling })
+
+			got := supervisorCityStartAbsoluteCeiling(cityPath)
+			if got != tc.want {
+				t.Errorf("supervisorCityStartAbsoluteCeiling = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSupervisorCityAbsoluteCeilingDefaultMatchesConfigDefault(t *testing.T) {
 	// The package-level default must track config.DefaultStartReadyAbsoluteCeiling
 	// so production cities get the configured ceiling when no explicit
@@ -3052,7 +3103,7 @@ func TestWaitForSupervisorCityAbsoluteCeilingErrorNamesStalledPhaseAndPoolBootCo
 		t.Fatal("waitForSupervisorCity returned nil, want absolute-ceiling error")
 	}
 	got := err.Error()
-	for _, want := range []string{"5ms", "running_pool_on_boot", "3/9", "brief-shuffler", "gc trace"} {
+	for _, want := range []string{"5ms", "running_pool_on_boot", "3/9", "brief-shuffler", "gc trace", "start_ready_absolute_ceiling"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("error = %q, want %q", got, want)
 		}
@@ -3086,7 +3137,7 @@ func TestWaitForSupervisorCityAbsoluteCeilingErrorDistinguishesNoProgressEver(t 
 		t.Fatal("waitForSupervisorCity returned nil, want absolute-ceiling error")
 	}
 	got := err.Error()
-	for _, want := range []string{"5ms", "never reported", "gc trace"} {
+	for _, want := range []string{"5ms", "never reported", "gc trace", "start_ready_absolute_ceiling"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("error = %q, want %q", got, want)
 		}
