@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -520,10 +521,13 @@ func TestReadyRigLegStoresNeverOpensAStorelessRigAndStillFailsLoud(t *testing.T)
 	prev := readyRigStoreOpener
 	t.Cleanup(func() { readyRigStoreOpener = prev })
 	for name, cityPath := range storelessRigCityPaths(t) {
+		var openedMu sync.Mutex
 		opened := map[string]int{}
 		readyRigStoreOpener = func(*config.City) rigStoreOpener {
 			return func(rigPath, _ string) (beads.Store, error) {
+				openedMu.Lock()
 				opened[filepath.Base(rigPath)]++
+				openedMu.Unlock()
 				if strings.Contains(rigPath, "stored-fails") {
 					return nil, errors.New("dolt: connection refused")
 				}
@@ -538,7 +542,10 @@ func TestReadyRigLegStoresNeverOpensAStorelessRigAndStillFailsLoud(t *testing.T)
 		if _, ok := stores["broken"]; ok || stores["healthy"] == nil {
 			t.Errorf("%s: rig legs = %v, want healthy only", name, sortedStoreNames(stores))
 		}
-		if opened[filepath.Base(cfg.Rigs[0].Path)] != 0 {
+		openedMu.Lock()
+		storelessRigOpens := opened[filepath.Base(cfg.Rigs[0].Path)]
+		openedMu.Unlock()
+		if storelessRigOpens != 0 {
 			t.Errorf("%s: the store-less rig was opened", name)
 		}
 		failing := filepath.Join(t.TempDir(), "stored-fails")
