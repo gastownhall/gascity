@@ -109,6 +109,7 @@ func NewProviderWithConfig(cfg Config) *Provider {
 // and runtime readiness polling. Steps are conditional on Config fields;
 // an agent with no startup hints gets fire-and-forget.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (err error) {
+	ops := p.startOps(cfg, true)
 	// A handback belongs to this start alone: cleared before anything can
 	// return, and again when the start fails, so its caller takes only the
 	// nudge of a start that succeeded.
@@ -120,7 +121,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 	}()
 	if cfg.FreshOnly {
 		// Refuse a held name before any file is staged or pre_start runs.
-		if err := refuseHeldName(p.startOps(cfg, true), name); err != nil {
+		if err := refuseHeldName(ops, name); err != nil {
 			return err
 		}
 	}
@@ -129,6 +130,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 		return fmt.Errorf("ensuring instance token: %w", err)
 	}
 	cfg.Env = injectSessionRuntimeHintsEnv(cfg.Env, cfg)
+	// Include the instance token generated after the initial occupancy check.
+	ops.secrets = runtime.SetupCommandSecrets(cfg.Env)
 
 	// Store workDir for CopyTo.
 	if cfg.WorkDir != "" {
@@ -144,7 +147,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (
 	// Start types into the incarnation it creates, never under a caller's
 	// input fence (FI9).
 	ctx = withoutInputFence(ctx)
-	err = doStartSession(ctx, p.startOps(cfg, true), name, cfg, p.cfg.SetupTimeout)
+	err = doStartSession(ctx, ops, name, cfg, ops.limits.SetupTimeout)
 	if err == nil {
 		p.cache.Invalidate()
 		return nil
@@ -291,7 +294,8 @@ func (p *Provider) cleanupFailedStart(name string, cfg runtime.Config) {
 // RunLive re-applies session_live commands to a running session.
 // Called by the reconciler when only session_live config has changed.
 func (p *Provider) RunLive(name string, cfg runtime.Config) error {
-	runSessionLive(context.Background(), p.startOps(cfg, false), name, cfg, os.Stderr, p.cfg.SetupTimeout)
+	ops := p.startOps(cfg, false)
+	runSessionLive(context.Background(), ops, name, cfg, os.Stderr, ops.limits.SetupTimeout)
 	return nil
 }
 
@@ -306,6 +310,7 @@ func (p *Provider) RunLive(name string, cfg runtime.Config) error {
 // re-stage files (those are provision-half and unchanged on a launch-only change),
 // and on failure it leaves the warm box in place rather than tearing it down.
 func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	ops := p.startOps(cfg, false)
 	// The runtime dir is what makes the startup-nudge and start-crash
 	// diagnostics reachable. Relaunch and RunLive passed "" here, so an
 	// unconfirmed startup nudge on this path was suppressed by
@@ -314,7 +319,7 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	// is predicated on.
 	// Like Start, never under a caller's input fence (FI9).
 	p.tm.handbacks.set(name, "")
-	if err := doRelaunchSession(withoutInputFence(ctx), p.startOps(cfg, false), name, cfg, p.cfg.SetupTimeout); err != nil {
+	if err := doRelaunchSession(withoutInputFence(ctx), ops, name, cfg, ops.limits.SetupTimeout); err != nil {
 		p.tm.handbacks.set(name, "")
 		return err
 	}
@@ -1582,6 +1587,7 @@ type startOps interface {
 // city runtime root under which start-crash diagnostics are persisted; empty
 // disables the durable capture.
 type tmuxStartOps struct {
+	limits     SessionLimits
 	tm         *Tmux
 	runtimeDir string
 	// setupMaxTimeout enables the activity-aware setup budget
@@ -1629,11 +1635,15 @@ type tmuxStartOps struct {
 // TestProductionStartOpsCarryRuntimeDir asserts this stays the only
 // production construction, so the defect cannot recur by omission.
 func (p *Provider) startOps(cfg runtime.Config, freshStart bool) *tmuxStartOps {
-	return newTmuxStartOps(p.tm, p.cfg.RuntimeDir, p.cfg.SetupMaxTimeout, cfg, freshStart)
+	limits := p.tm.limits()
+	ops := newTmuxStartOps(p.tm, p.cfg.RuntimeDir, limits.SetupMaxTimeout, cfg, freshStart)
+	ops.limits = limits
+	return ops
 }
 
 func newTmuxStartOps(tm *Tmux, runtimeDir string, setupMaxTimeout time.Duration, cfg runtime.Config, freshStart bool) *tmuxStartOps {
 	return &tmuxStartOps{
+		limits:          tm.cfg.Limits(),
 		tm:              tm,
 		runtimeDir:      runtimeDir,
 		setupMaxTimeout: setupMaxTimeout,
@@ -1921,7 +1931,7 @@ func writeSessionDiagnosticFile(runtimeDir, name, filename, content string) (str
 }
 
 func (o *tmuxStartOps) sendKeys(name, text string) error {
-	err := o.tm.nudgeStartupSession(name, text)
+	err := o.tm.nudgeStartupSessionWithLimits(name, text, o.limits)
 	if !o.freshStart {
 		// Relaunch and RunLive drive a box this startup did not create, and
 		// Provider.Relaunch documents that a failure leaves it in place. Report

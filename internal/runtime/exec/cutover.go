@@ -82,10 +82,16 @@ func seamBacked(raw *Provider) *seamBackedProvider {
 	return &seamBackedProvider{Provider: runtime.NewProviderFromSeams(rt, tp), raw: raw}
 }
 
+// SetSetupTimeouts forwards reloads to the provider behind both seams.
+func (s *seamBackedProvider) SetSetupTimeouts(timeout, maximum time.Duration) {
+	s.raw.SetSetupTimeouts(timeout, maximum)
+}
+
 // Start serves a FreshOnly start from the raw provider's startFresh, which
 // never respawns into a box the seams' Provision then Launch would find;
 // every other start goes through the seams.
 func (s *seamBackedProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	ctx = s.raw.setupLimits.Pin(ctx)
 	if cfg.FreshOnly {
 		return s.raw.startFresh(ctx, name, cfg)
 	}

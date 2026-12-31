@@ -3087,8 +3087,20 @@ func (cr *CityRuntime) reloadConfigTraced(
 	// Scope the provider's process-table scan before the provider is
 	// published; the refresh reads the outgoing config, so it runs first.
 	cr.refreshProcessTableScan(nextSp, cr.cfg, nextCfg)
+	previousSession := cr.cfg.Session
 	if !cr.publishRuntimeConfig(nextCfg, nextSp, nextDops, result.Revision) {
 		return rejectSuperseded("during runtime publication")
+	}
+	if !providerChanged {
+		if previousSession.Socket != nextCfg.Session.Socket {
+			appendWarning("[session] socket change ignored by the running provider until controller restart")
+		}
+		if previousSession.RemoteMatch != nextCfg.Session.RemoteMatch {
+			appendWarning("[session] remote_match change ignored by the running provider until controller restart")
+		}
+		if acpProviderConfig(previousSession.ACP) != acpProviderConfig(nextCfg.Session.ACP) {
+			appendWarning("[session.acp] changes ignored by the running provider until controller restart")
+		}
 	}
 	if providerChanged {
 		cr.rec.Record(events.Event{

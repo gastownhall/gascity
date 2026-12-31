@@ -2,9 +2,11 @@ package main
 
 import (
 	"sync/atomic"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessiontmux "github.com/gastownhall/gascity/internal/runtime/tmux"
 )
 
 // publishRuntimeConfig keeps the loop-owned and API-visible runtime snapshots
@@ -20,6 +22,12 @@ func (cr *CityRuntime) publishRuntimeConfig(
 ) bool {
 	if cr.cs != nil && !cr.cs.updateFromRuntime(cfg, sp, revision) {
 		return false
+	}
+	if cfg != nil {
+		limits := tmuxConfigFromSession(cfg.Session, "", "").Limits()
+		if cr.cfg == nil || limits != tmuxConfigFromSession(cr.cfg.Session, "", "").Limits() {
+			publishSessionLimits(sp, limits)
+		}
 	}
 	cr.serviceStateMu.Lock()
 	cr.cfg = cfg
@@ -61,4 +69,23 @@ func (cr *CityRuntime) requestConfigReloadRetry() {
 	}
 	cr.configDirty.Store(true)
 	cr.reloadMu.Unlock()
+}
+
+// publishSessionLimits walks the accepted provider tree, including legs
+// carried across a composition change. A rejected revision never gets here.
+func publishSessionLimits(sp runtime.Provider, l sessiontmux.SessionLimits) {
+	switch p := sp.(type) {
+	case runtime.BackendsProvider:
+		for _, backend := range p.Backends() {
+			publishSessionLimits(backend.Provider, l)
+		}
+	case interface {
+		SetSessionLimits(sessiontmux.SessionLimits)
+	}:
+		p.SetSessionLimits(l)
+	case interface {
+		SetSetupTimeouts(time.Duration, time.Duration)
+	}:
+		p.SetSetupTimeouts(l.SetupTimeout, l.SetupMaxTimeout)
+	}
 }

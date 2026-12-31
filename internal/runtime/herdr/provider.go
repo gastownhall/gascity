@@ -24,6 +24,7 @@ import (
 // by name, 1:1 with gascity session names. Opt-in via the "herdr" runtime
 // selector; tmux default. See herdr-provider-design.md.
 type Provider struct {
+	setupLimits  setupcmd.Timeouts
 	c            *client
 	metaDir      string        // sidecar KV root (herdr has no per-session metadata store)
 	setupTimeout time.Duration // per-command timeout for pre_start/session_setup ([session] setup_timeout)
@@ -90,6 +91,7 @@ func (p *Provider) TeardownServer() error { return p.c.stopServer() }
 // placed workspace/tab, accepts its startup dialogs, runs session_setup, and
 // delivers the startup nudge once the agent reaches idle.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	ctx = p.setupLimits.Pin(ctx)
 	if err := p.ConfigureServer(); err != nil {
 		return fmt.Errorf("herdr: configure server: %w", err)
 	}
@@ -615,6 +617,11 @@ func (p *Provider) runPreStart(ctx context.Context, cfg runtime.Config) error {
 	return nil
 }
 
+// SetSetupTimeouts updates the host command budget for subsequent starts.
+func (p *Provider) SetSetupTimeouts(timeout, maximum time.Duration) {
+	p.setupLimits.Store(timeout, maximum)
+}
+
 // runSetupCommand executes one setup command under the provider's setup
 // budget through [setupcmd.Run], which owns the `sh -c` execution, the
 // TERM-then-KILL cancellation, the cause-bearing failure and the redacted output
@@ -632,11 +639,11 @@ func (p *Provider) runSetupCommand(ctx context.Context, cmd string, env map[stri
 	if p.c != nil {
 		cityRoot = p.c.cityRoot
 	}
-	return setupcmd.Run(ctx, cmd, env, setupcmd.Options{
+	return setupcmd.Run(ctx, cmd, env, p.setupLimits.Options(ctx, setupcmd.Options{
 		Timeout:     timeout,
 		MaxTimeout:  p.setupMaxTimeout,
 		FallbackDir: cityRoot,
-	})
+	}))
 }
 
 // closeSessionPane resolves name's pane and closes it. No pane, or a pane herdr

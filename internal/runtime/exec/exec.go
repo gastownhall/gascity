@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/execgrace"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/setupcmd"
 )
 
 // Provider implements [runtime.Provider] by delegating each operation to
@@ -29,6 +30,7 @@ import (
 // operation (treated as success for forward compatibility, except from ops
 // that cannot be unknown; see [classifyExecExit]).
 type Provider struct {
+	setupLimits  setupcmd.Timeouts
 	script       string
 	timeout      time.Duration
 	startTimeout time.Duration // used only for Start(); includes readiness polling
@@ -496,6 +498,7 @@ func (p *Provider) runWithTTY(args ...string) error {
 //
 // A [runtime.Config.FreshOnly] start is startFresh's.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	ctx = p.setupLimits.Pin(ctx)
 	if cfg.FreshOnly {
 		return p.startFresh(ctx, name, cfg)
 	}
@@ -718,6 +721,7 @@ func (p *Provider) launchAgent(ctx context.Context, name string, cfg runtime.Con
 // v2-ready welded pack the Start is FreshOnly, after `observe` confirms the
 // name absent.
 func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	ctx = p.setupLimits.Pin(ctx)
 	if p.supportsSeparableLaunch() {
 		if err := p.launchAgent(ctx, name, cfg); err != nil {
 			return err

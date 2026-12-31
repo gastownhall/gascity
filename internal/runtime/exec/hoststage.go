@@ -121,17 +121,22 @@ func (p *Provider) runHostSessionSetup(ctx context.Context, name string, cfg run
 	}
 }
 
+// SetSetupTimeouts updates the host command budget for subsequent starts.
+func (p *Provider) SetSetupTimeouts(timeout, maximum time.Duration) {
+	p.setupLimits.Store(timeout, maximum)
+}
+
 // runSetupCommand runs one host setup command under the provider's setup
 // budget through [setupcmd.Run], which owns the bounded `sh -c`, its
 // cooperative cancellation and the redacted output tail. The city's
 // directory is the working directory while GC_DIR, which a pre_start may be
 // creating, does not exist yet.
 func (p *Provider) runSetupCommand(ctx context.Context, cmd string, env map[string]string) error {
-	return setupcmd.Run(ctx, cmd, env, setupcmd.Options{
+	return setupcmd.Run(ctx, cmd, env, p.setupLimits.Options(ctx, setupcmd.Options{
 		Timeout:     p.setupTimeout,
 		MaxTimeout:  p.setupMaxTimeout,
 		FallbackDir: p.cityPath,
-	})
+	}))
 }
 
 // warnings is where non-fatal start diagnostics go: those of host-setup work,

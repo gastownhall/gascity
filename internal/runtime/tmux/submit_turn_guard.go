@@ -40,7 +40,7 @@ func (t *Tmux) awaitIdleComposerBeforeTyping(session, target string, submitKeys 
 	if marker, ok := t.stagedDraftMarkerFor(target); ok {
 		prefixes = append(prefixes, marker.promptPrefix)
 	}
-	deadline := time.Now().Add(t.cfg.NudgeReadyTimeout)
+	deadline := time.Now().Add(t.limits().NudgeReadyTimeout)
 	idle, busy := 0, false
 	for {
 		lines, err := t.CapturePaneLines(target, promptObservationLines)

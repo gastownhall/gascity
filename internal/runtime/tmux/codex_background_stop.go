@@ -214,7 +214,7 @@ func (t *Tmux) StopBackgroundWork(ctx context.Context, session string) error {
 // nudge lock so a nudge cannot paste into the composer between /stop and its
 // Enter.
 func (t *Tmux) stopCodexBackgroundTerminals(ctx context.Context, session string) error {
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	if !acquireNudgeLock(session, t.limits().NudgeLockTimeout) {
 		log.Printf("tmux: left any Codex background terminals of %q running after its interrupt: nudge lock timeout", session)
 		return nil
 	}
