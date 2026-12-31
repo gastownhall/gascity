@@ -41,6 +41,7 @@ func RunListHasMetadataKey(t *testing.T, newStore func() beads.Store) {
 			metadata map[string]string
 			close    bool
 		}{
+			{"older", map[string]string{"other": "value"}, false},
 			{"present", map[string]string{"marker": "value"}, false},
 			{"empty", map[string]string{"marker": ""}, true},
 			{"absent", map[string]string{"other": "value"}, false},
@@ -75,6 +76,19 @@ func RunListHasMetadataKey(t *testing.T, newStore func() beads.Store) {
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("IncludeClosed=%v: got %v, want %v", tc.closed, got, tc.want)
+			}
+		}
+
+		// The one matching open bead is neither the newest nor the oldest, so a
+		// limit applied before the key filter returns nothing for one of the
+		// two orders.
+		for _, order := range []beads.SortOrder{beads.SortCreatedAsc, beads.SortCreatedDesc} {
+			rows, err := s.List(beads.ListQuery{HasMetadataKey: "marker", Sort: order, Limit: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].ID != wantOpen {
+				t.Errorf("Sort=%v Limit=1: got %v, want only %s", order, rows, wantOpen)
 			}
 		}
 	})

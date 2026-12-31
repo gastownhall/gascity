@@ -1578,7 +1578,7 @@ func selectsAll(beads.Bead) bool { return true }
 // constrained only by status, time, limit or tier is a broad scan.
 func listSelects(q beads.ListQuery) func(beads.Bead) bool {
 	if len(q.IDs) == 0 && q.ParentID == "" && len(q.ParentIDs) == 0 && q.Type == "" &&
-		q.Label == "" && len(q.Metadata) == 0 && q.Assignee == "" && len(q.Assignees) == 0 {
+		q.Label == "" && len(q.Metadata) == 0 && q.HasMetadataKey == "" && q.Assignee == "" && len(q.Assignees) == 0 {
 		return nil
 	}
 	if len(q.ParentIDs) == 0 {
