@@ -337,6 +337,9 @@ func (m *Manager) interruptAndSubmitLocked(ctx context.Context, by Actor, id str
 		}
 		// Idle wait failed (e.g. timeout). Fall back to hard
 		// restart so the session isn't left in limbo.
+		if withheld := m.keylessRestartWithheld(b, sessName, hints.ProcessNames, "waiting for interrupted session to become idle", err); withheld != nil {
+			return false, withheld
+		}
 		if stopErr := runtime.StopForCleanup(m.sp, sessName); stopErr != nil {
 			return false, fmt.Errorf("stopping session after idle timeout: %w", stopErr)
 		}
@@ -345,6 +348,9 @@ func (m *Manager) interruptAndSubmitLocked(ctx context.Context, by Actor, id str
 	if err := m.waitForInterruptBoundaryLocked(ctx, b, sessName, interruptStartedAt); err != nil {
 		if mode == runtime.TurnInterruptProtocol {
 			return false, err
+		}
+		if withheld := m.keylessRestartWithheld(b, sessName, hints.ProcessNames, "waiting for interrupt boundary", err); withheld != nil {
+			return false, withheld
 		}
 		if stopErr := runtime.StopForCleanup(m.sp, sessName); stopErr != nil {
 			return false, fmt.Errorf("stopping session after interrupt boundary timeout: %w", stopErr)
@@ -362,6 +368,22 @@ func (m *Manager) interruptAndSubmitLocked(ctx context.Context, by Actor, id str
 	}
 	queued, err := m.sendLocked(ctx, by, id, b, sessName, message, resumeCommand, hints, true, nudgequeue.SourceSubmit)
 	return m.queueBehindPendingInteractionLocked(b, sessName, message, nudgequeue.SourceSubmit, queued, err)
+}
+
+// keylessRestartWithheld withholds interrupt_now's timeout restart from a
+// pool worker with no stored session key, whose resume starts a fresh
+// conversation and would replace the worker's (#9608), unless a fresh read
+// (the entry's liveAgent test) shows its agent gone; an unreadable runtime may
+// still run. The error wraps ErrInterruptOutcomeUnknown and
+// runtime.ErrRuntimeUnavailable, as restartWithheld's do.
+func (m *Manager) keylessRestartWithheld(b beads.Bead, sessName string, processNames []string, what string, waitErr error) error {
+	if strings.TrimSpace(b.Metadata["pool_managed"]) != "true" || strings.TrimSpace(b.Metadata["session_key"]) != "" {
+		return nil
+	}
+	if live, err := m.freshLiveness(sessName, processNames); err == nil && (!live.Running || !live.Alive) {
+		return nil
+	}
+	return fmt.Errorf("%s: a pool worker with no session key cannot resume its conversation, not restarting it: %w: %w (%s)", what, ErrInterruptOutcomeUnknown, runtime.ErrRuntimeUnavailable, waitErr.Error())
 }
 
 // restartAndSendLocked replaces the runtime the interrupt just stopped. The

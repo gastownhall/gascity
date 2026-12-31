@@ -2596,9 +2596,12 @@ func stopTestCityWithRecordedSessions(t *testing.T, timeout string, agents []con
 	t.Cleanup(func() { openCityStoreForStop = oldOpen })
 	openCityStoreForStop = func(string) (beads.Store, error) { return store, nil }
 
-	oldFactory := sessionProviderForStopCity
-	t.Cleanup(func() { sessionProviderForStopCity = oldFactory })
+	// A stop whose store refuses its first read builds its provider through
+	// the probe factory instead, which loads no session-bead snapshot.
+	oldFactory, oldProbe := sessionProviderForStopCity, sessionProviderForStopProbe
+	t.Cleanup(func() { sessionProviderForStopCity, sessionProviderForStopProbe = oldFactory, oldProbe })
 	sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
+	sessionProviderForStopProbe = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
 	return cityDir, cfg
 }
 
@@ -2890,6 +2893,54 @@ func TestCmdStopBodyDoesNotConfirmWhenOnlyTheRecordedSweepCannotReadTheStore(t *
 		if strings.Contains(stderr.String(), other) {
 			t.Errorf("stderr reports %q, so the injected failure did not land on the sweep alone; stderr = %q", other, stderr.String())
 		}
+	}
+}
+
+// A store read that fails once, on the check of rows left creating alone,
+// leaves that check blind to a start an interrupted controller left running,
+// though the reads before it succeed. The check's own report must withhold
+// success. A store whose every listing fails never reaches it: its first
+// refusal drops the store, and the stop reports the check unread itself.
+func TestCmdStopBodyDoesNotConfirmWhenOnlyTheCreatingCheckCannotReadTheStore(t *testing.T) {
+	fake := runtime.NewFake()
+	startStopTestSessions(t, fake, "idler-adhoc-1")
+	cityDir, cfg := stopTestCityWithRecordedSessions(t, "0s", nil, blindListProvider{fake},
+		map[string]string{"session_name": "idler-adhoc-1", "template": "idler", "state": "awake"},
+	)
+	store, err := openCityStoreForStop(cityDir)
+	if err != nil {
+		t.Fatalf("opening the test city's store: %v", err)
+	}
+	// The stop lists the city's sessions three times, in a fixed order: the
+	// sleep-reason marks, the recorded-session sweep, then the check of rows
+	// left creating. Fail the third listing only.
+	injected := errors.New("injected: session listing failed")
+	reads := &failingNthListByLabelStore{Store: store, failOn: 3, err: injected}
+	// stopTestCityWithRecordedSessions restores the real opener.
+	openCityStoreForStop = func(string) (beads.Store, error) { return reads, nil }
+
+	var stdout, stderr lockedBuffer
+	code := cmdStopBody(cityDir, cfg, false, &stdout, &stderr)
+	if calls, fired := reads.counts(); calls != 3 || fired != 1 {
+		t.Fatalf("the stop listed the city's sessions %d times with %d injected failures, want 3 listings (marks, sweep, creating check) and 1 failure; stderr = %q", calls, fired, stderr.String())
+	}
+	if code == 0 || strings.Contains(stdout.String(), "City stopped.") {
+		t.Fatalf("cmdStopBody = %d when the check of rows left creating could not read the store; stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+	// Only the check's own failed listing reports the listing error; a
+	// dropped store reports errBeadStoreDroppedForStop instead.
+	if want := "could not check for sessions left creating by an interrupted start, so they may still be running: listing the city's sessions: " + injected.Error(); !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr does not report %q; stderr = %q", want, stderr.String())
+	}
+	for _, other := range []string{"gc stop: marking sessions:", "gc stop: bead store unavailable", "could not read the city's recorded sessions"} {
+		if strings.Contains(stderr.String(), other) {
+			t.Errorf("stderr reports %q, so the injected failure did not land on the creating check alone; stderr = %q", other, stderr.String())
+		}
+	}
+	// The sweep answered, so the recorded session the runtime cannot list
+	// was found and stopped.
+	if fake.IsRunning("idler-adhoc-1") {
+		t.Errorf("recorded session idler-adhoc-1 still running; the sweep before the failed check should have stopped it; stderr = %q", stderr.String())
 	}
 }
 

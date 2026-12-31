@@ -232,8 +232,8 @@ func TestBdStoreBridgeGetCmdReturnsBead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(args): %v", err)
 	}
-	if got := strings.TrimSpace(string(argsText)); got != "show --json BD-1" {
-		t.Fatalf("get args = %q, want %q", got, "show --json BD-1")
+	if got := strings.TrimSpace(string(argsText)); got != "show --json -- BD-1" {
+		t.Fatalf("get args = %q, want %q", got, "show --json -- BD-1")
 	}
 }
 
@@ -312,7 +312,7 @@ func TestBdStoreBridgeDepListCmdReturnsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(args): %v", err)
 	}
-	if !strings.Contains(string(argsText), "dep list BD-1 --json --direction=up") {
+	if !strings.Contains(string(argsText), "dep list --json --direction=up -- BD-1") {
 		t.Fatalf("dep-list args = %q", string(argsText))
 	}
 }

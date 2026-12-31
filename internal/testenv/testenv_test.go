@@ -80,6 +80,17 @@ func TestMetricsOptOutVarsAreLeakVectors(t *testing.T) {
 	}
 }
 
+// TestK8sWorkerPodMarkerIsALeakVector pins GC_K8S_WORKER_POD into
+// LeakVectorVars: the Kubernetes provider sets it in every agent Pod's shell,
+// and a value leaked from such a shell would turn the k8s and hybrid session
+// providers a test constructs into the credential-free worker provider, so
+// the scrub must own it.
+func TestK8sWorkerPodMarkerIsALeakVector(t *testing.T) {
+	if !slices.Contains(testenv.LeakVectorVars, "GC_K8S_WORKER_POD") {
+		t.Error("GC_K8S_WORKER_POD missing from LeakVectorVars; an ambient value would swap the k8s session provider for the worker provider")
+	}
+}
+
 // TestInitDisablesDoltEventFlush verifies init() sets DOLT_DISABLE_EVENT_FLUSH
 // for every go-test binary. dolt forks a detached `dolt send-metrics` after
 // each command unless the variable is present, whatever metrics.disabled says,

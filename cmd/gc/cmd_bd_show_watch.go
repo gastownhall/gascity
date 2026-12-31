@@ -82,11 +82,10 @@ type bdShowWatchRequest struct {
 // display flags (--json, --short, --long, --refs, --children, --thread, ...)
 // and always renders the plain form, so gc drops them too.
 func (r bdShowWatchRequest) displayArgs(id string) []string {
+	// --id= is a literal local id in every pinned bd, whatever the id looks
+	// like; a positional id that starts with - or // would be read otherwise.
 	args := append([]string{}, r.Globals...)
-	if strings.HasPrefix(id, "-") {
-		return append(args, "show", "--id="+id)
-	}
-	return append(args, "show", id)
+	return append(args, "show", "--id="+id)
 }
 
 // snapshotArgs reads id as JSON for change detection.

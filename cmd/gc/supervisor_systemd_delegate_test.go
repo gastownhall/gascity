@@ -54,10 +54,10 @@ func installFakeDelegatedSystemctlWithUnitState(t *testing.T, exitCode int, stde
 // installFakeDelegatedSystemctlHangingVerb installs a shim whose
 // invocation of verb hangs (exec sleep) so tests can prove the CLI
 // bounds the systemctl wait. is-active probes report active; other
-// verbs succeed. Returns the path the shim records its argv into.
-func installFakeDelegatedSystemctlHangingVerb(t *testing.T, verb string) string {
+// verbs succeed.
+func installFakeDelegatedSystemctlHangingVerb(t *testing.T, verb string) {
 	t.Helper()
-	return installFakeDelegatedSystemctlHangingVerbWithUnitState(t, verb, 0)
+	installFakeDelegatedSystemctlHangingVerbWithUnitState(t, verb, 0)
 }
 
 // installFakeDelegatedSystemctlHangingVerbWithUnitState is
@@ -65,13 +65,38 @@ func installFakeDelegatedSystemctlHangingVerb(t *testing.T, verb string) string 
 // `is-active` probes (0 = active, non-zero = inactive), so timeout tests
 // can model whether the post-timeout liveness fallback observes a late
 // start.
-func installFakeDelegatedSystemctlHangingVerbWithUnitState(t *testing.T, verb string, isActiveExit int) string {
+func installFakeDelegatedSystemctlHangingVerbWithUnitState(t *testing.T, verb string, isActiveExit int) {
+	t.Helper()
+	installFakeDelegatedSystemctlHangingVerbSlowFirstExec(t, verb, isActiveExit, 0)
+}
+
+// installFakeDelegatedSystemctlHangingVerbSlowFirstExec is
+// installFakeDelegatedSystemctlHangingVerbWithUnitState with a shim that
+// sleeps firstExecDelay on its first exec, modeling a host that inspects a
+// newly written executable before it first runs (gascity#9556, macOS).
+// The helper execs the shim once before returning so that one-time cost
+// never lands inside a bounded delegated call: a timeout test whose
+// delegatedSystemctlJobTimeout is shorter than the shim's first start
+// would otherwise kill systemctl before it records its argv.
+func installFakeDelegatedSystemctlHangingVerbSlowFirstExec(t *testing.T, verb string, isActiveExit int, firstExecDelay time.Duration) string {
 	t.Helper()
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "systemctl-args")
-	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\ncase \" $* \" in *\" is-active \"*) exit %d ;; *\" %s \"*) exec sleep 5 ;; esac\nexit 0\n", argsFile, isActiveExit, verb)
-	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0o755); err != nil {
+	slowStart := ""
+	if firstExecDelay > 0 {
+		marker := filepath.Join(dir, "first-exec-done")
+		slowStart = fmt.Sprintf("[ -e %q ] || { : > %q; sleep %.3f; }\n", marker, marker, firstExecDelay.Seconds())
+	}
+	script := fmt.Sprintf("#!/bin/sh\n%s[ -n \"$GC_FAKE_SYSTEMCTL_WARMUP\" ] && exit 0\necho \"$@\" >> %q\ncase \" $* \" in *\" is-active \"*) exit %d ;; *\" %s \"*) exec sleep 5 ;; esac\nexit 0\n", slowStart, argsFile, isActiveExit, verb)
+	shim := filepath.Join(dir, "systemctl")
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
 		t.Fatalf("writing fake systemctl: %v", err)
+	}
+	// Warm-up exec: exits before recording argv.
+	warm := exec.Command(shim)
+	warm.Env = append(os.Environ(), "GC_FAKE_SYSTEMCTL_WARMUP=1")
+	if out, err := warm.CombinedOutput(); err != nil {
+		t.Fatalf("warming fake systemctl: %v: %s", err, out)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return argsFile
@@ -1728,6 +1753,20 @@ func TestRunStartDriftCheck_DelegatedTryRestartBoundsSystemctl(t *testing.T) {
 // while the poll retries past them, observes the replacement, and reports
 // ready.
 func TestRunStartDriftCheck_DelegatedTryRestartTimeoutThenReplacementSucceeds(t *testing.T) {
+	checkDelegatedTryRestartLateReplacement(t, 0)
+}
+
+// TestRunStartDriftCheck_DelegatedTryRestartSlowFirstShimExec is the
+// gascity#9556 regression: on a host where the fake systemctl's first exec
+// takes longer than the 300ms job bound, the bounded try-restart killed the
+// shim before it recorded its argv, so the fake unit never replaced the
+// supervisor and the drift check reported "was not replaced".
+func TestRunStartDriftCheck_DelegatedTryRestartSlowFirstShimExec(t *testing.T) {
+	checkDelegatedTryRestartLateReplacement(t, 500*time.Millisecond)
+}
+
+func checkDelegatedTryRestartLateReplacement(t *testing.T, firstExecDelay time.Duration) {
+	t.Helper()
 	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
 	setCommit("new-build-id")
 
@@ -1736,7 +1775,7 @@ func TestRunStartDriftCheck_DelegatedTryRestartTimeoutThenReplacementSucceeds(t 
 	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
 
 	setDelegationEnvForTest(t, "gascity-prod.service", "")
-	argsFile := installFakeDelegatedSystemctlHangingVerb(t, "try-restart")
+	argsFile := installFakeDelegatedSystemctlHangingVerbSlowFirstExec(t, "try-restart", 0, firstExecDelay)
 	oldJob := delegatedSystemctlJobTimeout
 	delegatedSystemctlJobTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { delegatedSystemctlJobTimeout = oldJob })
@@ -1769,6 +1808,9 @@ func TestRunStartDriftCheck_DelegatedTryRestartTimeoutThenReplacementSucceeds(t 
 	start := time.Now()
 	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
 	elapsed := time.Since(start)
+	if args, err := os.ReadFile(argsFile); err != nil || !strings.Contains(string(args), "try-restart gascity-prod.service") {
+		t.Fatalf("fake systemctl did not record try-restart before the %s job bound (args %q, err %v); stderr=%q", delegatedSystemctlJobTimeout, args, err, stderr.String())
+	}
 	if exitCode != 0 {
 		t.Fatalf("exitCode = %d, want 0; stdout=%q stderr=%q", exitCode, stdout.String(), stderr.String())
 	}

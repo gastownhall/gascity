@@ -35,10 +35,10 @@ func TestBdStoreReadsNonStringExcludeClaimantsAsEveryClaimant(t *testing.T) {
 				out []byte
 				err error
 			}{
-				`bd show --json bd-bad`:                                    {out: []byte(`[` + bad + `]`)},
-				`bd show --json bd-good bd-bad`:                            {out: []byte(`[` + good + `,` + bad + `]`)},
+				`bd show --json -- bd-bad`:                                 {out: []byte(`[` + bad + `]`)},
+				`bd show --json -- bd-good bd-bad`:                         {out: []byte(`[` + good + `,` + bad + `]`)},
 				`bd list --json --include-infra --include-gates --limit 0`: {out: []byte(`[` + bad + `,` + good + `]`)},
-				`bd update bd-bad --claim --json`:                          {out: []byte(`[` + claimed + `]`)},
+				`bd update --claim --json -- bd-bad`:                       {out: []byte(`[` + claimed + `]`)},
 			})
 			s := beads.NewBdStore("/city", runner)
 
@@ -83,7 +83,7 @@ func TestBdStoreReadsNullExcludeClaimantsAsAbsent(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd show --json bd-null`: {out: []byte(`[` + row + `]`)},
+		`bd show --json -- bd-null`: {out: []byte(`[` + row + `]`)},
 	})
 	got, err := beads.NewBdStore("/city", runner).Get("bd-null")
 	if err != nil {

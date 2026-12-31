@@ -131,13 +131,24 @@ func (c *crossStoreGatesCheck) Run(*doctor.CheckContext) *doctor.CheckResult {
 		return warnCheck(c.Name(), "could not list cross-store gates", "fix the class binding, then rerun gc doctor", []string{err.Error()})
 	}
 	var details, findings, hints []string
-	var judged []beads.Bead
+	var judged, unresolved []beads.Bead
 	for _, gate := range gates {
 		if gate.Metadata[beadmeta.CrossStoreGateStateMetadataKey] != dispatch.CrossStoreGateStateUnresolved {
 			judged = append(judged, gate)
 			continue
 		}
-		details = append(details, fmt.Sprintf("gate %s (drain %s) waits on %s, which no store holds", gate.ID, gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey], gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey]))
+		unresolved = append(unresolved, gate)
+	}
+	literal, err := gatesOnExternalLiterals(graph, unresolved)
+	if err != nil {
+		return warnCheck(c.Name(), "could not judge the open cross-store gates", "fix the class binding, then rerun gc doctor", []string{err.Error()})
+	}
+	for _, gate := range unresolved {
+		why := "which no store holds"
+		if literal[gate.ID] {
+			why = "which bd files as external to the rows the gate stands for and gc reads no store for, holding the gate as on a blocker no store holds"
+		}
+		details = append(details, fmt.Sprintf("gate %s (drain %s) waits on %s, %s", gate.ID, gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey], gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey], why))
 	}
 	if len(details) > 0 {
 		findings = append(findings, fmt.Sprintf("%d cross-store gate(s) hold drain items on a blocker no store holds", len(details)))
@@ -160,6 +171,30 @@ func (c *crossStoreGatesCheck) Run(*doctor.CheckContext) *doctor.CheckResult {
 	}
 	sort.Strings(details)
 	return warnCheck(c.Name(), strings.Join(findings, "; "), strings.Join(hints, "; "), details)
+}
+
+// gatesOnExternalLiterals returns, by id, the unresolved gates whose blocker
+// the release pass judges without reading it, a ':'-holding blocker bd files
+// as external to every row the gate stands for
+// (dispatch.CrossStoreGatesOnExternalLiterals), so the check says so, as the
+// dangling-blocking-edges check does for such an edge. It reads the gates'
+// owners from graph, the gates' own store, once, and only when a blocker
+// holds a ':'.
+func gatesOnExternalLiterals(graph beads.StoreReader, unresolved []beads.Bead) (map[string]bool, error) {
+	var owners []string
+	for _, gate := range unresolved {
+		if strings.Contains(gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey], ":") {
+			owners = append(owners, strings.TrimSpace(gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey]))
+		}
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	found, err := beads.GetMany(graph, owners)
+	if err != nil {
+		return nil, fmt.Errorf("reading the drain controls of cross-store gates: %w", err)
+	}
+	return dispatch.CrossStoreGatesOnExternalLiterals(unresolved, found), nil
 }
 
 // heldByUnreadableStores returns the open gates a release pass leaves holding
@@ -226,6 +261,15 @@ func (c *crossStoreGatesCheck) heldByUnreadableStores(graph beads.Store, gates [
 //     that target, so it is reported for the operator and left alone.
 //   - A target in the namespace of a suspended rig, or of a rig whose store
 //     would not open, is undecided: never reported, never touched.
+//
+// A ':'-holding target bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral: a typed literal such as
+// "discovered-from:<id>") is not in the scan's batched read: a store that
+// refuses such an id would fail the read of every target with it. The scan
+// reports the edge as gc's readers answer it, as one no store holds, and
+// --fix re-reads the id with a live Get in each store before it acts
+// (stillAbsent). A ':'-holding target with the row's own bd prefix is a bead
+// id bd accepts, and is read like any other.
 type danglingBlockingEdgesCheck struct {
 	cfg      *config.City
 	cityPath string
@@ -277,6 +321,10 @@ type danglingEdge struct {
 	realID  string // danglingRewrite / danglingOperator / danglingCrossStore: the literal's id
 	// realStatus is the binding's status for realID (danglingCrossStore).
 	realStatus string
+	// external: the target holds a ':' and bd files it as external to the
+	// row (beads.BlockingTargetIsExternalLiteral), so the scan read no store
+	// for it; gc's readers hold the row on it as on a target no store holds.
+	external bool
 }
 
 // typedDepLiteralTypes are the edge types a malformed "<type>:<id>" blocks
@@ -350,6 +398,11 @@ func (c *danglingBlockingEdgesCheck) collect() (edges []danglingEdge, skipped []
 		target string
 		// bdCLI: bd's CLI serves the row's store (bdCLIDeps).
 		bdCLI bool
+		// external: a ':'-holding target bd files as external to the row
+		// (beads.BlockingTargetIsExternalLiteral), which no store is asked
+		// for: a store that refuses such an id would fail the batch it rides
+		// in, and with it the scan.
+		external bool
 	}
 	var candidates []candidate
 	targetSet := make(map[string]bool)
@@ -387,8 +440,11 @@ func (c *danglingBlockingEdgesCheck) collect() (edges []danglingEdge, skipped []
 				if capability || target == "" {
 					continue
 				}
-				candidates = append(candidates, candidate{scope: sc, rowID: id, raw: dep.DependsOnID, target: target, bdCLI: bdCLI})
-				targetSet[target] = true
+				external := beads.BlockingTargetIsExternalLiteral(id, target)
+				candidates = append(candidates, candidate{scope: sc, rowID: id, raw: dep.DependsOnID, target: target, bdCLI: bdCLI, external: external})
+				if !external {
+					targetSet[target] = true
+				}
 				if _, realID, ok := typedDepLiteral(target); ok {
 					targetSet[realID] = true
 				}
@@ -427,7 +483,7 @@ func (c *danglingBlockingEdgesCheck) collect() (edges []danglingEdge, skipped []
 		if len(heldBy[cand.target]) > 0 || inUnreadNamespace(cand.target, unread) {
 			continue
 		}
-		edge := danglingEdge{label: cand.scope.label, store: cand.scope.store, rowID: cand.rowID, target: cand.raw, action: danglingRemove}
+		edge := danglingEdge{label: cand.scope.label, store: cand.scope.store, rowID: cand.rowID, target: cand.raw, action: danglingRemove, external: cand.external}
 		if depType, realID, ok := typedDepLiteral(cand.target); ok {
 			edge.depType, edge.realID = depType, realID
 			switch {
@@ -512,6 +568,9 @@ func (e danglingEdge) describe() string {
 	case danglingUnremovable:
 		return fmt.Sprintf("%s row %s blocks on %s, which no store holds; bd dep remove takes an external: target only as external:<project>:<capability> and refuses this one, so it is left for the operator", e.label, e.rowID, e.target)
 	default:
+		if e.external {
+			return fmt.Sprintf("%s row %s blocks on %s, which bd files as external to the row and gc reads no store for, holding the row as on a blocker no store holds; --fix removes the edge once no store returns that id", e.label, e.rowID, e.target)
+		}
 		return fmt.Sprintf("%s row %s blocks on %s, which no store holds; --fix removes the edge", e.label, e.rowID, e.target)
 	}
 }
@@ -558,12 +617,39 @@ func (c *danglingBlockingEdgesCheck) Fix(*doctor.CheckContext) error {
 	return errors.Join(errs...)
 }
 
-// stillAbsent re-asks every store the scan read whether id is held now. An id
-// a store's batched read does not return is confirmed with a live Get before
-// it counts as absent there: beads.GetMany takes an id an exact batch read left
-// unresolved as absent, where the batch contract (beads.ExactBatchGetter)
-// leaves that id for Get to settle, and an edge is not removed on less.
-func (c *danglingBlockingEdgesCheck) stillAbsent(id string) (bool, error) {
+// stillAbsent re-asks every store the scan read whether id, the target of a
+// blocking edge of dependentID, is held now. An id a store's batched read does
+// not return is confirmed with a live Get before it counts as absent there:
+// beads.GetMany takes an id an exact batch read left unresolved as absent,
+// where the batch contract (beads.ExactBatchGetter) leaves that id for Get to
+// settle, and an edge is not removed on less.
+//
+// A ':'-holding target bd files as external to its dependent
+// (beads.BlockingTargetIsExternalLiteral: a typed literal such as
+// "discovered-from:<id>"), which the scan reads no store for, is re-read with
+// a live Get alone in each store, never in a batch. A store that returns the
+// bead keeps the edge: bd accepts an explicit or imported id holding a ':'. A
+// failure of the request itself (beads.IsBdRequestFailure: an unreachable
+// store, a failed credential command, a 401, 403, 407 or 429, a 5xx, a
+// canceled or expired command) proves nothing and fails the re-read, as any
+// store that could not be read does. A miss counts as absent there, and so
+// does any other error: that is the store refusing the id itself (a remote
+// store answers a ':' in a URL path with no route, not a not-found), so it
+// holds no bead under it, and were it a failure the very edge this check
+// repairs would be unrepairable there.
+func (c *danglingBlockingEdgesCheck) stillAbsent(dependentID, id string) (bool, error) {
+	if beads.BlockingTargetIsExternalLiteral(dependentID, id) {
+		for _, sc := range c.scopes {
+			_, err := beads.HandlesFor(sc.store).Live.Get(id)
+			switch {
+			case err == nil:
+				return false, nil
+			case beads.IsBdRequestFailure(err):
+				return false, fmt.Errorf("%s: re-reading %s: %w", sc.label, id, err)
+			}
+		}
+		return true, nil
+	}
 	for _, sc := range c.scopes {
 		found, err := beads.GetMany(sc.store, []string{id})
 		if err != nil {
@@ -598,8 +684,9 @@ func isNotHeld(err error) bool {
 // (an agent may have changed things since the scan): the row's edges, with the
 // scan's own read (doctorDepsFor; bd's one-row dep list cannot show the edge),
 // and — for a removal — that no store holds the target now, or — for a
-// rewrite — that the row's own store still holds the real id. A premise that
-// moved leaves the edge for the next run.
+// rewrite — that no store holds the literal now (the scan reads no store for
+// a literal bd files as external to its row) and the row's own store still
+// holds the real id. A premise that moved leaves the edge for the next run.
 //
 // A rewrite never retypes an edge the row already has: on SQLite and the
 // in-memory stores adding an edge to a target the row already points at
@@ -610,7 +697,7 @@ func isNotHeld(err error) bool {
 // the literal edge's payload where the store can say what it is — and the
 // literal is removed only once the add succeeded, so a failed add loses
 // nothing. (A creator is not carried: the store interface does not expose it.)
-func fixDanglingEdge(e danglingEdge, stillAbsent func(string) (bool, error)) error {
+func fixDanglingEdge(e danglingEdge, stillAbsent func(dependentID, id string) (bool, error)) error {
 	deps, err := doctorDepsFor(e.store, []string{e.rowID})
 	if err != nil {
 		return fmt.Errorf("%s row %s: re-reading edges before the fix: %w", e.label, e.rowID, err)
@@ -632,6 +719,17 @@ func fixDanglingEdge(e danglingEdge, stillAbsent func(string) (bool, error)) err
 	action := e.action
 	switch action {
 	case danglingRewrite:
+		// The literal itself must still resolve nowhere, as for any removal;
+		// then the bead it names must still be the row's store's.
+		if stillAbsent != nil {
+			absent, err := stillAbsent(e.rowID, e.target)
+			if err != nil {
+				return fmt.Errorf("%s row %s: %w", e.label, e.rowID, err)
+			}
+			if !absent {
+				return nil
+			}
+		}
 		if _, err := beads.HandlesFor(e.store).Live.Get(e.realID); err != nil {
 			if isNotHeld(err) {
 				return nil
@@ -642,7 +740,7 @@ func fixDanglingEdge(e danglingEdge, stillAbsent func(string) (bool, error)) err
 		// The literal itself must still resolve nowhere; then where the bead
 		// it names lives now settles the fix.
 		if stillAbsent != nil {
-			absent, err := stillAbsent(e.target)
+			absent, err := stillAbsent(e.rowID, e.target)
 			if err != nil {
 				return fmt.Errorf("%s row %s: %w", e.label, e.rowID, err)
 			}
@@ -656,7 +754,7 @@ func fixDanglingEdge(e danglingEdge, stillAbsent func(string) (bool, error)) err
 	default:
 		target, _ := beads.ExternalBlockerTarget(e.target)
 		if stillAbsent != nil {
-			absent, err := stillAbsent(target)
+			absent, err := stillAbsent(e.rowID, target)
 			if err != nil {
 				return fmt.Errorf("%s row %s: %w", e.label, e.rowID, err)
 			}
@@ -675,7 +773,7 @@ func fixDanglingEdge(e danglingEdge, stillAbsent func(string) (bool, error)) err
 			case !isNotHeld(err):
 				return fmt.Errorf("%s row %s: re-reading %s before the removal: %w", e.label, e.rowID, e.realID, err)
 			case stillAbsent != nil:
-				absent, err := stillAbsent(e.realID)
+				absent, err := stillAbsent(e.rowID, e.realID)
 				if err != nil {
 					return fmt.Errorf("%s row %s: %w", e.label, e.rowID, err)
 				}

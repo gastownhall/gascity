@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/materialize"
 )
 
@@ -73,7 +74,7 @@ func (c *SkillDanglingSinkCheck) scan() []danglingSinkLink {
 		for _, de := range entries {
 			path := filepath.Join(sink, de.Name())
 			info, err := os.Lstat(path)
-			if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			if err != nil || !fsys.IsSymlinkOrJunction(path, info) {
 				continue
 			}
 			target, err := os.Readlink(path)

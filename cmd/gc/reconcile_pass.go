@@ -63,17 +63,21 @@ const (
 // candidates' inputs), the ready routed work, and the census's open rows. It
 // shares the pass's demand rows, which each pass gathers afresh and no one
 // edits. Partial is legacy's snapshotQueryPartial: the assigned-work read or
-// a census leg failed.
+// a census leg failed. PartialReadyProbeOnly narrows it for orphan release
+// alone: Partial is set only because the assigned-work collection's Ready
+// handoff probes failed, over a complete census whose every leg read its
+// release inputs cleanly (newAllocSummary).
 type allocSummary struct {
-	At                time.Time
-	Partial           bool
-	OpenSessions      []session.Info
-	AssignedWork      []beads.Bead
-	AssignedStores    []beads.Store
-	AssignedStoreRefs []string
-	ReadyAssigned     map[storeScopedBeadKey]bool
-	ReadyRouted       []beads.Bead
-	ReadyRoutedRefs   []string
+	At                    time.Time
+	Partial               bool
+	PartialReadyProbeOnly bool
+	OpenSessions          []session.Info
+	AssignedWork          []beads.Bead
+	AssignedStores        []beads.Store
+	AssignedStoreRefs     []string
+	ReadyAssigned         map[storeScopedBeadKey]bool
+	ReadyRouted           []beads.Bead
+	ReadyRoutedRefs       []string
 }
 
 // tracePass runs one trace-only pass over e at now. C2c2 hands the planner
@@ -172,9 +176,17 @@ func newAllocSummary(now time.Time, w *World, a *allocDecision) *allocSummary {
 		AssignedWork: v.AssignedWork, AssignedStores: v.AssignedStores, AssignedStoreRefs: v.AssignedStoreRefs,
 		ReadyAssigned: v.ReadyAssigned, ReadyRouted: a.ReadyRouted, ReadyRoutedRefs: a.ReadyRoutedRefs,
 	}
-	if _, ok := w.Census.complete(); !ok {
+	_, censusComplete := w.Census.complete()
+	if !censusComplete {
 		s.Partial = true
 	}
+	// The Ready probes return work rows, never holders, and the rows orphan
+	// release can act on (open or in_progress, routed) all come from the
+	// three reads ReleaseInputsPartial covers: a Ready-only failure can only
+	// leave out rows, never a holder, so what the release frees is a subset
+	// of what a whole read frees. The census must still be complete: a holder
+	// it misses is one the release's live checks cannot see.
+	s.PartialReadyProbeOnly = v.StorePartial && !v.ReleaseInputsPartial && censusComplete
 	for _, row := range w.Census.Canonical() {
 		s.OpenSessions = append(s.OpenSessions, row.Info)
 	}

@@ -100,9 +100,9 @@ func oldEffectiveOnDeath(a *Agent, topo QueryTopology) string {
 	if a.OnDeath != "" {
 		return a.OnDeath
 	}
-	route := a.QualifiedName()
+	reopenUnrouted := `bd update "$id" --status open`
 	if a.PoolName != "" {
-		route = a.PoolName
+		reopenUnrouted = `bd update "$id" --assignee "" --status open --set-metadata ` + shellquote.Quote(beadmeta.RunTargetMetadataKey+"="+a.PoolName)
 	}
 	_ = topo
 	ephemeralRead := `if r=$(` + bdQueryEphemeralStatusShell("in_progress") + ` 2>/dev/null); then printf '%s\n' "$r" | ` +
@@ -118,7 +118,7 @@ func oldEffectiveOnDeath(a *Agent, topo QueryTopology) string {
 		`[ -z "$id" ] && continue; ` +
 		`if [ -n "$run_target" ] || [ -n "$routed_to" ]; then ` +
 		`if ! err=$(bd update "$id" --assignee "" --status open 2>&1 >/dev/null); then printf 'gc-recovery: on_death release failed for %s: %s\n' "$id" "$err"; fi; ` +
-		`else if ! err=$(bd update "$id" --assignee "" --status open --set-metadata ` + shellquote.Quote(beadmeta.RunTargetMetadataKey+"="+route) + ` 2>&1 >/dev/null); then printf 'gc-recovery: on_death release failed for %s: %s\n' "$id" "$err"; fi; ` +
+		`else if ! err=$(` + reopenUnrouted + ` 2>&1 >/dev/null); then printf 'gc-recovery: on_death release failed for %s: %s\n' "$id" "$err"; fi; ` +
 		`fi; ` +
 		`done`
 }
@@ -138,10 +138,10 @@ func oldEffectiveOnBoot(a *Agent, topo QueryTopology) string {
 	return `template=` + shellquote.Quote(template) + `; exec 3>&1; ` +
 		`{ ` +
 		`if r=$(bd list --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$template" --status=in_progress --no-assignee --json 2>/dev/null); then printf '%s\n' "$r" | ` +
-		`jq -r '.[].id' 2>/dev/null; ` +
+		`jq -r --arg gc_mf0 "$template" '.[] | select((type == "object" and (.metadata | type) == "object" and (.metadata | has("` + beadmeta.RoutedToMetadataKey + `")) and ((.metadata["` + beadmeta.RoutedToMetadataKey + `"] | if type == "string" then . else tojson end) == $gc_mf0)) and (type == "object" and ((.assignee // "") == ""))) | .id' 2>/dev/null; ` +
 		`else printf 'gc-recovery: on_boot read failed: bd list ` + beadmeta.RoutedToMetadataKey + ` (exit %s)\n' "$?" >&3; fi; ` +
 		`if r=$(bd list --metadata-field "` + beadmeta.RunTargetMetadataKey + `=$template" --metadata-field "` + beadmeta.KindMetadataKey + `=` + beadmeta.KindWorkflow + `" --status=in_progress --no-assignee --json 2>/dev/null); then printf '%s\n' "$r" | ` +
-		`jq -r '.[] | select(` + jqMeta(beadmeta.RoutedToMetadataKey) + ` == "") | .id' 2>/dev/null; ` +
+		`jq -r --arg gc_mf0 "$template" --arg gc_mf1 "` + beadmeta.KindWorkflow + `" '.[] | select((type == "object" and (.metadata | type) == "object" and (.metadata | has("` + beadmeta.RunTargetMetadataKey + `")) and ((.metadata["` + beadmeta.RunTargetMetadataKey + `"] | if type == "string" then . else tojson end) == $gc_mf0) and (.metadata | has("` + beadmeta.KindMetadataKey + `")) and ((.metadata["` + beadmeta.KindMetadataKey + `"] | if type == "string" then . else tojson end) == $gc_mf1)) and (type == "object" and ((.assignee // "") == ""))) | select(` + jqMeta(beadmeta.RoutedToMetadataKey) + ` == "") | .id' 2>/dev/null; ` +
 		`else printf 'gc-recovery: on_boot read failed: bd list ` + beadmeta.RunTargetMetadataKey + ` (exit %s)\n' "$?" >&3; fi; ` +
 		ephemeralRead +
 		`} | awk 'NF && !seen[$0]++' | ` +
@@ -360,8 +360,28 @@ func singleQuoteEscaped(s string) string {
 // federation swap replaces: the `bd ready` call sites plus the crash-recovery
 // tier's `bd list --status in_progress`.
 func singleStoreReadCount(command string) int {
+	command = stripClientFilterStages(command)
 	return strings.Count(command, bdReadyCommand) +
 		strings.Count(command, bdListInProgressCommand)
+}
+
+// stripClientFilterStages removes, from a single-store command, the
+// client-side re-checks of its `bd ready` reads (readClientFilterScript). The
+// federated reader re-applies its predicates in Go and carries no such stage,
+// so it is the one sanctioned single-store-only difference. The fragments are
+// generated from the production functions, so a stage that changed shape
+// still strips, while any other difference still fails.
+func stripClientFilterStages(command string) string {
+	single := QueryTopology{}
+	for _, stage := range []string{
+		readClientFilterScript(poolDemandReadFilter(), "r", single),
+		readClientFilterScript(poolDemandReadFilter(), "ready_json", single),
+		readClientFilterScript(poolDemandMigrationReadFilter(), "legacy_candidates", single),
+		readClientFilterScript(graphAnchorReadFilter(), "r", single),
+	} {
+		command = strings.ReplaceAll(command, singleQuoteEscaped(stage), "")
+	}
+	return command
 }
 
 // renormalizeFederatedCommand maps a federated command back onto the
@@ -429,8 +449,11 @@ func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 			// Everything outside the reader words, their failure handling, and the
 			// crash-recovery presence key must be untouched. Normalizing the
 			// federated form back onto the single-store one is what proves it.
-			if renormalized := renormalizeFederatedCommand(federated); renormalized != single {
-				t.Errorf("%s/%s: the federated command differs from the single-store one by more than the reader, its failure clause, and the crash-recovery presence key\n federated(normalized)=%q\n      single-store=%q", shape.name, v.name, renormalized, single)
+			if strings.Contains(federated, "gc_mf_out") {
+				t.Errorf("%s/%s: the federated command carries a client-side filter stage; `gc ready` re-applies its predicates in Go and its programs stay byte-identical: %q", shape.name, v.name, federated)
+			}
+			if renormalized, stripped := renormalizeFederatedCommand(federated), stripClientFilterStages(single); renormalized != stripped {
+				t.Errorf("%s/%s: the federated command differs from the single-store one by more than the reader, its failure clause, the crash-recovery presence key, and the single-store client-side re-check\n federated(normalized)=%q\n single-store(stripped)=%q", shape.name, v.name, renormalized, stripped)
 			}
 		}
 	}

@@ -49,11 +49,14 @@ wait
 	cancel()
 
 	var err error
-	select {
-	case err = <-resultCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("provider op did not return after cancellation")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case err = <-resultCh:
+			return true
+		default:
+			return false
+		}
+	}, "provider op returning after cancellation")
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -83,13 +86,17 @@ wait
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	cancel()
 
-	select {
-	case err := <-resultCh:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("provider op error = %v, want context canceled", err)
+	var err error
+	awaitCond(t, func() bool {
+		select {
+		case err = <-resultCh:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("provider op did not return after parent cancellation")
+	}, "provider op returning after parent cancellation")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("provider op error = %v, want context canceled", err)
 	}
 	waitForProviderTestPIDExit(t, pid, "provider op with parent context")
 }
@@ -126,11 +133,14 @@ wait
 	cancel()
 
 	var ok bool
-	select {
-	case ok = <-resultCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("provider probe did not return after cancellation")
-	}
+	awaitCond(t, func() bool {
+		select {
+		case ok = <-resultCh:
+			return true
+		default:
+			return false
+		}
+	}, "provider probe returning after cancellation")
 	if ok {
 		t.Fatal("expected timeout probe to return false")
 	}
@@ -264,7 +274,7 @@ while [ ! -f "$release_file" ]; do
 			if err != nil {
 				t.Errorf("lock holder exit: %v", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(hangBudget): // custom kill+drain recovery on timeout; not a bare hang detector, so awaitClose/awaitCond don't fit
 			_ = holder.Process.Kill()
 			<-holderDone
 			t.Errorf("timed out waiting for lock holder to exit")

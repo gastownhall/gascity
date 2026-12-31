@@ -567,9 +567,11 @@ func SlingDirForBead(cfg *config.City, cityPath, beadID string) string {
 // The bead ID is quoted as one literal argument of the interpreter the command
 // runs under (runtime.ShellQuote) to prevent command injection: POSIX quoting
 // does not protect a command PowerShell runs. That quoting protects only the
-// interpreter: on Windows, when the sling program is a batch file, cmd.exe
-// reads the ID again and runs or expands what it holds whatever the quoting,
-// so a caller that runs the result first checks the ID with
+// interpreter, not the program it runs: bd reads a quoted ID starting with
+// '-' as a flag, bd show reads one holding '/' or '@' as a path or a
+// revision, and on Windows, when the sling program is a batch file, cmd.exe
+// reads the ID again and runs or expands what it holds whatever the quoting.
+// So a caller that runs the result first checks the ID with
 // CheckSlingQueryBeadID.
 func BuildSlingCommand(template, beadID string) string {
 	return strings.ReplaceAll(template, "{}", runtime.ShellQuote(beadID))
@@ -860,10 +862,16 @@ func CrossRigRouteError(beadID string, a config.Agent, cfg *config.City) *CrossR
 	}
 }
 
+// NewBeadPreviewID stands in for the ID of a bead that inline task text would
+// create, in dry-run previews and refusals that run before any bead exists.
+const NewBeadPreviewID = "<new-bead-id>"
+
 // CrossStoreRouteError reports that a target agent cannot read the workflow
-// store containing the routed bead.
+// store containing the routed bead. NewBead marks a bead that does not exist
+// yet (inline task text), whose BeadID is NewBeadPreviewID.
 type CrossStoreRouteError struct {
 	BeadID            string
+	NewBead           bool
 	StoreRef          string
 	Target            string
 	ReachableStoreRef string
@@ -873,11 +881,15 @@ type CrossStoreRouteError struct {
 func (e *CrossStoreRouteError) Error() string {
 	source := routeStoreLabel(e.StoreRef)
 	reachable := routeStoreLabel(e.ReachableStoreRef)
+	bead := fmt.Sprintf("bead %s lives in %s", e.BeadID, source)
+	if e.NewBead {
+		bead = fmt.Sprintf("new bead %s would be created in %s", e.BeadID, source)
+	}
 	return fmt.Sprintf(
-		"gc sling: refusing cross-store route: bead %s lives in %s but target %q reads %s; "+
+		"gc sling: refusing cross-store route: %s but target %q reads %s; "+
 			"re-file the bead in %s (or pick a target reachable from %s). "+
 			"Cross-store routes silently wedge pools — see tr-6s7yx",
-		e.BeadID, source, e.Target, reachable, reachable, source)
+		bead, e.Target, reachable, reachable, source)
 }
 
 func routeStoreLabel(storeRef string) string {

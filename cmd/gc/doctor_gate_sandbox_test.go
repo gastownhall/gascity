@@ -16,10 +16,19 @@ import (
 	"github.com/gastownhall/gascity/internal/doctor"
 )
 
+func mustGateSandboxEnv(t *testing.T, cityPath string) []string {
+	t.Helper()
+	env, err := gateSandboxEnv(cityPath)
+	if err != nil {
+		t.Fatalf("gateSandboxEnv(%q): %v", cityPath, err)
+	}
+	return env
+}
+
 func gateSandboxEnvLookup(t *testing.T, cityPath string) map[string]string {
 	t.Helper()
 	lookup := make(map[string]string)
-	for _, v := range gateSandboxEnv(cityPath) {
+	for _, v := range mustGateSandboxEnv(t, cityPath) {
 		if name, value, ok := strings.Cut(v, "="); ok {
 			lookup[name] = value
 		}
@@ -28,7 +37,7 @@ func gateSandboxEnvLookup(t *testing.T, cityPath string) map[string]string {
 }
 
 // TestGateSandboxEnvMatchesTheGateContract pins what the probe simulates: the
-// same HOME sandbox and explicit whitelist convergence hands a gate command.
+// same HOME and explicit whitelist convergence hands a gate command.
 func TestGateSandboxEnvMatchesTheGateContract(t *testing.T) {
 	cityPath := t.TempDir()
 	home := t.TempDir()
@@ -44,8 +53,8 @@ func TestGateSandboxEnvMatchesTheGateContract(t *testing.T) {
 
 	lookup := gateSandboxEnvLookup(t, cityPath)
 
-	if got := lookup["HOME"]; got != cityPath {
-		t.Errorf("HOME = %q, want the city path %q (the probe must reproduce the gate sandbox)", got, cityPath)
+	if got := lookup["HOME"]; got != home {
+		t.Errorf("HOME = %q, want the running process's HOME %q, not the city path %q (the probe must reproduce the gate env)", got, home, cityPath)
 	}
 	if got := lookup["BEADS_CREDENTIALS_FILE"]; got != credentials {
 		t.Errorf("BEADS_CREDENTIALS_FILE = %q, want %q", got, credentials)
@@ -129,7 +138,7 @@ func TestGateSandboxEnvOverridesAmbientDoltAutoStart(t *testing.T) {
 	t.Setenv("BEADS_DOLT_AUTO_START", "1")
 
 	occurrences := 0
-	for _, entry := range gateSandboxEnv(t.TempDir()) {
+	for _, entry := range mustGateSandboxEnv(t, t.TempDir()) {
 		if strings.HasPrefix(entry, "BEADS_DOLT_AUTO_START=") {
 			occurrences++
 			if entry != "BEADS_DOLT_AUTO_START=0" {
@@ -190,6 +199,17 @@ func TestGateSandboxReadCheckReportsBlindGate(t *testing.T) {
 	}
 	if !strings.Contains(res.FixHint, "BEADS_CREDENTIALS_FILE") {
 		t.Errorf("fix hint = %q, want it to name the credentials env var threaded into the gate env", res.FixHint)
+	}
+	// Gates run the http token command with a narrow PATH, and bd stops at a
+	// configured rung that fails, so the hint must say how to write a helper
+	// that works there.
+	if !strings.Contains(res.FixHint, "BEADS_HTTP_TOKEN_COMMAND") || !strings.Contains(res.FixHint, "absolute") {
+		t.Errorf("fix hint = %q, want it to say BEADS_HTTP_TOKEN_COMMAND needs an absolute helper path", res.FixHint)
+	}
+	// Gates run with the controller's HOME, so the hint must not send the
+	// operator after a city HOME that no gate has.
+	if strings.Contains(res.FixHint, "HOME=<city>") {
+		t.Errorf("fix hint = %q, still says gates run with HOME=<city>", res.FixHint)
 	}
 	// The blind branch must use the attributing details, not the plain four:
 	// those four are only part of the controller/gate env delta.
@@ -367,7 +387,7 @@ func TestDoctorClipGateOutput(t *testing.T) {
 // the controller's read and the gate's, so a blind result must also name the
 // keys the gate env structurally cannot carry.
 func TestGateSandboxBlindDetailsNameTheControllerOnlyKeys(t *testing.T) {
-	env := gateSandboxEnv(t.TempDir())
+	env := mustGateSandboxEnv(t, t.TempDir())
 	details := gateSandboxBlindDetails(env)
 
 	joined := strings.Join(details, "\n")
@@ -469,7 +489,7 @@ func TestGateSandboxEnvLegacyCityWithCityTomlDoltKeepsConfiguredEndpoint(t *test
 
 // TestGateSandboxEnvIsSorted pins a stable env order for the probe.
 func TestGateSandboxEnvIsSorted(t *testing.T) {
-	env := gateSandboxEnv(t.TempDir())
+	env := mustGateSandboxEnv(t, t.TempDir())
 	if !slices.IsSorted(env) {
 		t.Errorf("gateSandboxEnv() = %v, want sorted entries", env)
 	}

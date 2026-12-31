@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 import (
@@ -19,14 +21,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/userscope"
 )
-
-// disableInfraScopeForTests makes infrastructure spawns run unscoped without
-// probing the host's systemd user manager. TestMain calls it.
-func disableInfraScopeForTests() {
-	infraScope = &userscope.Wrapper{Probe: func(string) error {
-		return errors.New("systemd user scopes disabled in tests")
-	}}
-}
 
 // fakeCgroupEnv models cgroup membership in the fakes: like a cgroup, it is
 // inherited by every descendant, and the fake systemd-run moves its command
@@ -70,9 +64,6 @@ const (
 // a fresh production wrapper so the one-per-process probe runs again.
 func installInfraScopeHost(t *testing.T, h infraScopeHost) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell fake requires POSIX sh")
-	}
 	u, err := user.Current()
 	if err != nil {
 		t.Skipf("current user: %v", err)

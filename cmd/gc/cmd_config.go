@@ -11,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
 	"github.com/spf13/cobra"
 )
@@ -147,6 +148,7 @@ func doConfigShow(validate, showProvenance, asJSON bool, stdout, stderr io.Write
 	// the rest of the city starts.
 	validationWarnings = append(validationWarnings, collectMCPCapabilityReport(cityPath, cfg).lines()...)
 	validationWarnings = append(validationWarnings, config.RigFederationWarnings(cfg.Rigs)...)
+	validationWarnings = append(validationWarnings, readyQueryLintWarnings(cfg)...)
 
 	if validate {
 		if asJSON {
@@ -736,6 +738,25 @@ func renderProviderExplainText(w io.Writer, r config.ResolvedProvider, name stri
 	explainProviderMap(w, "env", r.Env, r.Provenance.MapKeyLayer["env"])
 	explainProviderMap(w, "permission_modes", r.PermissionModes, r.Provenance.MapKeyLayer["permission_modes"])
 	explainProviderMap(w, "option_defaults", r.EffectiveDefaults, r.Provenance.MapKeyLayer["option_defaults"])
+	explainDefaultsNotApplied(w, r.DefaultsNotApplied)
+	optionFlags := make(map[string]string, len(r.OptionFlags))
+	for option, flags := range r.OptionFlags {
+		optionFlags[option] = strings.Join(flags, " ") // quoted for a shell already
+	}
+	explainProviderMap(w, "option_flags", optionFlags, r.Provenance.MapKeyLayer["option_flags"])
+}
+
+// explainDefaultsNotApplied prints the built-in option defaults that a written
+// setting replaced, with the setting and what a launch passes instead.
+func explainDefaultsNotApplied(w io.Writer, defaults []config.DefaultNotApplied) {
+	for _, def := range defaults {
+		line := fmt.Sprintf("  %-28s = %-30s  # %s, replaced by %s in %s",
+			"option_defaults."+def.Option, def.Value+" (not applied)", def.Layer, def.By, def.ByLayer)
+		if len(def.Instead) > 0 {
+			line += ", with " + shellquote.Join(def.Instead)
+		}
+		fmt.Fprintln(w, line) //nolint:errcheck
+	}
 }
 
 func explainProviderField(w io.Writer, key, value, layer string) {
@@ -817,6 +838,17 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 		}
 		return value
 	}
+	defaultsNotApplied := make([]map[string]any, 0, len(r.DefaultsNotApplied))
+	for _, def := range r.DefaultsNotApplied {
+		defaultsNotApplied = append(defaultsNotApplied, map[string]any{
+			"option":         def.Option,
+			"value":          def.Value,
+			"layer":          def.Layer,
+			"replaced_by":    def.By,
+			"replaced_layer": def.ByLayer,
+			"instead":        def.Instead,
+		})
+	}
 	payload := map[string]any{
 		"name":             name,
 		"builtin_ancestor": r.BuiltinAncestor,
@@ -842,6 +874,8 @@ func renderProviderExplainJSON(r config.ResolvedProvider, name string, stdout, s
 			"env":                      r.Env,
 			"permission_modes":         r.PermissionModes,
 			"option_defaults":          r.EffectiveDefaults,
+			"option_flags":             r.OptionFlags,
+			"defaults_not_applied":     defaultsNotApplied,
 		},
 		"provenance": map[string]any{
 			"field_layer":   r.Provenance.FieldLayer,

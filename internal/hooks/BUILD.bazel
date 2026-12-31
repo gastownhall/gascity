@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "hooks.go",
         "preserve.go",
+        "released_hook_shapes.go",
     ],
     embedsrcs = [
         "config/README.md",
@@ -30,10 +31,12 @@ go_test(
         "hooks_test.go",
         "instructions_windows_test.go",
         "kiro_agents_md_test.go",
+        "overlay_discarded_output_test.go",
         "overlay_provider_hook_path_shape_test.go",
         "plugin_node_test.go",
         "preserve_test.go",
         "preserve_windows_test.go",
+        "released_hook_shapes_test.go",
         "testenv_import_test.go",
     ],
     data = [

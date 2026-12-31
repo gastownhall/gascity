@@ -1,0 +1,20 @@
+
+  │ Which scope should the change cover, given that the module is used by
+  │ three services, one of which is pinned to an old release and cannot be
+  │ rebuilt before the quarter ends, and the others ship weekly?
+    1. [ ] Small
+           This option changes the parser, its callers, the fixtures and the
+           documentation that describes each of them.
+    2. [ ] Large
+           This option changes the parser, its callers, the fixtures and the
+           documentation that describes each of them.
+    3. [ ] Medium
+           This option changes the parser, its callers, the fixtures and the
+           documentation that describes each of them.
+    4. [ ] Huge
+           This option changes the parser, its callers, the fixtures and the
+           documentation that describes each of them.
+    5. [ ] Type something else
+  ❯    Submit
+ ↑ 2 more lines
+  ↑/↓ to navigate · enter to confirm · esc to cancel

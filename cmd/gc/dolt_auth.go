@@ -17,7 +17,13 @@ func applyResolvedDoltAuthEnv(env map[string]string, authScopeRoot, fallbackUser
 	auth := doltauth.ResolveScopedFromEnv(authScopeRoot, fallbackUser, env, ambientNativeDoltOpenEnv)
 	applyResolvedAuthValue(env, "GC_DOLT_USER", auth.User)
 	applyResolvedAuthValue(env, "GC_DOLT_PASSWORD", auth.Password)
-	applyResolvedAuthValue(env, "BEADS_CREDENTIALS_FILE", auth.CredentialsFileOverride)
+	// The bd child runs in another directory than gc, so a relative override
+	// is made absolute against gc's working directory, where it was resolved.
+	credentialsFile := strings.TrimSpace(auth.CredentialsFileOverride)
+	if credentialsFile != "" {
+		credentialsFile = doltauth.ResolveCredentialsFile(credentialsFile)
+	}
+	applyResolvedAuthValue(env, "BEADS_CREDENTIALS_FILE", credentialsFile)
 }
 
 func applyResolvedAuthValue(env map[string]string, key, value string) {

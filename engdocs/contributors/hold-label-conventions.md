@@ -85,7 +85,9 @@ different:**
 
 - `human` — answers "who executes this" (a human merge/PR action needed),
   not "what is this bead waiting on." It is not a hold state. Keep
-  `human-hold` retired; that one named the hold.
+  `human-hold` retired; that one named the hold. The controller sets it too, on
+  a work bead whose permission option refused a launch: the reason is in
+  `gc.launch_refused`, and whoever corrects the option removes the label.
 - `mpr-human-hold` and other `mpr-*` labels — owned end-to-end by the
   `maintainer-pr-review` pack, with its own metadata namespace and its own
   clearing tool. Not a generic bd hold label.
@@ -130,6 +132,25 @@ recoverable again. These lanes know only the two canonical values. A pack
 that parks with a label of its own should also set a bd status (`blocked` or
 `deferred`) or a canonical hold, or the controller will treat the bead as
 detached and restore its route.
+
+The detached-orphan sweep recognises a detached bead by claim residue:
+`gc.work_branch`, `gc.session_id` and `gc.session_name`. That residue is
+provenance, not evidence. The claim path (`hookClaimIdentityPatch`) stamps
+`gc.work_branch`, `gc.session_id` and, when its env is present,
+`gc.session_name`; the controller (`stampRunSessionIdentity`) additionally
+stamps `gc.session_name` on in-progress assigned work. `gc.work_branch` is
+where the claimer was, not proof that anything was pushed, so the residue never
+argues for restoring a route. The park vocabulary
+the sweep honors is exactly this: a bd status other than `open`, or a
+canonical hold (`hold:mayor`, `hold:external`). A park recorded only in a bead
+note, or only in a label of a pack's own, is not honored, and the sweep will
+restore the route. The status half has one known gap: the scan and a batched
+re-read filter on the raw status, but a single-candidate re-read folds it into
+`open`, so a canonical hold is the park that is always seen (`ga-o4ij4km`).
+Every restore, in either lane, is logged with the bead, the route, the stamped
+session it came from and the lane (`lane=delta` or
+`lane=backstop`), so a route restored on a bead someone meant to park can be
+traced to the residue that caused it.
 
 ## See also
 

@@ -25,7 +25,7 @@ func bdShowFailedSearch(id string) string {
 	return "exit status 1: Error fetching " + id + ": failed to search issues: dial tcp 127.0.0.1:3307: connect: connection refused"
 }
 
-func bdShowCmd(id string) string { return "show --json " + id }
+func bdShowCmd(id string) string { return "show --json -- " + id }
 
 func bdWispQueryCmd(id string) string {
 	return "query --json ephemeral=true AND id=" + id + " --all --limit 1"
@@ -88,8 +88,9 @@ func TestBdStoreGetTreatsHTTPNotFoundEnvelopeAsNotFound(t *testing.T) {
 		{name: "bare name", id: "mayor", wisp: true},
 		{name: "bead id", id: "ga-zz9p", wisp: true},
 		{name: "child bead id", id: "ga-abc.9"},
-		{name: "slash session name", id: "gascity/worker-1"},
 		{name: "runtime session name", id: "gascity--gc__worker-1"},
+		// A slash session name ("gascity/worker-1") never reaches bd show:
+		// BdStore never addresses it as a bead id (IsBdIDSelector).
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := cannedBdRunner(t, map[string]bdCanned{
@@ -177,7 +178,7 @@ func TestBdStoreGetUnconfirmedNotFoundEnvelopeIsNotErrNotFound(t *testing.T) {
 			confirm: &bdCanned{err: deadServer},
 		},
 		{
-			name: "remote rejected token, slash session name", id: "gascity/worker-1", showErr: bdShowHTTPRefusal,
+			name: "remote rejected token, runtime session name", id: "gascity--gc__worker-1", showErr: bdShowHTTPRefusal,
 			confirm: &bdCanned{out: `{"error": "unauthorized"}`, err: "exit status 1: unauthorized"},
 		},
 		{
@@ -201,10 +202,10 @@ func TestBdStoreGetUnconfirmedNotFoundEnvelopeIsNotErrNotFound(t *testing.T) {
 			confirm: &bdCanned{},
 		},
 		{
-			name: "id with a quote the literal cannot carry", id: `gascity/wor"ker-1`, showErr: bdShowHTTPRefusal,
+			name: "id with a quote the literal cannot carry", id: `gascity--wor"ker-1`, showErr: bdShowHTTPRefusal,
 		},
 		{
-			name: "non-ASCII id bd would re-encode", id: "gascity/w\u00f6rker-1", showErr: bdShowHTTPRefusal,
+			name: "non-ASCII id bd would re-encode", id: "gascity--w\u00f6rker-1", showErr: bdShowHTTPRefusal,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

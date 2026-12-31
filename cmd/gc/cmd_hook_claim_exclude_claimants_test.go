@@ -419,9 +419,9 @@ func TestHookClaimPassesOverRowNoClaimantCanTake(t *testing.T) {
 	}
 }
 
-// excludeTestBd is a bd that holds rows for the claim path: `bd update <id>
-// --claim --json` takes a row for actor and prints it back (an array, or a bare
-// object when object is set), `bd show --json <id>` prints it, and the
+// excludeTestBd is a bd that holds rows for the claim path: `bd update
+// --claim --json -- <id>` takes a row for actor and prints it back (an array, or a bare
+// object when object is set), `bd show --json -- <id>` prints it, and the
 // conditional release gives it back. Metadata is printed verbatim, so a row can
 // carry a non-string gc.exclude_claimants for the store's read edge to render.
 type excludeTestBd struct {
@@ -447,27 +447,27 @@ func (b *excludeTestBd) render(id, metadata string) string {
 func (b *excludeTestBd) run(_, name string, args ...string) ([]byte, error) {
 	if name == "bd" {
 		switch {
-		case len(args) == 4 && args[0] == "update" && args[2] == "--claim" && args[3] == "--json":
-			if r, ok := b.rows[args[1]]; ok {
+		case len(args) == 5 && args[0] == "update" && args[1] == "--claim" && args[2] == "--json" && args[3] == "--":
+			if r, ok := b.rows[args[4]]; ok {
 				r.status, r.assignee = "in_progress", b.actor
 				metadata := r.metadata
 				if r.claimMetadata != "" {
 					metadata = r.claimMetadata
 				}
-				out := b.render(args[1], metadata)
+				out := b.render(args[4], metadata)
 				if !b.object {
 					out = "[" + out + "]"
 				}
 				return []byte(out), nil
 			}
-		case len(args) == 3 && args[0] == "show" && args[1] == "--json":
-			if r, ok := b.rows[args[2]]; ok {
-				return []byte("[" + b.render(args[2], r.metadata) + "]"), nil
+		case len(args) == 4 && args[0] == "show" && args[1] == "--json" && args[2] == "--":
+			if r, ok := b.rows[args[3]]; ok {
+				return []byte("[" + b.render(args[3], r.metadata) + "]"), nil
 			}
-		case len(args) == 10 && args[0] == "update" && args[2] == "--if-assignee" && args[4] == "--if-status":
-			if r, ok := b.rows[args[1]]; ok && r.assignee == args[3] && r.status == args[5] {
+		case len(args) == 11 && args[0] == "update" && args[1] == "--if-assignee" && args[3] == "--if-status" && args[5] == "--status" && args[6] == "open" && args[7] == "--assignee" && args[8] == "" && args[9] == "--":
+			if r, ok := b.rows[args[10]]; ok && r.assignee == args[2] && r.status == args[4] {
 				r.status, r.assignee = "open", ""
-				b.released = append(b.released, args[1]+"@"+args[3])
+				b.released = append(b.released, args[10]+"@"+args[2])
 				return nil, nil
 			}
 		}

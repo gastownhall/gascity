@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math/rand"
 	"os"
@@ -508,7 +509,14 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		return fail("session_provider_failed", fmt.Sprintf("gc sling: %v", err))
 	}
 
-	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, beadOrFormula, sourceBead, a)
+	// A formula name is not a bead ID (#9561): with --formula no source bead
+	// names the store, so the root's store follows the target agent instead
+	// of a rig whose prefix happens to match the formula name.
+	storeSource := beadOrFormula
+	if isFormula {
+		storeSource = ""
+	}
+	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, storeSource, sourceBead, a)
 	if errCode != "" {
 		return fail(errCode, errMsg)
 	}
@@ -951,6 +959,16 @@ func (r cliBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, routedTo); err != nil {
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)
 	}
+	// Record WHEN the handoff happened so the reconciler can distinguish a
+	// just-slung bead (whose source session may still be mid-turn on it) from one
+	// the source has had time to finish with — the sr-wz8.3 route-away settle
+	// window in releaseOrphanedPoolAssignments. Stamped after routed_to so a
+	// failure here cannot leave a routed_at newer than the route it describes;
+	// best-effort by design, since an absent stamp reads as "settled" and simply
+	// restores the pre-window behavior rather than stalling the handoff.
+	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedAtMetadataKey, beadmeta.FormatRoutedAt(routeAwaySettleNow())); err != nil {
+		log.Printf("gc sling: setting %s on %s: %v (route stands; settle window will read as elapsed)", beadmeta.RoutedAtMetadataKey, req.BeadID, err)
+	}
 	return nil
 }
 
@@ -1377,7 +1395,22 @@ func printSourceWorkflowConflict(stderr io.Writer, conflictErr *sourceworkflow.C
 		return
 	}
 	printSourceWorkflowConflictLines(stderr, conflictErr.SourceBeadID, conflictErr.WorkflowIDs,
-		sourceWorkflowCleanupCommand(conflictErr.SourceBeadID, storeRef))
+		sourceWorkflowConflictCleanup(conflictErr, storeRef))
+}
+
+// sourceWorkflowConflictCleanup returns the commands that clear a conflict's
+// blocking roots, joined with "; ". A convoy-tracked root has no
+// gc.source_bead_id, so delete-source cannot see it and it needs `gc workflow
+// delete <root> --force` (the bare delete only previews).
+func sourceWorkflowConflictCleanup(conflictErr *sourceworkflow.ConflictError, storeRef string) string {
+	var cmds []string
+	if conflictErr.HasSourceBeadRoots() {
+		cmds = append(cmds, sourceWorkflowCleanupCommand(conflictErr.SourceBeadID, storeRef))
+	}
+	for _, id := range conflictErr.ConvoyTrackedWorkflowIDs {
+		cmds = append(cmds, shellquote.Join([]string{"gc", "workflow", "delete", id, "--force"}))
+	}
+	return strings.Join(cmds, "; ")
 }
 
 // printSourceWorkflowConflictLines prints what gc sling shows for a source
@@ -2164,7 +2197,7 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 		// ID a real run would attach to or route.
 		previewBeadID := opts.BeadOrFormula
 		if opts.InlineText {
-			previewBeadID = "<new-bead-id>"
+			previewBeadID = sling.NewBeadPreviewID
 		}
 		// A route-only bead gets no formula section: the live run attaches none.
 		if !routeOnly && opts.OnFormula != "" {

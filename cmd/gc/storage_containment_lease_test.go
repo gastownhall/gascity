@@ -1218,18 +1218,17 @@ func TestCaptureContainmentBasisRefusesAContradictingWorkStoreIdentity(t *testin
 	}
 }
 
-// TestLegacyMarkerBackfillPublishesNoBootLease is round 2's NIT (n3): the
-// boot that backfills a legacy marker's work-store identity drops its own
-// report's basis right after the write (confirmInfraConvergence's own
-// comment on why: the basis it captured names a marker this process just
-// rewrote underneath it), so that boot publishes no lease at all. The very
-// next recheck tick captures a fresh basis and does publish one.
-func TestLegacyMarkerBackfillPublishesNoBootLease(t *testing.T) {
-	cityPath := t.TempDir()
+// legacyMarkerCity boots a genesis city on work store project, then strips
+// its convergence marker back to the one-line shape a pre-identity gc wrote:
+// the city every first boot after that upgrade back-fills. source is the work
+// store behind the migration seam.
+func legacyMarkerCity(t *testing.T) (cityPath string, cfg *config.City, source beads.Store, target infraBindingTarget) {
+	t.Helper()
+	cityPath = t.TempDir()
 	writeScopeProjectID(t, cityPath, "prj-legacy")
-	cfg := infraSplitConfig(filepath.Join(cityPath, "store"))
-	stubInfraMigrationSource(t)
-	target := mustResolveInfraTarget(t, cityPath, cfg)
+	cfg = infraSplitConfig(filepath.Join(cityPath, "store"))
+	source = stubInfraMigrationSource(t)
+	target = mustResolveInfraTarget(t, cityPath, cfg)
 
 	routes, err := storageBootGate(cityPath, cfg, "gc start", nil, io.Discard)
 	if err != nil {
@@ -1242,13 +1241,27 @@ func TestLegacyMarkerBackfillPublishesNoBootLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	// A legacy marker carries only the write-time line, no work-store
-	// identity line: what a pre-identity gc wrote.
 	if err := os.WriteFile(target.MarkerPath(), []byte(lines[len(lines)-1]+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if _, recorded, err := readMarkerWorkStoreIdentity(target.MarkerPath()); err != nil || recorded {
+		t.Fatalf("fixture: marker = (recorded=%v, err=%v), want a legacy marker", recorded, err)
+	}
+	return cityPath, cfg, source, target
+}
 
-	routes, err = storageBootGate(cityPath, cfg, "gc start", nil, io.Discard)
+// TestLegacyMarkerBackfillPublishesTheBootLease: the first boot after an
+// upgrade back-fills a legacy marker's work-store identity, and that boot
+// still seeds a lease. Its report's basis was captured before the back-fill,
+// so it is re-captured after it (rebasedContainmentBasis), and the re-captured
+// basis is exactly what a one-shot captures afterwards — so a one-shot
+// accepts the boot's lease, over the controller socket, without reading the
+// work store at all. Before this, that boot published no lease, and every
+// one-shot ran its own full check until the first recheck tick published one.
+func TestLegacyMarkerBackfillPublishesTheBootLease(t *testing.T) {
+	cityPath, cfg, source, target := legacyMarkerCity(t)
+
+	routes, err := storageBootGate(cityPath, cfg, "gc start", nil, io.Discard)
 	if err != nil {
 		t.Fatalf("the legacy-marker city refused: %v", err)
 	}
@@ -1256,19 +1269,117 @@ func TestLegacyMarkerBackfillPublishesNoBootLease(t *testing.T) {
 	if routes.bootVerdict.Outcome != infraMigrationConverged {
 		t.Fatalf("fixture: legacy-marker boot outcome = %v, want converged", routes.bootVerdict.Outcome)
 	}
+	if _, recorded, err := readMarkerWorkStoreIdentity(target.MarkerPath()); err != nil || !recorded {
+		t.Fatalf("the boot did not back-fill the marker: recorded=%v err=%v", recorded, err)
+	}
 
 	publishBootContainmentLease(routes)
-	if lease := routes.lease.Load(); lease != nil {
-		t.Fatalf("a legacy-marker backfill boot published a lease: %+v (n3)", lease)
+	lease := routes.lease.Load()
+	if lease == nil {
+		t.Fatal("the boot that back-filled a legacy marker published no lease")
+	}
+	oneShot, err := captureContainmentBasis(cityPath, target)
+	if err != nil {
+		t.Fatalf("a one-shot's capture after the boot: %v", err)
+	}
+	if diff := basisFieldDiff(lease.Basis, oneShot); len(diff) != 0 {
+		t.Fatalf("the boot lease's basis differs from a one-shot's capture afterwards in %v:\n lease    %+v\n one-shot %+v", diff, lease.Basis, oneShot)
+	}
+	if _, ok := acceptContainmentLease(lease.wire(time.Now()), target, oneShot); !ok {
+		t.Fatalf("a one-shot does not accept the boot lease: %+v", lease)
 	}
 
-	s := newStrandRecheck(routes, cityPath, events.NewFake(), io.Discard, "gc start")
-	if s == nil {
-		t.Fatal("no recheck for a converged city")
+	bornSplitLeaseListener(t, cityPath, lease)
+	censuses := countWorkStoreCensuses(t, source, nil)
+	if report := oneShotContainmentCheck(cityPath, cfg); report.Outcome != infraMigrationConverged {
+		t.Fatalf("a one-shot behind the boot lease = %s, want converged: %v", report.Outcome, report.Fault)
 	}
-	s.tick()
-	if routes.lease.Load() == nil {
-		t.Fatal("the first recheck tick after a legacy-marker backfill published no lease")
+	if got := censuses.Load(); got != 0 {
+		t.Fatalf("a one-shot behind the boot lease read the work store's ledger %d time(s), want none: it accepts the lease", got)
+	}
+}
+
+// TestLegacyMarkerBackfillPublishesNoLeaseWhenTheCheckRaced: the back-filling
+// boot keeps a re-captured basis only when the back-fill is the one thing
+// that changed since its check captured the first. A manifest rewritten while
+// that check read the work store means the verdict may describe neither
+// basis, so the boot publishes no lease, as it always did.
+func TestLegacyMarkerBackfillPublishesNoLeaseWhenTheCheckRaced(t *testing.T) {
+	cityPath, cfg, source, target := legacyMarkerCity(t)
+	prev := openInfraMigrationSource
+	t.Cleanup(func() { openInfraMigrationSource = prev })
+	openInfraMigrationSource = func(string) (beads.Store, error) {
+		return &sideEffectOnFirstListStore{Store: source, before: func() {
+			rewriteInfraManifestInPlace(t, target)
+		}}, nil
+	}
+
+	routes, err := storageBootGate(cityPath, cfg, "gc start", nil, io.Discard)
+	if err != nil {
+		t.Fatalf("the legacy-marker city refused: %v", err)
+	}
+	t.Cleanup(func() { _ = routes.close() })
+	if _, recorded, err := readMarkerWorkStoreIdentity(target.MarkerPath()); err != nil || !recorded {
+		t.Fatalf("fixture: the boot did not back-fill the marker: recorded=%v err=%v", recorded, err)
+	}
+	publishBootContainmentLease(routes)
+	if lease := routes.lease.Load(); lease != nil {
+		t.Fatalf("a back-filling boot whose check raced a manifest rewrite published a lease: %+v", lease)
+	}
+}
+
+// TestRebasedContainmentBasisKeepsOnlyTheBackfill pins the rule itself: the
+// re-captured basis is kept when the marker is unchanged or changed by
+// exactly the back-fill's prepended identity line, and every other field is
+// unchanged; anything else is the empty basis.
+func TestRebasedContainmentBasisKeepsOnlyTheBackfill(t *testing.T) {
+	cityPath, _, _, target := legacyMarkerCity(t)
+	before, err := captureContainmentBasis(cityPath, target)
+	if err != nil {
+		t.Fatalf("capturing the legacy basis: %v", err)
+	}
+	legacy, err := os.ReadFile(target.MarkerPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := currentWorkStoreIdentity(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := rebasedContainmentBasis(cityPath, target, before); got != before {
+		t.Fatalf("an unchanged marker rebased to %+v, want the basis unchanged %+v", got, before)
+	}
+	if got := rebasedContainmentBasis(cityPath, target, containmentBasis{}); !got.empty() {
+		t.Fatalf("an empty basis rebased to %+v, want empty", got)
+	}
+
+	if err := backfillMarkerWorkStoreIdentity(target, current); err != nil {
+		t.Fatal(err)
+	}
+	backfilled := rebasedContainmentBasis(cityPath, target, before)
+	after, err := captureContainmentBasis(cityPath, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backfilled.empty() || backfilled != after {
+		t.Fatalf("a back-filled marker rebased to %+v, want the fresh capture %+v", backfilled, after)
+	}
+
+	other := workStoreIdentityLinePrefix + current.String() + "\n" + "infrastructure classes migrated elsewhere\n"
+	if err := os.WriteFile(target.MarkerPath(), []byte(other), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := rebasedContainmentBasis(cityPath, target, before); !got.empty() {
+		t.Fatalf("a marker whose old content changed too rebased to %+v, want empty", got)
+	}
+
+	if err := os.WriteFile(target.MarkerPath(), legacy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rewriteInfraManifestInPlace(t, target)
+	if got := rebasedContainmentBasis(cityPath, target, before); !got.empty() {
+		t.Fatalf("a basis whose manifest changed rebased to %+v, want empty", got)
 	}
 }
 

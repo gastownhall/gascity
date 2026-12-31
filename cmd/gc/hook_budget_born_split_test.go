@@ -249,6 +249,49 @@ func TestHookBudgetBornSplitLeased(t *testing.T) {
 	}
 }
 
+// TestHookBudgetBornSplitSharedVerdict is the one-shot fallback's "after"
+// (storage_containment_shared_verdict.go): the same two commands, the same
+// fixture, no controller to ask, run twice. The first run pays the full
+// containment check — TestHookBudgetBornSplitUnleased's cost — and leaves its
+// verdict at the binding root; the second accepts that verdict instead of
+// re-walking the work store, so it costs exactly what the leased run costs,
+// flat across the ledger multiplier.
+func TestHookBudgetBornSplitSharedVerdict(t *testing.T) {
+	model := beadstest.WireModel{Handshake: hookBudgetHandshake, LedgerRows: hookBudgetLedgerRows}
+	bigger := beadstest.WireModel{Handshake: hookBudgetHandshake, LedgerRows: 10 * hookBudgetLedgerRows}
+	want := map[string]struct{ requests, unkeyed int }{
+		"mail check --inject":  {requests: 3, unkeyed: 0},
+		"nudge drain --inject": {requests: 11, unkeyed: 0},
+	}
+	for _, sc := range bornSplitHookBudgetScenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			trustSharedVerdictBuild(t)
+			f := newBornSplitHookBudgetFixture(t)
+			first := recordHookCommand(t, func(stdout, stderr io.Writer) int { return sc.run(t, f, stdout, stderr) })
+			if first.code != 0 {
+				t.Fatalf("first run: exit %d; stderr=%s", first.code, first.stderr)
+			}
+			if firstCost := model.Price(first.opens, first.ops); firstCost.Unkeyed != 1 {
+				t.Fatalf("%s: the first run made %d unkeyed read(s), want the one full containment census: %s", sc.name, firstCost.Unkeyed, firstCost)
+			}
+
+			run := recordHookCommand(t, func(stdout, stderr io.Writer) int { return sc.run(t, f, stdout, stderr) })
+			if run.code != 0 {
+				t.Fatalf("second run: exit %d; stderr=%s", run.code, run.stderr)
+			}
+			cost := model.Price(run.opens, run.ops)
+			big := bigger.Price(run.opens, run.ops)
+			w := want[sc.name]
+			if cost.Requests != big.Requests {
+				t.Fatalf("%s: requests=%d at 1x, %d at 10x behind the shared verdict — not flat", sc.name, cost.Requests, big.Requests)
+			}
+			if cost.Requests != w.requests || cost.Unkeyed != w.unkeyed {
+				t.Fatalf("%s: requests=%d unkeyed=%d behind the shared verdict, want %d and %d (the leased cost): %s", sc.name, cost.Requests, cost.Unkeyed, w.requests, w.unkeyed, cost)
+			}
+		})
+	}
+}
+
 // TestHookBudgetBornSplitLeasedControllerUpEmptyDrain is the one case where
 // the baseline was already cheap: a nudge drain with nothing queued and a
 // live controller never reaches the containment check's List at all, lease

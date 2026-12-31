@@ -1540,6 +1540,33 @@ func configureSupervisorRuntime() {
 	}
 }
 
+// attachSupervisorLogTee returns stdout and stderr teed to
+// ~/.gc/supervisor.log, and a func that closes the log.
+//
+// It always tees so `gc supervisor logs` works regardless of how the
+// supervisor was invoked. It skips the tee when stdout/stderr already point at
+// the same file (manual `gc supervisor start` path) to avoid double-logging,
+// and when GC_SUPERVISOR_LOG_TEE=0 opts out entirely so the service manager's
+// log (e.g. journald under systemd) is the single sink.
+func attachSupervisorLogTee(stdout, stderr io.Writer) (io.Writer, io.Writer, func()) {
+	if supervisorLogTeeDisabled() {
+		fmt.Fprintf(stderr, "gc supervisor: log tee disabled (%s=0); not writing %s\n", supervisorLogTeeEnv, supervisorLogPath()) //nolint:errcheck
+		return stdout, stderr, func() {}
+	}
+	logFile, err := openSupervisorLogForTee()
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor: tee disabled: %v\n", err) //nolint:errcheck
+		return stdout, stderr, func() {}
+	}
+	if shouldTeeSupervisorLog(stdout, logFile) {
+		stdout = io.MultiWriter(stdout, logFile)
+	}
+	if shouldTeeSupervisorLog(stderr, logFile) {
+		stderr = io.MultiWriter(stderr, logFile)
+	}
+	return stdout, stderr, func() { logFile.Close() } //nolint:errcheck // best-effort close at exit
+}
+
 // runSupervisor is the main supervisor loop. It acquires the lock,
 // starts a control socket, reads the registry, starts CityRuntimes,
 // and runs until canceled.
@@ -1583,24 +1610,13 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer lock.Close() //nolint:errcheck
-	// Always tee to ~/.gc/supervisor.log so `gc supervisor logs` works
-	// regardless of how the supervisor was invoked. We skip the tee when
-	// stdout/stderr already point at the same file (manual `gc supervisor
-	// start` path) to avoid double-logging, and when GC_SUPERVISOR_LOG_TEE=0
-	// opts out entirely so the service manager's log (e.g. journald under
-	// systemd) is the single sink.
-	if supervisorLogTeeDisabled() {
-		fmt.Fprintf(stderr, "gc supervisor: log tee disabled (%s=0); not writing %s\n", supervisorLogTeeEnv, supervisorLogPath()) //nolint:errcheck
-	} else if logFile, err := openSupervisorLogForTee(); err != nil {
-		fmt.Fprintf(stderr, "gc supervisor: tee disabled: %v\n", err) //nolint:errcheck
-	} else {
-		defer logFile.Close() //nolint:errcheck // keep after later run-loop cleanup defers
-		if shouldTeeSupervisorLog(stdout, logFile) {
-			stdout = io.MultiWriter(stdout, logFile)
-		}
-		if shouldTeeSupervisorLog(stderr, logFile) {
-			stderr = io.MultiWriter(stderr, logFile)
-		}
+	stdout, stderr, closeLogTee := attachSupervisorLogTee(stdout, stderr)
+	defer closeLogTee() // keep after later run-loop cleanup defers
+
+	// A service manager can launch this command without gc start, so it needs
+	// its own refusal, after the tee so the reason reaches supervisor.log.
+	if err := checkSymlinksOrSafeGit("supervisor", symlinkProbe, junctionGitCheck, stderr); err != nil {
+		return 1
 	}
 
 	// Holding the instance lock, consume the clean-shutdown handoff
@@ -1967,6 +1983,59 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
+	// bd is the city's bd binary (cityBDBinary) at the last failure. A
+	// changed bd (a `brew upgrade beads`, a downgrade, a replaced pinned
+	// binary, or bd appearing or disappearing) clears any backoff,
+	// structural included: the failure may have been bd's.
+	bd supervisorBDState
+}
+
+// supervisorBDRead is how the supervisor's look at a city's bd ended.
+type supervisorBDRead int
+
+const (
+	// supervisorBDUnrecorded is a record no bd was looked at for; it never
+	// counts as a change.
+	supervisorBDUnrecorded supervisorBDRead = iota
+	// supervisorBDFound is a bd found and identified.
+	supervisorBDFound
+	// supervisorBDMissing is no bd found (not on PATH, or the pin is gone).
+	supervisorBDMissing
+	// supervisorBDUnreadable is a bd found but not identified.
+	supervisorBDUnreadable
+)
+
+// supervisorBDState is the city's bd binary as the init backoff sees it:
+// bdBinaryID (bdVersionFingerprint) when it was identified, else only how
+// the look ended and the path found. Error text is never part of it, so a bd
+// that stays missing or unreadable is the same state on every look and
+// never resets the backoff.
+type supervisorBDState struct {
+	read supervisorBDRead
+	path string     // the bd found; empty when missing
+	id   bdBinaryID // set when read == supervisorBDFound
+}
+
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff, through currentBDBinaryFingerprint.
+func supervisorBDFingerprint(cityPath string) supervisorBDState {
+	path, id, err := currentBDBinaryFingerprint(cityBDBinary(cityPath))
+	switch {
+	case errors.Is(err, errBDNotFound):
+		return supervisorBDState{read: supervisorBDMissing}
+	case err != nil:
+		return supervisorBDState{read: supervisorBDUnreadable, path: path}
+	}
+	return supervisorBDState{read: supervisorBDFound, path: path, id: id}
+}
+
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded state is not a change.
+func initFailureBDChanged(cityPath string, recorded supervisorBDState) bool {
+	if recorded.read == supervisorBDUnrecorded {
+		return false
+	}
+	return supervisorBDFingerprint(cityPath) != recorded
 }
 
 const staleCityDirAbsentThreshold = 3
@@ -1981,11 +2050,13 @@ const structuralInitFailureBackoff = time.Hour
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
 // resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade.
+// knows up to vM"), which requires an out-of-band bd binary upgrade, or an
+// out-of-range bd (supervisorCheckBDRange), which only installing or pinning
+// another bd (or GC_BD_VERSION_GUARD=warn) fixes.
 // Mirrors runtime.IsSessionGone's message-substring classification style
 // for external-subprocess errors with no typed sentinel available.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch")
+	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg)
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -2286,10 +2357,21 @@ func startOneCity(
 	})
 	if skipInit {
 		// Check if config was modified since last failure.
-		if info, err := os.Stat(tomlPath); err != nil || !info.ModTime().After(ifr.configMod) {
+		configChanged := false
+		if info, err := os.Stat(tomlPath); err == nil && info.ModTime().After(ifr.configMod) {
+			configChanged = true
+		}
+		// A changed bd binary may have been the failure, or its fix (a bd
+		// upgrade past a schema gate, a repaired pin), so the city retries
+		// now, whatever the failure's class.
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bd)
+		if !configChanged && !bdChanged {
 			return
 		}
-		// Config changed — reset backoff and retry.
+		if bdChanged {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
+		}
+		// Config or bd changed — reset backoff and retry.
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2323,6 +2405,7 @@ func startOneCity(
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
+		bd := supervisorBDFingerprint(path)
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2341,9 +2424,13 @@ func startOneCity(
 			ifrec.backoff = time.Now().Add(delay)
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
-			if isStructuralInitFailureMessage(msg) {
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
-			} else {
+			ifrec.bd = bd
+			switch {
+			case isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the city's bd is outside the supported range; install or pin a supported bd, or set %s in the supervisor's environment, next check in %s\n", cityName, bdVersionGuardOverrideText(), delay) //nolint:errcheck
+			case isStructuralInitFailureMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix; a changed bd binary retries at once), next check in %s\n", cityName, delay) //nolint:errcheck
+			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
@@ -2483,6 +2570,11 @@ func startOneCity(
 			cityName, cfg.API.Port)
 	}
 
+	// The city's K8s pod informer lives as long as the city: until its context
+	// ends, or until this function gives up before the city goroutine owns it.
+	adoptInformer, releaseInformer := leaseK8sPodInformer(true)
+	defer releaseInformer()
+
 	var sp runtime.Provider
 	spErr := runPostPrepareStep("creating_session_provider", func() error {
 		providerName := effectiveProviderName(cfg.Session.Provider)
@@ -2534,6 +2626,7 @@ func startOneCity(
 	configRev := config.Revision(fsys.OSFS{}, prov, cfg, path)
 	forceShutdown := &atomic.Bool{}
 	cityCtx, cityCancel := context.WithCancel(context.Background())
+	adoptInformer(cityCtx)
 	done := make(chan struct{})
 	mc := &managedCity{name: cityName, cancel: cityCancel, done: done, closer: fr}
 
@@ -3051,6 +3144,11 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		return fmt.Errorf("validate services: %w", err)
 	}
 
+	// The bd version range, before anything runs bd (PHASE3 P3-08).
+	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+		return err
+	}
+
 	// Refresh builtin packs after config validation so commands and managed
 	// provider assets are present before the bead lifecycle starts.
 	// gc-beads-bd now ships inside the bd pack's assets/scripts/ and is
@@ -3077,6 +3175,17 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': beads health: %v\n", cityName, err) //nolint:errcheck
 		// Non-fatal.
+	}
+	// One live city per bead store: refuse the city while another live city
+	// uses one of its stores as the same rig, or either city uses it as its
+	// city store, before the start's own writes to them (the blocked-flag
+	// repair, the controller). The refusal is an ordinary init failure,
+	// retried on the short backoff, so the city starts once the other city
+	// stops or its record expires.
+	if err := runStep("checking_shared_bead_stores", func() error {
+		return checkSharedBeadStores(cityPath, cityName, cfg, stderr, fmt.Sprintf("gc supervisor: city '%s'", cityName))
+	}); err != nil {
+		return err
 	}
 	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
 	// it warns and retries on the next start instead of failing this one.

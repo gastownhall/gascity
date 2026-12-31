@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -59,11 +60,11 @@ func TestSlingBatchRefusesAChildIDCmdExeWouldRead(t *testing.T) {
 	cfg := &config.City{Workspace: config.Workspace{Name: "test"}, Agents: []config.Agent{a}}
 	runner := newFakeRunner()
 	deps := testDeps(cfg, runtime.NewFake(), runner.run)
-	deps.Store = beads.NewMemStoreFrom(0, []beads.Bead{
+	deps.Store = beadstest.Work(beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "BL-0", Title: "convoy", Type: "convoy", Status: "open", Metadata: map[string]string{}},
 		{ID: "BL-1", Title: "clean", Type: "task", Status: "open", ParentID: "BL-0", Metadata: map[string]string{}},
 		{ID: "BL-2&calc", Title: "child", Type: "task", Status: "open", ParentID: "BL-0", Metadata: map[string]string{}},
-	}, nil)
+	}, nil))
 
 	result, _ := DoSlingBatch(SlingOpts{Target: a, BeadOrFormula: "BL-0"}, deps, deps.Store)
 	if want := "custom-dispatch " + runtime.ShellQuote("BL-1"); !slices.Equal(runner.calls, []string{want}) {
@@ -72,6 +73,23 @@ func TestSlingBatchRefusesAChildIDCmdExeWouldRead(t *testing.T) {
 	for _, child := range result.Children {
 		if child.BeadID == "BL-2&calc" && (!child.Failed || !strings.Contains(child.FailReason, "bead ID")) {
 			t.Errorf("child %s = %+v, want it failed for its bead ID", child.BeadID, child)
+		}
+	}
+}
+
+// TestWindowsSlingQueryRuleRefusesEveryBdNonIDShape pins that the Windows rule
+// is a superset of the rule every other OS applies: it refuses each ID that
+// rule refuses (bdNonIDSlingBeadIDs), the empty ID among them, and still
+// passes the ID shapes bd and gc mint.
+func TestWindowsSlingQueryRuleRefusesEveryBdNonIDShape(t *testing.T) {
+	for _, id := range bdNonIDSlingBeadIDs {
+		if err := CheckSlingQueryBeadID(id); err == nil || !strings.Contains(err.Error(), "bead ID") {
+			t.Errorf("CheckSlingQueryBeadID(%q) = %v, want a refusal", id, err)
+		}
+	}
+	for _, id := range routableSlingBeadIDs {
+		if err := CheckSlingQueryBeadID(id); err != nil {
+			t.Errorf("CheckSlingQueryBeadID(%q) = %v, want nil", id, err)
 		}
 	}
 }

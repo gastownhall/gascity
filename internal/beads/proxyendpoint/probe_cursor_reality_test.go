@@ -111,6 +111,19 @@ func TestProbeSessionReadsTheIgnoredLanesCursorReality(t *testing.T) {
 			wantEffective: 21,
 		},
 		{
+			// beads v1.4.0 (#7931): wisp_id_tombstones is created by
+			// ignored/0030, so a clone at the pinned ignored=32 (beads 1.5)
+			// that lost it is one the library believes at 29 and replays
+			// 0030-0032 against.
+			name:          "a missing wisp_id_tombstones floors the lane at 29",
+			absentTables:  map[string]bool{"wisp_id_tombstones": true},
+			ignored:       32,
+			wantLimited:   true,
+			wantFloor:     29,
+			wantMissing:   "wisp_id_tombstones",
+			wantEffective: 29,
+		},
+		{
 			// Floored tables do not short-circuit: the column is still read,
 			// and its lower floor wins.
 			name:          "a missing sentinel column lowers a floored table's floor",
