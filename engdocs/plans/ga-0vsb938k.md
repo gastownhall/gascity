@@ -13,16 +13,20 @@ excluded.
 
 ## Acceptance
 
-1. The explicit city X selects every startup store scope, including main/HQ,
-   graph bindings and native-to-bd fallback, independently of cwd in city Y.
+1. The explicit positional city X selects every startup store scope,
+   including main/HQ, graph bindings and native-to-bd fallback, independently
+   of cwd or an inherited GC_CITY selector naming city Y. Explicit --city
+   controls are covered too; the flag workaround does not narrow the fix.
 2. An attempted second-city scope is refused before its store is opened or
    migrated. The error identifies X and Y. Read-only foreign access also
    violates the boundary.
 3. Regression evidence uses two disposable cities and private HOME/GC_HOME.
-   It covers cwd in X, cwd in Y, and outside every city; verifies target
-   access, absence of foreign access, unchanged foreign data/schema, and the
-   refusal diagnostic. Open-file snapshots and unchanged data alone are each
-   insufficient: subprocess access must be observable too.
+   It covers cwd in X, cwd in Y, outside every city, and inherited selectors
+   naming disposable Y. Verify target access, no foreign access, unchanged
+   foreign data/schema and bd-wrapper target, and the refusal diagnostic.
+   No initialization may repoint Y's `.gc/scripts/gc-beads-bd.sh` into X's
+   private home. Open-file snapshots and unchanged data alone are each
+   insufficient: subprocess access and wrapper side effects are observed too.
 4. The actual opener and owning boundary are established by the architect
    before implementation. Existing investigation leads remain hypotheses.
 5. Named tests run through Bazel, including the applicable process tier.
@@ -72,10 +76,19 @@ or exact commit; a closed blocked/abandoned bead is not completion evidence.
 - A main-store refusal can fall through to bd; graph-only file checks miss
   that access. Both layers and subprocess paths belong in the proof.
 - Tests operate only on disposable cities and clean up only their own
-  processes. They must never reproduce the incident against production.
-- Keep the temporary rule to start throwaway controllers from their own city
-  or outside every city until the fix is confirmed landed and deployed.
-  The mayor owns retiring the three stored workaround memories afterwards.
+  processes. Deliberate negative coverage of positional resolution uses two
+  fully disposable cities and synthetic selectors, never production.
+- Architect correction `gcg-61447169` supersedes the older cwd-only recipe:
+  inherited GC_CITY selectors can still choose a foreign city and repoint its
+  bd wrapper. Routine private-home commands clear the environment with
+  `env -i`, allowlist PATH plus private HOME/GC_HOME, and always name the
+  disposable city with `--city`. Start with
+  `gc start --foreground --city <disposable-city>`, and use --city for every
+  other gc invocation with that private home too. Keep executable/cwd outside
+  every city and retain open-file, mapped-file and foreign-log-scope checks.
+- Keep that operating workaround until the fix is confirmed landed and
+  deployed. The mayor owns retiring the stored workaround memories afterwards.
+  The original positional-authority bug remains a required product fix.
 
 The root contains the incident artifact paths and the architect/mayor's
 read-only inspection findings. Tracker import was a skip-safe no-op because
