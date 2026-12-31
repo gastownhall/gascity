@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"testing"
@@ -65,6 +66,31 @@ func TestIsAttachedWithError_NoClientIsConfirmedDetached(t *testing.T) {
 	attached, err := runtime.IsAttachedWithError(p, "worker")
 	assertAttachmentAnswer(t, attached, err, false, nil, false)
 	assertAttachmentExec(t, f, "worker", 1)
+}
+
+// TestIsAttachedWithError_SeveralClientsIsAttached reads session_attached as
+// the client count it is, so a second client never reads as detached.
+func TestIsAttachedWithError_SeveralClientsIsAttached(t *testing.T) {
+	p, f := attachmentProvider()
+	f.setExecResult("worker", attachmentDisplayCommand(), "2\n", nil)
+	attached, err := runtime.IsAttachedWithError(p, "worker")
+	assertAttachmentAnswer(t, attached, err, true, nil, true)
+	assertAttachmentExec(t, f, "worker", 1)
+}
+
+// TestIsAttachedWithError_UnreadableAnswerIsUnavailable holds on a successful
+// exec whose output is not a client count. tmux answers a missing target with
+// exit 0 and an empty expansion.
+func TestIsAttachedWithError_UnreadableAnswerIsUnavailable(t *testing.T) {
+	for _, output := range []string{"", "\n", "attached", "-1"} {
+		t.Run(fmt.Sprintf("%q", output), func(t *testing.T) {
+			p, f := attachmentProvider()
+			f.setExecResult("worker", attachmentDisplayCommand(), output, nil)
+			attached, err := runtime.IsAttachedWithError(p, "worker")
+			assertAttachmentAnswer(t, attached, err, false, runtime.ErrRuntimeUnavailable, true)
+			assertAttachmentExec(t, f, "worker", 1)
+		})
+	}
 }
 
 // TestIsAttachedWithError_NoTmuxSessionExitIsConfirmedDetached distinguishes a
