@@ -129,10 +129,13 @@ check). `TestNewHubRefusesAnyMissingRequirement` and
 
 The injected verifier is the only thing that ties a connection to the cluster.
 Its contract: it returns true with a nil error **only** when the cluster shows a
-pod with exactly that name and UID, carrying that launch id, for that session.
-Any lookup error, a pod that is absent, or a mismatch in any one of the three
-returns false or an error. The cache-sync check runs first: `synced() == false`
-refuses the connection before the verifier is called.
+pod with exactly that name and UID, carrying that launch id. The verifier is not
+given the session and does not check it. The per-session launch key carries the
+session binding (section 2: K is derived from the session and the launch id), so
+a box that names another session cannot make a valid proof with the key it
+holds. Any lookup error, a pod that is absent, or a mismatch in any one of the
+three returns false or an error. The cache-sync check runs first:
+`synced() == false` refuses the connection before the verifier is called.
 
 The registry does not compare launch ids when a new connection replaces the
 session's current one. Launch ids are random, so there is no order to compare;
@@ -149,7 +152,8 @@ Each edge names the layer that ends it and what an observer sees.
 | Wrong SPKI pin (pinned mode) | TLS | Box's handshake fails inside `VerifyConnection`. No upgrade request, no hello, zero application bytes, zero handler calls. |
 | Untrusted, expired or wrong-host chain (system mode) | TLS | Same as above. |
 | TLS 1.2 offered | TLS | The handshake fails; no upgrade. |
-| Plain HTTP request to the hub, or no completed TLS 1.3 handshake | HTTP | 426 before any work. Nothing is read, counted or registered. |
+| Plain HTTP sent to the listener `Hub.Serve` runs | TLS | The TLS handshake fails, so the hub's handler never runs. To a `GET`, `HEAD`, `POST`, `PUT` or `OPTIONS` request line, Go's server itself answers `400 Bad Request` ("Client sent an HTTP request to an HTTPS server") and closes; other non-TLS bytes are closed with no reply. Nothing is counted or registered. |
+| Handler called without a completed TLS 1.3 handshake (not reachable through that listener) | HTTP | 426 before any work. Nothing is read, counted or registered. |
 | Hub not validly configured (no budget, liveness or authentication hook) | HTTP | 503 before the upgrade, after the 426 check. Verifier never called. |
 | Pre-auth slots full (cap + 1 concurrent unauthenticated connections) | HTTP | 503 before the upgrade. The dial fails with the 503 response; no websocket exists. |
 | Malformed hello, wrong stage, unknown or binary frame before auth | websocket | Close code 1008 |
@@ -169,8 +173,11 @@ which the hub does not rewrite. The failure class (`stale_launch`,
 `malformed_hello`, `pod_cache_unsynced`, `pod_verifier_error`, `bad_proof`,
 `out_of_order`, `register_failed`, `entropy_failure`, `exporter_unavailable`,
 and the read failures `hello_too_large`, `handshake_timeout`, `read_failed`)
-goes to the `gc.runtime_channel.auth_failures` counter and the log only. It
-carries no key, nonce, proof or input. A close frame carries no reason text.
+is counted in the `gc.runtime_channel.auth_failures` counter, as its `class`
+label; `stale_launch` also increments `gc.runtime_channel.stale_launch`. The
+hub writes no log line for a refusal, and `Hub.Serve` discards the HTTP server's
+error log. The label carries no key, nonce, proof or input. A close frame carries
+no reason text.
 
 A read failure is classified by cause: the read limit or the hello cap is
 `hello_too_large`, the whole-handshake deadline or any network timeout is
