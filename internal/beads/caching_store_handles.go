@@ -133,6 +133,16 @@ func (r logicalLiveStoreReader) GetExactBatch(ids []string) (map[string]Bead, []
 	return getter.GetExactBatch(ids)
 }
 
+// DepListBatch is the store's own batched dependency read, or
+// ErrDepListBatchUnsupported for a store without one.
+func (r logicalLiveStoreReader) DepListBatch(ids []string) (map[string][]Dep, error) {
+	batch, ok := DepListBatchFor(r.store)
+	if !ok {
+		return nil, ErrDepListBatchUnsupported
+	}
+	return batch.DepListBatch(ids)
+}
+
 type cachedStoreReader struct {
 	store *CachingStore
 }
@@ -171,24 +181,36 @@ func (r cachedStoreReader) DepList(id, direction string) ([]Dep, error) {
 
 type liveStoreReader struct {
 	store *CachingStore
+	// backing, when set, is the store's backing bound to one caller's context
+	// (CachingStore.bindReadContext), read in place of the store's own.
+	backing Store
+}
+
+// live is the store this handle reads: the bound backing when there is one,
+// otherwise the cache's own backing store.
+func (r liveStoreReader) live() Store {
+	if r.backing != nil {
+		return r.backing
+	}
+	return r.store.backing
 }
 
 func (r liveStoreReader) Get(id string) (Bead, error) {
-	return r.store.backing.Get(id)
+	return r.live().Get(id)
 }
 
 func (r liveStoreReader) List(query ListQuery) ([]Bead, error) {
 	query.Live = true
 	query.TierMode = TierBoth
-	return r.store.backing.List(query)
+	return r.live().List(query)
 }
 
 func (r liveStoreReader) Ready(query ...ReadyQuery) ([]Bead, error) {
-	return r.store.backing.Ready(r.store.readyArgsTier(query)...)
+	return r.live().Ready(r.store.readyArgsTier(query)...)
 }
 
 func (r liveStoreReader) DepList(id, direction string) ([]Dep, error) {
-	return r.store.backing.DepList(id, direction)
+	return r.live().DepList(id, direction)
 }
 
 // GetExactBatch is the backing store's exact batch read, or
@@ -197,18 +219,31 @@ func (r liveStoreReader) DepList(id, direction string) ([]Dep, error) {
 // CachingStore, so a caller that reads by id through the cache itself
 // (PrefetchExact) keeps reading the cache.
 func (r liveStoreReader) GetExactBatch(ids []string) (map[string]Bead, []string, error) {
-	getter, ok := r.store.backing.(ExactBatchGetter)
+	getter, ok := r.live().(ExactBatchGetter)
 	if !ok {
 		return nil, nil, ErrExactBatchGetUnsupported
 	}
 	return getter.GetExactBatch(ids)
 }
 
+// DepListBatch is the backing store's batched dependency read, or
+// ErrDepListBatchUnsupported for a backing without one: like the live handle's
+// DepList, it never consults the cache.
+func (r liveStoreReader) DepListBatch(ids []string) (map[string][]Dep, error) {
+	batch, ok := DepListBatchFor(r.live())
+	if !ok {
+		return nil, ErrDepListBatchUnsupported
+	}
+	return batch.DepListBatch(ids)
+}
+
 // Both live handles expose the exact batch read beads.GetMany reads by id
-// through, answering for the store they read.
+// through, and the batched dependency read, answering for the store they read.
 var (
-	_ ExactBatchGetter = liveStoreReader{}
-	_ ExactBatchGetter = logicalLiveStoreReader{}
+	_ ExactBatchGetter      = liveStoreReader{}
+	_ ExactBatchGetter      = logicalLiveStoreReader{}
+	_ DependencyBatchLister = liveStoreReader{}
+	_ DependencyBatchLister = logicalLiveStoreReader{}
 )
 
 func logicalCachedListQuery(query ListQuery) ListQuery {
@@ -379,8 +414,10 @@ func (c *CachingStore) cachedReadyJudgment(ctx context.Context, query ReadyQuery
 }
 
 func (c *CachingStore) cachedReadyLocked(query ReadyQuery) ([]Bead, error) {
+	// Guessed entries are no dependency coverage: judged from them, a
+	// dependent of an open or blocked-outcome blocker reads as ready.
 	if (c.state != cacheLive && c.state != cachePartial) || c.primePartialErr != nil ||
-		len(c.dirty) > 0 || c.readyReadsMustGoLive() {
+		len(c.dirty) > 0 || c.readyReadsMustGoLive() || c.cachedEdgesAreGuessesLocked() {
 		return nil, fmt.Errorf("reading ready beads from cache: %w", ErrCacheUnavailable)
 	}
 
@@ -464,7 +501,7 @@ func (c *CachingStore) cachedDepListOnly(id, direction string) ([]Dep, error) {
 	}
 	if direction == "" || direction == "down" {
 		deps, ok := c.deps[id]
-		if ok || c.depsComplete {
+		if c.depsComplete || (ok && !c.cachedEdgesAreGuessesLocked()) {
 			return cloneDeps(deps), nil
 		}
 		return nil, fmt.Errorf("listing deps from cache: %w", ErrCacheUnavailable)

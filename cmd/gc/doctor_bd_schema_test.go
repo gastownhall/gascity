@@ -108,7 +108,7 @@ func TestBdSchemaDoctorCheck(t *testing.T) {
 		if len(r.Details) != 3 {
 			t.Fatalf("details = %q, want the two notices and the unreadable database", r.Details)
 		}
-		if !strings.Contains(r.Details[0], `bd schema: city database "hq"`) || !strings.HasSuffix(r.Details[0], "gc bd --city /city migrate schema") {
+		if !strings.Contains(r.Details[0], `bd schema: city database "hq"`) || !strings.Contains(r.Details[0], "run `cd /city && BEADS_DIR=/city/.beads /opt/beads/bd migrate schema` "+bdShellNote()) {
 			t.Fatalf("first detail is not the city's notice with its command: %q", r.Details[0])
 		}
 		if !strings.Contains(r.Details[1], `bd schema: rig "a" database "mp"`) || !strings.Contains(r.Details[1], "ahead of "+want) {
@@ -133,7 +133,7 @@ func TestBdSchemaDoctorCheck(t *testing.T) {
 		if r.Status != doctor.StatusWarning || len(r.Details) != 1 {
 			t.Fatalf("got %+v, want one warning detail", r)
 		}
-		if !strings.HasSuffix(r.Details[0], ": cd /city && BEADS_DIR=/city/.beads /opt/migrator/bd migrate schema (from a shell with no other BEADS_DOLT_* variables set)") {
+		if !strings.Contains(r.Details[0], ": run `cd /city && BEADS_DIR=/city/.beads /opt/migrator/bd migrate schema` "+bdShellNote()) {
 			t.Fatalf("detail does not name the configured command rendered for the city: %q", r.Details[0])
 		}
 		if !strings.Contains(r.Details[0], "The migrator must move both lanes") {

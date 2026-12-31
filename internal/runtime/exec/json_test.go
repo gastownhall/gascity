@@ -26,7 +26,7 @@ func TestMarshalStartConfig(t *testing.T) {
 		OverlayDir:         "/tmp/overlay",
 	}
 
-	data, err := marshalStartConfig(cfg)
+	data, err := marshalStartConfig(wiredConfig{cfg})
 	if err != nil {
 		t.Fatalf("marshalStartConfig: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestMarshalStartConfig(t *testing.T) {
 }
 
 func TestMarshalStartConfig_empty(t *testing.T) {
-	data, err := marshalStartConfig(runtime.Config{})
+	data, err := marshalStartConfig(wiredConfig{})
 	if err != nil {
 		t.Fatalf("marshalStartConfig: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestMarshalStartConfig_doesNotLeakSessionFields(t *testing.T) {
 		EmitsPermissionWarning: true,
 	}
 
-	data, err := marshalStartConfig(cfg)
+	data, err := marshalStartConfig(wiredConfig{cfg})
 	if err != nil {
 		t.Fatalf("marshalStartConfig: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestMarshalStartConfig_workDirExcludeForEveryWorkDir(t *testing.T) {
 		"no marker": t.TempDir(),
 	} {
 		t.Run(name, func(t *testing.T) {
-			data, err := marshalStartConfig(runtime.Config{WorkDir: workDir, Command: "agent"})
+			data, err := marshalStartConfig(wiredConfig{runtime.Config{WorkDir: workDir, Command: "agent"}})
 			if err != nil {
 				t.Fatalf("marshalStartConfig: %v", err)
 			}

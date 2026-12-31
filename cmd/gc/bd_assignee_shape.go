@@ -54,6 +54,28 @@ func bdAssigneeShapeRefusal(args []string) (string, bool) {
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
+		// A single-dash token of several letters is shorthand letters, as
+		// pflag reads it: -acairn/ and -qa=cairn/ set -a to "cairn/", and
+		// -qa takes the next argument; -assignee sets -a to "ssignee". It
+		// consumes nothing, as the unknown-flag arm below.
+		if bdIsShortCluster(arg) {
+			short, _ := bdReadShortFlags(arg, valueFlags, boolFlags)
+			for _, f := range short {
+				value := f.value
+				if f.valueNext {
+					if i+1 >= len(verbArgs) {
+						continue
+					}
+					value = verbArgs[i+1]
+				}
+				if f.short == "-a" {
+					if msg, bad := bdAssigneeShapeInvalid(value); bad {
+						return msg, true
+					}
+				}
+			}
+			continue
+		}
 		// --flag=value form: value is embedded, no next-arg consumed.
 		if eq := strings.Index(arg, "="); eq >= 0 {
 			if flagName := arg[:eq]; flagName == "--assignee" || flagName == "-a" {

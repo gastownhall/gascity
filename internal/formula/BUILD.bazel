@@ -79,6 +79,7 @@ go_test(
     deps = [
         "//internal/beadmeta",
         "//internal/beads",
+        "//internal/beadstall",
         "//internal/coordclass",
         "//internal/opjournal",
         "//internal/session",

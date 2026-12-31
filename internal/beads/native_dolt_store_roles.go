@@ -137,8 +137,14 @@ func (s *NativeDoltStore) DepRemove(issueID, dependsOnID string) error {
 // ErrNotFound, which would invite the "no edges" reading this method
 // reserves for an anchor the store really does not hold.
 func (s *NativeDoltStore) DepList(id, direction string) ([]Dep, error) {
+	return s.depListWith(s.withReadRetry, id, direction)
+}
+
+// depListWith is DepList with the read's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) depListWith(retry nativeReadRunner, id, direction string) ([]Dep, error) {
 	var out []Dep
-	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+	err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 		deps, err := s.depList(ctx, storage, id, direction)
 		if err != nil {
 			return err
@@ -296,13 +302,24 @@ const nativeDepListBatchChunk = nativeServerEdgeAnchorCap
 // A FAILED CHUNK FAILS THE CALL. The partial map is dropped rather than returned
 // alongside the error, because a caller that walks it reads the anchors the
 // failure cost it as beads with no edges — a dropped link presenting as a clean
-// graph is the one answer no dependency walk can survive.
+// graph is the one answer no dependency walk can survive. A chunk that failed
+// as a request (isBdRequestRefusal: a refusal, a server error, an unreachable
+// store, a failed credential, a canceled or expired context — the library's
+// http backend renders those as bd does) is ErrDepListBatchRefused, so a
+// caller does not answer it with one per-anchor read after another against the
+// same store.
 func (s *NativeDoltStore) DepListBatch(ids []string) (map[string][]Dep, error) {
+	return s.depListBatch(s.withReadRetry, ids)
+}
+
+// depListBatch is DepListBatch with each chunk's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) depListBatch(retry nativeReadRunner, ids []string) (map[string][]Dep, error) {
 	out := make(map[string][]Dep, len(ids))
 	for start := 0; start < len(ids); start += nativeDepListBatchChunk {
 		end := min(start+nativeDepListBatchChunk, len(ids))
 		chunk := ids[start:end]
-		err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+		err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 			reader, err := storage.EdgeReader()
 			if err != nil {
 				return err
@@ -320,6 +337,9 @@ func (s *NativeDoltStore) DepListBatch(ids []string) (map[string][]Dep, error) {
 			return nil
 		})
 		if err != nil {
+			if isBdRequestRefusal(err) {
+				return nil, fmt.Errorf("listing the dep edges of %d anchor(s) starting at %q: %w: %w", len(chunk), chunk[0], ErrDepListBatchRefused, err)
+			}
 			return nil, fmt.Errorf("listing the dep edges of %d anchor(s) starting at %q: %w", len(chunk), chunk[0], err)
 		}
 	}
@@ -466,6 +486,9 @@ func (s *NativeDoltStore) deleteIDs(ids []string) error {
 	defer release()
 	ctx, cancel := nativeDoltOperationContext(context.TODO())
 	defer cancel()
+	if s.capabilityDegraded(nativeCapDeleteIssues) {
+		return fmt.Errorf("%w: %w", ErrDeleteUnsupported, s.latchedRefusal(nativeCapDeleteIssues))
+	}
 	deleter, err := storage.Deleter()
 	if err != nil {
 		return err
@@ -475,6 +498,12 @@ func (s *NativeDoltStore) deleteIDs(ids []string) error {
 		IDs:   ids,
 		Force: true,
 	})
+	// No fallback exists: no composition of other operations removes a row,
+	// and `bd delete` reaches the same refused route. Refuse by name, once
+	// warned, without dialing again.
+	if s.noteCapabilityAbsent(nativeCapDeleteIssues, "deletes refused (ErrDeleteUnsupported)", err) {
+		return fmt.Errorf("%w: %w", ErrDeleteUnsupported, err)
+	}
 	return err
 }
 

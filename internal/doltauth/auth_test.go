@@ -3,6 +3,7 @@ package doltauth
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -213,4 +214,38 @@ func writeCredentialsFile(t *testing.T, host string, port int, password string) 
 		t.Fatalf("WriteFile(credentials): %v", err)
 	}
 	return path
+}
+
+func TestResolveCredentialsFileMakesOverrideAbsolute(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	got := ResolveCredentialsFile(" " + filepath.Join("conf", "credentials") + " ")
+	if !filepath.IsAbs(got) || filepath.Base(filepath.Dir(got)) != "conf" {
+		t.Fatalf("ResolveCredentialsFile(relative) = %q, want it absolute under the cwd", got)
+	}
+	abs := filepath.Join(cwd, "explicit")
+	if got := ResolveCredentialsFile(abs); got != abs {
+		t.Fatalf("ResolveCredentialsFile(%q) = %q, want it unchanged", abs, got)
+	}
+}
+
+func TestResolveCredentialsFileNamesDefaultOnlyWhenItExists(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("default path resolves from APPDATA on Windows")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got := ResolveCredentialsFile(""); got != "" {
+		t.Fatalf("ResolveCredentialsFile(\"\") = %q with no default file, want empty", got)
+	}
+	path := filepath.Join(home, ".config", "beads", "credentials")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[h:1]\npassword = p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveCredentialsFile(""); got != path {
+		t.Fatalf("ResolveCredentialsFile(\"\") = %q, want the existing default %q", got, path)
+	}
 }

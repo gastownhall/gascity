@@ -33,6 +33,12 @@ type BeadsMigrateCommandData struct {
 	// Bd is the bd binary the city pins for this scope, or "bd" when gc
 	// could not resolve one.
 	Bd string
+	// Force is "--force" where bd takes only the designated migrator's
+	// forced `bd migrate schema --force` (a proxied scope, or the step for a
+	// database with a Dolt remote that bd refused without it), and empty
+	// otherwise. A template that leaves it out names the bare verb there,
+	// which bd refuses.
+	Force string
 }
 
 // beadsMigrateCommandFuncs are the functions a migrate_command template may
@@ -109,7 +115,9 @@ func validateBeadsMigrateCommand(raw string) error {
 	for _, data := range []BeadsMigrateCommandData{rig, city} {
 		socket := data
 		socket.Host, socket.Port, socket.Socket = "", "", "/run/dolt.sock"
-		for _, d := range []BeadsMigrateCommandData{data, socket} {
+		forced := data
+		forced.Force = "--force"
+		for _, d := range []BeadsMigrateCommandData{data, socket, forced} {
 			if _, err := RenderBeadsMigrateCommand(raw, d); err != nil {
 				return fmt.Errorf("beads.migrate_command: %w", err)
 			}

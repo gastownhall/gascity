@@ -169,6 +169,34 @@ follow the cut count, but no row is put to sleep or drained for it. A new
 claim wakes the lane, and a newer run's publish wakes the planner, so a cut
 lasts about one run.
 
+The lane also reads, live, every demand leg its cache cannot answer: the
+leg's raw open list and its ready set. A leg whose read fails outright keeps
+serving its last good result while that result is under three patrols old,
+as it does while a slower read is in flight, and the leg still counts as
+failing for the lane's steps. Past that, the leg is partial: its templates
+are held and nothing is created for them. A partial read replaces the last
+good result like a good read. A failed read is also skipped for one patrol
+or twice as long as it ran, whichever is longer, doubling per consecutive
+failure up to 5 minutes; while both of a store's reads are failing, each
+waits for the longer window, and a read that has not failed is never held
+(`cmd/gc/demand_live_backoff.go`). A skipped read is served like its
+failure. The demand repairs step's live re-reads of the legs go through the
+same backoff, so a failed repairs read holds the lane's reads of that store
+too.
+
+The controller says when a store's live Ready read keeps failing
+(`cmd/gc/demand_ready_watch.go`). After three outright failures in a row,
+counted until a success and not reset by the backoff, it logs a warning that
+names what the failure stops: no fresh pool session for the templates whose
+demand reads the store, and, across the city, no release of work held by
+exited sessions and no demand repairs. The warning points to
+`gc doctor --check v2-demand-migrations --check-timeout 15m --fix` for the
+repairs. It repeats at most every 15 minutes while the read keeps failing,
+and one line says when the read succeeds again or the store is no longer
+read. The `v2-demand-ready` doctor check reports the same state from the
+controller over its socket (`demand-ready`); a controller that does not
+answer leaves it unknown. The watch changes no read.
+
 `gc doctor` has a `daemon-session-reconciler` check:
 
 | Value | Result |

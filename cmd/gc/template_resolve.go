@@ -61,6 +61,12 @@ type TemplateParams struct {
 	Command string
 	// Prompt is the fully rendered prompt (with beacon).
 	Prompt string
+	// Beacon is the bare identity line the rendered Prompt starts with
+	// (`[city] alias • ts`, no prime instruction). Carried separately so the
+	// resume path can submit a restart turn that identifies the wake without
+	// replaying the template when the provider hook already supplies it
+	// (startupPromptSource.resumeNudge).
+	Beacon string
 	// Env is the merged environment (passthrough + provider + agent + passthrough vars).
 	Env map[string]string
 	// OperatorEnv carries only the operator-authored environment layers —
@@ -136,6 +142,10 @@ type TemplateParams struct {
 	// (for example via `gc session new`). These sessions stay desired without
 	// inflating poolDesired for config-managed slots.
 	ManualSession bool
+	// ClientProviderChat marks a client's provider chat
+	// (isClientProviderChat). applyClientProviderChatStartupPrompt sets it
+	// along with the beacon-only Prompt: the chat's hook supplies no role.
+	ClientProviderChat bool
 	// PoolSlot is the 1-based slot number within the pool. Set during
 	// buildDesiredState for pool instances so syncSessionBeads can stamp
 	// pool_slot metadata without reverse-engineering the slot from the name
@@ -309,7 +319,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 			ContentHash: runtime.HashPathContentExcluding(scriptsDir, isOperationalScript),
 		})
 	}
-	copyFiles = stageHookFiles(copyFiles, p.cityPath, workDir, hookFileProvidersForResolved(resolved, installHooks, p.providers))
+	copyFiles = stageHookFiles(copyFiles, p.cityPath, workDir, hookFileProvidersForResolved(resolved, installHooks, p.providers), installerOwnedHookPaths(installHooks, p.providers))
 
 	// Step 6: Compute session name.
 	// Uses bead-derived naming ("s-{beadID}") when a bead store is available,
@@ -403,6 +413,16 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	if err != nil {
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
+	// An operator's own [workspace.env], provider or agent value for an http
+	// client input wins over the controller's (agentEnv merges last), except
+	// BEADS_CREDENTIALS_FILE, which must match the in-process client's.
+	var operatorWorkspaceEnv map[string]string
+	if p.workspace != nil {
+		operatorWorkspaceEnv = p.workspace.Env
+	}
+	operatorLayers := []map[string]string{expandEnvMap(operatorWorkspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(cfgAgent.Env)}
+	withholdOperatorSetLibraryBackendEnv(sessionBackendEnv, operatorLayers...)
+	warnPerCityLibraryBackendCredentialsFile(p.stderr, p.cityPath, p.rigs, operatorLayers...)
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
@@ -555,59 +575,27 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// below): when the rendered prompt is inlined under the beacon, the agent
 	// already holds the exact bytes `gc prime` would hand back, so the
 	// instruction costs a turn and duplicates the context it just received.
-	includePrimeInstruction := !hasHooks && prompt == ""
+	// Hook status is transport-aware: an ACP session never loads the CLI
+	// plugin overlay (promptDelivery just forwards the beacon), so even a
+	// hook-enabled provider (opencode/mimocode are hook-enabled by default)
+	// needs the instruction there or a promptless ACP agent lands unprimed.
+	isACP := sessionTransport == config.SessionTransportACP
+	includePrimeInstruction := prompt == "" && (!hasHooks || isACP)
 	beacon := runtime.FormatBeaconAt(p.cityName, qualifiedName, includePrimeInstruction, p.beaconTime)
 	prompt = composeStartupPrompt(beacon, prompt, suppressStartupPrompt)
 
 	// The session runtime as the skill/MCP materialization gates read it
-	// (steps 9b, 11b, 11c).
+	// (steps 11b, 11c).
 	materializationRT := materializationRuntimeFor(p.city, p.cityName, p.cityPath, p.sessionProvider)
 
-	// Step 9b: Append the assigned-skills appendix when the agent
-	// has a vendor sink, hasn't opted out, AND the runtime actually
-	// delivers the skills to the session workdir. The appendix claims
-	// "these skills are materialized in your provider's skill
-	// directory and load automatically" — that claim has to match
-	// reality, so we gate on the same availability conditions as
-	// materialization itself:
-	//
-	//   - Stage-1-eligible runtime + workdir == scope root: stage 1
-	//     wrote the sink into the scope root the agent sees.
-	//   - Stage-2-eligible runtime (regardless of workdir): the
-	//     session PreStart invokes `gc internal materialize-skills`
-	//     into the session workdir before the agent starts.
-	//
-	// Agents for which neither path delivers (ACP, k8s, hybrid,
-	// subprocess with WorkDir ≠ scope root — because subprocess
-	// doesn't execute PreStart) get no appendix; we'd be lying to
-	// them. Discovered via the pass-1 Codex review.
-	if !suppressStartupPrompt && effectiveInjectAssignedSkills(cfgAgent) {
-		wsProvider := ""
-		if p.workspace != nil {
-			wsProvider = p.workspace.Provider
-		}
-		provider := effectiveAgentProviderFamily(cfgAgent, wsProvider, p.providers)
-		if _, ok := materialize.VendorSink(provider); ok {
-			scopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
-			canonWorkDir := canonicaliseFilePath(workDir, p.cityPath)
-			stage1Delivers := canStage1Materialize(materializationRT, cfgAgent) && canonWorkDir == scopeRoot
-			stage2Delivers := isStage2EligibleSession(materializationRT, cfgAgent)
-			if stage1Delivers || stage2Delivers {
-				var agentCat materialize.AgentCatalog
-				if cfgAgent.SkillsDir != "" {
-					// Best-effort: a transient I/O failure loading the
-					// agent catalog shouldn't break the prompt render.
-					// The error is already surfaced via
-					// effectiveSkillsForAgent's stderr path earlier in
-					// the call graph.
-					if c, err := materialize.LoadAgentCatalog(cfgAgent.SkillsDir); err == nil {
-						agentCat = c
-					}
-				}
-				if frag := buildAssignedSkillsPromptFragment(cfgAgent, p.sharedSkillCatalogForAgent(cfgAgent), agentCat); frag != "" {
-					prompt = prompt + "\n\n" + frag
-				}
-			}
+	// Step 9b: Append the assigned-skills appendix when the runtime actually
+	// delivers the skills to the session workdir (see
+	// assignedSkillsPromptAppendix for the gate). The hook copy of the role
+	// (`gc prime --hook`) appends the same fragment under that same
+	// skills-materialization gate.
+	if !suppressStartupPrompt {
+		if frag := assignedSkillsPromptAppendix(p, cfgAgent, workDir); frag != "" {
+			prompt = prompt + "\n\n" + frag
 		}
 	}
 
@@ -862,6 +850,16 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 				qualifiedName, workDir, p.sessionProvider,
 			)
 		}
+	} else if mcpProjection.Provider != "" && p.fs != nil &&
+		isStage2EligibleSession(materializationRT, cfgAgent) && canonWorkDir != scopeRoot &&
+		mcpProjection.IsManaged(p.fs) {
+		// The effective catalog is empty, but this stage-2 workdir still holds
+		// the target gc projected from an earlier one. The same PreStart
+		// removes gc's servers from the target, and its marker, before the
+		// session starts. Like any project-mcp PreStart, it stops the start
+		// when it fails.
+		projectAgent := templateNameFor(cfgAgent, qualifiedName)
+		expandedPreStart = appendProjectMCPPreStart(expandedPreStart, projectAgent, qualifiedName, workDir)
 	}
 	var mcpServers []runtime.MCPServerConfig
 	if mcpInBand {
@@ -911,6 +909,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	params := TemplateParams{
 		Command:          command,
 		Prompt:           prompt,
+		Beacon:           runtime.FormatBeaconAt(p.cityName, qualifiedName, false, p.beaconTime),
 		Env:              env,
 		OperatorEnv:      operatorEnv,
 		Upstream:         cfgAgent.Upstream,
@@ -925,7 +924,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		RigName:          rigName,
 		RigRoot:          rigRoot,
 		WakeMode:         cfgAgent.WakeMode,
-		IsACP:            sessionTransport == config.SessionTransportACP,
+		IsACP:            isACP,
 		HookEnabled:      hasHooks,
 		MCPServers:       mcpServers,
 		ACPLaunch:        acpLaunch,
@@ -978,6 +977,22 @@ func suppressStartupPromptForAgent(cfgAgent *config.Agent) bool {
 }
 
 func sessionBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
+	env, err := sessionScopeBackendEnvWithError(cityPath, rigRoot, rigs)
+	if err != nil {
+		return env, err
+	}
+	// The in-process http lane authenticates from the controller's own
+	// credential ladder; carry its inputs so the session's raw bd and gc bd
+	// reach the same store on the same credential.
+	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, projectLibraryBackendSessionEnv); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// sessionScopeBackendEnvWithError builds the backend env for the session's own
+// bead scope (the city when rigRoot is empty).
+func sessionScopeBackendEnvWithError(cityPath, rigRoot string, rigs []config.Rig) (map[string]string, error) {
 	env := map[string]string{
 		// Suppress bd's built-in Dolt auto-start. The gc controller manages
 		// the server; bd's CLI auto-start launches rogue servers from the

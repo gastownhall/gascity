@@ -21,5 +21,10 @@ allowBuilds:
 # 4.2.0 in 0.99.0), below the fixes for GHSA-h67p-54hq-rp68,
 # GHSA-52cp-r559-cp3m, GHSA-5p4m-2wfm-xmqj and GHSA-2883-xcg3-v3hh (4.3.2).
 # Drop both once the ref-parser pins js-yaml >= 4.3.2.
+# @hey-api/openapi-ts 0.97.3 -> @hey-api/shared 0.4.5 exact-pins cross-spawn
+# 7.0.6 (so does every @hey-api/shared release through 0.5.0), below the fixes
+# for GHSA-ghv9-86vm-4v8m and GHSA-m6qr-m48x-3xhh (7.1.0) and GHSA-w3gc-668g-rf8f
+# (7.1.1). Drop it once @hey-api/shared pins cross-spawn >= 7.1.1.
 overrides:
+  cross-spawn: ^7.1.1
   js-yaml: ^4.3.2

@@ -555,9 +555,13 @@ func (s *Server) slingRunner() sling.SlingRunner {
 	}
 }
 
-// mergeEnvForSling merges extra env vars into the current process env.
+// mergeEnvForSling merges extra env vars into the current process env. A
+// sling query runs bd against the scope's store, so the result carries
+// neither bd's migrate consent nor a bd remote selector, and it pins bd's
+// personal-remote opt-out on, as gc's other bd child envs (cmd/gc
+// mergeRuntimeEnv) do.
 func mergeEnvForSling(extra map[string]string) []string {
-	return execenv.MergeMap(os.Environ(), extra)
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(execenv.MergeMap(os.Environ(), extra)))
 }
 
 // apiAgentResolver implements sling.AgentResolver for the API context.
@@ -715,6 +719,14 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 			return nil
 		}
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)
+	}
+	// Same handoff as the CLI router, so it records the same gc.routed_at the
+	// sr-wz8.3 settle window reads; without it, API-routed escalations would skip
+	// the liveness preserve entirely. Best-effort: an absent stamp reads as
+	// "settled", which is the pre-window behavior, so a failure here must not
+	// fail a route that has already landed.
+	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedAtMetadataKey, beadmeta.FormatRoutedAt(time.Now())); err != nil {
+		fmt.Fprintf(apiSlingStderr(), "gc api sling: setting %s on %s: %v (route stands; settle window will read as elapsed)\n", beadmeta.RoutedAtMetadataKey, req.BeadID, err) //nolint:errcheck
 	}
 	return nil
 }

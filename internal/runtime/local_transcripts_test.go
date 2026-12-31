@@ -48,3 +48,30 @@ func TestTurnTraitsFollowTheRoute(t *testing.T) {
 		})
 	}
 }
+
+// Kills a mid-session dialog dismissal read off the composite instead of the
+// session's routed leaf: tmux clears a session's blocking dialog, and a
+// backend that cannot read a terminal screen offers no dismisser.
+func TestMidSessionDialogDismisserFollowsTheRoute(t *testing.T) {
+	local := runtime.NewFakeProfile(runtime.ProfileTmux, runtime.FullFake{Fake: runtime.NewFake()})
+	remote := runtime.NewFakeProfile(runtime.ProfileK8s, runtime.FullFake{Fake: runtime.NewFake()})
+	composite := hybrid.New(local, remote, func(name string) bool { return name == "remote" })
+	for _, tc := range []struct {
+		name    string
+		p       runtime.Provider
+		session string
+		want    bool
+	}{
+		{"tmux leaf", local, "s", true},
+		{"k8s leaf", remote, "s", false},
+		{"hybrid routed local", composite, "local", true},
+		{"hybrid routed remote", composite, "remote", false},
+		{"acp leaf", runtime.NewFakeProfile(runtime.ProfileACP, runtime.FullFake{Fake: runtime.NewFake()}), "s", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, got := runtime.MidSessionDialogDismisserFor(tc.p, tc.session); got != tc.want {
+				t.Errorf("MidSessionDialogDismisserFor = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

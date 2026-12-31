@@ -369,6 +369,12 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 		},
 		StoreContract: cityUsesBdStoreContract,
 		DoltSkip:      gcDoltSkip,
+		CheckRigStore: func(p string, adoptRig bool) error {
+			return rigAddHostedCityRefusal(cityPath, cfg, p, adoptRig)
+		},
+		CheckSharedStore: func(rigName, rigPath string) ([]string, error) {
+			return checkSharedRigStore(cityPath, loadedCityName(cfg, cityPath), cfg, rigName, rigPath, sharedStoreRigAdd, stderr, "gc rig add")
+		},
 		PostProvision: func(pc rig.ProvisionContext) error {
 			if adopt {
 				if err := installBeadHooks(rigPath, cityPath); err != nil {

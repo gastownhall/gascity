@@ -32,7 +32,7 @@ const decideFreshCycle = "fresh-cycle"
 // finalize (freshCycleMintKey, freshCycleClearKey).
 func (r *rowFacts) freshCycle() (intent, bool) {
 	e, info := r.entry, r.row.Info
-	if e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
+	if isDrainedSessionInfo(info) || e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
 		return intent{}, false
 	}
 	bead := strings.TrimSpace(e.AssignedWork.BeadID)

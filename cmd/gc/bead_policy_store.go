@@ -134,6 +134,14 @@ func (s *beadPolicyStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	return s.Store.List(query)
 }
 
+// ListFullScan forwards a full scan its caller names as one
+// (beads.ListFullScan) to the store under the policy, with List's tier
+// expansion, so a census through this wrapper keeps the full-scan read
+// deadline the store gives it.
+func (s *beadPolicyStore) ListFullScan(query beads.ListQuery) ([]beads.Bead, error) {
+	return beads.ListFullScan(s.Store, expandPolicyReadTier(query))
+}
+
 func (s *beadPolicyStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
 	return s.Store.Ready(expandPolicyReadyQuery(query...))
 }
