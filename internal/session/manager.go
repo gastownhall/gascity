@@ -1939,10 +1939,10 @@ func (m *Manager) updateWakeStamp(id string, next func(current string) (string, 
 // unconfirmed missing-server answer, such as a live server whose socket file
 // was deleted, still fails the stop.
 //
-// A Stop failure is suppressed ONLY when the runtime did not report a live
-// process beforehand (historical Suspend semantics: cleanup of an already-dead
-// session is best-effort). A failure to tear down a runtime that WAS live is
-// reported: callers treat a nil return as "the seat stopped" — stopTargetsBounded
+// A Stop failure is suppressed ONLY when the runtime was observed not running
+// beforehand (historical Suspend semantics: cleanup of an already-dead session
+// is best-effort). A failure to tear down a runtime that may have been live
+// (see runtimeMayBeLive) is reported: callers treat a nil return as "the seat stopped" — stopTargetsBounded
 // prints "Stopped agent", counts it, and records SessionStopped — so swallowing
 // it would make `gc stop` claim success over a pane that is still alive holding
 // its pool slot name, which is the exact condition this whole change exists to
@@ -1951,15 +1951,24 @@ func (m *Manager) tearDownRuntimeForSuspend(sessName string) error {
 	if strings.TrimSpace(sessName) == "" {
 		return nil
 	}
-	running := m.sp.IsRunning(sessName)
+	mayBeLive := m.runtimeMayBeLive(sessName)
 	err := runtime.StopForCleanup(m.sp, sessName)
-	if err != nil && !running {
+	if err != nil && !mayBeLive {
 		err = nil
 	}
 	if err != nil {
 		return fmt.Errorf("stopping runtime session: %w", err)
 	}
 	return nil
+}
+
+// runtimeMayBeLive reports whether sessName's runtime is running or could not
+// be observed. Any observation error counts, runtime.ErrSessionNotFound
+// included: only an answered "not running" confirms absence. A provider with no
+// error-bearing observation keeps its bool answer.
+func (m *Manager) runtimeMayBeLive(sessName string) bool {
+	liveness, err := runtime.ObserveLivenessWithError(m.sp, sessName, nil)
+	return err != nil || liveness.Running
 }
 
 // RequestFreshRestart marks a session for a controller-owned fresh restart
