@@ -171,7 +171,7 @@ before you start the city.
 
 - **Replacing or losing the file strands running channel pods.** The pods hold
   keys derived from the old master key and cannot authenticate against the new
-  one until they are relaunched.
+  one. A relaunch does not recover them; stop them and start new pods.
 - **Rotation means drain, then replace.** Stop the affected agent pods first,
   and keep them stopped until the city has restarted with the new key or
   identity; then launch again. Rotate the master key, or the pinned identity,
@@ -258,7 +258,7 @@ For each channel launch the provider creates a Secret named
 derived key, the hub's pin or trust mode, the endpoint, and the box tunables.
 After the pod exists, the provider updates the Secret to be owned by the pod,
 so Kubernetes garbage collection removes it whenever the pod is deleted. Stop
-and every failed Start also delete it directly.
+also deletes it directly, and a failed Start tries to.
 
 - **RBAC.** The orchestrator needs `create`, `update`, and `delete` on Secrets
   and never `get` or `list`. The key never appears in the pod's JSON.
@@ -323,7 +323,7 @@ retry.
 master-key pieces of [section 2](#2-what-you-must-provide) exist, set
 `startup_timeout` per [section 6](#the-first-connection-window-and-startup_timeout),
 and restart the city. New pods launch with the channel; existing pods stay
-as they were until they are relaunched.
+as they were until they are stopped and new pods take their place.
 
 **Disabling.** First stop every pod that was launched with the channel. Keep
 them stopped, remove the endpoint, restart the city, and only then launch again.
@@ -342,7 +342,7 @@ never falls back to `pods/exec` for it.
 
 **Checking a launch that fails.**
 
-1. Exit code 2 at startup: the mounted inputs were unreadable. See
+1. Exit code 2 at startup: the mounted inputs could not be loaded. See
    [Mount mode and group access](#mount-mode-and-group-access).
 2. "The box agent did not connect within …": check pod egress to the
    endpoint, that the endpoint reaches the listener, that nothing on the way
