@@ -2266,7 +2266,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		info := infoByID[id]
 		name := strings.TrimSpace(info.SessionNameMetadata)
 		tp, desired := desiredState[name]
-		if _, _, pending := resetPendingCommittedAtInfo(info); !pending && dt != nil {
+		_, _, committedReset := resetPendingCommittedAtInfo(info)
+		if !committedReset && dt != nil {
 			dt.clearResetStall(id)
 		}
 		// #3630: the session is in the desired set this tick, so its spec is
@@ -2283,10 +2284,16 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// fence clears as soon as the Stop returns (or ages out if the CLI died
 		// mid-kill), and the next tick applies the ordinary lifecycle rules.
 		if sessionpkg.IsKillPendingInfo(info, clk.Now()) {
+			if committedReset || info.RestartRequested == "true" {
+				trace.RecordDecision(TraceSiteReconcilerRestart, "kill_pending", TraceOutcomeDeferred, info.Template, name, nil)
+			}
 			continue
 		}
 
 		if handled, result := reconcileDrainAckStopPending(cityPath, cfg, sp, store, sw, info, tp, desired, dops, dt, asyncStopTracker, clk, rec, stderr); handled {
+			if committedReset || info.RestartRequested == "true" {
+				trace.RecordDecision(TraceSiteReconcilerRestart, "drain_stop_pending", TraceOutcomeDeferred, info.Template, name, nil)
+			}
 			// finalizeDrainAckStoppedSession (inside reconcileDrainAckStopPending)
 			// may close the bead in memory (Status=closed) on this true/continue
 			// path; fold that close onto the snapshot so the cross-session min-floor
@@ -2368,6 +2375,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					dt.clearSuspendDeferral(id)
 				}
 				fmt.Fprintf(stderr, "session reconciler: skipping close of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
+				if committedReset || info.RestartRequested == "true" {
+					trace.RecordDecision(TraceSiteReconcilerRestart, "liveness_error", TraceOutcomeDeferred, info.Template, name, nil)
+				}
 				continue
 			}
 			// Run this before configured named-session preservation. A stale
@@ -3081,6 +3091,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		running, alive, livenessErr := observeRuntimeProviderLiveness(sp, name, tp.Hints.ProcessNames)
 		if livenessErr != nil {
 			fmt.Fprintf(stderr, "session reconciler: skipping lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
+			if committedReset || info.RestartRequested == "true" {
+				trace.RecordDecision(TraceSiteReconcilerRestart, "liveness_error", TraceOutcomeDeferred, info.Template, name, nil)
+			}
 			continue
 		}
 		peek := cachedSessionPeek(cityPath, store, sp, cfg, id, tp.Hints.ProcessNames)
@@ -3297,38 +3310,52 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			}
 		}
 
-		// Drain-ack: agent signaled it's done (gc runtime drain-ack).
-		// Honor the ack even if the agent exited before this tick; otherwise
-		// the session falls through to orphan handling and can block the next
-		// worker wave until the stale awake bead ages out.
+		runtimeRunning := running || alive
+
+		// A reset handoff remains pending until the replacement starts. Only
+		// a live old runtime needs stopping. Passive resets have no stamp.
+		resetLive := alive && committedReset && !infoByID[id].PendingCreateClaim
+		tmuxRequested := false
+		if runtimeRunning && dops != nil {
+			var err error
+			tmuxRequested, err = dops.isRestartRequested(name)
+			if err != nil && !runtime.IsSessionGone(err) {
+				trace.RecordDecision(TraceSiteReconcilerRestart, "restart_read_failed", TraceOutcomeDeferred, tp.TemplateName, name, nil)
+			}
+		}
+		clearedStaleAck := false
+		restartPending := tmuxRequested || infoByID[id].RestartRequested == "true" || resetLive
+
+		// A stale controller ack cannot consume an independent restart.
+		// A current ack still owns the stop, even after the agent exits.
 		if dops != nil {
 			if acked, _ := dops.isDrainAcked(name); acked {
-				if !alive && staleOrLegacyDrainAckBeforeStartInfo(infoByID[id], sp, name) {
+				ackReason, reconcilerOwnedAck := reconcilerDrainAckMatchesSessionInfo(infoByID[id], sp, name)
+				switch {
+				case !alive && staleOrLegacyDrainAckBeforeStartInfo(infoByID[id], sp, name):
 					_ = clearReconcilerDrainAckMetadata(sp, name)
-				} else {
-					if staleReconcilerDrainAckInfo(infoByID[id], sp, name) {
-						_ = clearReconcilerDrainAckMetadata(sp, name)
-						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerDrainAck, TraceReasonStaleGeneration, TraceOutcomeClear, tp.TemplateName, name, nil)
-						}
-						continue
+				case staleReconcilerDrainAckInfo(infoByID[id], sp, name),
+					reconcilerOwnedAck && userHoldDrainReleased(ackReason, infoByID[id]):
+					_ = clearReconcilerDrainAckMetadata(sp, name)
+					reason := TraceReasonStaleGeneration
+					if reconcilerOwnedAck {
+						reason = TraceReasonCode(ackReason)
+						telemetry.RecordDrainTransition(context.Background(), name, ackReason, "cancel")
 					}
-					ackReason, reconcilerOwnedAck := reconcilerDrainAckMatchesSessionInfo(infoByID[id], sp, name)
-					// A user-hold ack whose row no longer carries the hold is
-					// stale: an operator's resume consumed the hold after the
-					// drain began. Clear it and leave the runtime up.
-					if reconcilerOwnedAck && userHoldDrainReleased(ackReason, infoByID[id]) {
-						_ = clearReconcilerDrainAckMetadata(sp, name)
+					if reconcilerOwnedAck || restartPending {
 						_ = dops.clearDrain(name)
 						if dt != nil {
-							dt.clearIdleProbe(id)
-							dt.remove(id)
+							clearDrainTrackerForStopPending(id, dt)
 						}
-						telemetry.RecordDrainTransition(context.Background(), name, ackReason, "cancel")
-						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerDrainAck, TraceReasonCode(ackReason), TraceOutcomeClear, tp.TemplateName, name, nil)
-						}
+					}
+					trace.RecordDecision(TraceSiteReconcilerDrainAck, reason, TraceOutcomeClear, tp.TemplateName, name, nil)
+					clearedStaleAck = true
+					if !restartPending {
 						continue
+					}
+				default:
+					if restartPending {
+						trace.RecordDecision(TraceSiteReconcilerRestart, "drain_ack_pending", TraceOutcomeDeferred, tp.TemplateName, name, nil)
 					}
 					// gc-kkgak: a reconciler-owned drain ack is minted from the
 					// desired-state / assigned-work view. During a partial store
@@ -3715,13 +3742,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// liveness (running), not process liveness (alive), so a zombie
 		// tmux/container session is still stopped before the next wake.
 		{
-			runtimeRunning := running || alive
-			tmuxRequested := false
-			if runtimeRunning && dops != nil {
-				tmuxRequested, _ = dops.isRestartRequested(name)
-			}
 			beadRequested := infoByID[id].RestartRequested == "true"
-			if tmuxRequested || beadRequested {
+			if restartPending || beadRequested {
 				// A pinned configured named session is an operator-declared
 				// critical conversation (for example, the mayor). Do not let
 				// collateral reconciler restart flags (progress-stall, stale
@@ -3743,11 +3765,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						tick.applyStore(id, sessFront, sessionpkg.MetadataPatch{"restart_requested": ""})
 					}
 					fmt.Fprintf(stderr, "session reconciler: skipping abrupt restart-requested kill for pinned named session %s (bead %s)\n", name, id) //nolint:errcheck
+					trace.RecordDecision(TraceSiteReconcilerRestart, "pinned", TraceOutcomeDeferred, tp.TemplateName, name, nil)
 					continue
 				}
 				if runtimeRunning {
 					if err := controllerKillSessionRow(cityPath, store, sp, cfg, infoByID[id]); err != nil {
 						fmt.Fprintf(stderr, "session reconciler: stopping restart-requested %s: %v\n", name, err) //nolint:errcheck
+						trace.RecordDecision(TraceSiteReconcilerRestart, "restart_stop_failed", TraceOutcomeDeferred, tp.TemplateName, name, nil)
 						continue
 					}
 					// The kill is a fact whether or not the handoff below lands:
@@ -3763,6 +3787,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				if identity := namedSessionIdentityInfo(infoByID[id]); identity != "" {
 					if err := resetSessionCircuitBreakerState(store, id, identity, cb); err != nil {
 						fmt.Fprintf(stderr, "session reconciler: clearing session circuit breaker for restart-requested %s: %v\n", name, err) //nolint:errcheck
+						trace.RecordDecision(TraceSiteReconcilerRestart, "restart_breaker_failed", TraceOutcomeDeferred, tp.TemplateName, name, nil)
 						continue
 					}
 				}
@@ -3793,6 +3818,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 				if err := sessionFrontDoor(store).ApplyPatch(id, batch); err != nil {
 					fmt.Fprintf(stderr, "session reconciler: recording restart handoff for %s: %v\n", name, err) //nolint:errcheck
+					trace.RecordDecision(TraceSiteReconcilerRestart, "restart_handoff_failed", TraceOutcomeDeferred, tp.TemplateName, name, nil)
 					continue
 				}
 				// Fold the batch onto the snapshot (Step 6d write-returns-Info), so the
@@ -3825,9 +3851,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					fmt.Fprintf(stdout, "Stopped restart-requested session '%s'\n", name) //nolint:errcheck
-					// Yield this tick so the kill and the next wake run
-					// on separate reconciler passes; the new start should
-					// not race the tmux alias release.
+					// Offer a same-pass wake only after the provider releases
+					// the name. Let the normal wake policy decide demand.
+					if isNamedSessionInfo(infoByID[id]) && (clearedStaleAck || committedReset || explicitWakePendingInfo(infoByID[id])) {
+						up, live, err := observeRuntimeProviderLiveness(sp, name, tp.Hints.ProcessNames)
+						if err != nil || up || live {
+							trace.RecordDecision(TraceSiteReconcilerRestart, "runtime_not_released", TraceOutcomeDeferred, tp.TemplateName, name, nil)
+						} else {
+							tick.apply(id, sessionpkg.MetadataPatch{sessionpkg.ResetCommittedAtKey: batch[sessionpkg.ResetCommittedAtKey]})
+							wakeTargets = append(wakeTargets, wakeTarget{info: infoByID[id], tp: tp})
+							trace.RecordDecision(TraceSiteReconcilerRestart, TraceReasonWake, TraceOutcomeRestart, tp.TemplateName, name, nil)
+						}
+					}
 					continue
 				}
 				// Runtime was already dead — no kill happened, no alias
@@ -5217,6 +5252,19 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						tick.apply(target.info.ID, fold)
 						info = infoByID[target.info.ID] // the drain's basis is the row as stored
 					}
+				}
+			}
+			if reason == string(sessionpkg.SleepReasonUserHold) && dt.get(info.ID) == nil {
+				// A resume may have consumed this hold since the tick snapshot.
+				current, err := sessFront.Get(info.ID)
+				if err != nil {
+					fmt.Fprintf(stderr, "session reconciler: checking hold for %s: %v\n", name, err) //nolint:errcheck
+					trace.RecordDecision(TraceSiteReconcilerDrainDecision, "hold_read_failed", TraceOutcomeDeferred, target.tp.TemplateName, name, nil)
+					continue
+				}
+				if current.Closed || current.Generation != info.Generation || current.InstanceToken != info.InstanceToken || userHoldDrainReleased(reason, current) {
+					trace.RecordDecision(TraceSiteReconcilerDrainDecision, "hold_changed", TraceOutcomeSkipped, target.tp.TemplateName, name, nil)
+					continue
 				}
 			}
 			if beginSessionDrainInfo(info, sp, dt, reason, clk, defaultDrainTimeout) {
