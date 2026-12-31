@@ -20,6 +20,16 @@ import (
 	workdirutil "github.com/gastownhall/gascity/internal/workdir"
 )
 
+// poolTerminalCreateHistorySnapshot is the lazy, per-build result of the
+// durable terminal-failure history scan. Pool planning is serial, so this
+// snapshot needs no lock.
+type poolTerminalCreateHistorySnapshot struct {
+	loaded      bool
+	latest      map[string]map[string]time.Time
+	err         error
+	errorLogged bool
+}
+
 // agentBuildParams holds shared, per-city parameters for building agents.
 // These are constant across all agents in a single buildDesiredState call.
 type agentBuildParams struct {
@@ -91,6 +101,10 @@ type agentBuildParams struct {
 	// materialization in a single desired-state build. Existing session beads
 	// may still be reused, and dependency-floor prerequisites are exempt.
 	poolSessionCreateBudget *poolplan.CreateBudget
+
+	// poolTerminalCreateHistory is loaded by the first eligible fresh-create
+	// plan and shared by all pool templates in this desired-state build.
+	poolTerminalCreateHistory *poolTerminalCreateHistorySnapshot
 
 	// retiredPoolSeats holds, by session bead ID, the pool seats legacy
 	// realization retired this build to free a slot of a full pool

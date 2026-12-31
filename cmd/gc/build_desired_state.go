@@ -283,8 +283,10 @@ const (
 // an error: the build is plan-only (no store reads, so no history to consult),
 // the configured fallback work dir cannot be resolved, the history read fails, or the
 // matching rows lack a usable timestamp (see
-// session.Store.LatestEphemeralTerminalFailure). The work dir is resolved
-// without creating it, so evaluating the gate has no filesystem effect.
+// session.Store.LatestEphemeralTerminalFailures). One lazy history snapshot is
+// shared by every pool template in the build; a failed scan is logged once.
+// The work dir is resolved without creating it, so evaluating the gate has no
+// filesystem effect.
 func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Agent, template, qualifiedInstance, plannedWorkDir string, decisionTime time.Time) bool {
 	if bp.planOnly {
 		return false
@@ -301,11 +303,23 @@ func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Age
 	if strings.TrimSpace(workDir) == "" {
 		return false
 	}
-	failedAt, found, err := sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
-	if err != nil {
-		fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
+	snapshot := bp.poolTerminalCreateHistory
+	if snapshot == nil {
+		snapshot = &poolTerminalCreateHistorySnapshot{}
+		bp.poolTerminalCreateHistory = snapshot
+	}
+	if !snapshot.loaded {
+		snapshot.loaded = true
+		snapshot.latest, snapshot.err = sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailures(decisionTime.Add(poolTerminalCreateClockSkew))
+	}
+	if snapshot.err != nil {
+		if !snapshot.errorLogged {
+			fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, snapshot.err) //nolint:errcheck
+			snapshot.errorLogged = true
+		}
 		return false
 	}
+	failedAt, found := snapshot.latest[template][workDir]
 	return found && decisionTime.Sub(failedAt) < poolTerminalCreateCooldown
 }
 
