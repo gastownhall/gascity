@@ -1359,7 +1359,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 			return fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
 		}
 		if err := m.sp.Start(ctx, sessName, cfg); err != nil {
-			if runtimeSessionMatchesBead(m.sp, sessName, b.ID, inc.token) {
+			if isLateStartSuccess(err, m.sp, sessName, b.ID, inc.token) {
 				if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b); metaErr != nil {
 					return metaErr
 				}
@@ -1457,6 +1457,16 @@ func (m *Manager) leaseCreatedRuntime(id, sessName string) (*RuntimeLease, error
 		ttl = RuntimeLeaseTTLFor(nil)
 	}
 	return operatorRuntimeLease(TryRuntimeLease(m.PersistedStore(), RuntimeLeaseRequest{City: city.Path(), Name: sessName, ID: id, TTL: ttl}))
+}
+
+// isLateStartSuccess reports whether startErr, from a created row's first
+// start, hides a start that succeeded: the runtime under sessionName carries
+// this row's identity. A provider that could not confirm its process dead
+// (runtime.ErrProcessNotConfirmedDead) keeps that identity for a process it
+// was stopping, so it is never a success.
+func isLateStartSuccess(startErr error, sp runtime.Provider, sessionName, beadID, instanceToken string) bool {
+	return !errors.Is(startErr, runtime.ErrProcessNotConfirmedDead) &&
+		runtimeSessionMatchesBead(sp, sessionName, beadID, instanceToken)
 }
 
 func runtimeSessionMatchesBead(sp runtime.Provider, sessionName, beadID, instanceToken string) bool {

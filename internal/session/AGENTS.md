@@ -85,6 +85,11 @@ evidence from tests, source, an issue, or a commit.
 
 ## Startup Fencing Pitfalls
 
+- A runtime that carries a row's identity does not by itself show that its
+  start succeeded. A start error that is `runtime.ErrProcessNotConfirmedDead`
+  means the provider was stopping the process and kept its identity for it, so
+  test the error before reading the identity as a late success
+  (`isLateStartSuccess`, SESSION-START-031).
 - `Store.Tx` groups rollback writes but cannot read, so it does not fence a
   stale creating snapshot against completion. `WithPendingCreateRollback` and
   `CommitStartedIfCurrent` share `WithSessionMutationLock` with incarnation
