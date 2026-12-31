@@ -17,10 +17,10 @@ func TestSessionLimitsSnapshot(t *testing.T) {
 	if got := p.tm.limits(); got != next || p.tm.cfg.SocketName != "original" {
 		t.Fatalf("published limits = %+v, socket = %q", got, p.tm.cfg.SocketName)
 	}
-	if old.limits != cfg.Limits() || old.setupMaxTimeout != cfg.SetupMaxTimeout {
+	if *old.limits != cfg.Limits() || old.setupMaxTimeout != cfg.SetupMaxTimeout {
 		t.Fatalf("in-flight snapshot changed: %+v", old.limits)
 	}
-	if warm := p.startOps(runtime.Config{}, false); warm.limits != next || warm.setupMaxTimeout != next.SetupMaxTimeout {
+	if warm := p.startOps(runtime.Config{}, false); *warm.limits != next || warm.setupMaxTimeout != next.SetupMaxTimeout {
 		t.Fatalf("warm launch got %+v", warm.limits)
 	}
 }
@@ -39,7 +39,7 @@ func TestSessionLimitsConcurrentPublication(t *testing.T) {
 	}()
 	for range 1000 {
 		ops := p.startOps(runtime.Config{}, true)
-		if (ops.limits != a && ops.limits != b) || ops.setupMaxTimeout != ops.limits.SetupMaxTimeout {
+		if (*ops.limits != a && *ops.limits != b) || ops.setupMaxTimeout != ops.limits.SetupMaxTimeout {
 			t.Errorf("mixed snapshot: %+v, maximum %v", ops.limits, ops.setupMaxTimeout)
 			break
 		}

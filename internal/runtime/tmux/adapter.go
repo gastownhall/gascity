@@ -1587,7 +1587,7 @@ type startOps interface {
 // city runtime root under which start-crash diagnostics are persisted; empty
 // disables the durable capture.
 type tmuxStartOps struct {
-	limits     SessionLimits
+	limits     *SessionLimits
 	tm         *Tmux
 	runtimeDir string
 	// setupMaxTimeout enables the activity-aware setup budget
@@ -1635,7 +1635,11 @@ type tmuxStartOps struct {
 // TestProductionStartOpsCarryRuntimeDir asserts this stays the only
 // production construction, so the defect cannot recur by omission.
 func (p *Provider) startOps(cfg runtime.Config, freshStart bool) *tmuxStartOps {
-	limits := p.tm.limits()
+	limits := p.tm.liveLimits.Load()
+	if limits == nil {
+		initial := p.cfg.Limits()
+		limits = &initial
+	}
 	ops := newTmuxStartOps(p.tm, p.cfg.RuntimeDir, limits.SetupMaxTimeout, cfg, freshStart)
 	ops.limits = limits
 	return ops
@@ -1643,7 +1647,6 @@ func (p *Provider) startOps(cfg runtime.Config, freshStart bool) *tmuxStartOps {
 
 func newTmuxStartOps(tm *Tmux, runtimeDir string, setupMaxTimeout time.Duration, cfg runtime.Config, freshStart bool) *tmuxStartOps {
 	return &tmuxStartOps{
-		limits:          tm.cfg.Limits(),
 		tm:              tm,
 		runtimeDir:      runtimeDir,
 		setupMaxTimeout: setupMaxTimeout,
@@ -1931,7 +1934,12 @@ func writeSessionDiagnosticFile(runtimeDir, name, filename, content string) (str
 }
 
 func (o *tmuxStartOps) sendKeys(name, text string) error {
-	err := o.tm.nudgeStartupSessionWithLimits(name, text, o.limits)
+	var err error
+	if o.limits == nil {
+		err = o.tm.nudgeStartupSession(name, text)
+	} else {
+		err = o.tm.nudgeStartupSessionWithLimits(name, text, *o.limits)
+	}
 	if !o.freshStart {
 		// Relaunch and RunLive drive a box this startup did not create, and
 		// Provider.Relaunch documents that a failure leaves it in place. Report
