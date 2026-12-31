@@ -227,9 +227,17 @@ derived key `K` from its mounted Secret, so a compromised agent can
 impersonate **its own session** and no other. `K_master` never leaves the hub,
 and a key derived for one session and launch authenticates nothing else.
 
-Also unchanged by this packet: an operator who rotates `K_master` or the hub's
-TLS identity invalidates running boxes (drain first), and a Secret is as safe
-as the cluster's etcd encryption makes it.
+Also unchanged by this packet: rotating `K_master`, or replacing the hub's
+identity in pinned mode, invalidates running boxes (each holds a launch key
+derived from the old master, or the pin of the old key): drain first, then
+relaunch. In system mode, replacing the certificate and key does not invalidate
+running boxes if the new chain verifies under the trust anchor each box already
+holds (the box image's system roots, or a mounted `ca.crt`) and covers the host
+name in the endpoint: the new pair takes effect when the controller restarts and
+the boxes reconnect on their own. Replacing the trust anchor itself, or issuing
+a certificate that does not cover the endpoint's host name, invalidates running
+boxes as a pin change does. A Secret is as safe as the cluster's etcd
+encryption makes it.
 
 ## 7. Questions for the reviewer
 
