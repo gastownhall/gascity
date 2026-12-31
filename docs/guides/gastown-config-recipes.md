@@ -204,6 +204,12 @@ agent = "gastown.polecat"
 default_sling_formula = "mol-scoped-work"
 ```
 
+The HTTP API changes it too: `PUT /v0/city/{cityName}/patches/agents` for an
+agent from a pack, `PATCH /v0/city/{cityName}/agent/{base}` for one of the
+city's own. An empty string means no formula. In the `PATCH`, `null` removes the
+agent's own value, so the pack or `[agent_defaults]` value applies again. The
+`PUT` replaces the whole patch, so send its other fields too.
+
 ### Disable or retime a pack order
 
 The Gastown pack ships the `digest-generate` order (cooldown trigger, every

@@ -52,6 +52,8 @@ type agentResponse struct {
 	Provider    string `json:"provider,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
 
+	DefaultSlingFormula string `json:"default_sling_formula,omitempty" doc:"Formula in effect that sling applies to beads routed to this agent, whether set on the agent or inherited. Absent when none applies."`
+
 	// PackDerived reports whether this agent originates from an imported
 	// pack. When true, the agent cannot be mutated directly (a direct
 	// PATCH/DELETE returns ErrPackDerived / 409); edits must go through the

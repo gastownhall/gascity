@@ -48,6 +48,7 @@ export const zAgentMapping = z.object({
 });
 
 export const zAgentPatchSetInputBody = z.object({
+    default_sling_formula: z.string().optional(),
     dir: z.string().optional(),
     env: z.record(z.string(), z.string()).optional(),
     name: z.string().optional(),
@@ -60,12 +61,14 @@ export const zAgentPatchSetInputBody = z.object({
 });
 
 export const zAgentUpdateInputBody = z.object({
+    default_sling_formula: z.string().nullish(),
     provider: z.string().optional(),
     scope: z.string().optional(),
     suspended: z.boolean().optional()
 });
 
 export const zAgentUpdateQualifiedInputBody = z.object({
+    default_sling_formula: z.string().nullish(),
     provider: z.string().optional(),
     scope: z.string().optional(),
     suspended: z.boolean().optional()
@@ -2212,6 +2215,7 @@ export const zAgentResponse = z.object({
     available: z.boolean(),
     context_pct: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),
     context_window: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),
+    default_sling_formula: z.string().optional(),
     description: z.string().optional(),
     display_name: z.string().optional(),
     last_output: z.string().optional(),

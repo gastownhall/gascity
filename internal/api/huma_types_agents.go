@@ -72,6 +72,8 @@ type AgentUpdateInput struct {
 		Provider  string `json:"provider,omitempty" doc:"Provider name."`
 		Scope     string `json:"scope,omitempty" doc:"Agent scope."`
 		Suspended *bool  `json:"suspended,omitempty" doc:"Whether agent is suspended."`
+
+		DefaultSlingFormula optionalNullableString `json:"default_sling_formula,omitempty" doc:"Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one."`
 	}
 }
 
@@ -85,6 +87,8 @@ type AgentUpdateQualifiedInput struct {
 		Provider  string `json:"provider,omitempty" doc:"Provider name."`
 		Scope     string `json:"scope,omitempty" doc:"Agent scope."`
 		Suspended *bool  `json:"suspended,omitempty" doc:"Whether agent is suspended."`
+
+		DefaultSlingFormula optionalNullableString `json:"default_sling_formula,omitempty" doc:"Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one."`
 	}
 }
 

@@ -147,6 +147,10 @@ export type AgentPatch = {
 
 export type AgentPatchSetInputBody = {
     /**
+     * Override the formula that sling applies to beads routed to the agent. An empty string means no formula.
+     */
+    default_sling_formula?: string;
+    /**
      * Agent directory scope (legacy targeting key; prefer rig).
      */
     dir?: string;
@@ -196,6 +200,10 @@ export type AgentResponse = {
     available: boolean;
     context_pct?: number;
     context_window?: number;
+    /**
+     * Formula in effect that sling applies to beads routed to this agent, whether set on the agent or inherited. Absent when none applies.
+     */
+    default_sling_formula?: string;
     description?: string;
     display_name?: string;
     last_output?: string;
@@ -229,6 +237,10 @@ export type AgentResponse = {
 
 export type AgentUpdateInputBody = {
     /**
+     * Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one.
+     */
+    default_sling_formula?: string | null;
+    /**
      * Provider name.
      */
     provider?: string;
@@ -243,6 +255,10 @@ export type AgentUpdateInputBody = {
 };
 
 export type AgentUpdateQualifiedInputBody = {
+    /**
+     * Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one.
+     */
+    default_sling_formula?: string | null;
     /**
      * Provider name.
      */

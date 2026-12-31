@@ -138,6 +138,7 @@ go_library(
         "loopback_transport.go",
         "middleware.go",
         "openapi_problem_types.go",
+        "optional_nullable.go",
         "order_history_legs.go",
         "orders_feed.go",
         "pack_source_policy.go",

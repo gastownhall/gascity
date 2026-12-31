@@ -209,6 +209,9 @@ type AgentUpdate struct {
 	Provider  string
 	Scope     string
 	Suspended *bool
+	// DefaultSlingFormula: outer nil leaves it unchanged; inner nil removes the
+	// agent's own value; a pointer to "" means no formula.
+	DefaultSlingFormula **string
 }
 
 // RigUpdate holds optional fields for a partial rig update. Pointer fields

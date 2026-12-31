@@ -643,6 +643,10 @@
       "AgentPatchSetInputBody": {
         "additionalProperties": false,
         "properties": {
+          "default_sling_formula": {
+            "description": "Override the formula that sling applies to beads routed to the agent. An empty string means no formula.",
+            "type": "string"
+          },
           "dir": {
             "description": "Agent directory scope (legacy targeting key; prefer rig).",
             "type": "string"
@@ -713,6 +717,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "default_sling_formula": {
+            "description": "Formula in effect that sling applies to beads routed to this agent, whether set on the agent or inherited. Absent when none applies.",
+            "type": "string"
+          },
           "description": {
             "type": "string"
           },
@@ -782,6 +790,13 @@
       "AgentUpdateInputBody": {
         "additionalProperties": false,
         "properties": {
+          "default_sling_formula": {
+            "description": "Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider": {
             "description": "Provider name.",
             "type": "string"
@@ -800,6 +815,13 @@
       "AgentUpdateQualifiedInputBody": {
         "additionalProperties": false,
         "properties": {
+          "default_sling_formula": {
+            "description": "Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "provider": {
             "description": "Provider name.",
             "type": "string"
