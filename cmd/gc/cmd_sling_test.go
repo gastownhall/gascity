@@ -8016,12 +8016,14 @@ func TestDryRunClosedRoutedBeadStaysIdempotent(t *testing.T) {
 
 // setSlingCaller sets the env identity chain that populateSlingDepsCallbacks
 // resolves the sling caller from: GC_ALIAS to alias, the lower-precedence
-// fallbacks cleared so the ambient environment cannot leak in.
+// fallbacks and the caller template cleared so the ambient environment cannot
+// leak in.
 func setSlingCaller(t *testing.T, alias string) {
 	t.Helper()
 	t.Setenv("GC_ALIAS", alias)
 	t.Setenv("GC_SESSION_ID", "")
 	t.Setenv("GC_AGENT", "")
+	t.Setenv("GC_TEMPLATE", "")
 }
 
 // routedBeadStore returns a store holding BL-42 with gc.routed_to set to routedTo.
@@ -8145,6 +8147,59 @@ func TestDoSlingAllowsRerouteOfCallersOwnRoute(t *testing.T) {
 		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
 	}
 	assertStoreRoutedTo(t, deps.Store, "BL-42", "deacon")
+}
+
+// TestDoSlingPoolWorkerReroutesOwnTemplateRoute pins the pool-worker handoff:
+// pool work is routed to the pool's template, not to the worker's own alias or
+// session ID, so a worker may sling its pool's bead on without --force while a
+// worker of another pool may not.
+func TestDoSlingPoolWorkerReroutesOwnTemplateRoute(t *testing.T) {
+	tests := []struct {
+		name      string
+		alias     string
+		sessionID string
+		template  string
+		wantCode  int
+		wantRoute string
+	}{
+		{
+			name:      "aliased worker of the routed pool",
+			alias:     "rig/worker-1",
+			template:  "rig/worker",
+			wantCode:  0,
+			wantRoute: "deacon",
+		},
+		{
+			name:      "unaliased worker of the routed pool",
+			sessionID: "gcg-session-1",
+			template:  "rig/worker",
+			wantCode:  0,
+			wantRoute: "deacon",
+		},
+		{
+			name:      "worker of another pool",
+			alias:     "rig/other-1",
+			template:  "rig/other",
+			wantCode:  1,
+			wantRoute: "rig/worker",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setSlingCaller(t, tt.alias)
+			t.Setenv("GC_SESSION_ID", tt.sessionID)
+			t.Setenv("GC_TEMPLATE", tt.template)
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+			a := config.Agent{Name: "deacon", MaxActiveSessions: intPtr(1)}
+
+			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = beadstest.Work(routedBeadStore("rig/worker"))
+			if code := doSling(testOpts(a, "BL-42"), deps, deps.Store, stdout, stderr); code != tt.wantCode {
+				t.Fatalf("doSling returned %d, want %d; stderr: %s", code, tt.wantCode, stderr.String())
+			}
+			assertStoreRoutedTo(t, deps.Store, "BL-42", tt.wantRoute)
+		})
+	}
 }
 
 // TestDoSlingForceOverridesThirdPartyRoute pins the --force escape hatch.

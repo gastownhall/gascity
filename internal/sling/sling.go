@@ -163,9 +163,13 @@ type SlingDeps struct {
 	// for a rig-scope sling. It holds the source bead and its convoys.
 	Store beads.WorkStore
 	// CallerIdentity names who is slinging: a bead already routed to this
-	// identity may be re-routed without --force. Empty means unresolved and
-	// matches no route, so any routing conflict is refused.
+	// identity, or to CallerTemplate, is the caller's own and may be re-routed
+	// without --force. Empty means unresolved and matches no route.
 	CallerIdentity string
+	// CallerTemplate is the config template the calling session runs under,
+	// which is the name pool work is routed to, rather than the worker's own
+	// alias or session ID. Empty matches no route.
+	CallerTemplate string
 	// GraphStore owns graph (workflow/v2) beads: the workflow molecule a sling
 	// materializes (root + steps + deps) and its graph-routing metadata. The
 	// source bead a workflow is launched from stays in Store (the work-class
@@ -1875,8 +1879,9 @@ type BeadCheckResult struct {
 	// longer open (#5927), and single-bead sling ignores it.
 	Status string
 	// Conflict is non-nil when the bead's gc.routed_to names neither the sling
-	// target nor the caller (SlingDeps.CallerIdentity). DoSling refuses to
-	// route such a bead without --force; a dry run reports it instead.
+	// target nor the caller (SlingDeps.CallerIdentity or
+	// SlingDeps.CallerTemplate). DoSling refuses to route such a bead without
+	// --force; a dry run reports it instead.
 	Conflict error
 }
 

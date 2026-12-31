@@ -75,21 +75,23 @@ func TestRoutedStateWarnings(t *testing.T) {
 // TestCheckBeadStateWithOptions_RoutingConflict pins which routing states
 // CheckBeadStateWithOptions reports as a hard Conflict: only a non-blank
 // gc.routed_to that names neither the sling target nor the caller. A caller
-// re-routing work its own identity already holds is not a conflict, an
-// unresolved (empty) caller identity never matches a route, and assignee or
-// pool: label state stays a warning.
+// re-routing work its own identity or template already holds is not a conflict,
+// an unresolved (empty) caller never matches a route, and assignee or pool:
+// label state stays a warning.
 func TestCheckBeadStateWithOptions_RoutingConflict(t *testing.T) {
 	single := config.Agent{Name: "deacon", MaxActiveSessions: intPtr(1)}
 	pool := config.Agent{Name: "worker", MaxActiveSessions: intPtr(3)}
 	custom := config.Agent{Name: "deacon", SlingQuery: "label:special"}
 
 	tests := []struct {
-		name         string
-		target       config.Agent
-		bead         beads.Bead
-		caller       string
-		wantConflict string // substring of the conflict error; empty means none
-		wantIdem     bool
+		name   string
+		target config.Agent
+		bead   beads.Bead
+		caller string
+		// callerTemplate is the config template the caller runs under.
+		callerTemplate string
+		wantConflict   string // substring of the conflict error; empty means none
+		wantIdem       bool
 	}{
 		{
 			name:         "third-party route conflicts",
@@ -155,6 +157,21 @@ func TestCheckBeadStateWithOptions_RoutingConflict(t *testing.T) {
 			bead:   beads.Bead{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "rig/reviewer"}},
 			caller: "rig/reviewer",
 		},
+		{
+			name:           "route naming the caller's template is not a conflict",
+			target:         single,
+			bead:           beads.Bead{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "rig/worker"}},
+			caller:         "rig/worker-1",
+			callerTemplate: "rig/worker",
+		},
+		{
+			name:           "route naming a different template conflicts",
+			target:         single,
+			bead:           beads.Bead{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "rig/worker"}},
+			caller:         "rig/other-1",
+			callerTemplate: "rig/other",
+			wantConflict:   `already routed to "rig/worker"`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -162,7 +179,7 @@ func TestCheckBeadStateWithOptions_RoutingConflict(t *testing.T) {
 			b := tt.bead
 			b.ID = "bd-1"
 			store := beads.NewMemStoreFrom(0, []beads.Bead{b}, nil)
-			result := CheckBeadStateWithOptions(store, "bd-1", tt.target, SlingDeps{CallerIdentity: tt.caller}, BeadCheckOptions{NoConvoy: true})
+			result := CheckBeadStateWithOptions(store, "bd-1", tt.target, SlingDeps{CallerIdentity: tt.caller, CallerTemplate: tt.callerTemplate}, BeadCheckOptions{NoConvoy: true})
 			if tt.wantConflict == "" {
 				if result.Conflict != nil {
 					t.Fatalf("Conflict = %v, want nil", result.Conflict)

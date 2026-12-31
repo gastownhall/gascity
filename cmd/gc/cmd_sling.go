@@ -831,12 +831,13 @@ func canInferSlingDefaultTargetFromBead(cfg *config.City, beadOrFormula string) 
 }
 
 // populateSlingDepsCallbacks fills in the interface fields on SlingDeps and
-// resolves the caller identity from the session environment (empty when none
-// is set, which matches no gc.routed_to).
+// resolves the caller's identity and config template from the session
+// environment (empty when unset, which matches no gc.routed_to).
 // stderr receives the direct-session resolver's report of a named session it
 // materialized for the reconciler to start (cliDirectSessionResolver).
 func populateSlingDepsCallbacks(deps *slingDeps, stderr io.Writer) {
 	deps.CallerIdentity = defaultSessionDisplayIdentity()
+	deps.CallerTemplate = strings.TrimSpace(os.Getenv("GC_TEMPLATE"))
 	deps.Resolver = cliAgentResolver{}
 	deps.Branches = cliBranchResolver{}
 	deps.Notify = &cliNotifier{}
