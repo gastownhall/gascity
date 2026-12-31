@@ -16,8 +16,8 @@ Kubernetes session provider (`[session] provider = "k8s"`) and want to try it.
 ## 1. What the channel does and does not do today
 
 - **No endpoint means no change.** With `channel_endpoint` unset, the provider
-  behaves exactly as it did before the channel existed. Nothing in this runbook
-  applies to that city.
+  behaves exactly as it did before the channel existed. An invalid `channel_*`
+  key or `GC_K8S_CHANNEL_*` variable is still refused.
 - **Ten steady-state operations use the channel.** For a pod launched with the
   channel on, the provider's steady-state session operations go through the
   pod's channel connection instead of `pods/exec`.
@@ -47,22 +47,31 @@ inside the cluster:
 1. **A Service (or equivalent) that routes to the orchestrator's channel
    listener.** The pods dial the `channel_endpoint` URL verbatim, so that name
    and port must resolve from inside the pod network and reach the listener
-   described in [section 3](#3-the-endpoint-and-the-listener).
+   described in [section 3](#3-the-endpoint-and-the-listener). The route must
+   carry the pod's TLS session to the listener unchanged.
 2. **Egress from the agent pods to the endpoint.** A default-deny egress
    policy needs a rule that allows the endpoint's address and port.
 3. **The master-key file mounted into the orchestrator pod** from a Secret you
-   manage, at the path `channel_master_key_file` names (see
-   [section 5](#5-the-master-key-and-the-hub-identity)). Without a stable key,
+   manage, at the path `channel_master_key_file` names. The Secret must already
+   hold the key in the format of
+   [section 5](#5-the-master-key-and-the-hub-identity). Without a stable key,
    every orchestrator restart strands the running channel pods.
 4. **For `system` trust, the certificate and key files** mounted the same way
    (see [section 4](#4-trust-modes-and-tls)).
+5. **For `pinned` trust, a city directory that survives orchestrator
+   restarts.** The pinned identity is stored in it. A new directory means a new
+   identity, which strands the running channel pods.
+6. **Secrets permissions for the orchestrator:** `create`, `update`, and
+   `delete`. `contrib/k8s/controller-rbac.yaml` carries the rule. A Role that
+   predates it gets `Forbidden` at the first Secret create, and every channel
+   Start fails.
 
 For a city whose orchestrator runs on a host outside the cluster, the same
 requirements hold: the pods need a route to the endpoint, and the endpoint must
 reach the listener.
 
-Do not invent a manifest from this list; adapt it to your cluster's ingress,
-network policy, and secret management.
+Do not invent a manifest from this list; adapt it to your cluster's TCP
+routing, network policy, and secret management.
 
 ## 3. The endpoint and the listener
 
@@ -89,16 +98,25 @@ with no IPv6 zone. When you leave it unset:
   always needs an explicit `channel_listen`.
 
 There is no implicit wildcard bind and no consistency check between the two
-settings, so a NAT or load balancer in front of the listener is fine. If the
-bind address is not local to the orchestrator's host, the bind fails when the
-city starts.
+settings. A NAT or a layer-4 load balancer that passes the TLS session through
+unchanged is fine. If the bind address is not local to the orchestrator's host,
+the bind fails when the city starts.
+
+**Nothing on the path may terminate TLS.** Both sides bind their proofs to the
+pod's TLS session, so an HTTP ingress, an application load balancer, a service-
+mesh sidecar, or any other hop that ends the session and opens its own makes
+every box fail authentication. Use a plain TCP forward: a `ClusterIP` or
+`NodePort` Service, NAT, or TCP passthrough.
 
 > **An explicit wildcard exposes the port on every interface.** Setting
 > `channel_listen` to `0.0.0.0:<port>` or `[::]:<port>` is accepted as your
 > choice, but it makes the listener reachable from every network the host
 > sits on. Prefer a specific address. Even a specific address is reachable by
 > anything that can route to it, so authentication, not network position, is
-> what stops an unauthorized pod; limit who can reach the address anyway.
+> what stops an unauthorized pod. Limit who can reach the address anyway, with
+> a NetworkPolicy or a firewall: the cap on unauthenticated connections is one
+> global count, so anyone who can reach the listener can fill it and delay real
+> boxes.
 
 A pod authenticates with a key derived for its launch, so an unauthorized
 connection is refused. The limits on unauthenticated connections are the
@@ -110,10 +128,12 @@ connection is refused. The limits on unauthenticated connections are the
 `channel_trust` selects how the pod decides to trust the listener:
 
 - **`pinned`** (the default). The orchestrator generates a self-signed
-  certificate once and persists it, beside the master key, under the city's
-  `.gc/secrets/channel/` directory. The pod receives the certificate's public-
-  key pin and trusts only that. The identity location is derived and is not a
-  setting. Do not set `channel_tls_cert_file` or `channel_tls_key_file` in
+  certificate once and persists it as `identity.crt` and `identity.key` under
+  the city's `.gc/secrets/channel/identity/` directory. That location is not a
+  setting and does not follow `channel_master_key_file`. A new pair is made
+  only when both files are absent; one file without the other is refused as
+  incomplete. The pod receives the certificate's public-key pin and trusts only
+  that. Do not set `channel_tls_cert_file` or `channel_tls_key_file` in
   pinned mode; the city refuses to load a configuration that does, rather than
   silently ignoring them.
 - **`system`**. The pod trusts the certificate through its system roots. You
@@ -121,9 +141,19 @@ connection is refused. The limits on unauthenticated connections are the
   `channel_tls_key_file` (the private key) as absolute paths. The city refuses
   a configuration that sets only one.
 
-Rotating the pinned identity, or swapping the system certificate for one with a
-different key, invalidates running boxes. **Drain existing agent pods first**,
-then rotate; see [section 8](#8-operating-notes).
+**Replacing the pinned identity invalidates running boxes**, because each pod
+holds the pin of the old key. Drain existing agent pods first; see
+[section 8](#8-operating-notes).
+
+In `system` mode, replacing the certificate and key does not invalidate running
+boxes if both of these hold:
+
+- the new chain verifies against the roots the pods already trust; and
+- the new certificate covers the host name in `channel_endpoint`.
+
+The new files are read at the next city start, and the boxes then reconnect on
+their own. If either condition fails (for example, a different certificate
+authority), drain first.
 
 ## 5. The master key and the hub identity
 
@@ -132,6 +162,12 @@ default it lives at `.gc/secrets/channel/master.key` under the city, in a
 directory that only the owner can enter, and it is created on first start with
 mode 0600. Set `channel_master_key_file` to an absolute path to use a file you
 manage — for example a Secret mount for an in-cluster orchestrator.
+
+The file must be exactly 32 bytes, used as they are; `head -c 32 /dev/urandom`
+makes one. A hex or base64 encoding of 32 bytes is longer and is refused with
+an error that names the size. A missing file is created at first start, which
+cannot work on a read-only Secret mount, so put the 32 bytes in the Secret
+before you start the city.
 
 - **Replacing or losing the file strands running channel pods.** The pods hold
   keys derived from the old master key and cannot authenticate against the new
@@ -230,8 +266,9 @@ and every failed Start also delete it directly.
   nothing sweeps, because a sweep would need `list` or `deletecollection`. The
   Secret holds only a key that the orchestrator accepts for no pod without the
   matching launch id, so the exposure is small, but the object stays until you
-  delete it. If you find `gc-box-*` Secrets with no matching pod, they are safe
-  to delete.
+  delete it. A `gc-box-*` Secret with no matching pod that is older than
+  `[session] startup_timeout` is safe to delete. A younger one can belong to a
+  Start that has not created its pod yet.
 - **The pod's launch id is a public annotation** (`gc-launch-id`). A pod
   without it is a pre-channel pod and stays on `pods/exec`.
 
@@ -277,8 +314,7 @@ retry.
 
 > **Not yet measured.** Whether the real agent image's default identity can
 > read the mount, with the channel on and no `fs_group` set, has not been
-> recorded. Until it is, set `fs_group` if a launch fails this way. This page
-> will state the result once it has been measured.
+> recorded. Until it is, set `fs_group` if a launch fails this way.
 
 ## 8. Operating notes
 
@@ -295,17 +331,22 @@ annotation, and the provider never falls back to `pods/exec` for them.
 **Rotating the master key or the pinned identity.**
 
 1. Stop or relaunch every agent pod that was launched with the channel.
-2. Replace the master key file, or the identity, while none are running.
-3. Restart the city and launch pods again.
+2. While none are running, replace the master key file, or remove both pinned
+   identity files (`identity.crt` and `identity.key`).
+3. Restart the city, which creates a new pinned identity if the files are
+   gone, and launch pods again.
 
 **Checking a launch that fails.**
 
 1. Exit code 2 at startup: the mounted inputs were unreadable. See
    [Mount mode and group access](#mount-mode-and-group-access).
 2. "The box agent did not connect within …": check pod egress to the
-   endpoint, that the endpoint reaches the listener, that the `wss` name
-   matches the certificate (system trust), and that the image carries a gc
-   version that includes the box agent.
-3. Every box refused: check `channel_hello_cap_bytes` is not set too small.
+   endpoint, that the endpoint reaches the listener, that nothing on the way
+   [terminates TLS](#3-the-endpoint-and-the-listener), that the certificate
+   covers the `wss` host name and chains to the pod's roots (system trust), and
+   that the image has `/usr/bin/tini` and, at `/usr/local/bin/gc`, a gc version
+   that includes the box agent.
+3. Every box refused: check that nothing on the path terminates TLS, and that
+   `channel_hello_cap_bytes` is not set too small.
 4. A generic deadline error instead of either message: raise
    `[session] startup_timeout` as described above.
