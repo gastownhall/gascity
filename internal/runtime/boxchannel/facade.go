@@ -52,12 +52,14 @@ type HubConfig struct {
 	// KeyFile is the operator's private key. System mode only.
 	KeyFile string
 
-	// HandshakeDeadline bounds the TLS handshake, the request headers and the
-	// authentication handshake, and each pod lookup. Hub-only.
+	// HandshakeDeadline bounds the TLS handshake, the HTTP request with its
+	// refusal response, the authentication handshake and each pod lookup.
+	// Hub-only.
 	HandshakeDeadline time.Duration
 	// HelloCap bounds the hello frame in bytes. Hub-only.
 	HelloCap int
-	// MaxPreAuth bounds concurrent unauthenticated connections. Hub-only.
+	// MaxPreAuth bounds concurrent unauthenticated connections, counted from
+	// accept; one above it is closed unserved. Hub-only.
 	MaxPreAuth int
 
 	// PingInterval, MissedPings, ExecDeadline, CancelGrace, ReconnectMin,
@@ -119,6 +121,9 @@ type Hub struct {
 	metrics  *channelMetrics
 	registry *connectionRegistry
 	inner    *hub
+	// peers holds a slot for each accepted connection until it authenticates or
+	// closes. inner.preauth times the websocket handshake from the upgrade.
+	peers *preAuthBudget
 
 	mu       sync.Mutex
 	served   bool
@@ -155,6 +160,10 @@ func NewHub(cfg HubConfig) (*Hub, error) {
 		return nil, fmt.Errorf("encoding box settings: %w", err)
 	}
 	h.registry = &connectionRegistry{metrics: h.metrics}
+	newBudget := func() *preAuthBudget {
+		return &preAuthBudget{clock: clock.Real{}, deadline: cfg.HandshakeDeadline, helloCap: cfg.HelloCap, maxConnections: cfg.MaxPreAuth}
+	}
+	h.peers = newBudget()
 	h.inner, err = newHub(hub{
 		auth: authSession{
 			metrics: h.metrics, master: h.master,
@@ -162,7 +171,7 @@ func NewHub(cfg HubConfig) (*Hub, error) {
 			synced: cfg.PodSynced, verify: h.verifyPod, register: h.admitRegistration, onData: func(controlFrame) {},
 		},
 		registry: h.registry, dispatcher: h.dispatcherFor,
-		preauth:      &preAuthBudget{clock: clock.Real{}, deadline: cfg.HandshakeDeadline, helloCap: cfg.HelloCap, maxConnections: cfg.MaxPreAuth},
+		preauth:      newBudget(),
 		pingInterval: cfg.PingInterval, missedPings: cfg.MissedPings,
 	})
 	if err != nil {
@@ -538,10 +547,15 @@ type trackedConn struct {
 	net.Conn
 	hub  *Hub
 	once sync.Once
+	slot uint64 // in hub.peers
 }
+
+// releaseSlot frees the connection's MaxPreAuth slot; repeating it is harmless.
+func (c *trackedConn) releaseSlot() { c.hub.peers.release(c.slot) }
 
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
+		c.releaseSlot()
 		c.hub.mu.Lock()
 		delete(c.hub.conns, c)
 		c.hub.mu.Unlock()
@@ -554,16 +568,29 @@ type trackedListener struct {
 	hub *Hub
 }
 
+// Accept returns the next connection that fits under MaxPreAuth, closing any
+// that does not before it can cost a TLS handshake.
 func (l trackedListener) Accept() (net.Conn, error) {
-	raw, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		slot, err := l.hub.peers.admit()
+		if err != nil {
+			_ = raw.Close()
+			continue
+		}
+		return l.track(&trackedConn{Conn: raw, hub: l.hub, slot: slot})
 	}
-	conn := &trackedConn{Conn: raw, hub: l.hub}
+}
+
+// track records conn for Serve to close, refusing it once the hub is stopping.
+func (l trackedListener) track(conn *trackedConn) (net.Conn, error) {
 	l.hub.mu.Lock()
 	defer l.hub.mu.Unlock()
 	if l.hub.stopping {
-		_ = raw.Close()
+		_ = conn.Conn.Close()
 		return nil, net.ErrClosed
 	}
 	l.hub.conns[conn] = struct{}{}
@@ -628,12 +655,23 @@ func (h *Hub) Serve(ctx context.Context, listener net.Listener) error {
 			defer h.handlers.Done()
 			h.inner.ServeHTTP(w, r)
 		}),
-		ReadHeaderTimeout: h.cfg.HandshakeDeadline,
-		MaxHeaderBytes:    hubMaxHeaderBytes,
-		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ErrorLog:          log.New(io.Discard, "", 0),
+		// Each phase before the upgrade ends within HandshakeDeadline: the TLS
+		// handshake, the request with its body, and the response. The upgrade
+		// clears these, and the authentication handshake sets its own.
+		ReadTimeout:    h.cfg.HandshakeDeadline,
+		WriteTimeout:   h.cfg.HandshakeDeadline,
+		MaxHeaderBytes: hubMaxHeaderBytes,
+		TLSNextProto:   map[string]func(*http.Server, *tls.Conn, http.Handler){},
+		BaseContext:    func(net.Listener) context.Context { return ctx },
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			// The listener below is TLS over trackedListener.
+			tracked := conn.(*tls.Conn).NetConn().(*trackedConn)
+			return context.WithValue(ctx, authenticatedKey{}, tracked.releaseSlot)
+		},
+		ErrorLog: log.New(io.Discard, "", 0),
 	}
+	// One request per connection, so no unauthenticated idle phase exists.
+	server.SetKeepAlivesEnabled(false)
 	failed := make(chan error, 1)
 	go func() {
 		failed <- server.Serve(tls.NewListener(trackedListener{Listener: listener, hub: h}, tlsConfig))

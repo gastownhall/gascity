@@ -206,9 +206,9 @@ an error even when the TOML value is valid.
 | `channel_reconnect_max` | `30s` | greater than 0, at most `10m`, and at least `channel_reconnect_min` | Longest wait before a box redials. |
 | `channel_max_inflight` | `4` | 1 to 64 | Concurrent operations per connection. |
 | `channel_output_cap_bytes` | `524288` | 1 to 1048576 | Raw output captured per operation. |
-| `channel_handshake_deadline` | `10s` | greater than 0, at most `1m` | Time an unauthenticated connection has to finish the handshake. |
+| `channel_handshake_deadline` | `10s` | greater than 0, at most `1m` | Deadline for each phase before authentication: TLS handshake, HTTP request and response, authentication handshake. |
 | `channel_hello_cap_bytes` | `4096` | 1 to 1048576 | Size limit on the first message a box sends. |
-| `channel_max_pre_auth` | `64` | 1 to 1024 | Unauthenticated connections held at once. |
+| `channel_max_pre_auth` | `64` | 1 to 1024 | Unauthenticated connections held at once, counted from the TCP accept. One above the limit is closed. |
 | `channel_first_connection_timeout` | `30s` | greater than 0, at most `10m` | How long Start waits for the box's first connection. |
 
 **How these were chosen.** The ping, missed-ping, deadline, grace, reconnect,
@@ -354,3 +354,29 @@ never falls back to `pods/exec` for it.
    `channel_hello_cap_bytes` is not set too small.
 4. A generic deadline error instead of either message: raise
    `[session] startup_timeout` as described above.
+
+## 9. Operating conditions before you switch it on
+
+Accept each of these before you set `channel_endpoint` on a city that matters.
+Gas City enforces none of them: it adds no file-mode check, no narrower RBAC and
+no per-source connection limit.
+
+- **Who can obtain launch keys.** Any principal that can create pods in the
+  namespace (a new pod can mount any Secret there) or get Secrets in it can
+  obtain launch keys. So can one that can exec into an agent pod, which holds
+  its own key. A launch key authenticates as that one session's launch.
+- **Agent service account.** `GC_K8S_SERVICE_ACCOUNT` sets the service account
+  of agent pods. It must not be the controller's account, or every agent holds
+  the controller's permissions, pod creation included.
+- **Secret permissions are namespace-wide.** The controller Role's `create`,
+  `update` and `delete` on Secrets apply to every Secret in the namespace, not
+  only the `gc-box-*` ones.
+- **`pods/exec` stays.** Start still needs it.
+- **Existing key files are used as found.** Gas City creates the master key and
+  the pinned identity with private modes. It does not check the mode of a master
+  key, identity or certificate file, or of a secrets directory, that already
+  exists. Keeping them private is your job.
+- **Agent pods can exhaust the connection slots.** `channel_max_pre_auth` is one
+  global count. Agent pods must reach the listener, so a NetworkPolicy cannot
+  simply exclude them: one compromised or faulty pod that keeps opening
+  connections can delay or block other boxes from connecting.

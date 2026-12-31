@@ -73,6 +73,30 @@ func awaitPreAuthTransportEvent(t *testing.T, event <-chan net.Conn, why string)
 	}
 }
 
+// awaitPreAuthTransportSocketsClosed waits for the server to close its side. A
+// TLS client reads close_notify before that happens, and a connection keeps its
+// slot until its socket closes.
+func awaitPreAuthTransportSocketsClosed(t *testing.T, rig *facadeRig) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		rig.hub.mu.Lock()
+		open := len(rig.hub.conns)
+		rig.hub.mu.Unlock()
+		if open == 0 {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("server still holds %d sockets", open)
+		}
+	}
+}
+
 func dialPreAuthTransportTLS(t *testing.T, rig *facadeRig) (net.Conn, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
@@ -175,6 +199,7 @@ func TestHubPreAuthTransportClosesIdleHTTPAtTheDeclaredDeadline(t *testing.T) {
 	if errors.As(err, &timeout) && timeout.Timeout() {
 		t.Fatal("ordinary HTTP keep-alive retained an unauthenticated socket beyond the declared handshake deadline")
 	}
+	awaitPreAuthTransportSocketsClosed(t, rig)
 	preAuthTransportPeer(t, rig, "tls")
 }
 

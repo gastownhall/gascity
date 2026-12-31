@@ -111,6 +111,7 @@ func TestHubFacadeDropsStalledTLSAndHeadersBeforeUpgrade(t *testing.T) {
 			if errors.As(err, &timeout) && timeout.Timeout() {
 				t.Fatalf("hub retained stalled %s past its configured pre-upgrade deadline", stage)
 			}
+			awaitPreAuthTransportSocketsClosed(t, rig)
 			preAuthTransportPeer(t, rig, "tls")
 		})
 	}

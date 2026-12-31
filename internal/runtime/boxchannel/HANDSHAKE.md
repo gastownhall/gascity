@@ -151,7 +151,9 @@ Each edge names the layer that ends it and what an observer sees.
 | TLS 1.2 offered | TLS | The handshake fails; no upgrade. |
 | Plain HTTP request to the hub, or no completed TLS 1.3 handshake | HTTP | 426 before any work. Nothing is read, counted or registered. |
 | Hub not validly configured (no budget, liveness or authentication hook) | HTTP | 503 before the upgrade, after the 426 check. Verifier never called. |
-| Pre-auth slots full (cap + 1 concurrent unauthenticated connections) | HTTP | 503 before the upgrade. The dial fails with the 503 response; no websocket exists. |
+| Pre-auth slots full (cap + 1 concurrent unauthenticated connections, in any phase) | TCP | `Hub.Serve` closes the connection at accept: no TLS handshake and no HTTP response. A `hub` handler run without `Serve` answers 503 before the upgrade. |
+| Stall before the upgrade (TLS handshake, request headers or body, unread response) | transport | `Hub.Serve` closes the connection. Each phase ends within the handshake deadline. |
+| Request that does not upgrade | HTTP | Answered, then closed. Keep-alives are off, so there is no idle phase. |
 | Malformed hello, wrong stage, unknown or binary frame before auth | websocket | Close code 1008 |
 | Non-canonical launch id, stale pod UID, unsynced cache, verifier error | websocket | Close code 1008 |
 | Bad `proof_b` | websocket | Close code 1008 |
@@ -159,7 +161,7 @@ Each edge names the layer that ends it and what an observer sees.
 | Whole-handshake deadline (silent after upgrade, or stalled after the hub proof) | websocket | Close code 1008 at the deadline, no data processed. Counted as `handshake_timeout`. |
 | Hello over the cap (cap + 1 bytes) | websocket | Close code **1009**, sent by the websocket library itself when the read limit trips. The hub's own 1008 follows on a connection that already holds a close and is not delivered. A hello of exactly the cap is read. No verifier call. Counted as `hello_too_large`. |
 | Peer vanishes or resets before authentication | transport | No close frame reaches the peer. Counted as `read_failed`. |
-| Slot release | HTTP and websocket | The slot is returned on every exit: success, refusal, deadline, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath`. |
+| Slot release | TCP, HTTP and websocket | A connection holds its slot from accept until it authenticates or closes; its websocket handshake also holds one from the upgrade. Both are returned on every exit: success, refusal, deadline, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath` and the `TestHubPreAuthTransport*` tests. |
 | Bad `proof_h` (box side) | websocket | Box closes with 1008 and sends no proof. |
 
 The generic close code is **1008** (`authCloseCode`). Every websocket-state
@@ -204,7 +206,9 @@ budget (`hub_preauth_integration_test.go`):
 `TestHubPreAuthEveryOtherRefusalIsTheGenericClose`,
 `TestHubPreAuthStalledPeerIsClosedAtTheDeadline`,
 `TestHubPreAuthRefusesOneConnectionAboveTheCapBeforeUpgrade` and
-`TestHubPreAuthSlotIsReleasedOnEveryExitPath`.
+`TestHubPreAuthSlotIsReleasedOnEveryExitPath`. The phases before the upgrade,
+through `Hub.Serve` (`facade_preauth_transport_integration_test.go`):
+the `TestHubPreAuthTransport*` tests.
 
 Related: `TestNonceRandomnessAndEntropyFailure` (fresh nonces; an entropy
 failure fabricates none), the pre-authentication budget tests
@@ -216,8 +220,9 @@ identity persistence tests.
 ## 6. Accepted residual risk
 
 The unauthenticated-connection cap is **global**, not per source address or per
-session: a peer that completes TLS can hold every slot until the handshake
-deadline and so deny new boxes a connection. This is denial of service, not an
+session: a peer that can open a TCP connection to the listener can hold every
+slot, each for as long as the phase deadlines allow (a small multiple of the
+handshake deadline), then reconnect, and so deny new boxes a connection. This is denial of service, not an
 authentication bypass: no held slot is a registered connection, and an
 authenticated connection is not counted against the cap. It is bounded by the
 deadline, and rate limiting by source belongs to the network layer.
@@ -250,8 +255,8 @@ encryption makes it.
    acceptable? The HKDF label and the websocket subprotocol are the distinct
    string `gc-box.v1`.
 3. **Pre-authentication limits.** The code bounds a connection with a
-   whole-handshake deadline, a hello cap and a cap on concurrent
-   unauthenticated connections, all injected by the caller and validated (a
+   deadline on each phase before authentication, a hello cap and a cap on
+   concurrent unauthenticated connections, all injected by the caller and validated (a
    zero or negative value is an error, not a default, and the hub does not
    serve without them). The box
    side limits its own pre-auth reads to 4096 bytes and 15 seconds. The core

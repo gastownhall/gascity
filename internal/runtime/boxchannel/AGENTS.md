@@ -54,7 +54,12 @@ Keep these boundaries when implementing the tests:
 - Treat inbound frames as untrusted. Authenticate before registration or data
   processing. Keep common post-upgrade authentication closes, pre-upgrade TLS
   refusals, pre-auth deadlines, hello limits and concurrency limits distinct.
-  Log authentication failure classes without keys, nonces or proofs.
+  Report authentication failure classes only through the
+  `gc.runtime_channel.auth_failures` counter; the hub writes no log line for a
+  refusal. No report carries a key, nonce, proof or input.
+- Count every connection against `MaxPreAuth` from accept until it
+  authenticates or closes, and end every phase before authentication within
+  `HandshakeDeadline`. Keep HTTP keep-alives off: an idle connection is a phase.
 - Derive keys per session and launch. Keep the master key on the hub, publish
   identity files atomically with private permissions, and reuse persisted
   identities across restart. Never silently replace malformed identities.

@@ -377,7 +377,11 @@ func TestHubFacadeHandshakeDeadlineBoundsPodLookup(t *testing.T) {
 			rig.ready(t, message, next)
 			break
 		}
-		if response == nil || response.StatusCode != http.StatusServiceUnavailable {
+		// While the old slot is held, the facade closes a peer above the cap
+		// at accept: a prompt transport error with no HTTP response.
+		var timeout net.Error
+		stalled := errors.As(err, &timeout) && timeout.Timeout()
+		if stalled || response != nil && response.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("next connection failed instead of waiting for the old slot: %v", err)
 		}
 		select {

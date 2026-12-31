@@ -16,6 +16,10 @@ import (
 // connection. Exec requests count from 1, so 0 is never reused.
 const protocolRequestID = 0
 
+// authenticatedKey carries, in a request's context, a func to call once the
+// peer has authenticated: Hub.Serve frees the connection's accept slot with it.
+type authenticatedKey struct{}
+
 // hub is the websocket endpoint the boxes dial. It authenticates each
 // connection, registers it, negotiates the protocol and routes the box's
 // answers to the session's dispatcher. The registry and dispatcher are
@@ -98,7 +102,12 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	session := &hubConnection{hub: h, conn: conn, ctx: ctx, cancel: cancel, slot: slot, auth: h.auth}
 	session.auth.exporter = exporter
-	session.serve(release)
+	session.serve(func() {
+		release()
+		if authenticated, ok := r.Context().Value(authenticatedKey{}).(func()); ok {
+			authenticated()
+		}
+	})
 }
 
 // hubConnection is one box connection on the hub.
