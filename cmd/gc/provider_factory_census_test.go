@@ -86,7 +86,7 @@ var canonicalProviderCalls = map[string]int{
 	"cmd_start.go:doStartStandalone:newSessionProviderForCity:bind-error":                                                                      1,
 	"cmd_status.go:cmdRigStatus:newStatusSessionProviderForCityWithSnapshot:bind-error":                                                        1,
 	"cmd_stop.go:newStopProbeSessionProvider:newSessionProviderFromContext:bind-error":                                                         1,
-	"cmd_stop.go:stopCityWithoutControllerForStop:sessionProviderForStopCity:bind-error":                                                       1,
+	"cmd_stop.go:sessionProviderForStop:sessionProviderForStopCity:bind-error":                                                                 1,
 	"cmd_supervisor.go:startOneCity:newSessionProviderFromContext:bind-error":                                                                  1,
 	"completion.go:loadSessionsForCompletion:newSessionProviderFromContext:bind-error":                                                         1,
 	"conversation_lane_submit.go:provider:newSessionProvider:bind-error":                                                                       1,

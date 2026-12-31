@@ -655,6 +655,7 @@ type SessionSpec struct {
 	// FinalizeStartEnv completes Env for operations that can start or resume
 	// the runtime; see [ResolvedRuntime.FinalizeStartEnv].
 	FinalizeStartEnv SessionEnvFinalizer
+	StartRefusal     error // see ResolvedRuntime.StartRefusal
 }
 
 // SessionHandleConfig configures a [SessionHandle].

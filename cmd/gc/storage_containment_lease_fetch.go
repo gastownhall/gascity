@@ -113,7 +113,12 @@ func fetchContainmentLease(cityPath string) (wire containmentLeaseWire, ok bool)
 //   - if the lease is marked recheck_failing (Q3: accepted for up to the
 //     10-minute cap), the failure that kept it from refreshing must not
 //     itself have been a work-store read (carry-over 3) — a fault there is
-//     a fault in the very thing this lease stands in for.
+//     a fault in the very thing this lease stands in for — unless every
+//     such failure was a no-answer from a remote work store
+//     (recheck_failing_no_answer: a 503 or 429 admission refusal, a
+//     deadline or timeout). A no-answer failure says nothing about the
+//     ledger, so the lease stands as it would for a failure elsewhere, still
+//     within the same cap and counted from the same last definitive check.
 //
 // Anything else returns ok=false, and the caller runs the full check; the
 // returned report is only meaningful when ok is true.
@@ -144,7 +149,7 @@ func acceptContainmentLease(wire containmentLeaseWire, target infraBindingTarget
 	if wire.AgeMS > wire.FreshMS {
 		return infraMigrationReport{}, false
 	}
-	if wire.RecheckFailing && wire.RecheckFailingFromWorkStore {
+	if wire.RecheckFailing && wire.RecheckFailingFromWorkStore && !wire.RecheckFailingNoAnswer {
 		return infraMigrationReport{}, false
 	}
 	var outcome infraMigrationOutcome
@@ -190,17 +195,22 @@ func acceptContainmentLease(wire containmentLeaseWire, target infraBindingTarget
 
 // leasedContainmentReport is confirmInfraConvergenceWith's lease path: fetch
 // a lease, capture this process's own basis, and accept or reject it. ok is
-// false for anything that sends the caller to the full check, including a
+// false for anything that sends the caller past the lease, including a
 // basis-capture failure — the same failure confirmInfraContainment would go
-// on to hit anyway, by a different read.
-func leasedContainmentReport(cityPath string, target infraBindingTarget) (infraMigrationReport, bool) {
-	wire, ok := fetchContainmentLease(cityPath)
-	if !ok {
-		return infraMigrationReport{}, false
+// on to hit anyway, by a different read. answer is what the controller
+// answered, if anything, whether or not it was accepted: the shared verdict
+// a rejected lease falls back to never stands in for a newer answer about
+// the same state (containmentLeaseAnswer.supersedes).
+func leasedContainmentReport(cityPath string, target infraBindingTarget) (report infraMigrationReport, answer containmentLeaseAnswer, ok bool) {
+	wire, fetched := fetchContainmentLease(cityPath)
+	if !fetched {
+		return infraMigrationReport{}, containmentLeaseAnswer{}, false
 	}
+	answer = containmentLeaseAnswer{wire: wire, answered: true, at: time.Now()}
 	basis, err := captureContainmentBasis(cityPath, target)
 	if err != nil {
-		return infraMigrationReport{}, false
+		return infraMigrationReport{}, answer, false
 	}
-	return acceptContainmentLease(wire, target, basis)
+	report, ok = acceptContainmentLease(wire, target, basis)
+	return report, answer, ok
 }

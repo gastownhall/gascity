@@ -892,9 +892,20 @@ const (
 // edge was dropped as unprojectable (ga-cu12x). The ambient store is asked
 // first, above, and that read is the co-residency question — a different one
 // from residency, and the only reason it stays hand-written here.
-func classifyDrainBlocker(store beads.GraphStore, blockerID string, opts ProcessOptions) (drainBlockerResidence, error) {
+//
+// A blocker that holds a ':' and that bd files as external to the member,
+// its bd prefix not the member's (beads.BlockingTargetIsExternalLiteral: a
+// typed literal such as "discovered-from:<id>" stored as a blocks target), is
+// read from no store: it is drainBlockerUnresolved, the answer a blocker this
+// frame finds in no store gets, so its item waits behind a gate the release
+// pass holds as unresolved. A store that refuses an id holding a ':' (a remote
+// one, a ':' in a URL path) would otherwise fail the drain on every pass.
+func classifyDrainBlocker(store beads.GraphStore, memberID, blockerID string, opts ProcessOptions) (drainBlockerResidence, error) {
 	if !opts.MemberTail {
 		return drainBlockerProjectable, nil
+	}
+	if beads.BlockingTargetIsExternalLiteral(memberID, blockerID) {
+		return drainBlockerUnresolved, nil
 	}
 	if _, err := store.Get(blockerID); err == nil {
 		return drainBlockerProjectable, nil
@@ -984,7 +995,7 @@ func drainProjectedBlockerIDs(store beads.GraphStore, control beads.Bead, member
 			projection.BlockerIDs = append(projection.BlockerIDs, blockerID)
 			continue
 		}
-		residence, err := classifyDrainBlocker(store, blockerID, opts)
+		residence, err := classifyDrainBlocker(store, memberID, blockerID, opts)
 		if err != nil {
 			return drainBlockerProjection{}, err
 		}

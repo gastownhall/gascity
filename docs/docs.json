@@ -180,7 +180,8 @@
             "pages": [
               "guides/capabilities-for-coding-agent-users",
               "guides/understanding-packs",
-              "guides/understanding-formulas"
+              "guides/understanding-formulas",
+              "guides/understanding-sessions"
             ]
           },
           {
@@ -193,8 +194,10 @@
               "guides/gastown-config-recipes",
               "guides/using-json-from-gc",
               "guides/sharing-a-rig-store",
+              "guides/beads-cloud-credentials",
               "guides/connected-clients",
-              "guides/multi-agent-engineering-environment"
+              "guides/multi-agent-engineering-environment",
+              "guides/gitignore"
             ]
           }
         ]

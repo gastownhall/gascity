@@ -437,6 +437,55 @@ func containsStartupDialog(content string) bool {
 	return containsThemeSelectionDialog(content) || containsPostThemeStartupDialog(content)
 }
 
+// StartupDialogAwaitingAnswer reports whether screen, the visible screen of an
+// agent's pane, shows a startup dialog that AcceptStartupDialogs can leave
+// unanswered, still waiting for its answer: Claude's external CLAUDE.md
+// imports modal, which the pass leaves for a human when an import lies outside
+// the trusted root and whose pre-selected option allows the imports, or a
+// workspace-trust dialog the pass could not confirm, whose cursor can rest on
+// "No, exit". The pass answers every other dialog it recognizes. A runtime
+// that types into the session after a pass checks the screen with it first:
+// the typed text would land in such a dialog, and the submit Enter would
+// answer it.
+//
+// A dialog waits for its answer only while no prompt of the agent's is drawn
+// below it. The dialogs' wording can also appear in the agent's own output,
+// such as a resumed transcript, and wording with the agent's prompt below it
+// is history, not a dialog on screen.
+func StartupDialogAwaitingAnswer(screen string) bool {
+	return (containsExternalImportsDialog(screen) && drawnBelowLastPrompt(screen, containsExternalImportsAllowOption)) ||
+		drawnBelowLastPrompt(screen, containsWorkspaceTrustDialog)
+}
+
+// drawnBelowLastPrompt reports whether a line of screen that isDialogLine
+// accepts lies below every prompt the agent drew on it (isAgentPromptLine).
+func drawnBelowLastPrompt(screen string, isDialogLine func(line string) bool) bool {
+	lines := strings.Split(screen, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if isDialogLine(lines[i]) {
+			return true
+		}
+		if isAgentPromptLine(lines[i]) {
+			return false
+		}
+	}
+	return false
+}
+
+// isAgentPromptLine reports whether line is a prompt the agent drew
+// (containsPromptIndicator) rather than the selected row of a Claude menu.
+// Claude marks both its composer and the selected row of an unnumbered menu
+// ("❯ No, exit") with ❯, and its composer is empty while it waits for its
+// first input, so a ❯ row with a label is a menu row.
+func isAgentPromptLine(line string) bool {
+	if !containsPromptIndicator(line) {
+		return false
+	}
+	row := stripLeadingBoxBorder(strings.TrimSpace(strings.ReplaceAll(line, "\u00a0", " ")))
+	label, selected := strings.CutPrefix(row, "❯ ")
+	return !selected || strings.TrimSpace(label) == ""
+}
+
 func containsCodexBanner(content string) bool {
 	return strings.Contains(content, "OpenAI Codex")
 }
@@ -654,7 +703,14 @@ func acceptClaudeResumeDialog(
 func containsClaudeResumeDialog(content string) bool {
 	return strings.Contains(content, "Resume from summary") &&
 		strings.Contains(content, "Resume full session as-is") &&
-		strings.Contains(content, "Enter to confirm")
+		containsClaudeConfirmFooter(content)
+}
+
+// containsClaudeConfirmFooter reports whether content carries Claude's
+// "Enter to confirm" footer in either case: Claude Code 2.1.358 renders its
+// dialog footers lowercase ("enter to confirm · esc to cancel").
+func containsClaudeConfirmFooter(content string) bool {
+	return strings.Contains(strings.ToLower(content), "enter to confirm")
 }
 
 func acceptClaudeResumeDialogFromStream(
@@ -1018,7 +1074,19 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 		if !strings.Contains(content, question) {
 			question = "trust this folder"
 		}
-		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
+		keys, ok := deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
+		if !ok && question == "trust this folder" && claudeTrustHeaderIsLive(content) {
+			// Claude Code 2.1.358 replaced the "Quick safety check" header
+			// with "Trust this folder?" and starts the cursor on "❯ No, exit",
+			// one row above "Yes, I trust this folder". Anchored at the
+			// option label, the scan can't see that cursor, so scan from the
+			// line below the header instead (the header itself reads as a
+			// trust row). codexTrustQuestionIsLast already turned this frame
+			// away from the Codex layout: the "Yes, I trust this folder" row
+			// follows the header.
+			return deriveTrustDialogKeys(belowClaudeTrustHeader(content), "Trust this folder?", claudeTrustDialogLayout)
+		}
+		return keys, ok
 	case strings.Contains(content, filesTrustQuestion):
 		return filesTrustQuestionKeys(content)
 	case strings.Contains(content, "Trust project folder?"):
@@ -1075,6 +1143,40 @@ func codexTrustQuestionIsLast(content string) bool {
 		}
 	}
 	return true
+}
+
+// claudeTrustHeaderIsLive reports whether Claude Code 2.1.358's
+// "Trust this folder?" header heads the live dialog: it precedes the last
+// "trust this folder" option row, and no other agent's trust question
+// follows it. A header left in scrollback above another agent's live dialog
+// must not widen the Claude scan over that dialog.
+func claudeTrustHeaderIsLive(content string) bool {
+	headerAt := strings.LastIndex(content, "Trust this folder?")
+	if headerAt < 0 || strings.LastIndex(content, "trust this folder") < headerAt {
+		return false
+	}
+	for _, question := range []string{
+		"Quick safety check",
+		"Do you trust the files in this folder?",
+		"Trust project folder?",
+		"Do you trust the contents of this directory?",
+	} {
+		if strings.LastIndex(content, question) > headerAt {
+			return false
+		}
+	}
+	return true
+}
+
+// belowClaudeTrustHeader returns content from the line after the last
+// "Trust this folder?" header to the end. The result no longer contains the
+// header, so deriveTrustDialogKeys anchored at the header scans all of it.
+func belowClaudeTrustHeader(content string) string {
+	window := trustDialogWindow(content, "Trust this folder?")
+	if nl := strings.IndexByte(window, '\n'); nl >= 0 {
+		return window[nl+1:]
+	}
+	return ""
 }
 
 // deriveTrustDialogKeys locates the cursor row and the trust row in a
@@ -1239,9 +1341,23 @@ func acceptExternalImportsDialogFromStream(
 	})
 }
 
+// The external imports modal's title, and the label of its pre-selected
+// option, which allows the imports.
+const (
+	externalImportsDialogTitle       = "Allow external CLAUDE.md"
+	externalImportsDialogAllowOption = "allow external imports"
+)
+
 func containsExternalImportsDialog(content string) bool {
-	return strings.Contains(content, "Allow external CLAUDE.md") &&
-		strings.Contains(content, "allow external imports")
+	return strings.Contains(content, externalImportsDialogTitle) &&
+		containsExternalImportsAllowOption(content)
+}
+
+// containsExternalImportsAllowOption reports whether content holds the label
+// of the imports modal's option that allows the imports. The modal draws that
+// option below its title.
+func containsExternalImportsAllowOption(content string) bool {
+	return strings.Contains(content, externalImportsDialogAllowOption)
 }
 
 func containsPostExternalImportsStartupDialog(content string) bool {

@@ -109,10 +109,10 @@ func TestControllerPathFingerprintsUnchanged(t *testing.T) {
 	cfg, city := controllerHostEnvFixture4a(t)
 	cfg = canonicalControllerFixture4a(t, cfg, city)
 	want := map[string]string{
-		"core":      "v7:c3f89ad6957f5f6a6ebd0bf1783a359a33b2ddedffa883515746fa20728d345d",
-		"provision": "v7:f45002ab8200e85c17e3ccd7803f66d9fc7671b9f3ea06a50b25bd3f83a02d66",
-		"launch":    "v7:84ac01fb2f9f92746a4d0b2ea84b89359f817cfe50656a80dab55cb929fbbac9",
-		"live":      "v7:4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
+		"core":      "v8:c3f89ad6957f5f6a6ebd0bf1783a359a33b2ddedffa883515746fa20728d345d",
+		"provision": "v8:f45002ab8200e85c17e3ccd7803f66d9fc7671b9f3ea06a50b25bd3f83a02d66",
+		"launch":    "v8:84ac01fb2f9f92746a4d0b2ea84b89359f817cfe50656a80dab55cb929fbbac9",
+		"live":      "v8:4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
 	}
 	for name, got := range controllerHashes4a(cfg) {
 		if got != want[name] {

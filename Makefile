@@ -31,6 +31,22 @@ COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 DIRTY      := $(shell test -n "$$(git status --porcelain 2>/dev/null)" && echo "-dirty" || true)
 BUILD_TIME := $(shell git show -s --format=%cI HEAD 2>/dev/null || echo unknown)
 
+# Go experiments for `make build` (and so `make install`). Release builds
+# (.goreleaser.yml) turn the Green Tea garbage collector off after a
+# long-running supervisor hit `fatal error: found pointer to free object`
+# (#9156); source builds match them. Override with `make build
+# GC_GOEXPERIMENT=` to build with Go's default collector. This value replaces
+# any GOEXPERIMENT in the environment.
+GC_GOEXPERIMENT ?= nogreenteagc
+# The toolchain go.mod selects, resolved with GOEXPERIMENT unset: a base Go
+# older than 1.25 does not know nogreenteagc, and go1.24's cmd/go panics while
+# it switches toolchains if GOEXPERIMENT names it. GC_GO runs that toolchain's
+# go with GOROOT pinned to it, as Go's own toolchain switch does, so an
+# exported GOROOT (mise sets one) cannot pair it with another release's
+# compiler.
+GC_GOROOT = $(or $(shell GOEXPERIMENT= go env GOROOT),$(error cannot resolve the Go toolchain: `go env GOROOT` failed))
+GC_GO = GOROOT='$(GC_GOROOT)' '$(GC_GOROOT)/bin/go'
+
 LDFLAGS := -X main.version=$(VERSION) \
            -X main.commit=$(COMMIT)$(DIRTY) \
            -X main.date=$(BUILD_TIME)
@@ -138,8 +154,8 @@ bazel-tmpdir:
 
 ## build: compile gc and its gc-osc7501 companion with version metadata
 build:
-	go build -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY) ./cmd/gc
-	CGO_ENABLED=0 go build -buildvcs=false -ldflags "-X main.version=$(VERSION)" -o $(BUILD_DIR)/$(COMPANION) ./cmd/gc-osc7501
+	GOEXPERIMENT=$(GC_GOEXPERIMENT) $(GC_GO) build -buildvcs=false -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY) ./cmd/gc
+	GOEXPERIMENT=$(GC_GOEXPERIMENT) CGO_ENABLED=0 $(GC_GO) build -buildvcs=false -ldflags "-X main.version=$(VERSION)" -o $(BUILD_DIR)/$(COMPANION) ./cmd/gc-osc7501
 ifeq ($(shell uname),Darwin)
 	@scripts/sign-darwin-local.sh $(BUILD_DIR)/$(BINARY)
 	@GC_SIGN_IDENTIFIER=com.gascity.gc-osc7501 scripts/sign-darwin-local.sh $(BUILD_DIR)/$(COMPANION)
@@ -806,7 +822,7 @@ test-bd-cli-contract-home-isolation:
 ## is the only contract that needs a real CAS-capable bd. Every pinned bd
 ## (BD_PREV_VERSION, BD_VERSION and BD_CURRENT_REF) carries
 ## `--if-assignee`/`--if-status`, so the row's capability skip fires on none
-## of them. CI runs the row only against the BD_CURRENT_REF bd (v1.3.4):
+## of them. CI runs the row only against the BD_CURRENT_REF bd (v1.5.1):
 ## strictly in //internal/beads:bd_conditional_release_contract_test, and in
 ## the integration-packages lane. A BD_PREV_VERSION cell is ga-7ryjc6.
 ## GC_REQUIRE_BD_CONDITIONAL_RELEASE=1 turns the row's capability skip into a
@@ -845,7 +861,7 @@ test-bd-conditional-release-contract:
 ## test-acceptance-b: run Tier B acceptance tests (lifecycle, ~5 min, nightly)
 ACCEPTANCE_B_TIMEOUT ?= 10m
 test-acceptance-b:
-	$(TEST_ENV) GC_ACCEPTANCE_BD_BIN="$${GC_ACCEPTANCE_BD_BIN-}" GC_ACCEPTANCE_SPLIT_RC1_GC_BIN="$${GC_ACCEPTANCE_SPLIT_RC1_GC_BIN-}" GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC="$${GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC-}" go test -tags acceptance_b -timeout $(ACCEPTANCE_B_TIMEOUT) -v ./test/acceptance/tier_b/...
+	$(TEST_ENV) GC_ACCEPTANCE_BD_BIN="$${GC_ACCEPTANCE_BD_BIN-}" GC_ACCEPTANCE_SPLIT_RC1_GC_BIN="$${GC_ACCEPTANCE_SPLIT_RC1_GC_BIN-}" GC_ACCEPTANCE_SPLIT_RC1_BD_BIN="$${GC_ACCEPTANCE_SPLIT_RC1_BD_BIN-}" GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC="$${GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC-}" go test -tags acceptance_b -timeout $(ACCEPTANCE_B_TIMEOUT) -v ./test/acceptance/tier_b/...
 
 ## test-acceptance-split-storage: run the split-storage end-to-end acceptance
 ## test (Tier B tag; #5987): a real controller and a scripted worker run a
@@ -853,11 +869,14 @@ test-acceptance-b:
 ## (GC_ACCEPTANCE_BD_BIN), dolt and jq. The upgraded-city scenario uses a
 ## v1.5.0-rc1 gc: GC_ACCEPTANCE_SPLIT_RC1_GC_BIN, or one the test builds from
 ## the v1.5.0-rc1 tag (git fetch --no-tags --depth=1 origin
-## +refs/tags/v1.5.0-rc1:refs/tags/v1.5.0-rc1). It skips without either unless
-## GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC is set.
+## +refs/tags/v1.5.0-rc1:refs/tags/v1.5.0-rc1). That gc runs on the bd it
+## shipped with, a bd 1.3.x: GC_ACCEPTANCE_SPLIT_RC1_BD_BIN
+## (BD_INSTALL_BIN_DIR=<dir> .github/scripts/install-bd-archive.sh v1.3.1), or
+## GC_ACCEPTANCE_BD_BIN when that is one. It skips without the gc or the bd
+## unless GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC is set.
 SPLIT_STORAGE_ACCEPTANCE_TIMEOUT ?= 20m
 test-acceptance-split-storage:
-	$(TEST_ENV) GC_ACCEPTANCE_BD_BIN="$${GC_ACCEPTANCE_BD_BIN-}" GC_ACCEPTANCE_GC_BIN="$${GC_ACCEPTANCE_GC_BIN-}" GC_ACCEPTANCE_SPLIT_RC1_GC_BIN="$${GC_ACCEPTANCE_SPLIT_RC1_GC_BIN-}" GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC="$${GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC-}" GC_REQUIRE_ACCEPTANCE_TOOLING="$(ACCEPTANCE_REQUIRE_TOOLING)" go test -tags acceptance_b -count=1 -timeout $(SPLIT_STORAGE_ACCEPTANCE_TIMEOUT) -v -run '^TestSplitStorageMigratedFormulaCompletes$$' ./test/acceptance/tier_b
+	$(TEST_ENV) GC_ACCEPTANCE_BD_BIN="$${GC_ACCEPTANCE_BD_BIN-}" GC_ACCEPTANCE_GC_BIN="$${GC_ACCEPTANCE_GC_BIN-}" GC_ACCEPTANCE_SPLIT_RC1_GC_BIN="$${GC_ACCEPTANCE_SPLIT_RC1_GC_BIN-}" GC_ACCEPTANCE_SPLIT_RC1_BD_BIN="$${GC_ACCEPTANCE_SPLIT_RC1_BD_BIN-}" GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC="$${GC_REQUIRE_ACCEPTANCE_SPLIT_RC1_GC-}" GC_REQUIRE_ACCEPTANCE_TOOLING="$(ACCEPTANCE_REQUIRE_TOOLING)" go test -tags acceptance_b -count=1 -timeout $(SPLIT_STORAGE_ACCEPTANCE_TIMEOUT) -v -run '^TestSplitStorageMigratedFormulaCompletes$$' ./test/acceptance/tier_b
 
 ## test-acceptance-c: run Tier C acceptance tests (real inference, ~30-40 min, manual/nightly)
 test-acceptance-c:
@@ -1375,7 +1394,8 @@ help:
 ## bazel-sync: regenerate bazel BUILD files (gazelle) and the hermetic repo
 ## source tree used by whole-repo scan guards, apply the hermeticity
 ## ledger's go_test tags (test/bazel-hermeticity.toml), and regenerate the
-## integration lane's package suite (//test:integration_packages). Run after
+## integration lane's package suite (//test:integration_packages) and the
+## darwin compile-and-lint check's target list (//tools/darwincheck). Run after
 ## adding packages.
 .PHONY: bazel-sync
 # BAZEL_SYNC_FLAGS: CI passes --config=remote-exec, so gazelle and its Go
@@ -1385,3 +1405,4 @@ bazel-sync:
 	python3 tools/bazel/repo_tree.py
 	python3 tools/bazel/hermetic_tags.py
 	python3 tools/bazel/integration_suite.py
+	python3 tools/bazel/darwin_check.py

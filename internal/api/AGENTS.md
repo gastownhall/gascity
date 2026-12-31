@@ -69,6 +69,21 @@ and other API edits wait out those bounded stalls.
 a sanctioned bypass of the worker boundary. Do not add others; see
 `internal/worker/AGENTS.md`.
 
+## External-message attribution
+
+Inbound `message.attribution` is an optional dictionary of adapter-defined
+strings. Persist it separately from transcript metadata and carry the original
+persisted assertion into inbound reminders, including duplicate deliveries.
+Treat it as adapter-asserted evidence, trusted only as far as the submitting
+adapter; authority decisions belong to the consuming pack.
+
+`GET /v0/city/{cityName}/extmsg/transcript` accepts `provider_message_id`
+alongside the full conversation reference for an indexed exact lookup. It
+returns zero or one persisted entry, including attribution; the sequence
+cursor still applies. Never look up a provider message ID across conversations
+or accounts. Missing attribution is omitted from the wire and must leave
+existing reminder text and transcript storage unchanged.
+
 ## Dashboard and API-schema gates
 
 - `make dashboard-check` passes for any change touching `internal/api/`,
@@ -99,6 +114,68 @@ with a rig that is not suspended, as in legacy shared-file mode, is read
 through that rig. A lookup scoped to a suspended rig reads only that shared
 store, or nothing, and never falls back to the other rigs' stores
 (`activeBeadSearchScope`).
+
+The list responses (`GET /sessions`, legacy `/v0/sessions`, `GET /agents`)
+resolve their rows' active beads through one `activeWorkLookup` per request:
+a single `statusStoreReadTimeout` budget shared by every row and charged
+only for the time its reads take, so the runtime probes between rows spend
+none of it. The rows also share their reads: each store is read at most
+once per response, for all of its in_progress work (`activeWorkSetQuery`:
+status `in_progress`, newest first, no assignee), and every row resolves
+its identities against that one set in memory (`firstActive`), keeping the
+per-identity precedence: identity order, then store order, then newest
+first. Do not go back to a read per row and identity: a list of N rows with
+k identities would cost N*k reads of each store whose cache cannot answer,
+on bd that many bd subprocesses (two each with wisps), every response.
+The lookup reads a store's cache first, through
+`beads.RefreshingCachedLister`, which the controller's bead-policy layer
+forwards; that layer hides `CachedList`. A clean cache answers at once, hit
+or authoritative miss, so it needs no budget and is used even once the
+budget is spent. A cache holding a few dirty rows (at most the overlay's
+`dirtyOverlayMaxGets`) answers once its own refresh of them ends: List's
+dirty overlay, reading each row from the cache's backing (on bd a `bd show`,
+and a `bd dep list` for a row whose show carries no edges) on a goroutine of
+its own, one at a time per cache, which the row waits for under what is left
+of the budget. The refresh is not bound to the request: when it outlasts the
+budget, the row fails as waiting for its cache, the refresh runs on to the
+backing's own command timeouts, and a later request reads the rows it
+refreshed. Once the lookup has failed, or its budget is spent, a row neither
+starts a refresh nor waits for one, so a dirty cache the request first
+reaches after that stays dirty through the request. It heals when a later
+request reaches it with budget left, or when another read through the cache
+(`List`'s dirty overlay) or its reconcile refreshes it: of several dirty
+caches whose refreshes each outlast the budget, the lookup heals no more
+than one per request. Any other read runs under what is left
+of the budget, in a goroutine abandoned when it runs out first
+(`statusListStoreWithTimeout`), through the context-bound clone
+`ScopedStoreLike` hands out for a bd-backed store; any other store is read
+as it is. The first failed read (timeout, cancellation or error), a refresh
+the budget ran out waiting for, a read the spent budget refuses, or a read
+the backoff skips, fails the lookup, and no store is read after it: a row
+whose search reaches a store its cache cannot answer reports no work-store
+bead (that unread store may hold the winner), while a row the caches answer
+still resolves. A read that returns a partial result (rows that did not
+decode, or one failed tier of a policy-wrapped store) is reported the same
+way but does not fail the lookup: its decoded rows answer the rows they
+hold, and a row they miss reports no work-store bead from that store on,
+since the missing rows may hold its winner.
+
+A store whose live read fails is backed off across responses through the
+server's `activeWorkBackoff`, keyed by rig name: `activeWorkBackoffBase`
+(2s), doubling per consecutive failure to `activeWorkBackoffMax` (30s), and
+cleared by a successful read. While it lasts, list responses skip the
+store's live read and the dirty-cache wait (a clean cache still answers) and
+report the backoff like any failed read. Client disconnects, partial
+results, and timeouts of a read that started with less than half the budget
+left (the earlier reads spent it) do not count against the store. Without
+the backoff, a store slower than the budget, such as a remote one behind an
+HTTP transport, has every list response start a live read the budget then
+kills. The response is 200. The session lists report the failure in
+`active_work_errors` and keep `partial` for gaps in the list itself, which
+`gc session list` and the dashboard refuse to read as whole. The agent list
+reports it in `partial_errors`, since each row's state follows its active
+bead, and a partial agent list is never cached. Detail, create and rename
+views read live, outside any list budget.
 
 ## Deferred creation baseline
 

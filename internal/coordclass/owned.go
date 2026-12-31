@@ -12,7 +12,8 @@ const typeStartupHealthEpisode = "startup-health-episode"
 
 // typeStalledBeadEpisode is a stalled in_progress bead's episode record, which
 // remembers whether the stall was escalated. Canonical:
-// beadstall.EpisodeBeadType.
+// beadstall.EpisodeBeadType; the formula check's stalledBeadEpisodeStepType
+// mirrors it and a test pins the two together.
 const typeStalledBeadEpisode = "stalled-bead-episode"
 
 // ControllerOwned reports a bead only the controller and its verbs write: a

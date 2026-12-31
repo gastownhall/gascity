@@ -2001,19 +2001,19 @@ func TestReplyFallsBackToBodyWhenOriginalTitleEmpty(t *testing.T) {
 // the real BdStore code path: the fake runner emulates `bd create`'s
 // title-required validation. Without a derived title, Reply would fail here.
 func TestReplyAgainstBdStoreValidatesTitle(t *testing.T) {
-	// Fake runner that rejects `bd create` with empty positional title,
-	// the same way the real bd binary does.
+	// Fake runner that rejects `bd create` with an empty --title, the same
+	// way the real bd binary does.
 	runner := func(_ string, name string, args ...string) ([]byte, error) {
 		if name != "bd" {
 			return nil, errors.New("unexpected command: " + name)
 		}
 		switch args[0] {
 		case "create":
-			// args: create --json <title> -t <type> [flags...]
-			if len(args) < 3 {
-				return nil, errors.New("bd create: too few args")
+			// args: create --json --title=<title> -t <type> [flags...]
+			if len(args) < 3 || !strings.HasPrefix(args[2], "--title=") {
+				return nil, errors.New("bd create: no --title")
 			}
-			title := args[2]
+			title := strings.TrimPrefix(args[2], "--title=")
 			if title == "" {
 				return nil, errors.New(`exit status 1: {"error":"validation failed for issue : title is required"}`)
 			}

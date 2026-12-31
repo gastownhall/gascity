@@ -33,6 +33,8 @@ func newBeadsPreflightChecker(cityPath, provider string, cfg *config.City) contr
 		DatabaseSchemaCursors:      preflightDatabaseSchemaCursorsReader(cityPath),
 		AllowSchemaBehindMigrate:   preflightAllowSchemaBehindMigrateReader(cityPath, cfg),
 		SchemaLatestIgnoredVersion: beads.SchemaCursorIgnored,
+		SchemaSeriesFloor:          beads.SchemaCursorSeriesFloor,
+		SchemaSeries:               beads.SchemaCursorSeries,
 	}
 }
 

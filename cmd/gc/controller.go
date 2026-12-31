@@ -190,8 +190,9 @@ func startControllerSocket(
 // doorbell naming the journal rows to refresh, replying ok, "ok, rows
 // waiting for a retry: <n>", no-host or refused <reason>; laneReplyPoked
 // reads the reply), "lane-status" (the conversation-lane
-// host's status, for doctor), and "storage-verdict" (this process's live
-// containment lease for cityPath, or no reply at all when none is
+// host's status, for doctor), "demand-ready" (the v2 controller's watch of
+// its live demand Ready reads, for doctor), and "storage-verdict" (this
+// process's live containment lease for cityPath, or no reply at all when none is
 // registered or none has been captured yet; #9237 follow-up).
 func handleControllerConn(
 	conn net.Conn,
@@ -281,6 +282,8 @@ func handleControllerConn(
 			conn.Write([]byte(laneSocketReply(cityPath, line[len(laneSocketPrefix):]) + "\n")) //nolint:errcheck // best-effort reply
 		case line == laneStatusCommand:
 			writeJSONLine(conn, conversationLaneStatusFor(cityPath, time.Now()))
+		case line == demandReadyStatusCommand:
+			writeJSONLine(conn, demandReadyStatusFor(cityPath, time.Now()))
 		}
 	}
 }
@@ -921,19 +924,37 @@ func watchConfigTargets(targets []config.WatchTarget, debounceDelay time.Duratio
 	}
 }
 
+// ignoredConfigWatchDirs are directory names that never carry configuration
+// and are skipped at any depth, both when registering recursive watches
+// (configWatchRegistrar.addPath) and when classifying events.
+//
+// .gc and .beads are runtime state. .git, node_modules and __pycache__ are
+// the ecosystem trees every other pack-tree walk already skips
+// (config.isIgnoredPackRuntimePath, the cmd_lint walk): watching them
+// registers thousands of descriptors that carry no config, and — because a
+// watch event marks the config dirty — turns an ordinary commit, fetch or
+// dependency install inside a watched repo into a full config reload plus a
+// watcher restart. gastownhall/gascity#2954 removed node_modules from pack
+// content hashing (#3063); the watch walk kept descending into it.
+var ignoredConfigWatchDirs = map[string]struct{}{
+	".gc":          {},
+	".beads":       {},
+	".git":         {},
+	"node_modules": {},
+	"__pycache__":  {},
+}
+
 func shouldIgnoreConfigWatchEvent(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "" || clean == "." {
 		return false
 	}
-	sepGC := string(filepath.Separator) + ".gc"
-	sepBeads := string(filepath.Separator) + ".beads"
-	return clean == ".gc" ||
-		clean == ".beads" ||
-		strings.HasSuffix(clean, sepGC) ||
-		strings.HasSuffix(clean, sepBeads) ||
-		strings.Contains(clean, sepGC+string(filepath.Separator)) ||
-		strings.Contains(clean, sepBeads+string(filepath.Separator))
+	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+		if _, ok := ignoredConfigWatchDirs[part]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadResult holds the result of a config reload attempt.

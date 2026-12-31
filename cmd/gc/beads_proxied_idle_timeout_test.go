@@ -149,13 +149,21 @@ func writeIdleTimeoutCityToml(t *testing.T, city, beads string, rigs ...string) 
 
 func recordDefaultRigInit(t *testing.T, city, rig, prefix string) string {
 	t.Helper()
+	writeScopeBeadsMetadata(t, rig, `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"`+prefix+`"}`)
+	return recordDefaultRigBdRuns(t, city, rig, prefix)
+}
+
+// recordDefaultRigBdRuns runs the default rig-store initializer for rig as it
+// stands against a bd that logs one line per run: its argv, then the
+// BD_NO_REMOTE_ADOPT it was handed ("<unset>" when none).
+func recordDefaultRigBdRuns(t *testing.T, city, rig, prefix string) string {
+	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "bd-args")
 	fakeBd := filepath.Join(t.TempDir(), "bd")
-	if err := os.WriteFile(fakeBd, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+logPath+"\"\n"), 0o755); err != nil { //nolint:gosec // fixture must be executable
+	if err := os.WriteFile(fakeBd, []byte("#!/bin/sh\nprintf '%s BD_NO_REMOTE_ADOPT=%s\\n' \"$*\" \"${BD_NO_REMOTE_ADOPT-<unset>}\" >> \""+logPath+"\"\n"), 0o755); err != nil { //nolint:gosec // fixture must be executable
 		t.Fatal(err)
 	}
 	t.Setenv("BD_BIN", fakeBd)
-	writeScopeBeadsMetadata(t, rig, `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"`+prefix+`"}`)
 	// The init itself does more than call bd; only the invocation matters here.
 	_ = initDefaultRigBdStore(city, rig, prefix, prefix)
 	data, err := os.ReadFile(logPath)

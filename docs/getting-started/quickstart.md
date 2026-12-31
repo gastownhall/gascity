@@ -48,7 +48,8 @@ gc init ~/my-city --template gascity --default-provider claude
 `gc init` bootstraps the city directory, registers it with the supervisor, and
 starts the orchestrator in the background. The defaults are the recommended
 setup; use `--default-provider codex` (or `gemini`) for a different agent CLI.
-The dashboard is at `http://127.0.0.1:8372/`.
+The supervisor serves the dashboard, at `http://127.0.0.1:8372/` unless
+`~/.gc/supervisor.toml` sets another `port`.
 
 A new city takes a few minutes to finish setting up. Until it does, these
 signals are normal and need no action:
@@ -83,7 +84,7 @@ step 2, sling to `hello-world/codex` or `hello-world/gemini`.
 
 `gc sling` creates a bead for the task and runs the `mol-do-work` formula on
 it: one agent reads the task, does it, and closes it. It prints a `Dashboard:`
-link to the run:
+link to the run, shown here with the default port:
 
 ```text
 Dashboard: http://127.0.0.1:8372/city/my-city/runs/gcg-1025
@@ -93,7 +94,8 @@ That line is the result of getting Gas City running. An agent doing this setup
 for you should end its final message with it exactly as printed. `gc sling`
 leaves the line out when it cannot reach the dashboard, but the run still
 started: its `Attached workflow <ID>` line names the run, and the link is
-`http://127.0.0.1:8372/city/my-city/runs/<ID>`.
+`http://127.0.0.1:8372/city/my-city/runs/<ID>`, with your supervisor's port
+in place of 8372 if you set another.
 
 ## 5. Watch It Finish
 

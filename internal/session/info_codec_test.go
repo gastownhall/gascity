@@ -160,6 +160,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		RestartRequested:                b.Metadata["restart_requested"],
 		SessionIDFlag:                   b.Metadata["session_id_flag"],
 		TemplateOverrides:               b.Metadata["template_overrides"],
+		WorkPermissions:                 b.Metadata["work_permissions"],
 		WakeAttemptsMetadata:            b.Metadata["wake_attempts"],
 		WakeRefusedEventAt:              b.Metadata["wake_refused_event_at"],
 		ProviderKind:                    b.Metadata["provider_kind"],
@@ -175,6 +176,9 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 	}
 	if n, err := strconv.Atoi(b.Metadata["wake_attempts"]); err == nil {
 		info.WakeAttempts = n
+	}
+	if n, err := strconv.Atoi(b.Metadata["dialog_dismiss_attempts"]); err == nil {
+		info.DialogDismissAttempts = n
 	}
 	if raw := strings.TrimSpace(b.Metadata[MetadataLastNudgeDeliveredAt]); raw != "" {
 		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
@@ -200,6 +204,8 @@ func TestInfoCodecProjectionParity(t *testing.T) {
 		{"wake_attempts": "not-an-int"},
 		{"wake_attempts": "12"},
 		{"wake_attempts": " 3 "}, // Atoi rejects whitespace -> 0
+		{"dialog_dismiss_attempts": "2"},
+		{"dialog_dismiss_attempts": "garbage"},
 		{MetadataLastNudgeDeliveredAt: "garbage"},
 		{MetadataLastNudgeDeliveredAt: " 2025-06-01T00:00:00Z "},
 		{aliasHistoryMetadataKey: " a , b ,a, c "},

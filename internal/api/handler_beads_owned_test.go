@@ -147,6 +147,9 @@ func TestGenericAPINeverWritesAControllerOwnedRow(t *testing.T) {
 				tracked, _ := convoycore.HasTrack(beadstest.Work(store), convoy.ID, b.ID)
 
 				rec := beadRequest(t, h, r.method, cityURL(state, r.fill(r.path, b.ID, convoy.ID)), r.fill(r.body, b.ID, convoy.ID))
+				if strings.EqualFold(strings.TrimSpace(row.typ), beadstall.EpisodeBeadType) {
+					assertStalledEpisodeRefusal(t, rec.Code, rec.Body.String())
+				}
 
 				got, _ := store.Get(b.ID)
 				after, _ := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
@@ -186,6 +189,8 @@ func TestGenericAPINeverMakesAControllerOwnedRow(t *testing.T) {
 		{"create a convergence root", "POST", `{"title":"c","type":"convergence"}`, "body.type"},
 		{"create a 'Convergence' root", "POST", `{"title":"c","type":"Convergence"}`, "body.type"},
 		{"create a stalled-bead episode", "POST", `{"title":"e","type":"stalled-bead-episode"}`, "body.type"},
+		{"create a ' Stalled-Bead-Episode '", "POST", `{"title":"e","type":" Stalled-Bead-Episode "}`, "body.type"},
+		{"retype a task to a stalled-bead episode", "PATCH", `{"type":"stalled-bead-episode"}`, "body.type"},
 		{"retype a task to ' Stalled-Bead-Episode '", "PATCH", `{"type":" Stalled-Bead-Episode "}`, "body.type"},
 		{"create an op row", "POST", `{"title":"o","type":"op","labels":["gc:op"]}`, "body.type"},
 		{"retype a task to ' Op '", "PATCH", `{"type":" Op "}`, "body.type"},
@@ -220,6 +225,9 @@ func TestGenericAPINeverMakesAControllerOwnedRow(t *testing.T) {
 			}
 			before, _ := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
 			rec := beadRequest(t, h, c.method, url, c.body)
+			if strings.Contains(strings.ToLower(c.body), "stalled-bead-episode") {
+				assertStalledEpisodeRefusal(t, rec.Code, rec.Body.String())
+			}
 			after, _ := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
 			got, _ := store.Get(work.ID)
 			switch {
@@ -482,6 +490,18 @@ func TestOwnerOfNamesTheStalledBeadAlarm(t *testing.T) {
 		kind, owner := ownerOf(beads.Bead{Type: typ})
 		if kind != "stalled-bead episode" || !strings.Contains(owner, "stalled-bead alarm") {
 			t.Errorf("ownerOf(type %q) = (%q, %q), want the stalled-bead episode owned by the stalled-bead alarm", typ, kind, owner)
+		}
+	}
+}
+
+func assertStalledEpisodeRefusal(t *testing.T, status int, body string) {
+	t.Helper()
+	if status != http.StatusUnprocessableEntity || !strings.Contains(body, "stalled-bead episode") || !strings.Contains(body, "stalled-bead alarm") || !strings.Contains(body, "nothing was written") {
+		t.Errorf("status/body = %d %s, want 422 naming the episode and alarm owner with no write", status, body)
+	}
+	for _, wrong := range []string{"gc:session", "bd update", "bd close"} {
+		if strings.Contains(body, wrong) {
+			t.Errorf("episode refusal sends caller to unrelated owner %q: %s", wrong, body)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -106,6 +107,7 @@ func workerFactoryWithAttribution(
 		Store:                   store,
 		Provider:                sp,
 		CityPath:                cityPath,
+		CityConfig:              cfg,
 		SearchPaths:             searchPaths,
 		Recorder:                cliFactoryEventsRecorder(cityPath, cfg),
 		UsageSink:               usageSinkForCity(cfg, cityPath),
@@ -437,6 +439,8 @@ func resolvedWorkerSessionConfigWithConfig(
 				hints := workerSessionCreateHints(resolved)
 				hints.Env = sessionEnv
 				hints.MCPServers = mcpServers
+				overrides, _ := session.ParseTemplateOverrides(metadata) // a start refuses those it cannot read
+				hints.PermissionRestriction = resolved.WrittenRestriction(overrides)
 				return hints
 			}(),
 		},
@@ -478,7 +482,7 @@ func workerSessionEnvParts(cityPath string, cfg *config.City, resolved *config.R
 		if agentCfg := findSessionAgentByTemplate(cfg, template); agentCfg != nil && strings.TrimSpace(cityPath) != "" {
 			agentEnv = agentCfg.Env
 			qualifiedName = firstNonEmptyGCString(qualifiedName, agentCfg.QualifiedName(), template)
-			finalize = workerSessionScopeFinalizer(cityPath, cfg, agentCfg, qualifiedName)
+			finalize = workerSessionScopeFinalizer(cityPath, cfg, agentCfg, qualifiedName, expandEnvMap(workspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(agentEnv))
 		}
 	}
 	_, programStatusEnv := config.ProgramStatusLaunchFor(cfg, resolved, transport)
@@ -504,13 +508,14 @@ func workerSessionEnvParts(cityPath string, cfg *config.City, resolved *config.R
 // (sessionScopeEnv), honoring an agent-authored BEADS_DIR. The controller-only
 // and city identity overlays stay authoritative over the scope, and the gc
 // binary's directory leads PATH.
-func workerSessionScopeFinalizer(cityPath string, cfg *config.City, agentCfg *config.Agent, qualifiedName string) worker.SessionEnvFinalizer {
+func workerSessionScopeFinalizer(cityPath string, cfg *config.City, agentCfg *config.Agent, qualifiedName string, operatorLayers ...map[string]string) worker.SessionEnvFinalizer {
 	return func(env map[string]string) (map[string]string, error) {
 		ctx := sessionSetupContextForAgent(cityPath, cfg.EffectiveCityName(), qualifiedName, agentCfg, cfg.Rigs)
 		scopeEnv, err := sessionScopeEnv(cityPath, ctx.Rig, ctx.RigRoot, ctx.RigRoot, cfg.Rigs)
 		if err != nil {
 			return nil, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 		}
+		withholdOperatorSetLibraryBackendEnv(scopeEnv, operatorLayers...)
 		if beadsDir, ok := agentCfg.Env["BEADS_DIR"]; ok {
 			scopeEnv["BEADS_DIR"] = processenv.ExpandSessionEnvValue(beadsDir)
 		}
@@ -800,9 +805,10 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	if cfg == nil {
 		return nil, nil
 	}
-	resolved, configuredTransport := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, metadata)
+	resolved, configuredTransport, missing := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, metadata)
+	launch, workRefusal := session.WithWorkPermissions(resolved, metadata)
 	if resolved == nil {
-		return nil, nil
+		return worker.RefusedRuntime(info, cmp.Or(missing.StartRefusal(nil, info, "", ""), workRefusal)), nil
 	}
 	transport := resolvedWorkerRuntimeTransport(info, resolved, configuredTransport, metadata)
 	if transport == "" && startedConfigHashProvesWorkerACPTransport(cityPath, cfg, info, sessionKind, resolved, metadata, configuredTransport) {
@@ -812,7 +818,8 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 		return nil, fmt.Errorf("legacy session transport is ambiguous: recreate the stopped session or resume it while ACP metadata can still be persisted")
 	}
 
-	command := resolvedWorkerRuntimeCommandForTransport(cityPath, resolved, transport, info.Command, info.Provider, metadata)
+	command := resolvedWorkerRuntimeCommandForTransport(cityPath, resolved, transport, info.Command, info.Provider, launch)
+	command, startRefusal := session.PermittedCommand(cityPath, resolved, transport, command, launch)
 
 	workDir := strings.TrimSpace(info.WorkDir)
 	if workDir == "" {
@@ -822,14 +829,15 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	if err != nil {
 		return nil, err
 	}
-	resumeCommand := firstNonEmptyGCString(resolved.ResumeCommand, info.ResumeCommand)
-	if overrides, err := session.ParseTemplateOverrides(metadata); err == nil && strings.TrimSpace(resumeCommand) != "" {
+	resumeCommand := firstNonEmptyGCString(resolved.ResumeCommand, session.PermittedResumeCommand(resolved, command, info))
+	if overrides, err := session.ParseTemplateOverrides(launch); err == nil && strings.TrimSpace(resumeCommand) != "" {
 		resumeProvider := *resolved
 		resumeProvider.ResumeCommand = resumeCommand
 		if command, err := config.BuildProviderResumeCommand(&resumeProvider, overrides); err == nil && strings.TrimSpace(command) != "" {
 			resumeCommand = command
 		}
 	}
+	startRefusal = cmp.Or(startRefusal, workRefusal, missing.StartRefusal(resolved, info, command, resumeCommand))
 	// Reseed the city-anchored identity vars (GC_CITY, GC_CITY_PATH,
 	// GC_CITY_RUNTIME_DIR) on top of the provider env. Without this,
 	// session restart paths drop the city anchor and the spawned shell
@@ -881,6 +889,8 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	runtimeHints.Env = sessionEnv
 	runtimeHints.OperatorEnv = workerOperatorEnv(cfg, resolved, info.Template)
 	runtimeHints.MCPServers = mcpServers
+	launchOverrides, _ := session.ParseTemplateOverrides(launch) // startRefusal has the error
+	runtimeHints.PermissionRestriction = resolved.WrittenRestriction(launchOverrides)
 	// Stage provider-overlay hooks on resume the same way the reconciler create
 	// path does; this resume resolver builds runtime.Config directly and never
 	// routes through resolveTemplate (gc-6bw8o).
@@ -908,6 +918,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 			ResumeCommand: resumeCommand,
 			SessionIDFlag: resolved.SessionIDFlag,
 		},
+		StartRefusal: startRefusal,
 	}, nil
 }
 
@@ -1112,25 +1123,30 @@ func resolvedWorkerRuntimeTransport(info session.Info, resolved *config.Resolved
 }
 
 func resolveWorkerRuntimeProviderWithConfig(cfg *config.City, info session.Info, sessionKind string) (*config.ResolvedProvider, string) {
-	return resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, nil)
+	resolved, transport, _ := resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg, info, sessionKind, nil)
+	return resolved, transport
 }
 
-func resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg *config.City, info session.Info, sessionKind string, metadata map[string]string) (*config.ResolvedProvider, string) {
+func resolveWorkerRuntimeProviderWithConfigAndMetadata(cfg *config.City, info session.Info, sessionKind string, metadata map[string]string) (*config.ResolvedProvider, string, session.MissingAgent) {
+	var missing session.MissingAgent
 	if cfg == nil {
-		return nil, ""
+		return nil, "", missing
 	}
 	found, foundAgent := resolveAgentIdentity(cfg, info.Template, "")
-	if session.UseAgentTemplateForProviderResolution(sessionKind, metadata, info.Provider, found.Provider, foundAgent) {
+	if session.UseAgentTemplateForProviderResolution(sessionKind, metadata, info.Provider, found.Provider, true) {
 		if foundAgent {
-			if resolved, err := config.ResolveProvider(&found, &cfg.Workspace, cfg.Providers, exec.LookPath); err == nil {
-				return resolved, config.ResolveSessionCreateTransport(found.Session, resolved)
+			resolved, err := config.ResolveProvider(&found, &cfg.Workspace, cfg.Providers, exec.LookPath)
+			if err == nil {
+				return resolved, config.ResolveSessionCreateTransport(found.Session, resolved), missing
 			}
+			missing.Err = err
 		}
+		missing.Gone = !foundAgent
 	}
 	if resolved := resolveProviderByName(cfg, info.Provider, info.Template); resolved != nil {
-		return resolved, strings.TrimSpace(resolved.ProviderSessionCreateTransport())
+		return resolved, strings.TrimSpace(resolved.ProviderSessionCreateTransport()), missing
 	}
-	return nil, ""
+	return nil, "", missing
 }
 
 // resolveProviderByName resolves the provider a session no agent template

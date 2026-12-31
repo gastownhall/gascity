@@ -230,3 +230,20 @@ func TestExecBdPingChildGetsDeterministicSearchPath(t *testing.T) {
 		t.Errorf("child PATH %v inherits the supervisor PATH entry %q", dirs, bin)
 	}
 }
+
+// The dashboard's bd probes (bd ping on every rig) run under the operator's real
+// HOME, so their clean env pins bd's personal-remote opt-out: bd never sends the
+// user's saved login for a Beads Cloud rig's URL instead of the city's
+// credential ladder.
+func TestCleanEnvPinsBdPersonalRemotesOff(t *testing.T) {
+	t.Setenv("BD_NO_PERSONAL_REMOTES", "0")
+	var values []string
+	for _, kv := range cleanEnv() {
+		if v, ok := strings.CutPrefix(kv, "BD_NO_PERSONAL_REMOTES="); ok {
+			values = append(values, v)
+		}
+	}
+	if len(values) != 1 || values[0] != "1" {
+		t.Fatalf("cleanEnv() BD_NO_PERSONAL_REMOTES = %q, want exactly one entry set to 1", values)
+	}
+}

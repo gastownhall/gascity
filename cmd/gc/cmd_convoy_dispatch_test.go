@@ -2276,7 +2276,7 @@ func TestDeleteWorkflowMatchesUsesCascadeWithoutPreClose(t *testing.T) {
 	if gotDir != "/city" || gotName != "bd" {
 		t.Fatalf("runner target = (%q, %q), want (/city, bd)", gotDir, gotName)
 	}
-	wantArgs := []string{"delete", root.ID, child.ID, "--cascade", "--force"}
+	wantArgs := []string{"delete", "--cascade", "--force", "--", root.ID, child.ID}
 	if !slices.Equal(gotArgs, wantArgs) {
 		t.Fatalf("delete args = %#v, want %#v", gotArgs, wantArgs)
 	}
@@ -2288,6 +2288,91 @@ func TestDeleteWorkflowMatchesUsesCascadeWithoutPreClose(t *testing.T) {
 		if after.Status != "open" || after.Metadata["gc.outcome"] == "skipped" {
 			t.Fatalf("bead %s mutated before delete: status=%q metadata=%#v", id, after.Status, after.Metadata)
 		}
+	}
+}
+
+// A workflow member whose id bd would not read back as a bead id (one holding
+// '/' or '@', or starting with '-', which bd reads as a flag) is refused before
+// bd runs: no delete argv carries it, and nothing is deleted.
+func TestDeleteWorkflowMatchesRefusesNonBeadIDsWithoutRunningBd(t *testing.T) {
+	for _, id := range []string{
+		"rig/agent.name", "a/b", "/a", "a//b", "a@b", "-a", "-a=b", "--a=b",
+	} {
+		t.Run(id, func(t *testing.T) {
+			ran := 0
+			deleted, err := deleteWorkflowMatches([]workflowStoreMatch{{
+				store: beads.NewMemStore(),
+				beads: []beads.Bead{{ID: "gc-1"}, {ID: id}},
+				label: "city",
+				path:  "/city",
+				runner: func(string, string, ...string) ([]byte, error) {
+					ran++
+					return nil, nil
+				},
+			}})
+			if !errors.Is(err, beads.ErrNotBeadID) {
+				t.Fatalf("deleteWorkflowMatches = %v, want ErrNotBeadID", err)
+			}
+			if ran != 0 || deleted != 0 {
+				t.Fatalf("ran bd %d time(s), deleted %d; want neither", ran, deleted)
+			}
+		})
+	}
+}
+
+// deleteWorkflowMatches checks every match before it deletes from any: a
+// refusal on a later match leaves the class binding and the earlier bd
+// matches untouched.
+func TestDeleteWorkflowMatchesRefusalOnALaterMatchDeletesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last workflowStoreMatch
+		want error
+	}{
+		{"non-bead id", workflowStoreMatch{beads: []beads.Bead{{ID: "gc-4"}, {ID: "a/b"}}}, beads.ErrNotBeadID},
+		{"no runner", workflowStoreMatch{beads: []beads.Bead{{ID: "gc-4"}}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binding := beads.NewMemStore()
+			bound, err := binding.Create(beads.Bead{Title: "bound"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ran [][]string
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				ran = append(ran, args)
+				return nil, nil
+			}
+			last := tc.last
+			last.store, last.label, last.path = beads.NewMemStore(), "rig-b", "/rig-b"
+			if tc.want != nil {
+				last.runner = runner
+			}
+			deleted, err := deleteWorkflowMatches([]workflowStoreMatch{
+				{
+					store: beads.NewMemStore(), beads: []beads.Bead{{ID: "gc-2"}}, label: "city",
+					path: "/city", runner: runner,
+				},
+				{
+					store: beads.NewMemStore(), beads: []beads.Bead{{ID: "gc-3"}}, label: "rig-a",
+					path: "/rig-a", runner: runner,
+				},
+				last,
+				{
+					store: binding, beads: []beads.Bead{bound}, label: "binding",
+					role: convoyViewClassBinding,
+				},
+			})
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("deleteWorkflowMatches = %v, want a refusal (%v)", err, tc.want)
+			}
+			if deleted != 0 || len(ran) != 0 {
+				t.Fatalf("deleted %d, ran bd %q; want nothing deleted and no bd run", deleted, ran)
+			}
+			if _, err := binding.Get(bound.ID); err != nil {
+				t.Fatalf("class binding bead %s after the refusal: %v; want it kept", bound.ID, err)
+			}
+		})
 	}
 }
 
@@ -8569,6 +8654,226 @@ func TestRunWorkflowServeFollowSurvivesDoltCircuitBreakerOutage(t *testing.T) {
 	}
 }
 
+// TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures pins the
+// deliberate behavior documented on workflowServeDeepIdleSleep: a run of
+// transient work-query failures (a saturated/timed-out store) is treated like
+// sustained emptiness, so idleSweeps keeps climbing and the retry cap stretches
+// from the responsive 5s to the 30s deep-idle cap. That is intended
+// load-shedding — each sweep is itself a Ready read per ledger leg against the
+// struggling store (#2463) — not an accident. It covers a city with no workflow
+// in progress; a running workflow, or a failed check for one, holds the 5s cap
+// (TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress). The existing transient-timeout
+// test stubs the wait without observing sleepDur, so it cannot see this; this
+// test captures the sleepDur passed to workflowServeWaitForWake across the
+// failure run.
+func TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures(t *testing.T) {
+	eventsDir := t.TempDir()
+	ep := newTestProvider(t, eventsDir)
+
+	prevList := workflowServeList
+	prevProvider := workflowServeOpenEventsProvider
+	prevWait := workflowServeWaitForWake
+	prevSweep := workflowServeWakeSweepInterval
+	prevMax := workflowServeMaxIdleSleep
+	prevDeep := workflowServeDeepIdleSleep
+	prevThreshold := workflowServeDeepIdleThreshold
+	prevInProgress := workflowServeWorkflowInProgress
+	t.Cleanup(func() {
+		workflowServeList = prevList
+		workflowServeOpenEventsProvider = prevProvider
+		workflowServeWaitForWake = prevWait
+		workflowServeWakeSweepInterval = prevSweep
+		workflowServeMaxIdleSleep = prevMax
+		workflowServeDeepIdleSleep = prevDeep
+		workflowServeDeepIdleThreshold = prevThreshold
+		workflowServeWorkflowInProgress = prevInProgress
+	})
+	workflowServeWakeSweepInterval = 1 * time.Second
+	workflowServeMaxIdleSleep = 5 * time.Second
+	workflowServeDeepIdleSleep = 30 * time.Second
+	workflowServeDeepIdleThreshold = 12
+	workflowServeWorkflowInProgress = func(string) (bool, error) { return false, nil }
+
+	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+
+	// Every drain hits the transient work-query timeout (wraps DeadlineExceeded),
+	// so the loop survives each one and downgrades it to an empty sweep.
+	transientErr := fmt.Errorf("querying control work: running work query %q: timed out after 30s: %w", "bd ready", context.DeadlineExceeded)
+	workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) {
+		return nil, transientErr
+	}
+
+	// Capture the sleepDur handed to each wait; after enough samples to cross the
+	// deep-idle threshold, return a fatal wait error to break the serve loop.
+	stopErr := errors.New("stop serve loop")
+	const samples = 14 // > threshold (12), so idleSweeps 0..13 are all observed
+	var sleeps []time.Duration
+	workflowServeWaitForWake = func(_ <-chan workflowWatchResult, sleepDur time.Duration, _ int) (bool, error) {
+		sleeps = append(sleeps, sleepDur)
+		if len(sleeps) >= samples {
+			return false, stopErr
+		}
+		return false, nil
+	}
+
+	agent := config.Agent{Name: "control-dispatcher"}
+	err := runWorkflowServeFollow(agent, t.TempDir(), t.TempDir(), agent.EffectiveWorkQuery(), nil, io.Discard)
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("runWorkflowServeFollow err = %v, want %v after the sampled failure run", err, stopErr)
+	}
+	if len(sleeps) != samples {
+		t.Fatalf("captured %d sleepDur samples, want %d", len(sleeps), samples)
+	}
+
+	// sleeps[i] is followSleepDuration(i): the first wait runs at idleSweeps=0 and
+	// each surviving transient failure increments it (no reset, no relevant event).
+	if sleeps[0] != workflowServeWakeSweepInterval {
+		t.Errorf("sleeps[0] = %v, want base %v (first sweep, idleSweeps=0)", sleeps[0], workflowServeWakeSweepInterval)
+	}
+	// Below the threshold the responsive cap holds — a transient failure must not
+	// jump straight to deep idle.
+	for i := 0; i < workflowServeDeepIdleThreshold; i++ {
+		if sleeps[i] > workflowServeMaxIdleSleep {
+			t.Errorf("sleeps[%d] = %v, want <= responsive cap %v below the deep threshold", i, sleeps[i], workflowServeMaxIdleSleep)
+		}
+	}
+	// At and past the threshold the sustained failures engage the deep-idle cap
+	// (the documented load-shedding behavior for a saturated store).
+	for i := workflowServeDeepIdleThreshold; i < samples; i++ {
+		if sleeps[i] != workflowServeDeepIdleSleep {
+			t.Errorf("sleeps[%d] = %v, want deep cap %v (sustained transient failures engage deep idle)", i, sleeps[i], workflowServeDeepIdleSleep)
+		}
+	}
+}
+
+// installIdleFollowLoop sets the production idle ladder, an always-empty control
+// queue and the given in-progress answer for a runWorkflowServeFollow test, and
+// restores every seam afterwards.
+func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) {
+	t.Helper()
+	ep := newTestProvider(t, t.TempDir())
+
+	prevList := workflowServeList
+	prevProvider := workflowServeOpenEventsProvider
+	prevWait := workflowServeWaitForWake
+	prevPollInterval := workflowServeIdlePollInterval
+	prevPollAttempts := workflowServeIdlePollAttempts
+	prevSweep := workflowServeWakeSweepInterval
+	prevMax := workflowServeMaxIdleSleep
+	prevDeep := workflowServeDeepIdleSleep
+	prevThreshold := workflowServeDeepIdleThreshold
+	prevRecheck := workflowServeDeepIdleRecheckSweeps
+	prevInProgress := workflowServeWorkflowInProgress
+	t.Cleanup(func() {
+		workflowServeList = prevList
+		workflowServeOpenEventsProvider = prevProvider
+		workflowServeWaitForWake = prevWait
+		workflowServeIdlePollInterval = prevPollInterval
+		workflowServeIdlePollAttempts = prevPollAttempts
+		workflowServeWakeSweepInterval = prevSweep
+		workflowServeMaxIdleSleep = prevMax
+		workflowServeDeepIdleSleep = prevDeep
+		workflowServeDeepIdleThreshold = prevThreshold
+		workflowServeDeepIdleRecheckSweeps = prevRecheck
+		workflowServeWorkflowInProgress = prevInProgress
+	})
+	workflowServeIdlePollInterval = 0
+	workflowServeIdlePollAttempts = 0
+	workflowServeWakeSweepInterval = 1 * time.Second
+	workflowServeMaxIdleSleep = 5 * time.Second
+	workflowServeDeepIdleSleep = 30 * time.Second
+	workflowServeDeepIdleThreshold = 12
+	workflowServeDeepIdleRecheckSweeps = 60
+	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+	workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) { return nil, nil }
+	workflowServeWorkflowInProgress = inProgress
+}
+
+// TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress pins that
+// an empty queue never reaches the deep-idle cap while a workflow is running, or
+// while the check for one fails, and that the held answer is reused for the
+// recheck window instead of being asked on every sweep.
+func TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		inProgress bool
+		err        error
+	}{
+		{name: "in progress", inProgress: true},
+		{name: "check failed", err: errors.New("store unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storePath := t.TempDir()
+			var sleeps []time.Duration
+			var checkedAt []int
+			installIdleFollowLoop(t, func(dir string) (bool, error) {
+				if dir != storePath {
+					t.Errorf("in-progress check dir = %q, want the store path %q", dir, storePath)
+				}
+				checkedAt = append(checkedAt, len(sleeps))
+				return tc.inProgress, tc.err
+			})
+
+			// One sweep past the end of the first recheck window, so both the
+			// single check inside it and the re-ask at its end are observed.
+			stopErr := errors.New("stop serve loop")
+			samples := workflowServeDeepIdleThreshold + workflowServeDeepIdleRecheckSweeps + 1
+			workflowServeWaitForWake = func(_ <-chan workflowWatchResult, sleepDur time.Duration, _ int) (bool, error) {
+				sleeps = append(sleeps, sleepDur)
+				if len(sleeps) >= samples {
+					return false, stopErr
+				}
+				return false, nil
+			}
+
+			agent := config.Agent{Name: "control-dispatcher"}
+			err := runWorkflowServeFollow(agent, t.TempDir(), storePath, agent.EffectiveWorkQuery(), nil, io.Discard)
+			if !errors.Is(err, stopErr) {
+				t.Fatalf("runWorkflowServeFollow err = %v, want %v", err, stopErr)
+			}
+			for i, sleep := range sleeps {
+				if sleep > workflowServeMaxIdleSleep {
+					t.Errorf("sleeps[%d] = %v, want <= responsive cap %v", i, sleep, workflowServeMaxIdleSleep)
+				}
+			}
+			want := []int{workflowServeDeepIdleThreshold, workflowServeDeepIdleThreshold + workflowServeDeepIdleRecheckSweeps}
+			if !slices.Equal(checkedAt, want) {
+				t.Errorf("in-progress check ran at sweeps %v, want %v (once per recheck window)", checkedAt, want)
+			}
+		})
+	}
+}
+
+// TestRunWorkflowServeFollowLeavesDeepIdleOnWake pins that a relevant event
+// takes a deep-idle loop straight back to the base sleep.
+func TestRunWorkflowServeFollowLeavesDeepIdleOnWake(t *testing.T) {
+	installIdleFollowLoop(t, func(string) (bool, error) { return false, nil })
+
+	stopErr := errors.New("stop serve loop")
+	var sleeps []time.Duration
+	woke := false
+	workflowServeWaitForWake = func(_ <-chan workflowWatchResult, sleepDur time.Duration, _ int) (bool, error) {
+		sleeps = append(sleeps, sleepDur)
+		if woke || len(sleeps) > workflowServeDeepIdleThreshold+1 {
+			return false, stopErr
+		}
+		woke = sleepDur == workflowServeDeepIdleSleep
+		return woke, nil
+	}
+
+	agent := config.Agent{Name: "control-dispatcher"}
+	err := runWorkflowServeFollow(agent, t.TempDir(), t.TempDir(), agent.EffectiveWorkQuery(), nil, io.Discard)
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("runWorkflowServeFollow err = %v, want %v", err, stopErr)
+	}
+	if !woke {
+		t.Fatalf("sleeps = %v, want the loop to reach the deep cap %v", sleeps, workflowServeDeepIdleSleep)
+	}
+	if got := sleeps[len(sleeps)-1]; got != workflowServeWakeSweepInterval {
+		t.Fatalf("sleep after the wake = %v, want base %v", got, workflowServeWakeSweepInterval)
+	}
+}
+
 func TestWorkflowEventRelevantAcceptsBeadLifecycleEvents(t *testing.T) {
 	for _, evt := range []events.Event{
 		{Type: events.BeadCreated},
@@ -9812,6 +10117,52 @@ func TestFollowSleepDurationBacksOffThenCaps(t *testing.T) {
 		if got := followSleepDuration(tc.idleSweeps); got != tc.want {
 			t.Errorf("followSleepDuration(%d) = %v, want %v", tc.idleSweeps, got, tc.want)
 		}
+	}
+}
+
+func TestFollowSleepDurationDeepIdleCap(t *testing.T) {
+	prevSweep := workflowServeWakeSweepInterval
+	prevMax := workflowServeMaxIdleSleep
+	prevDeep := workflowServeDeepIdleSleep
+	prevThreshold := workflowServeDeepIdleThreshold
+	workflowServeWakeSweepInterval = 1 * time.Second
+	workflowServeMaxIdleSleep = 5 * time.Second
+	workflowServeDeepIdleSleep = 30 * time.Second
+	workflowServeDeepIdleThreshold = 12
+	t.Cleanup(func() {
+		workflowServeWakeSweepInterval = prevSweep
+		workflowServeMaxIdleSleep = prevMax
+		workflowServeDeepIdleSleep = prevDeep
+		workflowServeDeepIdleThreshold = prevThreshold
+	})
+
+	// Below the threshold the responsive ladder and its 5s cap are unchanged.
+	if got := followSleepDuration(11); got != 5*time.Second {
+		t.Errorf("followSleepDuration(11) = %v, want 5s (responsive cap below threshold)", got)
+	}
+	// At and past the threshold the deep-idle cap engages.
+	if got := followSleepDuration(12); got != 30*time.Second {
+		t.Errorf("followSleepDuration(12) = %v, want 30s (deep idle at threshold)", got)
+	}
+	if got := followSleepDuration(1000); got != 30*time.Second {
+		t.Errorf("followSleepDuration(1000) = %v, want 30s (deep idle)", got)
+	}
+	// A wake resets idleSweeps to 0 in the serve loop; 0 must return the base.
+	if got := followSleepDuration(0); got != 1*time.Second {
+		t.Errorf("followSleepDuration(0) = %v, want base 1s after wake reset", got)
+	}
+
+	// threshold <= 0 disables deep idle entirely.
+	workflowServeDeepIdleThreshold = 0
+	if got := followSleepDuration(1000); got != 5*time.Second {
+		t.Errorf("followSleepDuration(1000) with threshold=0 = %v, want 5s (deep idle disabled)", got)
+	}
+	workflowServeDeepIdleThreshold = 12
+
+	// A deep cap accidentally set below the responsive cap must not shorten sleeps.
+	workflowServeDeepIdleSleep = 2 * time.Second
+	if got := followSleepDuration(12); got != 5*time.Second {
+		t.Errorf("followSleepDuration(12) with deep<max = %v, want 5s (never below responsive cap)", got)
 	}
 }
 
@@ -11725,6 +12076,60 @@ func TestWorkflowDeleteSourceClearsTheRigsCopyForARigSelector(t *testing.T) {
 	}
 	if got := sourceWorkflowID(t, rig, sourceID); got != "" {
 		t.Errorf("the rig's source bead still names workflow %q; the clear went somewhere else", got)
+	}
+}
+
+// TestWorkflowDeleteSourceKeepsARigSelectorOutOfTheCityScopeForABindingOwnedSource
+// is the ga-grk7rk regression.
+//
+// --rig resolves with requireSource=false, so a rig that does not hold the id
+// still yields a target: the rig's view, an empty source bead, and a lock keyed
+// on the RIG's scope. The write resolver then asked the by-id residency walk
+// about the id alone and, finding the binding the owner, wrote the city scope's
+// copy under a lock that does not exclude a city-scoped run.
+//
+// The selector names a scope, and the lock is taken on it, so the write has to
+// stay inside it. The assertions are the three things that diverge when it does
+// not: the binding's live row, the retained twin, and the lock file the run took.
+func TestWorkflowDeleteSourceKeepsARigSelectorOutOfTheCityScopeForABindingOwnedSource(t *testing.T) {
+	cityPath, rootID, _, work, binding := relocatedWorkflowCity(t)
+	sourceID := relocatedSourceBead(t, cityPath, work, binding, rootID)
+	// A rig the source bead is NOT resident in: it holds only an unrelated bead.
+	rigHoldingID(t, cityPath, "rig-unrelated-1", "a bead the rig holds instead", "task")
+	for _, store := range []beads.Store{work, binding} {
+		if err := store.SetMetadataBatch(rootID, map[string]string{
+			beadmeta.SourceBeadIDMetadataKey:   sourceID,
+			beadmeta.SourceStoreRefMetadataKey: "rig:frontend",
+		}); err != nil {
+			t.Fatalf("stamping the root's source identity: %v", err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdWorkflowDeleteSource(sourceID, sourceWorkflowStoreSelector{storeRef: "rig:frontend"}, true, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("gc workflow delete-source exited %d: %s%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "metadata_cleared=false") {
+		t.Errorf("delete-source reported clearing a source bead the rig does not hold:\n%s", stdout.String())
+	}
+	if got := sourceWorkflowID(t, binding, sourceID); got != rootID {
+		t.Errorf("the binding's live source row names workflow %q, want %q; a --rig run wrote the city scope", got, rootID)
+	}
+	if got := sourceWorkflowID(t, work, sourceID); got != rootID {
+		t.Errorf("the retained frozen copy names workflow %q, want %q; a --rig run wrote the city scope", got, rootID)
+	}
+
+	locked := sourceWorkflowLockFiles(t, cityPath)
+	if len(locked) != 1 {
+		t.Fatalf("the command left %d lock files (%v), want exactly the one it took", len(locked), locked)
+	}
+	takeSourceWorkflowLock(t, cityPath, filepath.Join(cityPath, "rigs", "frontend"), sourceID)
+	if after := sourceWorkflowLockFiles(t, cityPath); !slices.Equal(after, locked) {
+		t.Errorf("the rig scope hashes to %v but the command locked %v", after, locked)
+	}
+	takeSourceWorkflowLock(t, cityPath, cityPath, sourceID)
+	if after := sourceWorkflowLockFiles(t, cityPath); len(after) != 2 {
+		t.Errorf("the city scope hashes to the rig's lock file (%v), so this test cannot tell the scopes apart", after)
 	}
 }
 

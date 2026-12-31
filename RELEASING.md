@@ -190,6 +190,22 @@ The formula is in `Homebrew/homebrew-core`, and BrewTestBot bumps it automatical
 
 Manual `brew bump-formula-pr` is refused for autobump formulae. If the bot stalls, check `https://github.com/Homebrew/homebrew-core/pulls?q=gascity` for stuck PRs.
 
+## Bridge releases (bd series moves)
+
+Homebrew `depends_on "beads"` cannot carry a version constraint, in the tap or
+in homebrew-core, so gc cannot hold bd back on a Homebrew install. When beads
+ships a release series that changes the store format, cut a bridge release on
+the current hotfix line first (v1.5.2 for bd 1.4: works with both the old and
+the new bd series and never migrates a store), and tag the new beads series
+only after that gc is merged and bottled in homebrew-core. The bridge's
+release notes carry the upgrade procedure, and the tap formula's `caveats`
+point at it.
+
+A bridge is a hotfix-line release like any other, so after its tag, bring it
+to `main` as two pull requests: its `CHANGELOG.md` section, copied
+byte-for-byte from the tag, and its bundled-pack pins
+([Re-pin the bundled packs](#re-pin-the-bundled-packs)).
+
 ## Files Updated During a Release
 
 | File | What changes | Updated by |
