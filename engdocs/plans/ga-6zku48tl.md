@@ -105,11 +105,18 @@ evidence, not test authoring, build closure, or a route/readiness receipt.
 No new edge is added to `ga-38jje5k2`, `ga-98y5hcwj` or the current review.
 The separate image correction still waits for P2 landing as already ruled.
 
-New proof uses a restricted disposable lane, product pod builder and private
-HOME/GC_HOME. Start outside every city; for each relied-on reading retain
-no-open/no-mapped-production-file and no-foreign-log-scope evidence. Follow
-TESTING.md resource/admission rules and clean up only owned lane processes.
-No production store experiment or accepting-head change is commissioned.
+New proof uses a restricted disposable lane and product pod builder. The
+architect's correction in `gcg-61447169` supersedes the older cwd-only
+workaround: inherited GC_CITY selectors can still select another city and
+repoint its bd wrapper into private GC_HOME. Clear the environment with
+`env -i`, allowlist PATH plus private HOME/GC_HOME, and name the disposable
+city with `--city` on every gc command using that private home. Start with
+`gc start --foreground --city <disposable-city>`; a positional city is not
+the operating workaround. Keep binary/cwd outside every city and retain
+no-open/no-mapped-production-file and no-foreign-log-scope evidence for each
+relied-on reading. Follow TESTING.md resource/admission rules and clean up
+only owned lane processes. No production store experiment or accepting-head
+change is commissioned. This recipe correction supplies no V1 result.
 
 The wallet/publication pause remains: local commits and internal handoffs
 only; no GitHub, fetch, push, PR or deploy. A refused admission stays refused.
