@@ -893,7 +893,6 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// Record startup suspensions before dispatching backup orders.
 	if err := stampStartupRigSuspensions(cityRoot, cr.cfg); err != nil {
 		fmt.Fprintf(cr.stderr, "%s: record startup rig suspensions: %v\n", cr.logPrefix, err) //nolint:errcheck
-		return
 	}
 
 	// The runtime inventory lane starts after the startup reload, which can
