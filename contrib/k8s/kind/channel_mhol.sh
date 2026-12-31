@@ -56,7 +56,11 @@ rc=0
 "${cmd[@]}" || rc=$?
 
 raw=""
-testlogs=$(bazel info bazel-testlogs --config=integration 2>/dev/null) || testlogs=""
+# No --config here: .bazelrc defines integration for test only, so info rejects it.
+testlogs=$(bazel info bazel-testlogs) || {
+  echo "channel_mhol: bazel info bazel-testlogs failed; no record written" >&2
+  exit 3
+}
 dir=$testlogs/internal/runtime/boxchannel/boxchannel_test/test.outputs
 # Bazel leaves the undeclared outputs as a plain file by default and as
 # outputs.zip only under --zip_undeclared_test_outputs; read whichever exists.

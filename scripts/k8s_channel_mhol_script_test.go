@@ -83,7 +83,26 @@ func runMholScript(t *testing.T, layout string, mode os.FileMode, extraEnv ...st
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fake := "#!/bin/sh\ncase \"$1\" in\n  info) printf '%s\\n' \"$FAKE_TESTLOGS\" ;;\n  *) exit 0 ;;\nesac\n"
+	// info rejects --config=integration as the real bazel does here: .bazelrc
+	// defines that config for test only (ga-az7ud0mp).
+	fake := `#!/bin/sh
+case "$1" in
+  info)
+    for arg in "$@"; do
+      if [ "$arg" = "--config=integration" ]; then
+        echo "ERROR: Config value 'integration' is not defined in any .rc file" >&2
+        exit 2
+      fi
+    done
+    if [ -n "${FAKE_INFO_ERROR:-}" ]; then
+      echo "$FAKE_INFO_ERROR" >&2
+      exit 37
+    fi
+    printf '%s\n' "$FAKE_TESTLOGS"
+    ;;
+  *) exit 0 ;;
+esac
+`
 	writeExecutable(t, filepath.Join(bin, "bazel"), fake)
 
 	state := filepath.Join(root, "state")
@@ -172,6 +191,22 @@ func TestKindChannelMholScriptFailsWhenBazelLeftNoRawSamples(t *testing.T) {
 	}
 	if run.record != nil {
 		t.Errorf("a record was written for a run with no samples: %v", run.record)
+	}
+}
+
+// ga-az7ud0mp: a failed bazel info shows bazel's own message and writes no
+// record, even though the raw samples are there to read.
+func TestKindChannelMholScriptFailsWhenBazelInfoFails(t *testing.T) {
+	const message = "ERROR: fake bazel info failure"
+	run := runMholScript(t, "plain", 0o700, "FAKE_INFO_ERROR="+message)
+	if run.rc == 0 {
+		t.Errorf("exit 0 after a failed bazel info; stderr:\n%s", run.stderr)
+	}
+	if !strings.Contains(run.stderr, message) {
+		t.Errorf("stderr does not show bazel's message:\n%s", run.stderr)
+	}
+	if run.record != nil {
+		t.Errorf("a record was written after a failed bazel info: %v", run.record)
 	}
 }
 
