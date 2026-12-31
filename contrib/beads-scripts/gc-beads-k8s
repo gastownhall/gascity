@@ -110,13 +110,19 @@ runner_workdir_for_scope() {
 # follow-ups in the init flow. The init branch itself must not run
 # `bd config set issue_prefix` before `bd init`, because a fresh scope has no
 # database for config writes yet.
+#
+# The init branch alone also exports BD_NO_REMOTE_ADOPT=1: given no remote,
+# bd 1.5 derives one from git origin and refuses a non-interactive init whose
+# origin already has Dolt history, and a gc store never adopts a remote. It is
+# the variable, not --no-adopt, because bd 1.4.x init has no such flag and
+# ignores the variable; bd dolt push and bd sync read it too.
 run_bd() {
   local scope_root workdir
   scope_root=$(scope_root_arg_or_env "")
   workdir=$(runner_workdir_for_scope "$scope_root") || return 1
   if [ "${1:-}" = "init" ]; then
     "${KUBECTL[@]}" exec "$POD_NAME" -- sh -c \
-      'workdir="$1"; shift; mkdir -p "$workdir" && cd "$workdir" && export BEADS_DIR="$workdir/.beads" && if ! git config --global beads.role >/dev/null 2>&1; then git config --global beads.role maintainer >/dev/null 2>&1 || exit 1; fi && bd "$@"' -- "$workdir" "$@"
+      'workdir="$1"; shift; mkdir -p "$workdir" && cd "$workdir" && export BEADS_DIR="$workdir/.beads" && export BD_NO_REMOTE_ADOPT=1 && if ! git config --global beads.role >/dev/null 2>&1; then git config --global beads.role maintainer >/dev/null 2>&1 || exit 1; fi && bd "$@"' -- "$workdir" "$@"
   else
     "${KUBECTL[@]}" exec "$POD_NAME" -- sh -c \
       'workdir="$1"; shift; mkdir -p "$workdir" && cd "$workdir" && export BEADS_DIR="$workdir/.beads" && if ! git config --global beads.role >/dev/null 2>&1; then git config --global beads.role maintainer >/dev/null 2>&1 || exit 1; fi && bd "$@"' -- "$workdir" "$@"

@@ -217,6 +217,7 @@ go_test(
         "priming_markers_test.go",
         "productmetrics_child_env_test.go",
         "provider_resolution_test.go",
+        "resolve_bdstore_selector_test.go",
         "resolve_test.go",
         "respond_fence_test.go",
         "restart_request_test.go",

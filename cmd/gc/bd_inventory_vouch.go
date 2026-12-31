@@ -34,9 +34,14 @@ type bdVouch struct {
 	// InventorySet is the embedded inventory set the walk matched against
 	// (bdflags.InventorySetFingerprint); a gc whose set differs ignores the
 	// vouch and re-judges the binary.
-	InventorySet string    `json:"inventory_set"`
-	WrittenAt    time.Time `json:"written_at"`
-	WrittenBy    string    `json:"written_by"`
+	InventorySet string `json:"inventory_set"`
+	// Policy is the trust policy the walk behind the vouch was judged under
+	// (bdTrustPolicy); a vouch under another policy (an older gc's, which
+	// did not check identity, or another allowlist) is ignored and the
+	// binary walked again.
+	Policy    string    `json:"policy,omitempty"`
+	WrittenAt time.Time `json:"written_at"`
+	WrittenBy string    `json:"written_by"`
 }
 
 type bdVouchFile struct {
@@ -66,11 +71,14 @@ func loadBdVouches(cityPath string) ([]bdVouch, error) {
 }
 
 // findBdVouch returns the vouch for this binary — its resolved path and its
-// bytes (sha256) — written under this gc's inventory set.
+// bytes (sha256) — written under this gc's inventory set and trust policy.
 func findBdVouch(cityPath, binaryPath, sum, set string) (bdVouch, bool) {
 	vouches, _ := loadBdVouches(cityPath)
 	for _, v := range vouches {
-		if v.BinaryPath == binaryPath && v.SHA256 == sum && v.InventorySet == set && bdflags.InventoryByName(v.Inventory) != nil {
+		if v.BinaryPath != binaryPath || v.SHA256 != sum || v.InventorySet != set {
+			continue
+		}
+		if inv := bdflags.InventoryByName(v.Inventory); inv != nil && v.Policy == bdTrustPolicy(inv) {
 			return v, true
 		}
 	}
@@ -123,21 +131,42 @@ func vouchBdForScope(cityPath string, target execStoreTarget) (bdVouch, error) {
 	if err != nil {
 		return bdVouch{}, fmt.Errorf("refusing to vouch for %s: %w", id.Path, err)
 	}
-	if v.Inventory == "" {
-		return bdVouch{}, fmt.Errorf("refusing to vouch for %s: its command tree matches no pinned gc bd inventory:\n  %s", id.Path, strings.Join(v.Diffs, "\n  "))
+	vouch, err := bdVouchFromVerdict(id.Path, v)
+	if err != nil {
+		return bdVouch{}, err
 	}
-	vouch := bdVouch{BinaryPath: id.Path, SHA256: v.SHA256, Inventory: v.Inventory, InventorySet: bdflags.InventorySetFingerprint(), WrittenAt: time.Now().UTC(), WrittenBy: eventActor()}
 	if err := writeBdVouch(cityPath, vouch); err != nil {
 		return bdVouch{}, err
 	}
 	return vouch, nil
 }
 
+// bdVouchFromVerdict is the vouch for a verdict. The vouch file holds exact
+// matches only: every gc since the vouch admits a vouched binary on path,
+// sha256, inventory set and inventory with no further check, so a subset or
+// override admission (or a malformed verdict) is never written here.
+func bdVouchFromVerdict(binaryPath string, v bdTrustVerdict) (bdVouch, error) {
+	if v.Match == bdMatchOverride {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s is admitted by an operator override against bd %s, not an exact match, and the vouch file holds exact matches only", bdBinaryLabel(v.Version, binaryPath, v.SHA256), bdInventoryLabel(v.AdmittedInventory))
+	}
+	if adm, ok := bdAdmissionFromVerdict(v); ok && !adm.exact() {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s is admitted as a later build of bd %s, not an exact match, and the vouch file holds exact matches only; gc bd already admits it without a vouch, and gc doctor lists what differs", bdBinaryLabel(v.Version, binaryPath, v.SHA256), bdPinnedBuildLabel(adm.inv))
+	}
+	if inv, ok := v.judgedInventory(); !ok || inv == nil || v.Match != bdMatchExact || v.Inventory == "" {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s (gc supports %s)", bdRefusalSummary(binaryPath, v), bdPinnedVersionList())
+	}
+	return bdVouch{BinaryPath: binaryPath, SHA256: v.SHA256, Inventory: v.Inventory, InventorySet: bdflags.InventorySetFingerprint(), Policy: v.Policy, WrittenAt: time.Now().UTC(), WrittenBy: eventActor()}, nil
+}
+
 const storageVouchBdVerb = "vouch-bd"
 
-// newStorageVouchBdCmd is `gc storage vouch-bd [--rig <name>]`.
+// newStorageVouchBdCmd is `gc storage vouch-bd [--rig <name>]`, and
+// `gc storage vouch-bd --override --sha256 <digest> [--rig <name>]
+// [--note <text>] [--dry-run]` (overrideBdForScope).
 func newStorageVouchBdCmd(surface storageCommandSurface, stdout, stderr io.Writer) *cobra.Command {
 	var rigName string
+	var override bdOverrideRequest
+	var overrideFlag bool
 	cmd := &cobra.Command{
 		Use:          storageVouchBdVerb,
 		Short:        "Walk a scope's bd and, if it matches a pinned gc bd inventory, vouch for it",
@@ -155,8 +184,31 @@ The vouch is a convenience, not a security boundary: gc doctor re-walks
 binaries and reports a mismatch, and the first admission by a vouch in each
 gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
-binary again.`,
-		RunE: func(*cobra.Command, []string) error {
+binary again.
+
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.`,
+		RunE: func(c *cobra.Command, _ []string) error {
+			if !overrideFlag {
+				for _, name := range []string{"sha256", "note", "dry-run"} {
+					if c.Flags().Changed(name) {
+						fmt.Fprintf(stderr, "gc %s %s: --%s is for --override\n", surface.Namespace, storageVouchBdVerb, name) //nolint:errcheck // best-effort stderr
+						return errExit
+					}
+				}
+			} else if why := bdOverrideFlagsProblem(override); why != "" {
+				fmt.Fprintf(stderr, "gc %s %s: %s\n", surface.Namespace, storageVouchBdVerb, why) //nolint:errcheck // best-effort stderr
+				return errExit
+			}
 			request, err := resolveStorageOperatorRequest()
 			if err != nil {
 				fmt.Fprintf(stderr, "gc %s %s: %v\n", surface.Namespace, storageVouchBdVerb, err) //nolint:errcheck // best-effort stderr
@@ -166,6 +218,13 @@ binary again.`,
 			if err != nil {
 				fmt.Fprintf(stderr, "gc %s %s: %v\n", surface.Namespace, storageVouchBdVerb, err) //nolint:errcheck // best-effort stderr
 				return errExit
+			}
+			if overrideFlag {
+				if err := overrideBdForScope(request.CityPath, target, override, stdout); err != nil {
+					fmt.Fprintf(stderr, "gc %s %s --override: %v\n", surface.Namespace, storageVouchBdVerb, err) //nolint:errcheck // best-effort stderr
+					return errExit
+				}
+				return nil
 			}
 			vouch, err := vouchBdForScope(request.CityPath, target)
 			if err != nil {
@@ -177,7 +236,23 @@ binary again.`,
 		},
 	}
 	cmd.Flags().StringVar(&rigName, "rig", "", "vouch for this rig's bd instead of the city's")
+	cmd.Flags().BoolVar(&overrideFlag, "override", false, "record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only)")
+	cmd.Flags().StringVar(&override.sha256, "sha256", "", "with --override: the full sha256 of the bd binary gc runs for the scope")
+	cmd.Flags().StringVar(&override.note, "note", "", "with --override: a note recorded with the override, which gc doctor shows")
+	cmd.Flags().BoolVar(&override.dryRun, "dry-run", false, "with --override: print what gc bd would refuse on the build, and write no record and no event")
 	return cmd
+}
+
+// bdOverrideFlagsProblem checks --override's flags: a full lower-case hex
+// sha256, and a one-line note.
+func bdOverrideFlagsProblem(req bdOverrideRequest) string {
+	if len(req.sha256) != 64 || strings.Trim(req.sha256, "0123456789abcdef") != "" {
+		return "--override needs --sha256 with the binary's full sha256 (64 lower-case hex digits); gc bd's refusal prints it"
+	}
+	if strings.ContainsFunc(req.note, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "--note must be one line of text"
+	}
+	return ""
 }
 
 // vouchBdTarget is the city scope, or the named rig's.

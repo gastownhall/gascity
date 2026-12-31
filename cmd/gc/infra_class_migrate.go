@@ -400,6 +400,13 @@ type infraMigrationReport struct {
 	// else, so ids carried anywhere but in the message are ids the operator
 	// never sees.
 	Stranded []string
+	// SourceInfra is the census that decided the boot gate's unconverged
+	// outcome: the infrastructure-class rows the work store holds, by id and
+	// type only. It travels on the report for the same reason Stranded does,
+	// so the refusal can say what tripped it. It is empty on every other
+	// outcome, and on the operator command's unconverged reports, which carry
+	// their own advice.
+	SourceInfra []infraCensusRow
 	// HeldDifferent holds the ids among Stranded under which the binding
 	// holds a different bead, for the same reason: their remedy is not the
 	// copy the others take (infraContainmentGap.HeldDifferent).
@@ -626,7 +633,10 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 	situation := ""
 	switch report.Outcome {
 	case infraMigrationUnconverged:
-		if report.BindingProbe != nil {
+		switch {
+		case len(report.SourceInfra) > 0:
+			situation = infraUnconvergedCensusAdvice(report, logPrefix)
+		case report.BindingProbe != nil:
 			// The binding could not be read, so "no marker" is not a fact about
 			// this city — it is a fact about a directory nobody could look
 			// inside, and an unmounted volume takes the marker away exactly as
@@ -640,7 +650,7 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 			// migrated needs the spelling.
 			situation = fmt.Sprintf("%s: [storage.classes] assign %s to binding %q, and this boot could not read that binding: %v. Nothing here says whether this city ever migrated: no convergence marker was found at %s, but an absence read from a directory this boot could not look inside is not evidence. Resolve that first — if %s is a volume that is not mounted, mount it and start again, because copying the retained work store onto a bare mountpoint leaves two divergent infrastructure stores. Boot never migrates. Once this city is known never to have cut over, the copy is:  %s",
 				logPrefix, infraMigrationClassList(), report.Target.Binding, report.BindingProbe, report.Target.MarkerPath(), report.Target.Root, storageMigrationCommand)
-		} else {
+		default:
 			situation = fmt.Sprintf("%s: [storage.classes] assign %s to binding %q, but this city has not migrated onto it: that state still lives in the work store and no convergence marker exists at %s. Boot never migrates. Run:  %s",
 				logPrefix, infraMigrationClassList(), report.Target.Binding, report.Target.MarkerPath(), storageMigrationCommand)
 		}
@@ -744,6 +754,110 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 	}
 	return situation + fmt.Sprintf(" Do NOT revert [storage.classes] to %q: the binding is not provably empty%s, so the revert would abandon every infrastructure bead that exists only there.%s",
 		config.StorageWorkBinding, because, next)
+}
+
+// infraCensusRow is one infrastructure-class row the boot gate's census found
+// in the work store. It holds the id, type and class only: the refusal is
+// recorded by supervisors and carried on events, so it never names a title or
+// a body.
+type infraCensusRow struct {
+	ID    string
+	Type  string
+	Class coordclass.Class
+}
+
+// infraCensusOf reduces the census rows to what the refusal may print, sorted
+// by id.
+func infraCensusOf(rows []beads.Bead) []infraCensusRow {
+	out := make([]infraCensusRow, 0, len(rows))
+	for _, b := range rows {
+		out = append(out, infraCensusRow{ID: b.ID, Type: b.Type, Class: coordclass.ClassifyAt(b, coordclass.CurrentGeneration)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// infraCensusClassNoun is the operator-facing name of each infrastructure
+// class in the census breakdown.
+func infraCensusClassNoun(c coordclass.Class) string {
+	switch c {
+	case coordclass.ClassSessions:
+		return "sessions"
+	case coordclass.ClassMessaging:
+		return "mail"
+	case coordclass.ClassGraph:
+		return "workflow/formula steps"
+	case coordclass.ClassOrders:
+		return "order runs"
+	case coordclass.ClassNudges:
+		return "nudges"
+	default:
+		return c.String()
+	}
+}
+
+// infraCensusBreakdown renders the census per class, in the classifier's
+// declared order, each with its per-type counts:
+// "sessions 2 [session 2]; mail 1 [message 1]".
+func infraCensusBreakdown(rows []infraCensusRow) string {
+	byClass := map[coordclass.Class]map[string]int{}
+	for _, r := range rows {
+		if byClass[r.Class] == nil {
+			byClass[r.Class] = map[string]int{}
+		}
+		t := r.Type
+		if t == "" {
+			t = "untyped"
+		}
+		byClass[r.Class][t]++
+	}
+	parts := []string{}
+	for _, c := range coordclass.Classes() {
+		types, ok := byClass[c]
+		if !ok {
+			continue
+		}
+		names := make([]string, 0, len(types))
+		total := 0
+		for t, n := range types {
+			names = append(names, t)
+			total += n
+		}
+		sort.Strings(names)
+		typed := make([]string, 0, len(names))
+		for _, t := range names {
+			typed = append(typed, fmt.Sprintf("%s %d", t, types[t]))
+		}
+		parts = append(parts, fmt.Sprintf("%s %d [%s]", infraCensusClassNoun(c), total, strings.Join(typed, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// infraCensusRunbookSection is the runbook section the census refusal points to.
+const infraCensusRunbookSection = `docs/runbooks/split-storage-classes.md, "Starting a split city on a store that already has beads"`
+
+// infraUnconvergedCensusAdvice is the unconverged refusal when the boot
+// gate's census found infrastructure-class rows in the work store. It leads
+// with what tripped the gate — the rows, counted by class and type, with
+// sample ids — because "no marker" alone reads as a missing directory to an
+// operator whose city has never run. The binding probe, when it failed, stays
+// as a secondary line, still ahead of the remedy: on an unmounted volume these
+// rows are this city's own retained state and the copy would diverge.
+func infraUnconvergedCensusAdvice(report infraMigrationReport, logPrefix string) string {
+	rows := report.SourceInfra
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	msg := fmt.Sprintf("%s: the work store holds %d infrastructure bead(s) (%s; ids %s), and no convergence marker exists at %s. [storage.classes] assign %s to binding %q, and a city with no marker starts only over a work store that holds no infrastructure bead; over work beads alone it would have started.",
+		logPrefix, len(rows), infraCensusBreakdown(rows), infraStrandedIDList(ids), report.Target.MarkerPath(), infraMigrationClassList(), report.Target.Binding)
+	if report.BindingProbe != nil {
+		msg += fmt.Sprintf(" This boot also could not read that binding: %v. A binding root nothing has created yet is the normal state before a first start, but an absence read from a directory this boot could not look inside is not evidence: if %s is a volume that is not mounted, mount it and start again, because copying the retained work store onto a bare mountpoint leaves two divergent infrastructure stores.",
+			report.BindingProbe, report.Target.Root)
+	}
+	msg += fmt.Sprintf(" A city that has never run has no infrastructure state of its own, so for a new city these rows come from ANOTHER city, or an older single-store city, that used this store. If this city IS that older city adding [storage] (or its successor, and that city will never run again), run `%s`. It copies these rows into binding %q and then DELETES them from the work store, so run it only if no other city, on this machine or any other, uses this store: this command cannot see a city on another machine. Otherwise start this city on a store without them (an empty or work-only project); one store per city. Boot never migrates. See %s.",
+		storageMigrationCommand, report.Target.Binding, infraCensusRunbookSection)
+	return msg
 }
 
 // infraMigrationClassList names the classes this migration moves, in the order
@@ -1119,7 +1233,7 @@ func inspectInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 		return report
 	}
 	if len(rows) > 0 {
-		return infraMigrationReport{Outcome: infraMigrationUnconverged}
+		return infraMigrationReport{Outcome: infraMigrationUnconverged, SourceInfra: infraCensusOf(rows)}
 	}
 	if err := inspectInfraGenesis(cityPath, target); err != nil {
 		report := say(err)
@@ -1934,15 +2048,24 @@ func confirmInfraConvergence(cityPath string, target infraBindingTarget, logPref
 // then consulted only when the marker records an identity (storeRecorded):
 // a legacy marker takes the full check regardless of opts, which is also
 // what back-fills the identity below.
+//
+// A one-shot whose lease is not accepted does not go straight to its own
+// full check either: sharedContainmentReport first offers it the verdict the
+// last one-shot full check left, under the same acceptance discipline, and
+// otherwise lets one one-shot at a time run the full check
+// (storage_containment_shared_verdict.go). Every hold above has run by then,
+// exactly as for the lease.
 func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, opts storageBootGateOpts) infraMigrationReport {
 	storeRecorded, current, hold := markerWorkStoreIdentityHold(cityPath, target, logPrefix, stderr)
 	if hold != nil {
 		return *hold
 	}
 	if opts.lease && storeRecorded {
-		if leased, ok := leasedContainmentReport(cityPath, target); ok {
+		leased, answer, ok := leasedContainmentReport(cityPath, target)
+		if ok {
 			return leased
 		}
+		return sharedContainmentReport(cityPath, target, logPrefix, stderr, answer)
 	}
 	report := confirmInfraContainment(cityPath, target, logPrefix, stderr)
 	if report.Outcome == infraMigrationConverged && !storeRecorded && !current.empty() {
@@ -1956,14 +2079,15 @@ func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 		} else {
 			// report.basis was captured before this rewrite (confirmInfraContainment
 			// captures first thing, ahead of this caller's own backfill), so its
-			// Marker stamp already names a file this process itself just changed
-			// underneath it — publishing that basis would hand a caller a basis
-			// no later read of the same marker will ever match again, on this of
-			// all boots. Rather than re-stamp around a write already committed,
-			// drop the basis: newContainmentLease then skips publishing this once,
-			// and the very next check captures a basis after the backfill it will
-			// not race again.
-			report.basis = containmentBasis{}
+			// Marker stamp names the marker as it was before the identity line.
+			// The basis is re-captured instead, and kept only when the back-fill
+			// is provably the one thing that changed since the check's own
+			// capture (rebasedContainmentBasis); otherwise it is dropped, and
+			// newContainmentLease skips publishing this once. Keeping it is what
+			// lets this very boot seed a lease (publishBootContainmentLease):
+			// one-shots consult a lease only once the marker records an identity,
+			// which from now on it does.
+			report.basis = rebasedContainmentBasis(cityPath, target, report.basis)
 		}
 	}
 	return report
@@ -2492,8 +2616,13 @@ func infraRowIDs(rows map[string]beads.Bead) map[string]bool {
 // readInfraSnapshotRows is readInfraSnapshotAt, also returning every row the
 // work store holds, infrastructure or not, by id, from the same list: the
 // cross-boundary plan judges the work rows an edge joins by their status.
+//
+// The list is a full scan, and asked for as one (beads.ListFullScan): on a
+// remote work store it runs to beads.RemoteLedgerScanDeadline rather than the
+// read budget, so a census of a slow store finishes instead of failing at
+// 90s with nothing wrong (the read budget still bounds its retries).
 func readInfraSnapshotRows(source infraRowLister, gen coordclass.Generation) ([]beads.Bead, map[string]beads.Bead, error) {
-	rows, err := source.List(beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth, AllowScan: true})
+	rows, err := beads.ListFullScan(source, beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth, AllowScan: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing work store: %w", err)
 	}
@@ -2790,7 +2919,10 @@ func infraUnheldExternalBlockers(cityPath string, cfg *config.City, plan infraCo
 
 // infraCityElsewhereCandidates names the blockers the city plan looks for
 // outside the source and the binding: targets of an open moved row's
-// blocking or membership edge that the source does not hold.
+// blocking or membership edge that the source does not hold. A blocking
+// edge's ':'-holding target that bd files as external to its row
+// (beads.BlockingTargetIsExternalLiteral) is not looked for, as in the rig
+// import's elsewhereCandidates.
 func infraCityElsewhereCandidates(plan infraCopyPlan, all map[string]beads.Bead) []string {
 	want := map[string]bool{}
 	for _, b := range plan.rows {
@@ -2798,7 +2930,11 @@ func infraCityElsewhereCandidates(plan infraCopyPlan, all map[string]beads.Bead)
 			continue
 		}
 		for _, d := range plan.down[b.ID] {
-			if !beads.IsReadyBlockingDependencyType(d.Type) && !rigMembershipEdge(d.Type) {
+			blocking := beads.IsReadyBlockingDependencyType(d.Type)
+			if !blocking && !rigMembershipEdge(d.Type) {
+				continue
+			}
+			if blocking && beads.BlockingTargetIsExternalLiteral(b.ID, d.DependsOnID) {
 				continue
 			}
 			if _, ok := all[d.DependsOnID]; ok || strings.HasPrefix(d.DependsOnID, "external:") {

@@ -79,6 +79,11 @@ warnings:
 - stderr prints one line per warning as
   `gc reload: warning: ...`
 
+With `--json`, controller warnings are not printed to stderr; they travel
+in the result document's optional `warnings` string array instead
+(verbatim, in encounter order, omitted when there are none). Stage-1 MCP
+skip notices may still follow on stderr after the document.
+
 Rationale for exit codes:
 
 - `gc reload` keeps the existing `gc` CLI convention of `0` for success
@@ -400,16 +405,17 @@ stderr.
 
 ## Out-of-Scope Machine Interface
 
-This feature does not add `gc reload --json` or a public HTTP reload
-mutation.
+`gc reload --json` now exists: its result document is described by
+`schemas/reload/result.schema.json` and carries the controller's
+non-fatal warnings in its optional `warnings` array. A public HTTP
+reload mutation remains out of scope.
 
-Reasons:
+Reasons the HTTP mutation stays out of scope:
 
 - mutation commands in this CLI generally stay human-oriented
 - the structured controller reply already provides the typed contract
   needed for the implementation and tests
-- adding a CLI JSON contract or remote API surface would expand scope
-  beyond issue `#787`
+- adding a remote API surface would expand scope beyond issue `#787`
 
 ## Documentation
 

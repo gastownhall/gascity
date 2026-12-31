@@ -37,9 +37,13 @@ const initSplitBindingName = "infra"
 // the city single-store with an upgrade hint (splitBDFloorHold).
 const initSplitBDMinVersion = "1.3.2"
 
-// initSplitBDRemedy is how an operator whose bd keeps a split request
-// single-store gets the split.
-const initSplitBDRemedy = "To split it, upgrade bd to v" + initSplitBDMinVersion + " or later (https://github.com/gastownhall/beads/releases), then run gc storage migrate (docs/runbooks/split-storage-classes.md)."
+// initSplitBDRemedy is how an operator whose bd, reporting version, keeps a
+// split request single-store gets the split: what to install
+// (bdInstallRemedy, the same remedy gc bd's refusal gives), then gc storage
+// migrate.
+func initSplitBDRemedy(version string) string {
+	return "To split it, " + bdInstallRemedy(version) + " (https://github.com/gastownhall/beads/releases), then run gc storage migrate (docs/runbooks/split-storage-classes.md)."
+}
 
 // parseInitStorageChoice parses --storage. Empty is initStorageUnset.
 func parseInitStorageChoice(raw string) (initStorageChoice, error) {
@@ -290,8 +294,9 @@ func initStorageLayout(cityPath string) (string, error) {
 //
 // A split city's gc bd runs only a bd whose command tree matches a pinned
 // inventory (bd_inventory_trust.go), so the bd is judged the same way: by its
-// tree, never by its version string alone, because every Enterprise build
-// reports 1.3.0 and an OSS build from main reports 1.3.2 with another tree. On
+// tree, never by its version string alone, because the pinned Enterprise
+// build reports 1.3.0 like OSS 1.3.0 and an OSS build from main reports 1.3.2
+// with another tree. On
 // top of that the floor holds OSS releases before 1.3.2 single-store (bd 1.3.1
 // has 1.3.2's tree): a binary reporting an older version is admitted only as
 // the pinned build its tree matched (the Enterprise 1.3.0 build). With no bd
@@ -302,20 +307,47 @@ func splitBDFloorHold() initSplitHold {
 		return initSplitHold{}
 	}
 	inv, err := initJudgeSplitBD(bdPath)
-	if err != nil {
-		return initSplitHold{reason: fmt.Sprintf("gc could not check the command tree of bd at %s (%v), and a split city's gc bd runs only a bd whose tree gc pins", bdPath, err), remedy: initSplitBDRemedy}
-	}
 	version := ""
-	if line, err := initRunVersion(bdPath); err == nil {
+	if line, verr := initRunVersion(bdPath); verr == nil {
 		version = parseDepVersionLine(line)
 	}
-	if inv == nil {
-		return initSplitHold{reason: fmt.Sprintf("the command tree of bd%s at %s matches no pinned gc bd inventory (%s), so a split city's gc bd would refuse it", versionLabel(version), bdPath, pinnedBdInventoryNames()), remedy: initSplitBDRemedy}
+	if err != nil {
+		return initSplitHold{reason: fmt.Sprintf("gc could not check the command tree of bd%s at %s (%v), and a split city's gc bd runs only a bd whose tree gc pins", versionLabel(version), bdPath, err), remedy: initSplitBDRemedy(version)}
 	}
-	if version != "" && compareVersions(version, initSplitBDMinVersion) < 0 && compareVersions(version, inv.Version) != 0 {
-		return initSplitHold{reason: fmt.Sprintf("bd v%s at %s is older than v%s, the oldest bd release a split city admits", version, bdPath, initSplitBDMinVersion), remedy: initSplitBDRemedy}
+	if inv == nil {
+		return initSplitHold{reason: fmt.Sprintf("the command tree of bd%s at %s matches no pinned gc bd inventory (gc supports %s), so a split city's gc bd would refuse it", versionLabel(version), bdPath, bdPinnedVersionList()), remedy: initSplitBDRemedy(version)}
+	}
+	// A bd that reports no version gc can find (parseDepVersionLine takes
+	// the first token that starts with a digit and has a dot, so "v1.3.2"
+	// or a bare "dev" reads as none) is judged by its tree alone, as
+	// before; a version gc finds but cannot order is held, because guessing
+	// could admit a bd below the floor.
+	if version == "" {
+		return initSplitHold{}
+	}
+	if below, err := splitBDBelowFloor(version, inv); err != nil {
+		return initSplitHold{reason: fmt.Sprintf("bd at %s reports version %q, which gc cannot order against v%s, the oldest bd release a split city admits", bdPath, version, initSplitBDMinVersion), remedy: initSplitBDRemedy(version)}
+	} else if below {
+		return initSplitHold{reason: fmt.Sprintf("bd v%s at %s is older than v%s, the oldest bd release a split city admits", version, bdPath, initSplitBDMinVersion), remedy: initSplitBDRemedy(version)}
 	}
 	return initSplitHold{}
+}
+
+// splitBDBelowFloor reports whether a bd reporting version, whose tree
+// matched inv, falls under the split floor: it orders below
+// initSplitBDMinVersion by semver precedence (bdflags.CompareBdVersions, so
+// 1.3.2-rc.1 is below 1.3.2) and is not inv's own pinned version. It returns
+// the comparison's error for a version gc cannot order, which the caller holds
+// rather than guess it above the floor.
+func splitBDBelowFloor(version string, inv *bdflags.Inventory) (bool, error) {
+	if same, err := bdflags.CompareBdVersions(version, inv.PinnedVersion()); err == nil && same == 0 {
+		return false, nil
+	}
+	below, err := bdflags.CompareBdVersions(version, initSplitBDMinVersion)
+	if err != nil {
+		return false, err
+	}
+	return below < 0, nil
 }
 
 // versionLabel renders a parsed bd version for a notice, or nothing when bd
@@ -325,17 +357,6 @@ func versionLabel(version string) string {
 		return ""
 	}
 	return " v" + version
-}
-
-// pinnedBdInventoryNames lists the pinned inventories, the bd builds a split
-// city's gc bd runs.
-func pinnedBdInventoryNames() string {
-	invs := bdflags.Inventories()
-	names := make([]string, 0, len(invs))
-	for _, inv := range invs {
-		names = append(names, inv.Name)
-	}
-	return strings.Join(names, ", ")
 }
 
 // initSplitBDPath is the bd a new city's gc bd will run: an ambient BD_BIN
@@ -367,11 +388,12 @@ func initWorkStoreProvider(cfg *config.City) string {
 	return "bd"
 }
 
-// initJudgeSplitBD returns the pinned inventory whose command tree the bd at
-// bdPath matches, or nil when none does: gc bd's own verdict on a split city
-// (resolveBdInventory). The new city has no .gc yet, and a refused init leaves
-// nothing behind, so the walk runs and caches in a scratch directory that is
-// removed afterwards. Tests replace it.
+// initJudgeSplitBD returns the pinned inventory gc bd would admit the bd at
+// bdPath as (an exact match, or a later build of a pinned series that the
+// pinned-subset rule admits), or nil when it would refuse it: gc bd's own
+// verdict on a split city (resolveBdInventory). The new city has no .gc yet,
+// and a refused init leaves nothing behind, so the walk runs and caches in a
+// scratch directory that is removed afterwards. Tests replace it.
 var initJudgeSplitBD = func(bdPath string) (*bdflags.Inventory, error) {
 	scratch, err := os.MkdirTemp("", "gc-init-bd-")
 	if err != nil {
@@ -382,8 +404,9 @@ var initJudgeSplitBD = func(bdPath string) (*bdflags.Inventory, error) {
 	if err != nil {
 		return nil, err
 	}
-	if verdict.Inventory == "" {
+	adm, ok := bdAdmissionFromVerdict(verdict)
+	if !ok {
 		return nil, nil
 	}
-	return bdflags.InventoryByName(verdict.Inventory), nil
+	return adm.inv, nil
 }

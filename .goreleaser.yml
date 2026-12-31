@@ -5,6 +5,8 @@ builds:
     binary: gc
     env:
       - CGO_ENABLED=0
+      # Green Tea GC off for release builds (#9156).
+      - GOEXPERIMENT=nogreenteagc
     # compiledReleaseTag is the only linker-injected product-metrics identity
     # input; it labels reporting (release vs canary via release_version shape) and
     # can never redirect telemetry or bypass consent. Snapshot (edge/RC) builds
@@ -31,6 +33,8 @@ builds:
     binary: gc-osc7501
     env:
       - CGO_ENABLED=0
+      # Green Tea GC off for release builds (#9156).
+      - GOEXPERIMENT=nogreenteagc
     ldflags:
       - -s -w -X main.version={{ .Tag }}
     goos:
@@ -47,6 +51,8 @@ builds:
     binary: gc-write-mint
     env:
       - CGO_ENABLED=0
+      # Green Tea GC off for release builds (#9156).
+      - GOEXPERIMENT=nogreenteagc
     ldflags:
       - -s -w
     goos:

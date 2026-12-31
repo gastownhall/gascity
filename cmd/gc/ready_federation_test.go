@@ -279,6 +279,13 @@ func TestReadyRigLegStoresOpenOnlyTheServingFrame(t *testing.T) {
 // controller's demand census reads (servingRigStores). A rig only one of them
 // reads is work counted-but-unclaimable or claimable-but-uncounted — the
 // D1-D9 divergence class, through suspension instead of residency.
+//
+// One exception, and only one: a rig whose directory provably holds no store
+// (rigScopeProvablyStoreless) is in the census frame and not in the ready
+// frame. It holds no row either side could count or claim, so the two still
+// agree on every row. This fixture's rigs all have stores (a file provider is
+// never store-less), so here the frames are equal. The store-less case is
+// pinned by TestReadyServingFrameLeavesOutOnlyAStorelessRig.
 func TestReadyServingFrameIsTheCensusFrame(t *testing.T) {
 	cityDir, _ := newReadySuspensionCity(t, readySuspensionRigs)
 	cfg, err := loadCityConfig(cityDir, io.Discard)

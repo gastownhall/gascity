@@ -7,6 +7,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/spf13/cobra"
 )
 
 // invocationConfigMemo shares one composed city config load across the
@@ -26,7 +27,8 @@ import (
 // the scope's callers, and its wide call graph is not bound by the
 // no-write-through rule below.
 //
-// The memo is OFF unless a command opens a scope with beginInvocationConfigMemo,
+// The memo is OFF unless a command opens a scope with beginInvocationConfigMemo
+// (run() opens one for the verbs in invocationConfigMemoCommands),
 // so a long-running process (the supervisor, the API server) never sees it and
 // keeps reloading what it reloads today. Inside a scope it answers a composed
 // load only for the one load shape every one of those helpers uses — the OS
@@ -165,6 +167,29 @@ func (m *invocationConfigMemo) cityTOMLBeadsPeek(tomlPath string) cityTOMLBeadsP
 		m.beadsPeeks[key] = peek
 	}
 	return peek
+}
+
+// invocationConfigMemoCommands are the command paths run() opens the memo for
+// before the command starts, so that the rig-name lookup, the mail provider,
+// the store opens and the session context share one composition. A verb joins
+// only if it is one-shot, has no serve, poll or follow loop, and writes no
+// config it later reads; the no-write-through rule above then binds every
+// composed load it reaches.
+var invocationConfigMemoCommands = map[string]bool{
+	"gc mail count":   true,
+	"gc mail inbox":   true,
+	"gc mail read":    true,
+	"gc session list": true,
+}
+
+// beginInvocationConfigMemoFor opens a memo scope when cmd is one of
+// invocationConfigMemoCommands and returns the function that closes it. For any
+// other command it opens nothing and the returned function does nothing.
+func beginInvocationConfigMemoFor(cmd *cobra.Command) func() {
+	if cmd == nil || !invocationConfigMemoCommands[cmd.CommandPath()] {
+		return func() {}
+	}
+	return beginInvocationConfigMemo()
 }
 
 // loadComposedCityConfig is config.LoadWithIncludesOptions for the cmd/gc

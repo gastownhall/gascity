@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -385,6 +386,213 @@ func TestReleaseCrossStoreGatesKeepsAGateAnUnreadableStoreMayDecide(t *testing.T
 	}
 	if len(report.Unreadable) != 1 || !errors.Is(report.Unreadable[0], unreadable) {
 		t.Fatalf("unreadable = %v, want the resolver's %v", report.Unreadable, unreadable)
+	}
+}
+
+// TestReleaseCrossStoreGatesReadsADrainControlWhoseIDHoldsAColon: a drain
+// control is a bead like any other, and bd accepts an id holding a ':'
+// (`bd create --id gc-ctl:1`). The pass reads it as it reads any control: a
+// live one keeps its gate, which its open blocker holds, and only once it
+// closes is the gate retired. A control the read skipped would read as gone,
+// and its live drain's gate would be retired while its blocker is open.
+func TestReleaseCrossStoreGatesReadsADrainControlWhoseIDHoldsAColon(t *testing.T) {
+	graph := beads.NewMemStoreFrom(1000, nil, nil)
+	graph.HonorExplicitIDs = true
+	control, err := graph.Create(beads.Bead{ID: "gc-ctl:1", Title: "drain", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "gcg-root"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := beads.NewMemStore()
+	work.HonorExplicitIDs = true
+	if _, err := work.Create(beads.Bead{ID: "gc-7", Title: "open blocker", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	gateID, err := ensureCrossStoreGate(beadstest.Graph(graph), control, "gc-7", true)
+	if err != nil || gateID == "" {
+		t.Fatalf("ensureCrossStoreGate = %q, %v", gateID, err)
+	}
+	report, err := ReleaseCrossStoreGates(beadstest.Graph(graph), storesResolver(work))
+	if err != nil || len(report.Retired)+len(report.Released) != 0 {
+		t.Fatalf("release = %+v, %v; want gate %s kept: drain control %s is live and blocker gc-7 is open", report, err, gateID, control.ID)
+	}
+	if got := mustGetBead(t, graph, gateID); got.Status == "closed" {
+		t.Fatalf("gate %s = %+v; want it open", gateID, got)
+	}
+	if err := graph.Close(control.ID); err != nil {
+		t.Fatal(err)
+	}
+	report, err = ReleaseCrossStoreGates(beadstest.Graph(graph), storesResolver(work))
+	if err != nil || !slices.Equal(report.Retired, []string{gateID}) {
+		t.Fatalf("release after %s closed = %+v, %v; want gate %s retired", control.ID, report, err, gateID)
+	}
+}
+
+// setDrainManifestMembers records a drain manifest naming members on control.
+func setDrainManifestMembers(t *testing.T, graph beads.Store, control beads.Bead, members ...string) {
+	t.Helper()
+	manifest := drainManifest{Version: 1}
+	for i, member := range members {
+		manifest.Rows = append(manifest.Rows, drainManifestRow{Index: i, MemberID: member, ItemRootID: "root-" + member})
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.SetMetadata(control.ID, drainManifestMetadataKey, string(data)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReleaseCrossStoreGatesNeverReadsAnExternalLiteralBlocker: a drain gates
+// a member's blocks edge to a typed literal ("discovered-from:<id>") as a
+// blocker no store holds. bd files the literal as external to the member and
+// to the drain, so no store is asked for it: its gate stays open, marked
+// unresolved, as for any blocker no store holds, and the pass, and the doctor
+// judging the gates the way the pass does, read only the real blockers. A
+// store that refuses such an id would otherwise fail its read of every
+// blocker, every pass.
+func TestReleaseCrossStoreGatesNeverReadsAnExternalLiteralBlocker(t *testing.T) {
+	graph := beads.NewMemStoreFrom(1000, nil, nil)
+	control := newGateControl(t, graph)
+	setDrainManifestMembers(t, graph, control, "gc-5")
+	control = mustGetBead(t, graph, control.ID)
+	literalGate, err := ensureCrossStoreGate(beadstest.Graph(graph), control, "discovered-from:gc-77", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldGate, err := ensureCrossStoreGate(beadstest.Graph(graph), control, "gc-7", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	resolve := func(ids []string) (CrossStoreBlockerResolution, error) {
+		calls = append(calls, slices.Clone(ids))
+		return CrossStoreBlockerResolution{Copies: map[string][]beads.Bead{"gc-7": {{ID: "gc-7", Status: "open"}}}}, nil
+	}
+	report, err := ReleaseCrossStoreGates(beadstest.Graph(graph), resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || !slices.Equal(calls[0], []string{"gc-7"}) {
+		t.Fatalf("resolver calls = %v, want one naming only gc-7", calls)
+	}
+	if len(report.NewlyUnresolved) != 1 || report.NewlyUnresolved[0].ID != literalGate || len(report.Released)+len(report.Retired) != 0 {
+		t.Fatalf("report = %+v; want only %s newly unresolved and nothing released or retired", report, literalGate)
+	}
+	if got := mustGetBead(t, graph, literalGate); got.Status == "closed" || got.Metadata[beadmeta.CrossStoreGateStateMetadataKey] != CrossStoreGateStateUnresolved {
+		t.Fatalf("gate %s = %+v; want it open and marked unresolved", literalGate, got)
+	}
+	if got := mustGetBead(t, graph, heldGate); got.Status == "closed" || got.Metadata[beadmeta.CrossStoreGateStateMetadataKey] != "" {
+		t.Fatalf("gate %s = %+v; want it open and unmarked: gc-7 is open", heldGate, got)
+	}
+
+	calls = nil
+	open := []beads.Bead{mustGetBead(t, graph, literalGate), mustGetBead(t, graph, heldGate)}
+	held, _, err := CrossStoreGatesHeldUndecided(beadstest.Graph(graph), open, func(ids []string) (CrossStoreBlockerResolution, error) {
+		calls = append(calls, slices.Clone(ids))
+		undecided := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			undecided[id] = true
+		}
+		return CrossStoreBlockerResolution{Undecided: undecided, Unreadable: []error{errors.New("rig rg: store unavailable")}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || !slices.Equal(calls[0], []string{"gc-7"}) {
+		t.Fatalf("doctor resolver calls = %v, want one naming only gc-7", calls)
+	}
+	if len(held) != 1 || held[0].ID != heldGate {
+		t.Fatalf("held undecided = %+v; want only %s", held, heldGate)
+	}
+}
+
+// TestReleaseCrossStoreGatesReadsAColonBlockerAMemberSharesAPrefixWith: a gate
+// does not record which member's edge it stands for, so a ':'-holding blocker
+// is read unless bd files it as external to the drain control and to every
+// member of the drain. ops-a:b shares member ops-5's bd prefix, an
+// issues-table edge in bd, a bead id, though the drain control (gcg-) does
+// not: it is read, and its close releases the gate.
+func TestReleaseCrossStoreGatesReadsAColonBlockerAMemberSharesAPrefixWith(t *testing.T) {
+	graph := beads.NewMemStoreFrom(1000, nil, nil)
+	graph.IDPrefix = "gcg"
+	control := newGateControl(t, graph)
+	if beads.BdIDPrefix(control.ID) == "ops-" {
+		t.Fatalf("fixture: control %s shares the blocker's prefix", control.ID)
+	}
+	setDrainManifestMembers(t, graph, control, "gcg-9", "ops-5")
+	control = mustGetBead(t, graph, control.ID)
+	gateID, err := ensureCrossStoreGate(beadstest.Graph(graph), control, "ops-a:b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rig := beads.NewMemStore()
+	rig.HonorExplicitIDs = true
+	if _, err := rig.Create(beads.Bead{ID: "ops-a:b", Title: "blocker", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := ReleaseCrossStoreGates(beadstest.Graph(graph), storesResolver(rig)); err != nil || len(report.Released)+len(report.Unresolved) != 0 {
+		t.Fatalf("release = %+v, %v; want gate %s held by its open blocker", report, err, gateID)
+	}
+	if err := rig.Close("ops-a:b"); err != nil {
+		t.Fatal(err)
+	}
+	report, err := ReleaseCrossStoreGates(beadstest.Graph(graph), storesResolver(rig))
+	if err != nil || !slices.Equal(report.Released, []string{gateID}) {
+		t.Fatalf("release after ops-a:b closed = %+v, %v; want gate %s released", report, err, gateID)
+	}
+}
+
+// TestReleaseCrossStoreGatesReadsABlockerAnyGateNeedsRead: two drains gate on
+// the same ':'-holding blocker gc-a:b. bd files it as external to every row
+// of the first drain, whose gate sorts first, but it shares a member's prefix
+// in the second, so the pass reads it, once, and judges both gates by what it
+// read: closed, it releases both. Leaving it out for the first gate must not
+// leave it out for the second.
+func TestReleaseCrossStoreGatesReadsABlockerAnyGateNeedsRead(t *testing.T) {
+	graph := beads.NewMemStoreFrom(1000, nil, nil)
+	graph.IDPrefix = "gcg"
+	external := newGateControl(t, graph)
+	setDrainManifestMembers(t, graph, external, "ops-5")
+	external = mustGetBead(t, graph, external.ID)
+	needing := newGateControl(t, graph)
+	setDrainManifestMembers(t, graph, needing, "gc-5")
+	needing = mustGetBead(t, graph, needing.ID)
+	first, err := ensureCrossStoreGate(beadstest.Graph(graph), external, "gc-a:b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ensureCrossStoreGate(beadstest.Graph(graph), needing, "gc-a:b", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first >= second {
+		t.Fatalf("fixture: gate %s must sort before gate %s", first, second)
+	}
+	work := beads.NewMemStore()
+	work.HonorExplicitIDs = true
+	if _, err := work.Create(beads.Bead{ID: "gc-a:b", Title: "blocker", Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.Close("gc-a:b"); err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	read := storesResolver(work)
+	report, err := ReleaseCrossStoreGates(beadstest.Graph(graph), func(ids []string) (CrossStoreBlockerResolution, error) {
+		calls = append(calls, slices.Clone(ids))
+		return read(ids)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || !slices.Equal(calls[0], []string{"gc-a:b"}) {
+		t.Fatalf("resolver calls = %v, want one naming gc-a:b", calls)
+	}
+	released := slices.Clone(report.Released)
+	slices.Sort(released)
+	if want := []string{first, second}; !slices.Equal(released, want) || len(report.Unresolved) != 0 {
+		t.Fatalf("report = %+v; want gates %v released by the closed blocker", report, want)
 	}
 }
 

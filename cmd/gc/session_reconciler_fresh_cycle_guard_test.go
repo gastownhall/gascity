@@ -194,6 +194,9 @@ func TestFreshCycleRepro_IncarnationStartedAfterRealCloseDefers(t *testing.T) {
 		"awake_started_at":          awake.Format(time.RFC3339Nano),
 	})
 	anchor := beads.Bead{ID: "wb-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, nil)
 
@@ -202,8 +205,9 @@ func TestFreshCycleRepro_IncarnationStartedAfterRealCloseDefers(t *testing.T) {
 
 // Row C again, but with the previous bead in the rig store — both defects at
 // once, which is the production shape for every ga-* bead. As in the city-store
-// variant, the new bead lives only in the assigned-work snapshot: stored in_progress
-// it would be a self-claim, which defers without row C.
+// variant, the new bead is stored open: stored in_progress it would be a
+// self-claim, and absent it would be a deleted anchor, and either one defers
+// without row C.
 func TestFreshCycleRepro_IncarnationStartedAfterRealCloseInRigStoreDefers(t *testing.T) {
 	env, session, sessionName := freshCycleReproEnv(t, nil)
 	rig := reproMemStore()
@@ -215,6 +219,9 @@ func TestFreshCycleRepro_IncarnationStartedAfterRealCloseInRigStoreDefers(t *tes
 		"awake_started_at":          awake.Format(time.RFC3339Nano),
 	})
 	anchor := beads.Bead{ID: "ga-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, rig, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
@@ -234,6 +241,9 @@ func TestFreshCycleRepro_IncarnationStartedBeforeRealCloseCycles(t *testing.T) {
 	})
 	reproCloseForReal(t, env.store, "wb-prev")
 	anchor := beads.Bead{ID: "wb-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, nil)
 
@@ -241,8 +251,8 @@ func TestFreshCycleRepro_IncarnationStartedBeforeRealCloseCycles(t *testing.T) {
 }
 
 // The cycle direction again, with the previous bead in the rig store. As in the
-// city-store variant, the new bead lives only in the assigned-work snapshot:
-// stored in_progress it would be a self-claim, which the guard never cycles.
+// city-store variant, the new bead is stored open: stored in_progress it would
+// be a self-claim, which the guard never cycles.
 func TestFreshCycleRepro_IncarnationStartedBeforeRealCloseInRigStoreCycles(t *testing.T) {
 	env, session, _ := freshCycleReproEnv(t, nil)
 	rig := reproMemStore()
@@ -253,6 +263,9 @@ func TestFreshCycleRepro_IncarnationStartedBeforeRealCloseInRigStoreCycles(t *te
 	})
 	reproCloseForReal(t, rig, "ga-prev")
 	anchor := beads.Bead{ID: "ga-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, rig, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
@@ -276,6 +289,9 @@ func TestFreshCycleRepro_SameSecondWakeBeforeCloseCycles(t *testing.T) {
 		"awake_started_at":          awake.Format(time.RFC3339Nano),
 	})
 	anchor := beads.Bead{ID: "wb-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, nil)
 

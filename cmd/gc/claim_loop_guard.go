@@ -14,8 +14,9 @@ package main
 // failure's cause:
 //
 //   - Input: bead.claim_failed, which `gc hook --claim` records for each routed
-//     candidate it skips because the claim write failed (template, seat, bead,
-//     error text), read off the city's event journal by the same feed as the
+//     candidate whose claim write failed and did not land (skipped, or stopped
+//     on when its outcome is unknown) (template, seat, bead, error text),
+//     read off the city's event journal by the same feed as the
 //     delta lanes. A seat is a session and its runtime epoch, so a session
 //     woken again for the same bead counts again.
 //   - Trip: claimLoopTripFailures distinct seats of one template failing to
