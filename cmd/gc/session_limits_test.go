@@ -78,12 +78,22 @@ func TestSessionLimitsNestedProviders(t *testing.T) {
 }
 
 func TestSessionLimitsNextStart(t *testing.T) {
-	sp := sessiontmux.NewProviderWithConfig(sessiontmux.Config{SetupTimeout: time.Minute, SocketName: filepath.Join(t.TempDir(), "socket")})
-	cr := &CityRuntime{sp: sp}
-	cr.publishRuntimeConfig(&config.City{Session: config.SessionConfig{SetupTimeout: "1ns"}}, sp, nil, "rev")
-	err := sp.Start(context.Background(), "test", runtime.Config{PreStart: []string{"exit 42"}})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("pre_start got %v, want new deadline", err)
+	cfg := sessiontmux.Config{SetupTimeout: time.Minute, SocketName: filepath.Join(t.TempDir(), "socket")}
+	for name, sp := range map[string]runtime.Provider{
+		"raw":         sessiontmux.NewProviderWithConfig(cfg),
+		"seam-backed": sessiontmux.NewSeamBackedWithConfig(cfg), // what the registry builds
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := runtime.Config{PreStart: []string{"exit 42"}}
+			if err := sp.Start(context.Background(), "test", start); err == nil || !strings.Contains(err.Error(), "exit status 42") {
+				t.Fatalf("pre_start before the reload got %v, want its own exit", err)
+			}
+			cr := &CityRuntime{sp: sp}
+			cr.publishRuntimeConfig(&config.City{Session: config.SessionConfig{SetupTimeout: "1ns"}}, sp, nil, "rev")
+			if err := sp.Start(context.Background(), "test", start); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pre_start got %v, want new deadline", err)
+			}
+		})
 	}
 }
 
