@@ -85,7 +85,9 @@ different:**
 
 - `human` — answers "who executes this" (a human merge/PR action needed),
   not "what is this bead waiting on." It is not a hold state. Keep
-  `human-hold` retired; that one named the hold.
+  `human-hold` retired; that one named the hold. The controller sets it too, on
+  a work bead whose permission option refused a launch: the reason is in
+  `gc.launch_refused`, and whoever corrects the option removes the label.
 - `mpr-human-hold` and other `mpr-*` labels — owned end-to-end by the
   `maintainer-pr-review` pack, with its own metadata namespace and its own
   clearing tool. Not a generic bd hold label.

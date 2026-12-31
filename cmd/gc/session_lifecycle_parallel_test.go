@@ -1144,10 +1144,20 @@ func TestPrepareStartCandidate_OwnedTaskWorkDirPrecedence(t *testing.T) {
 					}
 				}
 				f.prepareAndLaunch(t, candidate, want, snapshot)
-				if snapshot && f.store.liveInProgressAssigneeLists != 0 {
-					t.Fatalf("live in-progress assignee List calls = %d, want 0 when snapshot answers", f.store.liveInProgressAssigneeLists)
+				// The launch lists the claims of each identity live for the options they
+				// ask for, once the candidate has a provider. The named one gets it from
+				// the refresh of its template.
+				optionReads := make(map[string]bool)
+				if ownership == "named" {
+					for _, identity := range taskWorkDirAssignees(candidate, f.cfg) {
+						optionReads[identity] = true
+					}
+					delete(optionReads, "")
 				}
-				if !snapshot && f.store.liveInProgressAssigneeLists == 0 {
+				if snapshot && f.store.liveInProgressAssigneeLists != len(optionReads) {
+					t.Fatalf("live in-progress assignee List calls = %d, want %d when snapshot answers", f.store.liveInProgressAssigneeLists, len(optionReads))
+				}
+				if !snapshot && f.store.liveInProgressAssigneeLists <= len(optionReads) {
 					t.Fatal("no live assigned-work lookup occurred")
 				}
 			})
@@ -4221,7 +4231,7 @@ func TestRollbackPendingCreateUsesSingleTransactionForAllWrites(t *testing.T) {
 	}
 
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	batch := rollbackPendingCreate(info, sessionFrontDoor(store), now, ioDiscard{})
+	batch := rollbackPendingCreate(context.Background(), info, sessionFrontDoor(store), now, ioDiscard{})
 
 	if store.txCalls != 1 {
 		t.Fatalf("txCalls = %d, want 1", store.txCalls)
@@ -4294,7 +4304,7 @@ func TestRollbackPendingCreateIsNoopOnAlreadyClosedBead(t *testing.T) {
 	}
 
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	rollbackPendingCreate(info, sessionFrontDoor(store), now, ioDiscard{})
+	rollbackPendingCreate(context.Background(), info, sessionFrontDoor(store), now, ioDiscard{})
 
 	if store.txCalls != 0 {
 		t.Fatalf("txCalls = %d, want 0 (already-closed bead must be a no-op)", store.txCalls)
@@ -4334,7 +4344,7 @@ func TestRollbackPendingCreateClearingClaimUsesSingleTransactionForAllWrites(t *
 	}
 
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	batch := rollbackPendingCreateClearingClaim(info, sessionFrontDoor(store), now, ioDiscard{})
+	batch := rollbackPendingCreateClearingClaim(context.Background(), info, sessionFrontDoor(store), now, ioDiscard{})
 
 	if store.txCalls != 1 {
 		t.Fatalf("txCalls = %d, want 1", store.txCalls)
@@ -4422,7 +4432,7 @@ func TestRollbackPendingCreateClearingClaimIsNoopOnAlreadyClosedBead(t *testing.
 	}
 
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	batch := rollbackPendingCreateClearingClaim(info, sessionFrontDoor(store), now, ioDiscard{})
+	batch := rollbackPendingCreateClearingClaim(context.Background(), info, sessionFrontDoor(store), now, ioDiscard{})
 
 	if batch != nil {
 		t.Fatalf("returned batch = %v, want nil (already-closed bead must be a no-op)", batch)
@@ -4468,7 +4478,7 @@ func TestRollbackPendingCreateClearingClaimReturnsNilWhenTxFails(t *testing.T) {
 
 	var stderr bytes.Buffer
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	batch := rollbackPendingCreateClearingClaim(info, sessionFrontDoor(store), now, &stderr)
+	batch := rollbackPendingCreateClearingClaim(context.Background(), info, sessionFrontDoor(store), now, &stderr)
 
 	if batch != nil {
 		t.Fatalf("returned batch = %v, want nil when the Tx metadata batch fails", batch)
@@ -4513,7 +4523,7 @@ func TestRollbackPendingCreateClearingClaimKeepsSessionNameWhenCloseFails(t *tes
 
 	var stderr bytes.Buffer
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	batch := rollbackPendingCreateClearingClaim(info, sessionFrontDoor(store), now, &stderr)
+	batch := rollbackPendingCreateClearingClaim(context.Background(), info, sessionFrontDoor(store), now, &stderr)
 	if batch != nil {
 		t.Fatalf("returned batch = %v, want nil when the failed-create close fails", batch)
 	}
@@ -4582,7 +4592,7 @@ func TestRollbackPendingCreateClearingClaimRunsRetiredCleanupWhenPostCloseFails(
 
 	var stderr bytes.Buffer
 	info := sessionpkg.Info{ID: b.ID, SessionNameExplicit: b.Metadata["session_name_explicit"]}
-	batch := rollbackPendingCreateClearingClaim(info, sessionFrontDoor(store), now, &stderr)
+	batch := rollbackPendingCreateClearingClaim(context.Background(), info, sessionFrontDoor(store), now, &stderr)
 	if batch != nil {
 		t.Fatalf("returned batch = %v, want nil when the post-close write fails", batch)
 	}
@@ -5577,6 +5587,7 @@ func TestRefreshConfiguredNamedStartCandidateAddsCurrentSkillFingerprint(t *test
 		cfg,
 		runtime.NewFake(),
 		store,
+		nil,
 		&clock.Fake{Time: time.Date(2026, 4, 26, 12, 0, 0, 0, time.UTC)},
 		ioDiscard{},
 	)
@@ -8912,6 +8923,7 @@ func TestPrepareStartCandidate_PreservesRuntimeConfigAndProviderEnv(t *testing.T
 	expected.Env = mergeEnv(expected.Env, map[string]string{"GC_PROVIDER": "gemini"})
 	expected.Env = git.ApplySSHKeepaliveEnv(expected.Env)
 	expected = runtime.SyncWorkDirEnv(expected)
+	expected.FreshCommand = expected.Command
 
 	if !reflect.DeepEqual(prepared.cfg, expected) {
 		t.Fatalf("prepared cfg mismatch\n got: %#v\nwant: %#v", prepared.cfg, expected)

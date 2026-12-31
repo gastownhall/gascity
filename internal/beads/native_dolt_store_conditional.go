@@ -20,6 +20,7 @@ var (
 	_ MetadataCASWriter                = (*NativeDoltStore)(nil)
 	_ conditionalWriteCapabilityProber = (*NativeDoltStore)(nil)
 	_ conditionalLabelsGuard           = (*NativeDoltStore)(nil)
+	_ AssignmentGuardedUpdater         = (*NativeDoltStore)(nil)
 )
 
 // CloseWithMetadataIfMatch merges metadata into id and closes it in one
@@ -57,6 +58,9 @@ var (
 func (s *NativeDoltStore) CloseWithMetadataIfMatch(id string, expectedRevision int64, metadata map[string]string) (Bead, error) {
 	noteSessionKeysByID(s.Get, id, metadata)
 	if err := s.readOnlyGuard(); err != nil {
+		return Bead{}, err
+	}
+	if err := s.refuseWithheldFence(id); err != nil {
 		return Bead{}, err
 	}
 	storage, release, err := s.acquireStorage()
@@ -155,8 +159,8 @@ func (s *NativeDoltStore) CloseWithMetadataIfMatch(id string, expectedRevision i
 		return Bead{}, fmt.Errorf("closing bead %q atomically: transaction returned status %q", id, final.Status)
 	}
 	// The returned row carries the anchor's stored edges, read the way Get
-	// reads them: this store declares its rows complete, so a cache installs
-	// this row's edge set as the bead's whole topology.
+	// reads them, and vouches for them (Bead.DependenciesComplete), so a cache
+	// installs this row's edge set as the bead's whole topology.
 	edges, err := readAnchorEdges(ctx, storage, id)
 	if err != nil {
 		return Bead{}, err
@@ -178,6 +182,9 @@ func (s *NativeDoltStore) CloseWithMetadataIfMatch(id string, expectedRevision i
 // NOT conditional-write capable, and this probe must say so rather than claim
 // unconditional support.
 func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
+	if reason := s.revisionFencesWithheld; reason != "" {
+		return false, reason
+	}
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return false, err.Error()
@@ -192,6 +199,9 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 	if _, err := storage.BatchApplier(); err != nil {
 		return false, err.Error()
 	}
+	if s.capabilityDegraded(nativeCapBatchApply) {
+		return false, "the bead server does not serve " + nativeCapBatchApply
+	}
 	if _, err := storage.IssueReader(); err != nil {
 		return false, err.Error()
 	}
@@ -199,6 +209,72 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 		return false, err.Error()
 	}
 	return true, "native beads backend exposes the issueops lifecycle, deleter, batch-apply, reader and edge-reader roles"
+}
+
+// conditionalWriteVeto reports whether refusal is the backend refusing a
+// conditional write as such: it names a capability token, an operation the
+// server does not advertise. A refusal of a request field (the client's
+// inexpressible-member refusal names the role method, and no token) is a fact
+// about that request and keeps its own error.
+func conditionalWriteVeto(refusal *beadslib.ErrUnsupported) bool {
+	return refusal != nil && strings.TrimSpace(refusal.Capability) != ""
+}
+
+// markLibraryExtensionStore records that the factory opened this store
+// through the library-extension arm. The factory calls it before
+// handing the store out, so it needs no lock. It has three effects:
+//
+//   - The store offers no conditional (revision-fenced) writes.
+//     ResolveConditionalWriter reports it incapable: under auto its callers
+//     take their legacy, unfenced write path with a loud degrade, and under
+//     require they are refused. A served backend may keep no row revisions it
+//     can fence on, and a front end between the client and such a backend may
+//     report the backend's refusal of a fenced mutation as an unknown outcome
+//     rather than as a refusal. A fenced write would then come back "maybe
+//     committed", which is worse than not offering the fence. The client
+//     publishes no capability that says whether a backend honors revision
+//     fences, so this is decided by the open path, not per server.
+//   - AtomicTx reports false until a batch apply has succeeded on the store,
+//     because the backend may not serve batch apply at all.
+//   - Its rows do not vouch for their edges (listIncludesCompleteDependencies),
+//     because a served listing row may carry none. The scope-rooted opens
+//     withdraw that claim for every served scope already (servedRows); the
+//     mark withdraws it for a store the arm opened by any other means.
+//
+// The mark is a property of this open path only. Another path that opens a
+// native store over a served backend (a storage binding's own open) does not
+// set it, and keeps the store's default answers to the first two; its rows
+// are unvouched all the same, because that open sets servedRows.
+func (s *NativeDoltStore) markLibraryExtensionStore() {
+	s.revisionFencesWithheld = libraryExtensionConditionalWritesReason
+	s.libraryExtension = true
+}
+
+// noteRemoteLedger records the remote ledger a library-extension store reads,
+// keyed as libraryOpenRetryKey keys it, so its full scans share the process's
+// one-request cool-down for that ledger (native_list_remote_one_read.go). The
+// factory calls it before handing the store out, so it needs no lock.
+func (s *NativeDoltStore) noteRemoteLedger(key string) {
+	s.remoteLedgerKey = key
+}
+
+// libraryExtensionConditionalWritesReason is the capability veto a
+// library-extension (http, `bd connect`) store answers with. It is worded as
+// the bd-CLI lane's veto for the same scope (BdStore over an http scope), so
+// the two lanes read alike.
+const libraryExtensionConditionalWritesReason = "conditional writes are not offered on an http (bd connect) scope: a hosted server reports a refused revision check as an unknown outcome"
+
+// refuseWithheldFence refuses a conditional write on a store whose revision
+// fences are withheld (markLibraryExtensionStore), before anything is sent.
+// ResolveConditionalWriter already reports such a store incapable; this guard
+// also covers a caller that holds the store and calls a fenced verb directly,
+// and the metadata compare-and-set, which a front end may relay to a backend
+// that refuses it as an unknown outcome too.
+func (s *NativeDoltStore) refuseWithheldFence(id string) error {
+	if reason := s.revisionFencesWithheld; reason != "" {
+		return fmt.Errorf("bead %q: %w: %s", id, ErrConditionalWriteUnsupported, reason)
+	}
+	return nil
 }
 
 // conditionalLabelsGuarded reports that UpdateIfMatch applies labels in the
@@ -224,6 +300,9 @@ func (s *NativeDoltStore) conditionalLabelsGuarded() bool { return true }
 func (s *NativeDoltStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error {
 	noteSessionKeysByID(s.Get, id, opts.Metadata)
 	if err := s.readOnlyGuard(); err != nil {
+		return err
+	}
+	if err := s.refuseWithheldFence(id); err != nil {
 		return err
 	}
 	if err := validateConditionalUpdateOpts(opts, s.conditionalLabelsGuarded()); err != nil {
@@ -360,6 +439,9 @@ func (s *NativeDoltStore) CloseIfMatch(id string, expectedRevision int64) error 
 	if err := s.readOnlyGuard(); err != nil {
 		return err
 	}
+	if err := s.refuseWithheldFence(id); err != nil {
+		return err
+	}
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return err
@@ -425,6 +507,9 @@ func (s *NativeDoltStore) CloseIfMatch(id string, expectedRevision int64) error 
 // upstream itself.
 func (s *NativeDoltStore) DeleteIfMatch(id string, expectedRevision int64) error {
 	if err := s.readOnlyGuard(); err != nil {
+		return err
+	}
+	if err := s.refuseWithheldFence(id); err != nil {
 		return err
 	}
 	storage, release, err := s.acquireStorage()
@@ -557,6 +642,150 @@ func (s *NativeDoltStore) TransferIfCurrent(id, fromAssignee, toAssignee string)
 	return false, fmt.Errorf("native transfer-if-current %s: %w", id, err)
 }
 
+// UpdateIfAssignment applies opts only while id still has expectedStatus and
+// expectedAssignee, checked by the backend inside the same write. It is the
+// native answer to AssignmentGuardedUpdater, and it matches
+// BdStore.UpdateIfAssignment's contract:
+//
+//   - opts follows the UpdateIfMatch shape: labels, a parent change and
+//     UnsetMetadata are refused before anything is sent, because the guard
+//     does not cover them. An empty opts and an empty expectedStatus are
+//     refused too.
+//   - An empty expectedAssignee requires the bead to be unassigned. The role
+//     reads a non-nil empty ExpectedAssignee as that guard, not as "no check".
+//   - It reports true when the update landed, and false with nothing written
+//     when the status or assignee no longer match or the id resolves to no
+//     bead: another actor won, and the caller's next pass decides again.
+//   - A backend that cannot express the guard (a refusal typed
+//     *beadslib.ErrUnsupported) returns ErrConditionalWriteUnsupported, also
+//     with nothing written, so the caller refuses rather than writes blind.
+//
+// A guard miss is read back once before it is reported. If the row already
+// holds every field opts sets (a retried write whose first attempt committed,
+// or another actor that made the identical change), the update is reported as
+// landed; any difference, or a failed readback, keeps the miss.
+//
+// THIS IS NOT A REVISION FENCE, so it is offered on a library-extension store
+// too (markLibraryExtensionStore withholds only the revision fences). The
+// guard compares the row's status and assignee, which every read of the
+// served surface publishes, and it is the same guard `bd update --if-status
+// --if-assignee` sends the same server on the bd-CLI lane.
+//
+// The write takes the lifecycle role's plain update door, as
+// TransferIfCurrent does, because that door carries ExpectedStatus and
+// ExpectedAssignee on every backend, including one that does not serve batch
+// apply. It sends no force member, as BdStore sends no --force: a matched
+// ExpectedAssignee already authorizes an assignee transfer, and a status that
+// crosses into the done category answers to the backend's close policy. It
+// sends no Provenance either, because the http client refuses that member on
+// the plain door.
+func (s *NativeDoltStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts UpdateOpts) (bool, error) {
+	if err := s.readOnlyGuard(); err != nil {
+		return false, err
+	}
+	if err := validateConditionalUpdateOpts(opts, false); err != nil {
+		return false, fmt.Errorf("native update-if-assignment %s: %w", id, err)
+	}
+	expectedStatus = strings.TrimSpace(expectedStatus)
+	if expectedStatus == "" {
+		return false, fmt.Errorf("native update-if-assignment %s: an expected status is required", id)
+	}
+	expectedAssignee = strings.TrimSpace(expectedAssignee)
+	noteSessionKeysByID(s.Get, id, opts.Metadata)
+	patch, err := nativeIssuePatchFromUpdateOpts(opts)
+	if err != nil {
+		return false, fmt.Errorf("native update-if-assignment %s: %w", id, err)
+	}
+	storage, release, err := s.acquireStorage()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	ctx, cancel := nativeDoltOperationContext(context.TODO())
+	defer cancel()
+
+	guardStatus := issueops.Status(expectedStatus)
+	err = retryOnNativeDoltSerializationConflict("update_if_assignment", id, func() error {
+		ops, err := storage.IssueLifecycle()
+		if err != nil {
+			return err
+		}
+		_, err = ops.Update(ctx, issueops.UpdateRequest{
+			Actor:            s.actor,
+			IssueID:          id,
+			Patch:            patch,
+			ExpectedStatus:   &guardStatus,
+			ExpectedAssignee: &expectedAssignee,
+		})
+		return err
+	})
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, issueops.ErrStatusMismatch) || errors.Is(err, issueops.ErrAssigneeMismatch) {
+		// Either another actor moved the row, or a retried attempt already
+		// committed this very update. Only the readback can tell them apart,
+		// and any readback failure keeps the miss: nothing was written by
+		// this call either way.
+		if reader, readerErr := storage.IssueReader(); readerErr == nil {
+			if current, getErr := reader.Get(ctx, issueops.GetRequest{ID: id}); getErr == nil && current != nil {
+				if nativeRowHoldsUpdate(&current.Issue, opts) {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	}
+	if errors.Is(nativeStoreError(id, err), ErrNotFound) {
+		return false, nil
+	}
+	if _, unsupported := nativeCapabilityRefusal(err); unsupported {
+		return false, fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, err)
+	}
+	return false, fmt.Errorf("native update-if-assignment %s: %w", id, err)
+}
+
+// nativeRowHoldsUpdate reports whether row already carries every field opts
+// sets, exactly as UpdateIfAssignment would have written it. A metadata value
+// of "" is a clear, which an absent key satisfies too. opts never carries
+// labels, a parent or UnsetMetadata here (validateConditionalUpdateOpts).
+func nativeRowHoldsUpdate(row *beadslib.Issue, opts UpdateOpts) bool {
+	if row == nil {
+		return false
+	}
+	if opts.Title != nil && row.Title != *opts.Title {
+		return false
+	}
+	if opts.Status != nil && string(row.Status) != *opts.Status {
+		return false
+	}
+	if opts.Type != nil && string(row.IssueType) != *opts.Type {
+		return false
+	}
+	if opts.Priority != nil && row.Priority != *opts.Priority {
+		return false
+	}
+	if opts.Description != nil && row.Description != *opts.Description {
+		return false
+	}
+	if opts.Assignee != nil && strings.TrimSpace(row.Assignee) != strings.TrimSpace(*opts.Assignee) {
+		return false
+	}
+	if len(opts.Metadata) == 0 {
+		return true
+	}
+	stored, err := metadataMapFromNative(row.Metadata)
+	if err != nil {
+		return false
+	}
+	for key, want := range opts.Metadata {
+		if stored[key] != want {
+			return false
+		}
+	}
+	return true
+}
+
 // conditionalWriteError classifies a role refusal for the four conditional
 // methods above.
 //
@@ -580,6 +809,19 @@ func (s *NativeDoltStore) conditionalWriteError(
 	}
 	if errors.Is(err, issueops.ErrNotFound) {
 		return fmt.Errorf("bead %q: %w: %w", id, ErrNotFound, err)
+	}
+	// A refusal that wrote nothing because the backend does not serve this
+	// fenced write -- one naming a capability token, such as the batch door or
+	// the deleter not advertised -- is the capability veto, never a reason to
+	// retry unfenced. The latches only record which operation is missing, for
+	// the one-time warning. A refusal that names no token (a request field the
+	// client cannot express) is not that veto (callers read
+	// ErrConditionalWriteUnsupported as "this store has no compare-and-set")
+	// and keeps its own error.
+	if refusal, unsupported := nativeCapabilityRefusal(err); unsupported && conditionalWriteVeto(refusal) {
+		s.noteCapabilityAbsent(nativeCapBatchApply, "conditional assignee/status writes refused (ErrConditionalWriteUnsupported)", err)
+		s.noteCapabilityAbsent(nativeCapDeleteIssues, "deletes refused (ErrDeleteUnsupported)", err)
+		return fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, err)
 	}
 	if !errors.Is(err, issueops.ErrVersionMismatch) {
 		return nativeStoreError(id, err)
@@ -642,11 +884,36 @@ func (s *NativeDoltStore) conditionalWriteError(
 //     the string encoding of expected never equals. So a refusal over such a
 //     value is retried once with the stored bytes when, and only when, its
 //     rendering equals expected.
+//
+// A SERVED BACKEND WITHOUT THE ROLE (issues.casMetadata not advertised) is
+// refused by name: ErrConditionalWriteUnsupported, nothing written, latched
+// after the first refusal. It is NOT emulated with a read plus a
+// revision-fenced update, as BdStore does over bd: a backend that does not
+// serve metadata compare-and-set may not honor revision fences either, and a
+// front end may report its refusal of a fenced write as an unknown outcome,
+// so an emulation could send a write that comes back "maybe committed" where
+// the refusal here sends nothing.
 func (s *NativeDoltStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
 	noteSessionKeysByID(s.Get, id, map[string]string{key: next})
 	if err := s.readOnlyGuard(); err != nil {
 		return false, err
 	}
+	if err := s.refuseWithheldFence(id); err != nil {
+		return false, err
+	}
+	if s.capabilityDegraded(nativeCapCASMetadata) {
+		return false, fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, s.latchedRefusal(nativeCapCASMetadata))
+	}
+	swapped, err := s.compareAndSetMetadataKeyViaRole(id, key, expected, next)
+	if s.noteCapabilityAbsent(nativeCapCASMetadata, "metadata compare-and-set refused (ErrConditionalWriteUnsupported)", err) {
+		return false, fmt.Errorf("bead %q: %w: %w", id, ErrConditionalWriteUnsupported, err)
+	}
+	return swapped, err
+}
+
+// compareAndSetMetadataKeyViaRole is CompareAndSetMetadataKey over the
+// backend's issueops.MetadataCAS role.
+func (s *NativeDoltStore) compareAndSetMetadataKeyViaRole(id, key, expected, next string) (bool, error) {
 	storage, release, err := s.acquireStorage()
 	if err != nil {
 		return false, err

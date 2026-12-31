@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -788,7 +789,7 @@ func TestReaperOwnerProtectionOnRealBd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(calls), "close "+ids["mid"]+" ") {
+	if slices.Contains(loggedCloseIDs(string(calls)), ids["mid"]) {
 		t.Fatalf("reaper tried to close the mid wisp over its open (rejected) leaf:\n%s", calls)
 	}
 	if strings.Contains(string(calls), "ESCALATION") && strings.Contains(string(calls), ids["heldOverBlocked"]) {

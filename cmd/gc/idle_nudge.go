@@ -928,15 +928,31 @@ func isUnclaimedTrigger(cfg *config.City, w beads.Bead) bool {
 	return assignee == "" || isKnownPoolTemplate(assignee, cfg)
 }
 
-// claimNudgeFor is the claim instruction the legacy continuation backstop and
-// the legacy execution backstop's unstarted claim send: ladderClaimedNudge.
-// The presence of the template's configured nudge gates those two lanes: a
-// blank nudge, or a template that names no configured agent, gets "" (nothing
-// to send). The configured text itself is never sent: it is the agent's
-// startup text, which can be a work procedure rather than a claim instruction
-// (issue #9196).
+// claimNudgeFor is the claim instruction the legacy continuation backstop
+// sends: ladderClaimedNudge. The presence of the template's configured nudge
+// gates that lane: a blank nudge, or a template that names no configured
+// agent, gets "" (nothing to send). The configured text itself is never sent:
+// it is the agent's startup text, which can be a work procedure rather than a
+// claim instruction (issue #9196).
 func claimNudgeFor(cfg *config.City, session beads.Bead) string {
 	if nudge, known := configuredClaimNudgeFor(cfg, session); !known || nudge == "" {
+		return ""
+	}
+	return ladderClaimedNudge
+}
+
+// unstartedClaimNudgeFor is the text the legacy execution backstop sends a
+// seat whose claim has not started: the claim line, ladderClaimedNudge, which
+// the work ladder sends such a claim too, whatever the template configures.
+// A blank configured nudge gates nothing here: a quiet holder can answer a
+// nudge, so it is asked, up to the attempt cap, before it is drained (#6748).
+// The line carries no --drain-ack, so the hook's answer acks no drain for the
+// seat (mc-ilr3b). Two seats get no text: one whose template the config does
+// not name, and a lifecycle=one_shot agent's whose nudge is blank, which runs
+// its process rather than answering a prompt (ladderOneShot, #8176).
+func unstartedClaimNudgeFor(cfg *config.City, session beads.Bead) string {
+	nudge, known := configuredClaimNudgeFor(cfg, session)
+	if !known || (nudge == "" && ladderOneShot(cfg, session)) {
 		return ""
 	}
 	return ladderClaimedNudge

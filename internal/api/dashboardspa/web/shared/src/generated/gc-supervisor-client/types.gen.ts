@@ -1261,6 +1261,12 @@ export type ConversationTranscriptRecord = {
     Sequence: number;
     SourceSessionID: string;
     Text: string;
+    /**
+     * Original adapter-asserted attribution strings; trusted only as far as the submitting adapter.
+     */
+    attribution?: {
+        [key: string]: string;
+    };
 };
 
 export type ConvoyAddInputBody = {
@@ -1773,6 +1779,12 @@ export type ExternalAttachment = {
 export type ExternalInboundMessage = {
     actor: ExternalActor;
     attachments?: Array<ExternalAttachment> | null;
+    /**
+     * Adapter-defined attribution strings, asserted by the adapter; not independently verified.
+     */
+    attribution?: {
+        [key: string]: string;
+    };
     conversation: ConversationRef;
     dedup_key?: string;
     explicit_target?: string;
@@ -2015,6 +2027,17 @@ export type InboundResult = {
     TargetAgentName: string;
     TargetSessionID: string;
     TranscriptEntry?: ConversationTranscriptRecord;
+};
+
+export type LegNotice = {
+    /**
+     * The store, by the label a failure of it is reported with: city, rig <name> or graph.
+     */
+    leg: string;
+    /**
+     * Why the store's rows are absent: metadata_filter_unsupported is a store that refused a metadata-filtered read as unsupported, read as empty for this answer.
+     */
+    reason: 'metadata_filter_unsupported';
 };
 
 export type ListBodyAgentPatch = {
@@ -2295,7 +2318,7 @@ export type ListBodySessionBindingRecord = {
 
 export type ListBodySessionResponse = {
     /**
-     * Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread.
+     * Errors from the active-work lookup that fills each session's active_bead, each naming its rig: the read that failed (timed out, canceled, errored or returned a partial result), the store whose cache was still refreshing its dirty rows when the lookup's time budget ran out, or the store left unread because earlier reads had spent that budget, or the store left unread because its last live read failed and its backoff (2s, doubling per consecutive failure to 30s) has not ended. Every session is still listed; partial and partial_errors report gaps in the list itself. A session whose active bead needed a store read at or after the failure carries none, since that store went unread; a partial result still answers the sessions its decoded rows hold.
      */
     active_work_errors?: Array<string> | null;
     /**
@@ -6970,6 +6993,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeSessionCreated) | ({
     type: 'session.demand_claim_divergence';
 } & TypedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_dismissed';
+} & TypedEventStreamEnvelopeSessionDialogDismissed) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -8690,6 +8715,24 @@ export type TypedEventStreamEnvelopeSessionDemandClaimDivergence = {
 };
 
 /**
+ * TypedEventStreamEnvelope session.dialog_dismissed
+ */
+export type TypedEventStreamEnvelopeSessionDialogDismissed = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionLifecyclePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_dismissed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export type TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = {
@@ -9737,6 +9780,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeSessionCreated) | ({
     type: 'session.demand_claim_divergence';
 } & TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_dismissed';
+} & TypedTaggedEventStreamEnvelopeSessionDialogDismissed) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -11547,6 +11592,25 @@ export type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = {
 };
 
 /**
+ * TypedTaggedEventStreamEnvelope session.dialog_dismissed
+ */
+export type TypedTaggedEventStreamEnvelopeSessionDialogDismissed = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionLifecyclePayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_dismissed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedTaggedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export type TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = {
@@ -12807,6 +12871,10 @@ export type WorkReadyBody = {
      * The ready work, in the query's order, cut to its limit: exactly the rows gc ready prints.
      */
     items: Array<ReadyBead> | null;
+    /**
+     * Stores this answer read as empty instead of failing on, each with the reason: a store that refused a metadata-filtered read as unsupported. Absent when every store answered. gc ready warns on stderr for each.
+     */
+    notices?: Array<LegNotice> | null;
 };
 
 export type WorkerOperationEventPayload = {
@@ -16329,6 +16397,10 @@ export type GetV0CityByCityNameExtmsgTranscriptData = {
          * Conversation ID.
          */
         conversation_id?: string;
+        /**
+         * Exact provider message ID within the conversation. Returns at most one persisted entry, including its adapter-asserted attribution; the sequence cursor still applies.
+         */
+        provider_message_id?: string;
         /**
          * Parent conversation ID.
          */

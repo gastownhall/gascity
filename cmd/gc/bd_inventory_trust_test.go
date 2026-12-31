@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,7 +30,19 @@ func renderBdHelp(path string, v bdflags.HelpView) string {
 		name = fields[len(fields)-1]
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Some command.\n\nUsage:\n  bd %s [flags]\n", path)
+	b.WriteString("Some command.\n\nUsage:\n")
+	switch {
+	case len(v.Usage) > 0:
+		for _, block := range v.Usage {
+			for _, l := range block {
+				fmt.Fprintf(&b, "  %s\n", l)
+			}
+		}
+	case path == "":
+		b.WriteString("  bd [flags]\n  bd [command]\n")
+	default:
+		fmt.Fprintf(&b, "  bd %s [flags]\n", path)
+	}
 	if len(v.Aliases) > 0 {
 		fmt.Fprintf(&b, "\nAliases:\n  %s, %s\n", name, strings.Join(v.Aliases, ", "))
 	}
@@ -45,7 +58,9 @@ func renderBdHelp(path string, v bdflags.HelpView) string {
 	if v.GlobalFlags != "" {
 		fmt.Fprintf(&b, "\nGlobal Flags:\n%s\n", v.GlobalFlags)
 	}
-	b.WriteString("\nUse \"bd [command] --help\" for more information about a command.\n")
+	if len(v.Subcommands) > 0 {
+		fmt.Fprintf(&b, "\nUse \"%s [command] --help\" for more information about a command.\n", strings.TrimSpace("bd "+path))
+	}
 	return b.String()
 }
 
@@ -61,8 +76,20 @@ func writeFakeTreeBd(t *testing.T, binPath, helpDir, logPath string, tree bdflag
 		if path != "" {
 			key = strings.ReplaceAll(path, " ", "_")
 		}
-		if err := os.WriteFile(filepath.Join(helpDir, key+".txt"), []byte(renderBdHelp(path, v)), 0o644); err != nil {
+		help := []byte(renderBdHelp(path, v))
+		if err := os.WriteFile(filepath.Join(helpDir, key+".txt"), help, 0o644); err != nil {
 			t.Fatal(err)
+		}
+		// bd answers an alias with the canonical command's help: the
+		// identity probes run `bd <parent> <alias> --help`.
+		parent := ""
+		if i := strings.LastIndex(path, " "); i >= 0 {
+			parent = strings.ReplaceAll(path[:i], " ", "_") + "_"
+		}
+		for _, a := range v.Aliases {
+			if err := os.WriteFile(filepath.Join(helpDir, parent+a+".txt"), help, 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	script := fmt.Sprintf(`#!/bin/sh
@@ -168,17 +195,18 @@ func TestBdTrustMatchesTheCommandTreeNotTheVersion(t *testing.T) {
 
 	// The binary changes (OSS main's kind of drift): the cache key misses and
 	// the new tree is refused.
-	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help2"), logPath, withoutFlag(enterprise.HelpTree(), "update", "--claim"))
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "help2"), logPath, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "update", "--claim"))
 	bumpMtime(t, bin)
+	stubBdVerdictVersion(t, "1.3.2")
 	v, err = resolveScopeBdInventory(c.city, target)
 	if err != nil || v.Inventory != "" || v.Source != "walk" || len(v.Diffs) == 0 {
 		t.Fatalf("changed binary verdict = %+v, %v; want a refusal by walk", v, err)
 	}
-	if !slices.ContainsFunc(v.Diffs, func(d string) bool { return strings.Contains(d, `"update" flags differ`) }) {
+	if !slices.Contains(v.Diffs, `"update": --claim is missing`) {
 		t.Errorf("the refusal does not name the difference: %v", v.Diffs)
 	}
-	if _, err := bdInventoryForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), "matches none") {
-		t.Fatalf("bdInventoryForScope on a refused tree: %v", err)
+	if _, err := bdAdmissionForScope(c.city, cfg, target); err == nil || !strings.Contains(err.Error(), `reports 1.3.2 but its commands differ from the pinned 1.3.2 build: "update": --claim is missing`) || !errors.Is(err, errBdUninventoried) {
+		t.Fatalf("bdAdmissionForScope on a refused tree: %v", err)
 	}
 }
 
@@ -197,7 +225,7 @@ func TestBdTrustVouchAndShaCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	binID, _ := statBdBinary(bin)
-	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint()}); err != nil {
+	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: oss.Name, InventorySet: bdflags.InventorySetFingerprint(), Policy: bdTrustPolicy(oss)}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := resolveBdInventory(c.city, bin, bdTrustOpts{})
@@ -260,7 +288,7 @@ func TestBdTrustWalkIgnoresTheCallersEnvironment(t *testing.T) {
 	writeFakeTreeBd(t, bin, filepath.Join(dir, "help"), filepath.Join(dir, "log"), oss.HelpTree())
 	data, _ := os.ReadFile(bin)
 	// The colorized root: what CLICOLOR_FORCE does to bd's help.
-	script := strings.Replace(string(data), "key=\"\"\n", "if [ -n \"$CLICOLOR_FORCE$BD_NAME$BEADS_DIR\" ]; then printf '\\033[1mUsage\\033[0m\\n'; exit 0; fi\nkey=\"\"\n", 1)
+	script := strings.Replace(string(data), "key=\"\"\n", fmt.Sprintf("if [ -n \"$CLICOLOR_FORCE$BD_NAME\" ] || [ \"$BEADS_DIR\" = %q ]; then printf '\\033[1mUsage\\033[0m\\n'; exit 0; fi\nkey=\"\"\n", dir), 1)
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -386,13 +414,15 @@ func TestBdTrustCacheKey(t *testing.T) {
 }
 
 // TestBdTrustBuildInfo: the binary must be a Go build of bd's cmd/bd with
-// the matched inventory's cobra and pflag.
+// the matched inventory's cobra and pflag: the vetted modules themselves,
+// unreplaced by another module and with their vetted checksums.
 func TestBdTrustBuildInfo(t *testing.T) {
 	inv := bdflags.InventoryByName("bd-1.3.2")
+	vetted := bdflags.VettedParsers()
 	good := func() *debug.BuildInfo {
 		return &debug.BuildInfo{Path: "github.com/steveyegge/beads/cmd/bd", Deps: []*debug.Module{
-			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion},
-			{Path: "github.com/spf13/pflag", Version: inv.Provenance.PflagVersion},
+			{Path: "github.com/spf13/cobra", Version: inv.Provenance.CobraVersion, Sum: vetted[0].Sum},
+			{Path: "github.com/spf13/pflag", Version: inv.Provenance.PflagVersion, Sum: vetted[1].Sum},
 		}}
 	}
 	if err := checkBdBuildInfo(good(), inv); err != nil {
@@ -406,10 +436,26 @@ func TestBdTrustBuildInfo(t *testing.T) {
 	replaced.Deps[0].Replace = &debug.Module{Path: "example.com/cobra", Version: "v0.0.1"}
 	missing := good()
 	missing.Deps = missing.Deps[:1]
-	for name, bi := range map[string]*debug.BuildInfo{"a shim": shim, "pflag drift": pflag, "a replaced cobra": replaced, "no pflag": missing} {
+	fork := good()
+	fork.Deps[1].Replace = &debug.Module{Path: "example.com/forked/pflag", Version: fork.Deps[1].Version, Sum: fork.Deps[1].Sum}
+	vendored := good()
+	vendored.Deps[1].Sum = ""
+	modified := good()
+	modified.Deps[0].Sum = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	for name, bi := range map[string]*debug.BuildInfo{
+		"a shim": shim, "pflag drift": pflag, "a replaced cobra": replaced, "no pflag": missing,
+		"pflag replaced by another module at the same version": fork,
+		"a vendored pflag (no checksum)":                       vendored,
+		"a cobra with another checksum":                        modified,
+	} {
 		if err := checkBdBuildInfo(bi, inv); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+	self := good()
+	self.Deps[1].Replace = &debug.Module{Path: self.Deps[1].Path, Version: self.Deps[1].Version, Sum: self.Deps[1].Sum}
+	if err := checkBdBuildInfo(self, inv); err != nil {
+		t.Errorf("a replacement by the module itself: %v", err)
 	}
 	script := filepath.Join(t.TempDir(), "bd")
 	writeScriptBd(t, script, "exec /usr/local/bin/bd \"$@\"\n")
@@ -507,7 +553,8 @@ func TestBdVouchCommand(t *testing.T) {
 	logPath := filepath.Join(c.scratch, "walk.log")
 	target := bdCityScopeTarget(c.city, cfg)
 
-	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), logPath, withoutFlag(enterprise.HelpTree(), "close", "--reason"))
+	writeFakeTreeBd(t, bin, filepath.Join(c.scratch, "bad"), logPath, withoutFlag(bdflags.InventoryByName("bd-1.3.2").HelpTree(), "close", "--reason"))
+	stubBdVerdictVersion(t, "1.3.2")
 	check := newBdInventoryCheck(c.city, cfg)
 	if check.CanFix() {
 		t.Fatal("the check must not offer a fix: vouching is the explicit gc storage vouch-bd")
@@ -515,7 +562,7 @@ func TestBdVouchCommand(t *testing.T) {
 	if r := check.Run(&doctor.CheckContext{CityPath: c.city}); r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "matches no pinned") {
 		t.Fatalf("un-inventoried bd: %+v", r)
 	}
-	if _, err := vouchBdForScope(c.city, target); err == nil || !strings.Contains(err.Error(), "refusing to vouch") || !strings.Contains(err.Error(), `"close" flags differ`) {
+	if _, err := vouchBdForScope(c.city, target); err == nil || !strings.Contains(err.Error(), "refusing to vouch") || !strings.Contains(err.Error(), `"close": --reason is missing`) {
 		t.Fatalf("vouching a mismatched tree: %v", err)
 	}
 	if _, err := os.Stat(bdVouchPath(c.city)); !os.IsNotExist(err) {
@@ -586,7 +633,7 @@ func TestBdVouchInheritedManagedRigUsesWorkspacePin(t *testing.T) {
 	pinBdBuildInfoForTest(t)
 	// The fixture's fake inventory is for routing tests. This proof keeps the
 	// real resolver and structural inventory walk.
-	bdSplitInventoryResolver = bdInventoryForScope
+	bdSplitInventoryResolver = bdAdmissionForScope
 	inv := bdflags.InventoryByName("bd-1.3.2")
 	bin := filepath.Join(c.bin, "bd")
 	logPath := filepath.Join(c.scratch, "pin.log")
@@ -663,11 +710,11 @@ func TestBdInventoryDoctorRewalksVouchedBinaries(t *testing.T) {
 	sum, _ := fileSHA256(bin)
 	// A vouch someone wrote by hand for a binary that does not match.
 	binID, _ := statBdBinary(bin)
-	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: enterprise.Name, InventorySet: bdflags.InventorySetFingerprint()}); err != nil {
+	if err := writeBdVouch(c.city, bdVouch{BinaryPath: binID.Path, SHA256: sum, Inventory: enterprise.Name, InventorySet: bdflags.InventorySetFingerprint(), Policy: bdTrustPolicy(enterprise)}); err != nil {
 		t.Fatal(err)
 	}
 	r := newBdInventoryCheck(c.city, cfg).Run(&doctor.CheckContext{CityPath: c.city})
-	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was vouched for as "+enterprise.Name+", but its command tree matches no pinned inventory") {
+	if r.Status != doctor.StatusError || !strings.Contains(strings.Join(r.Details, "\n"), "was vouched for as bd 1.3.0 Enterprise, but its command tree matches no pinned inventory") {
 		t.Fatalf("a vouched binary whose tree does not match: %+v", r)
 	}
 
@@ -703,11 +750,13 @@ func TestBdInventoryDoctorWalksEachBinaryOnce(t *testing.T) {
 		forced := 0
 		check := newBdInventoryCheck(c.city, cfg)
 		check.resolve = func(_, _ string, opts bdTrustOpts) (bdTrustVerdict, error) {
+			v := newBdExactVerdict("", bdflags.InventoryByName("bd-1.3.2"))
+			v.Source = source
 			if opts.forceWalk {
 				forced++
-				return bdTrustVerdict{Inventory: "bd-1.3.2", Source: "walk"}, nil
+				v.Source = "walk"
 			}
-			return bdTrustVerdict{Inventory: "bd-1.3.2", Source: source}, nil
+			return v, nil
 		}
 		if r := check.Run(&doctor.CheckContext{CityPath: c.city}); r.Status != doctor.StatusOK {
 			t.Fatalf("claim from %s: %+v", source, r)
@@ -786,8 +835,11 @@ func TestBdTrustWalkStopsAtTheFirstMismatchedLevel(t *testing.T) {
 	if err != nil || v.Inventory != "" || len(v.Diffs) == 0 {
 		t.Fatalf("verdict = %+v, %v; want a refusal", v, err)
 	}
-	if n := bdCountLines(t, logPath); n != 1 {
-		t.Fatalf("the walk ran bd %d times; want only the root", n)
+	// The walk runs only the root's help; the refusal then reads the
+	// binary's version once.
+	calls, _ := os.ReadFile(logPath)
+	if got := strings.Split(strings.TrimSpace(string(calls)), "\n"); !slices.Equal(got, []string{"--help", "version"}) {
+		t.Fatalf("bd ran %q; want only the root's help, then version", got)
 	}
 	if !bdflags.SkipUnpinnedOrUnparsed("zz-unknown") || bdflags.SkipUnpinnedOrUnparsed("show") || !bdflags.SkipUnpinnedOrUnparsed("mail") {
 		t.Fatal("the walk's skip must refuse unknown and unparsed commands and allow pinned ones")

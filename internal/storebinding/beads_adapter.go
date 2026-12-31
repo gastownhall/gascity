@@ -196,7 +196,7 @@ func (a *beadsOrdersAdapter) BindGraph(graph GraphStore) OrdersStore {
 // OrdersStore contract exposes neither a raw store nor a callback to callers.
 func (a *beadsOrdersAdapter) HasOpenWork(scoped string) (bool, error) {
 	if a.graphDistinct {
-		if open, err := a.ordersLeg.HasOpenWork(scoped, nil); err != nil || open {
+		if open, err := a.ordersLeg.HasOpenWork(scoped, nil, nil); err != nil || open {
 			return open, err
 		}
 	}

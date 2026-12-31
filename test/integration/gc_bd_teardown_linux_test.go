@@ -16,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 // TestGcBdFixtureStopsCancelledOrderWriters guards the fixture boundary that
@@ -145,7 +148,7 @@ func TestGcBdFixtureStopsCancelledOrderWriters(t *testing.T) {
 	t.Logf("in-flight supervisor order tracking bead: %s", trackingID)
 	script := fmt.Sprintf(`#!/bin/bash
 set -eu
-if [[ "$PWD" == %s && "$*" == %s ]]; then
+if %s; then
   parent=()
   mapfile -d '' -t parent < "/proc/$PPID/cmdline" || parent=(exited)
   exec 9<>/dev/tcp/%s
@@ -153,7 +156,7 @@ if [[ "$PWD" == %s && "$*" == %s ]]; then
   read -r -u 9 release
 fi
 exec %s "$@"
-`, singleQuoteShell(cityDir), singleQuoteShell("update --json "+trackingID+" --add-label exec-failed"), writerBarrier.address(), singleQuoteShell(originalBD))
+`, gcBdTeardownWriterMatch(cityDir, trackingID), writerBarrier.address(), singleQuoteShell(originalBD))
 	if err := os.WriteFile(wrapper+".new", []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +164,53 @@ exec %s "$@"
 		t.Fatal(err)
 	}
 	orderStarted = true
+}
+
+func gcBdTeardownWriterMatch(cityDir, trackingID string) string {
+	// The outcome write's exact argv, as BdStore.Update builds it: the fields,
+	// then "--" and the id (withBdIDs), so bd never reads the id as a flag.
+	return fmt.Sprintf(`[[ "$PWD" == %s && "$*" == %s ]]`,
+		singleQuoteShell(cityDir), singleQuoteShell("update --json --add-label exec-failed -- "+trackingID))
+}
+
+// Exercise the wrapper's shell condition with the actual store-generated argv,
+// without starting a supervisor or waiting on a socket when it fails to match.
+func TestGcBdTeardownWriterMatchesStoreOutcome(t *testing.T) {
+	cityDir := t.TempDir()
+	const trackingID = "test-tracking"
+	for _, tc := range []struct {
+		name    string
+		dir     string
+		id      string
+		outcome orders.RunOutcome
+		want    string
+	}{
+		{"failed tracked order", cityDir, trackingID, orders.RunOutcomeExecFailed, "matched"},
+		{"successful tracked order", cityDir, trackingID, orders.RunOutcomeExec, ""},
+		{"another order", cityDir, "test-other", orders.RunOutcomeExecFailed, ""},
+		{"another city", t.TempDir(), trackingID, orders.RunOutcomeExecFailed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var argv []string
+			store := beads.NewBdStore(tc.dir, func(_ string, _ string, args ...string) ([]byte, error) {
+				argv = slices.Clone(args)
+				return nil, nil
+			})
+			front := orders.NewStore(beads.OrdersStore{Store: store})
+			if err := front.SetOutcome(tc.id, tc.outcome); err != nil {
+				t.Fatal(err)
+			}
+			script := "if " + gcBdTeardownWriterMatch(cityDir, trackingID) + "; then printf matched; fi"
+			args := append([]string{"-c", script, "bd"}, argv...)
+			out, err := runCommand(tc.dir, nil, integrationGCDoltCommandTimeout, "bash", args...)
+			if err != nil {
+				t.Fatalf("checking writer match: %v\n%s", err, out)
+			}
+			if out != tc.want {
+				t.Fatalf("writer match for argv %q = %q, want %q", argv, out, tc.want)
+			}
+		})
+	}
 }
 
 func gcBdTeardownProxyState(t *testing.T, cityDir string) map[string]time.Time {

@@ -60,6 +60,9 @@ var DispatchHoldLabels = []string{HoldMayorLabel, HoldExternalLabel}
 // dead-assignee sweep (releaseOrphanedPoolAssignments) skips it too: released,
 // it would be served to no one, and its holder may be a person, whom no session
 // answers to.
+//
+// The controller sets it on a work bead whose permission options refused a
+// launch (LaunchRefusedMetadataKey).
 const HumanLabel = "human"
 
 // HasHumanLabel reports whether labels carry HumanLabel. It compares the way

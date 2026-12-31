@@ -61,7 +61,13 @@ type agentBuildParams struct {
 	// occupied concrete slot look free. sessionSnapshotCompletenessKnown
 	// distinguishes production's explicit verdict from focused unit fixtures;
 	// legacy fixtures infer completeness from a present, error-free snapshot.
-	sessionSnapshotComplete          bool
+	sessionSnapshotComplete bool
+	// sessionCensusStorelessRigs names the rigs whose session-census leg failed
+	// and provably holds no store, and sessionCensusOnlyStorelessGaps reports
+	// that those were the census's only failed legs. Only the create gates
+	// read them (hasCompleteSessionSnapshotForCreate).
+	sessionCensusStorelessRigs       map[string]bool
+	sessionCensusOnlyStorelessGaps   bool
 	sessionSnapshotCompletenessKnown bool
 	// sessionOccupancyInfos is the complete cross-store open-session census
 	// used only for fresh concrete-slot reservation. Production sets it from
@@ -190,6 +196,25 @@ type agentBuildParams struct {
 // session rows and therefore do not require the bead snapshot. The inference
 // lane keeps focused unit fixtures concise; production always sets the explicit
 // verdict after both the primary snapshot load and the cross-store census.
+// hasCompleteSessionSnapshotForCreate is the create gate's form of
+// hasCompleteSessionSnapshot. A census whose only failed legs are rig legs
+// that provably hold no store (storelessRigCensusGaps) is complete for every
+// template outside those rigs: such a leg holds no session row, so it can
+// reserve no identifier. A template bound to one of those rigs still holds.
+// Every other consumer keeps reading the snapshot as partial.
+func (p *agentBuildParams) hasCompleteSessionSnapshotForCreate(cfgAgent *config.Agent) bool {
+	if p.hasCompleteSessionSnapshot() {
+		return true
+	}
+	if p == nil || p.beadStore == nil || len(p.sessionCensusStorelessRigs) == 0 || !p.sessionCensusOnlyStorelessGaps {
+		return false
+	}
+	if p.sessionBeads == nil || p.sessionBeads.LoadError() != nil {
+		return false
+	}
+	return !agentBoundToAnyRig(cfgAgent, p.sessionCensusStorelessRigs)
+}
+
 func (p *agentBuildParams) hasCompleteSessionSnapshot() bool {
 	if p == nil {
 		return false

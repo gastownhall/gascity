@@ -943,6 +943,158 @@ func TestBdDependencies(t *testing.T) {
 			}
 		}
 	})
+
+	// ListingRowsCarryEdgeFields pins the row shape gc's
+	// gc.work_outcome=blocked veto takes on bd's word
+	// (internal/beads/bdstore_listing_edges.go). Every row of the reads gc's
+	// work query and ready read make prints dependency_count, counting the
+	// row's blocks edges alone, and a row with any edge prints a dependencies
+	// array naming each of them, every type. gc takes the edges of a row that
+	// prints them so; it reads the edges of any other row, except that its
+	// ready read serves unread a row with no edge field at all on a scope it
+	// cannot vouch for, which this pin keeps out of reach on every supported bd.
+	t.Run("ListingRowsCarryEdgeFields", func(t *testing.T) {
+		routed := `{"gc.routed_to":"worker"}`
+		create := func(title string, extra ...string) string {
+			t.Helper()
+			id := extractBeadID(t, requireBD(t, dir, append([]string{"create", "--json", title, "-t", "task"}, extra...)...))
+			if id == "" {
+				t.Fatalf("bd create %q returned no id", title)
+			}
+			return id
+		}
+		b, g, c, r := create("rows blocks blocker"), create("rows waits-for blocker"), create("rows conditional blocker"), create("rows related target")
+		blocksDependent := create("rows blocks dependent", "--metadata", routed, "--deps", "blocked-by:"+b)
+		free := create("rows edge-free", "--metadata", routed)
+		edges := map[string][]string{
+			blocksDependent: {"blocks:" + b},
+			create("rows waits-for dependent", "--metadata", routed, "--deps", "waits-for:"+g):            {"waits-for:" + g},
+			create("rows conditional dependent", "--metadata", routed, "--deps", "conditional-blocks:"+c): {"conditional-blocks:" + c},
+			create("rows related dependent", "--metadata", routed, "--deps", "related:"+r):                {"related:" + r},
+			free: nil,
+		}
+		requireBD(t, dir, "close", "--reason", "closed", "--json", b, g, c)
+
+		for _, read := range []struct {
+			args []string
+			// every reports that the read serves every tracked row; a ready
+			// read serves at least the edge-free row and the blocks dependent.
+			every bool
+		}{
+			{[]string{"ready", "--json", "--unassigned", "--metadata-field", "gc.routed_to=worker", "--limit", "20"}, false},
+			{[]string{"ready", "--json", "--limit", "0"}, false},
+			{[]string{"list", "--json", "--status", "open", "--limit", "0"}, true},
+			{[]string{"query", "--json", "status=open", "--limit", "0"}, true},
+		} {
+			name := "bd " + strings.Join(read.args, " ")
+			out, err := runBDStdout(t, dir, read.args...)
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", name, err, out)
+			}
+			idx := strings.Index(out, "[")
+			if idx < 0 {
+				t.Fatalf("%s returned no JSON array:\n%s", name, out)
+			}
+			var rows []map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(out[idx:]), &rows); err != nil {
+				t.Fatalf("%s not parseable: %v\n%s", name, err, out)
+			}
+			seen := map[string]bool{}
+			for _, row := range rows {
+				var id string
+				_ = json.Unmarshal(row["id"], &id)
+				rawCount, counted := row["dependency_count"]
+				if !counted {
+					t.Errorf("%s: row %s prints no dependency_count", name, id)
+					continue
+				}
+				want, tracked := edges[id]
+				if !tracked {
+					continue
+				}
+				seen[id] = true
+				var deps []struct {
+					DependsOnID string `json:"depends_on_id"`
+					Type        string `json:"type"`
+				}
+				if raw, ok := row["dependencies"]; ok {
+					if err := json.Unmarshal(raw, &deps); err != nil {
+						t.Errorf("%s: row %s dependencies not parseable: %v", name, id, err)
+					}
+				}
+				var got []string
+				blocks := 0
+				for _, d := range deps {
+					got = append(got, d.Type+":"+d.DependsOnID)
+					if d.Type == "blocks" {
+						blocks++
+					}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: row %s prints edges %q, want %q", name, id, got, want)
+				}
+				var count int
+				if err := json.Unmarshal(rawCount, &count); err != nil || count != blocks {
+					t.Errorf("%s: row %s prints dependency_count %s, want %d, its blocks edges", name, id, rawCount, blocks)
+				}
+			}
+			for id := range edges {
+				if !seen[id] && (read.every || id == free || id == blocksDependent) {
+					t.Errorf("%s did not serve %s", name, id)
+				}
+			}
+		}
+	})
+
+	// ExactIDQueriesOrTogether pins the batched blocker confirmation gc's veto
+	// makes (internal/beads/bdstore_blocker_confirm_batch.go). Exact-ID clauses
+	// OR'd into one query with --all return closed rows as well as open ones;
+	// the same clauses under ephemeral=true return the wisp tier's alone; and a
+	// clause bd cannot parse is refused as an invalid query expression, which
+	// gc answers by confirming each blocker with its own query.
+	t.Run("ExactIDQueriesOrTogether", func(t *testing.T) {
+		closed, open := createBead(t, dir, "or closed"), createBead(t, dir, "or open")
+		wisp := extractBeadID(t, requireBD(t, dir, "create", "--json", "or wisp", "-t", "task", "--ephemeral"))
+		if wisp == "" {
+			t.Fatal("bd create --ephemeral returned no id")
+		}
+		requireBD(t, dir, "close", "--reason", "closed", "--json", closed)
+		queryIDs := func(clause string) []string {
+			t.Helper()
+			out, err := runBDStdout(t, dir, "query", "--json", clause, "--all", "--limit", "0")
+			if err != nil {
+				t.Fatalf("bd query %q: %v\n%s", clause, err, out)
+			}
+			idx := strings.Index(out, "[")
+			if idx < 0 {
+				t.Fatalf("bd query %q returned no JSON array:\n%s", clause, out)
+			}
+			var rows []struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal([]byte(out[idx:]), &rows); err != nil {
+				t.Fatalf("bd query %q not parseable: %v\n%s", clause, err, out)
+			}
+			var ids []string
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			return ids
+		}
+		or := `id="` + closed + `" OR id="` + open + `" OR id="` + wisp + `"`
+		if got := queryIDs(or); !slices.Contains(got, closed) || !slices.Contains(got, open) {
+			t.Errorf("bd query %q returned %q, want %s (closed) and %s (open) among them", or, got, closed, open)
+		}
+		wispTier := `ephemeral=true AND (id="` + closed + `" OR id="` + wisp + `")`
+		if got := queryIDs(wispTier); !slices.Equal(got, []string{wisp}) {
+			t.Errorf("bd query %q returned %q, want [%s] alone", wispTier, got, wisp)
+		}
+		malformed := `id="` + closed + `" OR OR id="` + open + `"`
+		out, err := runBD(t, dir, "query", "--json", malformed, "--all", "--limit", "0")
+		if err == nil || !strings.Contains(out, "invalid query expression") {
+			t.Errorf("bd query %q = %v\n%s\nwant it refused as an invalid query expression", malformed, err, out)
+		}
+	})
 }
 
 // TestBdDestructive exercises destructive operations (delete, purge) against

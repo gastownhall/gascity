@@ -1705,16 +1705,16 @@ name = "worker"
 	script := fmt.Sprintf(`#!/bin/sh
 printf 'actor=%%s args=%%s\n' "${BEADS_ACTOR:-}" "$*" >> %q
 case "$*" in
-  *"update hw-claim --claim --json"*)
+  *"update --claim --json -- hw-claim"*)
     printf '[{"id":"hw-claim","status":"in_progress","assignee":"%%s","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]' "${BEADS_ACTOR:-}"
     ;;
-  *"show --json hw-claim"*)
+  *"show --json -- hw-claim"*)
     printf '[{"id":"hw-claim","status":"in_progress","assignee":"%%s","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]' "${BEADS_ACTOR:-}"
     ;;
   *"list --json --status=open"*"gc.continuation_group=body"*"gc.root_bead_id=root-1"*)
     printf '[{"id":"hw-claim","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}},{"id":"hw-next","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}},{"id":"hw-other","status":"open","metadata":{"gc.routed_to":"other","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]'
     ;;
-  *"update --json hw-next --assignee session-id-1"*)
+  *"update --json --assignee session-id-1 -- hw-next"*)
     printf '[{"id":"hw-next","status":"open","assignee":"worker-1","metadata":{"gc.routed_to":"worker"}}]'
     ;;
   *"query --json ephemeral=true AND status=open --limit 0"*)
@@ -1764,20 +1764,20 @@ esac
 		t.Fatalf("ReadFile(%s): %v", logPath, err)
 	}
 	logText := string(logData)
-	if !strings.Contains(logText, "actor=worker-1 args=update hw-claim --claim --json") {
+	if !strings.Contains(logText, "actor=worker-1 args=update --claim --json -- hw-claim") {
 		t.Fatalf("bd claim did not use canonical BEADS_ACTOR=worker-1; log:\n%s", logText)
 	}
-	if !strings.Contains(logText, "actor=worker-1 args=show --json hw-claim") {
+	if !strings.Contains(logText, "actor=worker-1 args=show --json -- hw-claim") {
 		t.Fatalf("bd canonical read did not use BEADS_ACTOR=worker-1; log:\n%s", logText)
 	}
 	// The claim itself is actored and assigned as worker-1 (the alias read paths
 	// query through GC_AGENT), but the continuation pin is a session binding: the
 	// sibling must name GC_SESSION_ID so wake demand and the continuation
 	// backstop can both resolve it back to this session.
-	if !strings.Contains(logText, "args=update --json hw-next --assignee session-id-1") {
+	if !strings.Contains(logText, "args=update --json --assignee session-id-1 -- hw-next") {
 		t.Fatalf("continuation sibling was not preassigned to the session id; log:\n%s", logText)
 	}
-	if strings.Contains(logText, "args=update hw-other --assignee") {
+	if strings.Contains(logText, "-- hw-other\n") {
 		t.Fatalf("continuation preassignment crossed route target; log:\n%s", logText)
 	}
 }
@@ -1880,7 +1880,7 @@ name = "worker"
 	script := fmt.Sprintf(`#!/bin/sh
 printf 'origin=%%s alias=%%s session_id=%%s template=%%s args=%%s\n' "${GC_SESSION_ORIGIN:-}" "${GC_ALIAS:-}" "${GC_SESSION_ID:-}" "${GC_TEMPLATE:-}" "$*" >> %q
 case "$*" in
-  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"hw-1","title":"routed work"}]' ;;
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"hw-1","title":"routed work","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `, logPath)
@@ -1959,7 +1959,7 @@ name = "worker"
 	// Fake bd returns the routed root only for the gc.routed_to predicate.
 	script := `#!/bin/sh
 case "$*" in
-  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"graph-root","title":"routed work"}]' ;;
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"graph-root","title":"routed work","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `
@@ -2006,7 +2006,7 @@ mode = "on_demand"
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 case "$*" in
-  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work"}]' ;;
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work","metadata":{"gc.routed_to":"worker"}}]' ;;
   *) printf '[]' ;;
 esac
 `, logPath)

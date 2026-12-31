@@ -24,6 +24,7 @@ bd-command-inventory
 legacy-suspended-field
 daemon-session-reconciler
 beads-ledger-feed
+v2-demand-ready
 city-suspension
 rollout:beads.conditional_writes
 rollout:beads.guarded_release
@@ -49,6 +50,7 @@ instructions-file
 service-secrets-perms
 skill-collision
 skill-dangling-sink
+skill-missing-sink
 order-firing-current
 order-outcome-healthy
 order-dispatch-floor
@@ -88,6 +90,7 @@ route-recovery-quarantine
 cross-store-gates
 storage-rigs
 storage-split
+work-store-full-scan
 dangling-blocking-edges
 hold-label-routed-to
 pool-idle-routed-work
@@ -102,6 +105,7 @@ session-model
 startup-health-episodes
 ownerless-runtimes
 program-status-capture
+shared-bead-store
 gate-sandbox-reads
 dolt-server
 fork-rate

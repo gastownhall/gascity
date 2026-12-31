@@ -43,33 +43,20 @@ type inlineDependencyProjection struct {
 // It is called with what bd RETURNED, before any client-side filtering, for the
 // same reason noteServerRows is: a filter reducing a real answer to nothing says
 // nothing about the ledger.
+//
+// The verdict is inlineDependencyProjectionVerdict's. A bd that does not
+// project the count cannot testify either way, so a row without it is skipped
+// rather than its silence read as a disagreement; and dependency_count is
+// COUNT(*) WHERE type = 'blocks' exactly — not the wider set gascity treats as
+// ready-blocking — so the comparison is against that one type.
 func (s *BdStore) noteInlineDependencyProjection(rows []bdIssue, beads []Bead) {
 	if s == nil || len(rows) != len(beads) || s.inlineDeps.contradicted.Load() {
 		return
 	}
-	witnessed := false
-	for i := range rows {
-		// A bd that does not project the count cannot testify either way. Skip
-		// the row rather than reading its silence as a disagreement.
-		if rows[i].DependencyCount == nil {
-			continue
-		}
-		blocking := 0
-		for _, dep := range beads[i].Dependencies {
-			// dependency_count is COUNT(*) WHERE type = 'blocks' exactly — not
-			// the wider set gascity treats as ready-blocking — so the comparison
-			// is against that one type.
-			if dep.Type == "blocks" {
-				blocking++
-			}
-		}
-		if blocking != *rows[i].DependencyCount {
-			s.inlineDeps.contradicted.Store(true)
-			return
-		}
-		if blocking > 0 {
-			witnessed = true
-		}
+	witnessed, contradicted := inlineDependencyProjectionVerdict(rows, beads)
+	if contradicted {
+		s.inlineDeps.contradicted.Store(true)
+		return
 	}
 	if witnessed {
 		s.inlineDeps.witnessed.Store(true)

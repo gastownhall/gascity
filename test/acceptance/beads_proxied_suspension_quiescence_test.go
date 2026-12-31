@@ -83,6 +83,48 @@ const minLiveCityCalls = 3
 // stops the scope's bd pair.
 const suspendDrainWait = 3 * time.Minute
 
+// realPatrolInterval is the controller's tick: the default daemon
+// patrol_interval, which a test-hooks gc divides by backstopSpeedup like the
+// other backstops (config.DaemonConfig.PatrolIntervalDuration).
+const realPatrolInterval = 30 * time.Second
+
+// settleQuietPeriod is how long a suspended rig must go untouched, with its
+// pair down, before its row starts measuring: two controller ticks. The
+// controller stops a suspended rig's pair whenever it finds it running
+// (cmd/gc/beads_quiescence.go, tickRetireSuspendedRigScopes), so a late read
+// from an order run that listed the rigs before the suspension restarts the
+// pair, and a convergence stop follows within a tick or two.
+func settleQuietPeriod() time.Duration {
+	return 2 * realPatrolInterval / time.Duration(backstopSpeedup())
+}
+
+// waitForQuietScope returns once no bd call has targeted root for a whole
+// settleQuietPeriod and no bd proxy or Dolt server runs under it. The shim's
+// log then holds only that quiet period. A late read and the convergence stop
+// that undoes it land while it waits, before the row's window, so the window
+// measures what gc does to a scope that has gone quiet. It fails the test if
+// root has not gone quiet by timeout.
+func waitForQuietScope(t *testing.T, shim *scopeRecordingBD, root string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	quiet := settleQuietPeriod()
+	for {
+		if leaked := waitForNoDoltProcesses(t, root, time.Until(deadline)); len(leaked) > 0 {
+			t.Fatalf("the suspended scope's pair is still running:\n%s", strings.Join(leaked, "\n"))
+		}
+		shim.reset(t)
+		time.Sleep(quiet)
+		calls := shim.callsUnder(t, root)
+		if len(calls) == 0 && len(doltProcessesUnder(t, root)) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the suspended scope did not go quiet for %s within %s; calls in the last period:\n%s", quiet, timeout, strings.Join(calls, "\n"))
+		}
+		t.Logf("the suspended scope was touched while it settled (a late read and the convergence stop that undoes it); settling again:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
 // scopeRecordingBD is a BD_BIN shim that records, per fork, the scope it
 // targets (BEADS_DIR and the working directory), its argv, when it ran and
 // the processes that called it, then execs the real bd.
@@ -108,7 +150,10 @@ for _ in 1 2 3; do
 	callers="$callers [$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-200)]"
 	pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
 done
-record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
+# One record per line, newlines folded: a multi-line argument (a wrapped SQL
+# query) would otherwise spill the rest of the record, callers included, onto
+# lines callsUnder cannot attribute to any scope.
+record=$(printf 'ts=%%s beads_dir=%%s pwd=%%s argv=%%s callers=%%s' "$(date +%%s)" "${BEADS_DIR:-}" "$(pwd)" "$*" "$callers" | tr '\n\r' '  ')
 printf '%%s\n' "$record" >>%s 2>/dev/null || true
 exec %s "$@"
 `, shellQuoteArg(r.logPath), shellQuoteArg(realBD))
@@ -142,6 +187,15 @@ func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	for _, line := range strings.Split(string(data), "\n") {
 		// The callers only explain a call; the scope is what it targeted.
 		target, _, _ := strings.Cut(line, " callers=")
+		// A call that names its store in BEADS_DIR targets that store, even
+		// when its arguments mention another scope's path: the reaper's
+		// escalation bead, created in the city's store, quotes a rig's
+		// errors, paths included.
+		if _, rest, ok := strings.Cut(target, " beads_dir="); ok {
+			if dir, _, _ := strings.Cut(rest, " pwd="); dir != "" {
+				target = dir
+			}
+		}
 		if line != "" && strings.Contains(target, root) {
 			hits = append(hits, line)
 		}
@@ -250,10 +304,13 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	if out, err := city.GC("rig", "suspend", rigName); err != nil {
 		t.Fatalf("gc rig suspend: %v\n%s", err, out)
 	}
-	if leaked := waitForNoDoltProcesses(t, rigDir, suspendDrainWait); len(leaked) > 0 {
-		t.Fatalf("the suspended rig's pair is still running:\n%s", strings.Join(leaked, "\n"))
-	}
-	shim.reset(t)
+	// A rig suspended on its own can still take a late read from an order run
+	// that listed the rigs before the suspension, and the controller's
+	// convergence stop then retires its pair again. The window starts once
+	// the rig has gone quiet. The drain keeps its own budget, and the settle
+	// gets three quiet periods on top of it, so late calls cannot spend the
+	// drain's.
+	waitForQuietScope(t, shim, rigDir, suspendDrainWait+3*settleQuietPeriod())
 	start := time.Now()
 	// Every city-level order once, so no order's cadence can hide a
 	// visit to the suspended rig behind the window.

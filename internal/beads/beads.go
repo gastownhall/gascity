@@ -201,6 +201,17 @@ type Bead struct {
 	// marshaled wire form is unchanged (still string-valued).
 	Metadata     StringMap `json:"metadata,omitempty"`
 	Dependencies []Dep     `json:"dependencies,omitempty"`
+	// DependenciesComplete reports that Dependencies is this row's complete
+	// outgoing edge set, every type, as the read that returned the row took it
+	// from the store's own edge read: a row with none has none. Like Revision it
+	// is store-internal and json:"-", and it describes that one read. A store
+	// sets it only on a row whose edges it read beside the row (a native store's
+	// Get, and the rows of its Ready, whose work-outcome check reads every
+	// candidate's edges). A row that does not set it may omit edges it has.
+	// Every copy a store keeps or serves from its own state drops it
+	// (cloneBead): a CachingStore or MemStore keeps a row's edges beside the
+	// row, and moves them without touching it.
+	DependenciesComplete bool `json:"-"`
 	// Ephemeral routes the bead to the wisps tier on Create. Wisps live in
 	// a separate Dolt table, are not git-synced, and are eligible for TTL
 	// garbage collection. Reads must opt in via ListQuery.TierMode (or the
@@ -419,12 +430,27 @@ type AssignmentGuardedUpdater interface {
 // following declared conditional-writes resolution targets exactly as
 // MetadataCASWriterFor does. Like ConditionalWriterForTarget it applies no
 // rollout mode.
+//
+// A wrapper that carries the method structurally whatever it wraps answers
+// through AssignmentGuardedUpdaterHandleProvider, so discovery over it finds
+// the capability only when its backing has one.
 func AssignmentGuardedUpdaterFor(store Store) (AssignmentGuardedUpdater, bool) {
 	if store == nil {
 		return nil, false
 	}
-	updater, ok := followConditionalWritesResolveTarget(store).(AssignmentGuardedUpdater)
+	store = followConditionalWritesResolveTarget(store)
+	if provider, ok := store.(AssignmentGuardedUpdaterHandleProvider); ok {
+		return provider.AssignmentGuardedUpdaterHandle()
+	}
+	updater, ok := store.(AssignmentGuardedUpdater)
 	return updater, ok
+}
+
+// AssignmentGuardedUpdaterHandleProvider lets a wrapper expose the guarded
+// update of its backing, still writing through itself, without claiming it
+// when that backing cannot provide it.
+type AssignmentGuardedUpdaterHandleProvider interface {
+	AssignmentGuardedUpdaterHandle() (AssignmentGuardedUpdater, bool)
 }
 
 // ConditionalWriter is implemented by stores that can apply a write only when

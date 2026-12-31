@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -221,6 +222,101 @@ func TestNudgeNowRefusesWrappedPermissionQuestion(t *testing.T) {
 	}
 	if len(pane.promptKeys) != 0 {
 		t.Fatalf("the permission prompt received %q, want nothing", pane.promptKeys)
+	}
+}
+
+// Claude Code 2.1.340 began rewording the footers of its dialogs. gc then
+// read no dialog and typed the message into it: a permission prompt dropped the text
+// and took the Enter as "1. Yes", and a question took the text as its answer.
+// Every dialog captured from that layout refuses the nudge, and so does one gc
+// has no reader for: the next rewording must not open the guard again.
+//
+// The plan-approval-* captures are a live 2.1.357 asking to leave plan mode, at
+// 80x24 and 28x50. Its footer names the plan file, a hint that says no key.
+func TestNudgeNowRefusesClaudeDialogsWithReworkedFooters(t *testing.T) {
+	panes := map[string]string{"dialog gc has no reader for": unrecognizedDialogPane}
+	for _, dir := range []string{"claude-approval", "claude-question"} {
+		files, err := filepath.Glob(filepath.Join("testdata", dir, "*-2.1.357*.txt"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("testdata/%s: %d captures of 2.1.357, %v", dir, len(files), err)
+		}
+		for _, file := range files {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatalf("reading fixture: %v", err)
+			}
+			panes[filepath.Join(dir, filepath.Base(file))] = string(data)
+		}
+	}
+	for name, shown := range panes {
+		t.Run(name, func(t *testing.T) {
+			pane := newFakeClaudePane("")
+			pane.prompt = shown
+			pane.promptOnCapture = 1
+
+			err := nudgeNowText(t, pane, "run the tests")
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Errorf("NudgeNow = %v, want runtime.ErrPendingInteraction", err)
+			}
+			if len(pane.promptKeys) != 0 {
+				t.Errorf("the dialog received %q, want nothing", pane.promptKeys)
+			}
+			if PaneShowsIdlePrompt(strings.Split(shown, "\n"), DefaultReadyPromptPrefix) {
+				t.Error("PaneShowsIdlePrompt = true for an open dialog")
+			}
+		})
+	}
+}
+
+// The plan approval offers "enter to confirm", which gc leaves to its own
+// dismissers. A narrow pane wraps that footer, and the exception must hold
+// across the wrap (the pane is abridged from 2.1.357 at 28 columns).
+func TestParseUnrecognizedDialog_LeavesWrappedConfirmFooter(t *testing.T) {
+	pane := "   Exit plan mode?\n\n   \u276f 1. Yes, and switch\n        to default\n     2. No\n\n   enter to confirm \u00b7 esc\n   to cancel\n"
+	if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got != nil {
+		t.Errorf("parseUnrecognizedDialog = %+v, want nil", got)
+	}
+}
+
+// A numbered task list in the history is not a dialog's checklist: a dialog
+// opens with a rule, so a confirm dialog below such a list is still left to
+// gc's own dismissers.
+func TestParseUnrecognizedDialog_LeavesConfirmDialogUnderATaskList(t *testing.T) {
+	pane := "\u25cf Plan:\n  1. [x] write the test\n  2. [ ] make it pass\n\n" +
+		strings.Repeat("\u2500", 40) + "\n  Resume from summary?\n\n" +
+		"  \u276f 1. Yes\n    2. No\n\n  enter to confirm \u00b7 esc to cancel\n"
+	if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got != nil {
+		t.Errorf("parseUnrecognizedDialog = %+v, want nil", got)
+	}
+}
+
+// A multi-select question too tall for its pane can have no checkbox left on
+// screen: a long free-text answer pushes every option out of view. It still
+// shows "enter to confirm", and the row above that footer, which counts what is
+// cut off, is what tells it from a dialog gc's own dismissers answer. A narrow
+// pane shortens that row.
+func TestParseUnrecognizedDialog_ReportsClippedConfirmDialog(t *testing.T) {
+	for _, clipped := range []string{
+		"\u2191 3 more lines",
+		"\u2193 1 more line",
+		"\u2191 8 more lines \u00b7 +2 more options \u00b7 Option 3 selected",
+		"\u2191 11 more lines \u00b7 +4 more \u2026",
+		"\u2191 8 more lines \u00b7\u2026",
+	} {
+		pane := "  the end of a long answer\n       Submit\n " + clipped + "\n  enter to confirm \u00b7 esc to cancel\n"
+		if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got == nil {
+			t.Errorf("%q above the footer: parseUnrecognizedDialog = nil, want a dialog", clipped)
+		}
+	}
+}
+
+// Only the row right above the footer says the dialog is cut off: the same
+// words higher up, in the history, leave a confirm dialog to the dismissers.
+func TestParseUnrecognizedDialog_LeavesConfirmDialogUnderAQuotedClippedRow(t *testing.T) {
+	pane := "\u25cf The log said:\n  \u2191 3 more lines\n\n  Resume from summary?\n\n" +
+		"  \u276f 1. Yes\n    2. No\n\n  enter to confirm \u00b7 esc to cancel\n"
+	if got := parseUnrecognizedDialog(strings.Split(pane, "\n")); got != nil {
+		t.Errorf("parseUnrecognizedDialog = %+v, want nil", got)
 	}
 }
 

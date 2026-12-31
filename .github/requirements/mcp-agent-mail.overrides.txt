@@ -21,3 +21,11 @@ pyjwt>=2.15.0
 cryptography>=50.0.0
 python-multipart>=0.0.30
 starlette>=1.1.0
+
+# orjson through 3.13.0, the newest release, has PYSEC-2026-4403 /
+# CVE-2026-111182 (HIGH) and PYSEC-2026-4406 / CVE-2026-120506 (CRITICAL), and
+# no release fixes them. mcp-agent-mail v0.3.2 declares orjson but never
+# imports it, and FastAPI falls back when it is absent, so this never-true
+# marker drops it from the lock. Remove the line once a fixed orjson is
+# released or mcp-agent-mail starts to import it.
+orjson ; python_version < "0"

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gastownhall/gascity/internal/bdflags"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 )
@@ -382,8 +381,8 @@ func TestGcBdSplitShouldFixes(t *testing.T) {
 	})
 	g := bdClassFlipGuard(splitGuardTestCity(), t.TempDir(), []string{"show", "demo-1"}, func() bdClassGuardDeps {
 		d := splitTestDeps(nil, func(string) (beads.Bead, bdReadResult) { return guardTask, bdReadFound })
-		d.inventory = func() (*bdflags.Inventory, error) {
-			return nil, fmt.Errorf("%w: /opt/bd (sha256 0123456789ab) matches none", errBdUninventoried)
+		d.admission = func() (bdSplitAdmission, error) {
+			return bdSplitAdmission{}, fmt.Errorf("%w: /opt/bd (sha256 0123456789ab) matches none", errBdUninventoried)
 		}
 		return d
 	}())
@@ -392,7 +391,7 @@ func TestGcBdSplitShouldFixes(t *testing.T) {
 	}
 	g = bdClassFlipGuard(splitGuardTestCity(), t.TempDir(), []string{"show", "demo-1"}, func() bdClassGuardDeps {
 		d := splitTestDeps(nil, nil)
-		d.inventory = func() (*bdflags.Inventory, error) { return nil, errors.New("exec: bd: not found") }
+		d.admission = func() (bdSplitAdmission, error) { return bdSplitAdmission{}, errors.New("exec: bd: not found") }
 		return d
 	}())
 	if !strings.Contains(g.refusal, "exec: bd: not found") {

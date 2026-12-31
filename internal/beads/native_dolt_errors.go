@@ -254,6 +254,12 @@ func classifyNativeDoltReadError(err error, lane nativeReadLane) nativeReadClass
 		return nativeReadClass{disposition: nativeReadUnclassified}
 	}
 
+	// 0. A failed one-request raw-open listing on an http store is never
+	// re-sent: the beads client already re-sent it (native_list_remote_one_read.go).
+	if errors.Is(err, errNativeListOneReadNotReplayable) {
+		return nativeReadClass{disposition: nativeReadNonReplayable}
+	}
+
 	// 1. An indeterminate commit is never replayed, whatever else it looks like.
 	// Both lanes: replaying a write whose outcome nobody knows is not a proxied
 	// hazard, it is a hazard.

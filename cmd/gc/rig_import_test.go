@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
@@ -350,6 +352,63 @@ func TestRigImportMovesGraphRowsKeepingIdsAndStampingScope(t *testing.T) {
 	}
 	if !f.relicFree("packs") {
 		t.Error("an imported rig does not read as relic-free, so its readers keep reading it")
+	}
+}
+
+// TestRigImportDropsAnExternalLiteralBlockerWithoutProbingForIt: an open graph
+// row of the rig blocks on a typed literal ("discovered-from:<id>"), which bd
+// files as external to the row. The import does not look for it in the
+// city's other stores: it is dropped and recorded, the answer a blocker no
+// store holds gets. The city work store here refuses such an id (a ':' in a
+// URL path), which would otherwise read as a store that could not be read,
+// and refuse the import.
+func TestRigImportDropsAnExternalLiteralBlockerWithoutProbingForIt(t *testing.T) {
+	f := newRigImportFixture(t, config.Rig{Name: "packs", Prefix: "gp"})
+	const literal = "discovered-from:gp-origin"
+	f.seed("packs", []beads.Bead{graphRow("gp-d1", "gp-d1", "open", nil)}, []beads.Dep{{IssueID: "gp-d1", DependsOnID: literal, Type: "blocks"}})
+	prev := rigImportCityWorkOpener
+	rigImportCityWorkOpener = func(cityPath string) (beads.Store, error) {
+		store, err := prev(cityPath)
+		if err != nil {
+			return nil, err
+		}
+		return &refusesColonIDs{Store: store}, nil
+	}
+	t.Cleanup(func() { rigImportCityWorkOpener = prev })
+	code, stdout, stderr := f.importRigs()
+	if code != 0 {
+		t.Fatalf("import = %d: %s %s", code, stdout, stderr)
+	}
+	d, err := f.binding().Get("gp-d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []rigCrossEdgeRecord
+	if err := json.Unmarshal([]byte(d.Metadata[beadmeta.MigratedCrossEdgesMetadataKey]), &recs); err != nil || len(recs) != 1 || recs[0].Other != literal || recs[0].Action != rigEdgeDropped {
+		t.Fatalf("recorded edges on gp-d1 = %q (%v), want the literal dropped", d.Metadata[beadmeta.MigratedCrossEdgesMetadataKey], err)
+	}
+}
+
+// TestElsewhereCandidatesLeaveOutOnlyExternalLiteralBlockers: a blocking
+// target bd files as external to its row and that holds a ':' is not looked
+// for outside the rig and the binding; a ':'-holding target with the row's
+// own prefix is a bead id bd accepts, and is, as is a cross-prefix one with
+// no ':', and so is a membership edge's target.
+func TestElsewhereCandidatesLeaveOutOnlyExternalLiteralBlockers(t *testing.T) {
+	row := graphRow("gp-d1", "gp-d1", "open", nil)
+	snap := rigSnapshot{
+		rows: []beads.Bead{row},
+		byID: map[string]beads.Bead{row.ID: row},
+		down: map[string][]beads.Dep{row.ID: {
+			{IssueID: row.ID, DependsOnID: "discovered-from:gp-origin", Type: "blocks"},
+			{IssueID: row.ID, DependsOnID: "gp-a:b", Type: "blocks"},
+			{IssueID: row.ID, DependsOnID: "ga-x1", Type: "blocks"},
+			{IssueID: row.ID, DependsOnID: "related:ga-x2", Type: "tracks"},
+		}},
+	}
+	got := elsewhereCandidates(snap, coordclass.CurrentGeneration, nil)
+	if want := []string{"ga-x1", "gp-a:b", "related:ga-x2"}; !slices.Equal(got, want) {
+		t.Fatalf("elsewhereCandidates = %v, want %v", got, want)
 	}
 }
 
