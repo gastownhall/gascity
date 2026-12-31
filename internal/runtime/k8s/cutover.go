@@ -18,12 +18,13 @@ type seamBackedProvider struct {
 }
 
 var (
-	_ runtime.Provider                  = (*seamBackedProvider)(nil)
-	_ runtime.LivenessObserverWithError = (*seamBackedProvider)(nil)
-	_ runtime.SleepCapabilityProvider   = (*seamBackedProvider)(nil)
-	_ runtime.RelaunchProvider          = (*seamBackedProvider)(nil)
-	_ runtime.ListingAttestation        = (*seamBackedProvider)(nil)
-	_ runtime.SharedListing             = (*seamBackedProvider)(nil)
+	_ runtime.Provider                    = (*seamBackedProvider)(nil)
+	_ runtime.LivenessObserverWithError   = (*seamBackedProvider)(nil)
+	_ runtime.AttachmentObserverWithError = (*seamBackedProvider)(nil)
+	_ runtime.SleepCapabilityProvider     = (*seamBackedProvider)(nil)
+	_ runtime.RelaunchProvider            = (*seamBackedProvider)(nil)
+	_ runtime.ListingAttestation          = (*seamBackedProvider)(nil)
+	_ runtime.SharedListing               = (*seamBackedProvider)(nil)
 )
 
 // NewSeamBacked constructs a k8s provider served through the seams.
@@ -52,6 +53,12 @@ func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSe
 // into a false zombie observation.
 func (s *seamBackedProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
 	return s.raw.ObserveLivenessWithError(name, processNames)
+}
+
+// IsAttachedWithError preserves Kubernetes attachment uncertainty across the
+// seam wrapper, whose boolean IsAttached reads an unanswered probe as detached.
+func (s *seamBackedProvider) IsAttachedWithError(name string) (bool, error) {
+	return s.raw.IsAttachedWithError(name)
 }
 
 // SleepCapability passes through to the underlying provider (non-seam).
