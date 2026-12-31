@@ -36,7 +36,7 @@ of the Beads databases alone does not include the city's own records.
 
 ## The session reconciler
 
-The **reconciler** is the part of the city's controller that decides which
+The **reconciler** is the part of the city's orchestrator that decides which
 sessions should be running. It compares two things:
 
 - **What should be running:** worked out from the work that is ready, each
@@ -49,8 +49,9 @@ There are two versions. A city runs **v2** when its session and workflow records
 are in SQLite, as on a split city, and it uses no feature that v2 lacks. Those
 features are an agent's `depends_on` or `max_session_age`, an `idle_timeout`
 under `[chat_sessions]`, and a session provider other than `tmux`, `acp`, or
-`subprocess`. Any other city runs the older **legacy** reconciler, and the
-controller logs why.
+`subprocess`. Setting `conditional_writes = "off"` under `[beads]` also rules v2
+out. Any other city runs the older **legacy** reconciler, and the orchestrator
+logs why.
 
 To see which one your city runs:
 
@@ -59,19 +60,19 @@ gc doctor --check daemon-session-reconciler
 ```
 
 To choose the legacy one, set `session_reconciler = "legacy"` under
-[`[daemon]`](/reference/config#daemonconfig) and restart the controller.
+[`[daemon]`](/reference/config#daemonconfig) and restart the city.
 
 ## The conversation lane
 
 On a split city, messages, interrupts, and responses to a session go through its
 **conversation lane**. Gas City records each request first, then delivers it from
-that record. A request runs once, even if the controller restarts partway.
+that record. A request runs once, even if the orchestrator restarts partway.
 
 Two limits to know:
 
 - A message over 16 KiB is refused. Send longer text as [mail](/tutorials/04-communication).
-- The controller does the delivering, so while it is down, messages wait until
-  it returns.
+- The orchestrator does the delivering, so while it is down, messages wait
+  until it returns.
 
 `gc doctor --check legacy-delivery` says which kind of delivery a city uses. The
 settings are under [`[ops]`](/reference/config#opsconfig).
@@ -81,7 +82,7 @@ settings are under [`[ops]`](/reference/config#opsconfig).
 Gas City normally works out what an agent is doing by reading its terminal
 screen. With **program status**, a supported agent reports its own state
 instead, through a terminal escape code (OSC 7501). The built-in Claude Code,
-Codex CLI, and Grok Build providers declare support for it.
+Codex CLI, Grok Build, Pi, and Oh My Pi providers declare support for it.
 
 It is off by default. Set `program_status` under
 [`[session]`](/reference/config#sessionconfig):
