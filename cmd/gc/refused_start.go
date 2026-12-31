@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -101,7 +102,13 @@ func settleStartRefusal(r *startRefusal, candidate startCandidate, park func(*st
 		}
 	}
 	if parked && shouldRollbackPendingCreateInfo(r.seat) && !candidate.configured {
-		rollbackPendingCreate(r.seat, sessFront, clk.Now().UTC(), stderr)
+		// The tick runs this, so a held session lock is waited on only so long.
+		// A busy seat is left as it is, still a pending create, for a later pass.
+		lockCtx, cancelLock := tickSessionLockContext(context.Background())
+		defer cancelLock()
+		if _, busy := rollbackPendingCreateReportingBusy(lockCtx, r.seat, sessFront, clk.Now().UTC(), false, stderr); busy {
+			fmt.Fprintf(stderr, "session reconciler: pending-create rollback of %s skipped: session mutation lock busy\n", candidate.name()) //nolint:errcheck
+		}
 		return
 	}
 	if !parked {

@@ -296,7 +296,7 @@
         },
         "hooks_installed": {
           "type": "boolean",
-          "description": "HooksInstalled overrides automatic hook detection. Set to true when hooks\nare manually installed (e.g., merged into the project's own hook config)\nand auto-installation via install_agent_hooks is not desired. When true,\nthe agent is treated as hook-enabled for startup behavior: no prime\ninstruction in beacon and no delayed nudge. Interacts with\ninstall_agent_hooks — set this instead when hooks are pre-installed."
+          "description": "HooksInstalled overrides automatic hook detection. Set to true when hooks\nare manually installed (e.g., merged into the project's own hook config)\nand auto-installation via install_agent_hooks is not desired. When true,\nthe agent is treated as hook-enabled for startup behavior: no prime\ninstruction in the beacon, and on providers whose hook supplies the role\nprompt to every generation, a resume delivers at most the beacon and\nconfigured nudge. Interacts with install_agent_hooks — set this instead\nwhen hooks are pre-installed. Agents on builtin opencode or mimocode\n(or a provider wrapped over them) are hook-enabled by default because\ngc stages their overlay plugin for every launch; set this to false for\nsuch a provider whose overridden command does not load the staged\nplugin directory, otherwise a session without the plugin would resume\nunprimed."
         },
         "session_setup": {
           "items": {
@@ -3276,7 +3276,7 @@
         },
         "progress_stall_timeout": {
           "type": "string",
-          "description": "ProgressStallTimeout, when set, enables progress-aware session recycling:\na desired, alive, claim-less session on a healthy provider whose last\nprovider-reported activity is older than this duration is restarted fresh.\nSuch a session has likely parked (e.g. its turn ended on a provider auth\nerror) and will not self-recover. Set this above the longest legitimate\nalive-idle period for the city; values below 5m are clamped to 5m.\nDuration string (e.g. \"30m\"). Unset/zero disables it. Legacy only:\ndeprecated and ignored under the v2 reconciler, whose work ladder\nreplaces it."
+          "description": "ProgressStallTimeout, when set, enables progress-aware session recycling:\na desired, alive, claim-less session on a healthy provider whose last\nprovider-reported activity is older than this duration is restarted fresh.\nSuch a session has likely parked (e.g. its turn ended on a provider auth\nerror) and will not self-recover. A stalled session parked on a blocking\ndialog its runtime recognizes, such as the provider session-limit\nchooser, has the dialog dismissed instead, up to three times per stall.\nSet this above the longest legitimate alive-idle period for the city;\nvalues below 5m are clamped to 5m.\nDuration string (e.g. \"30m\"). Unset/zero disables it. Legacy only:\ndeprecated and ignored under the v2 reconciler, whose work ladder\nreplaces it."
         },
         "claim_holder_stall_timeout": {
           "type": "string",

@@ -35,7 +35,7 @@ func mirrorHelpRunner(inv *Inventory) func(path []string) (string, error) {
 // lines, one slice per section, and AnswersAs requires each to name the
 // path.
 func TestParseHelpReadsUsageSections(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	run := mirrorHelpRunner(inv)
 	for _, tc := range []struct {
 		path []string
@@ -93,7 +93,7 @@ func TestParseHelpReadsUsageSections(t *testing.T) {
 // block must not end there. An unchanged binary whose pinned flag has such a
 // usage matches its own projection exactly.
 func TestParseHelpFlagBlankLineContinuation(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("inventory", "bd-1.5.0.json"))
+	data, err := os.ReadFile(filepath.Join("inventory", "bd-1.5.1.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestCheckIdentityOnTheMirror(t *testing.T) {
 // not read is self-probed, and fails when it cannot be; a listing that names
 // a word twice, or a child's alias that is a sibling's name, fails.
 func TestCheckIdentityUnprovenAndDuplicates(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	required, parents := inv.RouteSets([]string{"graph"})
 	if !slices.Equal(parents, []string{"graph"}) {
 		t.Fatalf("F = %v", parents)
@@ -305,7 +305,7 @@ func TestParseHelpReadsEveryListingAndFlagsItsShape(t *testing.T) {
 // exactly a use line when the command is runnable and a "[command]" line
 // when it has visible subcommands.
 func TestHelpShapeFailure(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	view := func(lines ...string) HelpView { return HelpView{Usage: [][]string{lines}} }
 	withFooter := func(v HelpView, path string) HelpView {
 		v.Footers = []string{`Use "` + path + ` [command] --help" for more information about a command.`}
@@ -377,7 +377,7 @@ func TestParseHelpReadsEveryGroupTitle(t *testing.T) {
 // subcommands; a deprecation notice cobra prints before the help body is
 // not a problem.
 func TestHelpFooterIsCobrasOwn(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	body := func(path, footer string) HelpView {
 		usage := "  bd " + path + " [command]\n"
 		if path == "close" {
@@ -418,7 +418,7 @@ func TestHelpFooterIsCobrasOwn(t *testing.T) {
 // child of the command fails the shape check; and no pinned inventory has
 // a help-topic command, so every pinned tree reads unchanged.
 func TestHelpTopicsAreChildren(t *testing.T) {
-	inv := InventoryByName("bd-1.5.0")
+	inv := InventoryByName("bd-1.5.1")
 	out := "Usage:\n  bd mol [command]\n\nAvailable Commands:\n  pour        Pour\n\nFlags:\n  -h, --help   help\n\nAdditional help topics:\n  %s Topic\n\nUse \"bd mol [command] --help\" for more information about a command.\n"
 	v := ParseHelp(fmt.Sprintf(out, "bd mol topic   "), false)
 	if !slices.Contains(v.Subcommands, "topic") || len(v.Problems) != 0 {

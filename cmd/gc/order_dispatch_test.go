@@ -9481,7 +9481,7 @@ func TestHasOpenWorkStrictSkipsClosedTrackingBead(t *testing.T) {
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "my-order")
+	has, err := ad.hasOpenWorkStrict(store, "my-order", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9518,7 +9518,7 @@ func TestHasOpenWorkStrictBlocksOnWispWithOpenChildren(t *testing.T) {
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9763,7 +9763,7 @@ func TestHasOpenWorkStrictFindsOlderInFlightWispBehindOrphanRoots(t *testing.T) 
 	store := beads.NewMemStoreFrom(len(rows), rows, nil)
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9801,7 +9801,7 @@ func TestHasOpenWorkStrictBlocksOnWispWithPartiallyClosedChildren(t *testing.T) 
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9839,7 +9839,7 @@ func TestHasOpenWorkStrictBlocksOnWispWithOpenDescendant(t *testing.T) {
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9880,7 +9880,7 @@ func TestHasOpenWorkStrictBlocksOnGraphWorkflowWispWithOpenDescendant(t *testing
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9919,7 +9919,7 @@ func TestHasOpenWorkStrictBlocksOnGraphWorkflowTracksDependent(t *testing.T) {
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -9960,7 +9960,7 @@ func TestHasOpenWorkStrictBlocksOnSameWorkflowGraphDependencyTypes(t *testing.T)
 			}
 
 			ad := &memoryOrderDispatcher{}
-			has, err := ad.hasOpenWorkStrict(store, "digest")
+			has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 			if err != nil {
 				t.Fatalf("hasOpenWorkStrict: %v", err)
 			}
@@ -10018,7 +10018,7 @@ func TestHasOpenWorkStrictIgnoresForeignGraphDependents(t *testing.T) {
 			}
 
 			ad := &memoryOrderDispatcher{}
-			has, err := ad.hasOpenWorkStrict(store, "digest")
+			has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 			if err != nil {
 				t.Fatalf("hasOpenWorkStrict: %v", err)
 			}
@@ -10044,7 +10044,7 @@ func TestHasOpenWorkStrictBlocksOnRootOnlyWisp(t *testing.T) {
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -10081,7 +10081,7 @@ func TestHasOpenWorkStrictAllowsWispWithAllChildrenClosed(t *testing.T) {
 	}
 
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err != nil {
 		t.Fatalf("hasOpenWorkStrict: %v", err)
 	}
@@ -10122,7 +10122,7 @@ func TestHasOpenWorkStrictPropagatesWispChildListError(t *testing.T) {
 		err:          fmt.Errorf("children tier unavailable"),
 	}
 	ad := &memoryOrderDispatcher{}
-	has, err := ad.hasOpenWorkStrict(store, "digest")
+	has, err := ad.hasOpenWorkStrict(store, "digest", nil)
 	if err == nil {
 		t.Fatal("hasOpenWorkStrict err = nil, want child-list error")
 	}
@@ -11319,7 +11319,7 @@ func TestOrderDispatchSingleFlightLockSeesNoHistoryTracker(t *testing.T) {
 	}
 
 	m := &memoryOrderDispatcher{}
-	hasOpen, err := m.hasOpenWorkStrict(store, "double-fire")
+	hasOpen, err := m.hasOpenWorkStrict(store, "double-fire", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -11343,7 +11343,7 @@ func TestOrderDispatchSingleFlightLockSeesBackingOnlyCachedTracker(t *testing.T)
 	}
 
 	m := &memoryOrderDispatcher{}
-	hasOpen, err := m.hasOpenWorkStrict(store, "double-fire")
+	hasOpen, err := m.hasOpenWorkStrict(store, "double-fire", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -11365,7 +11365,7 @@ func TestOrderDispatchSingleFlightLockFailsClosedOnPartialTierError(t *testing.T
 	}
 
 	m := &memoryOrderDispatcher{}
-	hasOpen, err := m.hasOpenWorkStrict(store, "double-fire")
+	hasOpen, err := m.hasOpenWorkStrict(store, "double-fire", nil)
 	if err == nil {
 		t.Fatal("hasOpenWorkStrict err = nil, want conservative failure on partial tier error")
 	}
@@ -12127,7 +12127,7 @@ func TestHasOpenWorkStrictIgnoresAForgedOrderRunLabel(t *testing.T) {
 		t.Fatal(err)
 	}
 	ad := &memoryOrderDispatcher{}
-	if has, err := ad.hasOpenWorkStrict(store, "digest"); err != nil || has {
+	if has, err := ad.hasOpenWorkStrict(store, "digest", nil); err != nil || has {
 		t.Fatalf("hasOpenWorkStrict = %t (%v), want no open work from a plain task", has, err)
 	}
 	idx := newOrderDispatchTrackingIndex(io.Discard)

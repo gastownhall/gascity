@@ -138,16 +138,46 @@ differs, fix code and prove the row with a test.
 
 ### Windows Known Gaps
 
-Formulas and skills require symbolic links; there is no copy fallback.
-`gc init` and `gc start` probe directory-symlink creation in a temporary
-directory before initializing or starting a city. Enable Windows Developer
-Mode or run `gc` in an elevated shell. Machines whose policy blocks Developer
-Mode need elevation or cannot run `gc`. The probe checks the current process's
-privilege, not every city's filesystem; destination filesystems must also
-support symbolic links.
+Without the symbolic-link privilege (no Developer Mode, no elevated shell)
+`gc` degrades, and never copies files, but only with Git 2.54.0 or later:
+`gc init`, `gc start` and `gc supervisor run` refuse to run when Git is older,
+missing or of unknown version. Older Git for Windows follows a directory
+junction in `git worktree remove` and deletes the files behind it, which here
+are the pack's own skills; the skill materializer refuses to create a junction
+under the same condition. The three commands probe directory-symlink creation
+once per process and, when they go on without it, print a one-line warning;
+the `windows-symlinks` doctor check explains the cost (advisory) or the
+refusal (blocking). No new formula links are made in `.beads/formulas`, so external `bd`,
+including `gc bd` passthroughs (`gc bd formula show`, `gc bd mol wisp`),
+cannot name pack formulas, while `gc` resolves formulas itself. Links that
+still point at their winner are kept; stale links are still pruned and real
+files are left alone. Skills are linked with directory junctions, which the
+materializer and the dangling-sink check own like symlinks, junction aliases
+of an owned root included; replacing a junction is not atomic. Junctions need
+a local drive path, so skills on UNC paths cannot be linked in this mode; such
+an unsupported target leaves the existing link in place. Once
+symlinks work again, a junction that already points at the right skill stays a
+junction; it becomes a symlink only when it needs replacing. The probe checks the
+current process's privilege, not every city's filesystem.
 
 Evidence: `cmd/gc/symlink_preflight.go`, `TestSymlinkPreflight`,
-`TestSymlinkPreflightDoesNothingOnUnix`.
+`TestSymlinkPreflightDoesNothingOnUnix`,
+`TestCheckSymlinksOrSafeGit`,
+`TestInitAndStartWarnInsteadOfRefusingWithoutSymlinks`,
+`TestInitStartAndSupervisorRefuseWithoutSymlinksOnOldGit`,
+`TestCheckJunctionSafeVersion`,
+`TestCheckWorktreeRemoveKeepsJunctionTargetsFailsClosed`,
+`TestWindowsSymlinksCheck`,
+`TestResolveFormulas_WithoutSymlinksCreatesNothingAndWarnsOncePerTarget`,
+`TestResolveFormulas_WithoutSymlinksReportsFailedRemovalEveryTime`,
+`TestRunLinksSkillsWithJunctionsWithoutSymlinkPrivilege`,
+`TestRunTreatsJunctionAliasesOfOwnedRootsAsOwned`,
+`TestRunReplacesJunctionWhenLinkCreationSucceeds`,
+`TestRunRefusesJunctionsOnUnsafeGit`,
+`TestReplaceWithJunctionKeepsLinkOnUnsupportedTarget`,
+`TestSkillDanglingSinkCheckHandlesJunctions`, `TestCreateDirJunction`,
+`TestCreateDirJunctionRefusesATargetOffADriveLetter`,
+`TestResolveDirJunctions`.
 
 ### Windows Runtime Scanning
 

@@ -1565,6 +1565,11 @@ resource = "net_listen"
 calls = 1
 
 [[count]]
+path = "cmd/gc/symlink_preflight_test.go"
+resource = "listener_helper"
+calls = 1
+
+[[count]]
 path = "cmd/gc/telemetry_lifecycle_metrics_test.go"
 resource = "listener_helper"
 calls = 1

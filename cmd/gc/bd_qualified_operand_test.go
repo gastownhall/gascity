@@ -85,7 +85,7 @@ func inventoryOf(t *testing.T, name string) func() (*bdflags.Inventory, error) {
 // 1.5.0 inventory: only a positional operand of a qualified path counts, so
 // a flag value that starts with // is never refused.
 func TestBdQualifiedOperandRefusalWithInventory(t *testing.T) {
-	inv := inventoryOf(t, "bd-1.5.0")
+	inv := inventoryOf(t, "bd-1.5.1")
 	for _, argv := range bdQualifiedRefused {
 		msg, refused := bdOtherServiceRefusal(argv, false, inv)
 		if !refused {
@@ -122,7 +122,7 @@ func TestBdQualifiedOperandRefusalConsultsInventoryOnlyForSlashSlash(t *testing.
 	calls := 0
 	inv := func() (*bdflags.Inventory, error) {
 		calls++
-		return bdflags.InventoryByName("bd-1.5.0"), nil
+		return bdflags.InventoryByName("bd-1.5.1"), nil
 	}
 	if _, refused := bdOtherServiceRefusal([]string{"show", "gc-1"}, false, inv); refused || calls != 0 {
 		t.Fatalf("show gc-1: refused=%v, inventory calls=%d; want forwarded with no lookup", refused, calls)
@@ -226,7 +226,7 @@ var bdSplitIDOperandRefused = [][]string{
 // bead-id position is refused, both early (bdQualifiedOperandRefusal) and by
 // the split gate; free text, labels, names and flag values are not.
 func TestBdSplitRefusesQualifiedIDOperands(t *testing.T) {
-	inv := inventoryOf(t, "bd-1.5.0")
+	inv := inventoryOf(t, "bd-1.5.1")
 	pinned, _ := inv()
 	for _, argv := range bdSplitIDOperandRefused {
 		if msg, refused := bdOtherServiceRefusal(argv, true, inv); !refused || msg != bdQualifiedOperandRefusalMsg {
@@ -269,7 +269,7 @@ func TestBdSplitRefusesQualifiedIDOperands(t *testing.T) {
 // has no -R, and with no inventory at all.
 func TestBdOtherServiceRefusesTheRemoteFlag(t *testing.T) {
 	invs := map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.5.1":     inventoryOf(t, "bd-1.5.1"),
 		"bd-1.3.2":     inventoryOf(t, "bd-1.3.2"),
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	}
@@ -306,7 +306,7 @@ func TestBdOtherServiceRefusesTheRemoteFlag(t *testing.T) {
 // an ordinary id, and a // value of any other flag, are not.
 func TestBdOtherServiceRefusesNonIDValuesOfIDFlags(t *testing.T) {
 	for name, inv := range map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.5.1":     inventoryOf(t, "bd-1.5.1"),
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	} {
 		for _, argv := range [][]string{
@@ -457,7 +457,7 @@ func bdStoreFlagNamed(t *testing.T, long string) bdStoreFlag {
 // same name is kept, and nothing after -- is refused.
 func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
 	invs := map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.5.1":     inventoryOf(t, "bd-1.5.1"),
 		"bd-1.3.2":     inventoryOf(t, "bd-1.3.2"),
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	}
@@ -531,10 +531,10 @@ func TestBdOtherServiceRefusesEveryStoreFlag(t *testing.T) {
 // refused before any judge reads it, with or without an inventory; a
 // single-store city forwards it to bd after -- as a literal.
 func TestBdSplitRefusesDashOperands(t *testing.T) {
-	inv15 := inventoryOf(t, "bd-1.5.0")
+	inv15 := inventoryOf(t, "bd-1.5.1")
 	pinned, _ := inv15()
 	invs := map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inv15,
+		"bd-1.5.1":     inv15,
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	}
 	for _, bad := range []string{"-Rwork", "--db=/tmp/x", "-C/tmp/x", "--global"} {
@@ -562,7 +562,7 @@ func TestBdSplitRefusesDashOperands(t *testing.T) {
 // (every subcommand) are refused on every city, with or without an inventory.
 func TestBdOtherServiceRefusesConnectionVerbs(t *testing.T) {
 	for name, inv := range map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.5.1":     inventoryOf(t, "bd-1.5.1"),
 		"bd-1.4.2":     inventoryOf(t, "bd-1.4.2"),
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	} {
@@ -608,14 +608,14 @@ var bdIDFlagValueRefused = [][]string{
 // inventory, on single-store and split cities.
 func TestBdOtherServiceRefusesNonIDValuesOfEveryIDFlag(t *testing.T) {
 	for name, inv := range map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.5.1":     inventoryOf(t, "bd-1.5.1"),
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	} {
 		for _, split := range []bool{false, true} {
 			for _, argv := range bdIDFlagValueRefused {
 				if msg, refused := bdOtherServiceRefusal(argv, split, inv); !refused {
 					t.Errorf("%s split=%v: gc bd %s was forwarded: %q; want it refused", name, split, strings.Join(argv, " "), msg)
-				} else if name == "bd-1.5.0" && msg != bdQualifiedOperandRefusalMsg {
+				} else if name == "bd-1.5.1" && msg != bdQualifiedOperandRefusalMsg {
 					t.Errorf("%s split=%v: gc bd %s refusal = %q; want the qualified-operand refusal", name, split, strings.Join(argv, " "), msg)
 				}
 			}
@@ -670,7 +670,7 @@ func TestBdOtherServiceRefusesNonIDEntriesOfListValuedIDFlags(t *testing.T) {
 		{"list", "--id", "demo-1,demo-2"},
 	}
 	for name, inv := range map[string]func() (*bdflags.Inventory, error){
-		"bd-1.5.0":     inventoryOf(t, "bd-1.5.0"),
+		"bd-1.5.1":     inventoryOf(t, "bd-1.5.1"),
 		"no inventory": func() (*bdflags.Inventory, error) { return nil, errBdUninventoried },
 	} {
 		for _, split := range []bool{false, true} {

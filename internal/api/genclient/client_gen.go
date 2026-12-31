@@ -3236,6 +3236,9 @@ type ConversationTranscriptRecord struct {
 	Sequence          int64                `json:"Sequence"`
 	SourceSessionID   string               `json:"SourceSessionID"`
 	Text              string               `json:"Text"`
+
+	// Attribution Original adapter-asserted attribution strings; trusted only as far as the submitting adapter.
+	Attribution *map[string]string `json:"attribution,omitempty"`
 }
 
 // ConvoyAddInputBody defines model for ConvoyAddInputBody.
@@ -3645,15 +3648,18 @@ type ExternalAttachment struct {
 
 // ExternalInboundMessage defines model for ExternalInboundMessage.
 type ExternalInboundMessage struct {
-	Actor             ExternalActor         `json:"actor"`
-	Attachments       *[]ExternalAttachment `json:"attachments,omitempty"`
-	Conversation      ConversationRef       `json:"conversation"`
-	DedupKey          *string               `json:"dedup_key,omitempty"`
-	ExplicitTarget    *string               `json:"explicit_target,omitempty"`
-	ProviderMessageId string                `json:"provider_message_id"`
-	ReceivedAt        time.Time             `json:"received_at"`
-	ReplyToMessageId  *string               `json:"reply_to_message_id,omitempty"`
-	Text              string                `json:"text"`
+	Actor       ExternalActor         `json:"actor"`
+	Attachments *[]ExternalAttachment `json:"attachments,omitempty"`
+
+	// Attribution Adapter-defined attribution strings, asserted by the adapter; not independently verified.
+	Attribution       *map[string]string `json:"attribution,omitempty"`
+	Conversation      ConversationRef    `json:"conversation"`
+	DedupKey          *string            `json:"dedup_key,omitempty"`
+	ExplicitTarget    *string            `json:"explicit_target,omitempty"`
+	ProviderMessageId string             `json:"provider_message_id"`
+	ReceivedAt        time.Time          `json:"received_at"`
+	ReplyToMessageId  *string            `json:"reply_to_message_id,omitempty"`
+	Text              string             `json:"text"`
 }
 
 // ExtmsgAdapterInfo defines model for ExtmsgAdapterInfo.
@@ -9315,6 +9321,22 @@ type TypedEventStreamEnvelopeSessionDemandClaimDivergence struct {
 	Workflow         *WorkflowEventProjection            `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeSessionDialogDismissed defines model for TypedEventStreamEnvelopeSessionDialogDismissed.
+type TypedEventStreamEnvelopeSessionDialogDismissed struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          SessionLifecyclePayload  `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork defines model for TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.
 type TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork struct {
 	Actor            string                                   `json:"actor"`
@@ -11618,6 +11640,23 @@ type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence struct {
 	Workflow         *WorkflowEventProjection            `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeSessionDialogDismissed defines model for TypedTaggedEventStreamEnvelopeSessionDialogDismissed.
+type TypedTaggedEventStreamEnvelopeSessionDialogDismissed struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          SessionLifecyclePayload  `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork defines model for TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.
 type TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork struct {
 	Actor            string                                   `json:"actor"`
@@ -13254,6 +13293,9 @@ type GetV0CityByCityNameExtmsgTranscriptParams struct {
 
 	// ConversationId Conversation ID.
 	ConversationId *string `form:"conversation_id,omitempty" json:"conversation_id,omitempty"`
+
+	// ProviderMessageId Exact provider message ID within the conversation. Returns at most one persisted entry, including its adapter-asserted attribution; the sequence cursor still applies.
+	ProviderMessageId *string `form:"provider_message_id,omitempty" json:"provider_message_id,omitempty"`
 
 	// ParentConversationId Parent conversation ID.
 	ParentConversationId *string `form:"parent_conversation_id,omitempty" json:"parent_conversation_id,omitempty"`
@@ -20652,6 +20694,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionDemandCla
 	return err
 }
 
+// AsTypedEventStreamEnvelopeSessionDialogDismissed returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionDialogDismissed
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionDialogDismissed() (TypedEventStreamEnvelopeSessionDialogDismissed, error) {
+	var body TypedEventStreamEnvelopeSessionDialogDismissed
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeSessionDialogDismissed overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeSessionDialogDismissed
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeSessionDialogDismissed(v TypedEventStreamEnvelopeSessionDialogDismissed) error {
+	v.Type = "session.dialog_dismissed"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeSessionDialogDismissed performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeSessionDialogDismissed
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionDialogDismissed(v TypedEventStreamEnvelopeSessionDialogDismissed) error {
+	v.Type = "session.dialog_dismissed"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork() (TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork, error) {
 	var body TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
@@ -22218,6 +22288,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeSessionCreated()
 	case "session.demand_claim_divergence":
 		return t.AsTypedEventStreamEnvelopeSessionDemandClaimDivergence()
+	case "session.dialog_dismissed":
+		return t.AsTypedEventStreamEnvelopeSessionDialogDismissed()
 	case "session.drain_acked_with_assigned_work":
 		return t.AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork()
 	case "session.drain_fence_unavailable":
@@ -24821,6 +24893,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSess
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeSessionDialogDismissed returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionDialogDismissed
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionDialogDismissed() (TypedTaggedEventStreamEnvelopeSessionDialogDismissed, error) {
+	var body TypedTaggedEventStreamEnvelopeSessionDialogDismissed
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeSessionDialogDismissed overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeSessionDialogDismissed
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeSessionDialogDismissed(v TypedTaggedEventStreamEnvelopeSessionDialogDismissed) error {
+	v.Type = "session.dialog_dismissed"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeSessionDialogDismissed performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeSessionDialogDismissed
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSessionDialogDismissed(v TypedTaggedEventStreamEnvelopeSessionDialogDismissed) error {
+	v.Type = "session.dialog_dismissed"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork() (TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork, error) {
 	var body TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
@@ -26387,6 +26487,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeSessionCreated()
 	case "session.demand_claim_divergence":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence()
+	case "session.dialog_dismissed":
+		return t.AsTypedTaggedEventStreamEnvelopeSessionDialogDismissed()
 	case "session.drain_acked_with_assigned_work":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork()
 	case "session.drain_fence_unavailable":
@@ -33639,6 +33741,22 @@ func NewGetV0CityByCityNameExtmsgTranscriptRequest(server string, cityName strin
 		if params.ConversationId != nil {
 
 			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "conversation_id", *params.ConversationId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
+		if params.ProviderMessageId != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "provider_message_id", *params.ProviderMessageId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
 				return nil, err
 			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
 				return nil, err

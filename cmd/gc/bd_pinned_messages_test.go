@@ -93,7 +93,7 @@ func stubBdVerdictVersion(t *testing.T, version string) {
 }
 
 // assertNamesNoInventoryID fails when msg names a pinned inventory by id
-// ("bd-1.5.0"), which reads as a match.
+// ("bd-1.5.1"), which reads as a match.
 func assertNamesNoInventoryID(t *testing.T, what, msg string) {
 	t.Helper()
 	for _, inv := range bdflags.Inventories() {
@@ -130,7 +130,7 @@ func TestBdPinnedVersionListNamesVersionsNewestFirst(t *testing.T) {
 			t.Errorf("%s is above the supported bd range", inv.PinnedVersion())
 		}
 	}
-	if want := "bd 1.5.0-rc.2, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.0-rc.2,1.4.2,1.4.0" {
+	if want := "bd 1.5.1, 1.4.2 or 1.4.0"; list != want || strings.Join(labels, ",") != "1.5.1,1.4.2,1.4.0" {
 		t.Errorf("list = %q (%v), want %q", list, labels, want)
 	}
 }
@@ -161,8 +161,8 @@ func TestBdClosestPinned(t *testing.T) {
 // 1.5.x that changes five flags gc forwards is refused by the pinned-subset
 // rule with its version, path and short sha256, the pinned build of its
 // series, three one-line reasons plus "(and 2 more; run `gc doctor`)", the
-// pinned builds by version, and the closest build to install; never an
-// inventory id, a raw flag block or an override.
+// pinned builds by version, the closest build to install, and the override
+// command for its exact digest; never an inventory id or a raw flag block.
 func TestBdSplitRefusalNamesPinnedVersionsAndThreeDifferences(t *testing.T) {
 	newest := bdOSSPinnedBuilds()[0]
 	f := newTrustFixture(t, mutatedBdTree(t, newest.Name, fiveFlagChanges))
@@ -201,8 +201,10 @@ func TestBdSplitRefusalNamesPinnedVersionsAndThreeDifferences(t *testing.T) {
 	if shown != bdRefusalDiffLimit {
 		t.Errorf("refusal shows %d differences, want %d:\n%s", shown, bdRefusalDiffLimit, refusal)
 	}
-	if strings.Contains(strings.ToLower(refusal), "override") {
-		t.Errorf("refusal mentions an override, which does not exist: %s", refusal)
+	// A later build of the pinned series offers the override for its full
+	// digest, after the install remedy.
+	if !strings.Contains(refusal, "accept this exact build from a terminal with `gc storage vouch-bd --override --sha256 "+v.SHA256+"` (run it with --dry-run first") {
+		t.Errorf("refusal does not offer the override: %s", refusal)
 	}
 	if strings.Contains(refusal, "\n") {
 		t.Errorf("refusal spans lines: %q", refusal)
@@ -630,7 +632,7 @@ func TestBdVouchRefusalNamesVersionsNotIDs(t *testing.T) {
 // TestBdTrustRefusesADuplicatedListing: a bd whose root help lists a
 // command twice matches no pinned build, end to end.
 func TestBdTrustRefusesADuplicatedListing(t *testing.T) {
-	oss := bdflags.InventoryByName("bd-1.5.0")
+	oss := bdflags.InventoryByName("bd-1.5.1")
 	tree := bdflags.HelpTree{}
 	for p, v := range oss.HelpTree() {
 		tree[p] = v

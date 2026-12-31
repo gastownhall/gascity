@@ -36,6 +36,57 @@ type QueryTopology struct {
 	// rigs (promptQueryTopology). A topology built that way describes that
 	// agent's prompt, not the city.
 	FederatedReady bool
+	// WithheldContinuation builds the work query `gc hook --claim` re-reads a
+	// store with when every row its first read served there was withheld by the
+	// gc.work_outcome=blocked veto, which bd ready does not apply. The query and
+	// its tiers, in their order, are the generated ones, with two changes in
+	// every tier a claim takes rows from:
+	//   - the rows named in $GC_HOOK_WITHHELD are dropped right after the read,
+	//     before the tier picks or cuts anything;
+	//   - the tier's window grows by $GC_HOOK_CONTINUATION_EXTRA, so the
+	//     dropped rows still leave it full.
+	// Nothing in it reads a store unbounded. A custom work_query has no such
+	// variant.
+	WithheldContinuation bool
+}
+
+// Environment of a WithheldContinuation work query, set by `gc hook --claim`
+// for each continuation read.
+const (
+	// WorkQueryWithheldEnv names the comma-separated ids the claim's veto has
+	// withheld so far in the store being read.
+	WorkQueryWithheldEnv = "GC_HOOK_WITHHELD"
+	// WorkQueryContinuationExtraEnv names how many rows each claim tier's
+	// window grows by: the withheld ids so far, plus one page.
+	WorkQueryContinuationExtraEnv = "GC_HOOK_CONTINUATION_EXTRA"
+)
+
+// claimWindowLimitArg renders the --limit of a tier a claim takes rows from:
+// the tier's own window, or in the withheld continuation the window grown by
+// $GC_HOOK_CONTINUATION_EXTRA.
+func claimWindowLimitArg(window int, topo QueryTopology) string {
+	if !topo.WithheldContinuation {
+		return "--limit=" + strconv.Itoa(window)
+	}
+	return "--limit=$((" + strconv.Itoa(window) + " + ${" + WorkQueryContinuationExtraEnv + ":-0}))"
+}
+
+// excludeWithheldFilterScript drops, in place, the rows of the JSON array in
+// shellVar whose id is named in $GC_HOOK_WITHHELD. Outside the withheld
+// continuation it is empty, and inside it a read with nothing to drop costs no
+// jq process. Like excludeClaimantsFilterScript, it leaves an unaffected or
+// unparseable payload as it was.
+func excludeWithheldFilterScript(shellVar string, topo QueryTopology) string {
+	if !topo.WithheldContinuation {
+		return ""
+	}
+	pred := `((.id // "") as $gc_wid | (($ENV.` + WorkQueryWithheldEnv + ` // "") | split(",")) | any(.[]; . != "" and . == $gc_wid))`
+	filter := `if type == "array" and any(.[]; ` + pred + `) then [.[] | select((` + pred + `) | not)] else empty end`
+	v := `"$` + shellVar + `"`
+	return `if [ -n "$` + WorkQueryWithheldEnv + `" ] && [ -n ` + v + ` ] && [ ` + v + ` != "[]" ]; then ` +
+		`gc_unwithheld=$(printf "%s" ` + v + ` | jq -c ` + shellquote.Quote(filter) + ` 2>/dev/null); ` +
+		`[ -n "$gc_unwithheld" ] && ` + shellVar + `="$gc_unwithheld"; ` +
+		`fi; `
 }
 
 // includeEphemeralReady reports whether generated ready reads may ask for the
@@ -724,6 +775,7 @@ func legacyEphemeralPoolDemandFromSnapshotShell(shellVar string, limit int, topo
 	}
 	filter := legacyEphemeralPoolDemandFilterJQ(limit)
 	return ephemeralStatusSnapshotShell("open_ephemeral", "open") +
+		excludeWithheldFilterScript("open_ephemeral", topo) +
 		shellVar + `=$({ printf "%s" "$open_ephemeral" | jq --arg target "$target" ` + shellquote.Quote(filter) + ` 2>/dev/null; } || printf "[]"); `
 }
 
@@ -744,19 +796,14 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`gc_routed_window="$r"; ` +
 		readClientFilterScript(poolDemandReadFilter(), "r", topo) +
 		excludeClaimantsFilterScript("r") +
-		// A full window that filtered to nothing may still have allowed work
-		// past it, so re-read the queue unbounded. Only this case pays for it.
-		`if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
-		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
-		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
-		readClientFilterScript(poolDemandReadFilter(), "r", topo) +
-		excludeClaimantsFilterScript("r") +
-		`fi; ` +
+		excludeWithheldFilterScript("r", topo) +
+		routedUnboundedRereadScript(reader, topo) +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell(claimWindowLimitArg(20, topo), topo) + `)` + workQueryReadFailure(reader) + `; ` +
 		readClientFilterScript(poolDemandMigrationReadFilter(), "legacy_candidates", topo) +
 		excludeClaimantsFilterScript("legacy_candidates") +
+		excludeWithheldFilterScript("legacy_candidates", topo) +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", 20, topo) +
@@ -765,6 +812,23 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `
+}
+
+// routedUnboundedRereadScript re-reads the routed queue unbounded when a full
+// window filtered to nothing: allowed work may still sit past it, and only
+// this case pays for the read. The withheld continuation has no such read: its
+// window is already grown past the rows it drops, and it reads nothing
+// unbounded.
+func routedUnboundedRereadScript(reader string, topo QueryTopology) string {
+	if topo.WithheldContinuation {
+		return ""
+	}
+	return `if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
+		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
+		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		readClientFilterScript(poolDemandReadFilter(), "r", topo) +
+		excludeClaimantsFilterScript("r") +
+		`fi; `
 }
 
 // preferExecutablePoolDemandScript post-filters the routed ready result in two
@@ -814,7 +878,7 @@ func routedReadyTierCommand(topo QueryTopology) string {
 	// routed work behind it to fall through to instead of idle-exiting; the
 	// hook layer (filterUnreadyHookCandidates) strips the blocked head from
 	// the result.
-	return bdReadyPoolDemandShell("--limit="+strconv.Itoa(RoutedReadyClaimWindow), topo)
+	return bdReadyPoolDemandShell(claimWindowLimitArg(RoutedReadyClaimWindow, topo), topo)
 }
 
 // poolDemandCountShell emits the reconciler count-form for target: it counts
@@ -1227,9 +1291,10 @@ func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 	reader := readyReaderCommand(topo.FederatedReady)
 	return `r=$(` + reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
 		` --assignee="$` + shellVar + `"` + excludeLabelArgs(beadmeta.DispatchHoldLabels) +
-		` --json --limit=1)` +
+		` --json ` + claimWindowLimitArg(1, topo) + `)` +
 		workQueryReadFailure(reader) + `; ` +
-		excludeClaimantsFilterScript("r")
+		excludeClaimantsFilterScript("r") +
+		excludeWithheldFilterScript("r", topo)
 }
 
 func standardAssignedReadyWorkQueryScript(topo QueryTopology) string {
@@ -1375,6 +1440,7 @@ func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) stri
 	fastFilter := legacyEphemeralReadyFilterJQ(selector, 1, false)
 	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(selector, 1, false)
 	return ephemeralStatusSnapshotShell("open_ephemeral", "open") +
+		excludeWithheldFilterScript("open_ephemeral", topo) +
 		`r=$(printf "%s" "$open_ephemeral" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(fastFilter) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`r=$(printf "%s" "$open_ephemeral" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(slowFilter) + ` 2>/dev/null); ` +
@@ -1447,7 +1513,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 	reader := readyReaderCommand(topo.FederatedReady)
 	filter := graphAnchorReadFilter()
 	readyCommand := reader + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
-		filter.metadataArgs() + filter.unassignedArg() + PoolDemandServeRulesForQuery().excludeArgs() + ` --json --sort oldest --limit=20`
+		filter.metadataArgs() + filter.unassignedArg() + PoolDemandServeRulesForQuery().excludeArgs() + ` --json --sort oldest ` + claimWindowLimitArg(20, topo)
 	return `probe_assigned_graph_anchor_ready() { ` +
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
@@ -1457,6 +1523,7 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 		`r=$(` + readyCommand + `)` + workQueryReadFailure(reader) + `; ` +
 		readClientFilterScript(filter, "r", topo) +
 		excludeClaimantsFilterScript("r") +
+		excludeWithheldFilterScript("r", topo) +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `

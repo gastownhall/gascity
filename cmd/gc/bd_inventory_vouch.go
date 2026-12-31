@@ -146,6 +146,9 @@ func vouchBdForScope(cityPath string, target execStoreTarget) (bdVouch, error) {
 // sha256, inventory set and inventory with no further check, so a subset or
 // override admission (or a malformed verdict) is never written here.
 func bdVouchFromVerdict(binaryPath string, v bdTrustVerdict) (bdVouch, error) {
+	if v.Match == bdMatchOverride {
+		return bdVouch{}, fmt.Errorf("refusing to vouch: %s is admitted by an operator override against bd %s, not an exact match, and the vouch file holds exact matches only", bdBinaryLabel(v.Version, binaryPath, v.SHA256), bdInventoryLabel(v.AdmittedInventory))
+	}
 	if adm, ok := bdAdmissionFromVerdict(v); ok && !adm.exact() {
 		return bdVouch{}, fmt.Errorf("refusing to vouch: %s is admitted as a later build of bd %s, not an exact match, and the vouch file holds exact matches only; gc bd already admits it without a vouch, and gc doctor lists what differs", bdBinaryLabel(v.Version, binaryPath, v.SHA256), bdPinnedBuildLabel(adm.inv))
 	}
@@ -157,9 +160,13 @@ func bdVouchFromVerdict(binaryPath string, v bdTrustVerdict) (bdVouch, error) {
 
 const storageVouchBdVerb = "vouch-bd"
 
-// newStorageVouchBdCmd is `gc storage vouch-bd [--rig <name>]`.
+// newStorageVouchBdCmd is `gc storage vouch-bd [--rig <name>]`, and
+// `gc storage vouch-bd --override --sha256 <digest> [--rig <name>]
+// [--note <text>] [--dry-run]` (overrideBdForScope).
 func newStorageVouchBdCmd(surface storageCommandSurface, stdout, stderr io.Writer) *cobra.Command {
 	var rigName string
+	var override bdOverrideRequest
+	var overrideFlag bool
 	cmd := &cobra.Command{
 		Use:          storageVouchBdVerb,
 		Short:        "Walk a scope's bd and, if it matches a pinned gc bd inventory, vouch for it",
@@ -177,8 +184,31 @@ The vouch is a convenience, not a security boundary: gc doctor re-walks
 binaries and reports a mismatch, and the first admission by a vouch in each
 gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
-binary again.`,
-		RunE: func(*cobra.Command, []string) error {
+binary again.
+
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.`,
+		RunE: func(c *cobra.Command, _ []string) error {
+			if !overrideFlag {
+				for _, name := range []string{"sha256", "note", "dry-run"} {
+					if c.Flags().Changed(name) {
+						fmt.Fprintf(stderr, "gc %s %s: --%s is for --override\n", surface.Namespace, storageVouchBdVerb, name) //nolint:errcheck // best-effort stderr
+						return errExit
+					}
+				}
+			} else if why := bdOverrideFlagsProblem(override); why != "" {
+				fmt.Fprintf(stderr, "gc %s %s: %s\n", surface.Namespace, storageVouchBdVerb, why) //nolint:errcheck // best-effort stderr
+				return errExit
+			}
 			request, err := resolveStorageOperatorRequest()
 			if err != nil {
 				fmt.Fprintf(stderr, "gc %s %s: %v\n", surface.Namespace, storageVouchBdVerb, err) //nolint:errcheck // best-effort stderr
@@ -188,6 +218,13 @@ binary again.`,
 			if err != nil {
 				fmt.Fprintf(stderr, "gc %s %s: %v\n", surface.Namespace, storageVouchBdVerb, err) //nolint:errcheck // best-effort stderr
 				return errExit
+			}
+			if overrideFlag {
+				if err := overrideBdForScope(request.CityPath, target, override, stdout); err != nil {
+					fmt.Fprintf(stderr, "gc %s %s --override: %v\n", surface.Namespace, storageVouchBdVerb, err) //nolint:errcheck // best-effort stderr
+					return errExit
+				}
+				return nil
 			}
 			vouch, err := vouchBdForScope(request.CityPath, target)
 			if err != nil {
@@ -199,7 +236,23 @@ binary again.`,
 		},
 	}
 	cmd.Flags().StringVar(&rigName, "rig", "", "vouch for this rig's bd instead of the city's")
+	cmd.Flags().BoolVar(&overrideFlag, "override", false, "record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only)")
+	cmd.Flags().StringVar(&override.sha256, "sha256", "", "with --override: the full sha256 of the bd binary gc runs for the scope")
+	cmd.Flags().StringVar(&override.note, "note", "", "with --override: a note recorded with the override, which gc doctor shows")
+	cmd.Flags().BoolVar(&override.dryRun, "dry-run", false, "with --override: print what gc bd would refuse on the build, and write no record and no event")
 	return cmd
+}
+
+// bdOverrideFlagsProblem checks --override's flags: a full lower-case hex
+// sha256, and a one-line note.
+func bdOverrideFlagsProblem(req bdOverrideRequest) string {
+	if len(req.sha256) != 64 || strings.Trim(req.sha256, "0123456789abcdef") != "" {
+		return "--override needs --sha256 with the binary's full sha256 (64 lower-case hex digits); gc bd's refusal prints it"
+	}
+	if strings.ContainsFunc(req.note, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "--note must be one line of text"
+	}
+	return ""
 }
 
 // vouchBdTarget is the city scope, or the named rig's.

@@ -23,6 +23,9 @@ that `gc init` created single-store (`--storage=single`, a remote session
 runtime, or a bd a split city does not run). It is short because the design
 is: swap the config, run one command, start the city.
 
+For what split storage is and what it changes, read
+[Understanding Sessions and Split Storage](/guides/understanding-sessions) first.
+
 ## Before you start
 
 - **Take a backup.** The migration proves equality before recording anything,
@@ -155,15 +158,44 @@ why the next thing that happens is a refusal, not a boot.
 
 ## Step 2: watch the boot refuse
 
-Start the city. It will not start:
+Start the city. It will not start. The refusal counts what tripped it, by
+class and type, and names up to five of the ids (never a title or a body):
 
 ```
-gc start: [storage.classes] assign graph/sessions/messaging/orders/nudges to
-binding "infra", but this city has not migrated onto it: that state still
-lives in the work store and no convergence marker exists at
-<path>/.gc/store/infra.migrated. Boot never migrates. Run:
-gc storage migrate --from-work
+gc start: the work store holds 412 infrastructure bead(s) (workflow/formula
+steps 300 [molecule 40, task 260]; mail 52 [message 52]; sessions 48 [gate 6,
+session 42]; order runs 12 [task 12]; ids gc-101, gc-102, gc-103, gc-104,
+gc-105 and 407 more), and no convergence marker exists at
+<path>/.gc/store/infra.migrated. [storage.classes] assign
+graph/sessions/messaging/orders/nudges to binding "infra", and a city with no
+marker starts only over a work store that holds no infrastructure bead; over
+work beads alone it would have started. This boot also could not read that
+binding: the binding root <path>/.gc/store does not exist, which reads the
+same whether this city never cut over or its binding is not mounted right
+now. A binding root nothing has created yet is the normal state before a
+first start, but an absence read from a directory this boot could not look
+inside is not evidence: if <path>/.gc/store is a volume that is not mounted,
+mount it and start again, because copying the retained work store onto a
+bare mountpoint leaves two divergent infrastructure stores. A city that has
+never run has no infrastructure state of its own, so for a new city these
+rows come from ANOTHER city, or an older single-store city, that used this
+store. If this city IS that older city adding [storage] (or its successor,
+and that city will never run again), run `gc storage migrate --from-work`.
+It copies these rows into binding "infra" and then DELETES them from the work
+store, so run it only if no other city, on this machine or any other, uses
+this store: this command cannot see a city on another machine. Otherwise
+start this city on a store without them (an empty or work-only project); one
+store per city. Boot never migrates. See
+docs/runbooks/split-storage-classes.md, "Starting a split city on a store
+that already has beads". Do NOT revert [storage.classes] to "work": the
+binding is not provably empty (the binding root <path>/.gc/store does not
+exist, ...), so the revert would abandon every infrastructure bead that
+exists only there. Resolve the reason above and start again.
 ```
+
+On this path the city upgrading in place *is* the older city the message
+describes, so the migration below is the remedy. The binding root does not
+exist yet because nothing has created it; that is expected here.
 
 This is the design working. **Boot never migrates.** A booting binary cannot
 know whether some other process is still writing to the source, so it refuses
@@ -726,6 +758,87 @@ literal:
 - one whose `<id>` another work store holds (a rig's, or the city's for a
   rig's row) is left for you.
 
+## Starting a split city on a store that already has beads
+
+A city's first start, with no convergence marker in `.gc/store`, creates
+`.gc/store` only when the work store holds no infrastructure bead: no
+session, mail, workflow or formula step, order run, or queued nudge. Work
+beads do not count, and neither do the presence records gc 1.6 cities write.
+What happens depends on what the store holds:
+
+- **Work beads only** (a project only split cities have used, or one you
+  filled with `bd`): the city starts. Its first start creates an empty
+  `.gc/store`, records an empty proven copy and a marker, and serves. Nothing
+  is migrated.
+- **Infrastructure beads** (left by a 1.5.x city, a city made with
+  `--storage=single`, or stray writes): the first start refuses. The refusal
+  counts the rows by class and type and names up to five ids; `gc storage
+  status` also counts them (`source: N infrastructure bead(s) retained in the
+  work store`). A city that has never run has no infrastructure state of its
+  own, so on a new city these rows belong to another city. You have two
+  choices:
+  - **This city is that older city adding `[storage]`, or replaces it and it
+    will never run again, on this machine or any other:** run
+    `gc storage migrate --from-work --fleet-stopped` (Steps 3 and 4). The
+    migration adopts that state: it copies the rows into this city's
+    `.gc/store`, proves the copy, backs them up to
+    `.gc/store/infra.retained-source.jsonl`, and **deletes them from the
+    store**. It cannot see a city on another machine; a city still running
+    there loses its sessions, mail, workflows, order history and nudges.
+  - **Otherwise:** start this city on a store that holds none, such as a new,
+    empty project or one that holds only work beads. This release has no
+    "start fresh" option that ignores another city's infrastructure beads.
+- **Another live city's store:** do not. One live city per store is the
+  supported shape (see "One live city per store" in
+  [Sharing a rig store](/guides/sharing-a-rig-store#one-live-city-per-store)), and `gc start`
+  refuses while the other city's presence record is live. Give each city its
+  own store.
+
+### Rebuilding a split city after losing `.gc/store`
+
+A split city keeps no infrastructure bead in its work store, so a city
+rebuilt against the same project (`bd connect`, `gc init`, `gc start`)
+starts, with an empty `.gc/store`:
+
+- Its work beads are all there.
+- Its sessions, mail, workflows in flight, order history and queued nudges
+  are gone. Orders may run again on their next schedule.
+- On a new host or directory, the first start waits until the lost city's
+  presence record expires, up to 10 minutes.
+
+The only way to keep that state across the loss of a machine is an
+off-machine backup of the whole `.gc/store` directory, restored **before the
+rebuilt city first starts**:
+
+1. While the city is stopped (`gc stop`), copy the whole directory off the
+   machine, for example
+   `tar -C <city> -czf /backup/city-store.tgz .gc/store`. It must include
+   `infra.migrated` and `infra.migrated.beads` along with the database.
+2. Rebuild the city without starting it. A plain `gc init` registers the
+   city with the supervisor and starts it, so pass `--no-start`:
+   `bd connect <url>`, then `gc init --no-start`.
+3. Remove any `.gc/store` in the city directory and unpack the backup in its
+   place: `tar -C <city> -xzf /backup/city-store.tgz`.
+4. Run `gc start`. The marker records the work store by its project id, so it
+   matches the same project.
+
+Do the swap only while the city is stopped. If `gc init` already started the
+city, run `gc stop` before step 3: swapping `.gc/store` under a running
+controller leaves it writing to the old database while new gc processes open
+the restored one, and loses what it wrote in between. Anything the rebuilt
+city wrote to its own new `.gc/store` before the swap is replaced by the
+backup. The binding snapshots that the `binding-snapshot` order takes are
+written inside the city directory, so they are lost with the machine, and in
+this release `gc storage snapshot restore --binding` cannot restore one onto
+a rebuilt city.
+
+If the rebuilt city refuses and names `gc storage migrate --from-work`, the
+work store holds infrastructure beads a split city should not have written
+there: stray writes from an older `gc` or a raw `bd`. Check them first with
+`gc storage status` and the ids the refusal names, because the migration
+moves them into `.gc/store` and deletes them from the store, including work
+beads that only a `gc.root_bead_id` marks as a workflow step.
+
 ## gc bd on split cities
 
 On a split city, `gc bd` is an allowlist. bd writes whatever it is told into
@@ -752,7 +865,7 @@ How a command gets through:
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
   inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
-  (bd 1.4.1 has the same tree), bd 1.5.0-rc.2 (pinned as bd-1.5.0), and
+  (bd 1.4.1 has the same tree), bd 1.5.1 (pinned as bd-1.5.1), and
   the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
   matches one is judged against that inventory. Any other is refused, with a
   `gc_bd.refused` event and a `gc doctor` error (check
@@ -765,9 +878,8 @@ How a command gets through:
 - **A later build of a pinned series can be admitted against its pin.** A
   bd whose tree is not identical to a pin, but that reports a version in a
   series gc supports (1.5 and 1.4, the series of the builds its remedies
-  name) at or above that series' newest pin (for example 1.5.1, 1.5.0
-  after 1.5.0-rc.2 by semantic-version precedence, or 1.4.3 against
-  1.4.2), is judged against that pin by the pinned-subset rule. It is admitted when everything
+  name) at or above that series' newest pin (for example 1.5.2 against
+  1.5.1, or 1.4.3 against 1.4.2), is judged against that pin by the pinned-subset rule. It is admitted when everything
   `gc bd` forwards, and every word and flag bd's command lookup uses on the
   way there, is unchanged:
   - every forwarded command and every command on the way to one (the root
@@ -834,6 +946,81 @@ How a command gets through:
   letters, digits and `-`; no section headers or flag-entry-shaped lines in
   a command's Long or Example text; cobra's default help flag is never
   hidden or redefined; and no visible allowlisted flag becomes hidden.
+- **An operator override admits one exact build the rule refuses.** For a
+  build in a supported pinned series, at or above that series' pin, that
+  the pinned-subset rule refused, the refusal prints the command to run
+  from a terminal:
+
+  ```
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] --dry-run
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] [--note <text>]
+  ```
+
+  - **Who can be overridden.** Only a Go build of bd's `cmd/bd`, not an
+    Enterprise build, with exactly gc's cobra (v1.10.2) and pflag (v1.0.10) as released modules,
+    reporting a version in a supported pinned OSS series at or above that
+    series' pin (bd 1.5.1 or later, or 1.4.2 or later). There is no
+    override for a cobra or pflag difference, another series, a version
+    below the pin or one gc cannot read, an Enterprise build, or any bd
+    1.3.x. An exact or subset match needs none, and the command says so.
+    `--sha256` must be the full digest of the binary gc runs for that scope.
+  - **Who can write one.** Only a terminal: the command refuses when
+    `GC_AGENT`, `GC_SESSION_ID` or `GC_ALIAS` is set, or when stdin is not
+    a terminal. `--dry-run` writes no record and no event, so it runs anywhere.
+  - **What it records.** `.gc/bd-inventory-override.json` (never the vouch
+    file, which holds exact matches only, and in a shape no older gc reads
+    as a vouch) gets the binary's path and sha256, the version it reports,
+    the pinned build of its series, your note, the time, who wrote it (from
+    the environment, so advisory), and the reasons the rule refused it
+    (for display only). A `gc_bd.override_written` event records it.
+    `--dry-run` prints the quarantine the override would apply now and the
+    reasons, and writes no record and no event.
+  - **Admission.** `gc bd` admits the build only while a record names
+    exactly that path and digest, checked at every admission, and only on a
+    fresh verdict under this gc's trust policy from a walk that read every
+    pinned path (a binary a record names is always walked in full). argv
+    still resolves against the series' pinned build. An override verdict is
+    cached for its own path and never reused for the same bytes elsewhere.
+  - **The quarantine.** On top of the pinned allowlist, `gc bd` refuses what
+    the build changed, recomputed at every admission from the current
+    verdict (never read from the record), so a gc that forwards more
+    commands quarantines a changed command it has just started forwarding:
+    - a forwarded or routing command that no longer answers as itself, with
+      every command below it, and the whole parent when it is a child of a
+      command whose subcommands `gc bd` forwards; for a word listed twice,
+      the pinned command it names (and that whole parent);
+    - the whole forwarding parent when it lists a new subcommand or a child
+      gains or loses an alias;
+    - each pinned flag whose shorthand, value name, no-value default or
+      type changed, that was removed or newly deprecated, or whose name or
+      shorthand a new flag reuses, on that command; every pinned flag of a
+      flag block gc cannot read;
+    - the whole command when a pinned flag's default changed (or gc cannot
+      read it), since every argv that omits the flag gets the new default;
+      when that flag is persistent there or inherited, every command below
+      it too;
+    - each flag name a command on the way changed so bd's lookup reads it
+      differently, wherever an argv carries it.
+
+    A quarantined flag is refused in every spelling (`--name`,
+    `--name=value`, `-x`, inside a run such as `-fx`, `-xVALUE`, `-x=value`);
+    after `--` everything is a positional. A judged verb whose own check
+    reads something quarantined (`mol burn` reads `list --parent ... --json`
+    and `dep list --direction=up --json`; `mol wisp gc` reads its own
+    `--dry-run --json`) is refused. `--help` is forwarded only for a
+    command the walk proved that the quarantine leaves alone. The refusal is
+    one line, for example:
+    ``gc bd: `close -m` is quarantined for this bd build (flag changed from
+    the pinned 1.5.1); run `gc doctor` for the list.``
+  - **Revoking it.** Remove the binary's entry from
+    `.gc/bd-inventory-override.json` (or the file). The next `gc bd` call
+    refuses the build. A bd with other bytes at that path has another
+    digest, so the override no longer applies, and the refusal says so.
+  - **Doctor.** `bd-command-inventory` reports every override as a warning,
+    never OK and never an error: when and by whom it was written, the note,
+    the current quarantine (20 lines; `--verbose` shows every one) and the
+    reasons. A record whose binary has since changed, or that no scope
+    runs, is a warning with the remedy.
 - **Every command must answer as itself.** gc credits a `--help` output to
   a command only when it has cobra's shape for the pinned command: one
   Usage section, every line of it starting `bd `, holding a use line naming
@@ -853,7 +1040,7 @@ How a command gets through:
   an alias must also list that alias.
   This covers every walked command, every child of a
   command whose subcommands gc forwards, and every pinned alias of a command
-  on the way to one `gc bd` forwards. bd 1.5.0-rc.2 has eight such aliases
+  on the way to one `gc bd` forwards. bd 1.5.1 has eight such aliases
   (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
   `view`), each run once more as `bd <alias> --help`. No listing may name a
   word twice. The root's usage must also show the pinned root's runnable
@@ -918,8 +1105,9 @@ How a command gets through:
   or an existing vouch, and, only if its tree matches, records the binary's
   path, its bytes (sha256), the inventory and this gc's inventory set in
   `.gc/bd-inventory-vouch.json`. That binary is then admitted without a walk.
-  A later build admitted by the pinned-subset rule is never vouched for
-  (`gc bd` admits it from its cached verdict).
+  A later build admitted by the pinned-subset rule, or by an operator
+  override, is never vouched for (`gc bd` admits it from its cached
+  verdict, and an override from its own file).
   The first admission by a vouch in each gc process (from the vouch or from
   the cached verdict it produced) records a `gc_bd.vouch_used` event. A
   binary that matches nothing is refused and nothing is written. A gc whose

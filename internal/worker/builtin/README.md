@@ -102,7 +102,7 @@ Deterministic tests against a fake transport: the machinery around the CLI.
   through normalization, including a still-open tool call at the tail.
 
 Additionally, startup command/config materialization (`WC-START-001/002`),
-initial-message delivery semantics (`WC-INPUT-001…005`), instance-local
+initial-message delivery semantics (`WC-INPUT-001…006`), instance-local
 interaction dedup (`WC-INT-004`), and the real tmux transport proof
 (`WC-TRANSPORT-001`) are enforced for **every profile** by
 `make test-worker-core-phase2` and `make test-worker-core-phase2-real-transport`;

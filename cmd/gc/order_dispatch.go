@@ -1005,8 +1005,12 @@ func (m *memoryOrderDispatcher) openWorkGateShut(ctx context.Context, cand *orde
 	if a.NoWorkGate {
 		return false
 	}
+	// An open root-only wisp holds the gate only while it is claimed or younger
+	// than this order's root bound; past it the root is abandoned and the order
+	// may pour again (see orderRunRootInFlightBound).
+	abandoned := orderRootAbandoned(now, orderRunRootInFlightBound(a))
 	hasOpenWork, err := gateOpenWorkBounded(ctx, orderGateTimeout, scoped, func() (bool, error) {
-		return trackingIndex.hasOpenWork(cand.gateStores, cand.gateStoreKeys, scoped, m.wispRootHasOpenWork, m.hasOpenWorkStrict)
+		return trackingIndex.hasOpenWork(cand.gateStores, cand.gateStoreKeys, scoped, m.wispRootHasOpenWork, abandoned, m.hasOpenWorkStrict)
 	})
 	if err != nil {
 		if m.gateFailClosed(ctx, a, scoped, err) {
@@ -1380,19 +1384,24 @@ func (idx *orderDispatchTrackingIndex) hasOpenTracking(
 // FAILED. There the index knows nothing, and answering "no open work" from a
 // hole is the duplicate-dispatch shape single-flight exists to prevent — so that
 // store, alone, pays the old per-order read and its error still propagates.
+//
+// abandoned names open roots that no longer count as in-flight work (see
+// orderRootAbandoned); it applies equally to indexed roots and to the fallback.
+// nil means no age bound.
 func (idx *orderDispatchTrackingIndex) hasOpenWork(
 	stores []beads.Store,
 	storeKeys []string,
 	scopedName string,
 	wispHasOpenWork func(beads.Store, beads.Bead) (bool, error),
-	fallback func(beads.Store, string) (bool, error),
+	abandoned func(beads.Bead) bool,
+	fallback func(beads.Store, string, func(beads.Bead) bool) (bool, error),
 ) (bool, error) {
 	for i, store := range stores {
 		if store == nil {
 			continue
 		}
 		if idx == nil {
-			open, err := fallback(store, scopedName)
+			open, err := fallback(store, scopedName, abandoned)
 			if err != nil {
 				return false, err
 			}
@@ -1405,7 +1414,7 @@ func (idx *orderDispatchTrackingIndex) hasOpenWork(
 		if err != nil {
 			// This store's index is a hole. Ask it directly rather than reading
 			// the hole as an absence of work.
-			open, ferr := fallback(store, scopedName)
+			open, ferr := fallback(store, scopedName, abandoned)
 			if ferr != nil {
 				return false, ferr
 			}
@@ -1422,6 +1431,9 @@ func (idx *orderDispatchTrackingIndex) hasOpenWork(
 			continue
 		}
 		for _, root := range summary.openRoots {
+			if abandoned != nil && abandoned(root) {
+				continue
+			}
 			open, err := wispHasOpenWork(store, root)
 			if err != nil {
 				return false, err
@@ -3102,7 +3114,14 @@ func (m *memoryOrderDispatcher) rigSuspendedByName(rigName string) bool {
 // cooldown gate from pouring duplicate wisps when the pool stalls
 // (tr-kds01, where 24h-interval digest wisps accumulated because the
 // pool never picked them up).
-func (m *memoryOrderDispatcher) hasOpenWorkStrict(store beads.Store, scopedName string) (bool, error) {
+//
+// Roots for which abandoned returns true are skipped. The dispatch gate passes
+// orderRootAbandoned with the order's own bound, so a root-only wisp (no step
+// beads; the root is the work) counts only while it is in_progress or younger
+// than that bound. Without it an unclaimed root-only wisp left open by a
+// stalled or restarted pool would hold the gate shut forever. A nil abandoned
+// means no age bound.
+func (m *memoryOrderDispatcher) hasOpenWorkStrict(store beads.Store, scopedName string, abandoned func(beads.Bead) bool) (bool, error) {
 	// The order-run:<scoped> single-flight list is a MIXED orders+graph read:
 	// the label rides both order-tracking beads (orders class) and wisp/molecule
 	// roots (graph class). Route it through the two-class edge so a graph-store
@@ -3113,7 +3132,50 @@ func (m *memoryOrderDispatcher) hasOpenWorkStrict(store beads.Store, scopedName 
 		beads.OrdersStore{Store: store},
 		beads.GraphStore{Store: store},
 	)
-	return front.HasOpenWork(scopedName, m.wispRootHasOpenWork)
+	return front.HasOpenWork(scopedName, m.wispRootHasOpenWork, abandoned)
+}
+
+// orderRunRootInFlightFloor is the minimum age bound for an open root-only
+// order wisp: younger than this it is in flight even for orders whose
+// interval is short or absent (cron, condition, event).
+const orderRunRootInFlightFloor = 30 * time.Minute
+
+// orderRunRootInFlightBound returns how long an unclaimed open root-only wisp
+// of order a counts as in flight: max(2 x the order's interval, 30m). Past
+// it, the root is treated as abandoned (the pool never claimed it, or the
+// city restarted under it) and the order may pour again.
+func orderRunRootInFlightBound(a orders.Order) time.Duration {
+	bound := orderRunRootInFlightFloor
+	if iv := strings.TrimSpace(a.Interval); iv != "" {
+		if d, err := time.ParseDuration(iv); err == nil && 2*d > bound {
+			bound = 2 * d
+		}
+	}
+	return bound
+}
+
+// orderRootOnlyWispInFlight reports whether an open root-only wisp still
+// counts as in-flight order work: it is claimed (in_progress), or it is
+// younger than bound. A non-positive bound or an unknown creation time keeps
+// the conservative answer (in flight).
+func orderRootOnlyWispInFlight(b beads.Bead, now time.Time, bound time.Duration) bool {
+	if b.Status == "in_progress" {
+		return true
+	}
+	if bound <= 0 || b.CreatedAt.IsZero() {
+		return true
+	}
+	return now.Sub(b.CreatedAt) < bound
+}
+
+// orderRootAbandoned returns the predicate the open-work gate uses to skip
+// abandoned roots: open root-only wisps that are no longer in flight at now
+// under bound (orderRootOnlyWispInFlight). Every other root shape is never
+// abandoned by age; its verdict stays with wispRootHasOpenWork.
+func orderRootAbandoned(now time.Time, bound time.Duration) func(beads.Bead) bool {
+	return func(b beads.Bead) bool {
+		return isOrderRootOnlyWispCandidate(b) && !orderRootOnlyWispInFlight(b, now, bound)
+	}
 }
 
 // wispRootHasOpenWork is the graph-owned half of the single-flight gate: given an
@@ -3121,7 +3183,8 @@ func (m *memoryOrderDispatcher) hasOpenWorkStrict(store beads.Store, scopedName 
 // whether the wisp/molecule root still has open work. A root-only wisp counts as
 // in-flight; a molecule root counts only if its subtree still has open
 // descendants. It stays in the controller because the subtree walk is graph
-// residual (molecule membership + graph traversal).
+// residual (molecule membership + graph traversal). The gate's age bound is
+// applied before this is asked (orderRootAbandoned).
 func (m *memoryOrderDispatcher) wispRootHasOpenWork(store beads.Store, b beads.Bead) (bool, error) {
 	if !isOrderWispRootCandidate(b) {
 		return false, nil
