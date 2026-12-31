@@ -122,6 +122,11 @@ func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 // config under a revision that already matches disk and never reload. Hashed
 // first, an edit that lands mid-load can only leave the revision older than
 // the content, which the next revision comparison turns into a reload.
+//
+// That holds only while the edit stays. One that a later edit undoes byte for
+// byte leaves the revision matching disk again, so the label alone cannot
+// detect it. The controller fences its API config edits from candidate loads
+// instead.
 type conventionRevisionInputs struct {
 	dirs   []string
 	hashes map[string]string

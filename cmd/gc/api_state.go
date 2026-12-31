@@ -204,18 +204,20 @@ type controllerState struct {
 	configMutationPending atomic.Bool
 	pendingConfigRev      string
 
-	// configTransactionMu fences multi-file config writes (API pack import
-	// add/remove and rig provisioning) from their first file write through
-	// controller publication. The runtime reload only TryLocks it around its
-	// candidate load, so it never reads a half-written generation and its read
-	// never waits behind a slow import. A transaction also holds publishMu for
-	// its whole body, pack fetch or rig provisioning included, so a reload whose
-	// candidate was read before the transaction began, and every other API
-	// config edit, waits at publication until the transaction ends. That stall
-	// is accepted: it is bounded by the transaction, and publication then
-	// rejects a candidate the transaction's generation superseded. Lock order:
-	// configTransactionMu, then publishMu, then the configedit.Editor lock,
-	// then updateMu, then mu.
+	// configTransactionMu fences API config writes from the runtime reload's
+	// candidate load: a single edit for the length of mutateAndPoke, and a
+	// multi-file transaction (API pack import add/remove and rig provisioning)
+	// from its first file write through controller publication. The runtime
+	// reload only TryLocks it around its candidate load, so it never reads a
+	// half-written or mid-edit generation and its read never waits behind a
+	// slow write. An API edit does wait out a candidate load in flight. A
+	// transaction also holds publishMu for its whole body, pack fetch or rig
+	// provisioning included, so a reload whose candidate was read before the
+	// transaction began, and every other API config edit, waits until the
+	// transaction ends. That stall is accepted: it is bounded by the
+	// transaction, and publication then rejects a candidate the transaction's
+	// generation superseded. Lock order: configTransactionMu, then publishMu,
+	// then the configedit.Editor lock, then updateMu, then mu.
 	configTransactionMu sync.Mutex
 
 	// rolloutFlags is the boot-latched rollout-gate snapshot: written once in
@@ -2702,9 +2704,10 @@ func (cs *controllerState) withConfigTransaction(fn func() error) error {
 	return cs.editor.Do(fn)
 }
 
-// tryWithConfigTransactionIdle runs fn only when no config transaction is in
-// flight and reports whether it ran. The runtime reload uses it for its
-// candidate load so it neither reads a half-written generation nor blocks.
+// tryWithConfigTransactionIdle runs fn only when no API config write (single
+// edit or transaction) is in progress and reports whether it ran. The runtime
+// reload uses it for its candidate load so it neither reads a half-written or
+// mid-edit generation nor blocks. API writes wait until fn returns.
 func (cs *controllerState) tryWithConfigTransactionIdle(fn func()) bool {
 	if !cs.configTransactionMu.TryLock() {
 		return false
@@ -3945,14 +3948,21 @@ func (cs *controllerState) mutateAndPoke(mutate func() error) error {
 	// A reload must not cache a rejected raw patch while publishing an older
 	// accepted composed config. This also serializes config snapshots across
 	// concurrent API edits, so rollback cannot overwrite another edit.
+	//
+	// The config transaction fence keeps the write out of a reload's candidate
+	// load. A load reads some files more than once, so an edit landing between
+	// the reads and then undone byte for byte by a later edit would publish
+	// the undone content under a revision that matches disk again.
+	cs.configTransactionMu.Lock()
+	defer cs.configTransactionMu.Unlock()
 	cs.publishMu.Lock()
 	defer cs.publishMu.Unlock()
 	return cs.mutateAndPokeLocked(mutate)
 }
 
 // mutateAndPokeLocked is mutateAndPoke for a config transaction, which
-// already holds publishMu (withConfigTransaction takes it before the
-// configedit.Editor lock).
+// already holds configTransactionMu and publishMu (withConfigTransaction
+// takes both before the configedit.Editor lock).
 func (cs *controllerState) mutateAndPokeLocked(mutate func() error) (err error) {
 	// The write changes the config files before it marks the reload pending,
 	// so ReadyWork must see it in progress throughout (configFreshness).

@@ -52,6 +52,14 @@ share the controller's publication transaction with runtime reloads. A rejected
 edit must remain absent from both disk and the API's cached raw config. Preserve
 that boundary when changing `mutateAndPoke` or runtime config publication.
 
+Every API config edit through `mutateAndPoke` or a config transaction also holds
+the config transaction fence, so it never overlaps a reload's candidate load: an
+edit waits out a load in flight, and a reload that finds an edit in progress
+reports failed and stays pending. A load reads some files more than once, and
+its revision label cannot detect an edit that a later edit undoes byte for byte,
+so the fence is what keeps undone content from being republished. Writes that
+bypass the API (a CLI command editing files, a text editor) are not fenced.
+
 The controller's config locks have one order: the config transaction fence
 (`configTransactionMu`), then the publication lock (`publishMu`), then the
 `configedit.Editor` lock, then `updateMu`, then `mu`. A multi-file config
@@ -61,7 +69,8 @@ lock first deadlocks against a plain edit, which holds the publication lock
 when it takes the Editor lock. The publication lock stays held across a
 transaction's pack fetch or rig provisioning, and across an API city or rig
 suspend or resume while it waits on the suspension fence; reload publication
-and other API edits wait out those bounded stalls.
+and other API edits wait out those bounded stalls, and reload candidate loads
+are deferred.
 
 ## Worker boundary exception
 

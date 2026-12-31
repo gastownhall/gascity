@@ -2649,17 +2649,20 @@ func (cr *CityRuntime) reloadConfig(
 }
 
 // errConfigTransactionInProgress reports a reload deferred because an API
-// config transaction (pack import add/remove, rig provisioning) is mid-write.
+// config write (a single edit, or a transaction such as pack import add/remove
+// or rig provisioning) is in progress.
 var errConfigTransactionInProgress = errors.New("config mutation in progress; reload retry scheduled")
 
 // loadReloadCandidate reads one candidate config generation. With a
-// controller state it reads only while no config transaction is in flight, so
-// a multi-file write is never observed half-done; it does not wait, so a slow
-// import cannot stall the reconciler at the read. A candidate read before a
-// transaction began still waits for it at publication (updateFromRuntime takes
-// the publication lock the transaction holds). That stall is accepted: it ends
-// with the transaction, and publication then rejects the candidate if the
-// transaction's generation superseded it.
+// controller state it reads only while no API config write is in progress, and
+// API writes wait until the read is done, so neither a half-done multi-file
+// write nor an edit landing between two of the load's reads is observed. It
+// does not wait itself, so a slow import cannot stall the reconciler at the
+// read. A candidate read before a transaction began still waits for it at
+// publication (updateFromRuntime takes the publication lock the transaction
+// holds). That stall is accepted: it ends with the transaction, and
+// publication then rejects the candidate if the transaction's generation
+// superseded it.
 func (cr *CityRuntime) loadReloadCandidate(configName, cityRoot string) (*reloadResult, error) {
 	if cr.cs == nil {
 		return tryReloadConfig(cr.tomlPath, configName, cityRoot)
@@ -2727,9 +2730,9 @@ func (cr *CityRuntime) reloadConfigTraced(
 	result, err := cr.loadReloadCandidate(configName, cityRoot)
 	if err != nil {
 		if errors.Is(err, errConfigTransactionInProgress) {
-			// Keep the reload pending without poking: the transaction pokes when
-			// it publishes, and an immediate retry would only hit the same held
-			// fence and spin reconciliation ticks.
+			// Keep the reload pending without poking: the write in progress
+			// pokes when it publishes, and an immediate retry would only hit the
+			// same held fence and spin reconciliation ticks.
 			cr.markConfigReloadPending()
 		}
 		if result != nil {
