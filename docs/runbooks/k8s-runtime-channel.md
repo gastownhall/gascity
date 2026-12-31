@@ -172,9 +172,10 @@ before you start the city.
 - **Replacing or losing the file strands running channel pods.** The pods hold
   keys derived from the old master key and cannot authenticate against the new
   one until they are relaunched.
-- **Rotation means drain, then replace.** Stop or relaunch the affected agent
-  pods first. Rotate the master key, or the pinned identity, only when no
-  channel pod is running.
+- **Rotation means drain, then replace.** Stop the affected agent pods first,
+  and keep them stopped until the city has restarted with the new key or
+  identity; then launch again. Rotate the master key, or the pinned identity,
+  only when no channel pod is running.
 - **Back the file up the way you back up any secret.** The city's secrets
   directory is excluded from city export.
 
@@ -324,13 +325,16 @@ master-key pieces of [section 2](#2-what-you-must-provide) exist, set
 and restart the city. New pods launch with the channel; existing pods stay
 as they were until they are relaunched.
 
-**Disabling.** Remove the endpoint and restart the city. Drain or relaunch
-pods that were launched with the channel first: they keep their channel
-annotation, and the provider never falls back to `pods/exec` for them.
+**Disabling.** First stop every pod that was launched with the channel. Keep
+them stopped, remove the endpoint, restart the city, and only then launch again.
+A relaunch is not enough: the pod keeps its channel annotation, and the provider
+never falls back to `pods/exec` for it.
 
 **Rotating the master key or the pinned identity.**
 
-1. Stop or relaunch every agent pod that was launched with the channel.
+1. Stop every agent pod that was launched with the channel, and keep it
+   stopped until the city has restarted (step 3). A relaunch is not enough: it
+   stays in the same pod, with the old key and pin.
 2. While none are running, replace the master key file, or remove both pinned
    identity files (`identity.crt` and `identity.key`).
 3. Restart the city, which creates a new pinned identity if the files are
