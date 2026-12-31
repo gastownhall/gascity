@@ -1942,11 +1942,11 @@ func (m *Manager) updateWakeStamp(id string, next func(current string) (string, 
 // A Stop failure is suppressed ONLY when the runtime was observed not running
 // beforehand (historical Suspend semantics: cleanup of an already-dead session
 // is best-effort). A failure to tear down a runtime that may have been live
-// (see runtimeMayBeLive) is reported: callers treat a nil return as "the seat stopped" — stopTargetsBounded
-// prints "Stopped agent", counts it, and records SessionStopped — so swallowing
-// it would make `gc stop` claim success over a pane that is still alive holding
-// its pool slot name, which is the exact condition this whole change exists to
-// surface.
+// (see runtimeMayBeLive) is reported: callers treat a nil return as "the seat
+// stopped" — stopTargetsBounded prints "Stopped agent", counts it, and records
+// SessionStopped — so swallowing it would make `gc stop` claim success over a
+// pane that is still alive holding its pool slot name, which is the exact
+// condition this whole change exists to surface.
 func (m *Manager) tearDownRuntimeForSuspend(sessName string) error {
 	if strings.TrimSpace(sessName) == "" {
 		return nil
