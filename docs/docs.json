@@ -180,7 +180,8 @@
             "pages": [
               "guides/capabilities-for-coding-agent-users",
               "guides/understanding-packs",
-              "guides/understanding-formulas"
+              "guides/understanding-formulas",
+              "guides/understanding-sessions"
             ]
           },
           {

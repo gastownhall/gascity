@@ -23,6 +23,9 @@ that `gc init` created single-store (`--storage=single`, a remote session
 runtime, or a bd a split city does not run). It is short because the design
 is: swap the config, run one command, start the city.
 
+For what split storage is and what it changes, read
+[Understanding Sessions and Split Storage](/guides/understanding-sessions) first.
+
 ## Before you start
 
 - **Take a backup.** The migration proves equality before recording anything,
