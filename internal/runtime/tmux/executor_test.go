@@ -394,6 +394,120 @@ func TestIsSessionRunningFallsBackToSessionExistsOnPaneQueryError(t *testing.T) 
 	}
 }
 
+func TestSessionRunningSaysWhenItCannotTell(t *testing.T) {
+	cause := errors.New("fork/exec: resource temporarily unavailable")
+	for _, tc := range []struct {
+		name        string
+		outs        []string
+		errs        []error
+		wantRunning bool
+		wantUnknown bool
+	}{
+		{name: "pane alive", outs: []string{"", "pane\t0"}, wantRunning: true},
+		{name: "pane dead", outs: []string{"", "pane\t1"}},
+		{name: "session not found", errs: []error{ErrSessionNotFound}},
+		{name: "no server", errs: []error{ErrNoServer}},
+		{name: "has-session failed", errs: []error{cause}, wantUnknown: true},
+		{name: "pane state failed", errs: []error{nil, cause}, wantRunning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := &Tmux{cfg: Config{SocketName: "x"}, exec: &fakeExecutor{outs: tc.outs, errs: tc.errs}}
+
+			running, err := tm.sessionRunning("runner")
+
+			if running != tc.wantRunning {
+				t.Errorf("sessionRunning = %v, want %v", running, tc.wantRunning)
+			}
+			if !tc.wantUnknown {
+				if err != nil {
+					t.Errorf("sessionRunning error = %v, want a definitive answer", err)
+				}
+				return
+			}
+			if !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, cause) {
+				t.Fatalf("sessionRunning error = %v, want runtime.ErrRuntimeUnavailable carrying the cause", err)
+			}
+			if !strings.Contains(err.Error(), "runner") {
+				t.Errorf("sessionRunning error = %q, want it to name the session", err)
+			}
+		})
+	}
+}
+
+// A failed pane read is "not running" only when tmux said the session or the
+// agent pane is gone. Any other failure is unknown, and the bool forms read an
+// unknown as alive.
+func TestRuntimeRunningClassifiesPaneReadErrors(t *testing.T) {
+	read := func(cause error) error { return fmt.Errorf("session gc-test: %w", cause) }
+	type row struct {
+		name    string
+		fx      heldNameTmux
+		unknown bool
+		cause   error
+	}
+	var rows []row
+	for _, c := range []struct {
+		name    string
+		cause   error
+		unknown bool
+	}{
+		{"session not found", ErrSessionNotFound, false},
+		{"no server", ErrNoServer, false},
+		{"no current target", ErrNoCurrentTarget, false},
+		{"agent pane gone", errAgentPaneGone, false},
+		{"agent pane ambiguous", errAgentPaneAmbiguous, true},
+		{"plain error", errors.New("tmux list-panes: signal: killed"), true},
+		{"tmux not on PATH", errors.New(`tmux list-panes: exec: "tmux": executable file not found in $PATH`), true},
+	} {
+		rows = append(rows,
+			row{"command read: " + c.name, heldNameTmux{paneCommandErr: read(c.cause)}, c.unknown, c.cause},
+			row{"PID read: " + c.name, heldNameTmux{paneCommand: "bash", panePIDErr: read(c.cause)}, c.unknown, c.cause})
+	}
+	rows = append(rows,
+		row{name: "empty command", fx: heldNameTmux{}, unknown: true},
+		// A blank pane_pid trims to GetPanePID's "empty PID" error.
+		row{name: "empty PID", fx: heldNameTmux{paneCommand: "bash", panePID: " "}, unknown: true})
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := tc.fx
+			tm := &Tmux{exec: &fx}
+
+			running, err := tm.runtimeRunning("gc-test", []string{"claude"})
+
+			if running {
+				t.Error("runtimeRunning = true, want false: no agent was seen")
+			}
+			if !tc.unknown {
+				if err != nil {
+					t.Errorf("runtimeRunning error = %v, want a definitive answer", err)
+				}
+				if tm.IsRuntimeRunning("gc-test", []string{"claude"}) {
+					t.Error("IsRuntimeRunning = true, want false for a gone session or agent pane")
+				}
+				return
+			}
+			if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				t.Fatalf("runtimeRunning error = %v, want runtime.ErrRuntimeUnavailable", err)
+			}
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Errorf("runtimeRunning error = %v, want it to carry %v", err, tc.cause)
+			}
+			if !tm.IsRuntimeRunning("gc-test", []string{"claude"}) || !tm.IsAgentAlive("gc-test") {
+				t.Error("IsRuntimeRunning or IsAgentAlive read the unverified agent as dead, want it alive")
+			}
+			if got := tm.CheckSessionHealth("gc-test", 0); got != SessionHealthy {
+				t.Errorf("CheckSessionHealth = %v over an unread pane, want %v", got, SessionHealthy)
+			}
+		})
+	}
+
+	fx := &heldNameTmux{}
+	if running, err := (&Tmux{exec: fx}).runtimeRunning("gc-test", nil); running || err != nil || len(fx.calls) != 0 {
+		t.Errorf("runtimeRunning with no process names = %v, %v after %q, want false, nil and no tmux call", running, err, fx.calls)
+	}
+}
+
 func TestProviderIsDeadRuntimeSessionRequiresEveryPaneDead(t *testing.T) {
 	fe := &fakeExecutor{
 		out: "1\n0",

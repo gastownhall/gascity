@@ -1559,7 +1559,7 @@ func (p *Provider) TeardownServer() error {
 type startOps interface {
 	createSession(name, workDir, command string, env map[string]string) error
 	respawnAgent(name, workDir, command string, env map[string]string) error
-	isSessionRunning(name string) bool
+	isSessionRunning(name string) (bool, error)
 	isRuntimeRunning(name string, processNames []string) (bool, error)
 	killSession(name string) error
 	waitForCommand(ctx context.Context, name string, timeout time.Duration) error
@@ -1695,8 +1695,8 @@ func (o *tmuxStartOps) respawnAgent(name, workDir, command string, env map[strin
 	return nil
 }
 
-func (o *tmuxStartOps) isSessionRunning(name string) bool {
-	return o.tm.IsSessionRunning(name)
+func (o *tmuxStartOps) isSessionRunning(name string) (bool, error) {
+	return o.tm.sessionRunning(name)
 }
 
 // isRuntimeRunning reports a process table it cannot read as an error
@@ -2141,7 +2141,7 @@ func ignoreDeadlineIfSessionAlive(ops startOps, name, stage string, err error) e
 	if hasErr != nil {
 		return fmt.Errorf("verifying session after ready deadline: %w", hasErr)
 	}
-	if alive && ops.isSessionRunning(name) {
+	if running, _ := ops.isSessionRunning(name); alive && running {
 		return nil
 	}
 	if alive {
@@ -2196,7 +2196,7 @@ func failIfSessionDiedDuringStartupProbe(ops startOps, name string) error {
 	if err != nil {
 		return fmt.Errorf("verifying session after startup probe: %w", err)
 	}
-	if alive && ops.isSessionRunning(name) {
+	if running, _ := ops.isSessionRunning(name); alive && running {
 		return nil
 	}
 	if alive {
@@ -2391,7 +2391,7 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 	if !alive {
 		return startupSessionDiedError(name)
 	}
-	if !ops.isSessionRunning(name) {
+	if running, _ := ops.isSessionRunning(name); !running {
 		return startupDeadSessionError(ops, name)
 	}
 
@@ -2777,7 +2777,7 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 
 	// Session exists but the pane is already dead (e.g. remain-on-exit corpse).
 	// Safe to recycle even when ProcessNames are unavailable.
-	if !ops.isSessionRunning(name) {
+	if held, _ := ops.isSessionRunning(name); !held {
 		if err := ops.killSession(name); err != nil {
 			return cleanupPromptFileOnError(promptFile, fmt.Errorf("killing dead session: %w", err))
 		}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/programstatus"
 )
 
 // heldNameToken is the GC_INSTANCE_TOKEN every start in this file supplies. It
@@ -44,6 +45,10 @@ type heldNameTmux struct {
 	// The kill plan's pane-state read asks for #{pane_pid} with #{pane_dead}
 	// and fails whatever panePID holds.
 	panePID string
+	// paneCommandErr, when set, fails the pane-command read (GetPaneCommand).
+	paneCommandErr error
+	// panePIDErr, when set, fails the pane-PID read (GetPanePID).
+	panePIDErr error
 	// liveToken is the GC_INSTANCE_TOKEN the session reports to show-environment.
 	liveToken string
 	// listRows answers list-panes -a.
@@ -74,6 +79,10 @@ func (h *heldNameTmux) execute(args []string) (string, error) {
 		format := args[len(args)-1]
 		if rest, ok := strings.CutPrefix(format, agentPaneMarkerFormat+"\t"); ok {
 			switch {
+			case rest == "#{pane_pid}" && h.panePIDErr != nil:
+				return "", h.panePIDErr
+			case rest == "#{pane_current_command}" && h.paneCommandErr != nil:
+				return "", h.paneCommandErr
 			case rest == "#{pane_pid}" && h.panePID != "":
 				return "pane\t" + h.panePID, nil
 			case strings.Contains(rest, "#{pane_pid}"):
@@ -283,5 +292,127 @@ func TestStartLegacyHeldNameRunsPreStartBeforeRefusal(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker); statErr != nil {
 		t.Errorf("pre_start marker: %v, want it left behind by the refused start", statErr)
+	}
+}
+
+// assertHeldNameDeferred checks a Start that could not tell whether the held
+// name's occupant is alive: it refuses the name, says the read failed, and
+// kills and recreates nothing.
+func assertHeldNameDeferred(t *testing.T, fx *heldNameTmux, err error) {
+	t.Helper()
+	t.Logf("tmux calls: %q", fx.calls)
+	if !errors.Is(err, runtime.ErrSessionExists) || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Errorf("Start = %v, want runtime.ErrSessionExists carrying runtime.ErrRuntimeUnavailable", err)
+	}
+	if kills := tmuxVerbCount(fx.calls, "kill-session"); kills != 0 {
+		t.Errorf("Start issued %d kill-session over a session it could not read, want 0", kills)
+	}
+	if creates := tmuxVerbCount(fx.calls, "start-server") + tmuxVerbCount(fx.calls, "new-session"); creates != 1 {
+		t.Errorf("Start issued %d creates, want only the one that found the name held", creates)
+	}
+}
+
+// A has-session that fails for a reason of its own (the fork failed, the call
+// timed out) is not tmux saying the session is gone.
+func TestStartHeldNameWithUnreadSessionLivenessKillsNothing(t *testing.T) {
+	confineStagedFiles(t)
+	cause := errors.New("fork/exec: resource temporarily unavailable")
+	fx := &heldNameTmux{
+		createErr:      ErrSessionExists,
+		hasSessionErrs: []error{cause},
+		liveToken:      heldNameToken,
+	}
+
+	err := newHeldNameProvider(fx).Start(context.Background(), "gc-test", heldNameConfig(false, []string{"claude"}))
+
+	assertHeldNameDeferred(t, fx, err)
+	if !errors.Is(err, cause) {
+		t.Errorf("Start = %v, want it to carry the has-session failure", err)
+	}
+}
+
+// The held session exists and its pane is not dead, but the read that would
+// say what runs in it fails. That is not a zombie.
+func TestStartHeldNameWithUnreadPaneKillsNothing(t *testing.T) {
+	unread := errors.New("tmux list-panes: signal: killed")
+	for _, tc := range []struct {
+		name string
+		fx   heldNameTmux
+	}{
+		{"shell pane, pane PID unread", heldNameTmux{paneCommand: "bash"}},
+		{"relay pane, pane PID unread", heldNameTmux{paneCommand: programstatus.CompanionName}},
+		{"empty pane command", heldNameTmux{paneCommand: ""}},
+		{"pane command unread", heldNameTmux{paneCommandErr: unread}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confineStagedFiles(t)
+			fx := tc.fx
+			fx.createErr = ErrSessionExists
+			fx.liveToken = heldNameToken
+
+			err := newHeldNameProvider(&fx).Start(context.Background(), "gc-test", heldNameConfig(false, []string{"claude"}))
+
+			assertHeldNameDeferred(t, &fx, err)
+		})
+	}
+}
+
+// tmux saying there is no such session is definitive: the legacy start goes on
+// to recycle the name.
+func TestStartHeldNameOverGoneSessionKillsItOnce(t *testing.T) {
+	confineStagedFiles(t)
+	fx := &heldNameTmux{
+		createErr:      ErrSessionExists,
+		hasSessionErrs: []error{ErrSessionNotFound},
+		// Another attempt's token, so the teardown after the failed recycle
+		// (the fixture's kill plan cannot read the pane) leaves the name alone
+		// and the one kill-session counted is the recycle's.
+		liveToken: "token-of-another-attempt",
+	}
+
+	err := newHeldNameProvider(fx).Start(context.Background(), "gc-test", heldNameConfig(false, []string{"claude"}))
+
+	t.Logf("Start = %v; tmux calls: %q", err, fx.calls)
+	if kills := tmuxVerbCount(fx.calls, "kill-session"); kills != 1 {
+		t.Errorf("Start issued %d kill-session over a session tmux reports gone, want 1", kills)
+	}
+}
+
+// The refusal of an unread session carries the failed read's text. Words in
+// that text must not turn the refusal into "the session is gone".
+func TestUnknownPaneLivenessIsNeverSessionGone(t *testing.T) {
+	stages := []struct {
+		name string
+		fx   func(cause error) *heldNameTmux
+	}{
+		{"has-session", func(cause error) *heldNameTmux {
+			return &heldNameTmux{hasSessionErrs: []error{cause}}
+		}},
+		{"pane command", func(cause error) *heldNameTmux {
+			return &heldNameTmux{paneCommandErr: cause}
+		}},
+		{"pane PID", func(cause error) *heldNameTmux {
+			return &heldNameTmux{paneCommand: "bash", panePIDErr: cause}
+		}},
+	}
+	for _, stage := range stages {
+		for _, text := range []string{"session not found", "not running", "not found", "no tmux server running"} {
+			t.Run(stage.name+"/"+text, func(t *testing.T) {
+				fx := stage.fx(errors.New(text))
+				fx.createErr = ErrSessionExists
+
+				err := ensureFreshSession(&tmuxStartOps{tm: &Tmux{exec: fx}}, "gc-test", heldNameConfig(false, []string{"claude"}))
+
+				if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+					t.Fatalf("ensureFreshSession = %v, want an error carrying runtime.ErrRuntimeUnavailable", err)
+				}
+				if runtime.IsSessionGone(err) {
+					t.Errorf("runtime.IsSessionGone(%v) = true, want false", err)
+				}
+				if kills := tmuxVerbCount(fx.calls, "kill-session"); kills != 0 {
+					t.Errorf("issued %d kill-session, want 0", kills)
+				}
+			})
+		}
 	}
 }

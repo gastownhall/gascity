@@ -61,6 +61,7 @@ type fakeStartOps struct {
 	respawnHook func()
 
 	isSessionRunningResult     *bool
+	isSessionRunningErr        error
 	isRuntimeRunningResult     bool
 	isRuntimeRunningErr        error
 	killErr                    error
@@ -136,15 +137,15 @@ func (f *fakeStartOps) respawnAgent(name, workDir, command string, env map[strin
 	return f.respawnErr
 }
 
-func (f *fakeStartOps) isSessionRunning(name string) bool {
+func (f *fakeStartOps) isSessionRunning(name string) (bool, error) {
 	f.calls = append(f.calls, startCall{
 		method: "isSessionRunning",
 		name:   name,
 	})
 	if f.isSessionRunningResult == nil {
-		return true
+		return true, f.isSessionRunningErr
 	}
-	return *f.isSessionRunningResult
+	return *f.isSessionRunningResult, f.isSessionRunningErr
 }
 
 func (f *fakeStartOps) isRuntimeRunning(name string, processNames []string) (bool, error) {
@@ -2983,6 +2984,52 @@ func TestEnsureFreshSession_UnknownLivenessRefusesHeldName(t *testing.T) {
 		t.Fatalf("ensureFreshSession = %v, want runtime.ErrSessionExists carrying runtime.ErrRuntimeUnavailable", err)
 	}
 	assertCallSequence(t, ops, []string{"createSession", "isSessionRunning", "isRuntimeRunning"})
+}
+
+// A has-session read that fails says nothing about the held session: the name
+// is refused, carrying the cause, and nothing is probed further, killed or
+// recreated. A definitive "not running" still recycles it.
+func TestEnsureFreshSession_UnknownSessionLivenessKillsNothing(t *testing.T) {
+	unknown := fmt.Errorf("%w: has-session: fork/exec: resource temporarily unavailable", runtime.ErrRuntimeUnavailable)
+	for _, tc := range []struct {
+		name    string
+		liveErr error
+		want    []string
+	}{
+		{"unknown", unknown, []string{"createSession", "isSessionRunning"}},
+		{"not running", nil, []string{"createSession", "isSessionRunning", "killSession", "createSession"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			running := false
+			ops := &fakeStartOps{
+				isSessionRunningResult: &running,
+				isSessionRunningErr:    tc.liveErr,
+				createErrs:             []error{ErrSessionExists},
+			}
+
+			err := ensureFreshSession(ops, "gc-test-unread", runtime.Config{
+				WorkDir:      t.TempDir(),
+				Command:      "claude",
+				PromptSuffix: "'" + strings.Repeat("x", maxInlinePromptLen+100) + "'",
+				ProcessNames: []string{"claude"},
+			})
+
+			assertCallSequence(t, ops, tc.want)
+			if tc.liveErr == nil {
+				if err != nil {
+					t.Fatalf("ensureFreshSession = %v, want the dead session recycled", err)
+				}
+				return
+			}
+			if !errors.Is(err, runtime.ErrSessionExists) || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				t.Fatalf("ensureFreshSession = %v, want runtime.ErrSessionExists carrying runtime.ErrRuntimeUnavailable", err)
+			}
+			promptFile := promptFileFromLongPromptCommand(t, ops.calls[0].command)
+			if _, statErr := os.Stat(promptFile); !os.IsNotExist(statErr) {
+				t.Errorf("prompt file should be removed after the refusal, stat err = %v", statErr)
+			}
+		})
+	}
 }
 
 func TestEnsureFreshSession_DuplicateNoProcessNames(t *testing.T) {

@@ -4844,6 +4844,11 @@ func (t *Tmux) sessionPanesDead(session string) (bool, error) {
 	return true, nil
 }
 
+// sessionRunning is the three-valued form of IsSessionRunning.
+func (t *Tmux) sessionRunning(session string) (bool, error) {
+	return t.IsSessionRunning(session), nil
+}
+
 // IsSessionRunning reports whether the tmux session exists and its primary pane
 // still has a live process. Dead panes kept by remain-on-exit are treated as
 // not running.
