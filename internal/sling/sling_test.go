@@ -3248,6 +3248,9 @@ func TestSlingAttachGraphFormulaReportsRestampWriteFailure(t *testing.T) {
 	if result.WorkflowID == "" {
 		t.Fatal("result.WorkflowID is empty, want the launched workflow root")
 	}
+	if result.SourceBeadID != source.ID || result.BeadID != result.WorkflowID {
+		t.Fatalf("result = %+v, want source bead %s and routed workflow root", result, source.ID)
+	}
 	if _, err := deps.Store.Get(result.WorkflowID); err != nil {
 		t.Fatalf("Get(root %s): %v", result.WorkflowID, err)
 	}
@@ -3783,6 +3786,9 @@ func TestDoSlingBatchGraphFormulaTreatsConvoyAsSingleInput(t *testing.T) {
 	}
 	if result.Method != "on-formula" || result.WorkflowID == "" {
 		t.Fatalf("result = %+v, want direct graph workflow attach", result)
+	}
+	if result.SourceBeadID != convoy.ID {
+		t.Fatalf("SourceBeadID = %q, want %q", result.SourceBeadID, convoy.ID)
 	}
 	root, err := deps.Store.Get(result.WorkflowID)
 	if err != nil {
