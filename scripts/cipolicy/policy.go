@@ -468,7 +468,7 @@ const (
 	// `bd init --help` into a variable and greps a here-string, so grep -q no
 	// longer ends a pipe under pipefail (SIGPIPE flipped a match into a miss);
 	// the step's script only, no new step, job, trigger, permission or secret.
-	expectedNightlyExecutionHash = "9be6f1cdfeb91a651e2d5bbf4b50faff3885be011e92a7a2d45472e9c686d016"
+	expectedNightlyExecutionHash = "beea1f98cab3350478047b8670d0263d188cbc4a6bc12bb0bc34c72e223c3105"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version

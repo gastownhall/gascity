@@ -1091,7 +1091,7 @@ archived_file_is_legacy_format() {
     local head
 
     git -C "$ARCHIVE_REPO" cat-file -e "HEAD:$path" 2>/dev/null || return 1
-    head=$(head -c 16 < <(git -C "$ARCHIVE_REPO" show "HEAD:$path" 2>/dev/null) | tr -d '[:space:]')
+    head=$(git -C "$ARCHIVE_REPO" show "HEAD:$path" 2>/dev/null | { head -c 16; cat >/dev/null; } | tr -d '[:space:]')
     case "$head" in
         '{"rows"'* | '{}') return 0 ;;
     esac

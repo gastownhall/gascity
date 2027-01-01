@@ -1196,7 +1196,7 @@ jobs:
           for lane in acceptance-realtime integration-packages-realtime; do
             if jq -e --arg lane "$lane" 'any(.[]; .lane == $lane)' <<<"$LANES" >/dev/null; then
               conclusion=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" \
-                --jq ".jobs[] | select(.name | endswith(\"bazel / $lane\")) | .conclusion" | head -n1)
+                --jq ".jobs[] | select(.name | endswith(\"bazel / $lane\")) | .conclusion" | sed -n '1p')
               [ -n "$conclusion" ] || conclusion="missing (the lane did not report)"
             else
               conclusion="not started (the Lanes step left it out of a scheduled run)"

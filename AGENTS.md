@@ -33,7 +33,7 @@ next to that code; read the matching file before changing it.
 | `internal/runtime/acp/` | `internal/runtime/acp/AGENTS.md` |
 | Session creation or lifecycle from `cmd/gc` or `internal/api` | `internal/worker/AGENTS.md` |
 | `internal/cliauth/`, `gc login`, `gc whoami` | `internal/cliauth/AGENTS.md` |
-| `scripts/`, test runners, or git hooks | `scripts/AGENTS.md` |
+| Shell, `scripts/`, test runners, hooks | `scripts/AGENTS.md` |
 | Any test | `TESTING.md` |
 | Anything under `docs/` | `.claude/skills/gascity-docs/SKILL.md` |
 | New SDK surface or a new primitive | `engdocs/contributors/primitive-test.md` |
@@ -244,7 +244,6 @@ becoming more useful as models improve — it becomes LESS useful instead.
   work is unrecoverable. To read a file at a ref use `git show <ref>:<path>`.
   To check something out, use your own worktree or a disposable
   `git worktree add`.
-- **Pipefail:** see `scripts/AGENTS.md`.
 - **Non-interactive shell:** `cp`, `mv`, and `rm` may be aliased to `-i` and
   hang an agent; use `cp -f`, `mv -f`, `rm -f`, `rm -rf`, `cp -rf`. Use
   `-o BatchMode=yes` for `ssh`/`scp`, `-y` for `apt-get`, and
