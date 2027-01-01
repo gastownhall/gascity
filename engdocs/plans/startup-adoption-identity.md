@@ -165,7 +165,8 @@ including relevant cmd/gc corpora. Filtered evidence uses
 checked. Run `make check`, `make check-hooks` and the matching integration or
 acceptance tiers for changed runtime/controller/CLI behavior under `TESTING.md`.
 Use `bazel run` for generators and commit `make bazel-sync` output for new tests
-or imports. No test or implementation has run as part of this plan.
+or imports. The new regression scenarios remain unexecuted, and planning authors no product fix.
+Repository validation of this document is recorded in the planning PR.
 
 Complexity acceptance means zero growth against pinned `GATE_BASE_SHA` (merge
 base against target outside a gate). If `make complexity-check` is green at that
