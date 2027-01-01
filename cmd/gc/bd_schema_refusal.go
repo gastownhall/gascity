@@ -286,8 +286,25 @@ func bdIdentity(bdPath string) string {
 // the next provider op that opens the database (the restart a migration's
 // steps end with). A city with no runtime directory yet records nothing.
 func noteBdSchemaOutput(cityPath, scopeRoot, bdPath, op, stderr string) {
-	refusal := parseBdSchemaRefusal(stderr)
-	if refusal == nil && !bdSchemaOpensDatabase[op] {
+	recordBdSchemaObservation(cityPath, scopeRoot, bdPath, parseBdSchemaRefusal(stderr), bdSchemaOpensDatabase[op])
+}
+
+// noteBdSchemaRefusal records bd's schema message in the stderr of a
+// provider-owned op that failed, as noteBdSchemaOutput records a warning on
+// one that succeeded: a refusal is what bd said about the database too, and
+// gc start, gc reload and gc doctor can name a scope gc cannot read only from
+// this record (#10456). Output with no schema message leaves the record as it
+// was: bd did not get to read the database, so its silence says nothing.
+func noteBdSchemaRefusal(cityPath, scopeRoot, bdPath, stderr string) {
+	recordBdSchemaObservation(cityPath, scopeRoot, bdPath, parseBdSchemaRefusal(stderr), false)
+}
+
+// recordBdSchemaObservation records refusal, bd's schema message about
+// scopeRoot, in the city's file. With no message (nil) it records that bd
+// opened the database with nothing to say, but only when opened says the op's
+// bd opened it; otherwise it leaves the file alone.
+func recordBdSchemaObservation(cityPath, scopeRoot, bdPath string, refusal *bdSchemaRefusal, opened bool) {
+	if refusal == nil && !opened {
 		return
 	}
 	bd := bdIdentity(bdPath)
