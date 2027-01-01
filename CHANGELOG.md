@@ -49,6 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drained, and input already terminal at a claim made before the workflow's
   own drain started.
 
+- **`gc start` and `gc doctor` name a rig whose database bd refuses.** After
+  an upgrade, a rig behind bd's proxy (the default) whose database the pinned
+  bd refused to open (one that bd 1.3 left at v66, under bd 1.5) was left
+  unserved while the city started, as documented, but `gc start` exited 0 with
+  no `bd schema:` line for it, and the `bd-schema` check of `gc doctor` warned
+  that the pinned bd had reported nothing about the database. Only the
+  supervisor log said that the rig was left unserved, with its steps. bd's
+  refusal is now recorded as its warnings are, so `gc start`, `gc reload` and
+  the `bd-schema` check of `gc doctor` print the rig's `bd schema:` line with
+  the steps that migrate it. The start still succeeds and leaves the rig
+  unserved until it is migrated. The upgrade page says so (#10456).
+
 ### Security
 
 - **Text gc sends to a session on Claude Code 2.1.340 or later no longer
