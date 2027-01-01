@@ -1931,12 +1931,18 @@ func (s *Server) proposeExtmsgNotice(id, message string) error {
 // to fit a lane op's payload.
 const extmsgNoticeCutNote = " [... cut to fit the notice; the conversation's transcript has the whole message]"
 
+// extmsgAttributionOmittedNote stands in an extmsg notice for attribution
+// that did not fit a lane op's payload.
+const extmsgAttributionOmittedNote = "Adapter-asserted attribution omitted to fit the notice; the conversation's transcript has all of it."
+
 // extmsgNotice is the member notice formatExtmsgNotifyReminder writes for r.
 // Under lane authority (message listed) the notice is a lane op, whose
 // payload is at most opjournal.MaxInlinePayload bytes: an inbound text too
 // long for it is cut at a rune boundary and says so (extmsgNoticeCutNote),
-// so the member is still notified. The conversation's transcript keeps the
-// whole message.
+// so the member is still notified. Attribution that leaves the text too
+// little room is omitted whole, never cut, since a partial assertion
+// misleads, and the notice says so (extmsgAttributionOmittedNote). The
+// conversation's transcript keeps the whole message and its attribution.
 func (s *Server) extmsgNotice(r extmsgNotifyReminder) string {
 	text := formatExtmsgNotifyReminder(r)
 	if len(text) <= opjournal.MaxInlinePayload || !s.laneExecutes(opjournal.KindMessage) {
@@ -1947,6 +1953,10 @@ func (s *Server) extmsgNotice(r extmsgNotifyReminder) string {
 	cut := r
 	cut.Text = ""
 	room := opjournal.MaxInlinePayload - len(formatExtmsgNotifyReminder(cut)) - len(extmsgNoticeCutNote)
+	if len(r.Attribution) > 0 && !r.AttributionOmitted && room < min(len(r.Text), opjournal.MaxInlinePayload/2) {
+		r.AttributionOmitted = true
+		return s.extmsgNotice(r)
+	}
 	cut.Text = cutUTF8(r.Text, room) + extmsgNoticeCutNote
 	return formatExtmsgNotifyReminder(cut)
 }

@@ -38,50 +38,40 @@ const (
 	// ControlDispatcherAgentName is the built-in deterministic control lane for
 	// graph.v2 workflow control beads.
 	ControlDispatcherAgentName = "control-dispatcher"
-	// controlDispatcherDefaultTracePathExpr is the watcher-safe default trace
-	// target for the control-dispatcher. The controller ignores the hidden .gc
-	// subtree recursively, so defaults must stay under it to avoid self-triggered
-	// config-watch churn. The trace intentionally stays a flat, well-known file
-	// under .gc/runtime because operators and tests tail a single canonical path.
-	//
-	// Per-dispatcher distinction (closes #1650) is layered on top in
-	// cmd/gc/template_resolve.go at session-spawn time: agentEnv there
-	// overrides GC_CONTROL_DISPATCHER_TRACE_DEFAULT with a per-name absolute
-	// path, which the ${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-...} expression
-	// below consumes. The shell template stays uniform so the trust decision
-	// lives in Go.
-	controlDispatcherDefaultTracePathExpr = `${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-${GC_CITY}/` + citylayout.RuntimeDataRoot + `/control-dispatcher-trace.log}`
-	// controlDispatcherTraceInit exports the resolved trace path. Explicit
-	// GC_WORKFLOW_TRACE overrides win first; otherwise the runtime injects a
-	// precomputed watcher-safe default trace path for the current city/session.
-	controlDispatcherTraceInit = `export GC_WORKFLOW_TRACE="${GC_WORKFLOW_TRACE:-` + controlDispatcherDefaultTracePathExpr + `}"`
-	// controlDispatcherTraceDirInit creates the parent directory for the
-	// resolved trace path. This preserves explicit GC_WORKFLOW_TRACE overrides
-	// instead of unconditionally depending on the default runtime root.
-	controlDispatcherTraceDirInit = `trace_dir="${GC_WORKFLOW_TRACE%/*}"; if [ "$trace_dir" = "$GC_WORKFLOW_TRACE" ]; then trace_dir="."; elif [ -z "$trace_dir" ]; then trace_dir="/"; fi; mkdir -p "$trace_dir"`
 	// ControlDispatcherStartCommand runs the built-in control-dispatcher worker.
-	// Wrapped in `sh -c` so any appended prompt suffix is ignored as $0.
 	// The control lane is kept resident and blocks on workflow-relevant city
 	// events instead of exiting after each one-shot drain.
 	//
-	// The trace log default is under .gc/runtime/ so it sits inside the
-	// controller's fsnotify exclusion (cmd/gc/controller.go shouldIgnoreConfigWatchEvent
+	// The command is the same text on every platform: {{.GCBin}} expands to
+	// the platform's way of running the exact binary GC_BIN names (see
+	// runtime.ShellGCCommand), and the rest is plain words both sh and
+	// PowerShell read alike. The agent name is single-quoted so PowerShell
+	// reads the unexpanded template as literal words too.
+	//
+	// Words appended to the command reach gc as arguments; nothing swallows
+	// them. The startup prompt stays off this command line because
+	// IsDeterministicControlDispatcher suppresses it for this agent and the
+	// core pack sets prompt_mode = "none".
+	//
+	// --follow resolves the workflow trace in Go (cmd/gc dispatch_runtime.go
+	// applyManagedWorkflowTraceDefault): GC_WORKFLOW_TRACE, else the
+	// per-dispatcher GC_CONTROL_DISPATCHER_TRACE_DEFAULT that
+	// cmd/gc/template_resolve.go injects (closes #1650), else the city default
+	// under .gc/runtime/. That keeps the trace inside the controller's
+	// fsnotify exclusion (cmd/gc/controller.go shouldIgnoreConfigWatchEvent
 	// excludes the .gc and .beads path segments). Placing it at city root
 	// caused every append to fire markDirty() through the watcher debouncer,
 	// which kept the patrol loop in continuous reconciliation and blew patrol
 	// cycle duration well past the configured patrol_interval. See
 	// engdocs/design/session-reconciler-tracing.md for the canonical
 	// .gc/runtime/ convention for trace data.
-	ControlDispatcherStartCommand = `sh -c '` + controlDispatcherTraceInit + `; ` + controlDispatcherTraceDirInit + `; exec "${GC_BIN:-gc}" convoy control --serve --follow ` + ControlDispatcherAgentName + `'`
+	ControlDispatcherStartCommand = `{{.GCBin}} convoy control --serve --follow '` + ControlDispatcherAgentName + `'`
 )
 
 // ControlDispatcherStartCommandFor returns the start command for a
-// control-dispatcher agent with the given qualified name. The shell-level
-// trace default is uniform across dispatchers; per-dispatcher distinction
-// (closes #1650) is injected via agentEnv in cmd/gc/template_resolve.go at
-// session-spawn time so the trust decision happens in Go.
+// control-dispatcher agent with the given qualified name.
 func ControlDispatcherStartCommandFor(qualifiedName string) string {
-	return `sh -c '` + controlDispatcherTraceInit + `; ` + controlDispatcherTraceDirInit + `; exec "${GC_BIN:-gc}" convoy control --serve --follow ` + qualifiedName + `'`
+	return `{{.GCBin}} convoy control --serve --follow '` + qualifiedName + `'`
 }
 
 // IsDeterministicControlDispatcher reports whether an agent is the providerless
@@ -1499,21 +1489,24 @@ type BeadsConfig struct {
 	// value through internal/rollout.Flags.AllowSchemaBehindMigrate, never
 	// this field directly.
 	AllowSchemaBehindMigrate *bool `toml:"allow_schema_behind_migrate,omitempty" jsonschema:"default=false"`
-	// MigrateCommand is the command gc's notices name for migrating an existing
-	// bd database whose schema is behind the beads library linked into gc (gc
+	// MigrateCommand is the migrate step gc's notices name for an existing bd
+	// database whose schema is behind the beads library linked into gc (gc
 	// start, gc reload and gc doctor's bd-schema check). gc never runs it:
 	// migrating an existing database is the operator's consent. It is a
 	// one-line Go text/template rendered per database with the fields
 	// {{.City}}, {{.Rig}}, {{.ScopeDir}}, {{.BeadsDir}}, {{.Database}},
-	// {{.Host}}, {{.Port}}, {{.Socket}} and {{.Bd}}, and a shq function that
-	// quotes a value for a POSIX shell. Set it when the city's pinned bd is not
-	// the binary to migrate with, so the notice names the migrator the operator
-	// trusts. Its bd must migrate to the schema of the bd the city pins and no
-	// further: the pinned bd refuses a database migrated past its own schema.
-	// Empty uses gc's default: gc bd ... migrate schema, or the pinned bd with
-	// BEADS_DIR in a city whose gc bd refuses migrate. A template that does not
-	// parse, or that does not render a single line for sample databases, fails
-	// config load.
+	// {{.Host}}, {{.Port}}, {{.Socket}}, {{.Bd}} and {{.Force}} ("--force"
+	// where bd takes only the forced verb, else empty; a template without it
+	// names the bare verb there, which bd refuses), and a shq function that
+	// quotes a value for a POSIX shell. Set it when the city's pinned bd is
+	// not the binary to migrate with. Its bd must migrate to the schema of the
+	// bd the city pins and no further. Empty uses gc's default: the pinned
+	// bd's own `bd migrate schema` (with --force where bd requires it), run
+	// from the scope directory with BEADS_DIR pinned to it. Either way the
+	// notice keeps bd's other steps around it (stopping and restarting a
+	// proxied city, publishing a remote-backed database). A template that does
+	// not parse, or that does not render a single line for sample databases,
+	// fails config load.
 	MigrateCommand string `toml:"migrate_command,omitempty"`
 	// ProxiedIdleTimeout is how long a bd-owned proxied scope's proxy and Dolt
 	// child stay up with no connections before bd retires them; the next bd
@@ -1533,7 +1526,10 @@ type BeadsConfig struct {
 	// belongs to conditional_writes/guarded_release, not this switch) fails
 	// config load. A running city keeps the stores it holds open on the value
 	// it read at boot until it restarts; every other open, by a gc command or
-	// for a single tick, reads the current value.
+	// for a single tick, reads the current value. Under "auto", a native store
+	// whose served backend does not advertise an optional operation (batch
+	// apply, metadata compare-and-set, delete) degrades that operation alone,
+	// with one warning, and keeps every other operation in-process.
 	// GC_BEADS_FORCE_FALLBACK remains a deprecated process-wide alias for
 	// "off" that overrides every city's value for one release.
 	NativeTransport string `toml:"native_transport,omitempty" jsonschema:"default=auto,enum=auto,enum=off"`
@@ -1927,8 +1923,11 @@ type SessionConfig struct {
 	// a desired, alive, claim-less session on a healthy provider whose last
 	// provider-reported activity is older than this duration is restarted fresh.
 	// Such a session has likely parked (e.g. its turn ended on a provider auth
-	// error) and will not self-recover. Set this above the longest legitimate
-	// alive-idle period for the city; values below 5m are clamped to 5m.
+	// error) and will not self-recover. A stalled session parked on a blocking
+	// dialog its runtime recognizes, such as the provider session-limit
+	// chooser, has the dialog dismissed instead, up to three times per stall.
+	// Set this above the longest legitimate alive-idle period for the city;
+	// values below 5m are clamped to 5m.
 	// Duration string (e.g. "30m"). Unset/zero disables it. Legacy only:
 	// deprecated and ignored under the v2 reconciler, whose work ladder
 	// replaces it.
@@ -2673,12 +2672,23 @@ type OrdersConfig struct {
 	// gates still run for them (unless the order sets no_work_gate), but
 	// those gates are keyed per order and only hold back a redispatch of an
 	// order whose previous run is still moving, so they do not bound the pass
-	// as a whole: a pass launches at most this budget plus one dispatch per
-	// condition order whose check passed on that pass. That second term grows
-	// with how many condition orders a city defines, not with this setting,
+	// as a whole: a pass launches at most this budget, plus up to three
+	// reserved_dispatch orders (their own lane, which this budget does not
+	// size and which gains nothing when the budget goes unspent), plus one
+	// dispatch per condition order whose check passed on that pass. That last
+	// term grows with how many condition orders a city defines, not with this
+	// setting,
 	// and at cold start, before any tracking bead exists, neither gate holds
 	// a simultaneously-due set back.
 	MaxDispatchesPerTick *int `toml:"max_dispatches_per_tick,omitempty"`
+	// StrictPoolRouteVisibility makes the controller fail a pool order whose
+	// formula root is a molecule container (not Ready-visible work) when the
+	// target pool scales from zero (min_active_sessions = 0). Such a pool
+	// never wakes for the wisp, so instead of logging a warning and leaving
+	// the work stranded, the dispatch records order.failed and marks the
+	// tracking bead wisp-failed. Pools with a session floor keep the warning
+	// only. Default false: the warning is logged and dispatch continues.
+	StrictPoolRouteVisibility bool `toml:"strict_pool_route_visibility,omitempty"`
 	// Overrides apply per-order field overrides after scanning.
 	// Each override targets an order by name and optionally by rig.
 	Overrides []OrderOverride `toml:"overrides,omitempty"`
@@ -4030,9 +4040,10 @@ type Agent struct {
 	// recovery never re-sends it: when a pool session's work stays unclaimed
 	// or unstarted past the 90-second recovery grace period, the controller
 	// sends its own built-in "gc hook --claim" instruction instead, whatever
-	// Nudge says. The legacy continuation-claim and unstarted-claim backstops
-	// still nudge only agents whose Nudge is non-empty; an empty or
-	// whitespace-only Nudge leaves those two silent.
+	// Nudge says. The legacy continuation-claim backstop still nudges only
+	// agents whose Nudge is non-empty, and so does the legacy unstarted-claim
+	// backstop for a one_shot agent; an empty or whitespace-only Nudge leaves
+	// those silent.
 	Nudge string `toml:"nudge,omitempty"`
 	// Session overrides the session transport for this agent.
 	// "" (default) uses the city-level session provider (typically tmux).
@@ -4233,16 +4244,26 @@ type Agent struct {
 	// are manually installed (e.g., merged into the project's own hook config)
 	// and auto-installation via install_agent_hooks is not desired. When true,
 	// the agent is treated as hook-enabled for startup behavior: no prime
-	// instruction in beacon and no delayed nudge. Interacts with
-	// install_agent_hooks — set this instead when hooks are pre-installed.
+	// instruction in the beacon, and on providers whose hook supplies the role
+	// prompt to every generation, a resume delivers at most the beacon and
+	// configured nudge. Interacts with install_agent_hooks — set this instead
+	// when hooks are pre-installed. Agents on builtin opencode or mimocode
+	// (or a provider wrapped over them) are hook-enabled by default because
+	// gc stages their overlay plugin for every launch; set this to false for
+	// such a provider whose overridden command does not load the staged
+	// plugin directory, otherwise a session without the plugin would resume
+	// unprimed.
 	HooksInstalled *bool `toml:"hooks_installed,omitempty"`
 	// SessionSetup is a list of shell commands run after session creation.
 	// Each command is a template string supporting placeholders:
 	// {{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},
-	// {{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}}.
+	// {{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}},
+	// {{.GCBin}}.
 	// {{.DefaultBranch}} is the rig's configured default_branch (empty for
 	// city-scoped agents and rigs that record none); it is never probed from
 	// git, so scripts should keep their own origin/HEAD fallback.
+	// {{.GCBin}} starts a command that runs the gc binary GC_BIN names, in the
+	// platform's shell language; the words after it are gc's arguments.
 	// Commands run in gc's process (not inside the agent session) via sh -c.
 	// On failure, the last 4 KiB of the command's stdout/stderr is included
 	// in the error and may appear in controller and reconciler logs; avoid

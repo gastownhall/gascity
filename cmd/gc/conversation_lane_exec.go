@@ -484,10 +484,10 @@ func (e *conversationLaneExec) look(ctx context.Context, caps opjournal.Caps, wi
 // decides, a running one holds, and under program_status = "on" a provider
 // declaring hold_mid_turn opens it only on a fresh reading of its program's
 // record that decides and shows no working turn (#8840). Under any other
-// switch such a provider never opens it (holdMidTurnWithoutRecord), though
-// the legacy poller does: no record checks the look, which alone let typing
-// abort 9 of 16 long Codex turns (#8840), so its content waits for the
-// quiescence rule. Content short of the threshold, or for such a provider,
+// switch such a provider never opens it (holdMidTurnWithoutRecord), nor does
+// the legacy poller's bypass: no record checks the look, which alone let
+// typing abort 9 of 16 long Codex turns (#8840), so its content waits for
+// the quiescence rule. The legacy poller takes the same look. Content short of the threshold, or for such a provider,
 // reads nothing. A look that fails holds, noted, but for a family whose
 // busy reading the runtime does not trust (runtime.ErrIdleIndeterminate),
 // which holds as legacy does, unnoted. As legacy's admit looks again before
@@ -518,8 +518,9 @@ func (e *conversationLaneExec) starvedBoundary(now, contentSince time.Time) bool
 // heal re-arms the pane or the program reports. Codex reports idle between
 // turns and clears its record only as it exits (its 0.165.0 replay,
 // programstatus.TestGoldenCodexSTTurns), so a cleared record is no idle
-// reading. The legacy poller takes the bypass on the screen's look in each,
-// as #8840 scoped it.
+// reading. The legacy poller's look holds the screen's immediate bypass in
+// each as well; the extra clause here also holds a look that took no record
+// read at all (a leaf without a screen turn reading).
 func laneStarvedHold(t nudgeTarget, sp runtime.Provider, now time.Time) (bool, error) {
 	_, hold, decided, err := starvedBypassLook(t, sp, now)
 	if err != nil || hold {

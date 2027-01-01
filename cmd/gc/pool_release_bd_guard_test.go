@@ -112,7 +112,7 @@ func (l *bdGuardLedger) update(args []string) ([]byte, error) {
 	var ifStatus, ifAssignee *string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--json", l.bead.ID:
+		case "--json", "--", l.bead.ID:
 		case "--if-status", "--if-assignee":
 			if l.noGuards {
 				return []byte("Error: unknown flag: " + args[i]), bdGuardExit{code: 1}
@@ -387,9 +387,11 @@ func TestReleaseOrphanedPoolAssignments_BdStoreKeepsStoreDeferredRow(t *testing.
 	if len(ledger.updates) != 0 {
 		t.Fatalf("bd updates = %v, want no write to a row bd records deferred", ledger.updates)
 	}
-	// The keep must come from the live raw-status re-read, not a failed one.
-	if strings.Contains(logs.String(), "validation failed") || !strings.Contains(logs.String(), "moved") {
-		t.Fatalf("log output = %q, want the row kept as moved by a successful live re-read", logs.String())
+	// The keep comes from the sweep's deferred-open skip (isDeferredOpenWork),
+	// which fires before any read and logs nothing; it must not be a failed
+	// live verification.
+	if strings.Contains(logs.String(), "validation failed") {
+		t.Fatalf("log output = %q, want the row skipped as deferred, not kept by a failed live re-read", logs.String())
 	}
 	got := ledger.row()
 	if got.Status != "deferred" || got.Assignee != "worker-dead" || got.DeferUntil == nil || !got.DeferUntil.Equal(elapsed) {
@@ -441,13 +443,17 @@ func TestReleaseOrphanedPoolAssignments_BdStoreReleasesStoreWokenRow(t *testing.
 // the request's status against the RAW stored status: the Live "open" a
 // NativeDoltStore pushes as bd's raw open (#7809) omits a row the store
 // records deferred, while the folded "open" the census reads keeps it. The row
-// carries no label, so a label listing matches nothing. Every write reaches
-// ApplyBatch, which records the request and applies its status and assignee.
+// carries no label, so a label listing matches nothing. A revision-fenced
+// write reaches ApplyBatch, which records the request and applies its status
+// and assignee. A status/assignee-guarded write (UpdateIfAssignment) reaches
+// the lifecycle role's Update, which checks the guards as the backend does,
+// records the request, and applies its status, assignee and metadata.
 type nativeGuardStorage struct {
 	beadslib.Storage
-	mu     sync.Mutex
-	row    beadslib.Issue
-	writes []issueops.ApplyBatchRequest
+	mu      sync.Mutex
+	row     beadslib.Issue
+	writes  []issueops.ApplyBatchRequest
+	updates []issueops.UpdateRequest
 }
 
 func (s *nativeGuardStorage) IssueReader() (issueops.Reader, error) {
@@ -462,6 +468,10 @@ func (s *nativeGuardStorage) BatchApplier() (issueops.BatchApplier, error) {
 	return nativeGuardApplier{s: s}, nil
 }
 
+func (s *nativeGuardStorage) IssueLifecycle() (issueops.Lifecycle, error) {
+	return nativeGuardLifecycle{s: s}, nil
+}
+
 // wake is the store's own wake of the row, as bd's sweep or `bd undefer`
 // writes it: status back to open, defer_until cleared.
 func (s *nativeGuardStorage) wake() {
@@ -472,11 +482,19 @@ func (s *nativeGuardStorage) wake() {
 	s.row.RowVersion++
 }
 
-// state returns the stored row and the number of writes the store received.
+// state returns the stored row and the number of writes the store received,
+// batch and lifecycle alike.
 func (s *nativeGuardStorage) state() (beadslib.Issue, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.row, len(s.writes)
+	return s.row, len(s.writes) + len(s.updates)
+}
+
+// lifecycleUpdates returns the guarded lifecycle updates the store received.
+func (s *nativeGuardStorage) lifecycleUpdates() []issueops.UpdateRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.updates)
 }
 
 type nativeGuardReader struct {
@@ -516,6 +534,56 @@ func (nativeGuardEdges) ReadEdges(_ context.Context, req issueops.EdgeReadReques
 	return result, nil
 }
 
+// nativeGuardLifecycle answers Update as the backend does for a
+// status/assignee-guarded update: a guard that does not match the stored row
+// is ErrStatusMismatch or ErrAssigneeMismatch with nothing written (and
+// nothing recorded); a match records the request and applies the patch.
+type nativeGuardLifecycle struct {
+	issueops.Lifecycle
+	s *nativeGuardStorage
+}
+
+func (l nativeGuardLifecycle) Update(_ context.Context, req issueops.UpdateRequest) (issueops.UpdateResult, error) {
+	l.s.mu.Lock()
+	defer l.s.mu.Unlock()
+	if req.IssueID != l.s.row.ID {
+		return issueops.UpdateResult{}, fmt.Errorf("%w: %s", issueops.ErrNotFound, req.IssueID)
+	}
+	if req.ExpectedStatus != nil && *req.ExpectedStatus != l.s.row.Status {
+		return issueops.UpdateResult{}, issueops.ErrStatusMismatch
+	}
+	if req.ExpectedAssignee != nil && *req.ExpectedAssignee != l.s.row.Assignee {
+		return issueops.UpdateResult{}, issueops.ErrAssigneeMismatch
+	}
+	l.s.updates = append(l.s.updates, req)
+	patch := req.Patch
+	if patch.Status.Set {
+		l.s.row.Status = patch.Status.Value
+	}
+	if patch.Assignee.Set {
+		l.s.row.Assignee = patch.Assignee.Value
+	}
+	if len(patch.Metadata.Set) > 0 {
+		metadata := map[string]json.RawMessage{}
+		if len(l.s.row.Metadata) > 0 {
+			if err := json.Unmarshal(l.s.row.Metadata, &metadata); err != nil {
+				return issueops.UpdateResult{}, err
+			}
+		}
+		for key, value := range patch.Metadata.Set {
+			metadata[key] = value
+		}
+		raw, err := json.Marshal(metadata)
+		if err != nil {
+			return issueops.UpdateResult{}, err
+		}
+		l.s.row.Metadata = raw
+	}
+	l.s.row.RowVersion++
+	row := l.s.row
+	return issueops.UpdateResult{Issue: &row, Changed: true}, nil
+}
+
 type nativeGuardApplier struct{ s *nativeGuardStorage }
 
 func (a nativeGuardApplier) ApplyBatch(_ context.Context, req issueops.ApplyBatchRequest) (issueops.ApplyBatchResult, error) {
@@ -541,10 +609,11 @@ func (a nativeGuardApplier) ApplyBatch(_ context.Context, req issueops.ApplyBatc
 // TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow is
 // issue #6207's release contract on the native door, the sibling of the bd
 // tests above. The census snapshots the folded "open", which keeps a row the
-// store records deferred, and the release loop re-reads it with a Live "open"
-// before it writes, which NativeDoltStore pushes to the reader role as bd's
-// raw open (#7809). The row is absent from that re-read, so its dead assignee
-// is kept and nothing is written; once the store wakes the row, the next sweep
+// store records deferred, and the release loop skips that marked open row
+// (isDeferredOpenWork) before any read. Were it not skipped, the Live "open"
+// re-read NativeDoltStore pushes to the reader role as bd's raw open (#7809)
+// would drop it too. Either way its dead assignee is kept and nothing is
+// written; once the store wakes the row, the next sweep
 // releases it.
 func TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow(t *testing.T) {
 	elapsed := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Second)
@@ -582,9 +651,11 @@ func TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow(t *test
 	if row, writes := storage.state(); writes != 0 || row.Status != beadslib.StatusDeferred || row.Assignee != "worker-dead" {
 		t.Fatalf("native writes = %d, row = status %q assignee %q; want no write to a row the store records deferred", writes, row.Status, row.Assignee)
 	}
-	// The keep must come from the live raw-status re-read, not a failed one.
-	if strings.Contains(logs.String(), "validation failed") || !strings.Contains(logs.String(), `kept "gc-7" of dead assignee "worker-dead": moved`) {
-		t.Fatalf("log output = %q, want the row kept as moved by a successful live re-read", logs.String())
+	// The keep comes from the sweep's deferred-open skip (isDeferredOpenWork),
+	// which fires before any read and logs nothing; it must not be a failed
+	// live verification.
+	if strings.Contains(logs.String(), "validation failed") {
+		t.Fatalf("log output = %q, want the row skipped as deferred, not kept by a failed live re-read", logs.String())
 	}
 
 	storage.wake()

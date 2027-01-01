@@ -41,6 +41,8 @@ go_test(
     name = "sling_test",
     srcs = [
         "bead_from_getters_zero_handle_test.go",
+        "beadid_other_test.go",
+        "beadid_shapes_test.go",
         "beadid_windows_test.go",
         "cycle_native_store_test.go",
         "cycle_test.go",

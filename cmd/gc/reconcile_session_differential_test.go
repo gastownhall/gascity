@@ -624,7 +624,7 @@ func (w *legacyWorld) tick(t *testing.T, reconcile bool) {
 	}
 	result := buildDesiredStateWithSessionBeadsAt(cfg.Workspace.Name, w.cityPath, now, now, cfg, w.sp, w.store, w.rigs, snap, nil, io.Discard)
 	cfgNames := configuredSessionNamesWithSnapshot(cfg, cfg.Workspace.Name, snap)
-	_, updated := syncSessionBeadsWithSnapshotAndRigStores(w.cityPath, beads.SessionStore{Store: w.store}, sw, result.State, w.sp, cfgNames, cfg, w.clk, io.Discard, true, snap, nil)
+	_, updated := syncSessionBeadsWithSnapshotAndRigStores(w.cityPath, beads.SessionStore{Store: w.store}, sw, result.State, w.sp, cfgNames, cfg, w.clk, nil, io.Discard, true, snap, nil)
 	if !reconcile {
 		return
 	}
@@ -921,7 +921,7 @@ func (w *v2World) once(t *testing.T) bool {
 	}
 	w.lane.orphanRelease(context.Background(), env)
 	if now := s.clk.Now(); w.repaired.IsZero() || now.Sub(w.repaired) >= externalReadsRepairInterval {
-		runBackstopDemandRepairs(context.Background(), env, io.Discard)
+		runBackstopDemandRepairs(context.Background(), env, nil, true, io.Discard)
 		w.repaired = now
 	}
 	s.audit("v2")

@@ -22,6 +22,10 @@ type managedDoltStopReport struct {
 	// runtime cleanup before returning. Handoff callers expose this separately
 	// from the operation result so a failed stop cannot claim it was read-only.
 	Mutated bool
+	// StartTimeTicks and StartIdentity are the stopped process's start
+	// identity, snapshotted before it was signaled.
+	StartTimeTicks uint64
+	StartIdentity  string
 }
 
 func stopManagedDoltProcess(cityPath, port string) (managedDoltStopReport, error) {
@@ -152,6 +156,12 @@ func stopManagedDoltProcessWithOptions(cityPath, port string, clearPublishedStat
 	}
 	report.HadPID = true
 	report.PID = targetPID
+	// Snapshot before the SIGTERM: once the process exits there is nothing
+	// left to read, and recovery's pre-start cleanup needs it to refuse a
+	// reused PID. Ticks first, ps lstart only as the no-/proc fallback.
+	if report.StartTimeTicks = managedDoltTestReadStartTimeTicks(targetPID); report.StartTimeTicks == 0 {
+		report.StartIdentity = managedDoltTestReadStartIdentity(targetPID)
+	}
 	if managedStopPIDAlive(targetPID) {
 		killErr := platformKill(targetPID, syscall.SIGTERM)
 		if killErr != nil && !errors.Is(killErr, syscall.ESRCH) {

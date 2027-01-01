@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -76,6 +77,168 @@ func ordinaryExecOrder(name string) orders.Order {
 	}
 }
 
+func countCallsWithPrefix(counts map[string]int, prefix string) int {
+	total := 0
+	for command, count := range counts {
+		if strings.HasPrefix(command, prefix) {
+			total += count
+		}
+	}
+	return total
+}
+
+func TestOrderDispatchReservedCapacityDoesNotConsumeOrdinaryBudget(t *testing.T) {
+	store := beads.NewMemStore()
+	recorder := &reservedDispatchExecRecorder{}
+	ordersToDispatch := []orders.Order{
+		ordinaryExecOrder("ordinary-a"),
+		ordinaryExecOrder("ordinary-b"),
+		ordinaryExecOrder("ordinary-c"),
+		ordinaryExecOrder("ordinary-d"),
+		reservedExecOrder(t, "reserved-a", false),
+		reservedExecOrder(t, "reserved-b", false),
+		reservedExecOrder(t, "reserved-c", false),
+	}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, store, nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 2
+
+	now := time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC)
+	m.dispatch(context.Background(), t.TempDir(), now)
+	drainOrderDispatch(t, m)
+
+	counts := recorder.counts()
+	for _, name := range []string{"reserved-a", "reserved-b", "reserved-c"} {
+		if got := counts[name]; got != 1 {
+			t.Errorf("%s dispatches = %d, want 1; all reserved orders must fire beside an exhausted ordinary lane", name, got)
+		}
+	}
+	if got := countCallsWithPrefix(counts, "ordinary-"); got != 2 {
+		t.Errorf("ordinary dispatches = %d, want 2 (the configured ordinary budget)", got)
+	}
+	if got := countCallsWithPrefix(counts, "reserved-"); got != 3 {
+		t.Errorf("reserved dispatches = %d, want 3 (the separate reserved capacity)", got)
+	}
+}
+
+func TestOrderDispatchReservedCapacityIsCappedAtThree(t *testing.T) {
+	store := beads.NewMemStore()
+	recorder := &reservedDispatchExecRecorder{}
+	ordersToDispatch := []orders.Order{
+		ordinaryExecOrder("ordinary-a"),
+		reservedExecOrder(t, "reserved-a", false),
+		reservedExecOrder(t, "reserved-b", false),
+		reservedExecOrder(t, "reserved-c", false),
+		reservedExecOrder(t, "reserved-d", false),
+	}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, store, nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 1
+
+	m.dispatch(context.Background(), t.TempDir(), time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC))
+	drainOrderDispatch(t, m)
+
+	counts := recorder.counts()
+	if got := countCallsWithPrefix(counts, "reserved-"); got != 3 {
+		t.Errorf("reserved dispatches = %d, want exactly 3", got)
+	}
+	if got := countCallsWithPrefix(counts, "ordinary-"); got != 1 {
+		t.Errorf("ordinary dispatches = %d, want 1 (unused ordinary work remains budget-bound)", got)
+	}
+}
+
+func TestOrderDispatchReservedUnusedCapacityDoesNotIncreaseOrdinaryBudget(t *testing.T) {
+	store := beads.NewMemStore()
+	recorder := &reservedDispatchExecRecorder{}
+	ordersToDispatch := []orders.Order{
+		ordinaryExecOrder("ordinary-a"),
+		ordinaryExecOrder("ordinary-b"),
+		ordinaryExecOrder("ordinary-c"),
+		ordinaryExecOrder("ordinary-d"),
+		reservedExecOrder(t, "reserved-a", false),
+	}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, store, nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 2
+
+	m.dispatch(context.Background(), t.TempDir(), time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC))
+	drainOrderDispatch(t, m)
+
+	counts := recorder.counts()
+	if got := countCallsWithPrefix(counts, "ordinary-"); got != 2 {
+		t.Errorf("ordinary dispatches = %d, want 2; unused reserved capacity must not enlarge the ordinary budget", got)
+	}
+	if got := counts["reserved-a"]; got != 1 {
+		t.Errorf("reserved-a dispatches = %d, want 1", got)
+	}
+}
+
+func TestOrderDispatchReservedOverflowRotatesAcrossTicks(t *testing.T) {
+	store := beads.NewMemStore()
+	recorder := &reservedDispatchExecRecorder{}
+	names := []string{"reserved-a", "reserved-b", "reserved-c", "reserved-d"}
+	ordersToDispatch := make([]orders.Order, 0, len(names))
+	for _, name := range names {
+		order := reservedExecOrder(t, name, false)
+		order.Interval = "0s" // Keep every order due so progress proves rotation, not cooldown suppression.
+		ordersToDispatch = append(ordersToDispatch, order)
+	}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, store, nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 1
+
+	now := time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC)
+	for tick := 0; tick < 2; tick++ {
+		m.dispatch(context.Background(), t.TempDir(), now.Add(time.Duration(tick)*time.Second))
+		drainOrderDispatch(t, m)
+	}
+
+	counts := recorder.counts()
+	if got := countCallsWithPrefix(counts, "reserved-"); got != 6 {
+		t.Fatalf("reserved dispatches across two ticks = %d, want 6 (three per tick)", got)
+	}
+	for _, name := range names {
+		if got := counts[name]; got == 0 {
+			t.Errorf("%s never dispatched; reserved overflow must make progress across ticks", name)
+		}
+	}
+}
+
+func TestOrderDispatchReservedDueConditionOrderTakesNoReservedSlot(t *testing.T) {
+	condition := reservedExecOrder(t, "reserved-condition", false)
+	condition.Trigger = "condition"
+	condition.Check = "true"
+	ordersToDispatch := []orders.Order{
+		condition,
+		reservedExecOrder(t, "reserved-a", false),
+		reservedExecOrder(t, "reserved-b", false),
+		reservedExecOrder(t, "reserved-c", false),
+	}
+	recorder := &reservedDispatchExecRecorder{}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, beads.NewMemStore(), nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 1
+
+	m.dispatch(context.Background(), t.TempDir(), time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC))
+	drainOrderDispatch(t, m)
+
+	if got := countCallsWithPrefix(recorder.counts(), "reserved-"); got != 4 {
+		t.Errorf("reserved dispatches = %d, want 4: a due condition order is outside both budgets", got)
+	}
+}
+
+func TestOrderDispatchReservedLaneAddsNoCapWithoutBudget(t *testing.T) {
+	var ordersToDispatch []orders.Order
+	for _, name := range []string{"reserved-a", "reserved-b", "reserved-c", "reserved-d", "reserved-e"} {
+		ordersToDispatch = append(ordersToDispatch, reservedExecOrder(t, name, false))
+	}
+	recorder := &reservedDispatchExecRecorder{}
+	m := buildOrderDispatcherFromListExec(ordersToDispatch, beads.NewMemStore(), nil, recorder.run, nil).(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = 0
+
+	m.dispatch(context.Background(), t.TempDir(), time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC))
+	drainOrderDispatch(t, m)
+
+	if got := countCallsWithPrefix(recorder.counts(), "reserved-"); got != 5 {
+		t.Errorf("reserved dispatches = %d, want all 5 when the dispatcher has no budget", got)
+	}
+}
+
 func TestOrderDispatchReservedOrdersRemainSubjectToSuspension(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -143,7 +306,9 @@ func TestOrderDispatchReservedOrdersPreserveOpenWorkPolicy(t *testing.T) {
 			order := reservedExecOrder(t, orderName, tt.noWorkGate)
 			m := buildOrderDispatcherFromListExec([]orders.Order{order}, store, nil, recorder.run, nil).(*memoryOrderDispatcher)
 
-			m.dispatch(context.Background(), t.TempDir(), openWork.CreatedAt.Add(2*time.Hour))
+			// Past the 1h cooldown, so the order is due, but inside the 2h
+			// in-flight bound of an unclaimed root-only wisp, so the gate holds.
+			m.dispatch(context.Background(), t.TempDir(), openWork.CreatedAt.Add(90*time.Minute))
 			drainOrderDispatch(t, m)
 
 			if got := recorder.counts()[orderName]; got != tt.wantCalls {

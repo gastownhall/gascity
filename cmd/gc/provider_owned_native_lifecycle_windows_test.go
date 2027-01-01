@@ -71,6 +71,8 @@ func TestNativeBdProviderProxiedLifecycleRunsTheScriptsBd(t *testing.T) {
 				requireCallEnv(t, call, "GC_BEADS_TRANSPORT", "proxied")
 				requireCallEnv(t, call, "BEADS_DOLT_PROXIED_SERVER", "1")
 				requireCallEnvAbsent(t, call, providerOwnedBdScrubbedEnv...)
+				// Only the init run opts out of git-origin adoption.
+				requireCallEnvAbsent(t, call, "BD_NO_REMOTE_ADOPT")
 			}
 			wantNote := fmt.Sprintf("scope %s shares the city proxy root; recovering by ping only", tt.scope)
 			if got := strings.Contains(stderr, wantNote); got != tt.shared {

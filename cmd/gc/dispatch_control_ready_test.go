@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,23 +32,6 @@ func TestParseControlReadyQueryRecognizesGeneratedQuery(t *testing.T) {
 	}
 	if parsed.bareTarget != "fixture/control-dispatcher" {
 		t.Errorf("bareTarget = %q, want %q", parsed.bareTarget, "fixture/control-dispatcher")
-	}
-	if parsed.includeEphemeral {
-		t.Errorf("includeEphemeral = true, want false (bd-1.0.4 default)")
-	}
-}
-
-func TestParseControlReadyQueryIncludeEphemeralWhenBD105(t *testing.T) {
-	query := workflowServeControlReadyQueryForBeads(
-		config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"},
-		config.BeadsConfig{BDCompatibility: config.BeadsBDCompatibility105},
-	)
-	parsed, ok := parseControlReadyQuery(query)
-	if !ok {
-		t.Fatalf("parseControlReadyQuery: not recognized")
-	}
-	if !parsed.includeEphemeral {
-		t.Errorf("includeEphemeral = false, want true under bd-1.0.5 compatibility")
 	}
 }
 
@@ -422,40 +405,29 @@ esac
 	}
 }
 
-// TestControlReadyFallbackReadyLogsWhenResultHitsLimit is ga-bbj6wv Finding 1:
-// a fallback batch that comes back at exactly controlReadyFallbackLimit is a
-// truncation signal (some candidate/route may have been starved of ready
-// beads that exist but didn't fit) and must be observable, not silent.
-func TestControlReadyFallbackReadyLogsWhenResultHitsLimit(t *testing.T) {
-	configureIsolatedRuntimeEnv(t)
-	tmp := t.TempDir()
-
-	items := make([]map[string]string, controlReadyFallbackLimit)
-	for i := range items {
-		items[i] = map[string]string{"id": fmt.Sprintf("ga-fallback-%d", i)}
+// TestControlReadyLegReadyLogsWhenResultHitsLimit is ga-bbj6wv Finding 1: a
+// leg that comes back at exactly controlReadyScanLimit is a truncation signal
+// (some candidate/route may have been starved of ready beads that exist but
+// didn't fit) and must be observable, not silent.
+func TestControlReadyLegReadyLogsWhenResultHitsLimit(t *testing.T) {
+	store := beads.NewMemStore()
+	for i := 0; i < controlReadyScanLimit; i++ {
+		if _, err := store.Create(beads.Bead{Title: fmt.Sprintf("ready-%d", i), Type: "task"}); err != nil {
+			t.Fatalf("seed ready bead %d: %v", i, err)
+		}
 	}
-	payload, err := json.Marshal(items)
-	if err != nil {
-		t.Fatalf("marshal fixture beads: %v", err)
-	}
-	payloadPath := filepath.Join(tmp, "payload.json")
-	if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
-		t.Fatalf("write payload: %v", err)
-	}
-	installFakeBdOnPath(t, fmt.Sprintf("#!/bin/sh\ncat %q\n", payloadPath), map[string]nativeFakeBdReply{"": {StdoutFile: payloadPath}})
-	t.Setenv("GC_BEADS", "bd")
 
 	var logBuf bytes.Buffer
 	restore := captureLogOutput(&logBuf)
 	defer restore()
 
 	dir := t.TempDir()
-	result, err := controlReadyFallbackReady(dir, dir, nil, false)
+	result, err := controlReadyLegReady(dir, store)
 	if err != nil {
-		t.Fatalf("controlReadyFallbackReady: %v", err)
+		t.Fatalf("controlReadyLegReady: %v", err)
 	}
-	if len(result) != controlReadyFallbackLimit {
-		t.Fatalf("len(result) = %d, want %d", len(result), controlReadyFallbackLimit)
+	if len(result) != controlReadyScanLimit {
+		t.Fatalf("len(result) = %d, want %d", len(result), controlReadyScanLimit)
 	}
 	if !strings.Contains(logBuf.String(), "may be truncated") {
 		t.Fatalf("expected a truncation warning in log output, got: %q", logBuf.String())
@@ -465,22 +437,23 @@ func TestControlReadyFallbackReadyLogsWhenResultHitsLimit(t *testing.T) {
 	}
 }
 
-// TestControlReadyFallbackReadyNoWarningBelowLimit is the negative case: a
-// batch below the limit is a complete result, not a truncation signal, and
-// must not log anything.
-func TestControlReadyFallbackReadyNoWarningBelowLimit(t *testing.T) {
-	configureIsolatedRuntimeEnv(t)
-	installFakeBdOnPath(t, "#!/bin/sh\nprintf '[{\"id\":\"ga-fallback-only\"}]'\n", map[string]nativeFakeBdReply{"": {Stdout: `[{"id":"ga-fallback-only"}]`}})
-	t.Setenv("GC_BEADS", "bd")
+// TestControlReadyLegReadyNoWarningBelowLimit is the negative case: a leg below
+// the limit is a complete result, not a truncation signal, and must not log
+// anything.
+func TestControlReadyLegReadyNoWarningBelowLimit(t *testing.T) {
+	store := beads.NewMemStore()
+	if _, err := store.Create(beads.Bead{Title: "only", Type: "task"}); err != nil {
+		t.Fatalf("seed ready bead: %v", err)
+	}
 
 	var logBuf bytes.Buffer
 	restore := captureLogOutput(&logBuf)
 	defer restore()
 
 	dir := t.TempDir()
-	result, err := controlReadyFallbackReady(dir, dir, nil, false)
+	result, err := controlReadyLegReady(dir, store)
 	if err != nil {
-		t.Fatalf("controlReadyFallbackReady: %v", err)
+		t.Fatalf("controlReadyLegReady: %v", err)
 	}
 	if len(result) != 1 {
 		t.Fatalf("len(result) = %d, want 1", len(result))
@@ -504,283 +477,137 @@ printf '[{"id":"ga-plain"}]'
 	}
 }
 
-// installArgvLoggingFakeBd puts a fake `bd` on PATH that appends each
-// invocation's argv to a log, one invocation per line, and returns the log's
-// path. With refuseReadonly it refuses --readonly the way bd does on a Dolt
-// proxied-server scope (proxy.readonly.unsupported); every invocation that gets
-// past that check runs answer, a shell snippet that writes the reply.
-func installArgvLoggingFakeBd(t *testing.T, refuseReadonly bool, answer string) string {
+// installRecordingFakeBd puts a `bd` on PATH that appends one line per
+// invocation to the returned log and answers an empty ready set. A control-ready
+// scan never shells out to bd, so the log must stay empty.
+func installRecordingFakeBd(t *testing.T) (invocations func() []string) {
 	t.Helper()
+	configureIsolatedRuntimeEnv(t)
 	tmp := t.TempDir()
 	logPath := filepath.Join(tmp, "bd.log")
-	refusal := ""
-	if refuseReadonly {
-		refusal = `for arg in "$@"; do
-  if [ "$arg" = "--readonly" ]; then
-    echo 'Error: proxy.readonly.unsupported: --readonly is not supported on a proxied-server store' >&2
-    exit 1
-  fi
-done
-`
-	}
-	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n%s%s\n", logPath, refusal, answer)
+	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nprintf '[]'\n", logPath)
 	if err := os.WriteFile(filepath.Join(tmp, "bd"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake bd: %v", err)
 	}
 	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GC_BEADS", "bd")
-	return logPath
-}
-
-// fakeBdReplyJSON is an answer snippet for installArgvLoggingFakeBd that
-// prints payload verbatim.
-func fakeBdReplyJSON(payload string) string {
-	return "printf '%s' '" + payload + "'"
-}
-
-// readFakeBdCalls returns the logged argv of every fake bd invocation, split
-// into tokens so assertions compare whole flags rather than substrings.
-func readFakeBdCalls(t *testing.T, logPath string) [][]string {
-	t.Helper()
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read bd log: %v", err)
-	}
-	var calls [][]string
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if line == "" {
-			continue
+	return func() []string {
+		data, err := os.ReadFile(logPath)
+		if os.IsNotExist(err) {
+			return nil
 		}
-		calls = append(calls, strings.Fields(line))
-	}
-	return calls
-}
-
-// controlReadyFallbackArgv is the full bd argv the control-ready shell
-// fallback is expected to run: the global flags, then the unchanged ready
-// query.
-func controlReadyFallbackArgv(readonly, includeEphemeral bool) []string {
-	var argv []string
-	if readonly {
-		argv = append(argv, "--readonly")
-	}
-	argv = append(argv, "--sandbox", "ready", "--json",
-		"--exclude-type="+controlReadyExcludeType,
-		fmt.Sprintf("--limit=%d", controlReadyFallbackLimit))
-	if includeEphemeral {
-		argv = append(argv, "--include-ephemeral")
-	}
-	return argv
-}
-
-// writeScopeMetadataForTest writes scopeRoot's .beads/metadata.json.
-func writeScopeMetadataForTest(t *testing.T, scopeRoot, metadata string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o755); err != nil {
-		t.Fatalf("mkdir .beads: %v", err)
-	}
-	if err := os.WriteFile(scopeMetadataJSONPath(scopeRoot), []byte(metadata), 0o644); err != nil {
-		t.Fatalf("write metadata.json: %v", err)
-	}
-}
-
-const proxiedDoltScopeMetadata = `{"backend":"dolt","dolt_mode":"proxied-server"}`
-
-// TestControlReadyFallbackReadyOmitsReadonlyOnProxiedScope is ga-p25uw4
-// (#7358): bd refuses strict --readonly on a proxied-server Dolt scope with
-// proxy.readonly.unsupported, so the fallback read there must drop --readonly
-// (keeping --sandbox) or the control-dispatcher is never fed work.
-func TestControlReadyFallbackReadyOmitsReadonlyOnProxiedScope(t *testing.T) {
-	type scope struct {
-		cityPath, dir, scopeRoot string
-	}
-	cases := []struct {
-		name  string
-		setup func(t *testing.T) scope
-	}{
-		{
-			name: "city scope",
-			setup: func(t *testing.T) scope {
-				dir := t.TempDir()
-				return scope{cityPath: dir, dir: dir, scopeRoot: dir}
-			},
-		},
-		{
-			name: "rig scope",
-			setup: func(t *testing.T) scope {
-				cityPath := t.TempDir()
-				if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
-					t.Fatalf("write city.toml: %v", err)
-				}
-				rig := filepath.Join(cityPath, "rigs", "fixture")
-				return scope{cityPath: cityPath, dir: rig, scopeRoot: rig}
-			},
-		},
-		{
-			name: "scope reached through a symlinked path",
-			setup: func(t *testing.T) scope {
-				realDir := t.TempDir()
-				alias := filepath.Join(t.TempDir(), "alias")
-				if err := os.Symlink(realDir, alias); err != nil {
-					t.Fatalf("symlink scope alias: %v", err)
-				}
-				return scope{cityPath: alias, dir: alias, scopeRoot: realDir}
-			},
-		},
-	}
-	for _, tc := range cases {
-		for _, includeEphemeral := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/includeEphemeral=%t", tc.name, includeEphemeral), func(t *testing.T) {
-				configureIsolatedRuntimeEnv(t)
-				logPath := installArgvLoggingFakeBd(t, true, fakeBdReplyJSON(`[{"id":"ga-proxied-ready"}]`))
-				s := tc.setup(t)
-				writeScopeMetadataForTest(t, s.scopeRoot, proxiedDoltScopeMetadata)
-				if !scopeUsesProxiedDoltMode(s.cityPath, s.scopeRoot) {
-					t.Fatalf("fixture scope %s is not classified proxied-server", s.scopeRoot)
-				}
-
-				result, err := controlReadyFallbackReady(s.dir, s.cityPath, nil, includeEphemeral)
-				if err != nil {
-					t.Fatalf("controlReadyFallbackReady on a proxied scope: %v", err)
-				}
-				if len(result) != 1 || result[0].ID != "ga-proxied-ready" {
-					t.Fatalf("result = %#v, want single ga-proxied-ready bead", result)
-				}
-				calls := readFakeBdCalls(t, logPath)
-				want := controlReadyFallbackArgv(false, includeEphemeral)
-				if len(calls) != 1 || !stringSlicesEqual(calls[0], want) {
-					t.Fatalf("bd calls = %q, want exactly one call with argv %q", calls, want)
-				}
-			})
+		if err != nil {
+			t.Fatalf("read fake bd log: %v", err)
 		}
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
 	}
 }
 
-// TestTryControlReadyScanFallsBackOnProxiedScopeWithoutReadonly drives the
-// whole readiness scan for the generated control-ready query on a proxied
-// city whose ready sources cannot be opened: the shell fallback it takes must
-// feed the dispatcher its work instead of failing the scan.
-func TestTryControlReadyScanFallsBackOnProxiedScopeWithoutReadonly(t *testing.T) {
-	configureIsolatedRuntimeEnv(t)
-	cityDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
-		t.Fatalf("write city.toml: %v", err)
-	}
-	writeScopeMetadataForTest(t, cityDir, proxiedDoltScopeMetadata)
-
-	target := "gascity/control-dispatcher"
-	logPath := installArgvLoggingFakeBd(t, true, fakeBdReplyJSON(
-		`[{"id":"ga-proxied-control","status":"open","issue_type":"task","assignee":"`+target+`"}]`))
+// TestControlReadyScanUnopenableStoreFailsLoudWithoutShelling pins the ruling
+// that deleted the shell reader: a scope whose ledger legs cannot be opened
+// fails the scan loudly. It must not degrade to a `bd ready` shell-out, which
+// is blind to the gc.work_outcome=blocked veto and so would release a control
+// bead whose blocker closed blocked.
+func TestControlReadyScanUnopenableStoreFailsLoudWithoutShelling(t *testing.T) {
+	invocations := installRecordingFakeBd(t)
+	openErr := errors.New("ledger cannot be opened")
 	installControlReadyLegSourcesFn(t, func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
-		return nil, nil, fmt.Errorf("opening control store: injected failure")
+		return nil, nil, openErr
 	})
+	dir := t.TempDir()
+	query := workflowServeControlReadyQueryForBeads(config.Agent{Name: config.ControlDispatcherAgentName}, config.BeadsConfig{})
 
-	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
-	query := workflowServeControlReadyQuery(agentCfg)
-	parsed, ok := parseControlReadyQuery(query)
-	if !ok {
-		t.Fatalf("parseControlReadyQuery did not recognize the generated query %q", query)
+	queue, handled, err := tryControlReadyScan(query, dir, nil)
+	if !handled || len(queue) != 0 || !errors.Is(err, openErr) || !strings.Contains(err.Error(), dir) {
+		t.Errorf("tryControlReadyScan = (%d item(s), handled %t, err %v), want (0, true, an error wrapping the open error and naming %s)", len(queue), handled, err, dir)
 	}
 
-	queue, handled, err := tryControlReadyScan(query, cityDir, nil)
-	if err != nil {
-		t.Fatalf("tryControlReadyScan: %v", err)
+	got, err := nextWorkflowServeBeads(query, dir, nil)
+	if len(got) != 0 || !errors.Is(err, openErr) || !strings.Contains(err.Error(), dir) {
+		t.Errorf("nextWorkflowServeBeads = (%d item(s), err %v), want (0, an error wrapping the open error and naming %s)", len(got), err, dir)
 	}
-	if !handled {
-		t.Fatalf("handled = false, want true for the generated control-ready query")
-	}
-	if len(queue) != 1 || queue[0].ID != "ga-proxied-control" {
-		t.Fatalf("queue = %#v, want single ga-proxied-control bead", queue)
-	}
-	calls := readFakeBdCalls(t, logPath)
-	want := controlReadyFallbackArgv(false, parsed.includeEphemeral)
-	if len(calls) != 1 || !stringSlicesEqual(calls[0], want) {
-		t.Fatalf("bd calls = %q, want exactly one fallback call with argv %q", calls, want)
+
+	if calls := invocations(); len(calls) != 0 {
+		t.Errorf("bd was invoked %d time(s): %q; the scan must never shell out to bd", len(calls), calls)
 	}
 }
 
-// TestControlReadyFallbackReadyProxiedFailureStaysLoud pins that dropping
-// --readonly on a proxied scope changes only the flags: an unrelated bd failure
-// or unreadable output there is still an error, never an empty queue.
-func TestControlReadyFallbackReadyProxiedFailureStaysLoud(t *testing.T) {
-	cases := []struct {
-		name   string
-		answer string
-	}{
-		{name: "bd exits nonzero", answer: "echo 'Error: dolt sql-server unreachable' >&2\nexit 2"},
-		{name: "bd prints malformed JSON", answer: fakeBdReplyJSON(`[{"id":"ga-truncated"`)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			configureIsolatedRuntimeEnv(t)
-			logPath := installArgvLoggingFakeBd(t, true, tc.answer)
-			dir := t.TempDir()
-			writeScopeMetadataForTest(t, dir, proxiedDoltScopeMetadata)
+// TestControlReadyScanMalformedMarkerQueryFailsLoud pins that a query carrying
+// the control-ready marker but no target is an error, not a query to hand to
+// the shell: the scan owns every marker-prefixed work query, so one it cannot
+// parse must fail loudly instead of running its bd script.
+func TestControlReadyScanMalformedMarkerQueryFailsLoud(t *testing.T) {
+	invocations := installRecordingFakeBd(t)
+	dir := t.TempDir()
+	query := controlReadyQueryMarkerPrefix + " sh -c 'bd ready --json'"
 
-			result, err := controlReadyFallbackReady(dir, dir, nil, false)
-			if err == nil {
-				t.Fatalf("controlReadyFallbackReady = %#v, nil error; want the bd failure surfaced", result)
-			}
-			if result != nil {
-				t.Fatalf("result = %#v alongside error %v, want no partial result", result, err)
-			}
-			calls := readFakeBdCalls(t, logPath)
-			want := controlReadyFallbackArgv(false, false)
-			if len(calls) != 1 || !stringSlicesEqual(calls[0], want) {
-				t.Fatalf("bd calls = %q, want exactly one call with argv %q and no retry", calls, want)
-			}
-		})
+	queue, handled, err := tryControlReadyScan(query, dir, nil)
+	if queue != nil || !handled || err == nil {
+		t.Errorf("tryControlReadyScan = (%v, handled %t, err %v), want (nil, true, an error)", queue, handled, err)
+	}
+
+	got, err := nextWorkflowServeBeads(query, dir, nil)
+	if got != nil || err == nil {
+		t.Errorf("nextWorkflowServeBeads = (%v, err %v), want (nil, an error)", got, err)
+	}
+
+	if calls := invocations(); len(calls) != 0 {
+		t.Errorf("bd was invoked %d time(s): %q; a malformed marker query must not reach the shell", len(calls), calls)
 	}
 }
 
-// TestControlReadyFallbackReadyKeepsReadonlyOnDirectScope is the control for
-// the proxied exception: every scope the classifier does not put on a Dolt
-// proxied-server keeps the strict `bd --readonly --sandbox` fallback read.
-func TestControlReadyFallbackReadyKeepsReadonlyOnDirectScope(t *testing.T) {
-	cases := []struct {
-		name string
-		// cityTOML, when set, is written as the scope's city.toml; metadata,
-		// when set, as its .beads/metadata.json.
-		cityTOML string
-		metadata string
+// TestControlReadyScanHonorsTheWorkOutcomeVeto is the scan-level pin for the
+// gc.work_outcome=blocked veto: a control bead routed to the dispatcher whose
+// blocker closed blocked is not in the queue, while the same blocker closed
+// with another outcome releases it.
+func TestControlReadyScanHonorsTheWorkOutcomeVeto(t *testing.T) {
+	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName}
+	route := agentCfg.QualifiedName()
+
+	for _, tc := range []struct {
+		name        string
+		workOutcome string
+		wantQueued  bool
 	}{
-		{name: "dolt server", metadata: `{"backend":"dolt","dolt_mode":"server"}`},
-		{name: "dolt embedded", metadata: `{"backend":"dolt","dolt_mode":"embedded"}`},
-		{name: "legacy city without metadata or init intent", cityTOML: "[workspace]\nname = \"test-city\"\n"},
-		{
-			name:     "doltlite with a stale proxied marker",
-			cityTOML: "[workspace]\nname = \"test-city\"\n[beads]\nprovider = \"bd\"\nbackend = \"doltlite\"\n",
-			metadata: `{"backend":"doltlite","dolt_mode":"proxied-server"}`,
-		},
-	}
-	for _, tc := range cases {
+		{name: "blocked blocker vetoes its dependent", workOutcome: beadmeta.WorkOutcomeBlocked, wantQueued: false},
+		{name: "shipped blocker releases its dependent", workOutcome: beadmeta.WorkOutcomeShipped, wantQueued: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			configureIsolatedRuntimeEnv(t)
-			logPath := installArgvLoggingFakeBd(t, false, fakeBdReplyJSON(`[{"id":"ga-direct-ready"}]`))
-			dir := t.TempDir()
-			if tc.cityTOML != "" {
-				if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte(tc.cityTOML), 0o644); err != nil {
-					t.Fatalf("write city.toml: %v", err)
+			cityPath := t.TempDir()
+			store := beads.NewMemStore()
+			seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(store))
+
+			root, err := store.Create(beads.Bead{
+				Title:    "workflow",
+				Type:     "task",
+				Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
+			})
+			if err != nil {
+				t.Fatalf("create workflow root: %v", err)
+			}
+			blocker, err := store.Create(beads.Bead{Title: "blocker", Type: "task"})
+			if err != nil {
+				t.Fatalf("create blocker: %v", err)
+			}
+			dependent := newRoutedControlBead(t, store, root.ID, route)
+			if err := store.DepAdd(dependent.ID, blocker.ID, "blocks"); err != nil {
+				t.Fatalf("add dependency: %v", err)
+			}
+			if err := store.SetMetadataBatch(blocker.ID, map[string]string{beadmeta.WorkOutcomeMetadataKey: tc.workOutcome}); err != nil {
+				t.Fatalf("set work outcome: %v", err)
+			}
+			if err := store.Close(blocker.ID); err != nil {
+				t.Fatalf("close blocker: %v", err)
+			}
+
+			queued := false
+			for _, id := range controlReadyScan(t, cityPath, agentCfg, config.BeadsConfig{}) {
+				if id == dependent.ID {
+					queued = true
 				}
 			}
-			if tc.metadata != "" {
-				writeScopeMetadataForTest(t, dir, tc.metadata)
-			}
-			if scopeUsesProxiedDoltMode(dir, dir) {
-				t.Fatalf("fixture scope is classified proxied-server; it cannot control the direct path")
-			}
-
-			result, err := controlReadyFallbackReady(dir, dir, nil, false)
-			if err != nil {
-				t.Fatalf("controlReadyFallbackReady: %v", err)
-			}
-			if len(result) != 1 || result[0].ID != "ga-direct-ready" {
-				t.Fatalf("result = %#v, want single ga-direct-ready bead", result)
-			}
-			calls := readFakeBdCalls(t, logPath)
-			want := controlReadyFallbackArgv(true, false)
-			if len(calls) != 1 || !stringSlicesEqual(calls[0], want) {
-				t.Fatalf("bd calls = %q, want exactly one call with argv %q", calls, want)
+			if queued != tc.wantQueued {
+				t.Errorf("dependent queued = %t, want %t with the blocker closed gc.work_outcome=%s", queued, tc.wantQueued, tc.workOutcome)
 			}
 		})
 	}
