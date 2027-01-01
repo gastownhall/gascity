@@ -62,7 +62,7 @@ func TestCreatePoolSessionBead_UsesExplicitIDThroughCachingStore(t *testing.T) {
 			}
 			created = beads.Bead{
 				ID:        id,
-				Title:     args[2],
+				Title:     strings.TrimPrefix(args[2], "--title="),
 				Status:    "open",
 				Type:      "task",
 				CreatedAt: nowForBDJSONTest(),
@@ -126,7 +126,7 @@ func TestCreatePoolSessionBeadWithAlias_WritesResolvedAliasInTheExplicitIDCreate
 			}
 			created = beads.Bead{
 				ID:        id,
-				Title:     args[2],
+				Title:     strings.TrimPrefix(args[2], "--title="),
 				Status:    "open",
 				Type:      "task",
 				CreatedAt: nowForBDJSONTest(),

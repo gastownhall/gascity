@@ -171,7 +171,8 @@ var ErrControlPending = errors.New("workflow control pending")
 // ErrControlDriftPending is the subset of ErrControlPending that no progress
 // inside the graph can ever clear: the control bead is waiting on an
 // out-of-band repair — a rig re-added to city.toml, a city name restored, a
-// store that comes back, a check script shipped or made executable.
+// store that comes back, a check script shipped or made executable, a check
+// script's environment fixed after it exited 78.
 //
 // The split is load-bearing at the cmd layer. Ordinary pending — a retry
 // waiting for its subject, a drain waiting for its members, a scope waiting for
@@ -1243,6 +1244,9 @@ func processWorkflowFinalize(store beads.GraphStore, bead beads.Bead, opts Proce
 	if outcome == beadmeta.OutcomeMissingRoot {
 		return ControlResult{Processed: true, Action: "workflow-missing_root"}, nil
 	}
+	if outcome == beadmeta.OutcomePass {
+		stampWorkDirReleasedAt(store, rootID, root, opts)
+	}
 	// Generated spec sidecars are topology records rather than executable
 	// members; preserve their established successful cleanup outcome before the
 	// remaining subtree is skipped.
@@ -2203,6 +2207,22 @@ func closeWorkflowRoot(store beads.GraphStore, rootID, outcome string) error {
 	return setOutcomeAndClose(store, rootID, outcome)
 }
 
+// stampWorkDirReleasedAt best-effort-marks a workflow root's work directory as
+// voluntarily released once its workflow finalizes with a Pass outcome. root is
+// the bead processWorkflowFinalize already loaded, so the stamp adds no read. This
+// is a non-authoritative optimization hint only — the borrow-veto reaper scan
+// remains the authoritative check before any worktree is reclaimed — so a
+// write failure here is traced and swallowed rather than propagated; it must
+// never abort finalize.
+func stampWorkDirReleasedAt(store beads.GraphStore, rootID string, root beads.Bead, opts ProcessOptions) {
+	if strings.TrimSpace(root.Metadata[beadmeta.WorkDirMetadataKey]) == "" {
+		return
+	}
+	if err := store.SetMetadata(rootID, beadmeta.WorkDirReleasedAtMetadataKey, time.Now().Format(time.RFC3339)); err != nil {
+		opts.tracef("workflow-finalize root=%s work-dir-released-at-set-err=%v", rootID, err)
+	}
+}
+
 // ReconcileClosedScopeMember re-reads a just-closed bead and delegates to
 // scope reconciliation. Callers invoke it immediately after
 // setOutcomeAndClose, so this relies on the store being read-after-write
@@ -2420,11 +2440,47 @@ func terminalAbortScopeFailureMember(store beads.GraphStore, rootID, finalizerID
 		if candidate.ID == finalizerID {
 			continue
 		}
-		if terminalAbortScopeFailure(candidate) {
+		if terminalAbortScopeFailure(candidate) && !supersededRalphBodyMember(candidate, all) {
 			return candidate, true, nil
 		}
 	}
 	return beads.Bead{}, false, nil
+}
+
+// supersededRalphBodyMember reports whether bead is a ralph body member
+// (gc.ralph_step_id + gc.attempt) whose owning ralph control closed
+// gc.outcome=pass: a later iteration of its loop succeeded, so its own failure
+// must not fail the workflow at finalize. The owner is the control of the
+// innermost loop in the member's step ref, which is the ref up to its last
+// ".iteration.<attempt>" segment, matched against a control's gc.step_ref by
+// equality or dotted suffix (iteration-1 refs are short, the control's is
+// full). Zero or several matching controls, or an owner that is not closed
+// with gc.outcome=pass, leave the member terminal.
+func supersededRalphBodyMember(bead beads.Bead, members []beads.Bead) bool {
+	attempt := strings.TrimSpace(bead.Metadata[beadmeta.AttemptMetadataKey])
+	if strings.TrimSpace(bead.Metadata[beadmeta.RalphStepIDMetadataKey]) == "" || attempt == "" {
+		return false
+	}
+	stepRef := strings.TrimSpace(bead.Metadata[beadmeta.StepRefMetadataKey])
+	cut := strings.LastIndex(stepRef+".", ".iteration."+attempt+".")
+	if cut <= 0 {
+		return false
+	}
+	loopRef := stepRef[:cut]
+	var owner beads.Bead
+	matches := 0
+	for _, member := range members {
+		if member.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindRalph {
+			continue
+		}
+		ref := member.Metadata[beadmeta.StepRefMetadataKey]
+		if ref == loopRef || strings.HasSuffix(ref, "."+loopRef) {
+			owner = member
+			matches++
+		}
+	}
+	return matches == 1 && owner.Status == "closed" &&
+		strings.TrimSpace(owner.Metadata[beadmeta.OutcomeMetadataKey]) == beadmeta.OutcomePass
 }
 
 func terminalAbortScopeFailure(bead beads.Bead) bool {
@@ -2446,6 +2502,9 @@ func terminalAbortScopeFailure(bead beads.Bead) bool {
 	// bead ran; its own failure must not outvote a passing later iteration at
 	// finalize (#4008). The logical bead's own final disposition is the
 	// authoritative signal. A genuinely terminal, non-superseded hard failure
-	// still returns true.
+	// still returns true. A ralph body member carries no gc.logical_bead_id; it
+	// is superseded when its owning ralph control passed, which needs the
+	// workflow's other beads, so terminalAbortScopeFailureMember checks it
+	// (supersededRalphBodyMember).
 	return !isRetryAttemptSubject(bead)
 }

@@ -1,7 +1,7 @@
 // Behavioral tests for the embedded Pi extension (gc-hooks.js).
 //
 // Run directly with `node --test internal/hooks/pi_hook.test.mjs`;
-// TestPiHookNodeSuite (plugin_node_test.go) runs the same file under
+// TestProviderPluginNodeSuite (plugin_node_test.go) runs the same file under
 // `go test ./internal/hooks` whenever node is on PATH.
 //
 // The extension resolves gc through GC_BIN at module load, so the suite points
@@ -91,6 +91,7 @@ describe("pi gc-hooks.js", () => {
 
   beforeEach(() => {
     fs.rmSync(fake.counter, { force: true });
+    fs.rmSync(path.join(dir, "no-prime"), { force: true });
     delete process.env.GC_FAKE_MAIL;
   });
 
@@ -136,7 +137,6 @@ describe("pi gc-hooks.js", () => {
     const sections = {};
     hooks.before_agent_start({ systemPrompt: BASE, systemPromptOptions: { sections } }, ctx);
     assert.equal("gc-prime" in sections, false);
-    fs.rmSync(path.join(dir, "no-prime"));
   });
 
   it("falls back to replacing the system prompt when Pi offers no sections", () => {
@@ -145,6 +145,10 @@ describe("pi gc-hooks.js", () => {
     const result = hooks.before_agent_start({ systemPrompt: BASE }, ctx);
     assert.deepEqual(result, {
       systemPrompt: [BASE, PRIME, WORK, `${NUDGE_PREFIX}1`].join("\n\n"),
+    });
+    // The startup context is delivered once, not on every prompt.
+    assert.deepEqual(hooks.before_agent_start({ systemPrompt: BASE }, ctx), {
+      systemPrompt: [BASE, WORK, `${NUDGE_PREFIX}2`].join("\n\n"),
     });
   });
 });

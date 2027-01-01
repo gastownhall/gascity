@@ -34,32 +34,57 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
 
 // Provider manages agent sessions as child processes.
+//
+// mu is a short map guard: it covers reads, inserts and deletes of procs,
+// workDirs, starting, stopping and scanExecutables, and nothing that can block.
+// Process creation, work-dir staging, control-socket setup, Kill and Wait never
+// run while it is held, so a wedged Start of one name cannot queue any other
+// call. A Start owns its name through the starting reservation instead.
 type Provider struct {
 	mu       sync.Mutex
 	dir      string                  // socket/meta file directory
 	procs    map[string]*sessionConn // in-process tracking
 	workDirs map[string]string       // session name → workDir (for CopyTo)
 	ops      providerOps
+	// stopping holds, for each name a Stop is tearing a tracked session down
+	// for, a channel closed once that Stop has finished. Start and Stop wait on
+	// it, so no replacement starts, and no second Stop reports success, while
+	// the first is still tearing it down.
+	stopping map[string]chan struct{}
+	// starting holds, for each name a Start is in flight for, a channel closed
+	// once that Start has finished, committed or not. A second Start of the
+	// name reports [runtime.ErrSessionExists] rather than racing the first; a
+	// Stop of the name waits on it.
+	starting        map[string]chan struct{}
+	scanExecutables []string
 	// fenceChecked is a test seam run between a fenced operation's check and
 	// its signal.
 	fenceChecked func(name string)
 }
 
 type providerOps struct {
-	start  func(*exec.Cmd) error
+	// start launches cmd as the owner of its process tree and returns the
+	// group identity captured at spawn.
+	start  func(*exec.Cmd) (int, error)
+	scan   func(string, []string) ([]runtime.LiveRuntime, error)
 	listen func(network, addr string) (net.Listener, error)
 	dial   func(network, addr string, timeout time.Duration) (net.Conn, error)
 }
 
 const (
-	socketPathLimit       = 100
+	// socketPathLimit is the endpoint-pathname budget, owned by localsocket
+	// because the ceiling it is derived from is a platform fact rather than a
+	// provider one. A private copy per package is how this provider and the
+	// cmd/gc endpoints drifted apart in the first place.
+	socketPathLimit       = localsocket.PathLimit
 	fallbackSocketDirName = "gascity-subprocess"
-	shortSocketTempRoot   = "/tmp"
 	nativeSocketPathLimit = len(syscall.RawSockaddrUnix{}.Path) - 1
 )
 
@@ -71,6 +96,12 @@ type sessionConn struct {
 	token    string        // the GC_INSTANCE_TOKEN this incarnation seeded
 	fence    string        // the input-fence digest of this incarnation ("" when its env names none)
 	listener net.Listener  // unix socket listener
+
+	// pgid is the process-group identity captured when cmd was spawned.
+	// Recording it beats looking it up later: the lookup stops answering once
+	// the group leader is reaped, which is exactly when surviving descendants
+	// still need to be reached.
+	pgid int
 }
 
 // Compile-time check.
@@ -116,25 +147,48 @@ func newProvider(dir string) *Provider {
 		procs:    make(map[string]*sessionConn),
 		workDirs: make(map[string]string),
 		ops: providerOps{
-			start:  (*exec.Cmd).Start,
+			scan: proctable.ScanBySessionIDForExecutables,
+			start: func(cmd *exec.Cmd) (int, error) {
+				// Sessions outlive the CLI invocation that started them and
+				// are stopped through the control socket, so releasing
+				// ownership must not take them down.
+				return processgroup.StartCommand(cmd, processgroup.SurviveRelease)
+			},
 			listen: net.Listen,
 			dial:   net.DialTimeout,
 		},
+		stopping: make(map[string]chan struct{}),
+		starting: make(map[string]chan struct{}),
 	}
 }
 
 // Start spawns a child process for the given session name and config.
-// Returns an error if a session with that name is already running.
+// Returns an error if a session with that name is already running or is being
+// started.
 // Startup hints (ReadyPromptPrefix, ProcessNames, etc.) are ignored —
 // all sessions are fire-and-forget.
-func (p *Provider) Start(_ context.Context, name string, cfg runtime.Config) error {
+//
+// Start holds no provider-wide lock while it works: it reserves name, does the
+// slow steps (work-dir staging, process creation, identity sidecar, control
+// socket) outside p.mu, and commits the session under it. ctx is checked at
+// each step boundary, so a canceled or expired ctx stops Start at the next one
+// and leaves nothing behind: no process, work-dir entry, /dev/null descriptor,
+// identity sidecar or socket artifact. ctx is deliberately not tied to the
+// session process itself ([exec.CommandContext] would kill a healthy session
+// when a per-start timeout expires), and process creation is not interruptible,
+// so a ctx that expires inside it is seen at the boundary after it. A process
+// that outlives its kill for [runtime.ManagedProcessReapGrace] yields an error
+// satisfying errors.Is([runtime.ErrProcessNotConfirmedDead]) joined with the
+// cause.
+func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
 	// Build environment: inherit parent env + apply overrides. An empty override
 	// spells withholding, matching the tmux adapter: remove the inherited entry
 	// instead of passing KEY=, so namespace isolation remains real to children.
 	// The parent env is read through execenv.Environ so a native beads store
 	// open projecting its scope's BEADS_* variables cannot leak into the session.
-	// It is read before p.mu: execenv.Environ waits out an in-flight open, and
-	// the provider's other calls must not wait with it.
+	// It is read before the name is reserved, so the provider's other calls
+	// never wait on the read; execenv.Environ itself never waits for an open's
+	// projection window.
 	env := execenv.Environ()
 	if len(cfg.Env) > 0 {
 		keys := make([]string, 0, len(cfg.Env))
@@ -151,29 +205,32 @@ func (p *Provider) Start(_ context.Context, name string, cfg runtime.Config) err
 		}
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	euid := os.Geteuid()
-
-	// Check in-memory tracking first.
-	if existing, ok := p.procs[name]; ok {
-		if existing.alive() {
-			return fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
-		}
-		delete(p.procs, name)
+	release, err := p.reserveStart(ctx, name)
+	if err != nil {
+		return err
 	}
+	defer release()
 
 	// Check socket for cross-process case.
 	if p.socketAliveAt(name, euid) {
 		return fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("starting session %q: %w", name, err)
+	}
+
 	// Store workDir for CopyTo.
 	if cfg.WorkDir != "" {
+		p.mu.Lock()
 		p.workDirs[name] = cfg.WorkDir
+		p.mu.Unlock()
 	}
 	clearWorkDir := func() {
+		p.mu.Lock()
 		delete(p.workDirs, name)
+		p.mu.Unlock()
 	}
 
 	if err := runtime.StageSessionWorkDir(cfg); err != nil {
@@ -181,13 +238,15 @@ func (p *Provider) Start(_ context.Context, name string, cfg runtime.Config) err
 		return fmt.Errorf("staging workdir for %q: %w", name, err)
 	}
 
-	command := cfg.Command
-	if command == "" {
-		command = "sh"
+	if reason := runtime.ShellCommandUnavailable(cfg.Command); reason != "" {
+		clearWorkDir()
+		return fmt.Errorf("session %q command refused: %s", name, reason)
 	}
-
-	cmd := exec.Command("sh", "-c", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd, err := runtime.ShellSessionCommand(cfg.Command)
+	if err != nil {
+		clearWorkDir()
+		return fmt.Errorf("preparing command for %q: %w", name, err)
+	}
 	if cfg.WorkDir != "" {
 		cmd.Dir = cfg.WorkDir
 	}
@@ -214,63 +273,219 @@ func (p *Provider) Start(_ context.Context, name string, cfg runtime.Config) err
 		clearWorkDir()
 		return fmt.Errorf("preparing control socket for %q: %w", name, err)
 	}
-	if err := p.ops.start(cmd); err != nil {
+	if err := ctx.Err(); err != nil {
+		_ = nullFile.Close()
+		clearWorkDir()
+		return fmt.Errorf("starting session %q: %w", name, err)
+	}
+	pgid, err := p.ops.start(cmd)
+	if err != nil {
 		_ = nullFile.Close()
 		clearWorkDir()
 		return fmt.Errorf("starting session %q: %w", name, err)
 	}
 	_ = nullFile.Close()
 
+	// From here a process exists, so every exit kills it and clears the work
+	// dir; exits after the metadata write also clear the sidecar.
+	if err := ctx.Err(); err != nil {
+		clearWorkDir()
+		return reapFailedStart(cmd, pgid, fmt.Errorf("starting session %q: %w", name, err))
+	}
+
 	// Seed the identity sidecar before the control socket exists, so no
 	// reader can see a live socket that carries no identity.
 	if err := p.persistStartMetadata(name, cfg.Env); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		clearWorkDir()
-		return fmt.Errorf("storing metadata for %q: %w", name, err)
+		return reapFailedStart(cmd, pgid, fmt.Errorf("storing metadata for %q: %w", name, err))
+	}
+	if err := ctx.Err(); err != nil {
+		p.clearSessionMeta(name)
+		clearWorkDir()
+		return reapFailedStart(cmd, pgid, fmt.Errorf("starting session %q: %w", name, err))
 	}
 
 	// Create control socket for cross-process discovery.
-	sc := &sessionConn{cmd: cmd, done: make(chan struct{}), reaped: make(chan struct{}), token: cfg.Env["GC_INSTANCE_TOKEN"]}
-	if f, ok := runtime.InputFenceFromEnv(cfg.Env); ok {
-		sc.fence = f.Digest()
-	}
+	sc := newSessionConn(cmd, pgid, cfg.Env)
 	lis, err := p.startControlSocket(name, sc, socketDir, euid)
 	if err != nil {
-		// Socket creation failed — kill the process and bail.
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		// Socket creation failed — reap the owned tree and bail.
 		p.clearSessionMeta(name)
 		clearWorkDir()
-		return fmt.Errorf("creating control socket for %q: %w", name, err)
+		return reapFailedStart(cmd, pgid, fmt.Errorf("creating control socket for %q: %w", name, err))
+	}
+	sc.listener = lis
+
+	// abortBound undoes a Start whose socket exists but which cannot commit:
+	// the socket goes first so no reader sees a session that is about to fail,
+	// then the sidecar, then the process.
+	abortBound := func(cause error) error {
+		_ = lis.Close()
+		_ = p.removeSocketArtifactsAt(name, socketDir, euid)
+		p.clearSessionMeta(name)
+		clearWorkDir()
+		return reapFailedStart(cmd, pgid, cause)
+	}
+	if err := ctx.Err(); err != nil {
+		return abortBound(fmt.Errorf("starting session %q: %w", name, err))
 	}
 
-	sc.listener = lis
-	go p.reap(name, sc, socketDir, euid)
+	return p.commitStart(ctx, name, sc, socketDir, euid, abortBound)
+}
 
+// newSessionConn returns the tracking record of a just-spawned cmd, carrying the
+// instance token and input-fence digest that env names.
+func newSessionConn(cmd *exec.Cmd, pgid int, env map[string]string) *sessionConn {
+	sc := &sessionConn{cmd: cmd, done: make(chan struct{}), reaped: make(chan struct{}), token: env["GC_INSTANCE_TOKEN"], pgid: pgid}
+	if f, ok := runtime.InputFenceFromEnv(env); ok {
+		sc.fence = f.Digest()
+	}
+	return sc
+}
+
+// commitStart records sc as name's session under the map guard and starts its
+// reaper. It re-checks ctx and the name under p.mu: a ctx canceled or expired
+// by the time the guard is taken, or a live session already holding name, makes
+// this Start lose, and abortBound (which takes p.mu itself) undoes it.
+func (p *Provider) commitStart(ctx context.Context, name string, sc *sessionConn, socketDir string, euid int, abortBound func(error) error) error {
+	p.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return abortBound(fmt.Errorf("starting session %q: %w", name, err))
+	}
+	// Whatever the reservation kept out of p.procs, a live session there now
+	// means this Start lost.
+	if existing, ok := p.procs[name]; ok && existing.alive() {
+		p.mu.Unlock()
+		return abortBound(fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name))
+	}
 	p.procs[name] = sc
+	go p.reap(name, sc, socketDir, euid)
+	p.mu.Unlock()
 	return nil
+}
+
+// reserveStart gives the caller the exclusive right to start name until the
+// returned release is called. It waits out a Stop of name already in progress
+// (no longer than ctx allows), reports [runtime.ErrSessionExists] for a name
+// that is live or whose Start is in flight, and, when a tracked session has
+// exited but left a held tree behind, stops that tree first so a replacement
+// does not start beside its members. The reservation is taken before that slow
+// stop, and the stop runs outside p.mu.
+func (p *Provider) reserveStart(ctx context.Context, name string) (release func(), err error) {
+	p.mu.Lock()
+	if err := p.awaitNameLocked(ctx, name, false); err != nil {
+		p.mu.Unlock()
+		return nil, err
+	}
+	if _, inflight := p.starting[name]; inflight {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
+	}
+	existing, tracked := p.procs[name]
+	if tracked && existing.alive() {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("%w: session %q", runtime.ErrSessionExists, name)
+	}
+	done := make(chan struct{})
+	p.starting[name] = done
+	p.mu.Unlock()
+	release = func() {
+		p.mu.Lock()
+		delete(p.starting, name)
+		close(done)
+		p.mu.Unlock()
+	}
+	if !tracked {
+		return release, nil
+	}
+	// The leader has exited, but a tree still held has members that outlived
+	// it; a replacement must not start beside them. reap takes p.mu before it
+	// finishes, so this must not wait for reap the way terminateSessionConn does.
+	if processgroup.HoldsTree(existing.cmd) {
+		if err := processgroup.TerminateManagedCommand(existing.cmd, existing.pgid, existing.done, runtime.ManagedProcessStopGrace, processgroup.Options{}); err != nil {
+			release()
+			return nil, fmt.Errorf("stopping what the previous session %q left running: %w", name, processStopError(err))
+		}
+	}
+	p.evictExited(name, existing)
+	return release, nil
+}
+
+// evictExited drops existing, an exited tracked session, from p.procs and
+// clears its identity sidecar while that sidecar is still its incarnation's.
+// reap leaves the sidecar of a name reserved by a Start to that Start, and the
+// caller holds the reservation, so no Start of name in this provider can be
+// mid-seed; a sidecar another provider has reseeded carries a different token
+// and is left alone.
+func (p *Provider) evictExited(name string, existing *sessionConn) {
+	p.mu.Lock()
+	evicted := p.procs[name] == existing
+	if evicted {
+		delete(p.procs, name)
+	}
+	p.mu.Unlock()
+	if !evicted {
+		return
+	}
+	if tok, err := p.GetMeta(name, "GC_INSTANCE_TOKEN"); err == nil && tok == existing.token {
+		p.clearSessionMeta(name)
+	}
+}
+
+// reapFailedStart kills the process group of a Start that cannot commit and
+// waits at most [runtime.ManagedProcessReapGrace] for the process to be reaped.
+// It returns cause once the process is gone. A process that outlives its kill
+// yields an error satisfying errors.Is([runtime.ErrProcessNotConfirmedDead])
+// that also wraps cause, so a caller cannot read the join as "gone" even when
+// the cause's text says "not found".
+func reapFailedStart(cmd *exec.Cmd, pgid int, cause error) error {
+	_ = processgroup.KillCommandGroup(cmd, pgid, processgroup.Options{})
+	waited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waited)
+	}()
+	timer := time.NewTimer(runtime.ManagedProcessReapGrace)
+	defer timer.Stop()
+	select {
+	case <-waited:
+		return cause
+	case <-timer.C:
+		return fmt.Errorf("%w: process still running %v after SIGKILL: %w", runtime.ErrProcessNotConfirmedDead, runtime.ManagedProcessReapGrace, cause)
+	}
 }
 
 // reap cleans up after sc's process exits. The socket goes first, so
 // ListRunning never sees a stale socket after Stop returns. done closes next,
 // so the runtime reads not alive before its identity sidecar is cleared.
 //
-// The sidecar is cleared only while it is still this incarnation's. Under p.mu
-// no newer Start in this provider can be mid-seed, so a name this provider now
-// tracks for a newer incarnation is left alone; a sidecar another provider has
-// reseeded carries a different token. The token check is a read before the
-// remove, so it narrows the cross-process race rather than closing it.
+// The sidecar is cleared only while it is still this incarnation's. A name this
+// provider now tracks for a newer incarnation, or has reserved for a Start, is
+// left alone: that Start's reservation (reserveStart) clears it, token-matched,
+// when it evicts this session, or the Start reseeds it;
+// a sidecar another provider has reseeded carries a different token. The token
+// check is a read before the remove, so it narrows the cross-process race
+// rather than closing it.
 func (p *Provider) reap(name string, sc *sessionConn, socketDir string, euid int) {
 	defer close(sc.reaped)
 	_ = sc.cmd.Wait()
 	sc.listener.Close() //nolint:errcheck
 	_ = p.removeSocketArtifactsAt(name, socketDir, euid)
 	close(sc.done)
+	// The leader exiting is not the tree exiting. Ownership ends here only if
+	// nothing is left; otherwise it is kept, because Stop can still arrive
+	// through p.procs and the owned tree is the only way to reach helpers the
+	// agent left running.
+	_ = processgroup.ReleaseCommandIfEmpty(sc.cmd)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if cur, ok := p.procs[name]; ok && cur != sc {
+	cur, tracked := p.procs[name]
+	if tracked && cur != sc {
+		return
+	}
+	if _, starting := p.starting[name]; starting && !tracked {
 		return
 	}
 	if token, err := p.GetMeta(name, "GC_INSTANCE_TOKEN"); err != nil || token != sc.token {
@@ -291,27 +506,110 @@ func envWithoutKey(env []string, key string) []string {
 }
 
 // Stop terminates the named session. Returns nil if it doesn't exist
-// (idempotent). Sends SIGTERM first, then SIGKILL after a grace period.
+// (idempotent). Sends SIGTERM first, then SIGKILL after a grace period. A
+// process that outlives SIGKILL yields [runtime.ErrProcessNotConfirmedDead]:
+// the session is no longer tracked in memory, so IsRunning answers from the
+// control socket while the process lives, and a later Stop retries through it.
 func (p *Provider) Stop(name string) error {
 	euid := os.Geteuid()
 	p.mu.Lock()
+	// A Start of name still in flight is waited for, so Stop never reports
+	// success while the process that Start is about to commit goes unstopped.
+	if err := p.awaitNameLocked(context.Background(), name, true); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	sc, ok := p.procs[name]
+	var stopped chan struct{}
 	if ok {
 		delete(p.procs, name)
+		// The name stays reserved until teardown returns. A replacement
+		// reserved in between would make reap leave this session's identity
+		// sidecar to it, stranding the sidecar if that Start failed before
+		// reseeding; and a held tree can outlive its leader, and with it the
+		// control socket that would otherwise keep a replacement out.
+		stopped = make(chan struct{})
+		p.stopping[name] = stopped
 	}
 	p.mu.Unlock()
 
 	// Try in-memory process first.
 	if ok {
-		if !sc.alive() {
-			<-sc.reaped
-			return nil
+		if testHookBeforeStopTeardown != nil {
+			testHookBeforeStopTeardown(name)
 		}
-		return terminateSessionConn(sc)
+		err := terminateTracked(sc)
+		p.mu.Lock()
+		// Keep the session reachable while its tree is still held, so a
+		// retry acts on the same tree rather than finding nothing.
+		if err != nil && processgroup.HoldsTree(sc.cmd) {
+			if _, replaced := p.procs[name]; !replaced {
+				p.procs[name] = sc
+			}
+		}
+		delete(p.stopping, name)
+		close(stopped)
+		p.mu.Unlock()
+		return err
 	}
 
 	// Fall back to socket (cross-process case: gc stop after gc start).
 	return p.stopBySocketAt(name, euid)
+}
+
+// testHookBeforeStopTeardown, when set, is called by Stop once it has taken a
+// tracked session, before tearing it down.
+var testHookBeforeStopTeardown func(name string)
+
+// stopWaitTimeout bounds how long Start or Stop waits for a Stop of the same
+// session already in progress, or Stop for a Start of it: a cooperative grace,
+// then a forced termination and its confirmation.
+const stopWaitTimeout = 3*runtime.ManagedProcessStopGrace + 10*time.Second
+
+// awaitNameLocked waits for a Stop of name already in progress to finish and,
+// when waitStart is set, for a Start of name in flight to finish, releasing
+// p.mu while it waits. The wait ends with an error wrapping ctx.Err() when ctx
+// does, or after stopWaitTimeout. p.mu must be held, and is held on return.
+func (p *Provider) awaitNameLocked(ctx context.Context, name string, waitStart bool) error {
+	deadline := time.Now().Add(stopWaitTimeout)
+	for {
+		pending, ok := p.stopping[name]
+		what := "stopped"
+		if !ok && waitStart {
+			pending, ok = p.starting[name]
+			what = "started"
+		}
+		if !ok {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("session %q is still being %s: %w", name, what, err)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("session %q is still being %s after %s", name, what, stopWaitTimeout)
+		}
+		p.mu.Unlock()
+		timer := time.NewTimer(remaining)
+		select {
+		case <-pending:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+		p.mu.Lock()
+	}
+}
+
+// terminateTracked stops a session this provider started. A leader that has
+// exited leaves nothing to stop unless its tree is still held, which means
+// members outlived it.
+func terminateTracked(sc *sessionConn) error {
+	if !sc.alive() && !processgroup.HoldsTree(sc.cmd) {
+		<-sc.reaped
+		return nil
+	}
+	return terminateSessionConn(sc)
 }
 
 // Interrupt sends SIGINT to the named session's process.
@@ -322,7 +620,7 @@ func (p *Provider) Interrupt(name string) error {
 	sc, ok := p.procs[name]
 	p.mu.Unlock()
 	if ok {
-		return runtime.SignalProcessGroup(sc.cmd, syscall.SIGINT)
+		return processgroup.InterruptCommand(sc.cmd, sc.pgid, processgroup.Options{})
 	}
 
 	// Fall back to socket (cross-process case). A missing socket is the same
@@ -381,7 +679,10 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 
 // FindRuntimesBySessionID implements [runtime.ProcessTableScanner].
 func (p *Provider) FindRuntimesBySessionID(id string) ([]runtime.LiveRuntime, error) {
-	found, scanErr := proctable.ScanBySessionID(id)
+	p.mu.Lock()
+	executables := append([]string(nil), p.scanExecutables...)
+	p.mu.Unlock()
+	found, scanErr := p.ops.scan(id, executables)
 
 	p.mu.Lock()
 	trackedBySessionID := make(map[string]string)
@@ -402,6 +703,14 @@ func (p *Provider) FindRuntimesBySessionID(id string) ([]runtime.LiveRuntime, er
 		}
 	}
 	return found, scanErr
+}
+
+// SetScanExecutables supplies the city's runtime executable names for Windows
+// unreadable-process classification. It does not filter readable roots.
+func (p *Provider) SetScanExecutables(executables []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.scanExecutables = append([]string(nil), executables...)
 }
 
 // TerminateRuntime implements [runtime.ProcessTableScanner].
@@ -660,8 +969,16 @@ func (p *Provider) fallbackLeaf() string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// privateFallbackRoot is the owner-only root holding hashed fallback socket
+// directories for one user.
+//
+// Which directory can hold a short endpoint pathname is a platform question,
+// so localsocket owns the root. This used to join the literal "/tmp", which is
+// not a temporary directory on Windows: filepath.Join turns it into a
+// drive-relative \tmp on whatever volume the process happens to be running
+// from, outside every runtime directory Gas City creates and protects.
 func privateFallbackRoot(euid int) string {
-	return filepath.Join(shortSocketTempRoot, fmt.Sprintf("%s-%d", fallbackSocketDirName, euid))
+	return localsocket.FallbackDir(privateFallbackNamespace(euid))
 }
 
 func (p *Provider) privateFallbackDir(euid int) string {
@@ -673,27 +990,7 @@ func (p *Provider) isPrivateFallbackDir(dir string, euid int) bool {
 }
 
 func validatePrivateSocketDir(path string, euid int) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("private socket directory %q is not a directory", path)
-	}
-	if got := info.Mode().Perm(); got != 0o700 {
-		return fmt.Errorf("private socket directory %q has mode %04o, want 0700", path, got)
-	}
-	if special := info.Mode() & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky); special != 0 {
-		return fmt.Errorf("private socket directory %q has special mode bits %v", path, special)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("private socket directory %q has unsupported ownership metadata", path)
-	}
-	if got, want := stat.Uid, uint32(euid); got != want {
-		return fmt.Errorf("private socket directory %q is owned by uid %d, want %d", path, got, want)
-	}
-	return nil
+	return validatePrivateSocketDirPlatform(path, euid)
 }
 
 func ensurePrivateSocketDir(path string, euid int) error {
@@ -770,8 +1067,10 @@ func (p *Provider) socketNameForEntry(dir, key string) string {
 
 // startControlSocket creates a unix socket for the session and starts
 // a goroutine to handle commands. The socket handler supports:
-//   - "stop" — SIGTERM then SIGKILL to the whole session process group; replies "ok"
-//   - "interrupt" — SIGINT to the whole session process group; replies "ok"
+//   - "stop" — cooperative stop, then force-reap of the owned tree; replies
+//     "ok" on confirmed teardown and "err: <reason>" otherwise
+//   - "interrupt" — interrupt the whole session process group; replies "ok" or
+//     "err: <reason>"
 //   - "ping" — replies "ok"
 //   - "pid" — replies with the PID (diagnostics)
 func (p *Provider) startControlSocket(name string, sc *sessionConn, dir string, euid int) (net.Listener, error) {
@@ -805,6 +1104,11 @@ func (p *Provider) startControlSocket(name string, sc *sessionConn, dir string, 
 }
 
 // handleSessionConn reads a command from the connection and acts on the process.
+//
+// A failed or unsupported operation answers "err: <reason>" rather than "ok".
+// The caller is a remote process deciding whether the session is gone; telling
+// it the stop succeeded when the tree is still running hands it a false clear,
+// and it has no other way to find out.
 func handleSessionConn(conn net.Conn, sc *sessionConn) {
 	defer conn.Close()                                     //nolint:errcheck
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
@@ -812,13 +1116,22 @@ func handleSessionConn(conn net.Conn, sc *sessionConn) {
 	if !scanner.Scan() {
 		return
 	}
+	reply := func(err error) {
+		if errors.Is(err, runtime.ErrProcessNotConfirmedDead) {
+			conn.Write([]byte(runtime.StopReplyNotConfirmedDead + "\n")) //nolint:errcheck
+			return
+		}
+		if err != nil {
+			fmt.Fprintf(conn, "err: %v\n", err) //nolint:errcheck
+			return
+		}
+		conn.Write([]byte("ok\n")) //nolint:errcheck
+	}
 	switch scanner.Text() {
 	case "stop":
-		_ = terminateSessionConn(sc)
-		conn.Write([]byte("ok\n")) //nolint:errcheck
+		reply(terminateSessionConn(sc))
 	case "interrupt":
-		_ = runtime.SignalProcessGroup(sc.cmd, syscall.SIGINT)
-		conn.Write([]byte("ok\n")) //nolint:errcheck
+		reply(processgroup.InterruptCommand(sc.cmd, sc.pgid, processgroup.Options{}))
 	case "ping":
 		conn.Write([]byte("ok\n")) //nolint:errcheck
 	case "pid":
@@ -885,7 +1198,9 @@ func (p *Provider) probeSessionSocket(name string, euid int) (bool, error) {
 }
 
 // sendSocketCommand connects to the session's control socket, sends a
-// command, and waits for "ok". Returns nil on success.
+// command, and waits for "ok". Returns nil on success, and an error satisfying
+// errors.Is([runtime.ErrProcessNotConfirmedDead]) when the owner replies
+// [runtime.StopReplyNotConfirmedDead].
 func (p *Provider) sendSocketCommand(name, command string, timeout time.Duration) error {
 	return p.sendSocketCommandAt(name, command, timeout, os.Geteuid())
 }
@@ -923,8 +1238,13 @@ func (p *Provider) sendSocketCommandAt(name, command string, timeout time.Durati
 				return err
 			}
 			scanner := bufio.NewScanner(conn)
-			if scanner.Scan() && scanner.Text() == "ok" {
-				return nil
+			if scanner.Scan() {
+				switch scanner.Text() {
+				case "ok":
+					return nil
+				case runtime.StopReplyNotConfirmedDead:
+					return runtime.ErrProcessNotConfirmedDead
+				}
 			}
 			if err := scanner.Err(); err != nil {
 				return err
@@ -957,7 +1277,7 @@ func (p *Provider) stopBySocket(name string) error {
 }
 
 func (p *Provider) stopBySocketAt(name string, euid int) error {
-	err := p.sendSocketCommandAt(name, "stop", 7*time.Second, euid)
+	err := p.sendSocketCommandAt(name, "stop", stopSocketTimeout(), euid)
 	if err != nil {
 		if isUnavailableSocketError(err) {
 			// Socket doesn't exist or can't connect — session is dead (idempotent).
@@ -969,22 +1289,44 @@ func (p *Provider) stopBySocketAt(name string, euid int) error {
 	return nil
 }
 
-func isUnavailableSocketError(err error) bool {
-	return err != nil && runtime.ClassifyControlSocketDial(err) == runtime.ControlSocketAbsent
+// stopSocketReplyMargin is how much longer a cross-process stop waits for the
+// owner's reply than the owner's own stop and reap graces, covering scheduling
+// and the socket round trip.
+const stopSocketReplyMargin = 2 * time.Second
+
+// stopSocketTimeout bounds a cross-process stop request: the owner replies only
+// after its stop grace and the post-SIGKILL reap grace have both run out, plus
+// however long its SIGTERM and SIGKILL spend retrying an EPERM from a member
+// that is still exiting.
+func stopSocketTimeout() time.Duration {
+	return sessionStopGrace + runtime.ManagedProcessReapGrace + processgroup.ManagedStopSignalRetryBudget + stopSocketReplyMargin
 }
 
 // --- In-memory process helpers ---
 
-// sessionStopGrace is how long a stopped session's process group gets between
-// SIGTERM and SIGKILL. A variable so tests can shorten it.
+// sessionStopGrace is how long a stopped session's process tree gets between
+// the cooperative stop request and the forced kill. A variable so tests can
+// shorten it.
 var sessionStopGrace = runtime.ManagedProcessStopGrace
 
-// terminateSessionConn sends SIGTERM then SIGKILL to an in-memory tracked
-// process and returns once reap has finished, so a stopped session's sidecar
-// is gone when Stop (or a socket "stop") returns.
+// terminateSessionConn requests a cooperative stop and, after the grace period,
+// force-reaps the owned process tree, then returns once reap has finished, so
+// a stopped session's sidecar is gone when Stop (or a socket "stop") returns.
+// A process that outlives SIGKILL yields [runtime.ErrProcessNotConfirmedDead]
+// without waiting for reap.
 func terminateSessionConn(sc *sessionConn) error {
-	err := runtime.TerminateManagedProcess(sc.cmd, sc.done, sessionStopGrace)
+	err := processgroup.TerminateManagedCommand(sc.cmd, sc.pgid, sc.done, sessionStopGrace, processgroup.Options{})
+	if err != nil {
+		return processStopError(err)
+	}
 	<-sc.reaped
+	return err
+}
+
+func processStopError(err error) error {
+	if errors.Is(err, processgroup.ErrProcessNotConfirmedDead) {
+		return fmt.Errorf("%w: %w", runtime.ErrProcessNotConfirmedDead, err)
+	}
 	return err
 }
 

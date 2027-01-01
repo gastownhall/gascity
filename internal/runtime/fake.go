@@ -46,21 +46,24 @@ type Fake struct {
 	KeyedDeliveries map[string]map[string]DeliveryReceipt
 	// LookupDeliveryErrors fail a [FullFake]'s LookupDelivery by session
 	// name.
-	LookupDeliveryErrors    map[string]error
-	StartErrors             map[string]error // per-session Start errors for testing
-	StopErrors              map[string]error // per-session Stop errors for testing
-	StopLeavesRunning       map[string]bool  // per-session Stop returns nil without deleting the session
-	PendingInteractions     map[string]*PendingInteraction
-	PendingErrors           map[string]error // per-session Pending errors for testing
-	RespondErrors           map[string]error // per-session Respond errors for testing; the answer is recorded as a call, not applied
-	Responses               map[string][]InteractionResponse
-	SleepCapabilityValue    SessionSleepCapability
-	TurnInterruptModeValue  TurnInterruptMode // reported by TurnInterruptMode; empty reads as keystroke
-	InputFencingValue       InputFencing      // reported by InputFencing; empty reads as atomic
-	SteerModeValue          SteerMode         // reported by SteerMode; empty reads as keystroke
-	WaitForIdleErrors       map[string]error
-	WaitForIdleSequence     map[string][]error
-	DialogErrors            map[string]error
+	LookupDeliveryErrors   map[string]error
+	StartErrors            map[string]error // per-session Start errors for testing
+	StopErrors             map[string]error // per-session Stop errors for testing
+	StopLeavesRunning      map[string]bool  // per-session Stop returns nil without deleting the session
+	PendingInteractions    map[string]*PendingInteraction
+	PendingErrors          map[string]error // per-session Pending errors for testing
+	RespondErrors          map[string]error // per-session Respond errors for testing; the answer is recorded as a call, not applied
+	Responses              map[string][]InteractionResponse
+	SleepCapabilityValue   SessionSleepCapability
+	TurnInterruptModeValue TurnInterruptMode // reported by TurnInterruptMode; empty reads as keystroke
+	InputFencingValue      InputFencing      // reported by InputFencing; empty reads as atomic
+	SteerModeValue         SteerMode         // reported by SteerMode; empty reads as keystroke
+	WaitForIdleErrors      map[string]error
+	WaitForIdleSequence    map[string][]error
+	DialogErrors           map[string]error
+	// MidSessionDialogErrors fail DismissMidSessionDialog per session name,
+	// after the call is recorded.
+	MidSessionDialogErrors  map[string]error
 	ResetTurnErrors         map[string]error
 	InterruptBoundaryErrors map[string]error
 	// InterruptErrors fail Interrupt and InterruptFenced per session name,
@@ -132,7 +135,7 @@ type Fake struct {
 	// once per session name ([StartupNudgeHandbackProvider]), as a leaf
 	// whose Start found its program blocked through the startup ladder.
 	// Use SetStartupNudgeHandback while other goroutines may read the fake.
-	StartupNudgeHandbacks map[string]string
+	StartupNudgeHandbacks map[string]StartupNudge
 	// ProgramStatusErrors fail a FullFake's ProgramStatus by session name.
 	ProgramStatusErrors map[string]error
 	// ProgramCaptureHealErrors fail a FullFake's HealProgramCapture by
@@ -152,6 +155,12 @@ type Fake struct {
 	// ScreenReadErrors fail a FullFake's TurnRunning by session name, as a
 	// screen that cannot be captured does.
 	ScreenReadErrors map[string]error
+	// HeldOpen are the files a FullFake's HeldFiles names by session name,
+	// as the files a running session's process tree holds open.
+	HeldOpen map[string][]string
+	// HeldOpenErrors fail a FullFake's HeldFiles by session name, as a
+	// process tree that cannot be read does.
+	HeldOpenErrors map[string]error
 	// PaneActivity is the activity a FullFake's FreshActivity reads by
 	// session name, the session's own clock where it has moved past the
 	// Activity that GetLastActivity serves, as a pane that drew after the
@@ -172,6 +181,7 @@ var (
 	_ FencedInteractionProvider = (*Fake)(nil)
 
 	_ AttachmentObserverWithError = (*Fake)(nil)
+	_ MidSessionDialogDismisser   = (*Fake)(nil)
 )
 
 // Call records a single method invocation on [Fake].
@@ -251,6 +261,7 @@ func NewFake() *Fake {
 		WaitForIdleErrors:       make(map[string]error),
 		WaitForIdleSequence:     make(map[string][]error),
 		DialogErrors:            make(map[string]error),
+		MidSessionDialogErrors:  make(map[string]error),
 		ResetTurnErrors:         make(map[string]error),
 		InterruptBoundaryErrors: make(map[string]error),
 		InterruptErrors:         make(map[string]error),
@@ -285,6 +296,7 @@ func NewFailFake() *Fake {
 		WaitForIdleErrors:       make(map[string]error),
 		WaitForIdleSequence:     make(map[string][]error),
 		DialogErrors:            make(map[string]error),
+		MidSessionDialogErrors:  make(map[string]error),
 		ResetTurnErrors:         make(map[string]error),
 		InterruptBoundaryErrors: make(map[string]error),
 		InterruptErrors:         make(map[string]error),
@@ -387,6 +399,33 @@ func (f *Fake) DismissKnownDialogs(ctx context.Context, name string, timeout tim
 		return err
 	}
 	return nil
+}
+
+// DismissMidSessionDialog answers from the session's peek output, as tmux
+// answers from the pane: with no dialog [MidSessionDialogShowing] reads there
+// it reports none dismissed and records nothing. With one it applies a ctx
+// input fence as DismissKnownDialogs does, records the call, and reports the
+// dialog dismissed, clearing the output as the dialog closing would; a
+// configured MidSessionDialogErrors entry fails the call instead.
+func (f *Fake) DismissMidSessionDialog(ctx context.Context, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.broken {
+		return false, fmt.Errorf("session unavailable")
+	}
+	if !MidSessionDialogShowing(f.PeekOutput[name]) {
+		return false, nil
+	}
+	fence, err := f.ctxFenceLocked(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	f.Calls = append(f.Calls, Call{Method: "DismissMidSessionDialog", Name: name, Fence: fence})
+	if err, ok := f.MidSessionDialogErrors[name]; ok {
+		return false, err
+	}
+	f.PeekOutput[name] = ""
+	return true, nil
 }
 
 // ResetInterruptedTurn records the call and returns the configured result,

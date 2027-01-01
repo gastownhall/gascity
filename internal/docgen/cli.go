@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -13,12 +14,69 @@ import (
 
 const skipCLIDocAnnotation = "gc.docgen.skip"
 
+// codeSpanOrDollarRE matches a whole inline code span, or a dollar sign
+// outside one.
+var codeSpanOrDollarRE = regexp.MustCompile("`+[^`]*`+|\\$")
+
+// escapeDollars entity-escapes dollar signs so Mintlify does not typeset the
+// text between two shell variables ("$GC_ALIAS, else $GC_AGENT") as math.
+// Code spans are left alone: they are never math, and entities inside them
+// would show literally.
+func escapeDollars(s string) string {
+	return codeSpanOrDollarRE.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "$" {
+			return "&#36;"
+		}
+		return m
+	})
+}
+
 func escapeMDXText(s string) string {
 	s = strings.ReplaceAll(s, "<", "&lt;")
 	s = strings.ReplaceAll(s, ">", "&gt;")
 	s = strings.ReplaceAll(s, "{", "&#123;")
 	s = strings.ReplaceAll(s, "}", "&#125;")
-	return s
+	return escapeDollars(s)
+}
+
+// renderHelpText converts a command's long help to MDX. Paragraphs indented by
+// a tab or four spaces are code in Markdown but plain prose in MDX, which would
+// curl their quotes and turn "--flag" into a dash, so they become fenced blocks.
+// An indented paragraph after a line that is itself indented continues that
+// line's list entry, so it stays prose.
+func renderHelpText(s string) string {
+	var out []string
+	inCode, inList := false, false
+	for _, block := range strings.Split(s, "\n\n") {
+		if inList || !isIndentedCode(block) {
+			out = append(out, escapeMDXText(block))
+			inCode = false
+			lastLine := block[strings.LastIndex(block, "\n")+1:]
+			inList = strings.HasPrefix(lastLine, " ") || strings.HasPrefix(lastLine, "\t")
+			continue
+		}
+		code := dedentExample(block)
+		if inCode {
+			last := len(out) - 1
+			out[last] = strings.TrimSuffix(out[last], "\n```") + "\n\n" + code + "\n```"
+			continue
+		}
+		out = append(out, "```\n"+code+"\n```")
+		inCode = true
+	}
+	return strings.Join(out, "\n\n")
+}
+
+func isIndentedCode(block string) bool {
+	if strings.TrimSpace(block) == "" {
+		return false
+	}
+	for _, line := range strings.Split(block, "\n") {
+		if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "    ") {
+			return false
+		}
+	}
+	return true
 }
 
 // RenderCLIMarkdown writes a CLI reference by walking a cobra command tree.
@@ -111,7 +169,7 @@ func renderCommand(w io.Writer, cmd *cobra.Command) error {
 		desc = cmd.Short
 	}
 	if desc != "" {
-		if _, err := fmt.Fprintf(w, "%s\n\n", escapeMDXText(strings.TrimSpace(desc))); err != nil {
+		if _, err := fmt.Fprintf(w, "%s\n\n", renderHelpText(strings.TrimSpace(desc))); err != nil {
 			return err
 		}
 	}

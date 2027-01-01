@@ -63,6 +63,7 @@ process to manage.
 | 0 | Success (stdout holds the result, when any) |
 | 1 | Failure (stderr holds the error message) |
 | 2 | Unknown operation (treated as success — forward compatible) |
+| 4 | `recover` only: the server was left running because restarting it is deferred (stderr holds the reason). Still a failure, but gc retries the `bd` command that triggered the recovery |
 
 Exit code 2 is the forward-compatibility mechanism: when Gas City adds an
 operation, an older script returns exit 2 and the provider treats it as a
@@ -107,6 +108,25 @@ extra work:
 - `Tx` runs its callback sequentially against the same store; writes are not
   grouped into a single transaction.
 - `Ping` runs `list` to confirm the script is reachable.
+
+### Optional operations
+
+A script lists the optional operations it implements from `capabilities`; a
+script that exits 2 there offers none.
+
+| Operation | Invocation | Stdin | Stdout |
+|-----------|-----------|-------|--------|
+| `capabilities` | `script capabilities` | — | the optional operations it offers, one per line or as a JSON array of strings |
+| `import` | `script import` | bead JSON, `id` included | the bead as stored, or nothing |
+
+`import` creates a bead under the id it already carries. Its stdin holds `id`,
+`title`, `status`, `type`, `priority`, `created_at`, `updated_at`, `assignee`,
+`from`, `parent_id`, `ref`, `description`, `labels`, `metadata`, `ephemeral`,
+`no_history`, `defer_until`, and `close_reason`, and the script must store the
+`id`, `status`, and timestamps exactly as given. When it prints nothing, the
+provider reads the bead back with `get`. The reverse storage migration
+(`gc storage migrate --to-work` or `--to-rigs`) copies beads back through
+`import` and refuses an exec store whose `capabilities` do not list it.
 
 ### `ready` and ephemeral tiers
 

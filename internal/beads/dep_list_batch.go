@@ -44,6 +44,16 @@ type DependencyBatchLister interface {
 // reads — exactly as they would if the wrapper did not advertise it at all.
 var ErrDepListBatchUnsupported = errors.New("batched dep-edge read unsupported by backing store")
 
+// ErrDepListBatchRefused signals that a batched dep-edge read failed as a
+// request rather than over any one anchor: the store refused it for its
+// credential or its rate (a 401, 403, 407 or 429 from bd serve), failed it
+// (a 5xx), or never answered it (unreachable, a failed credential command, a
+// canceled or expired command). It is the set at which bd's own multi-id
+// `bd dep list` stops. A caller must not answer it with per-anchor reads: they
+// go to the same store with the same credential, one request per anchor, and
+// each fails the same way.
+var ErrDepListBatchRefused = errors.New("batched dep-edge read failed as a request")
+
 // DepListBatchFor returns the batched dep-edge reader behind store, if any.
 //
 // It exists so callers do not each re-invent the assertion, and so a wrapper
@@ -55,7 +65,7 @@ var ErrDepListBatchUnsupported = errors.New("batched dep-edge read unsupported b
 // walks the class layers itself rather than through As, because As answers
 // this capability by calling here; skipping a class guard is safe because the
 // batch is a class-neutral read (passesClassGate).
-func DepListBatchFor(store Store) (DependencyBatchLister, bool) {
+func DepListBatchFor(store StoreReader) (DependencyBatchLister, bool) {
 	batch, ok := physicalStore(store).(DependencyBatchLister)
 	return batch, ok
 }

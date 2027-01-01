@@ -1723,7 +1723,6 @@ printf '%s' "$*" > "$BD_CAPTURE"
 		{"whole metadata object", []string{"update", "scratch-1", "--metadata", `{"gc.routed_to":"saitoc/polecat-01"}`}},
 		{"unrelated non-string metadata", []string{"update", "scratch-1", "--metadata", `{"attempts":2}`}},
 		{"metadata-looking notes value", []string{"update", "scratch-1", "--notes", "--metadata=not-json"}},
-		{"metadata-looking positional after terminator", []string{"update", "scratch-1", "--", "--metadata=not-json"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.Remove(capture); err != nil && !os.IsNotExist(err) {
@@ -1738,6 +1737,27 @@ printf '%s' "$*" > "$BD_CAPTURE"
 				t.Fatalf("bd was not invoked for compatible actor: %v", err)
 			}
 		})
+	}
+
+	// A metadata-looking positional after --: the metadata guards stop at --
+	// and do not refuse it, and gc bd refuses it as a write id (a bead id
+	// never starts with -), so bd never runs.
+	terminated := []string{"update", "scratch-1", "--", "--metadata=not-json"}
+	if msg, refused := mistypedMetadataPairRefusal(terminated); refused {
+		t.Errorf("mistypedMetadataPairRefusal refused a positional after --: %q", msg)
+	}
+	if msg, refused := bdRigQualifiedMetadataRefusal(&config.City{Rigs: []config.Rig{{Name: "saitoc", Path: "saitoc", Prefix: "sa"}}}, cityDir, terminated); refused {
+		t.Errorf("bdRigQualifiedMetadataRefusal refused a positional after --: %q", msg)
+	}
+	if err := os.Remove(capture); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if got := doBd(append([]string{"--city", cityDir}, terminated...), &stdout, &stderr); got != 1 || !strings.Contains(stderr.String(), bdQualifiedOperandRefusalMsg) {
+		t.Errorf("gc bd %v = %d, stderr %q; want exit 1 with the write-id refusal", terminated, got, stderr.String())
+	}
+	if _, err := os.Stat(capture); err == nil {
+		t.Errorf("bd ran for %v", terminated)
 	}
 }
 
@@ -2490,6 +2510,75 @@ func TestRewriteBdHeartbeatArgs(t *testing.T) {
 	})
 }
 
+// TestBdAssigneeShapeRefusal pins the crn-23jqc defense-in-depth fix: `gc bd
+// update` refuses a non-empty --assignee value with an empty rig or role
+// segment (e.g. "cairn/", "/pm", "a//b") instead of forwarding it to bd,
+// while still allowing the documented "" clear idiom and any properly-
+// segmented value through. Such a malformed value is invisible to both
+// standard discovery tiers (exact --assignee=<role> match and --unassigned),
+// so a bead written with it becomes silently unreachable -- the 2026-08-15
+// cairn incident this bead defends against. The guard resolves the verb
+// through bdflags.SplitGlobalFlags, so a global flag before `update` (e.g.
+// `--actor bob update ...`) cannot bypass it.
+func TestBdAssigneeShapeRefusal(t *testing.T) {
+	// Fake bd that echoes its argv to stdout and exits 0 -- proves a case
+	// reached the exec.Command forward, as opposed to being refused first.
+	const echoArgsFakeBdScript = `#!/bin/sh
+echo "$@"
+exit 0
+`
+	cases := []struct {
+		name    string
+		args    []string
+		refused bool
+	}{
+		{"trailing-slash-empty-role", []string{"update", "demo-abc", "--assignee=cairn/"}, true},
+		{"leading-slash-empty-rig-space-form", []string{"update", "demo-abc", "--assignee", "/pm"}, true},
+		{"double-slash-empty-middle-segment", []string{"update", "demo-abc", "--assignee=a//b"}, true},
+		{"short-form-separated", []string{"update", "demo-abc", "-a", "/pm"}, true},
+		{"short-form-inline", []string{"update", "demo-abc", "-a=cairn/"}, true},
+		{"empty-value-clears-assignee", []string{"update", "demo-abc", "--assignee="}, false},
+		{"fully-qualified-value", []string{"update", "demo-abc", "--assignee=cairn/pm"}, false},
+		{"bare-role-no-rig", []string{"update", "demo-abc", "--assignee=deep-investigator"}, false},
+		{"claim-passes-through", []string{"update", "demo-abc", "--claim"}, false},
+		{"non-update-subcommand-forwards", []string{"create", "x", "--assignee=cairn/"}, false},
+		{"global-value-flag-before-verb", []string{"--actor", "bob", "update", "demo-abc", "--assignee=cairn/"}, true},
+		{"global-bool-flag-before-verb", []string{"--json", "update", "demo-abc", "--assignee", "/pm"}, true},
+		{"global-inline-value-before-verb", []string{"--format=json", "update", "demo-abc", "-a=a//b"}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			silentFallbackTestSetup(t, echoArgsFakeBdScript)
+
+			var stdout, stderr bytes.Buffer
+			got := doBd(tc.args, &stdout, &stderr)
+
+			if tc.refused {
+				if got == 0 {
+					t.Fatalf("doBd(%v) = 0, want non-zero (refused)", tc.args)
+				}
+				if !strings.Contains(stderr.String(), "empty rig or role segment") {
+					t.Fatalf("stderr = %q, want empty-rig-or-role-segment refusal", stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "crn-23jqc") {
+					t.Fatalf("stderr = %q, want crn-23jqc reference", stderr.String())
+				}
+				if stdout.String() != "" {
+					t.Fatalf("stdout = %q, want empty -- bd must never be invoked on a refusal", stdout.String())
+				}
+				return
+			}
+			if got != 0 {
+				t.Fatalf("doBd(%v) = %d, want 0 (forwarded); stderr=%q", tc.args, got, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), tc.args[1]) {
+				t.Fatalf("stdout = %q, want forwarded args echoed by fake bd", stdout.String())
+			}
+		})
+	}
+}
+
 // TestBdMutationWriteID covers the compatibility shim (first-ID extraction).
 func TestBdMutationWriteID(t *testing.T) {
 	t.Run("extracts id from write subcommands", func(t *testing.T) {
@@ -2999,7 +3088,7 @@ prefix = "fe"
 	if err != nil {
 		t.Fatalf("read argv log: %v", err)
 	}
-	for _, want := range []string{"update fe-abc", "--if-assignee worker-1", "--if-status in_progress", "--status open"} {
+	for _, want := range []string{"update --if-assignee worker-1", "--if-status in_progress", "--status open", "-- fe-abc"} {
 		if !strings.Contains(string(argv), want) {
 			t.Errorf("bd argv %q does not contain %q", string(argv), want)
 		}

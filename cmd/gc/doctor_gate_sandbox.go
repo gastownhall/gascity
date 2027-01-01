@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/convergence"
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // doctorGateSandboxReadTimeout bounds the single bd fork this check makes.
@@ -19,7 +22,8 @@ import (
 const doctorGateSandboxReadTimeout = 5 * time.Second
 
 // gateSandboxEnv reproduces the environment convergence hands a gate command:
-// HOME sandboxed to the city and an explicit whitelist, nothing inherited.
+// an explicit whitelist with the running process's HOME, nothing else
+// inherited.
 //
 // One deliberate addition: BEADS_DOLT_AUTO_START=0. A gate inherits whatever
 // the controller has set, but a diagnostic must never start a Dolt server as a
@@ -31,28 +35,105 @@ const doctorGateSandboxReadTimeout = 5 * time.Second
 // and uses a 2s WaitDelay, neither of which a real gate gets. Both are harmless
 // for a read-only probe, but the contract this function reproduces is the
 // environment, not the runner.
-func gateSandboxEnv(cityPath string) []string {
-	gateEnv := convergence.ConditionEnv{CityPath: cityPath, StorePath: cityPath}.Environ()
-	env := make([]string, 0, len(gateEnv)+1)
-	for _, entry := range gateEnv {
-		if name, _, ok := strings.Cut(entry, "="); ok && name == "BEADS_DOLT_AUTO_START" {
-			continue
-		}
-		env = append(env, entry)
+//
+// A second deliberate addition: the canonical Dolt target for cityPath is
+// resolved and projected over whatever BEADS_DOLT_SERVER_*/GC_DOLT_* the
+// doctor process's own env carries. convergence.ConditionEnv.Environ()
+// copies those ambient keys verbatim, which is correct for a REAL gate (the
+// controller's own environment is the one a gate command should reach), but
+// doctor's own process env is the operator's shell, not necessarily the
+// controller's. A shell that still carries a different city's connection env
+// (two cities on one host, a sourced env left over from another directory)
+// would otherwise make the probe connect to the wrong server and report a
+// misleading PROJECT IDENTITY MISMATCH as a sandbox failure
+// (gastownhall/gascity#8418). applyOrderExecCanonicalDoltEnv is the same
+// resolve-and-project helper order-exec environments already use; a scope
+// with no resolvable canonical config (externally bound, or none at all) is
+// left untouched by it, matching every other caller's no-op behavior there.
+// A city whose own config is legacy-minimal (the empty config.yaml
+// `gc init --beads-transport direct` writes) has no canonical target, so
+// applyGateSandboxLegacyCityManagedEnv projects the managed layout for it
+// instead. The result is sorted so the probe env has a stable order.
+func gateSandboxEnv(cityPath string) ([]string, error) {
+	gateEnv, err := convergence.ConditionEnv{CityPath: cityPath, StorePath: cityPath}.Environ()
+	if err != nil {
+		return nil, fmt.Errorf("build gate environment: %w", err)
 	}
-	return append(env, "BEADS_DOLT_AUTO_START=0")
+	env := make(map[string]string, len(gateEnv)+1)
+	for _, entry := range gateEnv {
+		if name, value, ok := strings.Cut(entry, "="); ok {
+			env[name] = value
+		}
+	}
+	applyOrderExecCanonicalDoltEnv(cityPath, cityPath, env)
+	applyGateSandboxLegacyCityManagedEnv(cityPath, env)
+	env["BEADS_DOLT_AUTO_START"] = "0"
+
+	result := make([]string, 0, len(env))
+	for name, value := range env {
+		result = append(result, name+"="+value)
+	}
+	slices.Sort(result)
+	return result, nil
+}
+
+// applyGateSandboxLegacyCityManagedEnv pins the managed Dolt layout for a city
+// whose own scope config is legacy-minimal (an empty .beads/config.yaml, as
+// `gc init --beads-transport direct` writes). Such a scope has no canonical
+// target, so applyOrderExecCanonicalDoltEnv leaves the doctor shell's ambient
+// BEADS_DOLT_SERVER_*/GC_DOLT_* in place, and those can belong to a different
+// city (gastownhall/gascity#8418). The city's store is gc-managed unless it is
+// externally bound through metadata.json (env is then left untouched) or
+// city.toml [dolt] names a host or port (that endpoint is then projected over
+// the ambient one, without the managed layout). This is doctor-only:
+// order-exec environments keep their existing pass-through for this shape.
+func applyGateSandboxLegacyCityManagedEnv(cityPath string, env map[string]string) {
+	if scopeStoreIsExternallyBoundBestEffort(cityPath, cityPath) {
+		return
+	}
+	resolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, cityPath, "")
+	if err != nil || resolved.Kind != contract.ScopeConfigLegacyMinimal {
+		return
+	}
+	if host, port, ok := configuredCityDoltTarget(cityPath); ok {
+		if host != "" {
+			env["GC_DOLT_HOST"] = host
+		}
+		if port != "" {
+			env["GC_DOLT_PORT"] = port
+		}
+		mirrorBeadsDoltEnv(env)
+		return
+	}
+	layout, err := resolveManagedDoltOrderRuntimeLayout(cityPath, env)
+	if err != nil {
+		return
+	}
+	delete(env, "GC_DOLT_HOST")
+	if port := managedDoltPortForLayout(layout); port != "" {
+		env["GC_DOLT_PORT"] = port
+	} else {
+		delete(env, "GC_DOLT_PORT")
+	}
+	env["GC_DOLT_MANAGED_LOCAL"] = "1"
+	applyManagedDoltRuntimeLayoutEnv(env, cityPath)
+	applyCanonicalDoltAuthEnv(env, cityPath, cityPath, contract.DoltConnectionTarget{
+		User:           strings.TrimSpace(resolved.State.DoltUser),
+		EndpointOrigin: contract.EndpointOriginManagedCity,
+	})
+	mirrorBeadsDoltEnv(env)
 }
 
 // gateSandboxReadCheck verifies that a bead read succeeds inside the gate
 // sandbox, not just inside the controller's own environment.
 //
-// Convergence gates run with HOME=<CityPath> so a gate command cannot see the
-// controller's home directory (.ssh, .gnupg). Anything a gc/bd read resolves
-// from HOME therefore has to be threaded into the whitelist explicitly; when
-// something is missed, every read inside every gate fails while the same read
-// from the controller succeeds. That asymmetry is invisible without a probe —
-// it surfaced only as workflows burning their retry attempts on gates that
-// could not see the store (ga-pqlgh).
+// Convergence gates run with an explicit env whitelist, not the controller's
+// environment. Anything a gc/bd read resolves from the environment therefore
+// has to be threaded into the whitelist explicitly; when something is missed,
+// every read inside every gate fails while the same read from the controller
+// succeeds. That asymmetry is invisible without a probe — it surfaced only as
+// workflows burning their retry attempts on gates that could not see the store
+// (ga-pqlgh, when gates also ran with HOME=<CityPath>).
 //
 // The probe is the differential: it runs the same read the store preflight
 // already ran, changing only the environment. The preflight is the control, so
@@ -133,16 +214,23 @@ func (c *gateSandboxReadCheck) Name() string { return "gate-sandbox-reads" }
 // Run performs a bead read under the gate environment and reports the result.
 func (c *gateSandboxReadCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	res := &doctor.CheckResult{Name: c.Name(), Severity: doctor.SeverityAdvisory}
-	env := gateSandboxEnv(c.cityPath)
+	env, err := gateSandboxEnv(c.cityPath)
+	if err != nil {
+		res.Status = doctor.StatusError
+		res.Message = fmt.Sprintf("cannot build the gate sandbox environment: %v", err)
+		return res
+	}
 	if err := c.probe(c.cityPath, env); err != nil {
 		res.Status = doctor.StatusError
 		res.Message = fmt.Sprintf("bead read failed inside the gate sandbox (the same read succeeded for the controller): %v", err)
 		res.Details = gateSandboxBlindDetails(env)
-		res.FixHint = "gate commands get HOME=<city> plus an explicit env whitelist, so anything gc/bd resolves from HOME must be threaded in: " +
+		res.FixHint = "gate commands get the controller's HOME plus an explicit env whitelist, so anything else gc/bd resolves from the environment must be threaded in: " +
 			"check that BEADS_CREDENTIALS_FILE and GC_HOME in the details above point at real, readable paths " +
 			"(gc threads the resolved beads credentials file into the gate env; set BEADS_CREDENTIALS_FILE in the controller's environment to override). " +
 			"Those four are not the whole delta — the controller's read is built by bdRuntimeEnvWithErrorRecoveryContext, so if they look right, " +
-			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough)"
+			"the cause is likely one of the controller-only keys the details list as absent (a workspace-pinned BD_BIN, or a hosted credential passthrough). " +
+			"For an http (`bd connect`) store, the gate runs BEADS_HTTP_TOKEN_COMMAND with a narrow PATH, and bd stops when a configured credential fails: " +
+			"name the helper by an absolute path"
 		return res
 	}
 	res.Status = doctor.StatusOK

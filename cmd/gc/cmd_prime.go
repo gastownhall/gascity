@@ -453,10 +453,16 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 		runHookSideEffects()
 	}
 
+	// fallbackAgent is the resolved agent the default run-once prompt below
+	// is emitted for when neither its template nor a builtin worker prompt
+	// produced output; the hook copy of that prompt carries the same
+	// assigned-skills appendix the launch path attaches to it.
+	var fallbackAgent *config.Agent
 	for _, a := range resolvedAgents {
 		if isAgentEffectivelySuspendedWith(cfg, cityPath, &a, loadSuspensionStateBestEffort(cityPath)) {
 			return 0, nil
 		}
+		fallbackAgent = &a
 		resolved, rErr := config.ResolveProvider(&a, &cfg.Workspace, cfg.Providers, exec.LookPath)
 		if rErr == nil && hookMode {
 			sessionName := os.Getenv("GC_SESSION_NAME")
@@ -497,8 +503,9 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 			// candidate, then the default fallback.
 			continue
 		}
+		rendered.Text = appendPrimeHookSkillsAppendix(rendered.Text, cityPath, cityName, cfg, &a, hookMode && !suppressHookPrompt)
 		var budget *promptBudgetJSON
-		if strictMode && a.PromptTemplate != "" {
+		if strictMode && startupPromptTemplate(cfg, &a) != "" {
 			var budgetErr error
 			budget, budgetErr = reportPromptDeliveryBudget(rendered.Text, &a, cfg, resolved, stderr)
 			if budgetErr != nil {
@@ -514,9 +521,16 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 	// when no candidate's prompt renders: its prompt_template legitimately
 	// renders empty, or it has none and no builtin worker prompt fits it.
 	// Both are supported config shapes, so the default prompt is the correct
-	// output even under --strict.
+	// output even under --strict. A resolved agent still gets the skills
+	// appendix here: the launch path appends it to such an agent's
+	// beacon-only startup prompt too, and on resume the hook copy is the only
+	// one the session sees.
+	fallbackPrompt := defaultPrimePrompt
+	if fallbackAgent != nil {
+		fallbackPrompt = appendPrimeHookSkillsAppendix(fallbackPrompt, cityPath, cityName, cfg, fallbackAgent, hookMode && !suppressHookPrompt)
+	}
 	injection := primeHookContextSuffix(cityPath, sessionStart, stepLookup, hookMode, hookContext, stderr, consumeHandoff)
-	writePrimePromptWithFormat(stdout, cityName, agentName, defaultPrimePrompt, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
+	writePrimePromptWithFormat(stdout, cityName, agentName, fallbackPrompt, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
 	return 0, nil
 }
 
@@ -611,6 +625,45 @@ func primeHookAgentCandidatesFromPath(path string) []string {
 	return nil
 }
 
+// appendPrimeHookSkillsAppendix appends the assigned-skills appendix to the
+// hook copy of the rendered role, under exactly the skills-materialization
+// gate resolveTemplate uses (assignedSkillsPromptAppendix): a provider with a
+// vendor sink, no agent opt-out, and a session runtime that materializes the
+// skills into the session workdir. Providers whose hook supplies the role to
+// every generation make this copy the only one a resumed session sees, so it
+// has to carry the appendix the launch copy carries.
+//
+// The workdir is the live session directory (GC_DIR, falling back to the
+// process cwd the hook runs in), which is the directory stage-2
+// materialization actually populated. Explicit `gc prime` (no --hook) stays
+// the exact template body so it remains usable for diffs.
+//
+// Catalog loading is best-effort here: a shared-catalog load failure yields
+// no appendix rather than a broken hook payload, and the controller already
+// reports that same failure on every desired-state build. Callers pass
+// hookCopyCarriesRole=false when the hook copy is suppressed (managed
+// SessionStart after launch delivery) so no catalog walk runs for output
+// that is dropped anyway.
+func appendPrimeHookSkillsAppendix(prompt, cityPath, cityName string, cfg *config.City, a *config.Agent, hookCopyCarriesRole bool) string {
+	if !hookCopyCarriesRole || cfg == nil || a == nil {
+		return prompt
+	}
+	workDir := strings.TrimSpace(os.Getenv("GC_DIR"))
+	if workDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return prompt
+		}
+		workDir = cwd
+	}
+	params := newAgentBuildParams(cityName, cityPath, cfg, nil, time.Now(), nil, io.Discard)
+	frag := assignedSkillsPromptAppendix(params, a, workDir)
+	if frag == "" {
+		return prompt
+	}
+	return prompt + "\n\n" + frag
+}
+
 func prependHookBeacon(cityName, agentName, prompt string) string {
 	if cityName == "" || agentName == "" {
 		return prompt
@@ -639,11 +692,13 @@ func primeHookSessionStart(ctx primeHookContext) bool {
 // hookIdentityEnv are the environment markers that show gc, rather than a
 // human, started the process a hook is running inside. gc's session lifecycle
 // sets the session and agent variables and its managed hook wrappers set
-// GC_MANAGED_SESSION_HOOK. The codex and antigravity overlays do bake
-// GC_MANAGED_SESSION_HOOK=1 into their staged `gc prime --hook` command, so a
-// human-launched session there passes this gate — those two also set
-// GC_HOOK_EVENT_NAME=SessionStart and stay covered by the live-session gate
-// below.
+// GC_MANAGED_SESSION_HOOK. Every overlay that bakes GC_MANAGED_SESSION_HOOK=1
+// into its staged `gc prime --hook` command (claude, codex, antigravity,
+// gemini, kiro, kimi, pi, omp) lets a human-launched session there pass this
+// gate. Each also sets GC_HOOK_EVENT_NAME=SessionStart on that same invocation,
+// which keeps it covered by the live-session gate below. The marker must never
+// ride a non-SessionStart invocation whose output reaches the model; pi's
+// PreCompact use is safe only because pi discards that output.
 var hookIdentityEnv = []string{
 	"GC_SESSION_ID",
 	"GC_SESSION_NAME",
@@ -786,6 +841,9 @@ func writePrimePromptWithFormat(stdout io.Writer, cityName, agentName, prompt st
 		// survives suppression — managed SessionStart hooks still carry it. Folded
 		// into the single write below to keep exactly one provider hook context.
 		prompt += hookContextSuffix
+		if prompt != "" {
+			prompt += primeHookPlatformNote
+		}
 	}
 	if hookMode && hookFormat != "" {
 		if err := writeProviderHookContextForEvent(stdout, hookFormat, "SessionStart", prompt); err == nil && afterDelivery != nil {
@@ -1133,6 +1191,25 @@ func primeBuiltinPromptFile(cfg *config.City, a *config.Agent) string {
 		return filepath.Join(coreDir, "assets", "prompts", "graph-worker.md")
 	case a.SupportsInstanceExpansion() || isPoolInstance(cfg, *a):
 		return filepath.Join(coreDir, "assets", "prompts", "pool-worker.template.md")
+	}
+	return ""
+}
+
+// startupPromptTemplate returns the template file a session of a starts with,
+// or "" when it starts with the beacon alone. An explicit prompt_template wins
+// (a [[patches.agent]] one on an implicit agent included); otherwise an
+// implicit agent gets primeBuiltinPromptFile's pick, and any other agent gets
+// nothing. Every consumer that renders or sizes a session's startup prompt
+// takes the template through this helper, because reading
+// Agent.PromptTemplate directly misses an implicit agent's builtin prompt.
+func startupPromptTemplate(cfg *config.City, a *config.Agent) string {
+	switch {
+	case a == nil:
+		return ""
+	case a.PromptTemplate != "":
+		return a.PromptTemplate
+	case a.Implicit && cfg != nil:
+		return primeBuiltinPromptFile(cfg, a)
 	}
 	return ""
 }

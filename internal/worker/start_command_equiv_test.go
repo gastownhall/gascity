@@ -79,6 +79,22 @@ func TestStartCommandFirstProviderSessionStart(t *testing.T) {
 	}
 }
 
+// A first start runs the handle's resolved command, as a resume does. The stored
+// one is the template a deferred create persisted, without the session's options.
+func TestStartCommandFirstStartUsesResolvedCommand(t *testing.T) {
+	resume := sessionpkg.ProviderResume{SessionIDFlag: "--session-id"}
+	handle, _, info := newStartCommandHandle(t,
+		SessionSpec{Template: "worker", Command: "mycmd --plan", Provider: "legacy-provider", Resume: resume}, resume, "mycmd")
+
+	got, err := handle.startCommand(info.ID)
+	if want := "mycmd --plan --session-id " + info.SessionKey; err != nil || got != want {
+		t.Fatalf("startCommand() = %q, %v, want %q", got, err, want)
+	}
+	if got := handle.runtimeHints().FreshCommand; got != "mycmd --plan" {
+		t.Errorf("a retry of the start launches %q, want the resolved command too", got)
+	}
+}
+
 // TestStartCommandFirstStartOffWithStartedConfigHash pins that a present
 // started_config_hash flips first-start detection off, dropping the session-id
 // launch form for the resume form. firstProviderSessionStart reads the hash

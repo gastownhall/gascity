@@ -151,10 +151,11 @@ func poolSlotWorkDirRepairFor(cfg *config.City, b beads.Bead) *poolSlotWorkDirRe
 // two keys are equal and poolSlotWorkDirRepairFor returns nil, so
 // steady-state reconciles after the first repair perform no writes. A write
 // failure is logged and skipped -- recovery is best-effort and must never
-// block reconciliation.
-func repairPoolSlotWorkDirClobber(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) {
+// block reconciliation. It returns the writes it made, a failed one included,
+// since a failed write may still have landed.
+func repairPoolSlotWorkDirClobber(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, stderr io.Writer) (writes int) {
 	if len(workBeads) != len(workStores) {
-		return
+		return 0
 	}
 	for i, wb := range workBeads {
 		store := workStores[i]
@@ -166,8 +167,10 @@ func repairPoolSlotWorkDirClobber(cfg *config.City, workBeads []beads.Bead, work
 			continue
 		}
 		patch := map[string]string{beadmeta.WorkDirMetadataKey: repair.RestoreValue}
+		writes++
 		if err := store.SetMetadataBatch(wb.ID, patch); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "repairPoolSlotWorkDirClobber: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return writes
 }

@@ -173,9 +173,10 @@ function appendSystemPrompt(systemPrompt, additions) {
 // replaces the whole leading system prompt, so every provider misses its prompt
 // cache for the full conversation whenever that text changes. Pi diffs named
 // sections against what the model already has and appends one patch message
-// per changed section, which keeps the cached prefix on models that accept
-// mid-conversation system messages; other models get the sections folded into
-// the leading prompt, as before. An empty value removes its section.
+// per changed section, which keeps the cached prefix on models that set Pi's
+// supportsMidConvoSystemMessages flag. Models without it get the sections folded
+// into the leading prompt, so they still lose the cached prefix when a section
+// changes. An empty value removes its section.
 const CONTEXT_SECTIONS = ["gc-prime", "gc-work", "gc-nudges", "gc-mail"];
 // The session's startup context stays a section for the whole session:
 // dropping it after the first prompt would cost a removal patch and withdraw

@@ -216,8 +216,10 @@ gc agent resume <name> [flags]
 Suspend an agent by setting suspended=true in its durable config.
 
 Suspended agents are skipped by the reconciler — their sessions are not
-started or restarted. Existing sessions continue running but won't be
-replaced if they exit. Use "gc agent resume" to restore.
+started or restarted. The reconciler drains a live session unless it
+still holds open assigned work, and while suspended "gc hook --claim"
+claims nothing: it answers with a drain instead. Use "gc agent resume"
+to restore.
 
 ```
 gc agent suspend <name> [flags]
@@ -264,6 +266,7 @@ gc analyze
 | Subcommand | Description |
 |------------|-------------|
 | [gc analyze reliability](#gc-analyze-reliability) | Correlate session-lifecycle events with model/version/rig |
+| [gc analyze work-record](#gc-analyze-work-record) | Report work-record close-gate coverage across closed beads |
 
 ## gc analyze reliability
 
@@ -299,6 +302,35 @@ gc analyze reliability [flags]
 | `--since` | string | `7d` | start of the analysis window — duration (1h, 7d) or RFC3339 timestamp |
 | `--until` | string |  | end of the analysis window — duration (0s = now, 30m = 30 minutes ago) or RFC3339 timestamp |
 
+## gc analyze work-record
+
+Work-record scans closed, worker-claimable beads and reports how
+many carry a valid gc.work_outcome (shipped, no-op, blocked, abandoned)
+versus how many are missing one, per the work-record close gate
+(ADR-0009, cmd/gc/work_record_gate.go). Control/structural beads (gc.kind
+workflow roots, scope/run/check/drain steps, etc.) and non-task beads are
+excluded — they are not subject to the gate.
+
+Scope: scans the city (HQ) bead store only; rig stores are not included.
+"Covered" means the bead carries a valid gc.work_outcome value; it does not
+re-check the rest of the close contract (e.g. commits for "shipped").
+
+--limit caps the newest closed rows read before eligibility filtering, so a
+bounded report covers only the gated beads among them; use --limit 0 for an
+exact report.
+
+Read-only: this command never writes beads.
+
+```
+gc analyze work-record [flags]
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--city` | string |  | city directory (default: discover from cwd) |
+| `--json` | bool |  | emit JSON instead of a table |
+| `--limit` | int | `500` | maximum number of closed beads to read before eligibility filtering (0 = scan every closed bead; use 0 for an exact report) |
+
 ## gc bd
 
 Run a bd command routed to the correct rig directory.
@@ -332,12 +364,21 @@ invocation the generated work query builds, not with all of "bd ready" —
 "gc ready --help" lists what it takes. A city that relocates no class is
 unaffected.
 
-All arguments after "gc bd" are forwarded to bd unchanged, with one
-exception: a "list" that filters on the wisps (ephemeral) tier —
+All arguments after "gc bd" are forwarded to bd unchanged, with two
+exceptions. A "list" that filters on the wisps (ephemeral) tier —
 "--type=molecule", "--type=wisp", "--mol-type", "--wisp-type" — also gets
 "--include-infra". bd skips that tier on any list without the flag, so those
 filters would otherwise return [] and exit 0 on a ledger full of live
-molecules. Every other list is forwarded as written. "heartbeat
+molecules. Every other list is forwarded as written. A ready frontier —
+"ready", or "list --ready" — also gets "--exclude-type=session" and
+"--exclude-label=order-tracking". gc's per-agent session beads and per-run
+order-tracking beads are open, unassigned and unblocked for their whole
+lifetime, so bd would list them as claimable work; claiming or closing one
+edits the reconciler's own state. Each exclusion is dropped when the argv
+already names what it would hide ("--type session", "--label
+order-tracking") or already excludes it. The label exclusion is also
+dropped when "--skip-labels" is set, which bd will not combine with
+"--exclude-label". "heartbeat
 &lt;issue-id&gt;" forwards to bd's native heartbeat, which refreshes the claim's
 lease and fails loudly when the caller no longer owns it. "show &lt;id&gt;
 --watch" (or "show --current --watch", or the "view" alias) is served by gc
@@ -486,6 +527,11 @@ Check beads provider health and attempt recovery on failure.
 Delegates to the provider's lifecycle health operation. For exec
 providers (including bd/dolt), the script handles multi-tier checking
 and recovery internally. For the file provider, always succeeds (no-op).
+
+For bd (dolt), a server that answers SQL is not enough: the city's
+database must be in the server catalog (and, for a gc-managed server,
+on disk), its default branch head must resolve, and a sample write and
+read against it must succeed. Any failure reports unhealthy.
 
 Also used by the beads-health system order for periodic monitoring.
 
@@ -737,17 +783,23 @@ If it is not installed already, you can install it via your OS's package manager
 
 To load completions in your current shell session:
 
-	source &lt;(gc completion bash)
+```
+source <(gc completion bash)
+```
 
 To load completions for every new session, execute once:
 
 #### Linux:
 
-	gc completion bash &gt; /etc/bash_completion.d/gc
+```
+gc completion bash > /etc/bash_completion.d/gc
+```
 
 #### macOS:
 
-	gc completion bash &gt; $(brew --prefix)/etc/bash_completion.d/gc
+```
+gc completion bash > $(brew --prefix)/etc/bash_completion.d/gc
+```
 
 You will need to start a new shell for this setup to take effect.
 
@@ -765,11 +817,15 @@ Generate the autocompletion script for the fish shell.
 
 To load completions in your current shell session:
 
-	gc completion fish | source
+```
+gc completion fish | source
+```
 
 To load completions for every new session, execute once:
 
-	gc completion fish &gt; ~/.config/fish/completions/gc.fish
+```
+gc completion fish > ~/.config/fish/completions/gc.fish
+```
 
 You will need to start a new shell for this setup to take effect.
 
@@ -787,7 +843,9 @@ Generate the autocompletion script for powershell.
 
 To load completions in your current shell session:
 
-	gc completion powershell | Out-String | Invoke-Expression
+```
+gc completion powershell | Out-String | Invoke-Expression
+```
 
 To load completions for every new session, add the output of the above command
 to your powershell profile.
@@ -807,21 +865,29 @@ Generate the autocompletion script for the zsh shell.
 If shell completion is not already enabled in your environment you will need
 to enable it.  You can execute the following once:
 
-	echo "autoload -U compinit; compinit" &gt;&gt; ~/.zshrc
+```
+echo "autoload -U compinit; compinit" >> ~/.zshrc
+```
 
 To load completions in your current shell session:
 
-	source &lt;(gc completion zsh)
+```
+source <(gc completion zsh)
+```
 
 To load completions for every new session, execute once:
 
 #### Linux:
 
-	gc completion zsh &gt; "$&#123;fpath[1]&#125;/_gc"
+```
+gc completion zsh > "${fpath[1]}/_gc"
+```
 
 #### macOS:
 
-	gc completion zsh &gt; $(brew --prefix)/share/zsh/site-functions/_gc
+```
+gc completion zsh > $(brew --prefix)/share/zsh/site-functions/_gc
+```
 
 You will need to start a new shell for this setup to take effect.
 
@@ -1192,7 +1258,7 @@ gc convoy
 
 | Subcommand | Description |
 |------------|-------------|
-| [gc convoy add](#gc-convoy-add) | Add an issue to a convoy |
+| [gc convoy add](#gc-convoy-add) | Add one or more issues to a convoy |
 | [gc convoy check](#gc-convoy-check) | Auto-close convoys where all issues are closed |
 | [gc convoy close](#gc-convoy-close) | Close a convoy |
 | [gc convoy control](#gc-convoy-control) | Execute control beads or run the control-dispatcher loop |
@@ -1208,13 +1274,13 @@ gc convoy
 
 ## gc convoy add
 
-Link an existing issue bead to a convoy.
+Link one or more existing issue beads to a convoy.
 
-Adds a tracks dependency from the convoy to the issue, making it appear
+Adds a tracks dependency from the convoy to each issue, making it appear
 in the convoy's progress tracking without changing the issue parent.
 
 ```
-gc convoy add <convoy-id> <issue-id> [flags]
+gc convoy add <convoy-id> <bead-ids...> [flags]
 ```
 
 | Flag | Type | Default | Description |
@@ -1227,6 +1293,10 @@ Scan open convoys and auto-close any where all child issues are resolved.
 
 Evaluates each open convoy's children. If all children have status
 "closed", the convoy is automatically closed and an event is recorded.
+
+A drain's unit convoy is closed once its drain control has closed,
+whatever the status of the item it tracks, with that item's verdict as
+gc.outcome: a drain never closes the items its unit convoys track.
 
 The check skips a suspended rig's store, naming the rig on stderr, and
 checks its convoys once the rig resumes. A store it cannot open or list,
@@ -1280,7 +1350,13 @@ gc convoy control [bead-id] [flags]
 Create a convoy and optionally link existing issues to it.
 
 Creates a convoy bead and tracks any provided issue IDs. Issues can
-also be added later with "gc convoy add".
+also be added later with "gc convoy add", which finds them in the
+convoy's own store.
+
+The convoy lands in the store of the rig named by --rig (a rig name).
+Every issue's ID prefix must route to that same store. Without --rig it
+lands in the first issue's store, or in the city store when no issues
+are given; GC_RIG and the working directory do not choose the store.
 
 ```
 gc convoy create <name> [issue-ids...] [flags]
@@ -1291,6 +1367,7 @@ gc convoy create <name> [issue-ids...] [flags]
 ```
 gc convoy create sprint-42
 gc convoy create sprint-42 issue-1 issue-2 issue-3
+gc --rig frontend convoy create frontend-batch
 gc convoy create deploy --owner mayor --notify mayor --merge mr
 gc convoy create auth-rewrite --owned --target integration/auth-rewrite
 ```
@@ -1543,6 +1620,11 @@ depends on the workspace, because doctor registers checks conditionally —
 run without --check to see them, or name a nonexistent check to have them
 listed.
 
+--check with --fix runs only the fixes you name, so a check whose fix
+depends on another check's fix running first (packv2-import-state needs
+builtin-pack-imports) is refused until you name that check too. A refused
+run applies no fix.
+
 ```
 gc doctor [flags]
 ```
@@ -1601,7 +1683,7 @@ protected. A dolt sql-server is reaped only when its scope is provably gone —
 its working directory is an unlinked inode (the kernel "(deleted)" cwd marker),
 or its --config path is on the test-config-path allowlist (/tmp/Test*,
 os.TempDir()/Test*, known Gas City test prefixes, ~/.gotmp/Test*,
-/var/tmp/gotmp/Test*, $GOTMPDIR/Test*). A server
+/var/tmp/gotmp/Test*, &#36;GOTMPDIR/Test*). A server
 whose --config has merely vanished while its working directory is still live is
 protected, not reaped, until an operator confirms; a lone missing-config
 observation is not proof of scope deletion. See the PROTECTED section of the
@@ -1655,7 +1737,7 @@ error is reported on stderr and the command still exits 0, so bead hooks never
 fail on it. JSON summaries report whether submission to the configured provider
 was attempted; the event bus does not acknowledge durable persistence.
 
-Four requests are refused with exit 1 and nothing is recorded. In --json mode
+Five requests are refused with exit 1 and nothing is recorded. In --json mode
 the failure object carries the code.
 
 - reserved_actor: --actor starts with "cache-", or the default actor is one
@@ -1665,6 +1747,9 @@ the failure object carries the code.
   gc reads it from the store.
 - journal_derived_refused: op.changed or fact.recorded, which the
   controller derives from operation-journal rows; no command records one.
+- session_list_derived_refused: session.created or session.closed, which
+  the controller derives from session beads' bead events; no command
+  records one.
 - bead_payload_not_found: --bead-payload names a bead the store it resolves
   to does not hold (bead.deleted excepted: the event is recorded with its
   subject alone). Any other failure to read it is reported on stderr and the
@@ -1678,7 +1763,7 @@ gc event emit <type> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--actor` | string |  | Actor name (default: $GC_ALIAS, else $GC_AGENT, else $GC_SESSION_ID, else "human") |
+| `--actor` | string |  | Actor name (default: &#36;GC_ALIAS, else &#36;GC_AGENT, else &#36;GC_SESSION_ID, else "human") |
 | `--bead-payload` | string |  | Bead ID whose stored row becomes the payload (the only payload source for bead.created/updated/closed/deleted) |
 | `--json` | bool |  | emit JSON summary |
 | `--message` | string |  | Event message |
@@ -2115,7 +2200,7 @@ does not.
 
 For controller-restartable sessions, equivalent to:
 
-  gc mail send $GC_ALIAS &lt;subject&gt; [message]
+  gc mail send &#36;GC_ALIAS &lt;subject&gt; [message]
   gc runtime request-restart
 
 The restart request is recorded on this session's row, bound to this
@@ -2217,7 +2302,26 @@ routed work that names no managed worktree, unless it runs in the pool's own
 directory for that work: the controller starts a session there for it. When
 that leaves the session nothing to claim, each such bead is named on stderr
 with where its session runs. Without --claim, that session's output leaves
-the same work out.
+the same work out. A claim whose write fails is settled by reading the bead
+back, because a write whose answer was lost (a hosted gateway's 502
+outcome_unknown, a timeout) may still have landed: a claim that landed is
+handed out as claimed, and when the bead cannot be read back either, --claim
+exits 1 without claiming other work or writing a drain result; the next run
+adopts the bead if the claim did land.
+
+With --claim --root &lt;root-bead-id&gt;: continue only that workflow, using the
+canonical ready frontier with the root predicate applied before selection.
+Pass root_bead_id from the prior claim result explicitly. With --json, this
+returns schema_version "2": action "work" names an owned same-root step;
+"wait" means the root is live with no eligible work; "complete" means the
+root is terminal. Every result echoes root_bead_id. Wait reasons are
+workflow_blocked, workflow_no_ready, or different_workflow_assignment when
+this session already owns work in another workflow. Wait never acquires other
+work or acknowledges a drain. A missing root or failed store read exits
+nonzero. --root requires --claim and refuses --drain-ack and --worktree
+(--worktree provisions a separate checkout per claimed bead). Without --root,
+generic acquisition retains schema_version "1". After continuation completes
+or is released, the caller may explicitly invoke generic acquisition.
 
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
@@ -2239,7 +2343,7 @@ managed Dolt server is not running is named on stderr but does not hold the
 answer up. A failed query is also recorded as a session.work_query_failed event,
 one per store that failed, naming it.
 
-Before the work query, a session keyed by $GC_SESSION_ID is checked for a
+Before the work query, a session keyed by &#36;GC_SESSION_ID is checked for a
 pending drain (the drain fence), with and without --claim. A draining session
 gets the drain result instead of work. If the session row cannot be read, the
 fence depends on why. A store fault that may clear on its own (a timeout, a
@@ -2252,7 +2356,46 @@ nothing is claimed or served, GC_HOOK_STORE_UNAVAILABLE is printed on stderr
 with the refusal, the hook exits 2, and the event says the fence failed
 closed.
 
-The agent is determined from $GC_AGENT or a positional argument.
+A bead whose gc.exclude_claimants metadata names this session is never
+claimed, adopted or pre-assigned by it, even when the bead is routed to its
+pool. The value is a comma-separated list of fully qualified identities,
+matched exactly against &#36;GC_ALIAS, &#36;GC_AGENT and the session's own
+identities, so an eligible session in the same pool claims the bead instead.
+--claim enforces this on every claim tier and again on the store's canonical
+readback, so a custom work_query cannot bypass it. The default work query
+also drops excluded beads before it picks one to serve, so an excluded bead
+at the head of the queue never hides the work behind it. An exclusion does
+not take back a claim the session already started: with --drain-ack it is
+still the started claim the session must finish.
+
+A bead whose blocking dependency (blocks, waits-for or conditional-blocks)
+closed with gc.work_outcome=blocked is not ready to gc, unless that
+dependency is a formula step whose gc.outcome is pass. bd's ready does not
+know the key, so where bd serves the work query (the default query on a city
+that relocates no class reads bd ready), --claim checks each candidate just
+before claiming it, as gc's own ready read does. On a store bd serves from
+its own Dolt engine the default query's rows carry their dependencies, so a
+candidate costs one read of its blockers when it has a blocking one;
+elsewhere, and for a custom work_query, its dependencies are read first.
+Once a candidate is passed over, the rest of the store's rows are checked
+together, so a claim makes at most two reads of each kind per store, and a
+read that fails is retried as the work query is. A candidate whose check
+cannot be read is not claimed, and only it; when nothing is then claimed,
+--claim exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when
+the store did not answer, else 1) and writes no drain result. Work the
+session already holds in progress is resumed without the check.
+
+The default query cuts each tier to a window before the check runs, so
+withheld beads can fill a window and hide the work behind it. A store whose
+read claimed nothing because of them is read again past them, with every
+window grown by the withheld beads and one page, up to three times; then
+--claim drains no_work and says why. A read past them that found nothing is
+not repeated for one patrol interval while the store's answer is unchanged.
+A custom work_query is not read again. The check applies to gc hook claims
+and to gc's dispatch; explicit sling and raw bd claims are operator-directed
+and not checked.
+
+The agent is determined from &#36;GC_AGENT or a positional argument.
 
 ```
 gc hook [agent] [flags]
@@ -2264,6 +2407,8 @@ gc hook [agent] [flags]
 | `--drain-ack` | bool |  | with --claim, acknowledge runtime drain when no work is available |
 | `--inject` | bool |  | silent legacy Stop-hook compatibility; skip work query and exit 0 |
 | `--json` | bool |  | emit a JSON protocol result (always with --claim; on the discovery door only for a drain refusal) |
+| `--root` | string |  | with --claim, continue only this workflow root; emit v2 work/wait/complete results |
+| `--worktree` | bool |  | with --claim, create or verify a gc-owned git worktree for the claimed work (Git LFS content is not smudged) |
 
 | Subcommand | Description |
 |------------|-------------|
@@ -2275,16 +2420,18 @@ gc hook [agent] [flags]
 Prints the work bead this session most recently claimed with gc hook --claim.
 
 The claim protocol stamps the claimed bead id onto the calling session's own
-bead, because the environment cannot name it: $GC_BEAD_ID exists only in the
+bead, because the environment cannot name it: &#36;GC_BEAD_ID exists only in the
 controller's dispatch condition environment, never in a session shell, and no
 session shell carries the id of the bead that triggered its spawn. A
-demand-spawned session sees only $GC_SPAWN_ORIGIN=demand, a presence marker
+demand-spawned session sees only &#36;GC_SPAWN_ORIGIN=demand, a presence marker
 that names no bead; the pool is pull. A formula step that must close the bead
 it is running reads the stamp back here:
 
-    BEAD_ID="$&#123;GC_BEAD_ID:-$(gc hook current --id-only)&#125;"
+```
+BEAD_ID="${GC_BEAD_ID:-$(gc hook current --id-only)}"
+```
 
-The calling session is taken from $GC_SESSION_ID. Exits 1 when there is no
+The calling session is taken from &#36;GC_SESSION_ID. Exits 1 when there is no
 session identity and when the session has claimed nothing, so a caller that
 cannot name its bead fails loudly instead of skipping its own work.
 
@@ -2415,7 +2562,7 @@ gc import credential add <match> (--helper CMD | --token-file PATH | --token-env
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--global` | bool |  | Write $GC_HOME/credentials.toml instead of the city file |
+| `--global` | bool |  | Write &#36;GC_HOME/credentials.toml instead of the city file |
 | `--helper` | string |  | Command whose stdout is the token (executed per fetch) |
 | `--ssh-key-file` | string |  | Path to an SSH private key for git@/ssh:// sources |
 | `--token-env` | string |  | Name of an environment variable holding the token |
@@ -2440,7 +2587,7 @@ gc import credential remove <match> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--global` | bool |  | Remove from $GC_HOME/credentials.toml instead of the city file |
+| `--global` | bool |  | Remove from &#36;GC_HOME/credentials.toml instead of the city file |
 
 ## gc import install
 
@@ -2573,7 +2720,7 @@ gc init --template gascity --default-provider claude \
 | `--adopt-store` | bool |  | initialize even though the directory already holds a .gc/store binding (a previous city's infrastructure state); without it gc init refuses |
 | `--allow-supervisor-mismatch` | bool |  | register the city even when the running supervisor is a different gc installation than this binary |
 | `--beads-target` | string |  | beads target selector: local or external (or GC_BEADS_TARGET); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or GC_DOLT_HOST/GC_DOLT_PORT/GC_DOLT_DATABASE); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector |
-| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init requires bd &gt;= 1.3.0, selector or not, including the legacy --dolt-host alias |
+| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.6.0, selector or not, including the legacy --dolt-host alias |
 | `--bootstrap-profile` | string |  | bootstrap profile to apply for hosted/container defaults |
 | `--default-provider` | string |  | default readiness-aware provider to select from --providers |
 | `--dolt-database` | string |  | hosted beads project database, e.g. bd_prj_… (or GC_DOLT_DATABASE); required with --dolt-host |
@@ -2591,7 +2738,7 @@ gc init --template gascity --default-provider claude \
 | `--providers` | stringArray |  | readiness-aware providers to write to city.toml (repeatable or comma-separated) |
 | `--remote-stage` | string |  | with --from and --no-start: record this directory as a remote stage (a K8S pod or SSH host) of the controller city at this path; its infrastructure-class commands then refuse instead of creating a local binding |
 | `--skip-provider-readiness` | bool |  | skip provider login/readiness checks during init and continue startup |
-| `--storage` | string |  | storage layout for the new city: single (every class on the work ledger; the default) or split (infrastructure classes in a local SQLite store under .gc/store; on a bd work store it needs a bd a split city's gc bd runs, bd &gt;= 1.3.2 or the pinned Enterprise build, else the city starts single-store; refused for remote session runtimes) |
+| `--storage` | string |  | storage layout for the new city: split (the default: infrastructure classes in a local SQLite store under .gc/store; on a bd work store it needs a bd a split city's gc bd runs, bd &gt;= 1.3.2 or the pinned Enterprise build, else the city starts single-store with a notice; a remote session runtime, or a city name that derives a reserved bead prefix, starts single-store too, and an explicit split is refused there) or single (every class on the work ledger) |
 | `--template` | string |  | non-interactive template to write: minimal, gastown, gascity, custom, or empty |
 | `--yes` | bool |  | bypass the cross-city supervisor cycle confirmation prompt (warning is still printed for the audit trail) |
 
@@ -2670,7 +2817,7 @@ gc mail
 | [gc mail delete](#gc-mail-delete) | Delete one or more messages (closes the beads) |
 | [gc mail inbox](#gc-mail-inbox) | List unread messages (defaults to your inbox) |
 | [gc mail mark-read](#gc-mail-mark-read) | Mark one or more messages as read |
-| [gc mail mark-unread](#gc-mail-mark-unread) | Mark a message as unread |
+| [gc mail mark-unread](#gc-mail-mark-unread) | Mark one or more messages as unread |
 | [gc mail peek](#gc-mail-peek) | Show a message without marking it as read |
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
@@ -2712,8 +2859,8 @@ Check for unread mail addressed to a session alias or mailbox.
 
 Without --inject: prints the count and exits 0 if mail exists, 1 if
 empty. With --inject: outputs a &lt;system-reminder&gt; block suitable for
-hook injection (always exits 0). The recipient defaults to $GC_SESSION_ID,
-$GC_ALIAS, $GC_AGENT, or "human".
+hook injection (always exits 0). The recipient defaults to &#36;GC_SESSION_ID,
+&#36;GC_ALIAS, &#36;GC_AGENT, or "human".
 
 ```
 gc mail check [session] [flags]
@@ -2735,7 +2882,7 @@ gc mail check mayor
 ## gc mail count
 
 Show total and unread message counts for a session alias or human.
-The recipient defaults to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human".
+The recipient defaults to &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human".
 
 ```
 gc mail count [session] [flags]
@@ -2764,7 +2911,7 @@ gc mail delete <id>... [flags]
 List all unread messages for a session alias or human.
 
 Shows message ID, sender, subject, and body in a table. The recipient defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Pass a session alias to view another inbox.
+to &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human". Pass a session alias to view another inbox.
 
 ```
 gc mail inbox [session] [flags]
@@ -2778,7 +2925,7 @@ gc mail inbox [session] [flags]
 
 Mark one or more messages as read without displaying them. They will no
 longer appear in inbox results. When multiple IDs are passed (as separate
-arguments, or as one whitespace-separated argument such as an unsplit "$IDS"),
+arguments, or as one whitespace-separated argument such as an unsplit "&#36;IDS"),
 each is marked in input order; a failure on one is reported and the rest are
 still marked.
 
@@ -2792,10 +2939,10 @@ gc mail mark-read <id>... [flags]
 
 ## gc mail mark-unread
 
-Mark a message as unread. The message will appear again in inbox results.
+Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.
 
 ```
-gc mail mark-unread <id> [flags]
+gc mail mark-unread <id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
@@ -2858,7 +3005,7 @@ gc mail reply <id> [-s subject] [-m body] [flags]
 Send a message to a session alias or human.
 
 Creates a message bead addressed to the recipient. The sender defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Use --notify to request
+to &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human". Use --notify to request
 a recipient turn after sending. In a managed city, it can request a wake for
 a non-running recipient. Unread mail alone does not request a wake.
 Use --from to override the sender identity.
@@ -2897,7 +3044,7 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 |------|------|---------|-------------|
 | `--all` | bool |  | broadcast to all live sessions (excludes sender and human) |
 | `--dedup` | string |  | suppress the send while a live message with this dedup key is in the same mailbox (provider permitting) |
-| `--from` | string |  | sender identity (default: $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human") |
+| `--from` | string |  | sender identity (default: &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human") |
 | `--json` | bool |  | emit JSONL result |
 | `-m`, `--message` | string |  | message body text |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
@@ -3113,7 +3260,7 @@ open or answer, or an op row does not decode), it names what it could not
 read on stderr and exits 1: the text view still lists the rest, and --json
 prints the failure record instead of a partial result.
 
-Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.
+Defaults to &#36;GC_ALIAS or &#36;GC_SESSION_ID when run inside a session.
 
 ```
 gc nudge status [session] [flags]
@@ -3250,8 +3397,10 @@ Close stale delivered nudge beads and read mail beads.
 Nudge beads that are past --nudge-ttl and not in the live nudge queue are
 closed. Read mail beads past --mail-ttl are closed. Closing unread mail is
 opt-in: when --unread-mail-ttl (or [mail] unread_retention_ttl) is set, unread
-mail beads past it are also closed, so mail nobody ever reads ages out instead
-of accumulating forever. A budget cap of 50 closes
+mail beads past it are also closed, so mail nobody ever reads stops showing as
+open. Closing is not deleting: a swept bead stays in the store, addressable by
+ID, until a purge reclaims it (the reaper order's closed-wisp purge on bd 1.3.1
+or newer; the opt-in wisp GC mail arm also reclaims read mail). A budget cap of 50 closes
 per invocation prevents runaway sweeps under load.
 
 Use --dry-run to log what would be closed without making any changes.
@@ -3264,10 +3413,10 @@ gc order sweep-nudge-mail [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--dry-run` | bool |  | log what would be closed; make no changes |
-| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is GC'd; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
+| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is closed; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
 | `--nudge-ttl` | duration | `10m0s` | min age before a delivered nudge bead is GC'd |
 | `--quiet` | bool |  | suppress success output |
-| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is GC'd; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
+| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is closed; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
 
 ## gc order sweep-tracking
 
@@ -3278,8 +3427,22 @@ older than --stale-after so a fresh in-flight order is not interrupted.
 Closed order-tracking history is deleted after
 [beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
 always retaining at least the latest 10 closed tracking beads per order.
-The manual command runs to completion; controller startup and watchdog sweeps
-use bounded cleanup to avoid spending an unbounded tick on stale work.
+Expired history is deleted a chunk at a time as it clears its checks, so a
+run cut off part way keeps what it already deleted. Without --check-budget
+the command runs to completion; controller startup and watchdog sweeps use
+bounded cleanup to avoid spending an unbounded tick on stale work.
+
+--check-budget bounds how long the retention checks run, for a run that has
+to end inside a timeout; the packaged order-tracking-sweep order sets it.
+Once the budget is spent the command stops checking, deletes what already
+cleared, names on stderr each store it did not finish, and exits 0. Run as
+an exec order, it also declares the run partial (GC_ORDER_OUTCOME_FILE), so
+the run is recorded as order.skipped with outcome partial rather than as a
+plain success. The rest of the backlog waits for the next run.
+
+--max-delete caps how many closed tracking beads one run deletes; the run
+then exits 0 and the next run continues with what is left. The cap counts
+deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -3297,9 +3460,11 @@ gc order sweep-tracking [order ...] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--check-budget` | duration | `0s` | stop the retention checks after this long and report the run as partial (0 = no limit) |
 | `--confirm` | bool |  | confirm bulk deletion when eligible count &gt; GC_BULK_DELETE_CONFIRM_THRESHOLD (default 20) |
 | `--dry-run` | bool |  | report stale order-tracking and order wisp beads without closing them |
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |
+| `--max-delete` | int |  | delete at most this many closed order-tracking beads in this run (0 = no limit) |
 | `--quiet` | bool |  | suppress success output |
 | `--stale-after` | duration | `10m0s` | minimum age for an open tracking bead to be closed |
 
@@ -3625,8 +3790,8 @@ gc pack release verify <source> [flags]
 Outputs the behavioral prompt for an agent.
 
 Use it to prime any CLI coding agent with city-aware instructions:
-  claude "$(gc prime mayor)"
-  codex --prompt "$(gc prime worker)"
+  claude "&#36;(gc prime mayor)"
+  codex --prompt "&#36;(gc prime worker)"
 
 Runtime hook profiles may call `gc prime --hook`.
 When agent-name is omitted, `GC_ALIAS` is used (falling back to `GC_AGENT`).
@@ -3772,7 +3937,7 @@ class there is no graph store to add: it reads the city store and the rig
 stores.
 
 The flags mirror the "bd ready" contract the default work_query builds:
-  gc ready --metadata-field "gc.routed_to=$target" --unassigned \
+  gc ready --metadata-field "gc.routed_to=&#36;target" --unassigned \
            --exclude-type=epic --exclude-label "hold:mayor" \
            --exclude-label "hold:external" --exclude-label "human" \
            --json --limit=20
@@ -3866,8 +4031,9 @@ recorded config hash is updated to the hash the freshly reloaded
 config produces for it, the matching hash breakdown is refreshed, and
 any already queued config-drift drain for that session is canceled. The
 immediately-following reconcile tick sees no drift and no config-drift
-drains fire. Useful when editing a running city's .gc/settings.json
-without disrupting in-flight work. Sessions whose template no longer
+drains fire. Useful when editing a running city's .claude/settings.json
+without disrupting in-flight work. The .gc/settings.json file is generated
+from the selected settings source. Sessions whose template no longer
 maps to a configured agent are NOT updated; normal orphan/suspended
 drain handles them on the next tick.
 
@@ -4210,6 +4376,40 @@ One exception: when the argument resolves to a pack-declared runtime whose
 nudge probe is reported as "required: nudge" and an absent or broken nudge
 op fails the run — the declaration is smoke-tested, not trusted.
 
+A runtime whose handshake declares carrier.ops is driven only through its
+nudge, peek, send-keys, interrupt and clear-scrollback operations, so each
+is reported as "capability carrier.ops: &lt;op&gt;" and an absent or broken one
+fails the run; this naming takes precedence over "required: nudge". With
+idle-boundary declared as well, "capability carrier.ops: ready-prompt
+metadata" requires set-meta and get-meta to round-trip a non-default ready
+prompt byte for byte, because gc keeps each session's prompt there.
+
+Every operation runs in a city, as gc's own operations do. With
+GC_EXEC_CITY_PATH set, the check runs in the city GC_EXEC_CITY_NAME and
+GC_EXEC_CITY_PATH name, and never sends that city server-stop. With it
+unset or empty, as in a shell outside any city, the check runs in a
+private city: GC_EXEC_CITY_NAME and GC_EXEC_CITY_PATH name a fresh
+temporary directory, removed when the check ends or is interrupted.
+
+A runtime whose handshake declares server-lifecycle is sent server-stop,
+which ends every session of the city it runs in, twice. The check runs
+it, and the session it checks it against, in a private city of their
+own, never the city the rest of the check runs in. Before it removes a
+private city, the check, an interrupted one too, sends that city a final
+server-stop; one that does not exit 0 is reported as a warning, as the
+server it was to end may still be running. A runtime that does not scope
+its server by GC_EXEC_CITY_PATH ends every session the server holds, so
+check it only against a backend that no live city uses.
+
+A runtime whose handshake un-welds start (proc.provision with
+proc.launch, or with proc.exec and without carrier.ops) is sent
+provision, which must leave is-running false, and with proc.launch a
+launch into that box, which must leave is-running true, and a fresh_only
+launch over the running agent, which must exit 73. They run in a private
+city of their own, as server-stop does. Such a runtime must also keep
+metadata, since gc publishes each launch's identity with set-meta: a
+set-meta that exits 2 fails the metadata round-trip instead of skipping it.
+
 The argument is an executable (path or PATH name) or a pack-declared
 runtime name: when it names a [runtimes.&lt;name&gt;] entry from the current
 city's packs, the check runs against that pack's declared command.
@@ -4238,12 +4438,32 @@ Unlike "gc runtime check" (a lighter smoke test), each requirement is
 proven to gate: the suite is kept honest by negative tests in which a
 broken reference fails exactly its requirement's check.
 
+Every operation runs in a city, as gc's own operations do. With
+GC_EXEC_CITY_PATH set, the suite and the --env suite run in the city
+GC_EXEC_CITY_NAME and GC_EXEC_CITY_PATH name, and never send that city
+server-stop. With it unset or empty, as in a shell outside any city, each
+runs in a private city: GC_EXEC_CITY_NAME and GC_EXEC_CITY_PATH name a
+fresh temporary directory, removed when the run ends or is interrupted.
+
+A runtime whose handshake declares server-lifecycle is sent server-stop,
+which ends every session of the city it runs in (the server group). The
+suite runs it, and the sessions it checks it against, in private cities
+of their own, never the city the rest of the suite runs in; the
+city-scope probes use private cities too. Before it removes a private
+city, the run, an interrupted one too, sends that city a final
+server-stop; one that does not exit 0 is reported as a warning, as the
+server it was to end may still be running. A runtime that does not scope
+its server by GC_EXEC_CITY_PATH ends every session the server holds, so
+check it only against a backend that no live city uses.
+
 The argument is an executable (path or PATH name) or a pack-declared
 runtime name from the current city's packs. Path-like or existing-file
 arguments are always the executable itself.
 
-Use --json for a machine-readable report (CI artifacts). Exits non-zero if
-any required requirement fails.
+Use --json for a machine-readable report (CI artifacts): one JSON document
+with ok:true, or ok:false and an error object when a requirement fails; the
+report fields are present either way, and --env adds the capability report
+under "environment". Exits non-zero if any required requirement fails.
 
 ```
 gc runtime conformance <name|executable> [flags]
@@ -4454,8 +4674,8 @@ Run the gc that produced the start config (its env.GC_BIN) and check its
 exit status, for example:
 
   set -o pipefail
-  "$GC_BIN" runtime workdir-export --null "$WORK_DIR" |
-    tar -C "$WORK_DIR" --null --no-recursion -T - -czf -
+  "&#36;GC_BIN" runtime workdir-export --null "&#36;WORK_DIR" |
+    tar -C "&#36;WORK_DIR" --null --no-recursion -T - -czf -
 
 GNU tar reads a --null list verbatim only from 1.30; bsdtar always does.
 Older GNU tar unquotes backslash escapes even with --null, so a crafted
@@ -4466,8 +4686,8 @@ fails the pipeline. bsdtar rejects those options, so keep the form above
 there.
 
   set -o pipefail
-  "$GC_BIN" runtime workdir-export --null "$WORK_DIR" |
-    tar -C "$WORK_DIR" --null --verbatim-files-from --no-unquote \
+  "&#36;GC_BIN" runtime workdir-export --null "&#36;WORK_DIR" |
+    tar -C "&#36;WORK_DIR" --null --verbatim-files-from --no-unquote \
       --no-recursion -T - -czf -
 
 The protocol contract is docs/reference/exec-session-provider.md.
@@ -4569,9 +4789,25 @@ gc session
 
 Attach to a running session or resume a suspended one.
 
-If the session is active with a live tmux session, reattaches.
-If the session is suspended or the tmux session died, resumes
-using the provider's resume mechanism (if supported) or restarts.
+If the session is active with a live runtime session, reattaches: in
+tmux that is the tmux session; on the herdr provider it focuses the
+session's tab and opens herdr's full UI on this terminal, so mouse
+select, copy and link clicks work.
+If the session is not running while the city's controller runs,
+asks the controller to start it (as "gc session wake" does), waits
+up to --wait-timeout for it to run, then attaches; the runtime is
+never started from this process. When the controller will not
+start it (its agent, rig or city is suspended, for one), attach
+exits non-zero with the reason. A session no configured agent runs
+(a provider session) is one the controller never starts, so it is
+resumed here. With no controller running, a suspended session or
+one whose runtime session died is resumed here using the provider's
+resume mechanism (if supported) or restarted.
+
+With --no-start, attach only to a running session: a session that
+is not running is neither woken nor started, a configured named
+session with no open session is not created, and attach exits
+non-zero.
 
 A session still waiting for the reconciler to start it, in a city
 registered with the supervisor while neither the supervisor nor the
@@ -4581,12 +4817,30 @@ then attach once the session runs.
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 
 ```
-gc session attach <session-id-or-alias>
+gc session attach <session-id-or-alias> [flags]
 ```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--no-start` | bool |  | attach only if the session is running; never create, start or wake it |
+| `--wait-timeout` | duration | `2m0s` | max time to wait for the controller to start a stopped session before attaching |
 
 ## gc session close
 
 End a conversation. Stops the runtime if active and closes the bead.
+
+Open and in-progress work assigned to the closed session (its ID or session
+name) is released: it reopens unassigned on the route it carries, and work
+with no route of its own takes the session's template as its route. Work whose
+route no agent serves stays assigned to the closed session and is reported as
+stranded (session.stranded_claims).
+
+A still-configured named session keeps the work assigned to its configured
+named identity and its runtime name: that work stays assigned, and the
+controller creates the session again to serve it. Once the named session is
+removed from config, a close releases that work too. To restart a named
+session and keep the same session bead and its assignments, use gc session
+kill.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor). A rerun
 with the same --key replays the close only when it names the session by its
@@ -4953,8 +5207,16 @@ gc session submit mayor "stop and do this instead" --intent interrupt_now
 
 ## gc session suspend
 
-Suspend an active session by stopping its runtime process.
-The session bead persists and can be resumed later.
+Suspend an active session. The session bead persists and can be resumed later.
+
+When a controller manages the city, suspend records an operator hold and
+returns without waiting: the controller stops the runtime process when it
+drains the hold, so the runtime can still be running when the command exits.
+A "gc session wake" before that stop cancels the suspend, and the runtime keeps
+running when the wake is allowed to start the session. If a gate stops the
+session from starting (a suspended city, rig or agent, for example), the
+controller can still stop the runtime. Without a controller, suspend stops the
+runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 
@@ -5050,7 +5312,7 @@ gc shell
 
 Install or update the gc shell completion hook.
 
-If no shell is specified, the shell is detected from $SHELL.
+If no shell is specified, the shell is detected from &#36;SHELL.
 The completion script is written to ~/.gc/completions/ and a source line
 is added to your shell RC file.
 
@@ -5234,7 +5496,8 @@ session stopped. If it could not list the runtime's sessions completely,
 or could not check whether a session is still running, it names what it
 could not verify, still stops every session it did see, and exits
 non-zero; a supervisor registration is restored. When a controller
-handled the stop, gc stop lists the runtime afterwards: a session still
+handled the stop, or gc stop itself stopped a registered city that no
+controller served, gc stop lists the runtime afterwards: a session still
 running, or a runtime that does not answer the listing in time (a wedged
 server), is reported the same way. Resolve the reported error and run gc
 stop again.
@@ -5242,8 +5505,12 @@ stop again.
 Use --timeout=DURATION to cap the wall-clock time gc stop will spend
 before giving up; the default budgets configured session interrupt and
 stop waves, the configured shutdown grace wait, and a second orphan
-cleanup pass. Use --force to skip the interrupt grace period and go
-straight to kill.
+cleanup pass. If the cap fires while gc stop is itself stopping a
+registered city that no controller served, the city is left unregistered
+rather than restored, so the supervisor does not relaunch it under that
+stop, and gc stop prints the command that finishes the stop: it names
+the city by its path, since its name no longer resolves. Use --force to
+skip the interrupt grace period and go straight to kill.
 
 ```
 gc stop [path|name] [flags]
@@ -5276,6 +5543,7 @@ gc storage
 | [gc storage remote-stage](#gc-storage-remote-stage) | Mark or unmark this directory as a remote stage of a controller's city |
 | [gc storage repair-sequence](#gc-storage-repair-sequence) | Inspect or raise a SQLite bead store's id-sequence floor |
 | [gc storage snapshot](#gc-storage-snapshot) | Snapshot this city's stores: the binding, the work store, the rigs |
+| [gc storage split](#gc-storage-split) | Split an unsplit city: its infrastructure classes into a binding, its rigs' graph rows with them |
 | [gc storage status](#gc-storage-status) | Report this city's storage-class layout (read-only) |
 | [gc storage vouch-bd](#gc-storage-vouch-bd) | Walk a scope's bd and, if it matches a pinned gc bd inventory, vouch for it |
 
@@ -5339,6 +5607,33 @@ beside the marker (infra.recopying), and until its own marker lands the binding
 stays unconverged, so boot refuses it and the same command resumes it, whether
 the run paused, failed or was killed.
 
+--to-work reverses the split. It takes a snapshot of the binding, the work
+store and the rigs, pinned, then copies the binding's current rows back
+(keeping their ids and edge payloads, and restoring each cross-store edge a
+migration recorded) and proves each copy: a rig's imported rows into its
+store, everything else into the work store. Then it removes [storage] from
+city.toml (or restores the bytes from before the split), renames the split's
+notes and records *.reverted-&lt;run&gt;, and archives the binding root the same
+way. It refuses, naming each bead and the fix, an open cross-store gate, an
+open row the binding minted for a rig's scope, an edge that would join two
+open rows in different stores or hold an open row behind a blocker in another
+store that has not released it (open, or closed with gc.work_outcome=blocked),
+and an edge payload its destination cannot write. An explicit
+session_reconciler = "v2" refuses too, unless --reconciler=legacy rewrites it
+in the same edit. --dry-run prints the plan and every refusal and writes
+nothing; it takes no lock and needs no --fleet-stopped, so it rehearses on a
+live city.
+
+--to-rigs --rig X returns rig X's imported rows to its store and keeps the
+city split: the binding's copies go once the rig's are proven, and the rig
+reads as awaiting import again.
+
+Every row a reverse writes carries gc.infra_reversed_from, and until the
+binding is changed (its archive, or a to-rigs clear) --abort-reverse removes
+exactly those rows and puts back what the reverse changed. A reverse pauses on
+--time-budget and continues on the next run, as the copy does; while one is
+open, boot and the other storage commands refuse the city.
+
 ```
 gc storage migrate [flags]
 ```
@@ -5346,13 +5641,18 @@ gc storage migrate [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--abandon-rig-store` | bool |  | with --from-rigs --rig X, record X's clear complete without its store, once the binding is proven to hold every row X's import recorded (for a rig store that is permanently gone) |
+| `--abort-reverse` | bool |  | abandon an unfinished --to-work or --to-rigs: remove exactly the rows it wrote and put back what it changed |
+| `--dry-run` | bool |  | with --to-work or --to-rigs, print what would move and every refusal, and write nothing (no lock, no --fleet-stopped: a live rehearsal) |
 | `--fleet-stopped` | bool |  | attest that every writer that can reach this city's work store is stopped — not just its controller, which this command proves on its own |
 | `--force` | stringArray |  | attest a named hazard (repeatable): remote-runtime (remote sessions refuse infrastructure-class commands until worker-site transport exists, and no remote host writes them to the work store) or shared-store:&lt;identity&gt; (this city is the single writer of a work store other registered cities also use). A bare --force refuses |
 | `--from-backup` | bool |  | re-copy a binding whose database is gone from the retained-source backup |
 | `--from-rigs` | bool |  | import each rig's graph and infrastructure beads into the city binding |
 | `--from-work` | bool |  | migrate the infrastructure classes out of this city's work store |
-| `--rig` | stringSlice |  | with --from-rigs, import only this rig (repeatable) |
+| `--reconciler` | string |  | with --to-work, rewrite [daemon] session_reconciler to this value (legacy) in the same city.toml edit |
+| `--rig` | stringSlice |  | with --from-rigs, import only this rig; with --to-rigs, return this rig (repeatable) |
 | `--time-budget` | duration | `30m0s` | stop the copy or the clear at the next batch boundary once this much time has passed, exit 75, and continue on the next run (0: no budget) |
+| `--to-rigs` | bool |  | with --rig X, return rig X's imported rows from the binding to its store and keep the city split |
+| `--to-work` | bool |  | reverse the split: copy the binding's current rows back into the work and rig stores, prove them, and retire [storage] and the binding |
 
 ## gc storage preflight
 
@@ -5376,6 +5676,14 @@ It resolves its destination from [storage.classes], so it has nothing to check
 until that section names a binding. On a city with no infrastructure split it
 reports exactly that and exits non-zero — author the split first.
 
+It starts no bead-store provider: on a city whose provider is down, or with
+a proxied server stopped, it says so and what lets a later run read, runs every
+check that reads no store, skips each that reads one, and exits non-zero.
+
+It names every check that would refuse, not only the first: a check that
+blocks does not stop the report, and a check that depends on one that blocked
+is printed as [SKIP] with the check it needs.
+
 It exits non-zero when the migration would refuse for a reason you have to go
 and fix first. That is a different question from gc storage status,
 which exits non-zero whenever the city is not yet serving from its binding — the
@@ -5394,7 +5702,8 @@ they need, and how many times --time-budget would pause the run. The
 estimates come from the row and edge counts read here and from rates measured
 on a loaded host, both printed with them. It starts no bead-store provider: on
 a city whose provider is down, or with a proxied server stopped, it reports
-that and what lets a later run read, and checks nothing that reads a store. A
+that and what lets a later run read, runs every check that reads no store,
+and skips each that reads one. A
 suspended rig or city is left stopped; a proxied server that retired on its
 idle timeout while the city's controller runs is read, as gc doctor reads it,
 which restarts it as any bd read would. Reading a binding already there (a
@@ -5432,6 +5741,21 @@ what the binding does.
 
 The recovered beads stay in the work store until the migration is run again,
 which clears them exactly as it clears the cutover's own copies.
+
+A stranded row that only its metadata makes infrastructure (typically
+gc.root_bead_id on a task or bug: a work-shaped row) is NOT moved by
+default, --dry-run included: carrying ordinary work into the binding hands
+it to a workflow's ownership, out of every work reader's sight. Such rows
+are listed apart, each with its in-place repair, for example
+`gc bd update &lt;id&gt; --unset-metadata gc.root_bead_id`. If the row is
+ordinary work that names its workflow as a reference, run that on the running
+city; if it really is a workflow step an unfenced writer created, run this
+again with --move &lt;id&gt; (repeatable) to copy it into the binding. A run that
+leaves one behind exits 1: the city is still stranded. --move naming a
+stranded row that is not work-shaped (it moves anyway) or an id that is not
+stranded is refused, and nothing is written. This applies only to rows the
+proven-copy manifest does not list: a row it lists by id alone (below) is
+handled as that paragraph says, whatever its metadata.
 
 A manifest written by an older build may list a work-store row by id alone,
 with nothing that says whether it is the bead the copy carried: no time
@@ -5493,7 +5817,7 @@ gc storage recover-stranded [flags]
 | `--fleet-stopped` | bool |  | attest that every writer that can reach this city's work store is stopped — not just its controller, which this command proves on its own |
 | `--force` | stringArray |  | attest a named hazard (repeatable): remote-runtime (remote sessions refuse infrastructure-class commands until worker-site transport exists, and no remote host writes them to the work store) or shared-store:&lt;identity&gt; (this city is the single writer of a work store other registered cities also use). A bare --force refuses |
 | `--from-work` | bool |  | recover the stranded infrastructure beads out of this city's work store |
-| `--move` | stringSlice |  | for a work-store row the manifest lists by id alone and the binding no longer holds: copy it into the binding as it is (required for a row that is not closed; a closed one is moved by default) (repeatable, comma-separated) |
+| `--move` | stringSlice |  | copy this stranded row into the binding: a work-shaped row (only its metadata makes it infrastructure; not moved by default), or a work-store row the manifest lists by id alone and the binding no longer holds (required for one that is not closed; a closed one is moved by default) (repeatable, comma-separated) |
 | `--purge-type` | string |  | instead of copying, back up and then DELETE every stranded work-store row of this type (only "message"): the rows the containment check calls stranded that are also message-class; --dry-run lists them |
 | `--record-carried` | stringSlice |  | for a work-store row the manifest lists by id alone and the binding no longer holds: record it as the bead the copy carried, so the clear deletes its work-store row (the backup keeps it); accepted for closed rows too (repeatable, comma-separated) |
 | `--replace-binding-row` | stringSlice |  | for a work-store row whose id the binding holds for a different bead: back up and remove the binding's row, then copy the work-store row in under the id (repeatable, comma-separated) |
@@ -5610,13 +5934,33 @@ Each store gets an exact copy where its kind has one and, always, a JSONL of
 every row with its edges and their payloads:
 
   binding (SQLite)   VACUUM INTO, then PRAGMA integrity_check on the copy
-  native Dolt        a Dolt tag of HEAD (wisps, in dolt_ignore'd tables, are
-                     not in it; the JSONL holds them)
+  managed Dolt       the server's data directory, copied with the server
+                     stopped, when this run started the server; else a Dolt
+                     tag of HEAD (wisps, in dolt_ignore'd tables, are not in
+                     a tag; the JSONL holds them)
+  other native Dolt  a Dolt tag of HEAD
   bd CLI, hosted bd  bd export --all
   file               a copy of the file
   generic exec       the JSONL alone
 
 The JSONL is a record, not yet a restore source: no tool imports it.
+
+A managed Dolt's data directory is copied whole, empty directories
+included. The copy is refused before the server stops when it would leave
+less than the managed Dolt's critical floor (GC_DOLT_MIN_FREE_BYTES) free
+where it lands.
+
+--work also records city.toml and the city's storage records (the id-floor
+file, the served-binding and cleared notes), so a snapshot taken before the
+split is a way back to the whole city: gc storage snapshot restore &lt;id&gt;
+--city puts it back.
+
+The copy of a managed Dolt's data directory holds every database the server
+serves. --work refuses, before it starts or stops anything, when a rig keeps
+its store there and --rigs is not passed: the snapshot would record no store
+for that database, and --city would refuse it. A database no store of the city keeps
+(gc's probe database, a removed rig's) is named in a note: --city puts it back
+as the copy holds it, unproven.
 
 manifest.json records the stores, their row and edge counts, each file's
 sha256, the gc version, the work store's identity, and the binding root's
@@ -5651,7 +5995,7 @@ gc storage snapshot [flags]
 
 | Subcommand | Description |
 |------------|-------------|
-| [gc storage snapshot restore](#gc-storage-snapshot-restore) | Restore the binding from a snapshot (city stopped) |
+| [gc storage snapshot restore](#gc-storage-snapshot-restore) | Restore the binding, or the whole city, from a snapshot (city stopped) |
 
 ## gc storage snapshot restore
 
@@ -5680,8 +6024,44 @@ stale (infra.restoring beside it): every gc that boots refuses it and names
 this command. A refusal before the live database moves changes nothing. A
 restore interrupted after that holds the city stale until you run it again.
 
-Only --binding is restorable here. A work store is restored by the runbook:
-DOLT_RESET --hard to the snapshot's tag, or bd import of its export.
+--city puts the whole city back as a snapshot taken with --work found it:
+every store the snapshot holds from its exact copy (a file store's file, or
+the managed Dolt's data directory, copied with the server stopped), then the
+city's storage records (.gc/min-gc-version, the served-binding and cleared
+notes), then city.toml; and, when the snapshot holds no binding, it moves the
+binding root aside, so the city serves from its work store alone again. Take
+that snapshot before the split: gc storage snapshot --work --rigs
+--fleet-stopped, before [storage] is added (gc storage preflight --split names
+it). It refuses before it moves anything: a snapshot of another work store,
+one that records no city, a store whose copy restores nothing exactly (a Dolt
+tag, a bd export, no copy), a snapshot that holds a binding (restore that
+with --binding), a snapshot of a split city (one that records a
+served-binding or cleared note), a city.toml that, with the city's include
+fragments as they are now, still routes a class off the work store, a copy of
+the managed Dolt's data directory holding a database a rig of this city keeps
+its store in that the snapshot records no store for, a rig imported since the
+snapshot whose store the snapshot does not hold, a store it replaces that
+another registered city also uses (the work store, a rig's, or any other
+database of the managed Dolt's data directory; it replaces a store whole, so
+no --force=shared-store:&lt;identity&gt; lifts this, and it refuses that
+attestation), a live controller, a running managed Dolt, too little disk for
+the data directory's copy, or a reverse migration in progress. Any other
+database the copy holds (gc's probe database, a removed rig's) is put back as
+the copy holds it and named unproven. Every file it replaces is kept beside it
+as *.pre-restore-&lt;ts&gt;; city.toml is copied aside, so it is never missing. Its
+journal, .gc/storage-city-restore.json, holds gc start and every other writing
+storage command until the restore ends, and keeps the snapshot pinned until
+then; run again, it finishes an interrupted restore.
+
+Last, it reads each restored store back and proves its rows equal to the
+snapshot's JSONL. A row the JSONL dates after the store's copy and before
+the JSONL read (each to the second) was written during the snapshot: it is
+reported, with where its later content is kept, and passes. Any other
+difference fails the proof, and the city stays held: resolve it and run the
+restore again, or pass --accept-unproven to end the restore anyway, which
+records what the proof failed on in the journal and, entry by entry, in
+.gc/storage-attestations.log, keeps every file the restore replaced, and
+releases the city.
 
 ```
 gc storage snapshot restore <id> [flags]
@@ -5689,10 +6069,56 @@ gc storage snapshot restore <id> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--accept-unproven` | bool |  | with --city: end an unfinished city restore whose every file is back and whose proof fails, recording what the proof failed on |
 | `--binding` | bool |  | restore the infrastructure binding |
+| `--city` | bool |  | restore the whole city from a snapshot taken with --work: its stores, storage records and city.toml |
 | `--fleet-stopped` | bool |  | attest that every writer that can reach this city's work store is stopped — not just its controller, which this command proves on its own |
 | `--force` | stringArray |  | attest a named hazard (repeatable): remote-runtime (remote sessions refuse infrastructure-class commands until worker-site transport exists, and no remote host writes them to the work store) or shared-store:&lt;identity&gt; (this city is the single writer of a work store other registered cities also use). A bare --force refuses |
 | `--to` | string |  | directory the snapshot is in (default &lt;city&gt;/.gc/snapshots) |
+
+## gc storage split
+
+Split this city, in one command, the way the runbook does it by hand.
+
+With the city stopped (gc stop) it takes the controller lock and the
+maintenance window, rehearses the split (gc storage preflight --split) and
+refuses on any block, a gc on the session PATH older than the version floor
+the split leaves among them, then: snapshots the work store and the rigs
+(pinned), runs legacy's demand-migration repairs when the split city runs the
+v2 reconciler, appends the [storage] block to city.toml and writes
+.gc/min-gc-version, migrates the city's infrastructure classes into the
+binding (gc storage migrate --from-work), imports every rig (--from-rigs), and
+checks the result (gc storage status, the storage-split doctor check).
+
+It records each step in .gc/storage-split.journal.json, with city.toml's
+bytes from before the split, which gc storage migrate --to-work restores.
+Run it again, with the --force attestations it was started with, to continue
+a split that stopped: on its time budget (exit 75), on a rig the import
+refused, or killed. A split stopped before it wrote city.toml starts over.
+
+--abandon backs out a split stopped before the city's copy converged: city.toml
+gets its bytes from before the split back (or [storage] removed, if it changed
+since), the half-copied binding rows are deleted, and the version floor is put
+back as it was before the split (removed if there was none). A split stopped
+before it wrote city.toml only has its journal closed and its snapshot
+unpinned. Past the convergence marker the way back is gc storage migrate
+--to-work, which keeps every bead written to the binding since; once it has
+reversed a split that stopped, --abandon only closes the split's journal and
+unpins its snapshot.
+
+--dry-run is gc storage preflight --split.
+
+```
+gc storage split [flags]
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--abandon` | bool |  | back out a split stopped before the city's copy converged, or close one a reverse undid |
+| `--dry-run` | bool |  | rehearse the split (gc storage preflight --split): no lock, nothing written |
+| `--fleet-stopped` | bool |  | attest that every writer that can reach this city's work store is stopped — not just its controller, which this command proves on its own |
+| `--force` | stringArray |  | attest a named hazard (repeatable): remote-runtime (remote sessions refuse infrastructure-class commands until worker-site transport exists, and no remote host writes them to the work store) or shared-store:&lt;identity&gt; (this city is the single writer of a work store other registered cities also use). A bare --force refuses |
+| `--time-budget` | duration | `30m0s` | stop the city's copy or clear at the next batch boundary once this much time has passed, exit 75, and continue on the next run (0: no budget) |
 
 ## gc storage status
 
@@ -5731,13 +6157,29 @@ gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
 binary again.
 
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.
+
 ```
 gc storage vouch-bd [flags]
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dry-run` | bool |  | with --override: print what gc bd would refuse on the build, and write no record and no event |
+| `--note` | string |  | with --override: a note recorded with the override, which gc doctor shows |
+| `--override` | bool |  | record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only) |
 | `--rig` | string |  | vouch for this rig's bd instead of the city's |
+| `--sha256` | string |  | with --override: the full sha256 of the bd binary gc runs for the scope |
 
 ## gc supervisor
 

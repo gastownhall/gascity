@@ -77,8 +77,11 @@ var defaultNudgeSubmitKeySequence = []string{"Enter"}
 // backtrack/edit-previous rather than to submit. Declaring it here (instead of
 // dropping codex from the skip list, which would produce the same two keystrokes
 // today) also keeps the pair RETRYABLE as a unit: sendNudgeSubmitSequence is what
-// the submit-confirm loop and the best-effort fallback re-send, and a re-sent
-// bare Enter would be swallowed exactly like the first one.
+// the submit-confirm loop and the best-effort fallback re-send. Only the FIRST
+// submit of a nudge carries the whole sequence; every retry sends the commit
+// key alone (nudgeSubmitRetryKeySequence), so a retry's Escape cannot fuse with
+// its Enter into Alt+Enter, a newline, when codex's input loop stalls between
+// the two sends (ga-oqhooe).
 //
 // This table does NOT yet contain an entry for the claude-specific stall
 // this patch was scoped to fix (ra-oudpha finding-3 / gascity#5012, #5013's
@@ -97,6 +100,21 @@ var defaultNudgeSubmitKeySequence = []string{"Enter"}
 // NudgeSession.
 var nudgeSubmitKeySequences = map[string][]string{
 	"codex": {"Escape", "Enter"},
+}
+
+// nudgeSubmitRetryKeySequence returns the keys a retried submit sends: the
+// sequence's final (commit) key alone. The leading keys of a multi-key
+// sequence are separated from the commit key by a blind sender-side gap
+// (nudgeSubmitKeySettle); a stalled TUI input loop reads Escape and Enter
+// arriving together as Alt+Enter, a newline that leaves the draft staged. A
+// lone Enter submits that staged draft, so a retry drops the leading keys.
+// A single-key sequence is its own commit key and comes back unchanged, and
+// an empty one stays empty. seq is not modified.
+func nudgeSubmitRetryKeySequence(seq []string) []string {
+	if len(seq) == 0 {
+		return seq
+	}
+	return []string{seq[len(seq)-1]}
 }
 
 // nudgeSubmitKeySequenceForFamily returns the declared submit key sequence
@@ -327,6 +345,17 @@ var (
 	// wraps ErrNudgeSubmitUnconfirmed, so callers that retry an unconfirmed
 	// submit retry this one too, and none reports it delivered.
 	ErrNudgeSubmitLost = fmt.Errorf("%w: the provider ended the turn before it recorded the message", ErrNudgeSubmitUnconfirmed)
+	// ErrNudgeSubmitAuthFailed indicates the submit reached the pane, but the
+	// pane shows a provider auth banner. Unlike ErrNudgeSubmitUnconfirmed this
+	// is NOT retryable -- every resend dies on the same banner, and requeueing
+	// burns bounded attempts against an account that cannot recover
+	// in-process. It deliberately wraps neither ErrNudgeSubmitUnconfirmed nor
+	// a runtime delivery sentinel, so no startup retry ladder picks it up and
+	// the startup nudge fails the start instead of warning. The queued-nudge
+	// drain in cmd/gc is not a startup ladder: it requeues this error like any
+	// other failed delivery, charging one bounded attempt each time. The
+	// session needs re-auth and a restart.
+	ErrNudgeSubmitAuthFailed = errors.New("nudge: submit Enter delivered to tmux but pane shows a provider auth failure")
 	// ErrServerDegraded indicates the tmux server bound to SocketName is
 	// reachable on the filesystem but unresponsive. Creating a new session
 	// in this state would let tmux's own (very short) liveness probe time
@@ -540,6 +569,16 @@ type Tmux struct {
 	// at a pane's PID holds open, or "" (see heldCodexRollout). Nil selects
 	// heldCodexRollout; tests inject one so no live process table is read.
 	codexRolloutHeld func(panePID int) string
+
+	// paneHeldFiles returns the files the process tree rooted at a pane's
+	// PID holds open (see paneTreeHeldFiles). Nil selects paneTreeHeldFiles;
+	// tests inject one so no live process table is read.
+	paneHeldFiles func(panePID int) ([]string, error)
+
+	// heldFileOwned reports whether a held file is a regular file the
+	// current user owns (see ownedRegularFile), the only files HeldFiles
+	// names. Nil selects ownedRegularFile; tests inject one.
+	heldFileOwned func(path string) bool
 
 	// snapshotFailures rate-limits the log of the one-shot pane probes'
 	// failed process-table snapshots (see readProcessSnapshot).
@@ -868,7 +907,9 @@ func validateUnsetEnvKeys(env map[string]string) error {
 // SURVIVE into later processes, rather than only applying to the command tmux
 // execs first.
 //
-// That is controller-scope credentials, the BEADS_ namespace, and the
+// That is controller-scope credentials, the BEADS_ namespace, bd's ambient
+// remote selectors (processenv.BeadsRemoteSelectorEnvKeys: a BD_REMOTE in the
+// tmux server's global env would redirect a relaunched agent's bd), and the
 // demand-spawn keys. A selected workspace can pin any current or future BEADS_
 // key empty to prevent ambient state from redirecting it, and a warm respawn
 // must retain that choice. Any copy of a demand-spawn key pinned empty
@@ -882,7 +923,7 @@ func validateUnsetEnvKeys(env map[string]string) error {
 func durableWithholdKeys(env map[string]string) []string {
 	var keys []string
 	for _, k := range sessionEnvUnsetKeys(env) {
-		if processenv.IsControllerOnlyEnv(k) || processenv.IsDemandSpawnEnv(k) || strings.HasPrefix(k, "BEADS_") {
+		if processenv.IsControllerOnlyEnv(k) || processenv.IsDemandSpawnEnv(k) || processenv.IsBeadsRemoteSelectorEnv(k) || strings.HasPrefix(k, "BEADS_") {
 			keys = append(keys, k)
 		}
 	}
@@ -3017,9 +3058,13 @@ const (
 //     idle->busy transition was observed within the budget; the caller
 //     judges delivery from the pane itself (see nudgeSession).
 //
+// sendSubmit receives the number of submits that already reached the pane: 0
+// for the first, which sends the family's full key sequence, and more for a
+// retry, which sends the commit key alone (nudgeSubmitRetryKeySequence).
+//
 // All side effects are injected so the decision logic is unit-testable without
 // a live tmux server.
-func submitEnterAndConfirm(sendSubmit func() error, wake func(), busy func() (bool, error), sleep func(time.Duration)) (bool, bool, error) {
+func submitEnterAndConfirm(sendSubmit func(attempt int) error, wake func(), busy func() (bool, error), sleep func(time.Duration)) (bool, bool, error) {
 	confirmed, sawIdle, _, err := submitAndConfirm(sendSubmit, wake, busy, nil, sleep)
 	return confirmed, sawIdle, err
 }
@@ -3040,7 +3085,7 @@ func submitEnterAndConfirm(sendSubmit func() error, wake func(), busy func() (bo
 //     hook, a contended host), and an Escape sent into it aborts the turn
 //     before the provider records the message (healthy-direct, 2026-10-15). A
 //     look that fails is not evidence, so it sends nothing either.
-func submitAndConfirm(sendSubmit func() error, wake func(), busy func() (bool, error), mayResend func() (bool, error), sleep func(time.Duration)) (confirmed, sawIdle bool, sent int, err error) {
+func submitAndConfirm(sendSubmit func(attempt int) error, wake func(), busy func() (bool, error), mayResend func() (bool, error), sleep func(time.Duration)) (confirmed, sawIdle bool, sent int, err error) {
 	// Baseline reading before the first send: an idle baseline lets send 0's
 	// own polls confirm, while a busy or failed one leaves the pane needing
 	// an idle reading first.
@@ -3068,7 +3113,10 @@ func submitAndConfirm(sendSubmit func() error, wake func(), busy func() (bool, e
 			}
 		}
 		if resend {
-			if err := sendSubmit(); err != nil {
+			// sent, not the loop index, is the attempt: a first submit held back
+			// by a busy baseline goes out at a later send but is still the
+			// first one that reaches the pane, and it carries the full sequence.
+			if err := sendSubmit(sent); err != nil {
 				if isLookRefusal(err) {
 					// Never re-send into a permission prompt, or into a pane a
 					// look could not read.
@@ -3261,7 +3309,7 @@ func (o stagedDraftOutcome) String() string {
 //
 // All side effects are injected so the decision logic is unit-testable without
 // a live tmux server.
-func recoverStagedDraft(sawIdle bool, sendSubmit func() error, wake func(), observe func() (paneSubmitObservation, error), sleep func(time.Duration)) stagedDraftOutcome {
+func recoverStagedDraft(sawIdle bool, sendSubmit func(attempt int) error, wake func(), observe func() (paneSubmitObservation, error), sleep func(time.Duration)) stagedDraftOutcome {
 	sawDraft := false
 	for sends := 0; ; sends++ {
 		obs, err := observe()
@@ -3283,7 +3331,9 @@ func recoverStagedDraft(sawIdle bool, sendSubmit func() error, wake func(), obse
 		if sends >= submitDraftRecoverySends {
 			return stagedDraftUnresolved
 		}
-		if err := sendSubmit(); err != nil {
+		// recoverStagedDraft runs after the confirm window already sent the
+		// submit, so every send here is a retry.
+		if err := sendSubmit(sends + 1); err != nil {
 			return stagedDraftUnresolved
 		}
 		wake()
@@ -3772,15 +3822,19 @@ func (t *Tmux) nudgeSession(
 	// path sends an interrupting sequence again only when a look right before
 	// the send shows the message still in an idle composer (mayResend below,
 	// see submitAndConfirm). The best-effort fallback below and NudgePane's
-	// retry loop do NOT look; they are safe only for single-key (plain Enter)
-	// sequences, which is what every family without a table entry has. Adding
-	// a multi-key entry for a family that is not submit-verify eligible would
-	// need that gap closed first.
+	// retry loop do NOT look, so their retries send the commit key alone
+	// (nudgeSubmitRetryKeySequence): a lone Enter cannot interrupt a turn.
+	// The same derivation covers every retry on the verified path, where the
+	// look still guards against re-sending into a pane that already submitted.
 	//
 	// Every submit is preceded by a look for a permission prompt: Enter on
 	// one picks its highlighted option (see nudgePromptGuard.refused).
-	sendSubmit := func() error {
-		return prompt.submit(func() error { return t.sendNudgeSubmitSequence(ctx, target, submitKeys) })
+	sendSubmit := func(attempt int) error {
+		keys := submitKeys
+		if attempt > 0 {
+			keys = nudgeSubmitRetryKeySequence(submitKeys)
+		}
+		return prompt.submit(func() error { return t.sendNudgeSubmitSequence(ctx, target, keys) })
 	}
 	wake := func() { t.WakePaneIfDetached(session, target) }
 	if t.submitVerifyEligible(target) {
@@ -3833,6 +3887,20 @@ func (t *Tmux) nudgeSession(
 		}
 		delivered = true
 		if !confirmed {
+			// An auth-dead pane never goes busy and answers every prompt with
+			// a banner in 0s, so it drains its composer and would read as
+			// delivered-but-unobserved below, or as a lost submit that a
+			// resend might fix. Neither is true: no retry clears it. Look for
+			// the banner first, on this already-failed path only, so the
+			// confirmed hot path pays nothing. Only the reply region of this
+			// submit is searched (authBannerRegion): an older banner, the
+			// composer, and the nudge's own echoed text are not evidence.
+			// Known limit of the no-echo fallback: with no echo visible, a
+			// banner from an earlier turn within authBannerTailLines rows of
+			// the composer still counts, even when the draft is staged.
+			if lines, capErr := t.CapturePaneLines(target, promptObservationLines); capErr == nil && paneContainsAuthFailure(authBannerRegion(lines, message)) {
+				return fmt.Errorf("%w: session %q", ErrNudgeSubmitAuthFailed, session)
+			}
 			// The window may have expired inside a large paste's ingest with
 			// every submit swallowed, leaving the draft staged in the
 			// composer. Where the family's staged-draft marker is known,
@@ -3892,7 +3960,7 @@ func (t *Tmux) nudgeSession(
 		if attempt > 0 {
 			time.Sleep(submitReEnterBackoff)
 		}
-		if err := sendSubmit(); err != nil {
+		if err := sendSubmit(attempt); err != nil {
 			if isLookRefusal(err) {
 				return prompt.refused(err)
 			}
@@ -3982,7 +4050,11 @@ func (t *Tmux) NudgePane(pane, message string) error {
 		if attempt > 0 {
 			time.Sleep(200 * time.Millisecond)
 		}
-		if err := t.sendNudgeSubmitSequence(context.Background(), pane, submitKeys); err != nil {
+		keys := submitKeys
+		if attempt > 0 {
+			keys = nudgeSubmitRetryKeySequence(submitKeys)
+		}
+		if err := t.sendNudgeSubmitSequence(context.Background(), pane, keys); err != nil {
 			lastErr = err
 			continue
 		}
@@ -4130,51 +4202,97 @@ const midSessionDialogSettleDelay = 500 * time.Millisecond
 //
 // target is the nudge's resolved agent pane (agentInputTarget).
 func (t *Tmux) dismissMidSessionDialogBeforeNudge(ctx context.Context, target string) bool {
-	dismissed, err := runtime.DismissMidSessionDialogs(
-		context.Background(),
-		func() (string, error) { return t.CaptureVisiblePane(target) },
-		func(keys ...string) error {
-			for _, k := range keys {
-				if _, err := t.runCtx(ctx, "send-keys", "-t", paneTarget(target), k); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
-	)
+	dismissed, err := t.dismissMidSessionDialogOn(ctx, target)
 	if err != nil {
 		return false
 	}
 	return dismissed
 }
 
+// dismissMidSessionDialogOn peeks target's visible screen once and, when a
+// known mid-session dialog is its active bottom block, sends that dialog's
+// keys (runtime.DismissMidSessionDialogs).
+// A canceled fenced caller sends nothing; an unfenced one ignores
+// cancellation (inputCtx). Once keys start, the sequence completes despite a
+// cancellation, so no stray "1" is left without its Enter, unless the fence
+// misses or tmux fails: the keys keep ctx's pane guard but not its
+// cancellation. The caller holds the session's nudge lock.
+func (t *Tmux) dismissMidSessionDialogOn(ctx context.Context, target string) (bool, error) {
+	ctx = inputCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	keysCtx := context.WithoutCancel(ctx)
+	return runtime.DismissMidSessionDialogs(
+		context.Background(),
+		func() (string, error) { return t.CaptureVisiblePane(target) },
+		func(keys ...string) error {
+			for _, k := range keys {
+				if _, err := t.runCtx(keysCtx, "send-keys", "-t", paneTarget(target), k); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	)
+}
+
 // dismissMidSessionDialogBeforeIdleWait takes nudgeSession's step 0 ahead of
 // Provider.nudge's idle wait. A blocking mid-session dialog does not close by
 // itself, and the session-limit chooser, a numbered menu, never reads idle
 // (isMenuCursorRow), so a nudge that waited first would run out its whole
-// window before step 0 cleared the dialog. Its first look takes no lock: with
-// no dialog on screen there is nothing to clear, and the idle wait must not
+// window before step 0 cleared the dialog. Best-effort, as step 0 is: a failed
+// look, a lock timeout or an unresolved pane skips it
+// (dismissMidSessionDialogLocked).
+func (t *Tmux) dismissMidSessionDialogBeforeIdleWait(ctx context.Context, session string) {
+	_, _ = t.dismissMidSessionDialogLocked(ctx, session)
+}
+
+// midSessionDialogShowing reports whether a known blocking mid-session dialog
+// is the active bottom block of session's agent pane, by one look at its
+// visible screen. It sends nothing and takes no lock.
+func (t *Tmux) midSessionDialogShowing(session string) (bool, error) {
+	target, err := t.agentInputTarget(session)
+	if err != nil {
+		return false, err
+	}
+	screen, err := t.CaptureVisiblePane(target)
+	if err != nil {
+		return false, err
+	}
+	return runtime.MidSessionDialogShowing(screen), nil
+}
+
+// dismissMidSessionDialogLocked clears a blocking mid-session dialog on
+// session's agent pane under the session's nudge lock, for a caller that is
+// not already delivering a nudge. Its first look takes no lock: with no
+// dialog on screen there is nothing to clear, and a nudge's idle wait must not
 // queue behind another nudge's delivery, since each wait is judged on the
 // record as it decides. A dialog on screen takes the nudge lock, held through
 // the settle delay, and the dismissal peeks again under it, so a concurrent
 // nudge finds the dialog gone and never types its own dismissal keys into the
-// prompt. Best-effort, as step 0 is: a failed look, a lock timeout or an
-// unresolved pane skips it.
-func (t *Tmux) dismissMidSessionDialogBeforeIdleWait(ctx context.Context, session string) {
+// prompt. It reports whether it sent a dialog's keys; an error is a failed
+// pane resolution, look, lock or send.
+func (t *Tmux) dismissMidSessionDialogLocked(ctx context.Context, session string) (bool, error) {
+	if showing, err := t.midSessionDialogShowing(session); err != nil || !showing {
+		return false, err
+	}
 	target, err := t.agentInputTarget(session)
 	if err != nil {
-		return
-	}
-	if screen, err := t.CaptureVisiblePane(target); err != nil || !runtime.MidSessionDialogShowing(screen) {
-		return
+		return false, err
 	}
 	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
-		return
+		return false, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
 	defer releaseNudgeLock(session)
-	if t.dismissMidSessionDialogBeforeNudge(ctx, target) {
+	dismissed, err := t.dismissMidSessionDialogOn(ctx, target)
+	if err != nil {
+		return false, err
+	}
+	if dismissed {
 		time.Sleep(midSessionDialogSettleDelay)
 	}
+	return dismissed, nil
 }
 
 // DismissModelSwitchModalIfPresent clears a mid-session Codex/GPT model-switch
@@ -4949,9 +5067,8 @@ func (t *Tmux) CheckSessionHealth(session string, maxInactivity time.Duration) Z
 // cost 17 full reads per look, seconds on a busy host.
 //
 // The bound can fail a read the per-process walk would have finished: under
-// fleet load the full-OS scan runs past fetchTimeout, and execenv.Environ
-// first waits out any native store open that holds the environment lock. A
-// failure is logged, rate-limited (processSnapshotFailureLog).
+// fleet load the full-OS scan runs past fetchTimeout. A failure is logged,
+// rate-limited (processSnapshotFailureLog).
 func (t *Tmux) readProcessSnapshot() (processSnapshot, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 	defer cancel()
@@ -5801,8 +5918,8 @@ func PaneShowsIdlePrompt(lines []string, promptPrefix string) bool {
 
 	// An open AskUserQuestion dialog is no idle boundary either: its focused
 	// row ("❯ 1. …") matches the ready prefix, and the nudge's Enter would
-	// select that option.
-	if parseQuestionDialog(lines) != nil {
+	// select that option. Nor is a dialog gc has no reader for.
+	if parseQuestionDialog(lines) != nil || parseUnrecognizedDialog(lines) != nil {
 		return false
 	}
 
@@ -6001,10 +6118,12 @@ func (t *Tmux) WaitForInterruptBoundary(ctx context.Context, session string, sin
 // waitForInterruptBoundary is WaitForInterruptBoundary's rollout wait.
 func (t *Tmux) waitForInterruptBoundary(ctx context.Context, session string, since time.Time, timeout time.Duration) error {
 	provider, _ := t.GetEnvironment(session, "GC_PROVIDER")
-	switch strings.TrimSpace(provider) {
+	switch sessionlog.ProviderFamily(strings.TrimSpace(provider)) {
 	case "", "codex":
-		// Continue below. Empty provider env can happen in tests or with
-		// older sessions; fall back to process-tree detection.
+		// Continue below. GC_PROVIDER carries the configured provider name,
+		// so a wrapped Codex seat (for example "codex-strip") belongs to the
+		// codex family. Empty provider env can happen in tests or with older
+		// sessions; fall back to process-tree detection.
 	default:
 		return runtime.ErrInteractionUnsupported
 	}
@@ -6204,6 +6323,107 @@ func paneContainsBusyIndicator(lines []string) bool {
 		}
 	}
 	return false
+}
+
+// paneContainsAuthFailure reports whether the pane shows a provider
+// authentication banner that no retry can clear.
+func paneContainsAuthFailure(lines []string) bool {
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "login expired") ||
+			strings.Contains(lower, "please run /login") ||
+			strings.Contains(lower, "oauth token has expired") ||
+			strings.Contains(lower, "authentication_error") {
+			return true
+		}
+	}
+	return false
+}
+
+// authBannerTailLines bounds authBannerRegion when no echo of the sent message
+// is visible above the composer.
+const authBannerTailLines = 15
+
+// authBannerRegion returns the captured lines that can only hold the
+// provider's reply to message: the transcript between the last echo of
+// message and the live composer. The composer box (located as
+// paneShowsDrainedComposer locates it) is dropped, so a staged draft is never
+// read as a banner, and so are the echo and its wrapped rows, so a nudge that
+// quotes a banner does not match itself. Without a visible echo, only the
+// authBannerTailLines rows above the composer are kept, so a banner from an
+// earlier turn far up the scrollback does not count.
+func authBannerRegion(lines []string, message string) []string {
+	cut := len(lines)
+	live := -1
+	for i, line := range lines {
+		for _, marker := range stagedDraftMarkers {
+			if matchesPromptPrefix(line, marker.promptPrefix) {
+				live = i
+			}
+		}
+	}
+	if live >= 0 {
+		cut = live
+		frameStart := live
+		for frameStart > 0 && !isDialogRule(lines[frameStart-1]) {
+			frameStart--
+		}
+		if frameStart > 0 {
+			if _, ok := readClaudeInput(lines[frameStart-1:]); ok {
+				cut = frameStart - 1
+			}
+		}
+	}
+	above := lines[:cut]
+
+	sent := strings.Join(strings.Fields(message), " ")
+	echo := -1
+	consumed := ""
+	if sent != "" {
+	search:
+		for i := len(above) - 1; i >= 0; i-- {
+			for _, marker := range stagedDraftMarkers {
+				rest, ok := promptLineRest(above[i], marker.promptPrefix)
+				if !ok {
+					continue
+				}
+				rest = strings.Join(strings.Fields(rest), " ")
+				if rest != "" && strings.HasPrefix(sent, rest) {
+					echo = i
+					consumed = rest
+					break search
+				}
+			}
+		}
+	}
+	if echo < 0 {
+		if len(above) > authBannerTailLines {
+			return above[len(above)-authBannerTailLines:]
+		}
+		return above
+	}
+	// Skip the rest of the echo: its wrapped rows and, for a multi-paragraph
+	// message, the blank rows between paragraphs. Rows are consumed in order
+	// against the collapsed message, so the skip ends exactly where the echo
+	// does and blank rows after the full echo stay in the region.
+	start := echo + 1
+	for start < len(above) && consumed != sent {
+		row := strings.Join(strings.Fields(above[start]), " ")
+		if row == "" {
+			if len(consumed) >= len(sent) {
+				break
+			}
+			start++
+			continue
+		}
+		candidate := consumed + " " + row
+		if !strings.HasPrefix(sent, candidate) {
+			break
+		}
+		consumed = candidate
+		start++
+	}
+	return above[start:]
 }
 
 // paneShowsDrainedComposer reports whether the last visible composer is bare.

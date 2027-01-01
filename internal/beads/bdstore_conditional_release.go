@@ -82,13 +82,13 @@ func (s *BdStore) releaseIfCurrentViaBdVerb(id, expectedAssignee string) (releas
 	// --assignee "" is how bd clears an assignment; the paired --status open
 	// completes the swap, and both --if-* flags carry the preconditions bd
 	// evaluates server-side.
-	out, runErr := s.runBDTransientWriteOutput(
-		"update", id,
+	out, runErr := s.runBDTransientWriteOutput(withBdIDs([]string{
+		"update",
 		"--if-assignee", expectedAssignee,
 		"--if-status", "in_progress",
 		"--status", "open",
 		"--assignee", "",
-	)
+	}, id)...)
 	if runErr == nil {
 		return true, true, nil
 	}
@@ -250,6 +250,9 @@ func (s *BdStore) TransferIfCurrent(id, fromAssignee, toAssignee string) (bool, 
 	if fromAssignee == "" || toAssignee == "" {
 		return false, fmt.Errorf("bd transfer-if-current %s: from and to assignees are required", id)
 	}
+	if err := refuseNonBdIDs("bd transfer-if-current", id); err != nil {
+		return false, err
+	}
 	if fromAssignee == toAssignee {
 		return true, nil
 	}
@@ -259,12 +262,12 @@ func (s *BdStore) TransferIfCurrent(id, fromAssignee, toAssignee string) (bool, 
 	if collision := s.releaseIDCollision(id); collision != nil {
 		return false, collision
 	}
-	out, runErr := s.runBDTransientWriteOutput(
-		"update", id,
+	out, runErr := s.runBDTransientWriteOutput(withBdIDs([]string{
+		"update",
 		"--if-assignee", fromAssignee,
 		"--if-status", "in_progress",
 		"--assignee", toAssignee,
-	)
+	}, id)...)
 	if runErr == nil {
 		return true, nil
 	}
@@ -306,6 +309,9 @@ var _ AssignmentGuardedUpdater = (*BdStore)(nil)
 // first attempt may have committed, and a replay could release a same-assignee
 // reclaim that landed in between.
 func (s *BdStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts UpdateOpts) (bool, error) {
+	if err := refuseNonBdIDs("bd update-if-assignment", id); err != nil {
+		return false, err
+	}
 	if err := validateConditionalUpdateOpts(opts, false); err != nil {
 		return false, fmt.Errorf("bd update-if-assignment %s: %w", id, err)
 	}
@@ -325,10 +331,14 @@ func (s *BdStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string
 	if err := bdSplitSafeUpdate(opts); err != nil {
 		return false, err
 	}
-	args := append(bdUpdateArgs(id, opts),
+	args, ok := bdUpdateArgs(id, opts,
 		"--if-status", expectedStatus,
 		"--if-assignee", strings.TrimSpace(expectedAssignee),
 	)
+	if !ok {
+		// validateConditionalUpdateOpts admits no empty opts; nothing to write.
+		return false, nil
+	}
 	out, runErr := s.runBDTransientReleaseOutput(args...)
 	if runErr == nil {
 		return true, nil

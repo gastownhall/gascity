@@ -404,7 +404,7 @@ func TestReleaseIfCurrentRefusesRelocatedClassIDWithoutTouchingBd(t *testing.T) 
 func releaseMutationCalls(calls [][]string) [][]string {
 	var mutations [][]string
 	for _, call := range calls {
-		if len(call) == 4 && call[1] == "show" {
+		if len(call) == 5 && call[1] == "show" {
 			continue
 		}
 		mutations = append(mutations, call)
@@ -431,8 +431,8 @@ func TestReleaseIfCurrentIsByteIdenticalWithoutRelocation(t *testing.T) {
 		t.Fatal("ReleaseIfCurrent released = false, want true")
 	}
 	want := [][]string{
-		{"bd", "show", "--json", "gcg-abc123"},
-		{"bd", "update", "gcg-abc123", "--if-assignee", "worker-1", "--if-status", "in_progress", "--status", "open", "--assignee", ""},
+		{"bd", "show", "--json", "--", "gcg-abc123"},
+		{"bd", "update", "--if-assignee", "worker-1", "--if-status", "in_progress", "--status", "open", "--assignee", "", "--", "gcg-abc123"},
 	}
 	if len(runner.calls) != len(want) {
 		t.Fatalf("calls = %v, want exactly %v", runner.calls, want)
@@ -458,7 +458,7 @@ func TestReleaseIfCurrentPassesWorkIDsThroughOnASplitCity(t *testing.T) {
 	if len(mutations) != 1 {
 		t.Fatalf("calls = %v, want one conditional-release write", runner.calls)
 	}
-	if mutations[0][2] != "bd-42" {
+	if mutations[0][len(mutations[0])-1] != "bd-42" {
 		t.Fatalf("write did not target the work bead: %v", mutations[0])
 	}
 }
@@ -474,7 +474,7 @@ func TestReleaseIfCurrentDoesNotMatchAPrefixContinuation(t *testing.T) {
 		t.Fatalf("ReleaseIfCurrent on gcgx-1: %v", err)
 	}
 	mutations := releaseMutationCalls(runner.calls)
-	if len(mutations) != 1 || mutations[0][2] != "gcgx-1" {
+	if len(mutations) != 1 || mutations[0][len(mutations[0])-1] != "gcgx-1" {
 		t.Fatalf("calls = %v, want the write to pass through targeting gcgx-1", runner.calls)
 	}
 }

@@ -194,7 +194,7 @@ func TestOrderDispatchSingleFlightGateSeesGraphResidentWisp(t *testing.T) {
 
 	hasOpen := false
 	for _, store := range []beads.Store{workStore, graphStore} {
-		open, err := m.hasOpenWorkStrict(store, "reaper")
+		open, err := m.hasOpenWorkStrict(store, "reaper", nil)
 		if err != nil {
 			t.Fatalf("open-work gate: %v", err)
 		}

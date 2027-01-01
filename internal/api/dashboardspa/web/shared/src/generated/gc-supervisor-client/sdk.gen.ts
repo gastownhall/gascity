@@ -357,7 +357,7 @@ export const getV0CityByCityNameEvents = <ThrowOnError extends boolean = false>(
 /**
  * Emit an event
  *
- * Appends a caller-authored event to the city's event log. op.changed and fact.recorded, which the controller derives from operation-journal rows, are refused 422.
+ * Appends a caller-authored event to the city's event log. op.changed and fact.recorded, which the controller derives from operation-journal rows, and session.created and session.closed, which it derives from session beads, are refused 422.
  */
 export const emitEvent = <ThrowOnError extends boolean = false>(options: Options<EmitEventData, ThrowOnError>) => (options.client ?? client).post<EmitEventResponses, EmitEventErrors, ThrowOnError>({
     url: '/v0/city/{cityName}/events',
@@ -1213,7 +1213,7 @@ export const postV0CityByCityNameSessionByIdUnpin = <ThrowOnError extends boolea
 /**
  * Post v0 city by city name session by ID wake
  *
- * Records an explicit wake and asks the controller to start the session; the API never starts the runtime itself. 409 wake-will-not-start means the wake is recorded but the controller will not act on it (no runnable template, a dependency-only or drained pool session, a suspended city, rig or agent, a demand-only singleton, an abandoned create, an open circuit breaker, a startup-health quarantine, or an idle latch); the detail names the remedy. 409 session-conflict refuses a session in a state the controller skips before anything is written; the detail names the raw state and `gc session close`, the command that releases the row. `gc session wake` applies the same rules.
+ * Records an explicit wake and asks the controller to start the session; the API never starts the runtime itself. 409 wake-will-not-start means the wake is recorded but the controller will not act on it (no runnable template, a dependency-only or drained pool session, a suspended city, rig or agent, a demand-only singleton, an abandoned create, an open circuit breaker, or a startup-health quarantine); the detail names the remedy. A session its idle sleep policy holds asleep is not refused: the controller starts it on the recorded wake. 409 session-conflict refuses a session in a state the controller skips before anything is written; the detail names the raw state and `gc session close`, the command that releases the row. `gc session wake` applies the same rules.
  */
 export const postV0CityByCityNameSessionByIdWake = <ThrowOnError extends boolean = false>(options: Options<PostV0CityByCityNameSessionByIdWakeData, ThrowOnError>) => (options.client ?? client).post<PostV0CityByCityNameSessionByIdWakeResponses, PostV0CityByCityNameSessionByIdWakeErrors, ThrowOnError>({ url: '/v0/city/{cityName}/session/{id}/wake', ...options });
 
@@ -1285,7 +1285,7 @@ export const getV0CityByCityNameWorkActiveStep = <ThrowOnError extends boolean =
 /**
  * Get v0 city by city name work ready
  *
- * Ready work as `gc ready` answers it, read by the controller from the stores it already holds open, over the rigs of the config it has loaded. Every store is read live at request time (never from a read cache), so work that became ready before the request is in the answer. It reads the city store, the serving (non-suspended) rigs and any relocated class binding, merges them first-store-wins in that order, applies the filters, orders and cuts to the limit. Any store that cannot be read fails the whole request with 503 `store-unavailable`; there is no partial answer. A rig added, removed or rebound in the city's config takes effect in the answer at the controller's next config reload. While a config reload or API config write is in progress, or after a failed reload until one succeeds, the request is refused with 503 `service-unavailable`. Either 503 means the caller should read the stores in-process instead.
+ * Ready work as `gc ready` answers it, read by the controller from the stores it already holds open, over the rigs of the config it has loaded. Every store is read live at request time (never from a read cache), so work that became ready before the request is in the answer. It reads the city store, the serving (non-suspended) rigs and any relocated class binding, merges them first-store-wins in that order, applies the filters, orders and cuts to the limit. Any store that cannot be read fails the whole request with 503 `store-unavailable`; there is no partial answer. The one exception is a store that refuses a metadata-filtered read as unsupported: it is read as empty for that answer and named in `notices`. A rig added, removed or rebound in the city's config takes effect in the answer at the controller's next config reload. While a config reload or API config write is in progress, or after a failed reload until one succeeds, the request is refused with 503 `service-unavailable`. Either 503 means the caller should read the stores in-process instead.
  */
 export const getV0CityByCityNameWorkReady = <ThrowOnError extends boolean = false>(options: Options<GetV0CityByCityNameWorkReadyData, ThrowOnError>) => (options.client ?? client).get<GetV0CityByCityNameWorkReadyResponses, GetV0CityByCityNameWorkReadyErrors, ThrowOnError>({ url: '/v0/city/{cityName}/work/ready', ...options });
 

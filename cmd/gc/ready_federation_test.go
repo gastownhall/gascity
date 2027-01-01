@@ -279,6 +279,13 @@ func TestReadyRigLegStoresOpenOnlyTheServingFrame(t *testing.T) {
 // controller's demand census reads (servingRigStores). A rig only one of them
 // reads is work counted-but-unclaimable or claimable-but-uncounted — the
 // D1-D9 divergence class, through suspension instead of residency.
+//
+// One exception, and only one: a rig whose directory provably holds no store
+// (rigScopeProvablyStoreless) is in the census frame and not in the ready
+// frame. It holds no row either side could count or claim, so the two still
+// agree on every row. This fixture's rigs all have stores (a file provider is
+// never store-less), so here the frames are equal. The store-less case is
+// pinned by TestReadyServingFrameLeavesOutOnlyAStorelessRig.
 func TestReadyServingFrameIsTheCensusFrame(t *testing.T) {
 	cityDir, _ := newReadySuspensionCity(t, readySuspensionRigs)
 	cfg, err := loadCityConfig(cityDir, io.Discard)
@@ -398,11 +405,11 @@ func TestReadyRefusesAnUnreadableSuspensionState(t *testing.T) {
 }
 
 // TestReadyComposesTheCityConfigOncePerInvocation pins the config half of
-// reuse within one command. On a bd-backed city each rig open resolves the
-// pinned bd (workspacePinnedBdBinary), which composed the whole city config
-// again — 22 composed loads per `gc ready` on maintainer-city. The opener here
-// makes the same load inside every rig open; the invocation memo must answer
-// all of them from the one load the command already made.
+// reuse within one command. A rig open may compose the whole city config
+// again, so N rig opens would cost N composed loads. The opener here makes
+// that load inside every rig open; the invocation memo must answer all of them
+// from the one load the command already made. (The bd pin itself no longer
+// composes: workspacePinnedBdBinary reads the root city.toml alone.)
 //
 // Not parallel: composedCityConfigLoads and the opener seam are process-wide.
 func TestReadyComposesTheCityConfigOncePerInvocation(t *testing.T) {

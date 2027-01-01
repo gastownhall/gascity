@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -402,6 +403,137 @@ func TestSupervisorBinaryRemovedRelaunchRemedy(t *testing.T) {
 	var statusErr bytes.Buffer
 	warnSupervisorBinaryMismatch("gc status", &statusErr)
 	assertDoctorFix("gc status", statusErr.String())
+}
+
+// TestSupervisorBinaryMismatchAcrossHomebrewUpgrade follows a Linuxbrew gc
+// across `brew upgrade gascity`, which points the formula's links at the new
+// keg and, by default, removes the old keg. The unit written from the old gc
+// records the formula's opt link, which then leads to the new gc, so gc start
+// leaves the version drift to its restart and the doctor names a restart,
+// while a gc from another installation is still refused. A unit that recorded
+// the old keg, as gc 1.6.1 and earlier did on Linux, is refused once, with a
+// fix that rewrites it with the opt link.
+func TestSupervisorBinaryMismatchAcrossHomebrewUpgrade(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlink behavior not exercised on windows here")
+	}
+	t.Setenv("PATH", "")
+	const unit = `systemd user unit "gascity-supervisor.service"`
+	// brewUpgrade installs gascity 1.6.1 and notes the path a unit written
+	// from it records, then upgrades to 1.6.2, keeping the 1.6.1 keg only
+	// when keepOldKeg (HOMEBREW_NO_INSTALL_CLEANUP).
+	type upgrade struct{ optLink, oldKeg, newKeg, recorded string }
+	brewUpgrade := func(t *testing.T, keepOldKeg bool) upgrade {
+		t.Helper()
+		prefix := t.TempDir()
+		u := upgrade{optLink: filepath.Join(prefix, "opt", "gascity", "bin", "gc")}
+		u.oldKeg = writeHomebrewGCKeg(t, prefix, "1.6.1")
+		linkHomebrewGCKeg(t, prefix, "1.6.1")
+		u.recorded = resolveStableSupervisorBinaryPath(t.TempDir(), "", u.oldKeg)
+		u.newKeg = writeHomebrewGCKeg(t, prefix, "1.6.2")
+		linkHomebrewGCKeg(t, prefix, "1.6.2")
+		if !keepOldKeg {
+			if err := os.RemoveAll(filepath.Join(prefix, "Cellar", "gascity", "1.6.1")); err != nil {
+				t.Fatalf("remove the 1.6.1 keg: %v", err)
+			}
+		}
+		return u
+	}
+	// homebrew-core builds carry a version and no commit.
+	fixture := func(u upgrade, serviceBinary, localExe string) supervisorBinaryFixture {
+		return supervisorBinaryFixture{
+			supervisorVersion: "1.6.1",
+			supervisorBuildID: "unknown",
+			procExe:           u.oldKeg,
+			serviceBinary:     serviceBinary,
+			service:           unit,
+			localExe:          localExe,
+			localVersion:      "1.6.2",
+			localBuildID:      "unknown",
+		}
+	}
+
+	t.Run("the recorded path leads to the upgraded gc", func(t *testing.T) {
+		u := brewUpgrade(t, false)
+		stubSupervisorExeProbes(t, "linux")
+		stubSupervisorBinary(t, fixture(u, u.recorded, u.newKeg))
+		readProcExeLinkHook = func(int) (string, error) { return u.oldKeg + " (deleted)", nil }
+
+		var stderr bytes.Buffer
+		if proceed, accepted := checkSupervisorBinaryBeforeRegister("gc start", &stderr, false); !proceed || accepted || stderr.Len() != 0 {
+			t.Fatalf("unit records %q: gc start proceed=%v accepted=%v, want a silent hand-off to the drift restart; stderr:\n%s", u.recorded, proceed, accepted, stderr.String())
+		}
+		if u.recorded != u.optLink {
+			t.Fatalf("unit records %q, want the formula's opt link %q", u.recorded, u.optLink)
+		}
+		m, mismatched := detectSupervisorBinaryMismatch()
+		if !mismatched || m.DifferentInstall || m.RelaunchMissing {
+			t.Fatalf("mismatched=%v DifferentInstall=%v RelaunchMissing=%v, want a version drift on the same installation", mismatched, m.DifferentInstall, m.RelaunchMissing)
+		}
+		info := gatherSupervisorBinary(4242)
+		self := shellQuotePath(resolveExecutablePath(u.newKeg))
+		if remedy := "'" + self + " supervisor stop --wait', then '" + self + " start'"; !strings.Contains(info.FixHint, remedy) || strings.Contains(info.FixHint, "--force") {
+			t.Fatalf("doctor FixHint = %q, want the restart remedy %q and no --force", info.FixHint, remedy)
+		}
+	})
+
+	t.Run("the recorded path still refuses another installation", func(t *testing.T) {
+		u := brewUpgrade(t, false)
+		stubSupervisorBinary(t, fixture(u, u.recorded, writeFakeGCBinary(t, "tarball")))
+
+		m, mismatched := detectSupervisorBinaryMismatch()
+		if !mismatched || !m.DifferentInstall {
+			t.Fatalf("mismatched=%v DifferentInstall=%v, want a different installation", mismatched, m.DifferentInstall)
+		}
+		var stderr bytes.Buffer
+		if proceed, _ := checkSupervisorBinaryBeforeRegister("gc start", &stderr, false); proceed {
+			t.Fatal("gc start proceeded with a supervisor from another installation")
+		}
+		if !strings.Contains(stderr.String(), "refusing to hand the city to a supervisor running a different gc installation") {
+			t.Fatalf("stderr missing the refusal:\n%s", stderr.String())
+		}
+	})
+
+	// gc 1.6.1 and earlier recorded the keg. No restart through that unit
+	// can reach 1.6.2, so the first gc start after the upgrade refuses, and
+	// the fix it names rewrites the unit with the opt link.
+	t.Run("a keg path from an earlier gc is refused once", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			keepOldKeg bool
+			remedy     string
+			guard      supervisorInstallBinaryGuardResult
+		}{
+			{"old keg removed", false, " supervisor stop --wait', then '", supervisorInstallBinaryMissing},
+			{"old keg kept", true, " supervisor install --force", supervisorInstallBinaryDifferent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				u := brewUpgrade(t, tc.keepOldKeg)
+				stubSupervisorBinary(t, fixture(u, u.oldKeg, u.newKeg))
+
+				m, mismatched := detectSupervisorBinaryMismatch()
+				if !mismatched || !m.DifferentInstall || m.RelaunchMissing == tc.keepOldKeg {
+					t.Fatalf("mismatched=%v DifferentInstall=%v RelaunchMissing=%v, want a refused keg path", mismatched, m.DifferentInstall, m.RelaunchMissing)
+				}
+				var stderr bytes.Buffer
+				if proceed, _ := checkSupervisorBinaryBeforeRegister("gc start", &stderr, false); proceed {
+					t.Fatal("gc start proceeded with a unit that launches the 1.6.1 keg")
+				}
+				if !strings.Contains(stderr.String(), tc.remedy) {
+					t.Fatalf("stderr missing the fix %q:\n%s", tc.remedy, stderr.String())
+				}
+				// The fix writes the unit from 1.6.2: without --force only
+				// when the old keg is gone.
+				rewritten := resolveStableSupervisorBinaryPath(t.TempDir(), "", u.newKeg)
+				if rewritten != u.optLink {
+					t.Fatalf("the rewritten unit records %q, want the opt link %q", rewritten, u.optLink)
+				}
+				if got := supervisorInstallBinaryGuard(u.oldKeg, rewritten); got != tc.guard {
+					t.Fatalf("install guard for the 1.6.1 unit = %v, want %v", got, tc.guard)
+				}
+			})
+		}
+	})
 }
 
 func TestWarnSupervisorBinaryMismatchIsQuietWhenMatched(t *testing.T) {

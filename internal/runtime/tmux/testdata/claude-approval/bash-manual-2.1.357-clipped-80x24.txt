@@ -1,0 +1,24 @@
+ │  and list it"; echo "step 7: compress the old build log number 7 and list
+ │  it"; echo "step 8: compress the old build log number 8 and list it"; echo
+ │  "step 9: compress the old build log number 9 and list it"; echo "step 10:
+ │  compress the old build log number 10 and list it"; echo "step 11: compress
+ │  the old build log number 11 and list it"; echo "step 12: compress the old
+ │  build log number 12 and list it"; echo "step 13: compress the old build log
+ │  number 13 and list it"; echo "step 14: compress the old build log number 14
+ │  and list it"; echo "step 15: compress the old build log number 15 and list
+ │  it"; echo "step 16: compress the old build log number 16 and list it"; echo
+ │  "step 17: compress the old build log number 17 and list it"; echo "step 18:
+ │  compress the old build log number 18 and list it"; echo "step 19: compress
+ │  the old build log number 19 and list it"; echo "step 20: compress the old
+ │  build log number 20 and list it"; echo "step 21: compress the old build log
+ │  number 21 and list it"; echo "step 22: compress the old build log number 22
+ │  and list it"; echo "step 23: compress the old build log number 23 and list
+ │  it"; touch /var/tmp/aprcap.MNfgg6/ran.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /var/tmp/aprcap.MNfgg6 from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+ ↑ 9 more lines
+ tab to amend · esc to cancel

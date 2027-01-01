@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ import (
 	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/logutil"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/sdnotify"
@@ -243,9 +246,9 @@ func acquireSupervisorLock() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening supervisor lock: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if _, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path}); err != nil {
 		f.Close() //nolint:errcheck
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, filelock.ErrBusy) {
 			return nil, errSupervisorLockHeld
 		}
 		return nil, fmt.Errorf("locking supervisor lock: %w", err)
@@ -271,19 +274,17 @@ func guardSupervisorSocketDir(dir string) {
 	}
 }
 
-// supervisorSocketPathLimit caps the canonical socket path length below the
-// platform sockaddr_un limit (108 bytes on Linux, 104 on macOS). Matches the
-// controllerSocketPathLimit pattern in controller.go.
-const supervisorSocketPathLimit = 100
-
+// supervisorSocketPathForDir resolves the supervisor control endpoint inside
+// dir, falling back to a deterministic short path when the canonical one would
+// exceed the platform's endpoint length limit.
 func supervisorSocketPathForDir(dir string) string {
 	guardSupervisorSocketDir(dir)
 	canonical := filepath.Join(dir, "supervisor.sock")
-	if len(canonical) <= supervisorSocketPathLimit {
+	if len(canonical) <= localsocket.PathLimit {
 		return canonical
 	}
 	sum := sha256.Sum256([]byte(dir))
-	return filepath.Join("/tmp", "gascity-supervisor", fmt.Sprintf("%x.sock", sum[:16]))
+	return filepath.Join(localsocket.FallbackDir("gascity-supervisor"), fmt.Sprintf("%x.sock", sum[:16]))
 }
 
 func supervisorSocketPathCandidates() []string {
@@ -304,9 +305,9 @@ func supervisorSocketPath() string {
 	return supervisorSocketPathCandidates()[0]
 }
 
-// startSupervisorSocket creates a Unix domain socket at the given path
-// and handles ping/stop commands. Unlike startControllerSocket (which
-// constructs its own path), this binds to the exact path provided.
+// startSupervisorSocket creates the supervisor control endpoint at the given
+// path and handles ping/stop/reload commands. Unlike startControllerSocket
+// (which constructs its own path), this binds to the exact path provided.
 type reconcileRequest struct {
 	done chan struct{}
 	// writeAuthKeys, set only by the reload-report socket verb, receives the
@@ -660,8 +661,10 @@ func (s *shutdownState) finish(err error) {
 }
 
 func startSupervisorSocket(sockPath string, requestShutdown func(supervisorShutdownMode, shutdownTrigger) bool, reconcileCh chan reconcileRequest, shut *shutdownState) (net.Listener, error) {
-	os.Remove(sockPath) //nolint:errcheck // remove stale socket from previous crash
-	lis, err := net.Listen("unix", sockPath)
+	// The supervisor runtime directory is state gc creates and owns, so the
+	// endpoint asks for owner-only protection: a 0600 socket on Unix, an
+	// owner-only DACL on the directory it is bound in on Windows.
+	lis, err := localsocket.Listen(sockPath, localsocket.Options{DirMode: 0o700, SocketMode: 0o600})
 	if err != nil {
 		return nil, fmt.Errorf("listening on supervisor socket: %w", err)
 	}
@@ -687,7 +690,8 @@ func startSupervisorSocket(sockPath string, requestShutdown func(supervisorShutd
 // Supported: "stop" (shutdown), "ping" (liveness check, returns PID),
 // "reload" (trigger immediate reconciliation of all cities), and
 // "reload-report" (the same reload, answered with a JSON report that includes
-// the write-auth key outcome; see supervisorReloadReportCommand).
+// the write-auth key outcome; see supervisorReloadReportCommand), plus any
+// platform-specific command handled by handlePlatformSupervisorConnCommand.
 //
 // For "stop", the handler first sends "ok\n" (backward compatible ACK),
 // then — if the client keeps the connection open — blocks until shutdown
@@ -704,32 +708,10 @@ func handleSupervisorConn(conn net.Conn, requestShutdown func(supervisorShutdown
 			if addr := conn.RemoteAddr(); addr != nil {
 				peer = addr.String()
 			}
-			_ = requestShutdown(supervisorShutdownDestructive, shutdownTrigger{
+			handleSupervisorShutdownConn(conn, requestShutdown, shut, supervisorShutdownDestructive, shutdownTrigger{
 				Source:     "socket_stop",
 				ClientAddr: peer,
 			})
-			if _, err := conn.Write([]byte("ok\n")); err != nil {
-				return
-			}
-			if shut == nil {
-				return
-			}
-			// Wait for shutdown to complete (or client to disconnect)
-			// so we can report the final result.
-			conn.SetWriteDeadline(time.Now().Add(5 * time.Minute)) //nolint:errcheck
-			select {
-			case <-shut.done:
-			case <-time.After(5 * time.Minute):
-				return
-			}
-			res := shut.err.Load()
-			if res == nil || res.err == nil {
-				conn.Write([]byte("done:ok\n")) //nolint:errcheck
-			} else {
-				// Collapse newlines in the error so the protocol stays line-oriented.
-				msg := strings.ReplaceAll(res.err.Error(), "\n", "; ")
-				fmt.Fprintf(conn, "done:err:%s\n", msg) //nolint:errcheck
-			}
 			// One command per connection — return explicitly instead of
 			// falling through to scanner.Scan() again. The read deadline
 			// would close us anyway, but this makes the contract explicit.
@@ -752,8 +734,38 @@ func handleSupervisorConn(conn net.Conn, requestShutdown func(supervisorShutdown
 			}
 		case supervisorReloadReportCommand:
 			handleSupervisorReloadReport(conn, reconcileCh)
+		default:
+			if handlePlatformSupervisorConnCommand(scanner.Text(), conn, requestShutdown, shut) {
+				return
+			}
 		}
 	}
+}
+
+func handleSupervisorShutdownConn(conn net.Conn, requestShutdown func(supervisorShutdownMode, shutdownTrigger) bool, shut *shutdownState, mode supervisorShutdownMode, trigger shutdownTrigger) {
+	_ = requestShutdown(mode, trigger)
+	if _, err := conn.Write([]byte("ok\n")); err != nil {
+		return
+	}
+	if shut == nil {
+		return
+	}
+	// Wait for shutdown to complete (or client to disconnect) so we can report
+	// the final result.
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Minute)) //nolint:errcheck
+	select {
+	case <-shut.done:
+	case <-time.After(5 * time.Minute):
+		return
+	}
+	res := shut.err.Load()
+	if res == nil || res.err == nil {
+		conn.Write([]byte("done:ok\n")) //nolint:errcheck
+		return
+	}
+	// Collapse newlines in the error so the protocol stays line-oriented.
+	msg := strings.ReplaceAll(res.err.Error(), "\n", "; ")
+	fmt.Fprintf(conn, "done:err:%s\n", msg) //nolint:errcheck
 }
 
 // supervisorAlive checks whether the supervisor is running by pinging
@@ -789,7 +801,7 @@ func supervisorAliveAtPathUntil(sockPath string, deadline time.Time) int {
 	if dialTimeout > remaining {
 		dialTimeout = remaining
 	}
-	conn, err := net.DialTimeout("unix", sockPath, dialTimeout)
+	conn, err := localsocket.Dial(sockPath, dialTimeout)
 	if err != nil {
 		return 0
 	}
@@ -873,17 +885,20 @@ func stopSupervisorViaSocketJSON(stdout, stderr io.Writer, wait bool, waitTimeou
 	if wait {
 		processAlive = supervisorProcessWatch(pid)
 	}
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	conn, err := localsocket.Dial(sockPath, 2*time.Second)
 	if err != nil {
 		fmt.Fprintln(stderr, "gc supervisor stop: supervisor is not running") //nolint:errcheck
 		return 1
 	}
-	defer conn.Close()                                     //nolint:errcheck
-	conn.Write([]byte("stop\n"))                           //nolint:errcheck
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck
-	reader := bufio.NewReader(conn)
-	ackLine, err := reader.ReadString('\n')
-	if err != nil || strings.TrimSpace(ackLine) != "ok" {
+	defer conn.Close() //nolint:errcheck
+	return stopSupervisorConnForProcessJSON(conn, sockPath, pid, processAlive, stdout, stderr, wait, waitTimeout, jsonOut)
+}
+
+// stopSupervisorConnForProcessJSON drives the stop protocol over conn; with
+// wait set it also waits for the process processAlive watches to exit.
+func stopSupervisorConnForProcessJSON(conn net.Conn, sockPath string, pid int, processAlive func() bool, stdout, stderr io.Writer, wait bool, waitTimeout time.Duration, jsonOut bool) int {
+	reader, err := requestSupervisorSocketCommand(conn, "stop")
+	if err != nil {
 		fmt.Fprintln(stderr, "gc supervisor stop: no acknowledgment from supervisor") //nolint:errcheck
 		return 1
 	}
@@ -992,6 +1007,33 @@ func finishSupervisorStopWait(stdout, stderr io.Writer, pid int, processAlive fu
 	return 0
 }
 
+var (
+	supervisorSocketAckTimeout        = 10 * time.Second
+	errSupervisorSocketNoAckBeforeEOF = errors.New("supervisor closed the socket without acknowledging")
+)
+
+func requestSupervisorSocketCommand(conn net.Conn, command string) (*bufio.Reader, error) {
+	if _, err := io.WriteString(conn, command+"\n"); err != nil {
+		return nil, err
+	}
+	conn.SetReadDeadline(time.Now().Add(supervisorSocketAckTimeout)) //nolint:errcheck
+	reader := bufio.NewReader(conn)
+	ackLine, err := reader.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) && ackLine == "" {
+			return nil, errSupervisorSocketNoAckBeforeEOF
+		}
+		if ackLine != "" {
+			return nil, fmt.Errorf("reading acknowledgment %q: %w", strings.TrimSpace(ackLine), err)
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(ackLine) != "ok" {
+		return nil, fmt.Errorf("unexpected acknowledgment %q", strings.TrimSpace(ackLine))
+	}
+	return reader, nil
+}
+
 // supervisorProcessWatch identifies the supervisor process pid while it is
 // alive and returns a probe that reports whether that same process is still
 // running. It returns nil — nothing to wait for — when pid is not a running
@@ -1002,9 +1044,10 @@ var supervisorProcessWatch = func(pid int) func() bool {
 	if pid <= 0 {
 		return nil
 	}
-	if !pidutil.AliveWithCmdline(pid, func(argv []string) bool {
+	matched, err := pidutil.AliveWithCmdline(pid, func(argv []string) bool {
 		return pidutil.ArgvContainsSequence(argv, "supervisor", "run")
-	}) {
+	})
+	if err != nil || !matched {
 		return nil
 	}
 	startTime, err := pidutil.StartTime(pid)
@@ -1143,6 +1186,15 @@ func supervisorStatusWithOptions(stdout, stderr io.Writer, asJSON bool) int {
 				payload["supervisor_unit"] = ownership.Unit
 			}
 		}
+		// api_url is the supervisor API base URL from supervisor.toml — the
+		// endpoint the CLI itself dials (supervisorAPIBaseURL) — reported
+		// whether or not the supervisor is running. It is absent, with a
+		// warning on stderr, when supervisor.toml cannot be read.
+		if apiURL, err := supervisorAPIBaseURL(); err != nil {
+			fmt.Fprintf(stderr, "gc supervisor status: warning: resolving API URL: %v\n", err) //nolint:errcheck
+		} else {
+			payload["api_url"] = apiURL
+		}
 		addSupervisorSupervisionJSON(payload, supervisionWarning)
 		if err := writeCLIJSONLine(stdout, payload); err != nil {
 			return 1
@@ -1238,7 +1290,7 @@ func reloadSupervisorJSON(stdout, stderr io.Writer, jsonOut bool) int {
 		fmt.Fprintln(stderr, "gc supervisor reload: supervisor is not running; start it with 'gc supervisor start'") //nolint:errcheck
 		return 1
 	}
-	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	conn, err := localsocket.Dial(sockPath, 2*time.Second)
 	if err != nil {
 		fmt.Fprintln(stderr, "gc supervisor reload: supervisor is not running; start it with 'gc supervisor start'") //nolint:errcheck
 		return 1
@@ -1260,6 +1312,7 @@ func reloadSupervisorJSON(stdout, stderr io.Writer, jsonOut bool) int {
 
 // managedCity tracks a running CityRuntime inside the supervisor.
 type managedCity struct {
+	managedCityPlatformState
 	cr         *CityRuntime
 	name       string // city name at launch — used for name-drift detection
 	started    bool
@@ -1334,17 +1387,24 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 	if mc == nil {
 		return nil
 	}
+	defer func() {
+		if mc.closer != nil {
+			mc.closer.Close() //nolint:errcheck
+		}
+	}()
 	mc.cancel()
 	timeout := managedCityStopTimeout(mc)
 	var stopErr error
 	if timeout > 0 {
 		select {
 		case <-mc.done:
+			quiesced, err := waitForCityStoreQuiesce(mc, stderr)
+			if err != nil {
+				stopBeadsProviderAfterQuiesceDrain(mc, cityPath, quiesced)
+				return err
+			}
 			if err := shutdownBeadsProvider(cityPath); err != nil {
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", mc.name, err) //nolint:errcheck
-			}
-			if mc.closer != nil {
-				mc.closer.Close() //nolint:errcheck
 			}
 			return nil
 		case <-time.After(timeout):
@@ -1386,11 +1446,13 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 			stopErr = fmt.Errorf("city %q did not exit within %s after forced shutdown", mc.name, forceTimeout)
 		}
 	}
+	quiesced, err := waitForCityStoreQuiesce(mc, stderr)
+	if err != nil {
+		stopBeadsProviderAfterQuiesceDrain(mc, cityPath, quiesced)
+		return errors.Join(stopErr, err)
+	}
 	if err := shutdownBeadsProvider(cityPath); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", mc.name, err) //nolint:errcheck
-	}
-	if mc.closer != nil {
-		mc.closer.Close() //nolint:errcheck
 	}
 	return stopErr
 }
@@ -1479,6 +1541,33 @@ func configureSupervisorRuntime() {
 	}
 }
 
+// attachSupervisorLogTee returns stdout and stderr teed to
+// ~/.gc/supervisor.log, and a func that closes the log.
+//
+// It always tees so `gc supervisor logs` works regardless of how the
+// supervisor was invoked. It skips the tee when stdout/stderr already point at
+// the same file (manual `gc supervisor start` path) to avoid double-logging,
+// and when GC_SUPERVISOR_LOG_TEE=0 opts out entirely so the service manager's
+// log (e.g. journald under systemd) is the single sink.
+func attachSupervisorLogTee(stdout, stderr io.Writer) (io.Writer, io.Writer, func()) {
+	if supervisorLogTeeDisabled() {
+		fmt.Fprintf(stderr, "gc supervisor: log tee disabled (%s=0); not writing %s\n", supervisorLogTeeEnv, supervisorLogPath()) //nolint:errcheck
+		return stdout, stderr, func() {}
+	}
+	logFile, err := openSupervisorLogForTee()
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor: tee disabled: %v\n", err) //nolint:errcheck
+		return stdout, stderr, func() {}
+	}
+	if shouldTeeSupervisorLog(stdout, logFile) {
+		stdout = io.MultiWriter(stdout, logFile)
+	}
+	if shouldTeeSupervisorLog(stderr, logFile) {
+		stderr = io.MultiWriter(stderr, logFile)
+	}
+	return stdout, stderr, func() { logFile.Close() } //nolint:errcheck // best-effort close at exit
+}
+
 // runSupervisor is the main supervisor loop. It acquires the lock,
 // starts a control socket, reads the registry, starts CityRuntimes,
 // and runs until canceled.
@@ -1522,24 +1611,13 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer lock.Close() //nolint:errcheck
-	// Always tee to ~/.gc/supervisor.log so `gc supervisor logs` works
-	// regardless of how the supervisor was invoked. We skip the tee when
-	// stdout/stderr already point at the same file (manual `gc supervisor
-	// start` path) to avoid double-logging, and when GC_SUPERVISOR_LOG_TEE=0
-	// opts out entirely so the service manager's log (e.g. journald under
-	// systemd) is the single sink.
-	if supervisorLogTeeDisabled() {
-		fmt.Fprintf(stderr, "gc supervisor: log tee disabled (%s=0); not writing %s\n", supervisorLogTeeEnv, supervisorLogPath()) //nolint:errcheck
-	} else if logFile, err := openSupervisorLogForTee(); err != nil {
-		fmt.Fprintf(stderr, "gc supervisor: tee disabled: %v\n", err) //nolint:errcheck
-	} else {
-		defer logFile.Close() //nolint:errcheck // keep after later run-loop cleanup defers
-		if shouldTeeSupervisorLog(stdout, logFile) {
-			stdout = io.MultiWriter(stdout, logFile)
-		}
-		if shouldTeeSupervisorLog(stderr, logFile) {
-			stderr = io.MultiWriter(stderr, logFile)
-		}
+	stdout, stderr, closeLogTee := attachSupervisorLogTee(stdout, stderr)
+	defer closeLogTee() // keep after later run-loop cleanup defers
+
+	// A service manager can launch this command without gc start, so it needs
+	// its own refusal, after the tee so the reason reaches supervisor.log.
+	if err := checkSymlinksOrSafeGit("supervisor", symlinkProbe, junctionGitCheck, stderr); err != nil {
+		return 1
 	}
 
 	// Holding the instance lock, consume the clean-shutdown handoff
@@ -1562,14 +1640,20 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		return requestSupervisorShutdown(stderr, registry.SupervisorEventRecorder(), shutdownCtl, cancel, mode, trigger)
 	}
 
-	// Reconcile channel — triggers immediate reconciliation from SIGHUP
-	// or the "reload" socket command.
+	// Reconcile channel — triggers immediate reconciliation from the reload
+	// signal, where the platform has one, or the "reload" endpoint command.
 	reconcileCh := make(chan reconcileRequest, 1)
 
-	// Signal handler: SIGINT/SIGTERM → shutdown, SIGHUP → immediate reconcile.
+	// Signal handler: SIGINT/SIGTERM → shutdown, SIGHUP → immediate reconcile
+	// where the platform delivers it. supervisorControlSignals owns that set;
+	// the loop below stays platform-neutral because a signal it never receives
+	// costs nothing.
 	sigCh := make(chan os.Signal, 2)
-	supervisorSignalNotify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	supervisorSignalNotify(sigCh, supervisorControlSignals()...)
 	defer signal.Stop(sigCh)
+	if hint := supervisorReloadSignalHint(); hint != "" {
+		fmt.Fprintln(stderr, hint) //nolint:errcheck
+	}
 	shutdownSignalsDone := make(chan struct{})
 	defer close(shutdownSignalsDone)
 	go supervisorSignalLoop(sigCh, shutdownSignalsDone, requestShutdown, func() {
@@ -1900,6 +1984,59 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
+	// bd is the city's bd binary (cityBDBinary) at the last failure. A
+	// changed bd (a `brew upgrade beads`, a downgrade, a replaced pinned
+	// binary, or bd appearing or disappearing) clears any backoff,
+	// structural included: the failure may have been bd's.
+	bd supervisorBDState
+}
+
+// supervisorBDRead is how the supervisor's look at a city's bd ended.
+type supervisorBDRead int
+
+const (
+	// supervisorBDUnrecorded is a record no bd was looked at for; it never
+	// counts as a change.
+	supervisorBDUnrecorded supervisorBDRead = iota
+	// supervisorBDFound is a bd found and identified.
+	supervisorBDFound
+	// supervisorBDMissing is no bd found (not on PATH, or the pin is gone).
+	supervisorBDMissing
+	// supervisorBDUnreadable is a bd found but not identified.
+	supervisorBDUnreadable
+)
+
+// supervisorBDState is the city's bd binary as the init backoff sees it:
+// bdBinaryID (bdVersionFingerprint) when it was identified, else only how
+// the look ended and the path found. Error text is never part of it, so a bd
+// that stays missing or unreadable is the same state on every look and
+// never resets the backoff.
+type supervisorBDState struct {
+	read supervisorBDRead
+	path string     // the bd found; empty when missing
+	id   bdBinaryID // set when read == supervisorBDFound
+}
+
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff, through currentBDBinaryFingerprint.
+func supervisorBDFingerprint(cityPath string) supervisorBDState {
+	path, id, err := currentBDBinaryFingerprint(cityBDBinary(cityPath))
+	switch {
+	case errors.Is(err, errBDNotFound):
+		return supervisorBDState{read: supervisorBDMissing}
+	case err != nil:
+		return supervisorBDState{read: supervisorBDUnreadable, path: path}
+	}
+	return supervisorBDState{read: supervisorBDFound, path: path, id: id}
+}
+
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded state is not a change.
+func initFailureBDChanged(cityPath string, recorded supervisorBDState) bool {
+	if recorded.read == supervisorBDUnrecorded {
+		return false
+	}
+	return supervisorBDFingerprint(cityPath) != recorded
 }
 
 const staleCityDirAbsentThreshold = 3
@@ -1911,14 +2048,133 @@ const staleCityDirAbsentThreshold = 3
 // trigger (#4484).
 const structuralInitFailureBackoff = time.Hour
 
+// migrationPendingRetryInterval is how often the supervisor re-checks a city
+// whose init bd refused for a database that waits for an operator: a pending
+// migration (initFailureMigrationPending) or a database ahead of the city's
+// bd (initFailureStoreAhead). It is short because the fix is an operator
+// action outside the city that gc cannot observe, so the city starts about a
+// minute after the last database is migrated instead of an hour later
+// (#9890, #9897, #10461).
+const migrationPendingRetryInterval = 60 * time.Second
+
+// initFailureClass is how the supervisor retries a failed city init.
+type initFailureClass int
+
+const (
+	// initFailureTransient retries with capped exponential backoff.
+	initFailureTransient initFailureClass = iota
+	// initFailureStructural waits structuralInitFailureBackoff.
+	initFailureStructural
+	// initFailureMigrationPending is bd refusing a database until an operator
+	// migrates it (isMigrationPendingRefusal). gc never migrates, and cannot
+	// see the operator do it, so it re-checks every
+	// migrationPendingRetryInterval.
+	initFailureMigrationPending
+	// initFailureStoreAhead is a database already migrated past the schema
+	// the city's bd knows, to one the beads series gc links knows
+	// (isStoreAheadRefusal). Installing or pinning a bd of that series fixes
+	// it, which a changed bd binary notices at once; until then it re-checks
+	// every migrationPendingRetryInterval, never the structural hour.
+	initFailureStoreAhead
+)
+
+// classifyInitFailureMessage classifies an init failure message. Mirrors
+// runtime.IsSessionGone's message-substring classification style for
+// external-subprocess errors with no typed sentinel available: the
+// supervisor classifies the message it records, and re-classifies it later.
+func classifyInitFailureMessage(msg string) initFailureClass {
+	switch {
+	case isBDOutOfRangeMessage(msg):
+		// An out-of-range bd (supervisorCheckBDRange): only installing or
+		// pinning another bd (or GC_BD_VERSION_GUARD=warn) fixes it, and a
+		// changed bd binary clears the backoff at once.
+		return initFailureStructural
+	case isMigrationPendingRefusal(msg):
+		return initFailureMigrationPending
+	case isStoreAheadRefusal(msg):
+		return initFailureStoreAhead
+	case strings.Contains(msg, "schema version mismatch"):
+		// Any other bd schema-version gate: a database past the schema of
+		// the beads library linked into gc, an older skew (#4484), or one
+		// whose server owns its schema.
+		return initFailureStructural
+	}
+	return initFailureTransient
+}
+
+// isMigrationPendingRefusal reports whether msg carries bd's refusal of a
+// database that waits for an operator's migration, one bd applies only with
+// explicit consent. bd 1.4 and bd 1.5 word it the same way
+// (bdSchemaRefusalMarkers): the read refusal "schema version mismatch:
+// database is at v66, binary expects v75; bd does not migrate a database
+// without explicit consent — …", the consent gate's "… bd no longer migrates
+// a database without explicit consent" and "bd no longer upgrades a database
+// automatically", and the remote-migrate gate's refusal to auto-apply a
+// migration to a shared server or a remote-backed database, whose body quotes
+// "schema version mismatch" too. The operator answers each with
+// `bd migrate schema` (with --force where bd names it). A database whose
+// server owns its schema is not pending here: only that server's operator
+// migrates it. Neither is a remote-migrate gate stop (adopt, pull first,
+// forked schema), which no migration answers.
+func isMigrationPendingRefusal(msg string) bool {
+	switch kind, _ := classifyBdSchemaOutput(msg); kind {
+	case bdRefusalMigrate, bdRefusalShared, bdRefusalRemote:
+		return true
+	}
+	return false
+}
+
+// bdSchemaAheadRE matches bd's refusal of a database ahead of it, worded the
+// same by bd 1.4 and bd 1.5 (beads internal/storage/schema SchemaSkewError):
+// "schema version mismatch: database is at v75, binary knows up to v74 (1
+// migration ahead)".
+var bdSchemaAheadRE = regexp.MustCompile(`schema version mismatch: database is at v(\d+), binary knows up to v(\d+)`)
+
+// isStoreAheadRefusal reports whether msg is bd refusing a database that a bd
+// of the beads series gc links has already migrated past the schema the
+// city's own bd knows: a bd 1.4 over a database bd 1.5 migrated to v75, as gc
+// 1.5.x re-checked a bd 1.3 over a database bd 1.4 migrated (#9897).
+// Installing or pinning a bd of that series fixes it. A database past the
+// linked library's schema, and an older skew below the linked series
+// (#4484's v53 against a bd that knows up to v49), are not this case.
+func isStoreAheadRefusal(msg string) bool {
+	_, ok := storeAheadSchema(msg)
+	return ok
+}
+
+// storeAheadSchema is the schema of the database in a store-ahead refusal
+// (isStoreAheadRefusal), the one a bd must know to open it.
+func storeAheadSchema(msg string) (int, bool) {
+	m := bdSchemaAheadRE.FindStringSubmatch(msg)
+	if m == nil {
+		return 0, false
+	}
+	database, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	knows, err := strconv.Atoi(m[2])
+	if err != nil {
+		return 0, false
+	}
+	linked, _ := beads.PinnedSchemaCursors()
+	if knows >= database || database < beads.SchemaCursorSeriesFloor || database > linked {
+		return 0, false
+	}
+	return database, true
+}
+
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
-// resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade.
-// Mirrors runtime.IsSessionGone's message-substring classification style
-// for external-subprocess errors with no typed sentinel available.
+// resolve: a bd schema-version gate that needs an out-of-band fix (a
+// database past the linked library's schema, #4484's older skew, a schema a
+// gateway server owns), or an out-of-range bd (supervisorCheckBDRange),
+// which only installing or pinning another bd (or GC_BD_VERSION_GUARD=warn)
+// fixes. A pending migration the operator runs (isMigrationPendingRefusal)
+// and a database ahead of the city's bd that a bd of the linked series
+// opens (isStoreAheadRefusal) are not structural.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch")
+	return classifyInitFailureMessage(msg) == initFailureStructural
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -1926,10 +2182,14 @@ func isStructuralInitFailureMessage(msg string) bool {
 // backoff (10s doubling to a 5-minute ceiling, unchanged from before
 // #4484); structural failures (see isStructuralInitFailureMessage) back
 // off to structuralInitFailureBackoff immediately, since the standard
-// escalation cannot help a failure retrying will never resolve.
+// escalation cannot help a failure retrying will never resolve. A database
+// that waits for an operator re-checks every migrationPendingRetryInterval.
 func initFailureBackoffDelay(count int, msg string) time.Duration {
-	if isStructuralInitFailureMessage(msg) {
+	switch classifyInitFailureMessage(msg) {
+	case initFailureStructural:
 		return structuralInitFailureBackoff
+	case initFailureMigrationPending, initFailureStoreAhead:
+		return migrationPendingRetryInterval
 	}
 	exp := count - 1
 	if exp > 5 {
@@ -2204,6 +2464,10 @@ func startOneCity(
 	tomlPath := filepath.Join(path, "city.toml")
 	var skipInit bool
 	var ifr *initFailRecord
+	// retriedFailure is the failure whose backoff a config or bd change cut
+	// short. The retry's own failure is logged as a new class only when its
+	// class differs from that one's.
+	retriedFailure := ""
 	cr.ReadCallback(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2219,10 +2483,22 @@ func startOneCity(
 	})
 	if skipInit {
 		// Check if config was modified since last failure.
-		if info, err := os.Stat(tomlPath); err != nil || !info.ModTime().After(ifr.configMod) {
+		configChanged := false
+		if info, err := os.Stat(tomlPath); err == nil && info.ModTime().After(ifr.configMod) {
+			configChanged = true
+		}
+		// A changed bd binary may have been the failure, or its fix (a bd
+		// upgrade past a schema gate, a repaired pin), so the city retries
+		// now, whatever the failure's class.
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bd)
+		if !configChanged && !bdChanged {
 			return
 		}
-		// Config changed — reset backoff and retry.
+		if bdChanged {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
+		}
+		retriedFailure = ifr.lastError
+		// Config or bd changed — reset backoff and retry.
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2256,6 +2532,16 @@ func startOneCity(
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
+		bd := supervisorBDFingerprint(path)
+		class := classifyInitFailureMessage(msg)
+		cityBD, aheadSchema := "", 0
+		if class == initFailureStoreAhead {
+			cityBD = bd.path
+			if cityBD == "" {
+				cityBD = cityBDBinary(path)
+			}
+			aheadSchema, _ = storeAheadSchema(msg)
+		}
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2265,8 +2551,22 @@ func startOneCity(
 			delete(initStatus, path)
 			ifrec := initFailures[path]
 			if ifrec == nil {
-				ifrec = &initFailRecord{}
+				ifrec = &initFailRecord{lastError: retriedFailure}
 				initFailures[path] = ifrec
+			}
+			// The previous failure's class: a database that waits for an
+			// operator gets its remedy logged once per transition into its
+			// class, then only when the next check is.
+			prevClass := initFailureTransient
+			if ifrec.lastError != "" {
+				prevClass = classifyInitFailureMessage(ifrec.lastError)
+			}
+			// The count escalates the transient backoff, so a run of another
+			// class does not carry into it: a transient failure right after a
+			// migration's minute re-checks starts again at 10s, not at the
+			// 5-minute ceiling those re-checks counted up to.
+			if class != prevClass {
+				ifrec.count = 0
 			}
 			ifrec.count++
 			ifrec.dirAbsent = 0
@@ -2274,9 +2574,21 @@ func startOneCity(
 			ifrec.backoff = time.Now().Add(delay)
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
-			if isStructuralInitFailureMessage(msg) {
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
-			} else {
+			ifrec.bd = bd
+			switch {
+			case class == initFailureMigrationPending && prevClass != initFailureMigrationPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a database until an operator migrates it, and gc never migrates. Run `gc start %s` for the steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, shellQuotePath(path), delay) //nolint:errcheck
+			case class == initFailureMigrationPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated a database to schema v%d, past the schema the city's bd (%s) knows; install or pin a bd that knows schema v%d. Re-checking every %s, and at once when the bd binary changes.\n", cityName, aheadSchema, cityBD, aheadSchema, delay) //nolint:errcheck
+			case class == initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
+			case isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the city's bd is outside the supported range; install or pin a supported bd, or set %s in the supervisor's environment, next check in %s\n", cityName, bdVersionGuardOverrideText(), delay) //nolint:errcheck
+			case class == initFailureStructural:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix; a changed bd binary retries at once), next check in %s\n", cityName, delay) //nolint:errcheck
+			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
@@ -2416,6 +2728,11 @@ func startOneCity(
 			cityName, cfg.API.Port)
 	}
 
+	// The city's K8s pod informer lives as long as the city: until its context
+	// ends, or until this function gives up before the city goroutine owns it.
+	adoptInformer, releaseInformer := leaseK8sPodInformer(true)
+	defer releaseInformer()
+
 	var sp runtime.Provider
 	spErr := runPostPrepareStep("creating_session_provider", func() error {
 		providerName := effectiveProviderName(cfg.Session.Provider)
@@ -2467,6 +2784,7 @@ func startOneCity(
 	configRev := config.Revision(fsys.OSFS{}, prov, cfg, path)
 	forceShutdown := &atomic.Bool{}
 	cityCtx, cityCancel := context.WithCancel(context.Background())
+	adoptInformer(cityCtx)
 	done := make(chan struct{})
 	mc := &managedCity{name: cityName, cancel: cityCancel, done: done, closer: fr}
 
@@ -2743,8 +3061,13 @@ func startOneCity(
 					defer func() { recover() }() //nolint:errcheck
 					cityRuntime.shutdown()
 				}()
-				if err := shutdownBeadsProvider(p); err != nil {
-					fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", n, err) //nolint:errcheck
+				quiesceErr := quiesceCityStoreWork(mc, stderr)
+				if quiesceErr == nil {
+					if err := shutdownBeadsProvider(p); err != nil {
+						fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", n, err) //nolint:errcheck
+					}
+				} else {
+					fmt.Fprintf(stderr, "gc supervisor: city '%s': bead store: %v\n", n, quiesceErr) //nolint:errcheck
 				}
 				// Close the file recorder. A normal exit leaves it to the
 				// stop that removed the city (mc.closer), unless none did.
@@ -2928,6 +3251,7 @@ func publishManagedCity(cr *cityRegistry, path string, mc *managedCity) bool {
 		// runs after that reconciliation completes.
 		mc.status = "starting_agents"
 		cities[path] = mc
+		mc.markPublished(path)
 		delete(initStatus, path)
 		delete(initFailures, path) // clear backoff on successful init
 	})
@@ -2978,6 +3302,11 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		return fmt.Errorf("validate services: %w", err)
 	}
 
+	// The bd version range, before anything runs bd (PHASE3 P3-08).
+	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+		return err
+	}
+
 	// Refresh builtin packs after config validation so commands and managed
 	// provider assets are present before the bead lifecycle starts.
 	// gc-beads-bd now ships inside the bd pack's assets/scripts/ and is
@@ -3004,6 +3333,17 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': beads health: %v\n", cityName, err) //nolint:errcheck
 		// Non-fatal.
+	}
+	// One live city per bead store: refuse the city while another live city
+	// uses one of its stores as the same rig, or either city uses it as its
+	// city store, before the start's own writes to them (the blocked-flag
+	// repair, the controller). The refusal is an ordinary init failure,
+	// retried on the short backoff, so the city starts once the other city
+	// stops or its record expires.
+	if err := runStep("checking_shared_bead_stores", func() error {
+		return checkSharedBeadStores(cityPath, cityName, cfg, stderr, fmt.Sprintf("gc supervisor: city '%s'", cityName))
+	}); err != nil {
+		return err
 	}
 	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
 	// it warns and retries on the next start instead of failing this one.
@@ -3103,12 +3443,17 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	return nil
 }
 
-// effectiveProviderName returns the provider name respecting GC_SESSION env override.
+// effectiveProviderName returns the runtime provider selection after applying
+// the GC_SESSION override and the platform default.
 func effectiveProviderName(configured string) string {
+	result := configured
 	if v := os.Getenv("GC_SESSION"); v != "" {
-		return v
+		result = v
 	}
-	return configured
+	if result == "" {
+		return sessionProviderRuntimeDefault
+	}
+	return result
 }
 
 // supervisorBuildAgentsFn returns a buildFn suitable for CityRuntimeParams.

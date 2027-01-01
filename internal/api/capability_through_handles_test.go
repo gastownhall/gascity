@@ -17,11 +17,12 @@ import (
 // capabilityStore has every optional capability the API reaches for on a
 // store it is handed, counting each call: the count that bounds /v0/beads and
 // /status, the context-aware ready read /status prefers, the row witness
-// store health trusts, the parent-projection wait a reparent awaits, and the
-// cache-only list /agents and the order history read first.
+// store health trusts, the parent-projection wait a reparent awaits, the
+// cache-only list the order history reads first, and the refreshing cache
+// list the list active-work lookup reads first.
 type capabilityStore struct {
 	*beads.MemStore
-	counts, readyCtx, waits, cachedLists atomic.Int64
+	counts, readyCtx, waits, cachedLists, refreshingLists atomic.Int64
 }
 
 func (s *capabilityStore) Count(context.Context, beads.ListQuery, ...string) (int, error) {
@@ -47,6 +48,12 @@ func (s *capabilityStore) CachedList(q beads.ListQuery) ([]beads.Bead, bool) {
 	return rows, err == nil
 }
 
+func (s *capabilityStore) CachedListRefreshing(_ context.Context, q beads.ListQuery) ([]beads.Bead, bool) {
+	s.refreshingLists.Add(1)
+	rows, err := s.List(q)
+	return rows, err == nil
+}
+
 // asHandedState hands out its rig stores as the test put them in, with no
 // split-strict work view over them: a handle reaches a handler as the mint
 // will hand it one, with any gate view inside the handle rather than over it.
@@ -59,7 +66,7 @@ func (s asHandedState) BeadStores() map[string]beads.Store { return s.stores }
 // Stores mints the handles over the stores as the test put them in, with no
 // projection, as BeadStore and BeadStores hand them out.
 func (s asHandedState) Stores() storeref.Stores {
-	return mintFakeStores(s.cityBeadStore, s.stores, s.relocatedClasses(), nil)
+	return mintFakeStores(s.cityBeadStore, s.stores, s.relocatedClasses(), storeref.StoresOptions{}, s.cfg, s.ClassBindingHasLegacyResidents, s.rigBits)
 }
 
 // apiHandleWraps are the shapes T6 hands the API's store helpers: the raw
@@ -88,37 +95,36 @@ func TestAPICapabilitiesReachTheStoreThroughAHandle(t *testing.T) {
 			store := &capabilityStore{MemStore: beads.NewMemStore()}
 
 			// handler_status.go statusStoredWorkCounts: Counter.
-			if _, err := statusStoredWorkCounts(ctx, state, wrap(store)); err != nil || store.counts.Load() == 0 {
+			if _, err := statusStoredWorkCounts(ctx, state, testWorkLeg(t, wrap(store))); err != nil || store.counts.Load() == 0 {
 				t.Errorf("statusStoredWorkCounts made %d counts (%v), want the Counter path", store.counts.Load(), err)
 			}
 			// store_health.go countBeadStoreRows: Counter.
 			store.counts.Store(0)
-			if n, err := countBeadStoreRows(ctx, state, wrap(store)); err != nil || n != 7 || store.counts.Load() != 1 {
+			if n, err := countBeadStoreRows(ctx, state, testWorkLeg(t, wrap(store))); err != nil || n != 7 || store.counts.Load() != 1 {
 				t.Errorf("countBeadStoreRows = %d after %d counts (%v), want the Counter's 7", n, store.counts.Load(), err)
 			}
 			// huma_handlers_beads.go beadListLegCount: Counter.
-			if n, ok := beadListLegCount(ctx, wrap(store), "", &BeadListInput{}); !ok || n != 7 {
+			if n, ok := beadListLegCount(ctx, testWorkLeg(t, wrap(store)), "", &BeadListInput{}); !ok || n != 7 {
 				t.Errorf("beadListLegCount = %d, %v; want the Counter's 7", n, ok)
 			}
 			// handler_status.go statusReadyStoreWithTimeout: ContextReadyReader.
-			if _, err := statusReadyStoreWithTimeout(ctx, state, wrap(store)); err != nil || store.readyCtx.Load() != 1 {
+			if _, err := statusReadyStoreWithTimeout(ctx, state, testWorkLeg(t, wrap(store))); err != nil || store.readyCtx.Load() != 1 {
 				t.Errorf("statusReadyStoreWithTimeout made %d context-aware ready reads (%v), want 1", store.readyCtx.Load(), err)
 			}
 			// store_health.go measuredStoreRows: RowWitness.
-			if _, err := measuredStoreRows(wrap(store), 0, countBranchCounter); !errors.Is(err, errRowCountContradicted) {
+			if _, err := measuredStoreRows(testWorkLeg(t, wrap(store)).Strict, 0, countBranchCounter); !errors.Is(err, errRowCountContradicted) {
 				t.Errorf("measuredStoreRows over a witness that saw rows = %v, want errRowCountContradicted", err)
 			}
 			// huma_handlers_orders.go orderHistoryBeadsAcrossStoreInfosCachedFirst: CachedLister.
-			if _, err := orderHistoryBeadsAcrossStoreInfosCachedFirst([]workflowStoreInfo{{ref: "city", store: wrap(store)}}, "o", 10, time.Time{}); err != nil || store.cachedLists.Load() != 1 {
+			if _, err := orderHistoryBeadsAcrossStoreInfosCachedFirst([]workflowStoreInfo{{ref: "city", leg: testWorkLeg(t, wrap(store))}}, "o", 10, time.Time{}); err != nil || store.cachedLists.Load() != 1 {
 				t.Errorf("order history made %d cache-only lists (%v), want 1", store.cachedLists.Load(), err)
 			}
-			// handler_agents.go findActiveBeadForAssigneesWithFreshness: CachedLister.
+			// active_work_lookup.go activeWorkLookup.list: RefreshingCachedLister.
 			state.stores = map[string]beads.Store{"myrig": wrap(store)}
 			routed := asHandedState{state}
-			store.cachedLists.Store(0)
-			New(routed).findActiveBeadForAssigneesWithFreshness("myrig", false, "worker")
-			if store.cachedLists.Load() != 1 {
-				t.Errorf("the active-bead lookup made %d cache-only lists, want 1", store.cachedLists.Load())
+			New(routed).findActiveBeadForAssignees(newTestActiveWorkLookup(t), "myrig", "worker")
+			if store.refreshingLists.Load() != 1 {
+				t.Errorf("the active-bead lookup made %d refreshing cache lists, want 1", store.refreshingLists.Load())
 			}
 			// huma_handlers_beads.go humaHandleBeadUpdate: ParentProjectionWaiter.
 			parent, err := store.Create(beads.Bead{Title: "parent"})

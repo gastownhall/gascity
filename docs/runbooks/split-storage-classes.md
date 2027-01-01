@@ -6,17 +6,25 @@ description: Config swap, one operator command, and the boot refusal that stands
 Every city stores six kinds of state. One is the **work ledger** — the tasks,
 epics, bugs, and convoys people and agents actually reason about. The other
 five are **infrastructure**: the execution graph, session lifecycle, messaging,
-orders, and the nudge queue. By default all six live in the work ledger.
+orders, and the nudge queue. A city with no `[storage]` section keeps all six
+in the work ledger.
 
 They do not have to. `[storage]` in `city.toml` assigns each class to a named
 binding, and this build serves one split: work stays on the work ledger, and
-the five infrastructure classes move to a single SQLite bead engine. On a
+the five infrastructure classes move to a single SQLite bead engine. A city
+created by `gc init` is born split: it carries that section from the start,
+creates the binding on its first boot, and has nothing to migrate. On a
 production-scale city that measured **130–250× lower latency for
 infrastructure-class reads** than serving them from the work ledger, because
 those reads stop competing with the work ledger's own traffic.
 
-This runbook is the whole cutover. It is short because the design is: swap the
-config, run one command, start the city.
+This runbook is the whole cutover for a city that predates the split, or
+that `gc init` created single-store (`--storage=single`, a remote session
+runtime, or a bd a split city does not run). It is short because the design
+is: swap the config, run one command, start the city.
+
+For what split storage is and what it changes, read
+[Understanding Sessions and Split Storage](/guides/understanding-sessions) first.
 
 ## Before you start
 
@@ -38,6 +46,83 @@ config, run one command, start the city.
 - **Cities on an out-of-tree provider do not take this path.** A city born on
   a provider a downstream fork compiled in creates its binding at first boot
   and moves nothing. This command's one source is the work store.
+
+## The short path: `gc storage split`
+
+`gc storage split` runs Steps 1 to 4b below as one command, on a stopped
+city that authors no `[storage]` yet:
+
+```
+gc stop
+gc storage split --dry-run            # the rehearsal: gc storage preflight --split
+gc storage split --fleet-stopped
+gc start
+```
+
+Before you stop the city, find every `gc` an agent can run: the first one on
+the PATH agent sessions get (`[workspace.env]`'s `PATH` when the city sets
+one, otherwise your `PATH` with `~/.local/bin` and `~/bin` ahead of it and
+`~/go/bin` after it), and any other a provider's or an agent's own `PATH`,
+or a remote host, gives its sessions. Each must be 1.6.0 or later, the
+version floor the split writes; replace or remove an older one. An older gc
+does not read the split, so it writes infrastructure beads into the work
+store, where they are stranded. The rehearsal checks only the first `gc` on
+the session PATH.
+
+Two kinds of build have no release version to compare, and are reported
+rather than refused: a `dev` build, and a `go install …@<ref>` build, whose
+Go pseudo-version (`v1.5.2-0.<date>-<commit>`) names a commit, not the
+release its prefix suggests, though `gc version` prints only that prefix. A
+`gc` the rehearsal cannot read the build of (a wrapper script around the
+real binary) is reported too. Make sure each such gc is built from a commit
+that has the split.
+
+In order, under one controller lock and one maintenance window, it:
+
+1. rehearses the split (`gc storage preflight --split`) and refuses, writing
+   nothing, on any blocking check, a `gc` on the session PATH older than the
+   version floor among them. A copy that will exceed `--time-budget` is
+   a note, not a refusal: the run pauses (exit 75) and the same command
+   continues it;
+2. snapshots the work store and every rig into `.gc/snapshots/` and pins the
+   snapshot;
+3. runs legacy's demand-migration repairs once, when the split city will run
+   the v2 reconciler, so the rows it copies are the repaired ones;
+4. appends the `[storage]` block from Step 1 to `city.toml`, keeping every other
+   byte, and writes `.gc/min-gc-version` (1.6.0, or a higher floor already
+   there): a gc that reads that file refuses a split city when it is older;
+5. migrates the city (Step 4), then imports every rig (Step 4b);
+6. checks the result as `gc storage status` and `gc doctor --check
+   storage-split` do, then names `gc start`, the rollback and the snapshot.
+
+It records each step in `.gc/storage-split.journal.json`, with `city.toml`'s
+bytes from before the split. Run the same command again, with the same
+`--force` attestations, to continue a split that stopped: on its time
+budget, on a rig whose import refused (the city is split and serves
+meanwhile, and `gc doctor` warns until the split finishes), or because the
+run was killed. A split that stopped before it wrote `city.toml` starts over,
+because the city may have run since.
+
+It takes the same attestations as the commands it runs:
+`--force=remote-runtime` for a city whose sessions run on remote hosts (they
+refuse mail, nudges and session lookups until worker-site transport exists),
+and `--force=shared-store:<identity>` for a work or rig store another
+registered city uses, with that city stopped by `gc supervisor stop --wait`.
+A bare `--force` refuses.
+
+**Rolling back.** Before the city's copy converges, `gc storage split
+--abandon --fleet-stopped` puts `city.toml` back, puts the version floor back
+as it was before the split (or removes it if there was none), deletes the rows
+it copied into the binding, and unpins the snapshot. A split stopped before it
+wrote `city.toml` only has its journal closed and its snapshot unpinned. After that, run
+`gc storage migrate --to-work --fleet-stopped` ("Reversing the split" below).
+It copies the binding's rows back and, when `city.toml` is still the file the
+split wrote, restores the file's bytes from before the split. A reverse of a
+split that stopped (on a rig, say) leaves the split's journal open, and
+`gc doctor` warns about it: `gc storage split --abandon --fleet-stopped` then
+closes the journal and unpins the split's snapshot, and changes nothing else.
+
+The rest of this runbook is the same cutover, one command at a time.
 
 ## Step 1: author the split
 
@@ -73,15 +158,44 @@ why the next thing that happens is a refusal, not a boot.
 
 ## Step 2: watch the boot refuse
 
-Start the city. It will not start:
+Start the city. It will not start. The refusal counts what tripped it, by
+class and type, and names up to five of the ids (never a title or a body):
 
 ```
-gc start: [storage.classes] assign graph/sessions/messaging/orders/nudges to
-binding "infra", but this city has not migrated onto it: that state still
-lives in the work store and no convergence marker exists at
-<path>/.gc/store/infra.migrated. Boot never migrates. Run:
-gc storage migrate --from-work
+gc start: the work store holds 412 infrastructure bead(s) (workflow/formula
+steps 300 [molecule 40, task 260]; mail 52 [message 52]; sessions 48 [gate 6,
+session 42]; order runs 12 [task 12]; ids gc-101, gc-102, gc-103, gc-104,
+gc-105 and 407 more), and no convergence marker exists at
+<path>/.gc/store/infra.migrated. [storage.classes] assign
+graph/sessions/messaging/orders/nudges to binding "infra", and a city with no
+marker starts only over a work store that holds no infrastructure bead; over
+work beads alone it would have started. This boot also could not read that
+binding: the binding root <path>/.gc/store does not exist, which reads the
+same whether this city never cut over or its binding is not mounted right
+now. A binding root nothing has created yet is the normal state before a
+first start, but an absence read from a directory this boot could not look
+inside is not evidence: if <path>/.gc/store is a volume that is not mounted,
+mount it and start again, because copying the retained work store onto a
+bare mountpoint leaves two divergent infrastructure stores. A city that has
+never run has no infrastructure state of its own, so for a new city these
+rows come from ANOTHER city, or an older single-store city, that used this
+store. If this city IS that older city adding [storage] (or its successor,
+and that city will never run again), run `gc storage migrate --from-work`.
+It copies these rows into binding "infra" and then DELETES them from the work
+store, so run it only if no other city, on this machine or any other, uses
+this store: this command cannot see a city on another machine. Otherwise
+start this city on a store without them (an empty or work-only project); one
+store per city. Boot never migrates. See
+docs/runbooks/split-storage-classes.md, "Starting a split city on a store
+that already has beads". Do NOT revert [storage.classes] to "work": the
+binding is not provably empty (the binding root <path>/.gc/store does not
+exist, ...), so the revert would abandon every infrastructure bead that
+exists only there. Resolve the reason above and start again.
 ```
+
+On this path the city upgrading in place *is* the older city the message
+describes, so the migration below is the remedy. The binding root does not
+exist yet because nothing has created it; that is expected here.
 
 This is the design working. **Boot never migrates.** A booting binary cannot
 know whether some other process is still writing to the source, so it refuses
@@ -117,7 +231,7 @@ The checks that most often stop a real cutover, and what each wants from you:
 | `shared store` | Another registered city uses this city's work store. Under `--force=shared-store:<identity>` it still blocks on rows that name another city's scope, and on an attestation that finds no registered city on the store. | If this city is the only writer of what it migrates, attest the identity the block prints. Move rows that name another city's scope first: no attestation covers them. Register an unregistered co-tenant again (`gc register <path>`). |
 | `rig scopes` | A rig's graph rows have a shape the rig import cannot move without a cross-store edge (an open `tracks`/`parent-child` edge between a graph row and rig work, open work blocked by an open graph row), or a rig store cannot be read. | Do what the named fix says (close the workflow or convoy, finish the work, or remove the edge), or restore access to the rig. Rig history, closed or suspended, no longer blocks: each rig is a `[note]` with what its import would move. |
 | `served binding` | This city already served its infrastructure classes from a different binding. | Verify or recover that binding first. Removing the note is your attestation that you have. |
-| `edge payloads` | The work store cannot be asked what its dependency edges carry — `waits_for` gates store a payload there. | Rehearse on the running city: preflight opens the work store as it finds it, and a stopped managed or proxied city has no server to read. The migration itself starts the provider for its run (Step 4). A store that stays on the bd CLI lane is refused there by the reason it stayed: executable bd hooks (remove or disable them for the window, or wait for ga-qcpgy), schema skew (`bd migrate`), or `GC_BEADS_FORCE_FALLBACK=1` (unset it). The migration probes every edge it and its clear read, cross-store edges included, before writing anything. A generic exec store (one not backed by bd: not `gc-beads-bd`, not `gc-beads-k8s`) is not refused: its protocol carries no payload, so its edges are copied carrying none and the manifest records `#gc:source-payload-blind exec`. A `gc-beads-k8s` store with an edge to read is refused: bd holds payloads the exec protocol cannot report, and no native lane serves it yet, so keep that city unsplit. |
+| `edge payloads` | The work store cannot be asked what its dependency edges carry — `waits_for` gates store a payload there. | Rehearse on the running city: preflight opens the work store as it finds it, and a stopped managed or proxied city has no server to read. The migration itself starts the provider for its run (Step 4). A store that stays on the bd CLI lane is refused there by the reason it stayed: executable bd hooks (remove or disable them for the window, or wait for ga-qcpgy), schema skew (once every bd that shares the work store runs this build's beads series, bd's consent to migrate it: `bd migrate schema`, or the form bd asks for, such as `bd migrate schema --force` with the city stopped on a proxied-server store), or `GC_BEADS_FORCE_FALLBACK=1` (unset it). The migration probes every edge it and its clear read, cross-store edges included, before writing anything. A generic exec store (one not backed by bd: not `gc-beads-bd`, not `gc-beads-k8s`) is not refused: its protocol carries no payload, so its edges are copied carrying none and the manifest records `#gc:source-payload-blind exec`. A `gc-beads-k8s` store with an edge to read is refused: bd holds payloads the exec protocol cannot report, and no native lane serves it yet, so keep that city unsplit. |
 | `destination` | The binding already holds beads this migration did not write. | Find out whose they are before letting a copy overwrite them. |
 
 The `shared store` row judges the city as the migration will, with the city
@@ -185,7 +299,44 @@ steps and acts on everything that was eligible all along: one city closed 98
 stale work beads in a single run. Before the window, look at the reaper's
 recent `order.skipped` events and its summary's `budget_skipped:` field, which
 names each `<scope>@<step>` the budget kept from running. If later steps have
-been skipped, expect that burst, and decide beforehand whether to let it run.
+been skipped, expect that burst.
+
+The reaper does not close a burst on its own. When step 5 finds more stale
+issues in the city scope than `GC_REAPER_STALE_ISSUE_BURST_MAX` (default 25),
+it closes none of them that run: it records an anomaly, which escalates as
+`ESCALATION: Reaper anomalies detected` and names the count, reports
+`stale_issues_held:<N>` in its summary, and records the held step in the
+order's `order.skipped` outcome. It holds them every run until you release
+them:
+
+```
+# Run the reaper by hand. It holds the burst again and prints the held issue
+# IDs and the command that releases exactly that many.
+gc order run reaper
+
+# Once you have reviewed them, release them for this one run. <N> is the
+# count the previous run held.
+gc order run reaper --var GC_REAPER_STALE_ISSUE_BURST_ACK=<N>
+```
+
+The acknowledgement compares only the count. If the backlog's size changed
+since the run you reviewed, the run holds it again and says that the
+acknowledgement does not match. If its size stayed the same while some of its
+issues changed, the run closes the ones you did not review too, so release
+right after you review.
+
+To let larger bursts close without review, raise the max in `city.toml`;
+`0` turns the guard off:
+
+```toml
+[[orders.overrides]]
+name = "reaper"
+env = { GC_REAPER_STALE_ISSUE_BURST_MAX = "100" }
+```
+
+A value set in the order's env applies to every run until you remove it.
+Never set `GC_REAPER_STALE_ISSUE_BURST_ACK` there: it would release any later
+burst of that size unseen.
 
 ## Step 4: run the migration
 
@@ -315,19 +466,39 @@ names, under `external refs`, every open bead the copy moves that waits on an
 `external:<id>` whose bead no store holds: it arrives blocked, so close or
 re-point the edge first if it should not wait. Every other edge between a
 moved bead and one that stays is dropped and recorded on the moved bead
-(`gc.migrated_cross_edges`). A hold
-the binding cannot express makes the migration refuse, before anything is
-copied, naming each bead and its fix; `gc storage preflight` reports the same
-refusal under `holds`:
+(`gc.migrated_cross_edges`).
 
-- **an undated deferral** (`bd` status `deferred` with no future
-  `defer_until`): give the bead a dated deferral, `bd defer <id> --until
-  <date>`, which the copy carries as `defer_until`, or undefer it;
-- **any other status `bd` parks a bead with** (`blocked`, `pinned`, `hooked`,
-  or a custom status): the binding stores only `open`, `in_progress` and
-  `closed`, and the bead would arrive `open` and ready. Keep it parked with a
-  dated deferral (`bd defer <id> --until <date>`), release it (`bd update <id>
-  --status open`), or close it;
+A bead `bd` parks by its status crosses parked. The binding stores only
+`open`, `in_progress` and `closed`, so an undated deferral (`bd` status
+`deferred` with no `defer_until`) and any other status `bd` parks a bead with
+(`blocked`, `pinned`, `hooked`, `review`, `testing`, or a custom status)
+cross as an open bead deferred until 9999-12-31, with the status and the
+`defer_until` it had recorded on it (`gc.migrated_parked_hold`). The binding
+leaves a bead deferred into the future out of every ready view and every read
+of live work, and refuses to claim it, as `bd` refuses to claim a parked bead,
+so a parked bead neither wakes a session nor keeps one from closing. The rig
+import carries them the same way, and `gc storage preflight` lists them under
+`parked holds` when its `holds` check passes. A dated deferral crosses as
+its `defer_until`, which the binding honors; one already due wakes in the
+binding as `bd`'s own sweep would wake it. A bead `bd` defers until exactly
+9999-12-31T00:00:00Z, the date the copy parks with, crosses as it is, with its
+status and that date recorded the same way.
+
+A parked bead stays parked in the split city. `gc bd update <id> --claim`
+refuses it. A status write keeps the deferral, so `gc bd update <id> --status`
+gives a deferred bead no status but `open` or `closed`: `--status in_progress`
+would leave it in progress but hidden from every hook. No `gc bd` verb clears
+a binding bead's deferral (`defer`, `undefer` and `update --defer` are refused
+for it), so release a bead in the work store before the window if it is to be
+worked after it. After cutover a parked bead can only be closed, or returned
+by `gc storage migrate --to-work` (`--to-rigs` for a bead a rig import
+carried), which puts the recorded status and `defer_until` back on each bead
+still parked.
+
+A hold the binding cannot express makes the migration refuse, before anything
+is copied, naming each bead and its fix; `gc storage preflight` reports the
+same refusal under `holds`:
+
 - **a `waits-for` or `conditional-blocks` edge onto unfinished work**: a
   cross-store gate encodes only `blocks`. Finish the work bead, close the
   infrastructure bead, or replace the edge with a `blocks` edge;
@@ -349,13 +520,16 @@ as gc models it: id, title, status, type, description, priority, assignee,
 sender, parent, ref, labels, metadata, the ephemeral and no-history bits,
 timestamps, defer-until, and every dependency edge touching the bead with its
 payload. That is exactly the set of fields the copy carried into the binding
-and the equality stage proved. It does **not** hold the fields only `bd` models:
-notes, comments, close reason and closed-at, design, acceptance criteria, the
-event history, and the indefinitely-deferred state. Those were never copied
-into the binding either (an open bead in the indefinitely-deferred state is
-refused, see **Holds**). On a native-Dolt work store each removal is a Dolt
-commit, so until Dolt garbage-collects that history, `dolt` (`AS OF` a commit
-before the clear) is the full-fidelity backstop for them.
+and the equality stage proved. Beside them it records the raw status `bd`
+held the bead in (`source_status`) and whether `bd` recorded it deferred
+(`indefinitely_deferred`), as the rig import's backup does, so a re-copy from
+the backup carries a parked bead parked again (see **Holds**), and the restore
+below puts the raw status back. It does
+**not** hold the fields only `bd` models: notes, comments, close reason and
+closed-at, design, acceptance criteria, and the event history. Those were
+never copied into the binding either. On a native-Dolt work store each removal
+is a Dolt commit, so until Dolt garbage-collects that history, `dolt` (`AS OF`
+a commit before the clear) is the full-fidelity backstop for them.
 
 **Batches, the time budget, and resuming.** The copy and the clear run in
 batches: rows are created 500 to a transaction, edges 2,000 to one, the edges
@@ -584,12 +758,103 @@ literal:
 - one whose `<id>` another work store holds (a rig's, or the city's for a
   rig's row) is left for you.
 
+## Starting a split city on a store that already has beads
+
+A city's first start, with no convergence marker in `.gc/store`, creates
+`.gc/store` only when the work store holds no infrastructure bead: no
+session, mail, workflow or formula step, order run, or queued nudge. Work
+beads do not count, and neither do the presence records gc 1.6 cities write.
+What happens depends on what the store holds:
+
+- **Work beads only** (a project only split cities have used, or one you
+  filled with `bd`): the city starts. Its first start creates an empty
+  `.gc/store`, records an empty proven copy and a marker, and serves. Nothing
+  is migrated.
+- **Infrastructure beads** (left by a 1.5.x city, a city made with
+  `--storage=single`, or stray writes): the first start refuses. The refusal
+  counts the rows by class and type and names up to five ids; `gc storage
+  status` also counts them (`source: N infrastructure bead(s) retained in the
+  work store`). A city that has never run has no infrastructure state of its
+  own, so on a new city these rows belong to another city. You have two
+  choices:
+  - **This city is that older city adding `[storage]`, or replaces it and it
+    will never run again, on this machine or any other:** run
+    `gc storage migrate --from-work --fleet-stopped` (Steps 3 and 4). The
+    migration adopts that state: it copies the rows into this city's
+    `.gc/store`, proves the copy, backs them up to
+    `.gc/store/infra.retained-source.jsonl`, and **deletes them from the
+    store**. It cannot see a city on another machine; a city still running
+    there loses its sessions, mail, workflows, order history and nudges.
+  - **Otherwise:** start this city on a store that holds none, such as a new,
+    empty project or one that holds only work beads. This release has no
+    "start fresh" option that ignores another city's infrastructure beads.
+- **Another live city's store:** do not. One live city per store is the
+  supported shape (see "One live city per store" in
+  [Sharing a rig store](/guides/sharing-a-rig-store#one-live-city-per-store)), and `gc start`
+  refuses while the other city's presence record is live. Give each city its
+  own store.
+
+### Rebuilding a split city after losing `.gc/store`
+
+A split city keeps no infrastructure bead in its work store, so a city
+rebuilt against the same project (`bd connect`, `gc init`, `gc start`)
+starts, with an empty `.gc/store`:
+
+- Its work beads are all there.
+- Its sessions, mail, workflows in flight, order history and queued nudges
+  are gone. Orders may run again on their next schedule.
+- On a new host or directory, the first start waits until the lost city's
+  presence record expires, up to 10 minutes.
+
+The only way to keep that state across the loss of a machine is an
+off-machine backup of the whole `.gc/store` directory, restored **before the
+rebuilt city first starts**:
+
+1. While the city is stopped (`gc stop`), copy the whole directory off the
+   machine, for example
+   `tar -C <city> -czf /backup/city-store.tgz .gc/store`. It must include
+   `infra.migrated` and `infra.migrated.beads` along with the database.
+2. Rebuild the city without starting it. A plain `gc init` registers the
+   city with the supervisor and starts it, so pass `--no-start`:
+   `bd connect <url>`, then `gc init --no-start`.
+3. Remove any `.gc/store` in the city directory and unpack the backup in its
+   place: `tar -C <city> -xzf /backup/city-store.tgz`.
+4. Run `gc start`. The marker records the work store by its project id, so it
+   matches the same project.
+
+Do the swap only while the city is stopped. If `gc init` already started the
+city, run `gc stop` before step 3: swapping `.gc/store` under a running
+controller leaves it writing to the old database while new gc processes open
+the restored one, and loses what it wrote in between. Anything the rebuilt
+city wrote to its own new `.gc/store` before the swap is replaced by the
+backup. The binding snapshots that the `binding-snapshot` order takes are
+written inside the city directory, so they are lost with the machine, and in
+this release `gc storage snapshot restore --binding` cannot restore one onto
+a rebuilt city.
+
+If the rebuilt city refuses and names `gc storage migrate --from-work`, the
+work store holds infrastructure beads a split city should not have written
+there: stray writes from an older `gc` or a raw `bd`. Check them first with
+`gc storage status` and the ids the refusal names, because the migration
+moves them into `.gc/store` and deletes them from the store, including work
+beads that only a `gc.root_bead_id` marks as a workflow step.
+
 ## gc bd on split cities
 
 On a split city, `gc bd` is an allowlist. bd writes whatever it is told into
 the work store. A bead that lands there with an infrastructure class (a
 `gc:session` label, a `gc.root_bead_id`, a `message` type, and so on) is
-stranded, and every later routed `gc` command refuses until it is repaired.
+stranded: no reader of its class sees it until it is repaired. The city
+serves degraded around it and says so (see "Stranded writes: degraded
+serving" below).
+
+Plain `bd`, run in the city directory, is NOT judged by any of this. It
+writes the work store directly, so on a split city create every bead with
+`gc bd create`, and never put a class key on a bead you create
+(`gc.root_bead_id`, `gc.kind`, `gc.formula_contract`, `gc.synthetic*`, a
+`gc:*` label, or an infrastructure type). On 2026-11-09 an agent's plain
+`bd create` carrying `gc.root_bead_id` (copied from its claimed formula step
+as provenance) stranded three ordinary work beads on substrate.
 
 How a command gets through:
 
@@ -599,21 +864,223 @@ How a command gets through:
   tag's. Instead gc walks the binary's `--help` for every visible command and
   compares the commands, aliases and flags (shorthand, type, default,
   no-value default, usage) with the visible projection of each pinned
-  inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), and the
-  bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
-  matches one is judged against that inventory; any other is refused, with a `gc_bd.refused` event and a
-  `gc doctor` error (check `bd-command-inventory`, which `gc start` also
-  warns about). The inventory is bd's own command tree, hidden flags
+  inventory: bd 1.3.2, bd 1.3.4 (bd 1.3.3 has the same tree), bd 1.4.0, bd 1.4.2
+  (bd 1.4.1 has the same tree), bd 1.5.1 (pinned as bd-1.5.1), and
+  the bd 1.3.0 Enterprise build at commit `77612097cec0`. A binary that
+  matches one is judged against that inventory. Any other is refused, with a
+  `gc_bd.refused` event and a `gc doctor` error (check
+  `bd-command-inventory`, which `gc start` also warns about), unless it is a
+  later build of a pinned series that the next rule admits. The inventory is bd's own command tree, hidden flags
   included, dumped from source by `internal/bdflags/inventorygen/generate.sh`
   with its provenance (commit, build tags, Go, cobra and pflag versions).
   Hidden commands and flags are not in `--help`, so for those gc relies on
   the pinned inventory of the build whose visible tree matched.
+- **A later build of a pinned series can be admitted against its pin.** A
+  bd whose tree is not identical to a pin, but that reports a version in a
+  series gc supports (1.5 and 1.4, the series of the builds its remedies
+  name) at or above that series' newest pin (for example 1.5.2 against
+  1.5.1, or 1.4.3 against 1.4.2), is judged against that pin by the pinned-subset rule. It is admitted when everything
+  `gc bd` forwards, and every word and flag bd's command lookup uses on the
+  way there, is unchanged:
+  - every forwarded command and every command on the way to one (the root
+    included) answers its own `--help` as below, and so does every pinned
+    alias on the way and every pinned child of a command whose subcommands
+    `gc bd` forwards (`comments`, `graph`, `human`, `mol wisp`, `state`);
+  - each of those commands keeps every pinned visible flag in the same block
+    (its own flags or the inherited global flags), with the same shorthand,
+    value name, no-value default and default (read by the flag's type, so
+    rewording a usage or re-padding a block changes nothing). A flag that is
+    removed, deprecated, or shadowed by a new local flag fails;
+  - a command `gc bd` forwards lists no subcommand its pin lacks, under any
+    listing section (gc forwards `gc bd show <word>` with `<word>` as an
+    argument of `show`, so a subcommand there must be a pinned one), and
+    the pinned subcommands of one list exactly their pinned aliases;
+  - on a command on the way to a forwarded one, no flag uses a name or
+    shorthand that a forwarded command below it uses, unless it is that same
+    pinned flag, unchanged (bd's lookup skips a flag's value only for a flag
+    it knows there that takes none, so gc requires those flags to be the
+    ones it resolved the argv with);
+  - a flag on a forwarded command is new only when neither its name nor its
+    shorthand belongs to any pinned flag of that command, hidden ones
+    included; a pinned hidden flag shown now must render as gc renders it;
+  - no new flag, command or alias anywhere has a store- or remote-shaped
+    name (words such as `remote`, `server`, `url`, `host`, `db`, `repo`,
+    `path`, `dir`, `profile`, `connect`, `login`, `token`, `store`, `proxy`,
+    `bdp`, matched as words of the name split at `-`, `_`, `.` and
+    camelCase, in the plural too, and for most of them at the start or end
+    of a longer word, as in `hostname` or `baseurl`);
+  - the binary is built with gc's own cobra (v1.10.2) and pflag (v1.0.10),
+    the released modules themselves: not replaced by another module, and
+    with their go.sum checksums (a vendored or modified copy is refused).
+  New commands elsewhere, new flags no forwarded argv can carry, and any
+  change to a command `gc bd` neither forwards nor routes through are
+  allowed: `gc bd` still resolves every argv against the pinned inventory,
+  so it refuses them as it refuses them on the pinned build. On such a
+  binary `gc bd <command> --help` is forwarded only for a command the walk
+  proved, and only with no word after the command (gc vouches only for the
+  pinned commands, and the build may list others), and bare `gc bd` only
+  when the root still runs as the pinned root's does. `gc doctor` reports every such binary as a warning, never OK,
+  with what differs from the pin (20 lines; `--verbose` shows more). A
+  binary whose Go build info carries the `enterprise` build tag, and any
+  bd 1.3.x, is admitted on an exact match only; a later 1.3.x is told to
+  upgrade. The rule cannot see hidden elements, invisible routing
+  settings or new semantics behind unchanged help, and some changes render
+  exactly like their pin:
+  - a default-true bool whose default becomes false while its usage is
+    reworded to end in "(default true)";
+  - a default change on an int, duration or string flag, in either
+    direction (zero to non-zero or non-zero to zero), where the usage
+    already ends in that same default text, since only the last default
+    suffix counts;
+  - a flag that stops or starts taking a value with its rendering kept
+    (any type can render without a value name through an empty backticked
+    value name);
+  - a flag whose name holds a space (a bool named `reason string` renders
+    as the string flag `--reason`);
+  - help text that copies cobra's own output where gc reads it, such as a
+    command whose real flags are hidden while its description prints their
+    pinned rendering (gc refuses such text in the places it can tell apart:
+    a section before Usage, an Examples section, a repeated section, a
+    command-group title it cannot read).
+  bd's 1.5.x release contract rules these out: flag names are lower-case
+  letters, digits and `-`; no section headers or flag-entry-shaped lines in
+  a command's Long or Example text; cobra's default help flag is never
+  hidden or redefined; and no visible allowlisted flag becomes hidden.
+- **An operator override admits one exact build the rule refuses.** For a
+  build in a supported pinned series, at or above that series' pin, that
+  the pinned-subset rule refused, the refusal prints the command to run
+  from a terminal:
+
+  ```
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] --dry-run
+  gc storage vouch-bd --override --sha256 <full digest> [--rig <rig>] [--note <text>]
+  ```
+
+  - **Who can be overridden.** Only a Go build of bd's `cmd/bd`, not an
+    Enterprise build, with exactly gc's cobra (v1.10.2) and pflag (v1.0.10) as released modules,
+    reporting a version in a supported pinned OSS series at or above that
+    series' pin (bd 1.5.1 or later, or 1.4.2 or later). There is no
+    override for a cobra or pflag difference, another series, a version
+    below the pin or one gc cannot read, an Enterprise build, or any bd
+    1.3.x. An exact or subset match needs none, and the command says so.
+    `--sha256` must be the full digest of the binary gc runs for that scope.
+  - **Who can write one.** Only a terminal: the command refuses when
+    `GC_AGENT`, `GC_SESSION_ID` or `GC_ALIAS` is set, or when stdin is not
+    a terminal. `--dry-run` writes no record and no event, so it runs anywhere.
+  - **What it records.** `.gc/bd-inventory-override.json` (never the vouch
+    file, which holds exact matches only, and in a shape no older gc reads
+    as a vouch) gets the binary's path and sha256, the version it reports,
+    the pinned build of its series, your note, the time, who wrote it (from
+    the environment, so advisory), and the reasons the rule refused it
+    (for display only). A `gc_bd.override_written` event records it.
+    `--dry-run` prints the quarantine the override would apply now and the
+    reasons, and writes no record and no event.
+  - **Admission.** `gc bd` admits the build only while a record names
+    exactly that path and digest, checked at every admission, and only on a
+    fresh verdict under this gc's trust policy from a walk that read every
+    pinned path (a binary a record names is always walked in full). argv
+    still resolves against the series' pinned build. An override verdict is
+    cached for its own path and never reused for the same bytes elsewhere.
+  - **The quarantine.** On top of the pinned allowlist, `gc bd` refuses what
+    the build changed, recomputed at every admission from the current
+    verdict (never read from the record), so a gc that forwards more
+    commands quarantines a changed command it has just started forwarding:
+    - a forwarded or routing command that no longer answers as itself, with
+      every command below it, and the whole parent when it is a child of a
+      command whose subcommands `gc bd` forwards; for a word listed twice,
+      the pinned command it names (and that whole parent);
+    - the whole forwarding parent when it lists a new subcommand or a child
+      gains or loses an alias;
+    - each pinned flag whose shorthand, value name, no-value default or
+      type changed, that was removed or newly deprecated, or whose name or
+      shorthand a new flag reuses, on that command; every pinned flag of a
+      flag block gc cannot read;
+    - the whole command when a pinned flag's default changed (or gc cannot
+      read it), since every argv that omits the flag gets the new default;
+      when that flag is persistent there or inherited, every command below
+      it too;
+    - each flag name a command on the way changed so bd's lookup reads it
+      differently, wherever an argv carries it.
+
+    A quarantined flag is refused in every spelling (`--name`,
+    `--name=value`, `-x`, inside a run such as `-fx`, `-xVALUE`, `-x=value`);
+    after `--` everything is a positional. A judged verb whose own check
+    reads something quarantined (`mol burn` reads `list --parent ... --json`
+    and `dep list --direction=up --json`; `mol wisp gc` reads its own
+    `--dry-run --json`) is refused. `--help` is forwarded only for a
+    command the walk proved that the quarantine leaves alone. The refusal is
+    one line, for example:
+    ``gc bd: `close -m` is quarantined for this bd build (flag changed from
+    the pinned 1.5.1); run `gc doctor` for the list.``
+  - **Revoking it.** Remove the binary's entry from
+    `.gc/bd-inventory-override.json` (or the file). The next `gc bd` call
+    refuses the build. A bd with other bytes at that path has another
+    digest, so the override no longer applies, and the refusal says so.
+  - **Doctor.** `bd-command-inventory` reports every override as a warning,
+    never OK and never an error: when and by whom it was written, the note,
+    the current quarantine (20 lines; `--verbose` shows every one) and the
+    reasons. A record whose binary has since changed, or that no scope
+    runs, is a warning with the remedy.
+- **Every command must answer as itself.** gc credits a `--help` output to
+  a command only when it has cobra's shape for the pinned command: one
+  Usage section, every line of it starting `bd `, holding a use line naming
+  the command (`bd <path>`) when it is runnable and `bd <path> [command]`
+  when it has visible subcommands, and nothing else; no structural section
+  (Usage, Aliases, Flags, Global Flags, Available Commands, Additional
+  Commands) twice or before Usage (so text in a command's description is
+  never read as its flags or aliases); after Usage, no Examples section,
+  no "Additional help topics" before the flag blocks, and no line outside
+  cobra's sections other than cobra's footer naming the command's own path
+  (a command group's title gc cannot read as a header is refused, and the
+  commands under it are still read); every line of a command listing,
+  grouped or not, a command line (a help topic, which cobra lists by its
+  full path under "Additional help topics", counts as a child like any
+  other); and, when it lists aliases, one
+  `Aliases:` line that starts with that command's name. The help answering
+  an alias must also list that alias.
+  This covers every walked command, every child of a
+  command whose subcommands gc forwards, and every pinned alias of a command
+  on the way to one `gc bd` forwards. bd 1.5.1 has eight such aliases
+  (`backup add`, `dep rm`, `done`, `hb`, `new`, `protomolecule`, `stats`,
+  `view`), each run once more as `bd <alias> --help`. No listing may name a
+  word twice. The root's usage must also show the pinned root's runnable
+  state (`bd [flags]`), since `gc bd` alone runs bd's root. A command whose
+  alias another command captured, or that stopped parsing its flags, fails
+  this even when every flag block still matches, and the binary is refused
+  (on a later build judged by the rule above, a command `gc bd` neither
+  forwards nor routes through may fail it without a refusal).
+- **A failed run means different things for a probe and for the walk.** A
+  probe (an alias, or a command the listing does not show) names a path the
+  binary may no longer have, so when bd runs it to completion and exits
+  non-zero (`unknown command "done" for "bd"`), that is bd's answer: the
+  check fails, the refusal says so in one line
+  (`identity: "done" did not answer --help (bd exited 1: unknown command
+  "done" for "bd")`), and it is cached like any refusal. A walked command
+  is one the binary's own listing shows, so a run of it that exits
+  non-zero is a failed walk. Either kind of run that does not complete
+  (killed at its timeout or by a signal, or unable to start) is a failed
+  walk: reported, remembered for a minute, never a cached refusal. cobra
+  answers `--help` before running any of bd's own code, so a completed
+  exit is the same on every run.
 - **The walk is isolated and must be conclusive.** gc runs each
   `bd <path> --help` in a scratch directory under `.gc/cache/tmp` that is
-  also bd's `HOME` and `TMPDIR`, with only `PATH` besides, so a caller's
+  also bd's `HOME` and `TMPDIR`, with a fixed `PATH`, a `BEADS_DIR` naming
+  an empty directory, and bd's metrics opt-outs (`BD_DISABLE_METRICS`,
+  `DO_NOT_TRACK`, `BD_DISABLE_EVENT_FLUSH`) and nothing else, so a caller's
   environment (`CLICOLOR_FORCE`, `BD_NAME`, `BEADS_DIR`, `TMPDIR`) cannot
-  change what it reads. The walk stops at the first level of the tree that
-  no inventory matches, and never runs a command no inventory knows. On a
+  change what it reads. The walk goes on, level by level, while some
+  inventory still matches the tree exactly, or the pin the binary's
+  reported version selects still passes every check the levels read so far
+  decide (so a new root command no longer ends it at the root). It only
+  ever runs `--help` for a path or alias that a pinned inventory has and
+  parses flags for, and `bd version` once when no inventory matches
+  exactly; a `bd version` that does not run to completion is a failed walk.
+  A build that stopped parsing flags for such a command runs that command
+  with `--help` as its argument. That fails closed: either the identity
+  check refuses the build or, when a walked command's run exits non-zero,
+  the walk fails and is retried after a minute. A `bd version` that
+  completes with output gc cannot read is an unreadable version, a refusal
+  like any other. On a
   city whose `.gc` is read-only the cache is read but not written. Each run
   is killed with its process group after 20 seconds, and the whole walk
   after two minutes; stale scratch dirs are removed on the next walk. The
@@ -623,9 +1090,14 @@ How a command gets through:
 - **Only conclusive verdicts are cached.** gc keys a verdict by the binary's
   resolved path, device, inode, size, modification time and change time, and
   by the set of inventories this gc embeds, in `.gc/cache/bd-inventory.json`
-  (locked across processes, so a cold cache costs one walk). Any replacement
-  (`cp`, `cp -p`, `install -p`, `rsync -t`, `tar`, a rename into place) and
-  any gc upgrade that changes the inventories re-judges the binary. A walk
+  (locked across processes, so a cold cache costs one walk), and records the
+  trust policy it was judged under: a hash of the rule version, the commands
+  `gc bd` forwards and their routes, the reads gc's own judges run, and the
+  cobra and pflag versions gc parses with, and the tripwire's word list. A
+  refusal judged against a pin records that pin's policy, so an allowlist
+  change re-judges refusals too. Any replacement (`cp`, `cp -p`,
+  `install -p`, `rsync -t`, `tar`, a rename into place) and any gc upgrade
+  that changes the inventories or the policy re-judges the binary. A walk
   that fails, times out or reads a root with no commands is reported as an
   error and remembered for a minute; it is never cached as a refusal.
 - **The vouch is a convenience.** `gc storage vouch-bd` (with `--rig <rig>`
@@ -633,31 +1105,43 @@ How a command gets through:
   or an existing vouch, and, only if its tree matches, records the binary's
   path, its bytes (sha256), the inventory and this gc's inventory set in
   `.gc/bd-inventory-vouch.json`. That binary is then admitted without a walk.
+  A later build admitted by the pinned-subset rule, or by an operator
+  override, is never vouched for (`gc bd` admits it from its cached
+  verdict, and an override from its own file).
   The first admission by a vouch in each gc process (from the vouch or from
   the cached verdict it produced) records a `gc_bd.vouch_used` event. A
   binary that matches nothing is refused and nothing is written. A gc whose
-  pinned inventories differ (an upgrade) ignores the vouch and walks the
-  binary again. The vouch never goes in `city.toml`, so every gc version
-  still loads the city, and you never edit a file to vouch.
-- **Neither the vouch nor the cache is a security boundary.** Anyone who can
-  write `.gc` can forge either. `gc doctor` therefore walks each distinct bd
+  pinned inventories or trust policy differ (an upgrade) ignores the vouch
+  and walks the binary again. The vouch only ever records an exact match.
+  The vouch never goes in `city.toml`, so every gc version still loads the
+  city, and you never edit a file to vouch.
+- **The vouch and the cache are conveniences.** Anyone who can write `.gc`
+  can edit either. `gc doctor` therefore walks each distinct bd
   binary for real once per run and reports a binary whose cached or vouched
   verdict the walk contradicts (the walk also corrects the cache). An
   unreadable vouch file is ignored with a doctor warning. `gc start`'s
   warm-up reports from the cache only: a binary gc has not judged yet is
   "pending", not a failure.
 - **gc resolves the command exactly as bd does,** with a mirror of that tree
-  under the same cobra and pflag versions. It refuses any argv where cobra's
+  under the same cobra and pflag versions. Like bd, it adds the help flag only
+  to the command the lookup found, so a leading `-h` or `--help` takes the
+  next word during the lookup, as it does in bd. It refuses any argv where cobra's
   command lookup and pflag's flag parse disagree about which arguments name
   the command. It also refuses any short-flag run that ends in a flag taking
   the next argument (`-qC x`); spell such a flag on its own.
 - **Only the commands and flags below are forwarded.** Anything else is
   refused, and nothing is written. The refusal names the command and the `gc`
-  alternative. `--help` on any command is allowed, because bd only prints
-  help.
+  alternative. `gc bd <command> --help` on an allowlisted command is
+  allowed, because bd prints that command's help and runs nothing; on a
+  later build admitted by the pinned-subset rule it is allowed only for a
+  command the walk proved ("help for a bd command gc has not vetted for
+  this build"), and only with no word after the command.
 
-Single-store cities are unaffected: there `gc bd` forwards everything
-unchanged.
+Single-store cities are unaffected, with one exception: there `gc bd`
+forwards everything unchanged, except that a later bd build admitted by
+the pinned-subset rule also gets the conservative `//NAME/ID` and
+store-flag refusals a bd no pin matches gets, since the rule proves its
+tree only for what a split city forwards.
 
 **Reads:** `show`, `list`, `ready`, `search`, `query`, `count`, `children`,
 `blocked`, `stale`, `status`, `statuses`, `types`, `where`, `info`, `context`,
@@ -666,7 +1150,8 @@ unchanged.
 `dep list`, `dep tree`, `dep cycles`, `mol current`, `mol show`,
 `mol progress`, `formula list`, `formula show`, `gate list`, `config get`,
 `config list`, `config show`, `backup status`, `dolt status`, `dolt show`.
-gc serves its own `release-if-current` itself.
+`help` takes command names only: any flag on it other than a bare `-h` or
+`--help` is refused. gc serves its own `release-if-current` itself.
 
 **Writes that change no field the class depends on:** `close`, `reopen`,
 `assign`, `priority`, `note`, `comment`, `comments add`,
@@ -823,7 +1308,8 @@ refused, `mol fart` and `protomolecule` included.
 | `dolt pull`, `vc`, `federation`, `sync`, `branch`, `conflicts`, `migrate`, `admin`, `init --db` | not available through `gc bd` on a split city: these maintain the store itself, and gc cannot judge what they write. Stop the city (`gc stop`) and have the store's operator carry out the maintenance under that operation's own runbook; then `gc start`, whose boot check refuses to serve if the work store holds an infrastructure row, and `gc doctor` |
 | `serve` | the gc API, which routes writes by class |
 | `create-form`, `edit` | `gc bd create` / `gc bd update` with flags |
-| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `create`/`gate create --repo`, `dolt push --remote`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| flags that point bd at another store: `-C`/`--directory`, `--db`, `--database`, `--profile`, `--server-url`, `--global`, `-R`/`--remote` (bd 1.5's named-service selector, and `dolt push --remote`), `create`/`gate create --repo`, `cook --search-path`, and init's backend, server and remote flags | `gc bd --rig <rig>` to pick a scope; for anything else, none |
+| a qualified `//NAME/ID` operand of `show`, `update`, `close` or `delete` (or their aliases) or of a `bdp` verb, which bd 1.5 sends to its named remote NAME (refused on every city, not only split ones), and any operand starting with `//` where an allowlisted command reads a bead id; the root `-R`/`--remote` is refused on every city too | the bead's own id, with `gc bd --rig <rig>` to pick a scope |
 
 There is no override flag for these. gc cannot verify a backup's age or a
 merged revision's contents against the split, so these commands stay refused.
@@ -872,6 +1358,62 @@ they are the frozen rows the demand surface would otherwise serve forever.
 If the city also holds a stranded write, the command names it and clears
 nothing; run `gc storage recover-stranded --from-work --fleet-stopped` first,
 then the migration again.
+
+## Stranded writes: degraded serving
+
+A converged city whose work store holds infrastructure beads the binding does
+not serve is stranded. Before this build, one stranded row refused every
+infrastructure class in every `gc` process: workers could not claim, close,
+drain-ack or send mail, while the controller (which checks only at boot) kept
+dispatching, and the writer that stranded the row, which never consults the
+gate, kept writing.
+
+Now the city serves degraded, as long as no stranded id is held in the binding
+by a different bead and the work store holds no retained copy of a bead the
+binding owns (and no clear is left unfinished):
+
+- the stranded rows stay invisible to their class readers until repaired; a
+  by-id read of one misses the binding and the work store answers with the
+  only copy;
+- every `gc` process prints one `WARNING: serving degraded` line naming the
+  ids;
+- `gc storage status` exits 1 and prints `serving: degraded`, with the repair;
+- `gc doctor` reports the city as an error;
+- the controller publishes `storage.binding.stranded` (see "Watching a cutover
+  from outside").
+
+A stranded id the binding holds for a different bead still refuses the whole
+city, with the ids in the refusal; resolve it with `recover-stranded`'s
+per-id choices (below). So do retained copies beside a strand, because a
+reader that reaches the work store first is served the frozen copy and
+re-dispatches finished steps (#5987): the refusal and `gc storage status`
+name the clear, `gc storage migrate --from-work --fleet-stopped`, and
+`recover-stranded` prints it even when it exits 1.
+
+### Repair in place: a work bead that carries a class key
+
+The common strand is ordinary work that a plain `bd create` stamped with
+`gc.root_bead_id`, naming the workflow the writer was running. When that is
+the row's only class key (no `gc.kind`, `gc.formula_contract` or other class
+key, no class-deciding type or label, and no `gc.step_id`, which marks a real
+formula step), `gc storage status` names it as infrastructure class "only
+because of metadata", with the exact repair. Run it on the running city; no
+stop is needed:
+
+```
+gc bd update <id> --unset-metadata gc.root_bead_id
+gc storage status   # exits 0 once nothing is left
+```
+
+`gc bd` judges that write and allows it, because it returns the bead to the
+work class its store holds. Do NOT copy such a row into the binding: it would
+become a member of that workflow, the workflow's cleanup would close it, it
+could take no comments, and work readers would stop seeing it.
+
+`gc storage recover-stranded` therefore leaves these work-shaped rows in the
+work store by default, lists them apart with the same repair, and exits 1
+while any is left. If one really is a workflow step a writer gc could not
+fence created, name it with `--move <id>` to copy it into the binding.
 
 ## Upgrading a city whose storage check refuses
 
@@ -1230,18 +1772,36 @@ size of the proven copy it rests on:
 | `storage.binding.genesis`        | Serving a binding created for a city with nothing to move. |
 | `storage.binding.unconverged`    | Refused: config and data disagree. `invariant` says how. |
 | `storage.binding.uncheckable`    | Refused: the check that would decide could not run.      |
+| `storage.binding.stranded`       | The work store holds infrastructure beads the binding does not serve. `serving` says whether the city serves degraded (true) or refuses because a stranded id is held in the binding by a different bead (false). |
 | `storage.binding.not_configured` | This city has no infrastructure split.                   |
 
 The last one is a verdict, not the absence of one, and it is why a subscriber
 can gate on these events at all: silence would otherwise be indistinguishable
 from a gate that crashed before deciding.
 
-`outcome` is finer than the event type. Five refusals — `unconverged`,
-`stranded`, `born-split-blocked`, `genesis-blocked` and `retained-copies` — all
-arrive as `storage.binding.unconverged`, because a subscriber branches on "is
-this city serving" and all five answer no. The `outcome` field says which no it
-was and `invariant` says why, so a consumer that switches on `outcome` must
-handle all nine values, not the five type names.
+`outcome` is finer than the event type. The refusals `unconverged`,
+`born-split-blocked`, `genesis-blocked`, `retained-copies` and
+`identity-mismatch` all arrive as `storage.binding.unconverged`, because a
+subscriber branches on "is this city serving" and all of them answer no. The
+`outcome` field says which no it was and `invariant` says why, so a consumer
+that switches on `outcome` must handle every value, not only the type names.
+`stranded` has its own type because it answers both ways. `serving` is set
+only by a boot gate (a controller boot, or a `gc` process resolving its
+routes) and says what that gate did; it is absent on operator-command and
+recheck events and on events older builds recorded, and absent means "not
+stated", never false. A stranded event also carries `stranded`,
+`held_different`, `presumed_reused` and `retained` (each up to 50 ids) with
+`stranded_count`, `held_different_count`, `presumed_reused_count` and
+`retained_count`.
+
+**Alert on `storage.binding.stranded`.** A stranded city no longer announces
+itself by refusing to start. The controller publishes the event at boot and
+from a read-only recheck it runs every 10 minutes (events marked
+`recheck: true`), whenever the definitive verdict changes, and publishes
+`storage.binding.converged` once the set is empty again. A recheck whose read
+fails transiently publishes nothing; one that cannot run for a standing
+reason publishes `storage.binding.uncheckable` once. Neither stops anything:
+the running controller keeps serving.
 
 `proven_beads` is zero on every refusal, where it means the size was not
 established rather than that the copy is empty. On `genesis` the zero is real.
@@ -1297,6 +1857,131 @@ Make sure the `gc` on every agent's `PATH` is the build that has `gc ready`:
 the generated work query shells out to it by name, and an older `gc` on `PATH`
 fails every hook with `running work query: exit status 1`.
 
+## Custom work queries on a split city
+
+An agent's `work_query` and `scale_check` are shell text that `gc` runs for you.
+A custom one written before the split may read only the work ledger, or may
+lose a reader failure, and nothing in the split boot check notices. After the
+split, `gc bd ready` and `gc bd list --ready` are refused on a split city. A
+query that hides that refusal (`2>/dev/null`, `|| printf '[]'`, a trailing
+pipeline stage) or sets `GC_BD_ALLOW_RELOCATED_CLASS_READ=1` gets a short or
+empty list instead of an error, so work in the relocated classes is never
+picked up.
+
+`gc config show --validate` reads each agent's resolved `work_query` and
+`scale_check` as text (imported packs, patches and overlays included) and prints
+an advisory for each unsafe shape. It never runs a query, never rewrites one,
+and never changes the exit status: an invalid config still exits 1, and a valid
+one with advisories still exits 0. The advisories are on stderr as
+`gc config show: warning: ...` and under `validation.warnings` with `--json`.
+Prompts and `start_command` are not scanned.
+
+```sh
+gc config show --validate
+gc config show --validate --json | jq -r '.validation.warnings[]'
+```
+
+Each advisory names the agent, the field and the shape:
+
+| Shape | Applies | Why it is unsafe |
+| --- | --- | --- |
+| `gc bd ... ready` or `gc bd list --ready` | Split cities only | bd reads the work ledger only. The relocated classes are not in the answer. |
+| A comma list in `--exclude-type` or `--exclude-label` | Every city | Each flag takes one value. A comma list is one literal and excludes nothing. |
+| `--rig` on `gc ready` | Split cities | `gc ready` selects by route and ignores `--rig`. |
+| `gc ready` with no `--limit` | Split cities | A converted reader states its bound. |
+| A `gc ready` reader whose exit status is lost | Split cities | A failed read looks like an empty queue. |
+
+The lint is advisory text matching, not a shell parser. A reader inside a
+double-quoted `$(...)` or one assembled at run time is not seen, so a clean
+`--validate` is not proof that a query is safe. Raw `bd ready` is not flagged:
+it is the deliberate city-ledger reader of the investigator and pack-author
+roles (S5), and it keeps its reopen triggers.
+
+### The route-keyed reader
+
+Replace a label reader with `gc ready` keyed on the agent's route. Copy the
+route from live routing evidence (`gc.routed_to` on the beads that agent
+claims), do not compose it by hand, and audit first: list the routes and labels
+in use, then compare what the old query returned with what the new one returns.
+Record each difference by bead ID. Expect deltas, such as work that is now
+eligible because the route is read across every store, label-only work the
+route no longer reaches, and ordering and limit changes. An empty queue is
+"not exercised", not a pass.
+
+```sh
+gc_out=$(gc ready --metadata-field "gc.routed_to=forge/worker" --unassigned \
+  --exclude-type step --exclude-type molecule --exclude-type convoy \
+  --exclude-label hold:mayor --exclude-label hold:external \
+  --exclude-label human --exclude-label parent-record \
+  --limit 100 --json) || {
+  gc_rc=$?
+  printf 'gc ready failed (exit %s)\n' "$gc_rc" >&2
+  exit "$gc_rc"
+}
+printf '%s\n' "$gc_out" | jq -c '[.[]|select((.metadata."gc.budget_deferred_until"//"")=="" and (.metadata."gc.rebuild_deferred_until"//"")=="")]' \
+  | if command -v quiet-window >/dev/null 2>&1; then quiet-window claim-filter; else cat; fi
+```
+
+What each part is for:
+
+- **Existing flags only.** `--metadata-field`, `--unassigned`, `--exclude-type`,
+  `--exclude-label`, `--limit` and `--json` are `gc ready` flags. Do not
+  reach for `--label`, `--label-any` or `--rig`: `gc ready` rejects the first
+  two and ignores the third.
+- **Repeated exclusions.** Give each excluded type and label its own flag.
+- **An explicit limit.** Name the bound. `--limit 0` is the explicit "no cap" for a
+  reader whose cap is applied later by a global filter.
+- **The capture exits at the top level.** `gc ready` exits non-zero naming the
+  leg it could not read. The guard turns that into the script's own exit
+  status. Do not put the reader at the end of a pipeline, behind `|| printf '[]'`,
+  inside `{ ...; } | cat`, or in an unguarded `$(...)`: each one reports a failed
+  read as an empty queue.
+- **Downstream stages stay after the reader.** Filters such as the `jq` deferral
+  filter and `quiet-window claim-filter` run on the captured text, in the same
+  order as before.
+
+A triager that keeps a global cap (S6) keeps its structure: the city-scope
+guard, a guarded `gc ready --limit 0 --json` capture, and the `jq` filter that
+applies the cap and the claim test.
+
+### Scans that are not dispatch
+
+`GC_BD_ALLOW_RELOCATED_CLASS_READ=1` makes `gc bd ready` run its one-ledger
+read on a split city anyway. It is a gate-blind work-class read: the answer is
+the work ledger's subset only, with the refusal that would have said so turned
+off. Use it for a one-off, non-dispatch scan whose answer is genuinely the
+work ledger. Never use it as a dispatch reader, in a `work_query` or a
+`scale_check`. The lint flags that form on purpose, because it is the same
+split-blind reader with its guard removed.
+
+Inventory the scans that are not hook queries (S7), and the ones in prompts or
+`start_command` (S8, which the lint does not scan). Convert each to a route
+reader or mark it split-exempt with the reason.
+
+### Evidence, in order
+
+Do the checks below in this order, and keep the output with the change:
+
+1. **E1.** The deployed binary identity at the controller and on the fresh
+   `PATH` of each agent class. The Graphviz `/usr/bin/gc` is not Gas City's.
+2. **E2.** A route probe in each E1 environment: exit 0, a JSON array, the
+   expected route and the exclusions.
+3. **E3.** Unsplit parity per converted role that has work, plus or minus the
+   recorded delta IDs.
+4. **E4.** The API route observed, and identical default-versus-local read IDs
+   from an environment the controller can reach.
+5. **P1.** The reviewed pack change has landed.
+6. **P2.** A hook tick selects a bead and a claim lands in the right ledger, per
+   converted rig and role that has work. Empty queues are not exercised.
+7. **T-A5.** The disposable split-fixture rehearsal succeeds. Only then is the
+   split itself an operator decision.
+
+The pack-side tests that run a converted query and fail loudly (the T-A6 cases:
+a failing `gc ready`, a comma list, an unguarded capture, a swallowed exit) are
+executable pack tests and belong to the pack suite, tracked at HQ bead
+`gm-0qegy3`. The lint's fixtures cover the same shapes as text. This runbook
+changes no selector, API, pack or runtime.
+
 ## Snapshots and restoring the binding
 
 `gc storage snapshot` writes a snapshot of the city's stores into a new
@@ -1317,7 +2002,8 @@ row with its edges and their payloads:
 | Store | Exact copy |
 |---|---|
 | SQLite binding | `VACUUM INTO`, proven with `PRAGMA integrity_check`. The copy is one self-contained file in rollback-journal mode |
-| Native Dolt | a Dolt tag, `gc-storage-snapshot-<id>-<dir hash>`, of HEAD |
+| The city's managed Dolt | its data directory, copied with the server stopped, when the snapshot's maintenance window started the server (otherwise a Dolt tag, as below) |
+| Other native Dolt | a Dolt tag, `gc-storage-snapshot-<id>-<dir hash>`, of HEAD |
 | bd CLI, hosted bd | `bd export --all` |
 | File | a copy of the file |
 | Generic exec | none |
@@ -1331,10 +2017,74 @@ Know what each one can bring back:
 - **A Dolt tag holds the committed tables only.** bd keeps wisps in
   `dolt_ignore`'d tables, so they are not in the tag; the JSONL holds them. A
   working set with uncommitted changes is noted in the manifest.
-- **The binding is restorable** (below). A work store is restored by hand:
-  `CALL DOLT_RESET('--hard', '<tag>')` on its Dolt, or `bd import` of the
-  snapshot's `work/export.jsonl`. `gc storage migrate --to-work` is the
-  automated rollback.
+- **The binding is restorable** (below).
+- **The whole city is restorable** from a snapshot taken before the split,
+  when each of its stores has a file copy or a managed Dolt data directory.
+  Take it with `gc storage snapshot --work --rigs --fleet-stopped` before you
+  add `[storage]` and run `gc storage migrate --from-work`, as `gc storage
+  preflight --split` lists it. `gc storage snapshot restore <id> --city
+  --fleet-stopped` puts back the stores, city.toml and the city's storage
+  records (`.gc/min-gc-version`, the served-binding and cleared notes), moves
+  the binding root aside, and proves each restored store against the
+  snapshot's JSONL. Only `gc storage snapshot --work` copies the data
+  directory: the mandatory snapshot `gc storage migrate --to-work` takes
+  holds the binding, which `--city` never restores, so it takes a Dolt tag.
+  The data directory copied is the one the managed Dolt serves,
+  `<city>/.beads/dolt`. A `GC_DOLT_DATA_DIR` in the environment that names
+  another directory refuses the snapshot and the restore. The copy holds
+  every database the server serves. Without `--rigs`, the snapshot of a city
+  whose rigs keep their stores there is refused before it starts or stops
+  anything, because it would record no store for those databases. A database no store
+  of the city keeps (gc's probe database `__gc_probe`, the one `gc rig
+  remove` leaves behind) is named in a note on the work store: the restore
+  puts it back as the copy holds it and names it unproven.
+
+  The restore refuses before anything moves:
+  - a snapshot that holds a binding;
+  - a snapshot of a split city (one that records a served-binding or cleared
+    note);
+  - a city.toml that, with the city's include fragments as they are now,
+    still declares a split;
+  - a store whose copy is a Dolt tag or a bd export;
+  - a data directory copy holding a rig's database the snapshot records no
+    store for, which the restore would roll back unproven;
+  - a rig imported since the snapshot whose store the snapshot does not
+    hold;
+  - a store it replaces that another registered city also uses: the work
+    store, a rig's, or any other database of the managed Dolt's data
+    directory. The restore replaces each store whole, so it cannot leave the
+    other city's rows as they are. `--force=shared-store:<identity>` does not
+    lift this, and the restore refuses it. `gc storage migrate --to-work` is
+    the way back for a city whose store another city shares;
+  - a live controller;
+  - a running managed Dolt;
+  - too little disk for the data directory copy.
+
+  Every file it replaces is kept as `*.pre-restore-<ts>`. city.toml is
+  copied aside, so it is never missing. The work-dir export leaves these
+  files out. The journal, `.gc/storage-city-restore.json`, holds `gc start`
+  and every other writing storage command until the restore ends, and keeps
+  the snapshot pinned against retention until then. Run again, the same
+  command finishes an interrupted restore.
+
+  The snapshot records when it took each copy and when it read the store's
+  rows for the JSONL. A row the JSONL dates in between, each moment taken to
+  the second, was written during the snapshot. The restore reports it, with
+  where its later content is kept, and the proof passes. Any other
+  difference fails the proof, and the city stays held. Resolve it and run the
+  restore again. When that cannot be done, add `--accept-unproven` to end the
+  restore anyway. It records the rows the proof failed on in the journal and
+  in `.gc/storage-attestations.log`, a `#gc:unproven` line each after the
+  acceptance, so the record outlives the journal the next restore replaces.
+  It lists every file the restore kept aside, and releases the city.
+
+  The copy of a managed Dolt's data directory is refused, before the server
+  stops, when it would leave less than the managed Dolt's critical floor
+  (`GC_DOLT_MIN_FREE_BYTES`) free, and `gc storage preflight --split` counts
+  the data directory in its disk estimate. `gc storage migrate --to-work` is
+  the other way back; on native Dolt it refuses an edge that carries a
+  payload, and `gc storage preflight --split` says under `way back` whether
+  the city has any.
 
 A snapshot directory holds `manifest.json` only once every file in it has
 been re-read and proven, so a directory without one is an interrupted
@@ -1490,6 +2240,243 @@ only half of the rollback: the rig's rows left the rig's store. To go back:
 3. Restore the binding: `gc storage snapshot restore <id> --binding --fleet-stopped --to <dir>`.
 4. Check with `gc storage status`: the rig shows as awaiting import again.
 
+## Reversing the split
+
+`gc storage migrate --to-work` is the automated rollback after cutover. It
+copies the binding's **current** rows back, so nothing written since the
+cutover is lost, and then retires the split:
+
+```
+gc storage migrate --to-work --dry-run   # the plan and every refusal; live, no lock, writes nothing
+gc stop
+gc storage migrate --to-work --fleet-stopped
+gc start
+```
+
+In order (each phase is recorded in `.gc/storage-reverse.json`, and a run
+killed or paused at any point is continued by the same command):
+
+| Phase | What it does |
+|---|---|
+| R0 | snapshots the binding, the work store and every rig into `.gc/snapshots/<id>/` and pins it; writes the journal and `infra.reverting` beside the binding |
+| R1 | each rig's imported rows back into the rig's own store, the `gc.root_store_ref` its import added taken off; proven against the reopened store |
+| R2 | every other row into the work store, ids kept, edge payloads kept, and each cross-store edge a migration recorded (`gc.migrated_cross_edges`) restored where both ends now share a store; proven; the work store's id floor raised past the ids it got back |
+| R3 | the reverse manifest, `infra.reversed.beads`, written and re-read |
+| R4 | `city.toml` without `[storage]`: its bytes from before the split when the guided split's journal holds them and the file is byte for byte what the split wrote, otherwise the section removed in place, every other line and comment kept. The edit is composed and loaded in memory before the copy starts, so a `[storage]` a fragment declares is refused up front. The served-binding note and the city's and each rig's cleared notes are renamed `*.reverted-<run>`, and `.gc/min-gc-version` is removed |
+| R5 | the binding root renamed `<root>.reverted-<run>`, the rigs' import records with it |
+
+Before R3, and before the binding is archived, the binding is read again and
+compared with the one the copies were planned from; a binding that changed
+(a writer still reaches it) puts the reverse back to R0, and the next run
+copies again. Before R4 and before the archive, each store it wrote is listed
+again under its stamp against its manifest: a row gone puts it back to R0 the
+same way. Once a `--to-rigs` has begun clearing the binding, it never goes
+back: a row a rig lost that the binding still holds is copied back from the
+binding, with the stamp and its edges: before its first delete, the clear
+records in the journal every edge that touches a row it removes, in the
+binding and in the rig, so an edge from a row the clear already removed is
+restored too. A recorded edge whose other end neither store holds any longer
+is reported as not restored, and one whose other end the binding keeps is
+recorded on the row as dropped (`gc.migrated_cross_edges`), as the reverse
+records any edge it cannot carry. A row an interrupted re-copy wrote that
+differs from the binding's is written again. A row gone from both refuses, nothing changed: put
+it back into its rig by hand carrying `gc.infra_reversed_from=<stamp>` (the
+refusal prints the stamp; the snapshot taken before the reverse holds the
+row as it was), then run the reverse again. A re-copy never deletes a
+stamped row the binding no longer holds; it refuses, since that row may be
+the only copy. Inspect it in that store (`bd show <id>`), then delete it with
+`bd delete <id>` if it is not wanted and run the reverse again, or abandon
+the reverse with `--abort-reverse`.
+
+Every row it writes carries `gc.infra_reversed_from=<binding>/<run>`, the run
+being its start to the nanosecond and a random suffix. Before it writes
+anything it records, in the journal, the stores it writes and every edge
+those stores already held onto a row it is about to write (an older clear
+re-added `W -> D` edges with `D` only in the binding). From the first phase
+until the last, boot, `gc doctor` and every other storage command refuse the
+city and name both ways out:
+
+- `gc storage migrate --to-work --fleet-stopped` finishes the reverse;
+- `gc storage migrate --abort-reverse --fleet-stopped` abandons it: it deletes
+  exactly the rows carrying that stamp from the stores the journal names, puts
+  back the edges those stores held onto them, puts back `city.toml`, the
+  renamed records and the version floor, removes the reverse's records, and
+  unpins the snapshot (which it keeps). The binding was not written, so the
+  city is split again as it was. A store that would refuse one of those edges
+  back (native Dolt, for an edge onto its own prefix, or for any edge payload)
+  refuses the abort before anything is deleted; finish the reverse instead.
+  If you changed `city.toml` after R4 edited it, the abort keeps your change:
+  it refuses, before it deletes anything, until the file declares the split's
+  `[storage]` again. Put `[storage]` back as the split had it (the journal
+  `.gc/storage-reverse.json` holds the earlier file as `city_toml_before`)
+  and run the abort again. Once the abort has begun deleting, the reverse
+  cannot be resumed: run the abort again to finish it. Once R5 has renamed
+  the binding root the reverse can only be finished.
+
+Like the forward migration, the reverse and its abort refuse a work or rig
+store another registered city also uses, until `--force=shared-store:<token>`
+attests it, and refuse while that city holds its controller lock.
+
+`--time-budget` bounds a reverse as it bounds the copy: it stops at a batch
+boundary, exits 75, and the next run continues.
+
+It refuses, writing nothing, and names each bead and the fix:
+
+- an **open cross-store gate**: a single store has no release lane, so it would
+  hold its owner forever. Close the work it waits on, or cancel the owner's
+  workflow (`gc workflow delete <root>`);
+- a **cross-store gate an operator closed**, where the edge it stood for would
+  hold an open row again: the close released the rows that waited on the gate
+  whatever its blocker does, and a single store has no gate to keep that. The
+  refusal names each row, the gate's unfinished blocker it would land with,
+  and the gate. Finish or close the blocker, or close the row. To let a
+  drain's item run while its blocker stays open, remove each named row's edge
+  onto the gate and the drain's convoy member's edge onto the blocker, which
+  a drain on one store projects onto its item on every pass;
+- an **open row the binding minted for a rig's scope** (D8): no reader reaches
+  it on a single-store city. Finish or cancel its workflow; closed ones move to
+  the city store;
+- an **edge whose rows would land in different stores** while it still joins
+  them, since no cross-store edge is ever written. A blocking edge (`blocks`,
+  `waits-for`, `conditional-blocks`) holds its open row until the blocker is
+  finished: a blocker that is open, or closed with `gc.work_outcome=blocked`,
+  still holds it, so dropping the edge would release the row. Finish the
+  blocker, or close the dependent. Any other edge joins two open rows: close
+  one side;
+- an **edge payload** (a `waits_for` gate's) going into a store that cannot
+  write one: native Dolt has no edge-payload writer yet. That includes an
+  edge such a store already holds onto a row the reverse writes, which a
+  resume or an abort would have to put back;
+- a generic exec work store whose provider has no `import` op (listed by its
+  `capabilities` op): it cannot take a bead under its own id. Roll back by
+  restoring the snapshot instead;
+- an explicit `session_reconciler = "v2"`, which would refuse the reverted
+  city's boot. `--reconciler=legacy` rewrites the key in R4's edit;
+- a binding whose root is or holds the city's `.gc` or a rig (a `path` of
+  `.gc` or `.`, or any directory above the city), or is, holds or lies inside
+  a directory a store keeps its files in: the city's `.beads` (bd's files, and
+  the managed Dolt server's data in `.beads/dolt`) and each rig's `.beads` and
+  `.gc`. R5 renames the binding root with everything under it, so it would
+  take the city's own state, a rig, or a store the reverse just copied rows
+  into. Keep the city split, or roll back by restoring the snapshot instead. A
+  root inside the city's `.gc`, such as the default `.gc/store`, is not
+  refused;
+- an id the work store already holds as another bead, a rig import that has
+  not finished, and a rig the city no longer configures.
+
+Before those, `--to-work` checks the work store with the containment check
+boot runs (see "Stranded writes: degraded serving"). Once the split is
+retired the work store serves every class, so no row it holds stays hidden
+from its readers. The rows the reverse wrote carry its stamp and are left
+out, so a resumed run is not refused for them. While one of these is left,
+the plan lists no other refusal:
+
+- an **open stranded row**, an infrastructure row the work store holds that
+  the binding does not serve: an open message would be delivered, and an
+  open session or wait would run again. Close each one that must not come
+  back with `bd close <id>`, run from the city directory. Purge stranded mail
+  nobody will read instead (see "Stranded mail nobody will read: purge it
+  instead"). Or carry them on: `gc storage recover-stranded --from-work
+  --fleet-stopped` copies every stranded row into the binding as it is,
+  `gc storage migrate --from-work --fleet-stopped` clears their work-store
+  copies, and the reverse then brings them back;
+- a **stranded id the binding holds for a different bead**, open or closed:
+  the id would name two beads. Decide each with `recover-stranded`'s
+  `--replace-binding-row` or `--drop-work-row`;
+- **retained pre-migration copies** (see "Upgrading a city migrated by gc
+  1.5.0"): one refusal names the clear, `gc storage migrate --from-work
+  --fleet-stopped`, as boot does. The clear refuses while a stranded row is
+  left, so settle those first.
+
+A closed stranded row, and a row that is infrastructure class only because
+of metadata (see "Repair in place: a work bead that carries a class key"),
+stay in the work store as they are, which is where a single-store city keeps
+them: the plan names them and the reverse goes on. A binding that converged
+before its copy manifest was recorded cannot be checked; the plan says so.
+
+Both reverses check each rig they return the same way, and these come first
+too: `--to-work` every rig with a store of its own, `--to-rigs` the rigs it
+names. A rig that was imported, or recorded clean, is relic-free: readers of
+its graph, orders and sessions rows skip its store, so an infrastructure row
+a raw writer put there afterwards is hidden from them, and `gc storage
+status` calls the rig stranded. The reverse gives the rig's store every class
+back (`--to-work`) or gives the rig its relic legs back (`--to-rigs`), so it
+classifies the rig's rows as `gc storage status` does, leaves out the rows it
+wrote, and refuses:
+
+- an **open stranded row** in the rig of the graph, orders or sessions class:
+  an open session or wait would run again, and an open workflow or order row
+  would run again. Close each one that must not come back with `bd close
+  <id>`, run from the rig's directory. Or carry them on:
+  `gc storage migrate --from-rigs --rig <rig> --fleet-stopped` copies them
+  into the binding, and the reverse brings them back with the rig's other
+  rows;
+- a **row under an id the rig's import moved** for a different bead, of any
+  class, open or closed: the reverse returns that bead under its id.
+  Re-create the rig's row under a new id.
+
+A closed stranded row, a row that is infrastructure class only because of
+metadata, and open stranded mail or nudges stay in the rig as they are, and
+the plan names them. Mail, external messaging and the nudge queue read only
+the city's store, split or not, so nothing delivers a message or a nudge
+from a rig's store. A rig
+still awaiting import hides nothing, because its relic legs serve it, so the
+reverse does not check it.
+
+A reverse resumed before R3 plans and checks again, and a row a raw writer
+put in a store since is refused the same way. While the reverse is open,
+every `gc storage` command these fixes run refuses, `recover-stranded`
+included, so on a resume the refusal names `--abort-reverse` first: abandon
+the reverse, settle the rows, then start it again. `bd close` works either
+way.
+
+Closed cross-store gates are not carried. Each row that waited on one gets
+back the edge the gate stood for, row -> blocker, from the gate's own
+metadata, where the row and the blocker land in one store; where they do
+not, the row records the edge as one the reverse drops. For a gate a
+migration minted, that row is the gate's owner. For a drain gate the runtime
+minted, it is each of the drain's items: the drain's control bead owns the
+gate but waits only on its items, so it gets no edge. A gate gc closed
+itself (released or retired by the gate lane, or closed by a workflow
+teardown) can open again: a live drain reopens it when its blocker holds
+again, so its edge comes back. An operator's close is final, so where the
+gate's edge would hold an open row on an unfinished blocker in one store,
+the reverse refuses instead (see above). `--to-rigs` takes out of the
+binding the closed gates of the rows it returns, those the rig's import
+minted and those the runtime minted for them since, which carry no import
+stamp, and refuses an open one. A gate that a row the binding keeps still
+waits on stays there with that row, and a gate whose owner stays in the
+binding stays there as it is. Records the clear wrote on work beads stay on
+them. An edge the reverse drops (one that would cross stores once it no
+longer joins its rows, or one onto a row no store holds) is recorded as
+`gc.migrated_cross_edges` on the row it moves, so a later import can restore
+it.
+
+Fields the destination store does not hold are not carried: a native Dolt
+work store keeps no step `ref` (the reverse copies it into `gc.step_ref` when
+that is absent, and prints how many), stamps its own `updated_at`, holds a
+parent as a parent-child edge (the reverse writes that edge for a row whose
+parent lands with it), and puts bd's infrastructure types (`message`,
+`agent`, `role` unless `types.infra` says otherwise) in its wisp tables,
+exactly as for a row created there. A proxied work store whose write leaf
+cannot keep a bead's id, status and timestamps is refused.
+
+### Returning one rig: `--to-rigs`
+
+`gc storage migrate --to-rigs --rig <rig> --fleet-stopped` undoes one rig's
+import (`--from-rigs`) and keeps the city split. Each `--rig` must name a rig
+this city configures with a store of its own, whose import marker and
+manifest are beside the binding. It snapshots the binding and
+the rigs, copies the rig's imported rows back into its store and proves them,
+then removes them from the binding (with their closed gates, those the import
+minted and those the runtime minted for them since, but not a gate a row the
+binding keeps still waits on) and renames the rig's
+import records, so the rig reads as awaiting import
+again and its relic legs serve it. `--from-rigs` imports it again. The same
+refusals apply, and `--abort-reverse` abandons it until the binding clear has
+begun; a rig whose clear has begun is finished by running `--to-rigs` again. A snapshot taken before a `--to-rigs` no longer restores: its records
+name the rig's import.
+
 ## Rolling back
 
 **Before cutover, rollback is free** — nothing moved, so nothing is lost. How
@@ -1526,8 +2513,9 @@ routed halfway, and `gc storage status` still prints the class map you are
 reading. Pointing the map back at `infra` then puts the convergence checks
 — marker, manifest, and the stranded-write re-check — back in play in one edit.
 
-**After cutover it is not.** The binding is the live infrastructure store, and
-everything written since the marker exists only there. The gc refusal messages
+**After cutover it is not**, short of `gc storage migrate --to-work` (above),
+which copies the binding back first. The binding is the live infrastructure
+store, and everything written since the marker exists only there. The gc refusal messages
 make that decision for you rather than leaving it to judgment: the sentence
 telling you to revert appears **only** when the binding has been read and
 proven to hold nothing. If gc cannot see the binding — an unmounted volume, a
@@ -1548,7 +2536,10 @@ state:
 - a binding whose volume is not mounted: with the note present, a missing
   marker refuses the boot instead of creating an empty binding;
 - a revert — `[storage.classes]` pointed back at `work`, or `[storage]`
-  deleted: boot refuses and names the restore below.
+  deleted: boot refuses. It names `gc storage migrate --to-work` first (put
+  `[storage]` back, then reverse; see "Reversing the split"), which keeps
+  every bead written since the cutover, and the restore below as the
+  fallback.
 
 Removing the note is your attestation that the work store holds the state you
 want served, or that the binding's contents are deliberately abandoned.
@@ -1558,11 +2549,17 @@ want served, or that the binding's contents are deliberately abandoned.
 This puts the pre-cutover infrastructure rows back into a `bd` work store, for
 a rollback after the clear. It restores the state **as of the cutover**: beads
 written to the binding since then are not in the backup and are lost by the
-rollback, and the fields listed under "What the backup holds" are not restored.
+rollback, and the fields the backup does not hold (see "What the backup holds,
+and what it does not") are not restored.
 That includes progress: a workflow step that was open at the cutover and
 finished in the binding afterwards comes back open, and the restored city
 dispatches it again. Check the binding (`gc bd show <id>` before the revert)
 for any step whose work must not run twice.
+Each row that was not closed comes back with the raw status `bd` held it in,
+a parked one included: the transform takes it from the entry's
+`source_status`, or `deferred` from its `indefinitely_deferred`. A backup an
+earlier gc wrote records neither, and its rows come back with gc's folded
+status, a parked one as `open`.
 Edge payloads (a `waits_for` gate's `{"gate":"any-children"}`) are not carried
 by `bd import`; a restored gate reads as the default, `all-children`. Verified
 with `bd` 1.3.2-rc.1. The transform marks every ephemeral and no-history row
@@ -1586,10 +2583,12 @@ notes stand — that refusal is what sent you here:
 B=<binding root>/infra.retained-source.jsonl
 
 # The rows, with their outbound edges and parent links, each ephemeral and
-# no-history row marked for bd's dolt_ignore'd tables.
+# no-history row marked for bd's dolt_ignore'd tables, and each row that was
+# not closed in the raw status bd held it in.
 cat > /tmp/gc-restore.jq <<'JQ'
 select(.bead)
 | .bead as $b
+| (.source_status // (if .indefinitely_deferred then "deferred" else null end)) as $raw
 | ([(.deps // [])[] | {issue_id, depends_on_id, type}]
    + (if $b.parent then [{issue_id: $b.id, depends_on_id: $b.parent, type: "parent-child"}] else [] end)
    | unique_by([.depends_on_id, .type])) as $deps
@@ -1598,6 +2597,7 @@ select(.bead)
 | .dependencies = $deps
 | if $b.from then .metadata = (($b.metadata // {}) + {from: $b.from}) else . end
 | if $b.ephemeral or $b.no_history then .wisp_plane = true else . end
+| if $raw and $b.status != "closed" then .status = $raw else . end
 JQ
 jq -c -f /tmp/gc-restore.jq "$B" > /tmp/gc-restore.jsonl
 gc bd import /tmp/gc-restore.jsonl
@@ -1696,8 +2696,11 @@ holds no infrastructure bead, and classifies any it finds against the recorded
 proven-copy manifest.
 
 - A bead the copy **never carried** is a write that landed in the work store
-  after the equality proof. It becomes a blocked boot that names the ids, and
-  the beads are intact in the work store. It never becomes silence.
+  after the equality proof. The city serves degraded: the boot names the ids
+  in a `storage.binding.stranded` event and a warning, and the beads are
+  intact in the work store. It never becomes silence. If the binding holds
+  one of those ids for a DIFFERENT bead, the boot is refused instead, because
+  the id would name two beads.
 - A bead the copy delivered that the work store still holds — a city migrated
   by gc 1.5.0, or a clear that was interrupted — is a second row under an id
   the binding owns. It becomes a blocked boot that names the repair command.

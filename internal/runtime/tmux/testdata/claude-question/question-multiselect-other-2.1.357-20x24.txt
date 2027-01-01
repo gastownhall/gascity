@@ -1,0 +1,24 @@
+
+❯ GO-REPRO multi
+
+────────────────────
+  Ask · Parts
+
+  │ Which parts
+  │ should the
+  │ change cover?
+    1. [ ] Small
+           Only
+           the bug
+           fix
+    2. [ ] Large
+           The
+           whole
+           module
+  ❯ 3. [ ] Type som…
+       Submit
+
+  enter to confirm
+  · ctrl+g to
+  edit in VS Code
+  · esc to cancel

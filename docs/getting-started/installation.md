@@ -27,10 +27,10 @@ for you; the other methods require manual installation.
 | jq | Yes | — | `brew install jq` | `apt install jq` | JSON processing |
 | git | Yes | — | (built-in) | (built-in) | Version control |
 | dolt | Yes | 2.6.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) | Beads data plane |
-| bd (Beads CLI) | Yes | 1.3.0 or newer | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Issue tracking |
+| bd (Beads CLI) | Yes | >= 1.4.0, < 1.6.0 | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Issue tracking |
 | flock | Yes | — | `brew install flock` | (built-in via util-linux) | File locking |
 | gh | Optional | — | `brew install gh` | [cli.github.com](https://cli.github.com/) | GitHub gate checks |
-| Go 1.27.3+ | Source only | 1.27.3 | `brew install go` | [golang.org](https://go.dev/dl/) | Compiler |
+| Go 1.27.5+ | Source only | 1.27.5 | `brew install go` | [golang.org](https://go.dev/dl/) | Compiler |
 | make | Source only | — | (built-in) | `apt install make` (or `build-essential`) | Drives `make install` |
 
 Use a final Dolt 2.6.0 or newer. Gas City's managed Dolt checks reject older
@@ -41,6 +41,17 @@ compromised eMudhra CA intermediates.
 `brew install gascity` installs a current `bd` along with `gc`. With another
 install method, install the latest
 [Beads release](https://github.com/gastownhall/beads/releases).
+
+A new city's `gc bd` runs only a bd whose command tree gc pins: bd 1.4.0,
+1.4.1, 1.4.2, 1.5.0 or 1.5.1, or a later 1.4 or 1.5 release that keeps every
+command and flag `gc bd` forwards unchanged. The supported range starts at bd 1.4.0.
+Put the real `bd` binary on `PATH`, not a mise or asdf shim or a wrapper
+script. With any other bd in the supported range, or a bd gc cannot check,
+`gc init` creates the city single-store and prints how to split it after you
+upgrade bd. `gc init --from` does the same with an
+example that carries the split in its `city.toml`, and refuses one that
+declares part of it in an include fragment, as `examples/storage` does; see
+[`gc init` Created a Single-Store City](/getting-started/troubleshooting#gc-init-created-a-single-store-city).
 
 An upgrade that moves an existing shared database to a newer Beads schema needs
 every client of that database upgraded together and a one-time `bd migrate
@@ -78,7 +89,10 @@ brew update
 brew upgrade gascity
 ```
 
-The `gascity` formula depends on `beads`, so this upgrades `bd` too.
+The `gascity` formula depends on `beads` but names no version, so Homebrew does
+not keep `gc` and `bd` in step for you. Check `bd version` afterwards, and run
+`brew upgrade beads` if it is behind. If you pinned `beads`, run
+`brew unpin beads` first.
 
 After upgrading, run `gc start` for each city. When the supervisor is still
 running the old binary, `gc start` restarts it on the new one, and it
@@ -99,7 +113,7 @@ brew uninstall gascity
 
 ## Direct download
 
-Release tarballs are published for every tagged version. Supported platforms:
+Release archives are published for every tagged version. Supported platforms:
 
 | OS | Architecture | Archive name |
 |----|-------------|--------------|
@@ -107,6 +121,13 @@ Release tarballs are published for every tagged version. Supported platforms:
 | macOS (darwin) | Intel (amd64) | `gascity_VERSION_darwin_amd64.tar.gz` |
 | Linux | x86_64 (amd64) | `gascity_VERSION_linux_amd64.tar.gz` |
 | Linux | ARM (arm64) | `gascity_VERSION_linux_arm64.tar.gz` |
+| Windows | x86_64 (amd64) | `gascity_VERSION_windows_amd64.zip` |
+| Windows | ARM (arm64) | `gascity_VERSION_windows_arm64.zip` |
+
+Windows archives are published from 1.6.0. The commands below are for macOS and
+Linux. On Windows, extract the zip and put `gc.exe` on your `PATH`; under
+[WSL 2](/getting-started/troubleshooting#wsl-windows-subsystem-for-linux), use
+the Linux archive.
 
 ### Download and install
 
@@ -180,7 +201,7 @@ using direct download. Homebrew handles this automatically.
 
 ## Build from source
 
-Requires `make` and Go 1.27.3+ (pinned in `go.mod` as 1.27.3).
+Requires `make` and Go 1.27.5+ (pinned in `go.mod` as 1.27.5).
 
 ```bash
 git clone https://github.com/gastownhall/gascity.git
