@@ -376,3 +376,78 @@ func TestCutoverForwardsErrorBearingLiveness(t *testing.T) {
 		}
 	})
 }
+
+// TestAttachmentClientCounts keeps the legacy boolean and its production seam
+// projection attached while any terminal client remains, without advertising
+// reliable attachment observation or stronger sleep capabilities.
+func TestAttachmentClientCounts(t *testing.T) {
+	attachedCmd := []string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"}
+	cases := []struct {
+		name, output string
+		want         bool
+		prepare      func(*fakeK8sOps)
+	}{
+		{name: "zero clients", output: "0\n"},
+		{name: "one client", output: "1\n", want: true},
+		{name: "two clients", output: "2\n", want: true},
+		{name: "twelve clients", output: "12\n", want: true},
+		{name: "whitespace around zero", output: " \t0\r\n"},
+		{name: "whitespace around one", output: " \t1\r\n", want: true},
+		{name: "whitespace around multiple clients", output: " \t2\r\n", want: true},
+		{name: "empty"},
+		{name: "whitespace only", output: " \t\r\n"},
+		{name: "nondecimal", output: "unknown\n"},
+		{name: "partial digits", output: "2 clients\n"},
+		{name: "negative", output: "-2\n"},
+		{name: "fraction", output: "1.5\n"},
+		{name: "no pod", output: "2\n", prepare: func(fake *fakeK8sOps) {
+			delete(fake.pods, "s")
+		}},
+		{name: "non-running pod", output: "2\n", prepare: func(fake *fakeK8sOps) {
+			addFailedPod(fake, "s", "s")
+		}},
+		{name: "pod discovery error", output: "2\n", prepare: func(fake *fakeK8sOps) {
+			fake.listErr = errors.New("pod list unavailable")
+		}},
+		{name: "attachment exec error", output: "2\n", prepare: func(fake *fakeK8sOps) {
+			fake.setExecResult("s", attachedCmd, "2\n", errors.New("exec unavailable"))
+		}},
+	}
+	for _, path := range []struct {
+		name string
+		seam bool
+	}{{name: "legacy"}, {name: "production seam", seam: true}} {
+		provider := func(fake *fakeK8sOps) runtime.Provider {
+			raw := newProviderWithOps(fake)
+			if path.seam {
+				return &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+			}
+			return raw
+		}
+		for _, tc := range cases {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				fake := newFakeK8sOps()
+				addRunningPod(fake, "s", "s")
+				hasSessionAlive(fake, "s")
+				fake.setExecResult("s", attachedCmd, tc.output, nil)
+				if tc.prepare != nil {
+					tc.prepare(fake)
+				}
+				if got := provider(fake).IsAttached("s"); got != tc.want {
+					t.Errorf("IsAttached with client count %q = %v, want %v", tc.output, got, tc.want)
+				}
+			})
+		}
+		t.Run(path.name+"/attachment remains best effort", func(t *testing.T) {
+			if provider(newFakeK8sOps()).Capabilities().CanReportAttachment {
+				t.Error("client-count parsing must not advertise reliable attachment reporting")
+			}
+		})
+		t.Run(path.name+"/sleep remains timed only", func(t *testing.T) {
+			p := provider(newFakeK8sOps()).(runtime.SleepCapabilityProvider)
+			if got := p.SleepCapability("s"); got != runtime.SessionSleepCapabilityTimedOnly {
+				t.Errorf("SleepCapability = %v, want TimedOnly", got)
+			}
+		})
+	}
+}
