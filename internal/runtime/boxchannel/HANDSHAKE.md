@@ -152,14 +152,14 @@ Each edge names the layer that ends it and what an observer sees.
 | Wrong SPKI pin (pinned mode) | TLS | Box's handshake fails inside `VerifyConnection`. No upgrade request, no hello, zero application bytes, zero handler calls. |
 | Untrusted, expired or wrong-host chain (system mode) | TLS | Same as above. |
 | TLS 1.2 offered | TLS | The handshake fails; no upgrade. |
-| Plain HTTP sent to the listener `Hub.Serve` runs | TLS | The TLS handshake fails, so the hub's handler never runs. When the first five bytes are `GET /`, `HEAD `, `POST `, `PUT /` or `OPTIO`, Go's server itself answers `400 Bad Request` ("Client sent an HTTP request to an HTTPS server") and closes; any other non-TLS bytes, including a `GET` or `PUT` with an absolute URL, are closed with no reply. Nothing is counted or registered. |
+| Plain HTTP sent to the listener `Hub.Serve` runs | TLS | The TLS handshake fails, so the hub's handler never runs. When the first five bytes are `GET /`, `HEAD `, `POST `, `PUT /` or `OPTIO`, Go's server itself answers `400 Bad Request` ("Client sent an HTTP request to an HTTPS server") and closes; any other HTTP request line, including a `GET` or `PUT` with an absolute URL, is closed with no reply. Nothing is counted or registered. |
 | Handler called without a completed TLS 1.3 handshake (not reachable through that listener) | HTTP | 426 before any work. Nothing is read, counted or registered. |
 | Hub not validly configured (no budget, liveness or authentication hook) | HTTP | 503 before the upgrade, after the 426 check. Verifier never called. |
 | Pre-auth slots full (cap + 1 concurrent unauthenticated connections) | HTTP | 503 before the upgrade. The dial fails with the 503 response; no websocket exists. |
 | Malformed hello, wrong stage, unknown or binary frame before auth | websocket | Close code 1008 |
 | Non-canonical launch id, stale pod UID, unsynced cache, verifier error | websocket | Close code 1008 |
 | Bad `proof_b` | websocket | Close code 1008 |
-| Entropy failure, proof computation failure, registration refused | websocket | Close code 1008 |
+| Entropy failure, proof computation failure, registration refused | websocket | Close code 1008. Counted as `entropy_failure`, `exporter_unavailable` and `register_failed`, respectively. |
 | TLS exporter unavailable | HTTP | 500 before the upgrade and before a slot is taken. Counted as `exporter_unavailable`. |
 | Whole-handshake deadline (silent after upgrade, or stalled after the hub proof) | websocket | Close code 1008 at the deadline, no data processed. Counted as `handshake_timeout`. |
 | Hello over the cap (cap + 1 bytes) | websocket | Close code **1009**, sent by the websocket library itself when the read limit trips. The hub's own 1008 follows on a connection that already holds a close and is not delivered. A hello of exactly the cap is read. No verifier call. Counted as `hello_too_large`. |
@@ -168,9 +168,10 @@ Each edge names the layer that ends it and what an observer sees.
 | Bad `proof_h` (box side) | websocket | Box closes with 1008 and sends no proof. |
 
 The generic close code is **1008** (`authCloseCode`). Every websocket-state
-negative shares it (the nine named T6 negatives), with one exception reviewed
-as ruling R6: an over-cap hello closes with the websocket library's own 1009,
-which the hub does not rewrite. The failure class (`stale_launch`,
+negative shares it (the nine named T6 negatives), with two exceptions that the
+websocket library sends itself and the hub does not rewrite: 1009 for an
+over-cap hello (reviewed as ruling R6) and 1002 for a frame that breaks the
+websocket protocol (below). The failure class (`stale_launch`,
 `malformed_hello`, `pod_cache_unsynced`, `pod_verifier_error`, `bad_proof`,
 `out_of_order`, `register_failed`, `entropy_failure`, `exporter_unavailable`,
 and the read failures `hello_too_large`, `handshake_timeout`, `read_failed`)
@@ -181,9 +182,9 @@ error log. The label carries no key, nonce, proof or input. A close frame the hu
 or box writes (`closeWith`) carries no reason text. A frame that breaks the
 websocket protocol itself (for example an unmasked client frame) is answered by
 the websocket library, before the hub sees a message, with close code 1002 and a
-fixed reason text such as `bad MASK`, which depends only on the frame header; the
-hub counts it as `read_failed`. This is a second library-sent code beside the
-1009 of ruling R6.
+short reason text, such as `bad MASK`, built only from bytes the peer itself
+sent; the hub counts it as `read_failed`. This is a second library-sent code
+beside the 1009 of ruling R6.
 
 A read failure is classified by cause: the read limit or the hello cap is
 `hello_too_large`, the whole-handshake deadline or any network timeout is
