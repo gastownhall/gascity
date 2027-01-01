@@ -202,7 +202,10 @@ guide:
 
 - **Server mode, no Dolt remote:** run `bd migrate schema` once, from one
   workspace. Leave the city running: `gc stop` would stop the Dolt server the
-  command needs.
+  command needs. If `gc start` failed before you migrated, the supervisor
+  retries the city about once a minute and starts it at the first retry after
+  the migration; until then, `gc start` repeats the old error. After the
+  migration, to start the city at once, run `gc stop`, then `gc start`.
 - **Server mode with a Dolt remote:** migrate from exactly one machine. Run
   `bd migrate schema` there first; a read such as `bd list` does not show
   the remote-migrate stops in server mode. If it prints an adopt, pull-first
