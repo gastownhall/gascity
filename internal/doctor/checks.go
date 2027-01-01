@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -600,27 +601,50 @@ func NewZombieSessionsCheck(cfg *config.City, cityName, sessionTemplate string, 
 // Name returns the check identifier.
 func (c *ZombieSessionsCheck) Name() string { return "zombie-sessions" }
 
+// isZombie is the classification Run and Fix share. A zombie is a session read
+// as running with its agent process dead. A read that fails, with
+// runtime.ErrSessionNotFound or any other error, says nothing about the session,
+// so the error is returned and the session is neither a zombie nor healthy.
+func (c *ZombieSessionsCheck) isZombie(sn string, processNames []string) (bool, error) {
+	live, err := runtime.ObserveLivenessWithError(c.sp, sn, processNames)
+	if err != nil {
+		return false, fmt.Errorf("observing session %q: %w", sn, err)
+	}
+	return live.Running && !live.Alive, nil
+}
+
 // Run checks for sessions where the session exists but the agent process is dead.
+// It warns, rather than reporting OK, while any session could not be observed.
 func (c *ZombieSessionsCheck) Run(_ *CheckContext) *CheckResult {
 	r := &CheckResult{Name: c.Name()}
-	var zombies []string
+	var zombies, unobserved []string
 	for _, a := range c.cfg.Agents {
 		if a.Suspended || len(a.ProcessNames) == 0 {
 			continue
 		}
 		sn := agent.SessionNameFor(c.cityName, a.QualifiedName(), c.sessionTemplate)
-		if c.sp.IsRunning(sn) && !c.sp.ProcessAlive(sn, a.ProcessNames) {
+		switch zombie, err := c.isZombie(sn, a.ProcessNames); {
+		case err != nil:
+			unobserved = append(unobserved, err.Error())
+		case zombie:
 			zombies = append(zombies, sn)
 		}
 	}
-	if len(zombies) == 0 {
+	var summary []string
+	if len(zombies) > 0 {
+		summary = append(summary, fmt.Sprintf("%d zombie session(s)", len(zombies)))
+	}
+	if len(unobserved) > 0 {
+		summary = append(summary, fmt.Sprintf("%d session(s) could not be observed", len(unobserved)))
+	}
+	if len(summary) == 0 {
 		r.Status = StatusOK
 		r.Message = "no zombie sessions"
 		return r
 	}
 	r.Status = StatusWarning
-	r.Message = fmt.Sprintf("%d zombie session(s)", len(zombies))
-	r.Details = zombies
+	r.Message = strings.Join(summary, ", ")
+	r.Details = slices.Concat(zombies, unobserved)
 	return r
 }
 
@@ -632,7 +656,8 @@ func (c *ZombieSessionsCheck) CanFix() bool { return true }
 // sessions, and an uncoordinated Stop here would race it. A zombie that is
 // already gone when Fix stops it — its tmux server died after the observation —
 // is fixed, so Fix stops through runtime.StopForCleanup and reports only a
-// stop that failed to remove a session.
+// stop that failed to remove a session. A session that cannot be observed is
+// left running, without an error: Run reports it.
 func (c *ZombieSessionsCheck) Fix(ctx *CheckContext) error {
 	if IsControllerRunning(ctx.CityPath) {
 		return errControllerRunningFixSkipped
@@ -642,7 +667,7 @@ func (c *ZombieSessionsCheck) Fix(ctx *CheckContext) error {
 			continue
 		}
 		sn := agent.SessionNameFor(c.cityName, a.QualifiedName(), c.sessionTemplate)
-		if c.sp.IsRunning(sn) && !c.sp.ProcessAlive(sn, a.ProcessNames) {
+		if zombie, err := c.isZombie(sn, a.ProcessNames); err == nil && zombie {
 			if err := runtime.StopForCleanup(c.sp, sn); err != nil {
 				return fmt.Errorf("killing zombie session %q: %w", sn, err)
 			}
