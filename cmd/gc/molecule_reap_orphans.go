@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -38,10 +39,11 @@ type reapOrphanResult struct {
 }
 
 // reapOrphanMolecules finds molecule roots left open with no runnable work and
-// closes their subtrees (crn-vbsr0). The molecule roots and their step
-// subtrees are graph beads, read and closed through graph; the attached target
-// beads are work beads, read through work, so the two may live in different
-// stores. A root qualifies when: (1) it is a
+// closes their subtrees (crn-vbsr0). A molecule's root and steps live together
+// in the graph store or, for v1 poured molecules on a split city, in the work
+// store, so both are scanned, at both tiers; a work-store root the graph store
+// also holds is a leftover copy and is skipped. The attached target beads are
+// work beads, always read through work. A root qualifies when: (1) it is a
 // non-terminal "molecule" bead; (2) it has at least one attached target bead
 // (metadata.molecule_id == root.ID) and every such target is terminal —
 // exactly the shape attachedMoleculeIsParked already protects, since #3474 is
@@ -55,14 +57,43 @@ type reapOrphanResult struct {
 // bead.closed / molecule.resolved pair the autoclose path records; a dry run
 // closes nothing and records nothing.
 func reapOrphanMolecules(graph beads.GraphStore, work beads.WorkStore, rec events.Recorder, opts reapOrphansOptions, stdout io.Writer) ([]reapOrphanResult, error) {
-	candidates, err := graph.List(beads.ListQuery{Type: "molecule"})
+	legs := []beads.MoleculeTarget{beads.GraphMolecule(graph)}
+	if !beads.SameStore(graph, work) {
+		legs = append(legs, beads.WorkMolecule(work))
+	}
+
+	var results []reapOrphanResult
+	for _, leg := range legs {
+		reaped, err := reapOrphanMoleculesInLeg(leg, graph, work, rec, opts, stdout)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, reaped...)
+	}
+	return results, nil
+}
+
+// reapOrphanMoleculesInLeg reaps the orphan molecules resident in leg, one of
+// the stores reapOrphanMolecules scans.
+func reapOrphanMoleculesInLeg(leg beads.MoleculeTarget, graph beads.GraphStore, work beads.WorkStore, rec events.Recorder, opts reapOrphansOptions, stdout io.Writer) ([]reapOrphanResult, error) {
+	candidates, err := leg.List(beads.ListQuery{Type: "molecule", TierMode: beads.FederatedReadTier})
 	if err != nil {
 		return nil, fmt.Errorf("listing open molecules: %w", err)
 	}
 
 	var results []reapOrphanResult
 	for _, root := range candidates {
-		orphan, err := isOrphanMolecule(graph, work, root)
+		if !leg.IsGraph() {
+			leftover, err := graphStoreHolds(graph, root.ID)
+			if err != nil {
+				return nil, err
+			}
+			if leftover {
+				continue
+			}
+		}
+
+		orphan, err := isOrphanMolecule(leg, work, root)
 		if err != nil {
 			return nil, fmt.Errorf("checking molecule %s: %w", root.ID, err)
 		}
@@ -76,7 +107,7 @@ func reapOrphanMolecules(graph beads.GraphStore, work beads.WorkStore, rec event
 			continue
 		}
 
-		closed, err := molecule.CloseSubtreeWithMetadata(beads.GraphMolecule(graph), root.ID, map[string]string{
+		closed, err := molecule.CloseSubtreeWithMetadata(leg, root.ID, map[string]string{
 			"close_reason": reapOrphanCloseReason,
 		})
 		if err != nil {
@@ -89,9 +120,23 @@ func reapOrphanMolecules(graph beads.GraphStore, work beads.WorkStore, rec event
 	return results, nil
 }
 
+// graphStoreHolds reports whether the graph store owns a bead with this id, in
+// which case a work-store bead with the same id is a leftover copy whose state
+// says nothing about the live molecule.
+func graphStoreHolds(graph beads.GraphStore, id string) (bool, error) {
+	_, err := graph.Get(id)
+	if errors.Is(err, beads.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking graph store for molecule %s: %w", id, err)
+	}
+	return true, nil
+}
+
 // isOrphanMolecule applies the crn-vbsr0 reap predicate to a single
-// candidate root. See reapOrphanMolecules for the full rationale.
-func isOrphanMolecule(graph beads.GraphStore, work beads.WorkStore, root beads.Bead) (bool, error) {
+// candidate root resident in leg. See reapOrphanMolecules for the full rationale.
+func isOrphanMolecule(leg beads.MoleculeTarget, work beads.WorkStore, root beads.Bead) (bool, error) {
 	if root.Type != "molecule" || convoycore.IsTerminalStatus(root.Status) {
 		return false, nil
 	}
@@ -111,7 +156,7 @@ func isOrphanMolecule(graph beads.GraphStore, work beads.WorkStore, root beads.B
 		}
 	}
 
-	subtree, err := molecule.ListSubtree(beads.GraphMolecule(graph), root.ID)
+	subtree, err := molecule.ListSubtree(leg, root.ID)
 	if err != nil {
 		return false, fmt.Errorf("listing subtree for molecule %s: %w", root.ID, err)
 	}
@@ -135,10 +180,16 @@ func isOrphanMolecule(graph beads.GraphStore, work beads.WorkStore, root beads.B
 	return true, nil
 }
 
-// beadWasEntered reports whether b has been touched since creation. Legacy
-// beads with a zero UpdatedAt are treated as untouched, matching
-// UpdatedBefore's documented CreatedAt fallback elsewhere in this package.
+// beadWasEntered reports whether b has been touched since creation. A status
+// other than open counts on its own, because some stores truncate timestamps
+// to whole seconds and a step claimed in the second it was created then has
+// equal timestamps. Legacy open beads with a zero UpdatedAt are treated as
+// untouched, matching UpdatedBefore's documented CreatedAt fallback elsewhere
+// in this package.
 func beadWasEntered(b beads.Bead) bool {
+	if b.Status != "" && b.Status != "open" {
+		return true
+	}
 	return !b.UpdatedAt.IsZero() && !b.UpdatedAt.Equal(b.CreatedAt)
 }
 
@@ -152,6 +203,7 @@ func newMoleculeReapOrphansCmd(stdout, stderr io.Writer) *cobra.Command {
 		Use:    "reap-orphans",
 		Short:  "Close molecule roots left open with no runnable work",
 		Hidden: true,
+		Args:   cobra.NoArgs,
 		Long: strings.TrimSpace(`
 Finds molecule roots whose attached target beads have all reached a terminal
 status and whose step descendants were never entered, then closes each

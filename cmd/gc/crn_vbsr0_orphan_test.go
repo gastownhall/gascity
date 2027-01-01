@@ -67,9 +67,9 @@ func liveShape(t *testing.T, store beads.Store) (string, string, []string) {
 	return target.ID, root.ID, steps
 }
 
-// TestCrnVbsr0_A_TargetCloseWithOpenStepsOrphans reproduces the reported bug on
-// the live shape: closing the target bead while steps are open reaps nothing.
-// This is the FAILING assertion — it documents current (defective) behavior.
+// TestCrnVbsr0_A_TargetCloseWithOpenStepsOrphans pins the parked guard on the
+// live shape: closing the target bead while steps are open leaves the molecule
+// subtree open.
 func TestCrnVbsr0_A_TargetCloseWithOpenStepsOrphans(t *testing.T) {
 	store := beads.NewMemStore()
 	targetID, rootID, steps := liveShape(t, store)

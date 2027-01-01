@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -209,6 +211,11 @@ func TestReapOrphans_OpenTargetIsNotReaped(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// An untouched step, so the open target is what prevents the reap rather
+	// than the zero-descendant guard.
+	if _, err := store.Create(beads.Bead{Title: "step", Type: "step", ParentID: root.ID}); err != nil {
+		t.Fatal(err)
+	}
 
 	var out bytes.Buffer
 	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, &out)
@@ -369,5 +376,157 @@ func TestReapOrphans_SplitStoresReadTargetsFromWorkStore(t *testing.T) {
 		if got.Status != "closed" {
 			t.Fatalf("graph bead %s status = %q, want closed", id, got.Status)
 		}
+	}
+}
+
+// TestReapOrphans_WorkResidentMoleculeIsReaped pins the work leg: a v1 poured
+// molecule lives on the work ledger even on a split city. It must be reaped
+// and announced exactly once, including on a single-store city where the graph
+// and work handles name the same store.
+func TestReapOrphans_WorkResidentMoleculeIsReaped(t *testing.T) {
+	forEachTopology(t, func(t *testing.T, e splitEnv) {
+		rootID, stepIDs := orphanShape(t, e.work, 2)
+
+		rec := events.NewFake()
+		results, err := reapOrphanMolecules(beads.GraphStore{Store: e.graphStore()}, beads.WorkStore{Store: e.work}, rec, reapOrphansOptions{}, io.Discard)
+		if err != nil {
+			t.Fatalf("reapOrphanMolecules: %v", err)
+		}
+		if len(results) != 1 || results[0].RootID != rootID {
+			t.Fatalf("results = %+v, want exactly root %s reaped", results, rootID)
+		}
+		for _, id := range append([]string{rootID}, stepIDs...) {
+			got, err := e.work.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != "closed" {
+				t.Errorf("work bead %s status = %q, want closed", id, got.Status)
+			}
+		}
+		for _, typ := range []string{events.BeadClosed, events.MoleculeResolved} {
+			got := eventsOfType(rec.Events, typ)
+			if len(got) != 1 || got[0].Subject != rootID {
+				t.Errorf("%s events = %+v, want exactly one for root %s", typ, got, rootID)
+			}
+		}
+	})
+}
+
+// TestReapOrphans_LeftoverWorkCopyIsNotReaped pins the copy skip: a storage
+// migration can leave a second copy of a graph-owned molecule in the work
+// store. The copy looks untouched while the live molecule is in flight, so the
+// graph store's ownership decides and the copy is left alone.
+func TestReapOrphans_LeftoverWorkCopyIsNotReaped(t *testing.T) {
+	graphMem := beads.NewMemStore()
+	workMem := beads.NewMemStore()
+
+	graphRoot, err := graphMem.Create(beads.Bead{Title: "mol-tdd-build", Type: "molecule"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graphStep, err := graphMem.Create(beads.Bead{Title: "step", Type: "step", ParentID: graphRoot.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graphMem.Update(graphStep.ID, beads.UpdateOpts{Status: strPtr("in_progress")}); err != nil {
+		t.Fatal(err)
+	}
+	copyID, _ := orphanShape(t, workMem, 1)
+	if copyID != graphRoot.ID {
+		t.Fatalf("fixture: work copy id %s != graph root id %s", copyID, graphRoot.ID)
+	}
+
+	rec := events.NewFake()
+	results, err := reapOrphanMolecules(beads.GraphStore{Store: graphMem}, beads.WorkStore{Store: workMem}, rec, reapOrphansOptions{}, io.Discard)
+	if err != nil {
+		t.Fatalf("reapOrphanMolecules: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none (the graph store owns %s)", results, copyID)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("leftover copy published %d events, want 0: %+v", len(rec.Events), rec.Events)
+	}
+}
+
+// TestReapOrphans_EphemeralRootIsReaped pins the candidate query's tier: an
+// ephemeral root is invisible to a default-tier read of an unwrapped store.
+func TestReapOrphans_EphemeralRootIsReaped(t *testing.T) {
+	store := beads.NewMemStore()
+	root, err := store.Create(beads.Bead{Title: "mol-tdd-build", Type: "molecule", Ephemeral: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "step", Type: "step", ParentID: root.ID}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := store.Create(beads.Bead{
+		Title:    "target work item",
+		Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: root.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(target.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, io.Discard)
+	if err != nil {
+		t.Fatalf("reapOrphanMolecules: %v", err)
+	}
+	if len(results) != 1 || results[0].RootID != root.ID {
+		t.Fatalf("results = %+v, want exactly ephemeral root %s reaped", results, root.ID)
+	}
+}
+
+// TestReapOrphans_RootWithoutDescendantsIsNotReaped pins the zero-descendant
+// guard: a bare root may still be instantiating.
+func TestReapOrphans_RootWithoutDescendantsIsNotReaped(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID, _ := orphanShape(t, store, 0)
+
+	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, io.Discard)
+	if err != nil {
+		t.Fatalf("reapOrphanMolecules: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none (root %s has no descendants)", results, rootID)
+	}
+}
+
+func TestBeadWasEntered(t *testing.T) {
+	created := time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		status  string
+		updated time.Time
+		want    bool
+	}{
+		{"equal timestamps and open", "open", created, false},
+		{"equal timestamps and in_progress", "in_progress", created, true},
+		{"zero UpdatedAt and open", "open", time.Time{}, false},
+		{"later UpdatedAt", "open", created.Add(time.Second), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := beads.Bead{Status: tt.status, CreatedAt: created, UpdatedAt: tt.updated}
+			if got := beadWasEntered(b); got != tt.want {
+				t.Errorf("beadWasEntered(%+v) = %v, want %v", b, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestReapOrphans_CommandRejectsArguments pins that an id argument is an error
+// rather than being ignored while every qualifying molecule is reaped.
+func TestReapOrphans_CommandRejectsArguments(t *testing.T) {
+	cmd := newMoleculeReapOrphansCmd(io.Discard, io.Discard)
+	if err := cmd.Args(cmd, []string{"gc-1"}); err == nil {
+		t.Error("Args accepted a positional argument, want an error")
+	}
+	if err := cmd.Args(cmd, nil); err != nil {
+		t.Errorf("Args rejected an empty argument list: %v", err)
 	}
 }
