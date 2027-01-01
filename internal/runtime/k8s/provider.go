@@ -1081,18 +1081,35 @@ func (p *Provider) ListRunningShared() bool { return true }
 // #{window_activity} of the session's windows, less the keystroke echo of
 // gc's own nudges and keys (see [Provider.poke]). #{session_activity} is
 // pinned at creation/attach time for a detached session and does not advance
-// when the agent prints output.
+// when the agent prints output. With no running pod the time is zero and the
+// error nil. Any other failed read wraps [runtime.ErrRuntimeUnavailable], so
+// a caller does not take a clock it could not read for an idle one.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	return p.pokes.Discount(name, p.rawActivity(context.Background(), name), p.clock()), nil
+	activity, err := p.readActivity(context.Background(), name)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return p.pokes.Discount(name, activity, p.clock()), nil
 }
 
-// rawActivity reads the session's raw activity clock, the newest
-// #{window_activity} of the in-pod tmux session's windows (zero if unknown).
-func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
+// readActivity reads the session's raw activity clock, the newest
+// #{window_activity} of the in-pod tmux session's windows, with the errors
+// [Provider.GetLastActivity] documents.
+func (p *Provider) readActivity(ctx context.Context, name string) (time.Time, error) {
 	activity, err := runtime.ReadTmuxWindowActivity(ctx, p, name, tmuxSession)
-	if err != nil {
-		return time.Time{}
+	switch {
+	case errors.Is(err, runtime.ErrSessionNotFound):
+		return time.Time{}, nil
+	case err != nil:
+		return time.Time{}, fmt.Errorf("reading k8s session %q activity: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}
+	return activity, nil
+}
+
+// rawActivity is [Provider.readActivity] for poke, which is best-effort about
+// the clock: zero if unknown.
+func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
+	activity, _ := p.readActivity(ctx, name)
 	return activity
 }
 

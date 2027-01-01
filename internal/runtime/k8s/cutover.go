@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -52,6 +53,12 @@ func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSe
 // into a false zombie observation.
 func (s *seamBackedProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
 	return s.raw.ObserveLivenessWithError(name, processNames)
+}
+
+// GetLastActivity passes through to the underlying provider, so a failed read
+// stays an error: the generic seam adapter observes activity without one.
+func (s *seamBackedProvider) GetLastActivity(name string) (time.Time, error) {
+	return s.raw.GetLastActivity(name)
 }
 
 // SleepCapability passes through to the underlying provider (non-seam).
