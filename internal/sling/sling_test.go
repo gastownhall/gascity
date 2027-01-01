@@ -1351,6 +1351,14 @@ func TestDoSlingToleratesWorkQueryMissForBeadThatIsNotUnclaimedReadyWork(t *test
 			seed: []beads.Bead{bead(func(b *beads.Bead) { b.Labels = []string{beadmeta.HoldExternalLabel} })},
 		},
 		{
+			name: "held by a label in another case",
+			seed: []beads.Bead{bead(func(b *beads.Bead) { b.Labels = []string{"Hold:External"} })},
+		},
+		{
+			name: "held by a padded label",
+			seed: []beads.Bead{bead(func(b *beads.Bead) { b.Labels = []string{" hold:external "} })},
+		},
+		{
 			name: "claimed while the probe ran",
 			seed: []beads.Bead{bead(nil)},
 			duringProbe: func(t *testing.T, store *beads.MemStore) {

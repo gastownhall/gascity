@@ -842,18 +842,23 @@ func populateSlingDepsCallbacks(deps *slingDeps, stderr io.Writer) {
 	deps.Notify = &cliNotifier{}
 	deps.DirectSessionResolver = cliDirectSessionResolver(stderr)
 	deps.Router = cliBeadRouter{deps: deps}
-	deps.WorkQueryProbe = cliWorkQueryProbe(deps.CityPath, deps.CityName, deps.Cfg, stderr)
+	deps.WorkQueryProbe = cliWorkQueryProbe(deps.CityPath, deps.CityName, deps.StoreRef, deps.Cfg, stderr)
 }
 
 // cliWorkQueryProbe implements sling.SlingDeps.WorkQueryProbe the way `gc hook`
 // polls an explicit target: the same query, env, dir and timeout resolution
 // (hookStoreQueryEnv + shellWorkQueryWithEnv), run across the store legs the
 // hook selects (workQueryProbeStores + bestStoreWithWork), so the probe answers
-// with the output a hook poll for that agent would act on. The one departure is
-// a leg that could not be built or read, which leaves a no-work answer
-// unproven; see missingHookStoreLeg and probeWorkQueryStores.
-func cliWorkQueryProbe(cityPath, cityName string, cfg *config.City, stderr io.Writer) func(a config.Agent) (string, error) {
+// with the output a hook poll for that agent would act on. It departs from the
+// hook in two cases that leave a no-work answer unproven, and returns an error
+// for each: a leg that could not be built or read (missingHookStoreLeg,
+// probeWorkQueryStores), and a bead in storeRef, the routed bead's store, when
+// that is a suspended rig the target's fan-out skips (suspendedBeadRigError).
+func cliWorkQueryProbe(cityPath, cityName, storeRef string, cfg *config.City, stderr io.Writer) func(a config.Agent) (string, error) {
 	return func(a config.Agent) (string, error) {
+		if err := suspendedBeadRigError(cityPath, storeRef, cfg, &a); err != nil {
+			return "", err
+		}
 		topo := cityQueryTopology(cityPath, cfg)
 		workQuery := a.EffectiveWorkQueryFor(topo)
 		workQuery = expandAgentCommandTemplate(cityPath, cityName, &a, cfg.Rigs, "work_query", workQuery, stderr)
@@ -877,6 +882,25 @@ func cliWorkQueryProbe(cityPath, cityName string, cfg *config.City, stderr io.Wr
 		}
 		return probeWorkQueryStores(workQuery, stores, shellWorkQueryWithEnv)
 	}
+}
+
+// suspendedBeadRigError returns an error when storeRef names a suspended rig and
+// a is city-scoped: the hook fan-out skips that rig until it resumes, so no
+// query answer can say whether the bead is visible. A rig-scoped agent's fan-out
+// keeps its own rig, so it is never affected.
+func suspendedBeadRigError(cityPath, storeRef string, cfg *config.City, a *config.Agent) error {
+	rig, ok := strings.CutPrefix(storeRef, "rig:")
+	if !ok || rig == "" || !agentIsCrossStoreEligible(a) {
+		return nil
+	}
+	st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
+	if err != nil {
+		return fmt.Errorf("loading suspension state: %w", err)
+	}
+	if buildEffectiveSuspendedRigNames(cfg, st)[rig] {
+		return fmt.Errorf("rig %s is suspended; its work is served after gc rig resume %s", rig, rig)
+	}
+	return nil
 }
 
 // workQueryProbeStores selects the store legs `gc hook` would query for a: the

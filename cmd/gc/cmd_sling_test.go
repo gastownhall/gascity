@@ -664,6 +664,32 @@ func TestDoSlingChecksEveryFederatedLegOfACityScopedTarget(t *testing.T) {
 	}
 }
 
+// TestDoSlingDoesNotReportAStrandForABeadInASuspendedRig covers a bead whose
+// store the hook fan-out skips on purpose: a city-scoped target never queries a
+// suspended rig, so an empty answer says nothing about the query's filters and
+// the sling records the suspension instead of reporting a strand.
+func TestDoSlingDoesNotReportAStrandForABeadInASuspendedRig(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Rigs:      []config.Rig{{Name: "riga", Path: t.TempDir(), Prefix: "BL", SuspendedOnStart: true}},
+	}
+	a := config.Agent{Name: "worker", Scope: "city", MaxActiveSessions: intPtr(1), WorkQuery: `printf '[]'`}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.Store = beadstest.Work(seededStore("BL-42"))
+	deps.StoreRef = "rig:riga"
+
+	if code := doSling(testOpts(a, "BL-42"), deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if want := "rig riga is suspended"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want to contain %q", stderr.String(), want)
+	}
+	if unwanted := "returns no work while the bead is ready"; strings.Contains(stderr.String(), unwanted) {
+		t.Errorf("stderr = %q, want it not to contain %q", stderr.String(), unwanted)
+	}
+}
+
 // TestCliWorkQueryProbeReportsAFanOutLegThatFailedToBuild covers a leg the hook
 // fan-out drops because its environment cannot be built: it never runs, so the
 // city leg's empty answer proves nothing and the sling records the missing leg

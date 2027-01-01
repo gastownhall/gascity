@@ -1226,10 +1226,7 @@ func beadAwaitsWorkQuery(ready []beads.Bead, beadID string) bool {
 		if b.ID != beadID {
 			continue
 		}
-		held := slices.ContainsFunc(beadmeta.DispatchHoldLabels, func(hold string) bool {
-			return slices.Contains(b.Labels, hold)
-		})
-		return b.Assignee == "" && !held
+		return b.Assignee == "" && !beadmeta.HasDispatchHold(b.Labels)
 	}
 	return false
 }
