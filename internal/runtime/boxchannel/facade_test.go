@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,44 +275,193 @@ func TestHubFacadeSystemTrustDoesNotPublishAPinOrPrivateCA(t *testing.T) {
 	}
 }
 
-// deadlineRecorder remembers the write deadline it was last given.
+// deadlineRecorder remembers the deadlines it was last given.
 type deadlineRecorder struct {
 	net.Conn
-	write time.Time
+	read, write time.Time
 }
 
-func (r *deadlineRecorder) SetReadDeadline(time.Time) error { return nil }
+func (r *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	r.read = t
+	return nil
+}
 
 func (r *deadlineRecorder) SetWriteDeadline(t time.Time) error {
 	r.write = t
 	return nil
 }
 
+type oneConnListener struct {
+	net.Listener
+	conn net.Conn
+}
+
+func (l oneConnListener) Accept() (net.Conn, error) { return l.conn, nil }
+
+// preAuthAccepted accepts raw through a hub's listener, as Serve does, with
+// one MaxPreAuth slot and deadline as the length of a phase.
+func preAuthAccepted(t *testing.T, deadline time.Duration, raw net.Conn) (*Hub, *trackedConn) {
+	t.Helper()
+	hub := &Hub{
+		cfg:   HubConfig{HandshakeDeadline: deadline},
+		peers: &preAuthBudget{clock: clock.Real{}, deadline: deadline, helloCap: 1, maxConnections: 1},
+		conns: map[*trackedConn]struct{}{},
+	}
+	conn, err := trackedListener{Listener: oneConnListener{conn: raw}, hub: hub}.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hub, conn.(*trackedConn)
+}
+
 func TestHubPreAuthWriteDeadlineStaysInsideItsPhase(t *testing.T) {
-	start := time.Now()
-	const phase, closeNotify = time.Second, 5 * time.Second
-	end := start.Add(phase)
+	const phase = 100 * time.Millisecond
+	// crypto/tls asks this much for its close_notify.
+	closeNotify := func(time.Time) time.Time { return time.Now().Add(5 * time.Second) }
 	for _, tc := range []struct {
-		name            string
-		readBy, writeBy time.Time
-		now, asked      time.Time
-		want            time.Time
+		name  string
+		after func(readsEnd, phaseEnd time.Time) time.Time // when to set the write deadline
+		asked func(phaseEnd time.Time) time.Time
+		calls int
+		kept  bool // the asked deadline is inside the phase and stands
 	}{
-		{name: "a phase's first deadline stands", readBy: end, now: start, asked: end, want: end},
-		{name: "a later one is cut to the phase end", writeBy: end, now: start, asked: start.Add(closeNotify), want: end},
+		{name: "a phase's first deadline stands", asked: func(end time.Time) time.Time { return end }, kept: true},
+		{name: "an earlier one stands", asked: func(end time.Time) time.Time { return end.Add(-phase / 2) }, kept: true},
+		{name: "a later one is cut to the phase end", asked: func(end time.Time) time.Time { return end.Add(time.Nanosecond) }},
+		{name: "the alert ends exactly at the phase end", asked: closeNotify},
 		{
-			name: "a peer still reading gets the grace after the phase", writeBy: end,
-			now: end, asked: end.Add(closeNotify), want: end.Add(closeNotifyGrace),
+			name:  "an expired read deadline ends the phase",
+			after: func(reads, _ time.Time) time.Time { return reads },
+			asked: func(end time.Time) time.Time { return end.Add(phase) },
 		},
 		{
-			name: "an expired read deadline ends the phase", readBy: end,
-			now: end.Add(time.Millisecond), asked: end.Add(phase), want: end.Add(time.Millisecond + closeNotifyGrace),
+			name:  "a peer still reading gets no time after the phase",
+			after: func(_, end time.Time) time.Time { return end },
+			asked: closeNotify,
+		},
+		{
+			name:  "repeated calls after the phase end cannot extend it",
+			after: func(_, end time.Time) time.Time { return end },
+			asked: closeNotify, calls: 3,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			conn := &trackedConn{readBy: tc.readBy, writeBy: tc.writeBy}
-			if got := conn.withinPhase(tc.asked, tc.now); !got.Equal(tc.want) {
-				t.Fatalf("write deadline = %v after the start, want %v", got.Sub(start), tc.want.Sub(start))
+			raw := &deadlineRecorder{}
+			_, conn := preAuthAccepted(t, phase, raw)
+			end := time.Now().Add(phase)
+			if err := conn.SetReadDeadline(end); err != nil {
+				t.Fatal(err)
+			}
+			if tc.after != nil {
+				<-time.After(time.Until(tc.after(raw.read, end)) + time.Millisecond)
+			}
+			for call := 0; call <= tc.calls; call++ {
+				asked := tc.asked(end)
+				want := end
+				if tc.kept {
+					want = asked
+				}
+				if err := conn.SetWriteDeadline(asked); err != nil {
+					t.Fatal(err)
+				}
+				if !raw.write.Equal(want) {
+					t.Fatalf("call %d: write deadline = %v past the phase end, want %v", call, raw.write.Sub(end), want.Sub(end))
+				}
+			}
+		})
+	}
+}
+
+func TestHubPreAuthReadsLeaveRoomForCloseNotifyInsideThePhase(t *testing.T) {
+	var reserves []time.Duration
+	for _, phase := range []time.Duration{100 * time.Millisecond, time.Second, 10 * time.Second} {
+		raw := &deadlineRecorder{}
+		_, conn := preAuthAccepted(t, phase, raw)
+		start := time.Now()
+		end := start.Add(phase)
+		if err := conn.SetReadDeadline(end); err != nil {
+			t.Fatal(err)
+		}
+		reserve := end.Sub(raw.read)
+		if reserve <= 0 || !raw.read.After(start) {
+			t.Fatalf("D=%v: reads end %v after the start, want after it and short of D", phase, raw.read.Sub(start))
+		}
+		reserves = append(reserves, reserve)
+		conn.upgrade()
+		if err := conn.SetReadDeadline(end); err != nil {
+			t.Fatal(err)
+		}
+		if !raw.read.Equal(end) {
+			t.Fatalf("D=%v: after the upgrade the read deadline moved by %v", phase, raw.read.Sub(end))
+		}
+	}
+	if reserves[1] != 10*reserves[0] || reserves[2] != 10*reserves[1] {
+		t.Fatalf("reserves for D=100ms, 1s, 10s = %v, want them to scale with D", reserves)
+	}
+}
+
+// closeGate is a socket whose first Close lasts until released. Like a TCP
+// connection, it answers a Close that overlaps that one at once.
+type closeGate struct {
+	net.Conn
+	calls            atomic.Int32
+	entered, release chan struct{}
+	err              error
+}
+
+func (g *closeGate) Close() error {
+	if g.calls.Add(1) > 1 {
+		return net.ErrClosed
+	}
+	close(g.entered)
+	<-g.release
+	return g.err
+}
+
+func preAuthSlots(hub *Hub) int {
+	hub.peers.mu.Lock()
+	defer hub.peers.mu.Unlock()
+	return len(hub.peers.active)
+}
+
+func TestHubPreAuthSlotIsHeldUntilTheSocketCloses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "a clean close"},
+		{name: "a failing close", err: errors.New("close failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &closeGate{entered: make(chan struct{}), release: make(chan struct{}), err: tc.err}
+			hub, conn := preAuthAccepted(t, time.Second, raw)
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- conn.Close() }()
+			<-raw.entered
+			if got := preAuthSlots(hub); got != 1 {
+				t.Fatalf("slots held while the socket is closing = %d, want 1", got)
+			}
+			go func() { second <- conn.Close() }()
+			// A Close that does not wait for the first one gets this long to
+			// give the slot away.
+			select {
+			case err := <-second:
+				second <- err
+			case <-time.After(100 * time.Millisecond):
+			}
+			if got := preAuthSlots(hub); got != 1 {
+				t.Fatalf("slots held after an overlapping Close = %d, want 1", got)
+			}
+			close(raw.release)
+			if err := <-first; !errors.Is(err, tc.err) {
+				t.Fatalf("Close = %v, want %v", err, tc.err)
+			}
+			<-second
+			hub.mu.Lock()
+			open := len(hub.conns)
+			hub.mu.Unlock()
+			if got := preAuthSlots(hub); got != 0 || open != 0 {
+				t.Fatalf("after Close: slots = %d, tracked sockets = %d, want none", got, open)
 			}
 		})
 	}

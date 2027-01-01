@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -486,5 +487,112 @@ func TestHubPreAuthReadingPeerStillGetsCloseNotifyAtTheDeadline(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Fatal("the hub closed a peer that still reads without sending close_notify")
+	}
+}
+
+// phaseDeadlines is a socket that notes each write deadline the hub hands it,
+// before closing it, that ends more than a phase after the phase began.
+type phaseDeadlines struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+
+	mu            sync.Mutex // guards the fields below
+	done          bool
+	reads, began  time.Time // the phase's read deadline and when it was set
+	writes        int
+	pastThePhases []time.Duration
+}
+
+func (c *phaseDeadlines) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	if now := time.Now(); t.After(now) && !t.Equal(c.reads) {
+		c.reads, c.began = t, now
+	}
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *phaseDeadlines) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	if !c.done && !t.IsZero() {
+		c.writes++
+		if over := t.Sub(c.began) - preAuthPhaseDeadline; over > 0 {
+			c.pastThePhases = append(c.pastThePhases, over)
+		}
+	}
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *phaseDeadlines) Close() error {
+	c.mu.Lock()
+	c.done = true
+	c.mu.Unlock()
+	err := c.Conn.Close()
+	c.once.Do(func() { close(c.closed) })
+	return err
+}
+
+func TestHubPreAuthNoWriteDeadlineOutlivesItsPhase(t *testing.T) {
+	const request = "GET / HTTP/1.1\r\nHost: probe\r\n\r\n"
+	for _, tc := range []struct {
+		name, request string
+		readsOneByte  bool
+	}{
+		{name: "silent"},
+		{name: "unread response", request: request},
+		{name: "slow TLS response", request: request, readsOneByte: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			t.Cleanup(func() { _ = server.Close(); _ = client.Close() })
+			raw := &phaseDeadlines{Conn: server, closed: make(chan struct{})}
+			armed, writes := make(chan struct{}), make(chan int, 4)
+			rig := newFacadeRigWithClock(t, func(cfg *HubConfig) {
+				cfg.HandshakeDeadline, cfg.MaxPreAuth = preAuthPhaseDeadline, 1
+			}, nil, func(listener net.Listener) net.Listener {
+				return &preAuthPhaseListener{Listener: listener, first: &preAuthPhaseWriteConn{Conn: raw, armed: armed, writes: writes}}
+			})
+			peer := tls.Client(client, facadeClientTLS(t, rig))
+			if err := peer.SetDeadline(time.Now().Add(testutil.GoroutineRaceTimeout)); err != nil {
+				t.Fatal(err)
+			}
+			if err := peer.Handshake(); err != nil {
+				t.Fatal(err)
+			}
+			started := time.Now()
+			close(armed)
+			if tc.request != "" {
+				if _, err := io.WriteString(peer, tc.request); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.readsOneByte {
+				select {
+				case <-writes:
+				case <-time.After(testutil.GoroutineRaceTimeout):
+					t.Fatal("server never attempted the TLS response write")
+				}
+				var first [1]byte
+				if _, err := client.Read(first[:]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-raw.closed:
+			case <-time.After(preAuthPhaseCloseBound):
+				t.Fatalf("server did not close the socket within %s", preAuthPhaseCloseBound)
+			}
+			t.Logf("raw_close=%s after_TLS_handshake product_deadline=%s", time.Since(started), preAuthPhaseDeadline)
+			raw.mu.Lock()
+			defer raw.mu.Unlock()
+			if raw.writes == 0 {
+				t.Fatal("the hub set no write deadline before closing")
+			}
+			if len(raw.pastThePhases) != 0 {
+				t.Fatalf("write deadlines ending after their phase, by: %v", raw.pastThePhases)
+			}
+		})
 	}
 }
