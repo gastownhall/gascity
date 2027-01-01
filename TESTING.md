@@ -2207,6 +2207,7 @@ golangci-lint; staticcheck findings are suppressed by check name
 | --- | --- |
 | `make lint` (= `make vet`) | `bazel build --keep_going --output_groups=nogo_fix //...`: every package's nogo analysis, no linking. |
 | `make lint-changed` | The same for the Bazel packages of changed Go files (`LINT_CHANGED_SCOPE=staged\|tracked\|worktree`); pre-commit uses `staged`. |
+| `make lint-gate` | For a merge gate that lints in a throwaway checkout: `make lint`, plus a failure that names any Go file no BUILD target lists (Bazel does not lint it; `scripts/lint-gate-unlisted.txt` holds the intended omissions) and `bazel test //tools/nogo/...`. It works in an output base of its own under `LINT_GATE_ROOT` (several GiB), which it removes again; see `scripts/lint-gate.sh`. |
 | `make lint-golangci`, `make vet-go` | golangci-lint and `go vet` outside Bazel, for the macOS quality job. The Linux nogo build does not compile darwin-only files; `//tools/darwincheck:darwin_check_test` ("Darwin compile and lint check" above) does, in the unit lane, so these two are the macOS job's own whole-tree pass. |
 
 `tools/nogo/config.json` scopes the analyzers the way golangci-lint saw the

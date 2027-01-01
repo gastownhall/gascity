@@ -81,3 +81,11 @@ lines only; a new integration-only test file costs one sorted record line.
 The shard rule is `i % shard_total == shard_index - 1` in
 `scripts/test-go-test-shard` (`TestRuntimeTmuxIntegrationShardUsesCheckedManifestOnLinux`
 restates it and runs each shard through the real script).
+
+## Lint gate cleanup
+
+`scripts/lint-gate.sh` protects live build folders with a marker flock when
+available, including across PID namespaces. Creation and sweeping share a
+short root lock so a new marker cannot be swept before it is locked. Bazel
+must not inherit the marker descriptor. Without flock, process checks are
+best effort; a run must never sweep its own folder, even without `ps`.
