@@ -260,6 +260,7 @@ else
   log_dir="$(mktemp -d "${TMPDIR:-/var/tmp}/gc-local-tests.XXXXXX")"
 fi
 export LOCAL_TEST_LOG_DIR="$log_dir"
+export TEST_LOCAL_PACKAGE_ROWS="$repo_root/scripts/go-test-package-rows"
 export TEST_LOCAL_GOPATH="$gopath_val"
 export TEST_LOCAL_GOCACHE="$gocache_val"
 export TEST_LOCAL_GOMODCACHE="$gomodcache_val"
@@ -316,7 +317,26 @@ run_fan_out() {
   safe_label="$(printf "%s" "$label" | tr -c "A-Za-z0-9._-" "_")"
   log="$LOCAL_TEST_LOG_DIR/${safe_label}.log"
 
-  echo "[$label] start"
+  nl="
+"
+  # Jobs run side by side and share this output. The lock keeps the block of
+  # one job in one piece; without flock(1) a long block can be split.
+  emit() {
+    if command -v flock >/dev/null 2>&1; then
+      flock "$LOCAL_TEST_LOG_DIR/.output.lock" cat || cat
+    else
+      cat
+    fi
+  }
+  # The job log is removed after a green run, so the package results go to the
+  # shared output. They are a report: failing to render them changes no result.
+  package_rows() {
+    [[ -n "${TEST_LOCAL_PACKAGE_ROWS:-}" ]] || return 0
+    "$TEST_LOCAL_PACKAGE_ROWS" "$log" ||
+      echo "[$label] warning: package results incomplete; job result is unchanged"
+  }
+
+  echo "[$label] start" | emit
   # The pane shell is pinned to /bin/sh, not forwarded from the caller: a test
   # tmux or herdr pane running zsh under a fresh HOME opens the new-user wizard,
   # which swallows the typed text (ga-yghhjf; mirrors Makefile TEST_ENV).
@@ -354,10 +374,13 @@ run_fan_out() {
     GOVCS="${GOVCS-}" \
     GOWORK="${GOWORK-}" \
     bash -lc "$command" >"$log" 2>&1; then
-    echo "[$label] ok"
+    rows="$(package_rows)"
+    printf "%s\n" ${rows:+"$rows"} "[$label] ok" | emit
   else
     status=$?
     : >"$LOCAL_TEST_LOG_DIR/${safe_label}.failed"
+    rows="$(package_rows)"
+    printf "%s" "${rows:+$rows$nl}" | emit
     echo "[$label] FAILED (exit ${status}); log: ${log}" >&2
     exit "$status"
   fi
