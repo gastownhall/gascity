@@ -1044,10 +1044,11 @@ func isWorkflowFile(rel string) bool {
 }
 
 // loadShellSources reads one repo file and returns the shell sources in it. It
-// reads the whole file only when its name or its first two bytes say shell.
-func loadShellSources(root, rel string) ([]shellSource, error) {
+// reads the whole file only when its name or its first two bytes say shell. stat
+// is os.Lstat to skip symlinks, or os.Stat to read through them.
+func loadShellSources(root, rel string, stat func(string) (fs.FileInfo, error)) ([]shellSource, error) {
 	abs := filepath.Join(root, filepath.FromSlash(rel))
-	info, err := os.Lstat(abs)
+	info, err := stat(abs)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil // tracked but deleted in the work tree
@@ -1094,7 +1095,8 @@ func discoverShellSources(root string) ([]shellSource, error) {
 }
 
 // walkShellSources is the non-git discovery: a walk of root that prunes the
-// directory names residencyPruned prunes.
+// directory names residencyPruned prunes. It reads through file symlinks,
+// because a local sandbox presents every input file as one.
 func walkShellSources(root string) ([]shellSource, error) {
 	var out []shellSource
 	err := filepath.WalkDir(root, func(p string, entry fs.DirEntry, err error) error {
@@ -1111,7 +1113,7 @@ func walkShellSources(root string) ([]shellSource, error) {
 		if err != nil {
 			return err
 		}
-		found, err := loadShellSources(root, filepath.ToSlash(rel))
+		found, err := loadShellSources(root, filepath.ToSlash(rel), os.Stat)
 		if err != nil {
 			return err
 		}
@@ -1144,7 +1146,7 @@ func gitShellSources(root string) ([]shellSource, error) {
 		if rel == "" {
 			continue
 		}
-		found, err := loadShellSources(root, rel)
+		found, err := loadShellSources(root, rel, os.Lstat)
 		if err != nil {
 			return nil, err
 		}
@@ -1183,6 +1185,26 @@ var pipefailCanaryDirs = []string{
 	"schemas/",
 	"test/agents/",
 	"tools/rbe/",
+}
+
+// A local sandbox presents every input file as a symlink, so the walk has to
+// read through one or it discovers nothing there.
+func TestWalkShellSourcesReadsThroughFileSymlinks(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "run.sh")
+	if err := os.WriteFile(target, []byte("#!/usr/bin/env bash\nset -o pipefail\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Symlink(target, filepath.Join(root, "run.sh")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	sources, err := walkShellSources(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 1 {
+		t.Fatalf("walk found %d shell sources through a symlink, want 1", len(sources))
+	}
 }
 
 // TestShellNoEarlyExitReaderUnderPipefail is the whole-repo guard. It lists
