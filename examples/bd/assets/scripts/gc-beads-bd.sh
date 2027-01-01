@@ -244,6 +244,11 @@ resolve_gc_helper_bin() {
 # unavailable"; this one is a verdict, and no native launch may follow it.
 GC_REFUSED_EXIT=3
 
+# GC_DEFERRED_EXIT is the exit code gc's dolt-state recover-managed gives when it
+# left a live server running because its restart is deferred. The recover
+# operation passes it on, so its caller can tell that the server was kept.
+GC_DEFERRED_EXIT=4
+
 # admit_managed_start asks gc whether this scope may start a managed Dolt, before
 # anything is created in it, and dies with gc's reason when gc refuses. Without
 # GC_BIN there is no gc to ask and the script runs natively; gc dolt start and
@@ -3102,6 +3107,7 @@ load_recover_managed_from_gc() {
     GC_RECOVER_HEALTHY="false"
     GC_RECOVER_RESTARTED="false"
     GC_RECOVER_HELPER_ERROR=""
+    GC_RECOVER_DEFERRED="false"
     [ -n "$gc_bin" ] || return 1
     GC_RECOVER_MANAGED_USED="true"
     # As in load_start_managed_from_gc: the helper's stderr is the reason the
@@ -3152,10 +3158,16 @@ load_recover_managed_from_gc() {
     done <<EOF
 $output
 EOF
+    # A failed recovery carries the helper's stderr in the caller's die message.
+    # On every other outcome, its diagnostics still have to reach stderr.
+    if [ -n "$GC_RECOVER_HELPER_ERROR" ] && { [ "$status" -eq 0 ] || [ "$parsed" != "true" ]; }; then
+        printf '%s\n' "$GC_RECOVER_HELPER_ERROR" >&2
+    fi
     if [ "$status" -ne 0 ] && [ "$parsed" != "true" ]; then
         GC_RECOVER_MANAGED_USED="false"
         return 1
     fi
+    [ "$status" -ne "$GC_DEFERRED_EXIT" ] || GC_RECOVER_DEFERRED="true"
     [ "$status" -eq 0 ]
 }
 
@@ -5487,6 +5499,10 @@ op_recover() {
             echo "detected read-only dolt server — restarting" >&2
         fi
         DOLT_PORT="$GC_RECOVER_PORT"
+        if [ "$GC_RECOVER_DEFERRED" = "true" ]; then
+            echo "dolt recovery via gc helper failed${GC_RECOVER_HELPER_ERROR:+: $GC_RECOVER_HELPER_ERROR}" >&2
+            exit "$GC_DEFERRED_EXIT"
+        fi
         die "dolt recovery via gc helper failed${GC_RECOVER_HELPER_ERROR:+: $GC_RECOVER_HELPER_ERROR}"
     fi
 

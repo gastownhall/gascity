@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **On Linux the supervisor service runs a Homebrew gc through Homebrew's
+  stable link, so `gc start` no longer refuses after `brew upgrade gascity`.**
+  On Linux gc sees the resolved path of the binary it runs, so the service
+  recorded a Homebrew gc's versioned keg,
+  `<prefix>/Cellar/gascity/<version>/bin/gc`, and after every upgrade
+  `gc start` refused with "refusing to hand the city to a supervisor running
+  a different gc installation" until you ran `gc supervisor install --force`.
+  After `~/.local/bin/gc` and `$GOPATH/bin/gc`, as before, the service now
+  records the formula's `<prefix>/opt/gascity/bin/gc` link, or else the
+  prefix's `bin/gc` link, when it leads to the running gc. A gc that runs
+  from outside every `PATH` directory, reached through some other link, is
+  recorded as the first `gc` on `PATH` that leads to it; the resolved path
+  is kept only when nothing does. After an upgrade the recorded link leads to
+  the new gc, so `gc start` restarts the supervisor on it, as for any
+  in-place upgrade. A service written by an earlier gc still names the old
+  keg, so the first `gc start` after upgrading refuses once more: the fix it
+  names (`gc supervisor install --force`, or `gc supervisor stop --wait` then
+  `gc start` when the upgrade removed the old keg) rewrites the service with
+  the stable link (#10488).
+
+- **The supervisor re-checks a city every minute again while bd refuses a
+  database that waits for a migration.** After `bd migrate schema`, a
+  server-mode city whose start bd had refused kept failing with the old
+  `schema version mismatch` error for up to an hour: since 1.6.0 the
+  supervisor parked every such failure as a structural init failure, because
+  the 60-second re-check of gc 1.5.2 (#9890, #9897) was never carried into
+  1.6. It is back, and reads bd 1.5's words as well as bd 1.4's: a city whose
+  database bd refuses until an operator migrates it (the read refusal, the
+  consent refusal, and the remote-migrate gate's refusal to auto-apply a
+  migration to a shared server or remote-backed database), or whose bd 1.4
+  refuses a database a bd 1.5 migrated, is re-checked every 60 seconds, so a
+  migrated city starts at the first check after its migration. The supervisor
+  log names the pending migration once, then each next check. A schema a
+  gateway server owns, a database past the beads library gc links, and an
+  older skew still wait an hour, and a changed bd binary still retries the
+  city at once. The server-mode steps in "Upgrading an Existing City" say so
+  (#10461).
+
 - **gc commands keep using the controller's storage containment check while a
   Beads Cloud work store is refusing or timing out reads.** When the
   controller's recheck fails only because the work store answered 503 or 429,
@@ -50,6 +88,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   store both of them read was read twice per run. The second collection now
   reuses the first one's good read when the repairs between them wrote nothing,
   and reads live again after any write.
+
+- **`gc hook --claim` no longer retires a workflow as skipped right after the
+  workflow's own drain.** A drain works the members of the convoy its
+  workflow root's `gc.input_convoy_id` names, so after a successful drain
+  every member of that convoy is closed. The claim-time check added in 1.6.0
+  (#6475) read that as input work finished elsewhere: the next claim closed
+  the root and its open steps with `gc.outcome=skipped` and the close reason
+  "hook --claim: input convoy work already terminal; nothing to do" before the
+  stages after the drain ran, and the source bead stayed open. Every
+  `build-basic` run stopped this way after its implementation drain, as did
+  the other builds that extend `build-base`, whose decompose stage points
+  `gc.input_convoy_id` at the implementation convoy it creates, and
+  `implement`, which drains the convoy it was launched on. A convoy that one
+  of the workflow's own drains took no longer counts as finished input, nor as
+  purged input (#8954) when the city later deletes it or its members. Input
+  that another workflow drained, or that was already terminal before the
+  workflow's own drain took it, still retires the workflow.
+
+- **`gc start` and `gc doctor` name a rig whose database bd refuses.** After
+  an upgrade, a rig behind bd's proxy (the default) whose database the pinned
+  bd refused to open (one that bd 1.3 left at v66, under bd 1.5) was left
+  unserved while the city started, as documented, but `gc start` exited 0 with
+  no `bd schema:` line for it, and the `bd-schema` check of `gc doctor` warned
+  that the pinned bd had reported nothing about the database. Only the
+  supervisor log said that the rig was left unserved, with its steps. bd's
+  refusal is now recorded as its warnings are, so `gc start`, `gc reload` and
+  the `bd-schema` check of `gc doctor` print the rig's `bd schema:` line with
+  the steps that migrate it. The start still succeeds and leaves the rig
+  unserved until it is migrated. The upgrade page says so (#10456).
 
 ## [1.6.1] - 2026-12-30
 

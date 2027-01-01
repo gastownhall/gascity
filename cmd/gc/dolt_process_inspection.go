@@ -110,6 +110,10 @@ func managedPIDFromPIDFileWithOptions(pidFile string, removeStale bool) int {
 	return pid
 }
 
+// managedDoltKernelListenerPID is findPortHolderPID's read of the kernel socket
+// tables. Tests replace it to take the path of a host that has none.
+var managedDoltKernelListenerPID = pidutil.ListenerPID
+
 // findPortHolderPID returns the PID listening on port. candidates are PIDs the
 // caller expects to own it (e.g. the PID recorded in runtime state); on Linux
 // they are checked first so the common "is it still ours" answer costs one
@@ -124,7 +128,7 @@ func findPortHolderPID(port string, candidates ...int) int {
 	if err != nil {
 		return 0
 	}
-	if pid, checked := pidutil.ListenerPID(int(portNum), candidates...); checked {
+	if pid, checked := managedDoltKernelListenerPID(int(portNum), candidates...); checked {
 		return pid
 	}
 	return findPortHolderPIDFromLsof(port)

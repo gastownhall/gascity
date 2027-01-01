@@ -21,10 +21,11 @@ import (
 // output. gc's cursor read (bd_schema_gap.go) cannot see every database: a
 // proxy that serves only bd's handshake is closed to it, and the pinned bd can
 // know a newer schema than the beads library linked into gc. bd says so
-// itself, on stderr: a read-only open warns and carries on (a provider-owned
-// scope's `bd ping`, which exits 0), and a write or a migrate refuses. gc
-// recognizes those messages here, in one table, and turns each into the
-// scope's remedy, keeping bd's own text beside it so the two cannot drift.
+// itself, on stderr: a read-only open warns and carries on where it can read
+// the database (a provider-owned scope's `bd ping`, which exits 0) and refuses
+// where it cannot, and a write or a migrate refuses. gc recognizes those
+// messages here, in one table, and turns each into the scope's remedy, keeping
+// bd's own text beside it so the two cannot drift.
 
 // bdSchemaRefusalKind is what bd's message asks of an operator.
 type bdSchemaRefusalKind int
@@ -208,11 +209,13 @@ func withoutBdConsentRecommendations(lines []string) []string {
 }
 
 // What the pinned bd last said about each scope's schema is kept per city in
-// bdSchemaObservedFile: provider-owned ops record it from bd's stderr
-// (noteBdSchemaOutput), in whichever process ran them (the supervisor, for a
-// city it runs), and the notices gc start, the boot lifecycle, gc reload and
-// gc doctor print read it back (observedBdSchemaRefusal). Reading it costs no
-// bd run: the op that wrote it ran anyway.
+// bdSchemaObservedFile: provider-owned ops record it from bd's stderr, a
+// warning on an op that succeeded (noteBdSchemaOutput) or a refusal on one
+// that failed (noteBdSchemaRefusal), in whichever process ran them (the
+// supervisor, for a city it runs), and the notices gc start, the boot
+// lifecycle, gc reload and gc doctor print read it back
+// (observedBdSchemaRefusal). Reading it costs no bd run: the op that wrote it
+// ran anyway.
 
 // bdSchemaObservedFile is where a city keeps it, under its runtime directory.
 func bdSchemaObservedFile(cityPath string) string {
@@ -286,8 +289,25 @@ func bdIdentity(bdPath string) string {
 // the next provider op that opens the database (the restart a migration's
 // steps end with). A city with no runtime directory yet records nothing.
 func noteBdSchemaOutput(cityPath, scopeRoot, bdPath, op, stderr string) {
-	refusal := parseBdSchemaRefusal(stderr)
-	if refusal == nil && !bdSchemaOpensDatabase[op] {
+	recordBdSchemaObservation(cityPath, scopeRoot, bdPath, parseBdSchemaRefusal(stderr), bdSchemaOpensDatabase[op])
+}
+
+// noteBdSchemaRefusal records bd's schema message in the stderr of a
+// provider-owned op that failed, as noteBdSchemaOutput records a warning on
+// one that succeeded: a refusal is what bd said about the database too, and
+// gc start, gc reload and gc doctor can name a scope gc cannot read only from
+// this record (#10456). Output with no schema message leaves the record as it
+// was: bd did not get to read the database, so its silence says nothing.
+func noteBdSchemaRefusal(cityPath, scopeRoot, bdPath, stderr string) {
+	recordBdSchemaObservation(cityPath, scopeRoot, bdPath, parseBdSchemaRefusal(stderr), false)
+}
+
+// recordBdSchemaObservation records refusal, bd's schema message about
+// scopeRoot, in the city's file. With no message (nil) it records that bd
+// opened the database with nothing to say, but only when opened says the op's
+// bd opened it; otherwise it leaves the file alone.
+func recordBdSchemaObservation(cityPath, scopeRoot, bdPath string, refusal *bdSchemaRefusal, opened bool) {
+	if refusal == nil && !opened {
 		return
 	}
 	bd := bdIdentity(bdPath)
