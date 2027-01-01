@@ -167,7 +167,7 @@ func (c *preAuthPhaseWriteConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-func preAuthPhaseBlockedWriter(t *testing.T) (*facadeRig, *preAuthTransportObserver, net.Conn, <-chan int) {
+func preAuthPhaseTLSOnlyPeer(t *testing.T) (*facadeRig, *preAuthTransportObserver, *tls.Conn, net.Conn, <-chan int) {
 	t.Helper()
 	serverPipe, clientPipe := net.Pipe()
 	t.Cleanup(func() { _ = serverPipe.Close(); _ = clientPipe.Close() })
@@ -191,10 +191,40 @@ func preAuthPhaseBlockedWriter(t *testing.T) (*facadeRig, *preAuthTransportObser
 	}
 	assertPreAuthPhaseSlot(t, rig, 1)
 	close(armed)
+	return rig, observer, peer, clientPipe, writes
+}
+
+func preAuthPhaseBlockedWriter(t *testing.T) (*facadeRig, *preAuthTransportObserver, net.Conn, <-chan int) {
+	t.Helper()
+	rig, observer, peer, rawPeer, writes := preAuthPhaseTLSOnlyPeer(t)
 	if _, err := io.WriteString(peer, "GET / HTTP/1.1\r\nHost: probe\r\nConnection: keep-alive\r\n\r\n"); err != nil {
 		t.Fatalf("complete HTTP request after TLS setup: %v", err)
 	}
-	return rig, observer, clientPipe, writes
+	return rig, observer, rawPeer, writes
+}
+
+func TestHubPreAuthSilentNonReadingPeerAfterTLS(t *testing.T) {
+	rig, observer, _, _, writes := preAuthPhaseTLSOnlyPeer(t)
+	started := time.Now()
+	t.Logf("normal_TLS_complete=true HTTP_request_bytes=0 client_read_bytes_after_TLS=0 initial_slots=1 linked_Go=%s", runtime.Version())
+	// This diagnostic runs before the rig or either peer is cleaned up. A
+	// corrected server may close without a TLS write, so observing a write is
+	// evidence of backpressure, rather than a prerequisite for a passing close.
+	t.Cleanup(func() {
+		rig.hub.peers.mu.Lock()
+		slots := len(rig.hub.peers.active)
+		rig.hub.peers.mu.Unlock()
+		select {
+		case size := <-writes:
+			t.Logf("before_client_cleanup elapsed=%s server_post_TLS_write_bytes=%d occupied_slots=%d", time.Since(started), size, slots)
+		default:
+			t.Logf("before_client_cleanup elapsed=%s no_post_TLS_write_observed occupied_slots=%d", time.Since(started), slots)
+		}
+	})
+	// Send no HTTP bytes and perform no read after the normal TLS handshake.
+	// The shared assertion requires actual raw Close, then slot zero and a
+	// fresh ordinary TCP/TLS peer taking the same sole slot, inside the bound.
+	assertPreAuthPhaseClosedAndReusable(t, rig, observer, started)
 }
 
 func TestHubPreAuthResponseWriteToNonReadingPeer(t *testing.T) {
