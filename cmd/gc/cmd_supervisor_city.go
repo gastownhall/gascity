@@ -379,6 +379,13 @@ func confirmCrossCitySupervisorImpact(cityPath string, promptOnImpact bool, stde
 	return false
 }
 
+// supervisorRegistryOnlyCommand reports whether commandName only adds a city
+// to the supervisor registry (gc init, gc register), as opposed to an
+// operational entry point such as gc start.
+func supervisorRegistryOnlyCommand(commandName string) bool {
+	return commandName == "gc init" || commandName == "gc register"
+}
+
 func registerCityWithSupervisor(cityPath string, stdout, stderr io.Writer, commandName string, showProgress bool) int {
 	return registerCityWithSupervisorNamed(cityPath, "", stdout, stderr, commandName, showProgress)
 }
@@ -417,7 +424,7 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 	// caller warn-and-proceed: the guard still prints the audit warning but
 	// never blocks, so a multi-city operator's routine start isn't held at an
 	// unbypassable prompt. See PR #2638 review.
-	promptOnImpact := commandName == "gc init" || commandName == "gc register"
+	promptOnImpact := supervisorRegistryOnlyCommand(commandName)
 	if !confirmCrossCitySupervisorImpact(cityPath, promptOnImpact, stderr) {
 		fmt.Fprintf(stderr, "%s: aborted by user (pass --yes to bypass the cross-city supervisor cycle check)\n", commandName) //nolint:errcheck // best-effort stderr
 		return 1
@@ -477,9 +484,16 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 
 	fmt.Fprintf(stdout, "Registered city '%s' (%s)\n", entry.EffectiveName(), entry.Path) //nolint:errcheck // best-effort stdout
 
-	if ensureSupervisorRunningHook(stdout, stderr) != 0 {
-		keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
-		return 1
+	// A registry-only command needs a running supervisor to reload, not a
+	// refreshed service: refreshing a live one rewrites its service file and
+	// restarts the supervisor every registered city runs under. It still
+	// starts a supervisor that is not running; gc start and gc supervisor
+	// install keep refreshing the service.
+	if !supervisorRegistryOnlyCommand(commandName) || supervisorAliveHook() == 0 {
+		if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
+			return 1
+		}
 	}
 	if reloadSupervisorHook(io.Discard, io.Discard) != 0 {
 		// The supervisor may be a zombie from a recent "gc supervisor stop" —
