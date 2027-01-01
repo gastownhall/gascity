@@ -169,7 +169,7 @@ func failureError(code failureCode) error {
 }
 
 // disconnected fails every pending call with errUnavailable, forgets the
-// declared capabilities and refuses new calls until connected supplies a new
+// declared capabilities and refuses new calls until install supplies a new
 // connection.
 func (d *dispatcher) disconnected() {
 	d.mu.Lock()
