@@ -16,9 +16,9 @@ import (
 // runtime package's setup-command helper, not an exec call in this package. Everything else goes through the bounded runner, so a new
 // herdr verb cannot reintroduce an exec with no deadline (ga-ikd8gj).
 var execSiteAllowList = map[string]string{
-	"client.go:runWithin":    "the bounded runner every herdr CLI verb goes through",
-	"client.go:launchServer": "the detached session-server launch (returns once started; only a reaper waits on it)",
-	"attach_other.go:Attach": "interactive `agent attach`: runs until the user detaches",
+	"client.go:runWithin":     "the bounded runner every herdr CLI verb goes through",
+	"client.go:launchServer":  "the detached session-server launch (returns once started; only a reaper waits on it)",
+	"attach.go:attachCommand": "the interactive herdr client Attach runs on the user's terminal, until the user leaves it",
 }
 
 // AT-H10: no exec.Command or exec.CommandContext call outside the allow-list.

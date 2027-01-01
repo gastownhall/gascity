@@ -284,7 +284,8 @@ const (
 	// answer to its own timeout (an error envelope) arrives before the kill.
 	herdrCLITimeoutMargin = 10 * time.Second
 	// herdrCLIWaitDelay bounds Output() after the process is killed or exits
-	// while a grandchild still holds stdout.
+	// while a grandchild still holds stdout. A herdr that exited 0 has
+	// answered, so abandoning its pipe then keeps the answer.
 	herdrCLIWaitDelay = 2 * time.Second
 )
 
@@ -335,6 +336,10 @@ func (c *client) runWithin(ctx context.Context, bound time.Duration, lead, decla
 		return nil, fmt.Errorf("herdr %v: %w", safe, err)
 	}
 	out, err := cmd.Output()
+	// exec reports ErrWaitDelay only for a process that exited 0.
+	if errors.Is(err, exec.ErrWaitDelay) && cctx.Err() == nil {
+		return out, nil
+	}
 	if err != nil {
 		safe, secrets := redactedArgv(args, declared)
 		if cerr := cctx.Err(); cerr != nil {
