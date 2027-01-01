@@ -613,3 +613,40 @@ func TestReconcileSessionBeads_ConfigDriftDefersPinnedNamedSession(t *testing.T)
 		t.Fatal("config_drift_deferred_key = empty, want pinned deferral recorded")
 	}
 }
+
+func TestStartGateDeferredNamedRestartResumesPastLease(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	const name = "seat"
+	env.cfg = &config.City{
+		Workspace:     config.Workspace{Name: "test-city"},
+		Agents:        []config.Agent{{Name: name, StartCommand: "true"}},
+		NamedSessions: []config.NamedSession{{Template: name, Mode: "always"}},
+	}
+	tp := driftResumeSessionIDCapableTemplateParams()
+	tp.SessionName, tp.TemplateName = name, name
+	env.desiredState[name] = tp
+	row := env.createSessionBead(name, name)
+	env.setSessionMetadata(&row, map[string]string{
+		namedSessionMetadataKey:      "true",
+		namedSessionIdentityMetadata: name,
+		namedSessionModeMetadata:     "always",
+		"session_key":                "00a33290-c714-48e4-8a06-12aad53d3ffd",
+		"started_config_hash":        runtime.CoreFingerprint(runtime.Config{Command: "old"}),
+		"state":                      string(sessionpkg.StateStartPending),
+		"pending_create_claim":       "true",
+		"pending_create_started_at":  env.clk.Now().Format(time.RFC3339),
+		"last_woke_at":               "",
+	})
+	memo := newStartDeferralMemo()
+	pass := memo.beginPass(map[string]struct{}{row.ID: {}})
+	pass.noteGateDeferred(row.ID)
+	pass.finish(context.Background())
+	env.startOptions = append(env.startOptions, withStartDeferralMemo(memo))
+	env.clk.Advance(pendingCreateNeverStartedTimeout + time.Minute)
+	if got := env.reconcile([]beads.Bead{row}); got != 1 {
+		t.Fatalf("started %d, want 1; state=%s; log: %s", got, env.sessionInfo(row.ID).MetadataState, env.stderr.String())
+	}
+	if got := env.sessionInfo(row.ID).SessionKey; got != row.Metadata["session_key"] {
+		t.Fatalf("restart lost its resume key: %q", got)
+	}
+}
