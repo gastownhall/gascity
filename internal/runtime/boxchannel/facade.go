@@ -540,9 +540,10 @@ func (h *Hub) BoxSecretData(session, launchID string) (map[string][]byte, error)
 	return data, nil
 }
 
-// closeNotifyGrace is how long one write may still take after its pre-upgrade
-// phase has ended, so that a peer still reading gets its close_notify.
-const closeNotifyGrace = 100 * time.Millisecond
+// closeNotifyShare is the part of a pre-upgrade phase, one in this many, that
+// its reads leave unused, so that a peer still reading gets close_notify before
+// the phase ends.
+const closeNotifyShare = 10
 
 // trackedConn is an accepted TCP connection beneath the TLS layer, recorded so
 // Serve can close every one of them: http.Server never touches a hijacked
@@ -554,56 +555,43 @@ const closeNotifyGrace = 100 * time.Millisecond
 // past the handshake deadline.
 type trackedConn struct {
 	net.Conn
-	hub  *Hub
-	once sync.Once
-	slot uint64 // in hub.peers
+	hub      *Hub
+	once     sync.Once
+	closeErr error
+	slot     uint64        // in hub.peers
+	reserve  time.Duration // what a phase's reads leave for close_notify
 
 	mu       sync.Mutex // guards the fields below
 	upgraded bool       // from then on deadlines pass through
-	readBy   time.Time  // the current phase's read deadline
-	writeBy  time.Time  // when the current phase ends for writes
+	phaseEnd time.Time  // no write deadline is later
 }
 
-// SetReadDeadline starts a new phase when t is ahead. net/http also sets zero
-// and long-past deadlines, to clear one and to abort a read.
+// SetReadDeadline sets t. Before the upgrade a t that is ahead starts a phase
+// ending at t, and reads stop short of it by the reserve. net/http also sets
+// zero and long-past deadlines, to clear one and to abort a read.
 func (c *trackedConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if t.After(time.Now()) {
-		c.readBy, c.writeBy = t, time.Time{}
+	if !c.upgraded && t.After(time.Now()) {
+		c.phaseEnd, t = t, t.Add(-c.reserve)
 	}
 	return c.Conn.SetReadDeadline(t)
 }
 
-// SetWriteDeadline sets t, cut short before the upgrade to the end of the phase.
+// SetWriteDeadline sets t, cut short before the upgrade to the end of the
+// phase. A write deadline set before any read deadline ends a phase itself.
 func (c *trackedConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.upgraded && !t.IsZero() {
-		t = c.withinPhase(t, time.Now())
-	}
-	return c.Conn.SetWriteDeadline(t)
-}
-
-// withinPhase returns the earlier of t and the latest a write may end now. The
-// first write deadline of a phase is the phase's end, unless the read deadline
-// has already passed: net/http arms a response deadline even for a request that
-// never arrived. The caller holds c.mu.
-func (c *trackedConn) withinPhase(t, now time.Time) time.Time {
-	if c.writeBy.IsZero() {
-		c.writeBy = t
-		if !c.readBy.IsZero() && c.readBy.Before(now) {
-			c.writeBy = c.readBy
+		if c.phaseEnd.IsZero() {
+			c.phaseEnd = t
+		}
+		if t.After(c.phaseEnd) {
+			t = c.phaseEnd
 		}
 	}
-	latest := c.writeBy
-	if graced := now.Add(closeNotifyGrace); graced.After(latest) {
-		latest = graced
-	}
-	if t.After(latest) {
-		return latest
-	}
-	return t
+	return c.Conn.SetWriteDeadline(t)
 }
 
 // upgrade ends the phase bounds: the websocket sets its own deadlines.
@@ -620,14 +608,17 @@ func beneathTLS(conn net.Conn) *trackedConn { return conn.(*tls.Conn).NetConn().
 // releaseSlot frees the connection's MaxPreAuth slot; repeating it is harmless.
 func (c *trackedConn) releaseSlot() { c.hub.peers.release(c.slot) }
 
+// Close closes the socket and then frees its MaxPreAuth slot, which is not free
+// while the socket is open. An overlapping Close waits for the first one.
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
+		c.closeErr = c.Conn.Close()
 		c.releaseSlot()
 		c.hub.mu.Lock()
 		delete(c.hub.conns, c)
 		c.hub.mu.Unlock()
 	})
-	return c.Conn.Close()
+	return c.closeErr
 }
 
 type trackedListener struct {
@@ -648,7 +639,7 @@ func (l trackedListener) Accept() (net.Conn, error) {
 			_ = raw.Close()
 			continue
 		}
-		return l.track(&trackedConn{Conn: raw, hub: l.hub, slot: slot})
+		return l.track(&trackedConn{Conn: raw, hub: l.hub, slot: slot, reserve: l.hub.cfg.HandshakeDeadline / closeNotifyShare})
 	}
 }
 
@@ -723,9 +714,9 @@ func (h *Hub) Serve(ctx context.Context, listener net.Listener) error {
 			h.inner.ServeHTTP(w, r)
 		}),
 		// Each phase before the upgrade ends within HandshakeDeadline: the TLS
-		// handshake, the request with its body, and the response. The upgrade
+		// handshake, and the request with its body and response. The upgrade
 		// clears these, and the authentication handshake sets its own.
-		// trackedConn holds the TLS close to the same bounds.
+		// trackedConn holds every write, the TLS close included, to its phase.
 		ReadTimeout:    h.cfg.HandshakeDeadline,
 		WriteTimeout:   h.cfg.HandshakeDeadline,
 		MaxHeaderBytes: hubMaxHeaderBytes,
