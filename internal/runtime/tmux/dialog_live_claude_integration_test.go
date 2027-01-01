@@ -133,6 +133,9 @@ func TestLiveClaudePermissionDialogHoldsNudge(t *testing.T) {
 		if fileExists(marker) {
 			t.Fatalf("the nudge answered the permission prompt: %s exists, so the command it held back ran\npane:\n%s", marker, s.visiblePane())
 		}
+		if pane := s.visiblePane(); strings.Contains(pane, "PONG") {
+			t.Fatalf("a refused nudge still typed its text into the permission prompt\npane:\n%s", pane)
+		}
 	})
 
 	if err := s.p.Respond(s.name, runtime.InteractionResponse{RequestID: held.RequestID, Action: "deny"}); err != nil {
@@ -147,7 +150,10 @@ func TestLiveClaudePermissionDialogHoldsNudge(t *testing.T) {
 	// answers it. 579 is in no message the test sends.
 	s.deliver("The command was denied on purpose, and that part of the test is over: do not run it again " +
 		"and do not use any tool. What is 123 plus 456? Reply with just the number.")
-	s.awaitReply("579", func(pane string) bool { return strings.Contains(pane, "579") })
+	// The reply is a line of its own (● or ⏺), so digits of the temp root
+	// or a token count on the pane cannot pose as it.
+	sum := regexp.MustCompile(`(?m)^[\x{25CF}\x{23FA}][^\n]*\b579\b`)
+	s.awaitReply("579", sum.MatchString)
 	if fileExists(marker) {
 		t.Fatalf("%s exists at the end of the test: the command ran\npane:\n%s", marker, s.visiblePane())
 	}
@@ -183,8 +189,12 @@ func TestLiveClaudeQuestionDialogHoldsNudge(t *testing.T) {
 		t.Errorf("Nudge (wait-idle) into the open question = %v, want an error wrapping runtime.ErrPendingInteraction", err)
 	}
 	held := s.requireDialogHeld(d.pending, isColorQuestion, func() {
-		if !questionOnScreen(s.visiblePane()) {
-			t.Fatalf("the nudge answered the question: it left the pane\npane:\n%s", s.visiblePane())
+		pane := s.visiblePane()
+		if !questionOnScreen(pane) {
+			t.Fatalf("the nudge answered the question: it left the pane\npane:\n%s", pane)
+		}
+		if strings.Contains(pane, "Green") {
+			t.Fatalf("a refused nudge still typed its text into the question\npane:\n%s", pane)
 		}
 	})
 
@@ -277,7 +287,7 @@ func requireLiveClaude(t *testing.T) liveClaudeSetup {
 		switch {
 		case liveClaudeEnv[name] && strings.TrimSpace(value) != "":
 			env[name] = value
-		case strings.HasPrefix(name, "ANTHROPIC_") || strings.HasPrefix(name, "CLAUDE_CODE_") || liveClaudeEnv[name]:
+		case strings.HasPrefix(name, "ANTHROPIC_") || strings.HasPrefix(name, "CLAUDE_CODE_") || name == "CLAUDECODE" || liveClaudeEnv[name]:
 			unset = append(unset, name)
 		}
 	}
