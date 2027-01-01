@@ -155,11 +155,22 @@ func tightenPrivateDir(path string) error {
 	if err := verifyHandleOwner(handle, path, sid); err != nil {
 		return err
 	}
-	if err := applyOwnerOnlyDACL(handle, sid, true); err != nil {
-		return fmt.Errorf("tightening private directory %q: %w", path, err)
-	}
-	if err := verifyHandleDACL(handle, sid, true); err != nil {
-		return fmt.Errorf("verifying private directory %q: %w", path, err)
+	// Setting an inheritable DACL makes Windows visit every entry under the
+	// directory to recompute what it inherits, so the cost grows with the
+	// number of entries: on a root holding thousands of session directories a
+	// call takes a large fraction of a second, and callers make many. A
+	// directory that already carries the owner-only DACL a previous call set
+	// (protected and auto-inherited) is left as it is.
+	if !hasAppliedOwnerOnlyDACL(handle, sid) {
+		if testHookPrivateDirDACLApplied != nil {
+			testHookPrivateDirDACLApplied(path)
+		}
+		if err := applyOwnerOnlyDACL(handle, sid, true); err != nil {
+			return fmt.Errorf("tightening private directory %q: %w", path, err)
+		}
+		if err := verifyHandleDACL(handle, sid, true); err != nil {
+			return fmt.Errorf("verifying private directory %q: %w", path, err)
+		}
 	}
 	return confirmPrivateDir(path, sid)
 }
@@ -167,6 +178,10 @@ func tightenPrivateDir(path string) error {
 // testHookPrivateDirOpened, when set, is called with the path of each
 // directory tightenPrivateDir has opened, before anything is read through it.
 var testHookPrivateDirOpened func(path string)
+
+// testHookPrivateDirDACLApplied, when set, is called with the path of each
+// directory tightenPrivateDir is about to set the owner-only DACL on.
+var testHookPrivateDirDACLApplied func(path string)
 
 // confirmPrivateDir establishes, through a handle that pins the directory, that
 // path names this user's owner-only directory.
@@ -603,6 +618,17 @@ func applyOwnerOnlyDACL(handle syscall.Handle, sid string, directory bool) error
 		return syscall.Errno(r1)
 	}
 	return nil
+}
+
+// hasAppliedOwnerOnlyDACL reports whether the directory behind handle carries
+// exactly the DACL applyOwnerOnlyDACL leaves on a directory: owner-only,
+// protected and marked auto-inherited.
+func hasAppliedOwnerOnlyDACL(handle syscall.Handle, sid string) bool {
+	got, err := handleDACLString(handle)
+	if err != nil {
+		return false
+	}
+	return got == "D:PAI"+ownerOnlyDACL(sid, true)[len("D:P"):]
 }
 
 func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) error {

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 // tmuxTmpdirFixtures returns a TMUX_TMPDIR directory, a symlink to it, and a
@@ -223,6 +224,7 @@ func systemdInstallReaching(t *testing.T, installed, next string, reachable bool
 		writeSystemdUnit(t, installed)
 	}
 	path := supervisorSystemdServicePath()
+	unit := supervisorSystemdServiceName()
 	oldRun, oldActive := supervisorSystemctlRun, supervisorSystemctlActive
 	t.Cleanup(func() { supervisorSystemctlRun, supervisorSystemctlActive = oldRun, oldActive })
 	var calls []string
@@ -231,7 +233,7 @@ func systemdInstallReaching(t *testing.T, installed, next string, reachable bool
 		return nil
 	}
 	supervisorSystemctlActive = func(service string) bool {
-		return service == "gascity-supervisor.service" && supervisorAliveHook() != 0 &&
+		return service == unit && supervisorAliveHook() != 0 &&
 			!slices.Contains(calls, "--user kill --kill-who=main --signal=SIGTERM "+service)
 	}
 	stubSupervisorSystemctlUserAvailable(t, reachable)
@@ -281,6 +283,7 @@ var errUnreachableUserManager = errors.New("exit status 1: Failed to connect to 
 func tmuxHome(t *testing.T) {
 	t.Helper()
 	homeDir := t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(homeDir))
 	t.Setenv("HOME", homeDir)
 	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
 }
@@ -339,7 +342,7 @@ func TestInstallSupervisorServiceWarmRefreshKeepingTmuxSockets(t *testing.T) {
 			tmuxHome(t)
 			stubRunningSupervisor(t, true, tc.running, nil)
 			code, stderr, calls, _ := systemdInstall(t, "old unit\n", tc.next)
-			if code != 0 || !slices.Contains(calls, "--user start gascity-supervisor.service") {
+			if code != 0 || !slices.Contains(calls, "--user start "+supervisorSystemdServiceName()) {
 				t.Fatalf("code %d, systemctl calls %v; want the warm refresh to start the refreshed unit; stderr=%q", code, calls, stderr)
 			}
 		})
@@ -367,7 +370,7 @@ func TestInstallSupervisorServiceLetsAnUnchangedUnitThrough(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, stderr, calls, _ := systemdInstall(t, unit, ""); code != 0 || slices.Contains(calls, "--user start gascity-supervisor.service") {
+	if code, stderr, calls, _ := systemdInstall(t, unit, ""); code != 0 || slices.Contains(calls, "--user start "+supervisorSystemdServiceName()) {
 		t.Fatalf("code %d, systemctl calls %v, stderr %q; want an install that restarts nothing", code, calls, stderr)
 	}
 }
@@ -407,7 +410,7 @@ func TestInstallSupervisorServiceIdleUnitStrandsAnsweringTmuxServers(t *testing.
 			}
 			code, stderr, calls, unchanged := systemdInstall(t, installed, next)
 			if !tc.refuse {
-				if code != 0 || !slices.Contains(calls, "--user start gascity-supervisor.service") {
+				if code != 0 || !slices.Contains(calls, "--user start "+supervisorSystemdServiceName()) {
 					t.Fatalf("code %d, systemctl calls %v; want the unit started; stderr=%q", code, calls, stderr)
 				}
 				return
@@ -449,7 +452,7 @@ func TestInstallSupervisorServiceLeavesAnUnreachableUserManagerToTheInstall(t *t
 	stubServiceManagers(t, "", errUnreachableUserManager, "")
 	stubLiveTmuxSockets(t, tmux.SocketDir(""), "gc-city")
 	code, stderr, calls, unchanged := systemdInstallReaching(t, "old unit\n", shortTmuxTmpDir(t), false)
-	if code != 1 || !unchanged || slices.Contains(calls, "--user start gascity-supervisor.service") {
+	if code != 1 || !unchanged || slices.Contains(calls, "--user start "+supervisorSystemdServiceName()) {
 		t.Fatalf("code %d, systemctl calls %v, unit unchanged %v, stderr %q; want an install that writes and starts nothing", code, calls, unchanged, stderr)
 	}
 	if !strings.Contains(stderr, "per-user systemd instance is not available") || strings.Contains(stderr, "Refusing to start the supervisor") {
@@ -627,7 +630,7 @@ func TestTmuxSocketGuardsPlaceARelativeTmuxTmpdirInTheSupervisorsDirectory(t *te
 			switch {
 			case tc.refuse && (code != 1 || len(calls) != 0 || !unchanged || !strings.Contains(stderr, tmux.SocketDir(sockets))):
 				t.Fatalf("code %d, systemctl calls %v, unit unchanged %v, stderr %q; want a refusal naming %s that touches nothing", code, calls, unchanged, stderr, tmux.SocketDir(sockets))
-			case !tc.refuse && (code != 0 || !slices.Contains(calls, "--user start gascity-supervisor.service")):
+			case !tc.refuse && (code != 0 || !slices.Contains(calls, "--user start "+supervisorSystemdServiceName())):
 				t.Fatalf("code %d, systemctl calls %v, stderr %q; want the warm refresh to start the refreshed unit", code, calls, stderr)
 			}
 		})
@@ -789,7 +792,7 @@ func TestEnsureSupervisorRunningLegsWithAnUnreachableUserManager(t *testing.T) {
 	stubLiveTmuxSockets(t, tmux.SocketDir(""), "gc-city")
 
 	code, stderr, calls, unchanged := systemdInstallReaching(t, "old unit\n", "", false)
-	if code != 1 || !unchanged || slices.Contains(calls, "--user start gascity-supervisor.service") || !strings.Contains(stderr, "per-user systemd instance is not available") {
+	if code != 1 || !unchanged || slices.Contains(calls, "--user start "+supervisorSystemdServiceName()) || !strings.Contains(stderr, "per-user systemd instance is not available") {
 		t.Fatalf("install: code %d, systemctl calls %v, unit unchanged %v, stderr %q; want installSupervisorSystemd's unreachable-manager failure", code, calls, unchanged, stderr)
 	}
 	var forkStderr bytes.Buffer

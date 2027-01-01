@@ -108,6 +108,10 @@ type Formula struct {
 	// Steps defines the work items to create.
 	Steps []*Step `json:"steps,omitempty"`
 
+	// Scopes declares scope membership by step id. Resolve stamps it onto the
+	// final steps after extends; see ScopeDecl.
+	Scopes []*ScopeDecl `json:"scope,omitempty" toml:"scope,omitempty"`
+
 	// Template defines expansion template steps (for TypeExpansion formulas).
 	// Template steps use {target} and {target.description} placeholders
 	// that get substituted when the expansion is applied to a target step.
@@ -1175,18 +1179,21 @@ func validateEngineMintedKindMetadata(steps []*Step, errs *[]string, prefix stri
 }
 
 // sessionStepType, sessionStepLabel, startupHealthStepType,
-// convergenceStepType and opStepType are the marks of a controller-owned row
-// (a test pins the check against coordclass.ControllerOwned): a session row,
-// which only the session verbs mint, a startup-health episode, which only the
-// controller records, a convergence root, which only the convergence handler
-// creates, and an operation-journal row, which only the operation journal
-// writes.
+// convergenceStepType, opStepType and stalledBeadEpisodeStepType are the marks
+// of a controller-owned row (a test pins the check against
+// coordclass.ControllerOwned and the stalled-bead mark against
+// beadstall.EpisodeBeadType): a session row, which only the session verbs
+// mint, a startup-health episode, which only the controller records, a
+// convergence root, which only the convergence handler creates, an
+// operation-journal row, which only the operation journal writes, and a
+// stalled-bead episode, which only the stalled-bead alarm records.
 const (
-	sessionStepType       = "session"
-	sessionStepLabel      = "gc:session"
-	startupHealthStepType = "startup-health-episode"
-	convergenceStepType   = "convergence"
-	opStepType            = "op"
+	sessionStepType            = "session"
+	sessionStepLabel           = "gc:session"
+	startupHealthStepType      = "startup-health-episode"
+	convergenceStepType        = "convergence"
+	opStepType                 = "op"
+	stalledBeadEpisodeStepType = "stalled-bead-episode"
 )
 
 // sessionVerbs names the session verbs that create a session row.
@@ -1207,6 +1214,8 @@ func controllerOnlyType(typ string) string {
 		return "makes a convergence root, which only the convergence handler creates"
 	case strings.EqualFold(t, opStepType):
 		return "makes an operation-journal row, which only the operation journal writes"
+	case strings.EqualFold(t, stalledBeadEpisodeStepType):
+		return "makes a stalled-bead episode, which only the stalled-bead alarm records"
 	case strings.EqualFold(t, messageStepType):
 		return "makes a mail message, which only the mail routes create (POST /v0/city/{cityName}/mail, gc mail)"
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -199,9 +200,12 @@ func (h heldTurnHook) ProgramStatusHoldRead(name string) (runtime.ProgramHoldRea
 }
 
 // Kills a veto that reaches past its scope: a provider that does not
-// declare the hold, a pane that does not, and the switch at shadow or off
-// each bypass as today, typing at once; a turn on the screen holds as
-// today, with no record read; and only shadow records starved_bypass.
+// declare the hold bypasses as today under any switch, typing at once, with
+// no record read and, outside shadow, no starved_bypass recorded; a turn on
+// the screen holds as today, with no record read. A declaring provider
+// under off or shadow holds (TestStarvedBypassHeldWithoutARecord), and so
+// does one under on whose record does not decide
+// (TestStarvedBypassHeldOnAnUndecidedRecord).
 func TestStarvedBypassUnvetoedOutsideItsScope(t *testing.T) {
 	for _, c := range []struct {
 		name         string
@@ -212,17 +216,15 @@ func TestStarvedBypassUnvetoedOutsideItsScope(t *testing.T) {
 		reads        int
 	}{
 		{"provider undeclared", runtime.ProgramStatusOn, "on", false, true, 0},
-		{"pane undeclared", runtime.ProgramStatusOn, "on", true, false, 2}, // the gate's read and the send look's
-		{"switch shadow", runtime.ProgramStatusShadow, "shadow", true, true, 0},
-		{"switch off", runtime.ProgramStatusOff, "off", true, true, 0},
+		{"provider undeclared, switch shadow", runtime.ProgramStatusShadow, "shadow", false, true, 0},
+		{"provider undeclared, switch off", runtime.ProgramStatusOff, "off", false, true, 0},
+		{"provider undeclared, switch unset", runtime.ProgramStatusOff, "", false, true, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			q := newHeldQueue(t, c.mode, runtime.ProgramWorking, c.city, c.providerHold)
 			q.fake.SetProgramHold(q.target.sessionName, c.paneHold)
 			var got []runtime.ProgramStatusComparison
-			if c.mode == runtime.ProgramStatusShadow {
-				q.fake.ProgramShadowSink = func(cmp runtime.ProgramStatusComparison) { got = append(got, cmp) }
-			}
+			q.fake.ProgramShadowSink = func(cmp runtime.ProgramStatusComparison) { got = append(got, cmp) }
 			if !q.pass(t) {
 				t.Fatal("the starved pass did not deliver as today")
 			}
@@ -231,6 +233,126 @@ func TestStarvedBypassUnvetoedOutsideItsScope(t *testing.T) {
 			}
 			if n := q.fake.CountCalls("ProgramStatusHoldRead", q.target.sessionName); n != c.reads {
 				t.Fatalf("%d hold reads, want %d", n, c.reads)
+			}
+			if c.mode == runtime.ProgramStatusShadow {
+				return
+			}
+			for _, cmp := range got {
+				if cmp.Point == runtime.ProgramPointStarvedBypass {
+					t.Fatalf("starved_bypass recorded under %s: %+v", c.mode, cmp)
+				}
+			}
+		})
+	}
+
+	q := newHeldQueue(t, runtime.ProgramStatusOn, runtime.ProgramWorking, "on", true)
+	q.sp.running = true
+	if q.pass(t) || len(q.sends()) != 0 {
+		t.Fatalf("a turn on screen: sends %+v, want held as today", q.sends())
+	}
+	if n := q.fake.CountCalls("ProgramStatusHoldRead", q.target.sessionName); n != 0 {
+		t.Fatalf("a turn on screen took %d hold reads, want none", n)
+	}
+}
+
+// Kills an on switch that guards less than off: under program_status =
+// "on" the builtin codex (resolved as a city resolves it) declares
+// hold_mid_turn, so only a fresh read of its program's record that decides
+// and shows no working turn opens the starved bypass. A record that does
+// not decide (silent, cleared, its reader lost, the pane not armed or not
+// declaring the hold) leaves the screen's look alone, the look that aborted
+// 9 of 16 long Codex turns (#8840), so the pass holds as it does without a
+// record under off: nothing sent, claimed or charged, after one record
+// read, however many passes ask.
+func TestStarvedBypassHeldOnAnUndecidedRecord(t *testing.T) {
+	now := time.Now()
+	working := holdPaneRow(runtime.ProgramStatusOn, runtime.ProgramWorking, now)
+	silent := working
+	silent.RecordForm, silent.Record = runtime.ProgramRecordAbsent, runtime.ProgramStatus{}
+	cleared := working
+	cleared.Record = runtime.ProgramStatus{Nonce: "r1.%3", Seq: 3, Progress: -1, Reported: true}
+	readerLost := working
+	readerLost.TapLiveness = runtime.ProgramTapGone
+	notArmed := working
+	notArmed.Tap, notArmed.HoldDeclared = "", false
+	paneUndeclared := working
+	paneUndeclared.HoldDeclared = false
+	for _, c := range []struct {
+		name string
+		row  runtime.ProgramPaneRow
+	}{
+		{"silent", silent},
+		{"cleared", cleared},
+		{"reader lost", readerLost},
+		{"not armed", notArmed},
+		{"pane undeclared", paneUndeclared},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q := newHeldQueue(t, runtime.ProgramStatusOn, runtime.ProgramWorking, "on", true)
+			q.target = resolveNudgeTargetFromSessionInfo(q.dir, codexAgentCity("on"), session.Info{
+				ID: q.target.sessionID, SessionNameMetadata: q.target.sessionName, Template: "worker", Provider: "codex", SessionOrigin: "manual",
+			})
+			if !q.target.programHoldDeclared() {
+				t.Fatal("the builtin codex under switch on does not declare hold_mid_turn")
+			}
+			q.fake.SetProgramPane(q.target.sessionName, c.row)
+			for pass := 1; pass <= 2; pass++ {
+				if q.pass(t) || len(q.sends()) != 0 {
+					t.Fatalf("pass %d: a starved pass on an undecided record delivered: sends %+v", pass, q.sends())
+				}
+				if p, f, a := q.queue(t); p != 1 || f != 0 || a != 0 {
+					t.Fatalf("pass %d: queue pending %d in-flight %d attempts %d, want the item pending, unclaimed and uncharged", pass, p, f, a)
+				}
+				if n := q.fake.CountCalls("ProgramStatusHoldRead", q.target.sessionName); n != pass {
+					t.Fatalf("pass %d: %d hold reads, want one per held pass", pass, n)
+				}
+			}
+		})
+	}
+}
+
+// Kills the starved bypass typing into a running turn on the screen's look
+// alone (the 9 of 16 long Codex turns #8840 measured): with the [session]
+// program_status switch unset, off or shadow, nothing reads the program's
+// own record to check that look, so a target whose provider declares
+// hold_mid_turn (the builtin codex, resolved here as a city resolves it)
+// never takes the bypass. A starved item on a session whose activity clock
+// never quiets stays pending, unclaimed, uncharged and untyped, however
+// many passes ask, though the screen shows no turn; once the session reads
+// quiet the quiescence gate delivers it once, on the default path, and no
+// later pass sends it again. Under shadow the bypass's verdict is still
+// recorded beside the record's.
+func TestStarvedBypassHeldWithoutARecord(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mode runtime.ProgramStatusMode
+		city string
+	}{
+		{"switch unset", runtime.ProgramStatusOff, ""},
+		{"switch off", runtime.ProgramStatusOff, "off"},
+		{"switch shadow", runtime.ProgramStatusShadow, "shadow"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q := newHeldQueue(t, c.mode, runtime.ProgramWorking, c.city, true)
+			q.target = resolveNudgeTargetFromSessionInfo(q.dir, codexAgentCity(c.city), session.Info{
+				ID: q.target.sessionID, SessionNameMetadata: q.target.sessionName, Template: "worker", Provider: "codex", SessionOrigin: "manual",
+			})
+			if !q.target.holdMidTurnWithoutRecord() {
+				t.Fatalf("the builtin codex under switch %q does not read as declaring hold_mid_turn without a record", c.city)
+			}
+			var got []runtime.ProgramStatusComparison
+			q.fake.ProgramShadowSink = func(cmp runtime.ProgramStatusComparison) { got = append(got, cmp) }
+
+			for pass := 1; pass <= 3; pass++ {
+				if q.pass(t) || len(q.sends()) != 0 {
+					t.Fatalf("pass %d: a starved pass with no record delivered: sends %+v", pass, q.sends())
+				}
+				if p, f, a := q.queue(t); p != 1 || f != 0 || a != 0 {
+					t.Fatalf("pass %d: queue pending %d in-flight %d attempts %d, want the item pending, unclaimed and uncharged", pass, p, f, a)
+				}
+			}
+			if n := q.fake.CountCalls("ProgramStatusHoldRead", q.target.sessionName); n != 0 {
+				t.Fatalf("%d hold reads, want none without the switch on", n)
 			}
 			var bypass []runtime.ProgramStatusComparison
 			for _, cmp := range got {
@@ -243,18 +365,62 @@ func TestStarvedBypassUnvetoedOutsideItsScope(t *testing.T) {
 					t.Fatalf("shadow comparisons %+v, want starved_bypass no_hold/hold", got)
 				}
 			} else if len(bypass) != 0 {
-				t.Fatalf("starved_bypass recorded under %s: %+v", c.mode, bypass)
+				t.Fatalf("starved_bypass recorded under %q: %+v", c.city, bypass)
+			}
+
+			// The turn ends and the pane goes quiet: the quiescence gate opens.
+			quiet := time.Now().Add(-time.Hour)
+			q.fake.Activity = map[string]time.Time{q.target.sessionName: quiet}
+			q.obs.LastActivity = &quiet
+			delivered, err := tryDeliverQueuedNudgesByPoller(q.target, q.store, q.store, q.sp, time.Second, q.obs)
+			if err != nil || !delivered {
+				t.Fatalf("delivered %t err %v, want the quiet session delivered", delivered, err)
+			}
+			if sent := q.sends(); len(sent) != 1 || sent[0].Method != "Nudge" || !strings.Contains(sent[0].Message, "review the deploy logs") {
+				t.Fatalf("sends %+v, want the held item delivered once on the default path", sent)
+			}
+			if p, f, _ := q.queue(t); p != 0 || f != 0 {
+				t.Fatalf("queue after delivery: pending %d in-flight %d, want the item acked", p, f)
+			}
+			if again, err := tryDeliverQueuedNudgesByPoller(q.target, q.store, q.store, q.sp, time.Second, q.obs); err != nil || again || len(q.sends()) != 1 {
+				t.Fatalf("a later pass: delivered %t err %v sends %+v, want nothing sent again", again, err, q.sends())
 			}
 		})
 	}
+}
 
-	q := newHeldQueue(t, runtime.ProgramStatusOn, runtime.ProgramWorking, "on", true)
-	q.sp.running = true
-	if q.pass(t) || len(q.sends()) != 0 {
-		t.Fatalf("a turn on screen: sends %+v, want held as today", q.sends())
-	}
-	if n := q.fake.CountCalls("ProgramStatusHoldRead", q.target.sessionName); n != 0 {
-		t.Fatalf("a turn on screen took %d hold reads, want none", n)
+// Kills the hold reaching past a declaring provider: without the switch on
+// it vetoes only the screen's immediate bypass of a target whose resolved
+// provider declares hold_mid_turn, so a target whose provider does not
+// resolve (a name no city declares, or a binary not on PATH), built as the
+// poller builds it, bypasses as today.
+func TestStarvedBypassWithoutAResolvedProviderBypassesAsToday(t *testing.T) {
+	missing := codexCatalogCity("")
+	missing.Providers["codex"] = config.ProviderSpec{Base: stringPtr("builtin:codex"), PathCheck: "gc-test-no-such-codex-binary"}
+	missing.Agents = []config.Agent{{Name: "worker", Provider: "codex"}}
+	for _, c := range []struct {
+		name     string
+		cfg      *config.City
+		provider string
+	}{
+		{"unknown provider", codexCatalogCity(""), "gc-test-no-such-provider"},
+		{"binary not on PATH", missing, "codex"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q := newHeldQueue(t, runtime.ProgramStatusOff, runtime.ProgramWorking, "", true)
+			q.target = resolveNudgeTargetFromSessionInfo(q.dir, c.cfg, session.Info{
+				ID: q.target.sessionID, SessionNameMetadata: q.target.sessionName, Template: "worker", Provider: c.provider, SessionOrigin: "manual",
+			})
+			if q.target.resolved == nil || q.target.holdMidTurnWithoutRecord() {
+				t.Fatalf("resolved %+v: want a provider that does not resolve, declaring no hold", q.target.resolved)
+			}
+			if !q.pass(t) {
+				t.Fatal("the starved pass did not deliver as today")
+			}
+			if sent := q.sends(); len(sent) != 1 || sent[0].Method != "NudgeNow" {
+				t.Fatalf("sends %+v, want one immediate delivery as today", sent)
+			}
+		})
 	}
 }
 

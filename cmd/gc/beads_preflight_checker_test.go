@@ -41,6 +41,13 @@ func TestNewBeadsPreflightCheckerWiresDatabaseSchemaCursors(t *testing.T) {
 	if checker.BDContext == nil {
 		t.Fatal("newBeadsPreflightChecker left BDContext nil")
 	}
+	// PHASE3 P3-03: the opt-in never crosses the linked beads series.
+	if checker.SchemaSeriesFloor != beads.SchemaCursorSeriesFloor {
+		t.Fatalf("SchemaSeriesFloor = %d, want beads.SchemaCursorSeriesFloor (%d)", checker.SchemaSeriesFloor, beads.SchemaCursorSeriesFloor)
+	}
+	if checker.SchemaSeries != beads.SchemaCursorSeries {
+		t.Fatalf("SchemaSeries = %q, want beads.SchemaCursorSeries (%q)", checker.SchemaSeries, beads.SchemaCursorSeries)
+	}
 }
 
 // TestPreflightSchemaCursorsFromReportUsesTheClampedIgnoredValue pins the
@@ -173,6 +180,39 @@ func TestNativeOpenEnvCarriesTheCityAllowSchemaBehindMigrateDecision(t *testing.
 				}
 				if !tc.want && set {
 					t.Errorf("%s: open env carries BD_ALLOW_REMOTE_MIGRATE = %q, want it absent: without the city's opt-in the open must withhold the unlock", scope.name, got)
+				}
+			}
+		})
+	}
+}
+
+// TestNativeOpenEnvNeverCarriesBDAllowMigrate pins that gc never hands the
+// linked library bd's general migrate consent (PHASE3 P3-03, OD-P3-1).
+// beads.allow_schema_behind_migrate projects BD_ALLOW_REMOTE_MIGRATE and
+// nothing else; a BD_ALLOW_MIGRATE from the workspace env or the ambient
+// process env is dropped from the open env with or without the opt-in, for
+// the city's own scope and for an out-of-tree rig.
+func TestNativeOpenEnvNeverCarriesBDAllowMigrate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		extraTOML string
+	}{
+		{name: "no opt-in", extraTOML: "[workspace.env]\nBD_ALLOW_MIGRATE = \"1\"\n"},
+		{name: "config opt-in", extraTOML: "[beads]\nallow_schema_behind_migrate = true\n\n[workspace.env]\nBD_ALLOW_MIGRATE = \"1\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BD_ALLOW_MIGRATE", "1")
+			cityDir, rigDir := writeAllowSchemaBehindMigrateCity(t, tc.extraTOML)
+			for _, scope := range []struct{ name, root string }{
+				{name: "city scope", root: cityDir},
+				{name: "out-of-tree rig scope", root: rigDir},
+			} {
+				env, err := nativeDoltOpenEnvForScope(cityDir, nil, scope.root)
+				if err != nil {
+					t.Fatalf("%s: nativeDoltOpenEnvForScope: %v", scope.name, err)
+				}
+				if got, set := env["BD_ALLOW_MIGRATE"]; set {
+					t.Errorf("%s: open env carries BD_ALLOW_MIGRATE = %q, want it absent: gc never consents to a migration on an operator's behalf", scope.name, got)
 				}
 			}
 		})

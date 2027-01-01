@@ -17,7 +17,7 @@ import (
 // herdr verb cannot reintroduce an exec with no deadline (ga-ikd8gj).
 var execSiteAllowList = map[string]string{
 	"client.go:runWithin":    "the bounded runner every herdr CLI verb goes through",
-	"client.go:launchServer": "the detached session-server launch (released, never waited on)",
+	"client.go:launchServer": "the detached session-server launch (returns once started; only a reaper waits on it)",
 	"attach_other.go:Attach": "interactive `agent attach`: runs until the user detaches",
 }
 

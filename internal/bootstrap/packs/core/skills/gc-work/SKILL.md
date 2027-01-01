@@ -62,9 +62,11 @@ gc bd update <id> --append-notes "progress..."  # Append a note (does not replac
 
 `gc bd update <id> --claim` is safe to repeat for a bead you already hold, but
 it never takes a bead over: it fails when another agent holds the bead. Treat a
-failed claim as "held by someone else" and do not work that bead. To pick up
-routed work in a multi-agent city, prefer `gc hook --claim`, which finds and
-claims one item in a single step.
+failed claim as "held by someone else" and do not work that bead. When gc
+says the claim "may still have landed" (the server lost its answer), run the
+same claim once more: it is safe to repeat, so if it succeeds the bead is
+yours; if it fails again, it is a failed claim. To pick up routed work in a multi-agent city, prefer `gc hook
+--claim`, which finds and claims one item in a single step.
 
 ## Closing work
 

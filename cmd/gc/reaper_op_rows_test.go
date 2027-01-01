@@ -264,7 +264,7 @@ func TestReaperOpRowGuardProbesPassOnASplitCity(t *testing.T) {
 	for _, inv := range bdflags.Inventories() {
 		deps := splitTestDeps(nil, func(string) (beads.Bead, bdReadResult) { return beads.Bead{}, bdReadFailed })
 		pinned := inv
-		deps.inventory = func() (*bdflags.Inventory, error) { return pinned, nil }
+		deps.admission = exactAdmissionOf(pinned)
 		for _, argv := range probes {
 			if g := bdClassFlipGuard(city, t.TempDir(), argv, deps); g.refusal != "" {
 				t.Errorf("%s: the reaper's gc bd %s %s is refused on a split city: %s", inv.Name, argv[0], argv[1], g.refusal)

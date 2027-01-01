@@ -33,14 +33,29 @@ import (
 // Returns combined output and any error.
 func runBD(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
+	out, err := bdCommand(t, dir, args...).CombinedOutput()
+	return string(out), err
+}
+
+// runBDStdout runs a bd command like runBD but returns stdout alone, for a
+// caller that parses it the way gc does: gc reads stdout, never stderr.
+func runBDStdout(t *testing.T, dir string, args ...string) (string, error) {
+	t.Helper()
+	out, err := bdCommand(t, dir, args...).Output()
+	return string(out), err
+}
+
+// bdCommand builds a bd command that runs in dir with BEADS_DIR set to
+// dir/.beads.
+func bdCommand(t *testing.T, dir string, args ...string) *exec.Cmd {
+	t.Helper()
 	bdPath := helpers.RequireBD(t)
 	cmd := helpers.ToolCommand(t, bdPath, args...)
 	cmd.Dir = dir
 	// BEADS_TEST_MODE keeps bd's detached metrics flusher from racing the
 	// TempDir teardown (ga-aik16g).
 	cmd.Env = append(cmd.Env, "BEADS_DIR="+filepath.Join(dir, ".beads"), beadstest.EnvBeadsTestMode+"=1")
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	return cmd
 }
 
 // requireBD runs a bd command and fails the test if it returns non-zero.
@@ -765,6 +780,102 @@ func TestBdBasicCRUD(t *testing.T) {
 			t.Fatalf("bd config get issue_prefix = %q, want ct", strings.TrimSpace(out))
 		}
 	})
+
+	// --- Ping ---
+	//
+	// gc shells out to bd ping in two places: the dashboard's store-health
+	// sampler (internal/api/dashboardbff, `ping --db <.beads> --json`) and the
+	// proxied-server migration check (cmd/gc/cmd_beads_city_migrate_proxied.go,
+	// `ping --json`). Both read stdout only, and the sampler's parsePingCheck
+	// requires it to be a JSON object that starts with '{' and carries "status"
+	// (ok, case-insensitive) or "error". --readonly is deliberately not part of
+	// this contract: the proxied-server provider rejects it.
+
+	t.Run("PingJSON", func(t *testing.T) {
+		assertBdPingOK(t, dir, "ping", "--json")
+	})
+
+	t.Run("PingDBFlagJSON", func(t *testing.T) {
+		assertBdPingOK(t, dir, "ping", "--db", filepath.Join(dir, ".beads"), "--json")
+	})
+
+	t.Run("PingWithoutStoreFails", func(t *testing.T) {
+		// gc treats a non-zero exit as "store down"; a ping that exited 0
+		// with no store behind it would read as healthy.
+		empty := beadstest.GuardedTempDir(t)
+		if out, err := runBDStdout(t, empty, "ping", "--json"); err == nil {
+			t.Fatalf("bd ping --json with no .beads store exited 0, want non-zero:\n%s", out)
+		}
+	})
+
+	// --- Ready type exclusion ---
+
+	// gc's beads.readyExcludeTypes lists thirteen infrastructure types; bd's own
+	// ready query excludes only seven of them. gc's stores re-filter bd's rows,
+	// so gc readers are unaffected, but a raw `bd ready` returns the other six.
+	// This pins bd's side of that skew so the contract radar names it when bd
+	// starts (or stops) excluding a type, which is the moment gc's list and the
+	// comment on it need revisiting. ga-tzh9bl.
+	t.Run("ReadyNativeTypeExclusion", func(t *testing.T) {
+		nativelyExcluded := []string{"merge-request", "gate", "molecule", "message", "agent", "role", "rig"}
+		gcOnlyExcluded := []string{"step", "convoy", "session", "startup-health-episode", "op", "stalled-bead-episode"}
+		all := slices.Concat(nativelyExcluded, gcOnlyExcluded)
+
+		requireBD(t, dir, "config", "set", "types.custom", strings.Join(all, ","))
+		typeByID := map[string]string{}
+		for _, typ := range all {
+			out := requireBD(t, dir, "create", "--json", "ready exclusion "+typ, "-t", typ)
+			typeByID[extractBeadID(t, out)] = typ
+		}
+
+		out := requireBD(t, dir, "ready", "--json", "--limit", "0")
+		idx := strings.Index(out, "[")
+		if idx < 0 {
+			t.Fatalf("bd ready --json returned no JSON array:\n%s", out)
+		}
+		var ready []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(out[idx:]), &ready); err != nil {
+			t.Fatalf("bd ready --json not parseable: %v\n%s", err, out)
+		}
+		var returned []string
+		for _, r := range ready {
+			if typ, ok := typeByID[r.ID]; ok {
+				returned = append(returned, typ)
+			}
+		}
+		slices.Sort(returned)
+		want := slices.Clone(gcOnlyExcluded)
+		slices.Sort(want)
+		if !slices.Equal(returned, want) {
+			t.Fatalf("bd ready returned infra types %v, want exactly %v (bd's native exclusion list changed: update beads.readyExcludeTypes' comment and this pin)", returned, want)
+		}
+	})
+}
+
+// assertBdPingOK runs bd ping with args in dir and checks the shape gc's
+// store-health sampler parses: exit 0, stdout a JSON object that starts with
+// '{' and whose "status" is "ok" (case-insensitive).
+func assertBdPingOK(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	out, err := runBDStdout(t, dir, args...)
+	if err != nil {
+		t.Fatalf("bd %s failed: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	trimmed := strings.TrimSpace(out)
+	if !strings.HasPrefix(trimmed, "{") {
+		t.Fatalf("bd %s stdout does not start with '{' (gc reads stdout only):\n%s", strings.Join(args, " "), out)
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		t.Fatalf("bd %s stdout not parseable as a JSON object: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	if !strings.EqualFold(payload.Status, "ok") {
+		t.Fatalf("bd %s status = %q, want ok:\n%s", strings.Join(args, " "), payload.Status, out)
+	}
 }
 
 // TestBdDependencies exercises all dependency operations against a single
@@ -830,6 +941,158 @@ func TestBdDependencies(t *testing.T) {
 			if err := json.Unmarshal([]byte(out[idx:]), &deps); err == nil && len(deps) > 0 {
 				t.Fatalf("dep not removed — still %d deps:\n%s", len(deps), out)
 			}
+		}
+	})
+
+	// ListingRowsCarryEdgeFields pins the row shape gc's
+	// gc.work_outcome=blocked veto takes on bd's word
+	// (internal/beads/bdstore_listing_edges.go). Every row of the reads gc's
+	// work query and ready read make prints dependency_count, counting the
+	// row's blocks edges alone, and a row with any edge prints a dependencies
+	// array naming each of them, every type. gc takes the edges of a row that
+	// prints them so; it reads the edges of any other row, except that its
+	// ready read serves unread a row with no edge field at all on a scope it
+	// cannot vouch for, which this pin keeps out of reach on every supported bd.
+	t.Run("ListingRowsCarryEdgeFields", func(t *testing.T) {
+		routed := `{"gc.routed_to":"worker"}`
+		create := func(title string, extra ...string) string {
+			t.Helper()
+			id := extractBeadID(t, requireBD(t, dir, append([]string{"create", "--json", title, "-t", "task"}, extra...)...))
+			if id == "" {
+				t.Fatalf("bd create %q returned no id", title)
+			}
+			return id
+		}
+		b, g, c, r := create("rows blocks blocker"), create("rows waits-for blocker"), create("rows conditional blocker"), create("rows related target")
+		blocksDependent := create("rows blocks dependent", "--metadata", routed, "--deps", "blocked-by:"+b)
+		free := create("rows edge-free", "--metadata", routed)
+		edges := map[string][]string{
+			blocksDependent: {"blocks:" + b},
+			create("rows waits-for dependent", "--metadata", routed, "--deps", "waits-for:"+g):            {"waits-for:" + g},
+			create("rows conditional dependent", "--metadata", routed, "--deps", "conditional-blocks:"+c): {"conditional-blocks:" + c},
+			create("rows related dependent", "--metadata", routed, "--deps", "related:"+r):                {"related:" + r},
+			free: nil,
+		}
+		requireBD(t, dir, "close", "--reason", "closed", "--json", b, g, c)
+
+		for _, read := range []struct {
+			args []string
+			// every reports that the read serves every tracked row; a ready
+			// read serves at least the edge-free row and the blocks dependent.
+			every bool
+		}{
+			{[]string{"ready", "--json", "--unassigned", "--metadata-field", "gc.routed_to=worker", "--limit", "20"}, false},
+			{[]string{"ready", "--json", "--limit", "0"}, false},
+			{[]string{"list", "--json", "--status", "open", "--limit", "0"}, true},
+			{[]string{"query", "--json", "status=open", "--limit", "0"}, true},
+		} {
+			name := "bd " + strings.Join(read.args, " ")
+			out, err := runBDStdout(t, dir, read.args...)
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", name, err, out)
+			}
+			idx := strings.Index(out, "[")
+			if idx < 0 {
+				t.Fatalf("%s returned no JSON array:\n%s", name, out)
+			}
+			var rows []map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(out[idx:]), &rows); err != nil {
+				t.Fatalf("%s not parseable: %v\n%s", name, err, out)
+			}
+			seen := map[string]bool{}
+			for _, row := range rows {
+				var id string
+				_ = json.Unmarshal(row["id"], &id)
+				rawCount, counted := row["dependency_count"]
+				if !counted {
+					t.Errorf("%s: row %s prints no dependency_count", name, id)
+					continue
+				}
+				want, tracked := edges[id]
+				if !tracked {
+					continue
+				}
+				seen[id] = true
+				var deps []struct {
+					DependsOnID string `json:"depends_on_id"`
+					Type        string `json:"type"`
+				}
+				if raw, ok := row["dependencies"]; ok {
+					if err := json.Unmarshal(raw, &deps); err != nil {
+						t.Errorf("%s: row %s dependencies not parseable: %v", name, id, err)
+					}
+				}
+				var got []string
+				blocks := 0
+				for _, d := range deps {
+					got = append(got, d.Type+":"+d.DependsOnID)
+					if d.Type == "blocks" {
+						blocks++
+					}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: row %s prints edges %q, want %q", name, id, got, want)
+				}
+				var count int
+				if err := json.Unmarshal(rawCount, &count); err != nil || count != blocks {
+					t.Errorf("%s: row %s prints dependency_count %s, want %d, its blocks edges", name, id, rawCount, blocks)
+				}
+			}
+			for id := range edges {
+				if !seen[id] && (read.every || id == free || id == blocksDependent) {
+					t.Errorf("%s did not serve %s", name, id)
+				}
+			}
+		}
+	})
+
+	// ExactIDQueriesOrTogether pins the batched blocker confirmation gc's veto
+	// makes (internal/beads/bdstore_blocker_confirm_batch.go). Exact-ID clauses
+	// OR'd into one query with --all return closed rows as well as open ones;
+	// the same clauses under ephemeral=true return the wisp tier's alone; and a
+	// clause bd cannot parse is refused as an invalid query expression, which
+	// gc answers by confirming each blocker with its own query.
+	t.Run("ExactIDQueriesOrTogether", func(t *testing.T) {
+		closed, open := createBead(t, dir, "or closed"), createBead(t, dir, "or open")
+		wisp := extractBeadID(t, requireBD(t, dir, "create", "--json", "or wisp", "-t", "task", "--ephemeral"))
+		if wisp == "" {
+			t.Fatal("bd create --ephemeral returned no id")
+		}
+		requireBD(t, dir, "close", "--reason", "closed", "--json", closed)
+		queryIDs := func(clause string) []string {
+			t.Helper()
+			out, err := runBDStdout(t, dir, "query", "--json", clause, "--all", "--limit", "0")
+			if err != nil {
+				t.Fatalf("bd query %q: %v\n%s", clause, err, out)
+			}
+			idx := strings.Index(out, "[")
+			if idx < 0 {
+				t.Fatalf("bd query %q returned no JSON array:\n%s", clause, out)
+			}
+			var rows []struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal([]byte(out[idx:]), &rows); err != nil {
+				t.Fatalf("bd query %q not parseable: %v\n%s", clause, err, out)
+			}
+			var ids []string
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			return ids
+		}
+		or := `id="` + closed + `" OR id="` + open + `" OR id="` + wisp + `"`
+		if got := queryIDs(or); !slices.Contains(got, closed) || !slices.Contains(got, open) {
+			t.Errorf("bd query %q returned %q, want %s (closed) and %s (open) among them", or, got, closed, open)
+		}
+		wispTier := `ephemeral=true AND (id="` + closed + `" OR id="` + wisp + `")`
+		if got := queryIDs(wispTier); !slices.Equal(got, []string{wisp}) {
+			t.Errorf("bd query %q returned %q, want [%s] alone", wispTier, got, wisp)
+		}
+		malformed := `id="` + closed + `" OR OR id="` + open + `"`
+		out, err := runBD(t, dir, "query", "--json", malformed, "--all", "--limit", "0")
+		if err == nil || !strings.Contains(out, "invalid query expression") {
+			t.Errorf("bd query %q = %v\n%s\nwant it refused as an invalid query expression", malformed, err, out)
 		}
 	})
 }

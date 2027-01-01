@@ -306,8 +306,8 @@ one rig's local `orders/` directory.
 
 ## Disabling and skipping orders
 
-Set `enabled = false` in an order's own definition to drop it from scanning
-entirely — it won't appear in `gc order list` or get evaluated:
+Set `enabled = false` in an order's own definition to keep it from running —
+it won't appear in `gc order list` or get evaluated:
 
 ```toml
 [order]
@@ -360,6 +360,15 @@ name = "orphan-sweep"
 rig = "*"
 interval = "10m"
 timeout = "5m"
+```
+
+The reverse works too: `enabled = true` in `[[orders.overrides]]` turns on a
+pack order that ships with `enabled = false`:
+
+```toml
+[[orders.overrides]]
+name = "nightly-bench"
+enabled = true
 ```
 
 To turn a pack's order off, use one mechanism: an override with
@@ -445,16 +454,19 @@ disables single-flight protection, so the order must be self-idempotent or
 interval-bounded to guard against overlapping re-runs.
 
 A separate flag governs *capacity* rather than duplicates. Each tick dispatches
-only a bounded number of orders, so when general dispatch capacity is saturated
-the core fleet-health orders can be crowded out by ordinary work. Setting
-`reserved_dispatch = true` declares an order eligible for a small reserved lane
-that keeps those health orders running under saturation. Declaring it in TOML is
-the only way to grant that eligibility — the orchestrator never name-matches
-specific orders — and every order defaults opted out. Today the flag is
-**declaration-only**: the bundled health orders carry it, but no dispatcher
-consumes it yet, and it changes nothing about gate, suspension, or single-flight
-semantics — a reserved order is still skipped when its city or rig is suspended,
-still subject to the open-work gate, and still single-flighted.
+only `max_dispatches_per_tick` orders, so ordinary work can crowd out the core
+fleet-health orders. An order that sets `reserved_dispatch = true`, as the
+bundled health orders do, fires in a reserved lane instead:
+
+| Lane | Dispatches per tick | Orders in it |
+|---|---|---|
+| Ordinary | up to `max_dispatches_per_tick` | every other order |
+| Reserved | up to 3, on top of the ordinary ones | `reserved_dispatch = true` |
+
+When more than three reserved orders are due, they take turns across ticks.
+Unused reserved slots are not given to ordinary orders. The flag changes only
+the capacity limit: a reserved order is still skipped when its city or rig is
+suspended, still subject to the open-work gate, and still single-flighted.
 
 ## Backend-specific orders
 

@@ -128,18 +128,18 @@ func TestBdCloseArgsAlwaysForce(t *testing.T) {
 		{
 			name: "single id no reason",
 			ids:  []string{"bd-1"},
-			want: []string{"close", "--force", "--json", "bd-1"},
+			want: []string{"close", "--force", "--json", "--", "bd-1"},
 		},
 		{
 			name:   "batch with reason",
 			reason: "stale order wisp sweep",
 			ids:    []string{"bd-1", "bd-2", "bd-3"},
-			want:   []string{"close", "--force", "--json", "--reason", "stale order wisp sweep", "bd-1", "bd-2", "bd-3"},
+			want:   []string{"close", "--force", "--json", "--reason", "stale order wisp sweep", "--", "bd-1", "bd-2", "bd-3"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := bdCloseArgs(tt.reason, tt.ids...)
+			got := bdCloseArgs(tt.reason, tt.ids)
 			if len(got) != len(tt.want) {
 				t.Fatalf("bdCloseArgs = %v, want %v", got, tt.want)
 			}

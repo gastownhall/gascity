@@ -74,10 +74,13 @@ func TestServerAliveRejectsStaleSocket(t *testing.T) {
 		t.Fatal("serverAlive() = true for a stale (unlistened) socket; want false")
 	}
 
-	// And the stale inode must be removable so a fresh server can bind.
-	c.removeStaleSocket()
+	// And the stale inode, its server confirmed dead, must be cleared so a
+	// fresh server can bind.
+	if err := c.clearDeadSocket(); err != nil {
+		t.Fatalf("clearDeadSocket() = %v for a confirmed-dead socket; want nil", err)
+	}
 	if _, err := os.Stat(sock); !os.IsNotExist(err) {
-		t.Fatalf("removeStaleSocket() left the inode behind: err=%v", err)
+		t.Fatalf("clearDeadSocket() left the inode behind: err=%v", err)
 	}
 }
 

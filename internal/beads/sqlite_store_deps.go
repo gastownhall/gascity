@@ -13,8 +13,9 @@ import (
 // therefore carries the edges it was created with, or none, rather than the
 // edges it has. Every read that returns rows replaces the decoded dependency
 // fields with the table's, so a row carries its complete edge set — the same
-// convention bd and the native Dolt store follow, and the one a CachingStore
-// relies on when it installs a row (listIncludesCompleteDependencies).
+// convention bd and the native Dolt store over the library's own engines
+// follow, and the one a CachingStore relies on when it installs a row
+// (listIncludesCompleteDependencies).
 
 // sqliteDepsQueryChunk bounds the ids in one IN (...) list, well under
 // SQLite's host-parameter limit.

@@ -4,9 +4,14 @@ package herdr
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // herdrConfigDir is the base directory herdr's config directory sits under,
@@ -44,11 +49,29 @@ func dialUnix(ctx context.Context, path string) (net.Conn, error) {
 	return d.DialContext(ctx, "unix", path)
 }
 
-// removeStaleSocket unlinks the socket inode when it exists but nothing live is
-// listening, so a freshly launched server can bind. Guard with serverAlive
-// first — only call once liveness has already returned false.
-func (c *client) removeStaleSocket() {
-	if fi, err := os.Stat(c.socketPath()); err == nil && fi.Mode()&os.ModeSocket != 0 {
-		_ = os.Remove(c.socketPath())
+// clearDeadSocket readies the socket path for a new server to bind, and
+// refuses when a server may still own it. Nothing at the path, or something
+// that is not a socket, needs no clearing. A socket inode is unlinked only when
+// serverConfirmedDead proves its server dead. Any other socket fails with
+// runtime.ErrRuntimeUnavailable: a server that missed the probe may be live,
+// and launching another over it would orphan it and its panes.
+func (c *client) clearDeadSocket() error {
+	sock := c.socketPath()
+	fi, err := os.Stat(sock)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("inspecting herdr socket %q: %w", sock, err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return nil
+	}
+	if !c.serverConfirmedDead(context.Background()) {
+		return fmt.Errorf("%w: herdr socket %q did not answer and its server cannot be confirmed dead; not launching a second server over one that may still be live", runtime.ErrRuntimeUnavailable, sock)
+	}
+	if err := os.Remove(sock); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("removing dead herdr socket %q: %w", sock, err)
+	}
+	return nil
 }

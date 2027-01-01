@@ -63,6 +63,7 @@ func lookupProvider(t *testing.T) (*Provider, string) {
 	bin, dir := lookupStub(t)
 	p := New("gc-lookup-test", t.TempDir(), "/city/root", 0, 0)
 	p.c.bin = bin
+	p.c.sockPath = filepath.Join(t.TempDir(), "herdr.sock") // nothing listens: the server endpoint is absent
 	p.c.cliTimeout, p.c.cliWaitDelay, p.c.cliMargin = testBound, testWaitDlay, testMargin
 	return p, dir
 }
@@ -113,8 +114,10 @@ func TestStartExistenceCheckTimeoutIsNotAbsence(t *testing.T) {
 	}
 }
 
-// AT-H6 (characterization): a lookup error that is not a timeout still reads
-// as "not running", so start proceeds exactly as before.
+// AT-H6 (characterization): a lookup error that is not a timeout reads as absent
+// when the server's endpoint is missing, so start proceeds. The same error from
+// a server that accepts connections refuses the start
+// (TestHerdrUnknownStartPreservesWorkdirAndBinding).
 func TestStartExistenceCheckOtherErrorProceeds(t *testing.T) {
 	p, dir := lookupProvider(t)
 	touchFile(t, dir, "get_fails")

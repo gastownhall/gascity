@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
-	"time"
 )
 
 func TestManagedDoltTestParentDoneClosesOnPipeEOF(t *testing.T) {
@@ -34,11 +33,7 @@ func TestManagedDoltTestParentDoneClosesOnPipeEOF(t *testing.T) {
 	if err := parentPipeWrite.Close(); err != nil {
 		t.Fatalf("close parent pipe writer: %v", err)
 	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("parent pipe EOF did not close done channel")
-	}
+	awaitClose(t, done, "parent pipe EOF to close done channel")
 }
 
 func TestManagedDoltWatchdogParentPipeEOFHonorsDisarm(t *testing.T) {
@@ -96,14 +91,18 @@ func TestManagedDoltWatchdogParentPipeEOFHonorsDisarm(t *testing.T) {
 	if err := parentPipeWrite.Close(); err != nil {
 		t.Fatalf("close parent pipe writer: %v", err)
 	}
-	select {
-	case code := <-result:
-		if code != 0 {
-			stderrData, _ := os.ReadFile(stderrPath)
-			t.Fatalf("watchdog exit code = %d, want 0; stderr:\n%s", code, stderrData)
+	var code int
+	awaitCond(t, func() bool {
+		select {
+		case code = <-result:
+			return true
+		default:
+			return false
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("watchdog did not exit after disarm file and parent pipe EOF")
+	}, "watchdog exiting after disarm file and parent pipe EOF")
+	if code != 0 {
+		stderrData, _ := os.ReadFile(stderrPath)
+		t.Fatalf("watchdog exit code = %d, want 0; stderr:\n%s", code, stderrData)
 	}
 	if !pidAlive(doltPID) {
 		t.Fatalf("fake dolt pid %d exited; disarm file should win over parent pipe EOF", doltPID)
