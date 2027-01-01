@@ -368,9 +368,11 @@ still running the old binary from the same path, `gc start` restarts it on the
 new one. If the new `gc` is at a different path, `gc start` refuses with
 "refusing to hand the city to a supervisor running a different gc
 installation": run `gc supervisor install --force` with the new `gc`, then
-`gc start` again. The supervisor keeps running across `gc stop`, and on Linux
-its service usually runs the binary's resolved path, so a Homebrew upgrade, whose path
-names the version, needs this step. The supervisor serves every city
+`gc start` again. The supervisor keeps running across `gc stop`. On Linux, a
+service written by a `gc` before 1.6.2 runs the binary's resolved path, so the
+first Homebrew upgrade from such a `gc`, whose path names the version, needs
+this step. From 1.6.2 the service runs Homebrew's `opt/gascity/bin/gc` link,
+which each upgrade points at the new `gc`. The supervisor serves every city
 registered on the machine, so this moves all of them to the new `gc`. If you
 upgraded without stopping the city, sessions that kept running keep the
 `GC_BIN` and `BD_BIN` they started with until they respawn. `gc doctor`
