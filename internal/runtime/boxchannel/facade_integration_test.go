@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -467,5 +468,23 @@ func TestHubPreAuthUpgradeHandsDeadlinesToTheWebsocket(t *testing.T) {
 		if !upgraded {
 			t.Fatal("the upgraded connection still cuts its websocket's write deadlines to the pre-upgrade phase")
 		}
+	}
+}
+
+func TestHubPreAuthReadingPeerStillGetsCloseNotifyAtTheDeadline(t *testing.T) {
+	rig, _ := newPreAuthTransportRig(t, preAuthPhaseDeadline)
+	peer := preAuthTransportPeer(t, rig, "tls")
+	if err := peer.SetReadDeadline(time.Now().Add(testutil.GoroutineRaceTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	// The hub owes a peer that asked nothing one more record: close_notify.
+	// crypto/tls takes a bare close between records for a clean end, so read
+	// beneath it.
+	data, err := io.ReadAll(peer.(*tls.Conn).NetConn())
+	if err != nil {
+		t.Fatalf("reading until the hub closes: %v", err)
+	}
+	if len(data) == 0 {
+		t.Fatal("the hub closed a peer that still reads without sending close_notify")
 	}
 }
