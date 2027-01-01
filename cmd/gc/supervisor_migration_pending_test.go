@@ -26,7 +26,7 @@ import (
 // they fail, rather than fail to build, without it.
 
 // wantOperatorRecheck is the re-check interval for a database that waits for
-// an operator (owner decision Q2 of gc 1.5.2).
+// an operator (the re-check interval of gc 1.5.2).
 const wantOperatorRecheck = time.Minute
 
 // bd's schema refusals as bd 1.5.1, the bd gc pins, prints them: verbatim
@@ -271,32 +271,53 @@ func TestReconcileCitiesRechecksAPendingMigrationEveryMinuteAndStartsAfterIt(t *
 	}
 	requireRecheckInAMinute(t, supervisorInitFailure(cr, key), before)
 
+	// More minutes pass unmigrated: still a minute each, whatever the count.
+	for want := 3; want <= 8; want++ {
+		elapseInitBackoff(cr, key)
+		before = time.Now()
+		reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+		if *calls != want {
+			t.Fatalf("the pending city was not re-checked after minute %d (calls=%d)", want, *calls)
+		}
+		requireRecheckInAMinute(t, supervisorInitFailure(cr, key), before)
+	}
+
 	// The operator migrates. The next check gets past init: this fixture's
 	// runtime then fails for its own, unrelated reason, which proves the init
-	// itself succeeded.
+	// itself succeeded. That failure starts the transient backoff afresh,
+	// at 10s, not at the ceiling the minute re-checks counted up to.
 	migrated = true
 	elapseInitBackoff(cr, key)
 	stderr.Reset()
+	before = time.Now()
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
-	if *calls != 3 {
+	if *calls != 9 {
 		t.Fatalf("the migrated city was not re-checked (calls=%d)", *calls)
 	}
 	rec = supervisorInitFailure(cr, key)
 	if rec == nil || !strings.HasPrefix(rec.lastError, "city runtime:") {
 		t.Fatalf("after the migration the city must get past init (record %+v; stderr: %s)", rec, stderr.String())
 	}
+	if wait := rec.backoff.Sub(before); rec.count != 1 || wait > 15*time.Second {
+		t.Fatalf("the first transient failure after the migration: count %d, backoff %s; want a fresh count of 1 and the transient 10s", rec.count, wait)
+	}
+	if got := stderr.String(); !strings.Contains(got, "init failure #1, next retry in 10s") {
+		t.Fatalf("the first transient failure after the migration must log a fresh count:\n%s", got)
+	}
 }
 
 // TestReconcileCitiesKeepsThePendingLineOncePerTransition: a config change
 // that cuts a pending city's minute short retries it, and a retry that is
-// still pending logs only the short line.
+// still pending logs only the short line; a city that leaves the class and
+// comes back to it logs the long line again.
 func TestReconcileCitiesKeepsThePendingLineOncePerTransition(t *testing.T) {
 	installSupervisorBDStub(t)
 	reg, cityPath := newWedgedInitCity(t)
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
+	failure := strings.TrimPrefix(bdServerModeStartFailure, "init: ")
 	calls := failSupervisorPrepare(t, func() error {
-		return errors.New(strings.TrimPrefix(bdServerModeStartFailure, "init: "))
+		return errors.New(failure)
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -321,6 +342,23 @@ func TestReconcileCitiesKeepsThePendingLineOncePerTransition(t *testing.T) {
 	if rec := supervisorInitFailure(cr, key); rec == nil || rec.count != 1 {
 		t.Fatalf("the retried record = %+v, want a fresh count of 1", rec)
 	}
+
+	// The city leaves the class (an ordinary failure), then bd refuses it
+	// again: the long line comes back.
+	failure = "bd init: exit status 1"
+	elapseInitBackoff(cr, key)
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if got := stderr.String(); *calls != 3 || !strings.Contains(got, "init failure #1, next retry in 10s") {
+		t.Fatalf("an ordinary failure after the pending ones: calls=%d, log:\n%s", *calls, got)
+	}
+	failure = strings.TrimPrefix(bdServerModeStartFailure, "init: ")
+	elapseInitBackoff(cr, key)
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if got := stderr.String(); *calls != 4 || !strings.Contains(got, "beads store migration pending: ") || !strings.Contains(got, "Re-checking every 1m0s") {
+		t.Fatalf("a city that comes back to a pending migration must log the long line again: calls=%d, log:\n%s", *calls, got)
+	}
 }
 
 // TestReconcileCitiesRechecksADatabaseAheadOfBdEveryMinuteAndOnABdSwap: a
@@ -328,6 +366,7 @@ func TestReconcileCitiesKeepsThePendingLineOncePerTransition(t *testing.T) {
 // minute, never parked for the hour, and retried at once when the operator
 // replaces bd.
 func TestReconcileCitiesRechecksADatabaseAheadOfBdEveryMinuteAndOnABdSwap(t *testing.T) {
+	t.Setenv("BD_BIN", "") // cityBDBinary falls back to an ambient BD_BIN: the city pins no bd
 	stub := installSupervisorBDStub(t)
 	reg, cityPath := newWedgedInitCity(t)
 	cr := newCityRegistry()
@@ -349,7 +388,12 @@ func TestReconcileCitiesRechecksADatabaseAheadOfBdEveryMinuteAndOnABdSwap(t *tes
 	if strings.Contains(first, "STRUCTURAL") {
 		t.Fatalf("a database ahead of the city's bd must not log a STRUCTURAL park:\n%s", first)
 	}
-	for _, want := range []string{"beads store ahead of bd", "the city's bd (bd) knows", "install or pin a bd " + beads.SchemaCursorSeries + ".x", "Re-checking every 1m0s, and at once when the bd binary changes"} {
+	for _, want := range []string{
+		"beads store ahead of bd",
+		fmt.Sprintf("a newer bd has migrated a database to schema v%d, past the schema the city's bd (/opt/fake-bd/bin/bd) knows", linked),
+		fmt.Sprintf("install or pin a bd that knows schema v%d", linked),
+		"Re-checking every 1m0s, and at once when the bd binary changes",
+	} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("the first refusal's log lacks %q:\n%s", want, first)
 		}

@@ -39,12 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database bd refuses until an operator migrates it (the read refusal, the
   consent refusal, and the remote-migrate gate's refusal to auto-apply a
   migration to a shared server or remote-backed database), or whose bd 1.4
-  refuses a database a bd 1.5 migrated, is re-checked every 60 seconds, so it
-  starts at the first check after the migration. The supervisor log names the
-  pending migration once, then each next check. A schema a gateway server
-  owns, a database past the beads library gc links, and an older skew still
-  wait an hour, and a changed bd binary still retries the city at once. The
-  server-mode steps in "Upgrading an Existing City" say so (#10461).
+  refuses a database a bd 1.5 migrated, is re-checked every 60 seconds, so a
+  migrated city starts at the first check after its migration. The supervisor
+  log names the pending migration once, then each next check. A schema a
+  gateway server owns, a database past the beads library gc links, and an
+  older skew still wait an hour, and a changed bd binary still retries the
+  city at once. The server-mode steps in "Upgrading an Existing City" say so
+  (#10461).
 
 - **gc commands keep using the controller's storage containment check while a
   Beads Cloud work store is refusing or timing out reads.** When the

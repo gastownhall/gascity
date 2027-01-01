@@ -2138,20 +2138,30 @@ var bdSchemaAheadRE = regexp.MustCompile(`schema version mismatch: database is a
 // linked library's schema, and an older skew below the linked series
 // (#4484's v53 against a bd that knows up to v49), are not this case.
 func isStoreAheadRefusal(msg string) bool {
+	_, ok := storeAheadSchema(msg)
+	return ok
+}
+
+// storeAheadSchema is the schema of the database in a store-ahead refusal
+// (isStoreAheadRefusal), the one a bd must know to open it.
+func storeAheadSchema(msg string) (int, bool) {
 	m := bdSchemaAheadRE.FindStringSubmatch(msg)
 	if m == nil {
-		return false
+		return 0, false
 	}
 	database, err := strconv.Atoi(m[1])
 	if err != nil {
-		return false
+		return 0, false
 	}
 	knows, err := strconv.Atoi(m[2])
 	if err != nil {
-		return false
+		return 0, false
 	}
 	linked, _ := beads.PinnedSchemaCursors()
-	return knows < database && database >= beads.SchemaCursorSeriesFloor && database <= linked
+	if knows >= database || database < beads.SchemaCursorSeriesFloor || database > linked {
+		return 0, false
+	}
+	return database, true
 }
 
 // isStructuralInitFailureMessage reports whether msg indicates an init
@@ -2524,9 +2534,13 @@ func startOneCity(
 		}
 		bd := supervisorBDFingerprint(path)
 		class := classifyInitFailureMessage(msg)
-		cityBD := ""
+		cityBD, aheadSchema := "", 0
 		if class == initFailureStoreAhead {
-			cityBD = cityBDBinary(path)
+			cityBD = bd.path
+			if cityBD == "" {
+				cityBD = cityBDBinary(path)
+			}
+			aheadSchema, _ = storeAheadSchema(msg)
 		}
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
@@ -2547,6 +2561,13 @@ func startOneCity(
 			if ifrec.lastError != "" {
 				prevClass = classifyInitFailureMessage(ifrec.lastError)
 			}
+			// The count escalates the transient backoff, so a run of another
+			// class does not carry into it: a transient failure right after a
+			// migration's minute re-checks starts again at 10s, not at the
+			// 5-minute ceiling those re-checks counted up to.
+			if class != prevClass {
+				ifrec.count = 0
+			}
 			ifrec.count++
 			ifrec.dirAbsent = 0
 			delay := initFailureBackoffDelay(ifrec.count, msg)
@@ -2560,7 +2581,7 @@ func startOneCity(
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated a database past the schema the city's bd (%s) knows; install or pin a bd %s.x, the beads series gc links. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBD, beads.SchemaCursorSeries, delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated a database to schema v%d, past the schema the city's bd (%s) knows; install or pin a bd that knows schema v%d. Re-checking every %s, and at once when the bd binary changes.\n", cityName, aheadSchema, cityBD, aheadSchema, delay) //nolint:errcheck
 			case class == initFailureStoreAhead:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case isBDOutOfRangeMessage(msg):
