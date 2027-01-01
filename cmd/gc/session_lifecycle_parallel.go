@@ -188,9 +188,10 @@ type startCandidate struct {
 	configured bool
 
 	// hasWork mirrors AwakeDecision.HasAssignedWork at the append site, for
-	// the named seats' share of a contended wake budget (namedDemand). False
+	// ordering named sessions with demand in a ready wave. False
 	// on the non-pipeline construction sites, which never sort.
-	hasWork bool
+	hasWork  bool
+	deferred bool // a start gate deferred this session in the last complete pass
 
 	// lease is the runtime lease the start holds from before PreWake through
 	// its commit (I-LEASE): the name's flock, and the row's record from just
@@ -245,6 +246,12 @@ func wakeFairnessTime(c startCandidate) time.Time {
 	if t, err := time.Parse(time.RFC3339, c.info.LastWokeAt); err == nil {
 		return t
 	}
+	return waitSince(c)
+}
+
+// waitSince measures the current wait from the reset or sleep that stopped
+// the session. A session with no recorded stop waits from creation.
+func waitSince(c startCandidate) time.Time {
 	if strings.TrimSpace(c.info.ContinuationResetPending) == "true" {
 		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(c.info.ResetCommittedAt)); err == nil {
 			return t
@@ -259,13 +266,24 @@ func wakeFairnessTime(c startCandidate) time.Time {
 	return time.Time{}
 }
 
-// sortCandidatesByWakeFairness orders candidates least-recently-woken first so a
-// budget-limited tick rotates wakes across sessions instead of always deferring
-// the same back-of-order sessions. Stable on the original order for ties. Callers
-// must only sort within a dependency wave (every candidate's deps are satisfied).
+// sortCandidatesByWakeFairness orders one dependency-ready wave. Named
+// sessions with demand go first, prioritizing those already deferred and
+// then the longest wait since stopping. Everyone else rotates by last wake.
+// Stable ties preserve the wave's original order.
 func sortCandidatesByWakeFairness(candidates []startCandidate) {
 	sort.SliceStable(candidates, func(i, j int) bool {
-		return wakeFairnessTime(candidates[i]).Before(wakeFairnessTime(candidates[j]))
+		a, b := candidates[i], candidates[j]
+		an, bn := a.namedDemand(), b.namedDemand()
+		if an != bn {
+			return an
+		}
+		if an {
+			if a.deferred != b.deferred {
+				return a.deferred
+			}
+			return waitSince(a).Before(waitSince(b))
+		}
+		return wakeFairnessTime(a).Before(wakeFairnessTime(b))
 	})
 }
 
@@ -275,35 +293,7 @@ func sortCandidatesByWakeFairness(candidates []startCandidate) {
 // never outrank pool sessions.
 func (c startCandidate) namedDemand() bool {
 	return isNamedSessionInfo(c.info) &&
-		(c.hasWork || strings.TrimSpace(c.info.WakeRequest) == string(sessionpkg.WakeCauseExplicit))
-}
-
-// namedStartShare is how many of a pass's maxWakes starts named sessions with
-// demand may take ahead of their fairness rank. A named session exists once,
-// and one that cycles on every patrol ranks behind each pool session created
-// before its reset, so a standing pool backlog would hold it for whole passes.
-// Half leaves the pools at least the other half; a budget of one has no share.
-func namedStartShare(maxWakes int) int {
-	return maxWakes / 2
-}
-
-// promoteNamedDemand moves the first share named sessions with demand to the
-// front of candidates and returns how many it moved. Both the moved ones and
-// the rest keep their relative order, so named sessions beyond the share wait
-// at their fairness rank. Like sortCandidatesByWakeFairness, which it follows,
-// it must only be used within a dependency wave.
-func promoteNamedDemand(candidates []startCandidate, share int) int {
-	promoted := make([]startCandidate, 0, len(candidates))
-	var rest []startCandidate
-	for _, c := range candidates {
-		if len(promoted) < share && c.namedDemand() {
-			promoted = append(promoted, c)
-		} else {
-			rest = append(rest, c)
-		}
-	}
-	copy(candidates, append(promoted, rest...))
-	return len(promoted)
+		(c.hasWork || explicitWakePendingInfo(c.info))
 }
 
 func (c startCandidate) logicalTemplate(cfg *config.City) string {
@@ -5867,7 +5857,7 @@ func executePlannedStartsTraced(
 	}
 	asyncLimiter := startOpts.asyncLimiter
 	maxWakes := maxParallelStartsPerTick(cfg)
-	namedShare := namedStartShare(maxWakes)
+	previous := startOpts.deferralMemo.previousDeferrals()
 	if startOpts.async && asyncLimiter == nil {
 		asyncLimiter = newAsyncStartLimiter(maxWakes)
 	}
@@ -5940,17 +5930,10 @@ func executePlannedStartsTraced(
 				logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "blocked_on_dependencies", time.Time{}, time.Time{}, nil)
 				continue
 			}
+			_, candidate.deferred = previous[candidate.info.ID]
 			ready = append(ready, candidate)
 		}
-		// Fairness: spend a budget-limited tick on the least-recently-woken
-		// candidates first. The wave order is a stable dependency topo-sort, so
-		// without this the same back-of-order sessions are deferred_by_wake_budget
-		// every tick. Sorting within the dependency wave is safe: every
-		// candidate here already has its dependencies satisfied.
 		sortCandidatesByWakeFairness(ready)
-		// Named sessions with work or an explicit wake go first, up to their
-		// share of the pass's budget (namedStartShare).
-		namedShare -= promoteNamedDemand(ready, namedShare)
 		// Probe rotation: among sessions on a refusing endpoint, the ones
 		// refused least this episode go first, so a poisoned oldest session
 		// cannot monopolize the half-open probe.
