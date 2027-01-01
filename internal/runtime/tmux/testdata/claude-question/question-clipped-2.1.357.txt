@@ -1,0 +1,24 @@
+  Which scope should the change cover?
+  ❯ 1. Option 1
+       A long description that wraps over several rows in a narrow pane, so
+       that the dialog grows taller than the pane. A long description that
+       wraps over several rows in a narrow pane, so that the dialog grows
+       taller than the pane.
+    2. Option 2
+       A long description that wraps over several rows in a narrow pane, so
+       that the dialog grows taller than the pane. A long description that
+       wraps over several rows in a narrow pane, so that the dialog grows
+       taller than the pane.
+    3. Option 3
+       A long description that wraps over several rows in a narrow pane, so
+       that the dialog grows taller than the pane. A long description that
+       wraps over several rows in a narrow pane, so that the dialog grows
+       taller than the pane.
+    4. Option 4
+       A long description that wraps over several rows in a narrow pane, so
+       that the dialog grows taller than the pane. A long description that
+       wraps over several rows in a narrow pane, so that the dialog grows
+       taller than the pane.
+    5. Type something else
+ ↑ 3 more lines
+  ↑/↓ to navigate · enter to select · esc to cancel

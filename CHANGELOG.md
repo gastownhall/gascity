@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Text gc sends to a session on Claude Code 2.1.340 or later no longer
+  answers its permission prompt, question or plan approval.** Claude Code
+  2.1.340 reordered the key hints in its dialog footers, later releases draw
+  them in lower case, and a narrow pane wraps them or cuts them down to "esc
+  to cancel". gc no longer recognized these dialogs, so it took the session
+  for idle and typed the next message into the open dialog: a permission
+  prompt took the Enter as "1. Yes" and ran the command it was holding back,
+  and a question took the message as its answer. The session showed no
+  pending interaction, and gc reported the message as delivered. gc now reads
+  the new footers, plan approvals, and question pages whose options have
+  scrolled out of view. A dialog it still cannot read, but whose footer offers
+  "esc to cancel", is reported as a question to answer in the terminal;
+  dialogs that offer "enter to confirm" are left to gc's dismissers, as
+  before. The dialog shows as the session's pending interaction again, an
+  immediate nudge is refused, and a wait-idle nudge waits until the dialog is
+  answered. A permission prompt too tall for its pane can only be denied, and
+  a question whose free-text field has focus must be answered in the terminal
+  (#10190, #10425).
+
 ## [1.6.1] - 2026-12-30
 
 Gas City 1.6.1 is a patch release on 1.6.0. It fixes the root-password race

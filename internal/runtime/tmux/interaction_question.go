@@ -47,12 +47,35 @@ import (
 // allowed, anchored higher up by "Review your answers" or the ✔ Submit tab
 // strip. One Enter on this page submits every answer.
 //
+// 2.1.340 redraws both pages. A rule and an "Ask" title open them, the footer
+// names navigation first (in lower case from 2.1.345 at the latest), and the
+// review page ends in that footer too, its answers standing where the question
+// does:
+//
+//	────────────────────────────────────────
+//	  Ask  Scope ✔   Approach   Submit
+//
+//	  Which approach should it take?
+//	  ❯ 1. Small
+//	       Only the bug fix
+//	    3. Type something else
+//
+//	  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+//
+// The footer follows the focus: "space to toggle" on a multi-select option,
+// "enter to submit" in a single-select page's free-text row, and "enter to
+// confirm" on a multi-select page's Submit and free-text rows. Other dialogs
+// use the last two as well, so those count only under the title. A page taller
+// than the pane loses its rule and title (parseUnrecognizedDialog).
+//
 // An option's number key answers a single-select page, but not two other
 // forms of it, which are answered in the terminal (TerminalOnly). A
 // multi-select page draws a checkbox before each label ("❯ 1. [ ] Cheese",
 // "[✔]" once ticked; testdata/claude-question/question-multiselect-*.txt) and
 // the key ticks that option in place. A page whose options carry previews
 // adds "n to add notes" to its footer, and there the key only moves the focus.
+// With a single-select page's free-text row focused the digit is typed into
+// that field.
 //
 // The dialog is live only while the footer is the last thing on screen. Once
 // it is answered the frame stays in scrollback with the agent's output (or
@@ -64,13 +87,18 @@ import (
 //
 // The matcher is verified against the captures under testdata/claude-question
 // (see TestParseQuestionDialog_Fixtures for each one's provenance). A form it
-// misses reads as no question and is delivered to as it was before this guard
-// existed.
+// misses still blocks input while it ends in a dialog's footer
+// (parseUnrecognizedDialog); one without a footer is delivered to.
 
 var (
 	// askUserQuestionFooterRe matches the select footer on its trimmed row, or
 	// on the single-spaced join of the rows a narrow pane wrapped it across.
-	askUserQuestionFooterRe = regexp.MustCompile(`^Enter to select\b.*\bEsc to cancel$`)
+	askUserQuestionFooterRe = regexp.MustCompile(`(?i)^(?:[^·]+ to [^·]+ · )*(?:enter to select|space to toggle)\b.*\besc to cancel$`)
+
+	// askUserQuestionTitleRe matches the title of the dialog from 2.1.340 on:
+	// "Ask · Scope", or a tab per question and one for Submit ("Ask  Scope ✔
+	// Approach   Submit").
+	askUserQuestionTitleRe = regexp.MustCompile(`^  Ask(?: · |  )(\S.*)$`)
 
 	// askUserQuestionHeaderRe matches the tab-chip header row. A
 	// multi-question dialog leads it with the tab arrow ("← ☐ Approach …
@@ -86,7 +114,15 @@ var (
 	// askUserQuestionCheckboxRe matches the checkbox a multi-select page
 	// draws before an option's label: "[ ]", or "[✔]" once ticked.
 	askUserQuestionCheckboxRe = regexp.MustCompile(`^\[.\](?:\s+|$)`)
+
+	// checklistRowRe matches a numbered option row with a checkbox, behind
+	// the cursor, a scroll arrow ("↑ 5. [ ] …") or neither.
+	checklistRowRe = regexp.MustCompile(`^(?:[❯↑↓]\s*)?\d+\.\s*\[.\]`)
 )
+
+// askUserQuestionFreeTextHint is the hint a single-select page's footer
+// carries while its free-text row is focused.
+const askUserQuestionFreeTextHint = "enter to submit"
 
 // askUserQuestionPreviewHint is the hint the select footer carries when the
 // page's options show previews, which a number key only focuses.
@@ -96,14 +132,12 @@ const askUserQuestionPreviewHint = "to add notes"
 const (
 	questionMultiSelect  = "a multi-select page, where an option's key ticks it in place"
 	questionWithPreviews = "a page whose options show previews, where an option's key only focuses it"
+	questionClipped      = "a page taller than the pane, so part of it is not in view"
+	questionFreeText     = "a page with its free-text row focused, where a digit is typed into that field"
+	questionUnrecognized = "a dialog gc does not recognize"
 )
 
 const (
-	// askUserQuestionFooterWrapRows is how many rows from the pane's bottom
-	// the select footer may span: its own row plus the adjacent rows a
-	// narrow pane wraps it onto, joined to match askUserQuestionFooterRe.
-	askUserQuestionFooterWrapRows = 3
-
 	// questionDialogMaxRows bounds how far above the footer the question
 	// page's header row may sit.
 	questionDialogMaxRows = 60
@@ -156,17 +190,17 @@ func parseQuestionPage(lines []string) *parsedQuestion {
 	}
 
 	q := &parsedQuestion{}
+	if _, hints := paneFooter(block); slices.Contains(hints, askUserQuestionFreeTextHint) {
+		q.TerminalOnly = questionFreeText
+	}
 	if strings.Contains(joinTrimmedRows(block[footer:]), askUserQuestionPreviewHint) {
 		q.TerminalOnly = questionWithPreviews
 	}
-	header := -1
-	for i := footer - 1; i >= 0 && footer-i <= questionDialogMaxRows; i-- {
-		if askUserQuestionHeaderRe.MatchString(block[i]) {
-			header = i
-			q.Header = strings.TrimSpace(askUserQuestionHeaderRe.FindStringSubmatch(block[i])[1])
-			break
-		}
+	if clippedAbove(block, footer) {
+		q.TerminalOnly = questionClipped
 	}
+	header, title := questionHeader(block[:footer])
+	q.Header = title
 	// Without a header row the dialog's own rows are the non-blank block the
 	// footer caps; with one they sit between it and the footer.
 	top := footer
@@ -214,20 +248,97 @@ func parseQuestionPage(lines []string) *parsedQuestion {
 // puts the footer on adjacent rows, so a blank row ends it.
 func questionFooterRow(block []string) int {
 	top := len(block)
-	for top > 0 && len(block)-top < askUserQuestionFooterWrapRows && strings.TrimSpace(block[top-1]) != "" {
+	for top > 0 && len(block)-top < dialogFooterMaxRows && strings.TrimSpace(block[top-1]) != "" {
 		top--
 	}
 	// Bottom-most candidate first: the footer's own row, then any row it
 	// wrapped onto above it.
 	for start := len(block) - 1; start >= top; start-- {
-		if !strings.HasPrefix(strings.TrimSpace(block[start]), "Enter to select") {
-			continue
-		}
 		if askUserQuestionFooterRe.MatchString(joinTrimmedRows(block[start:])) {
 			return start
 		}
 	}
+	start, hints := paneFooter(block)
+	if (slices.Contains(hints, askUserQuestionFreeTextHint) || slices.Contains(hints, "enter to confirm")) && questionTitleRow(block[:start]) >= 0 {
+		return start
+	}
 	return -1
+}
+
+// questionHeader returns the index in rows, the rows above a page's footer, of
+// the row that names the page, and its text: the "Ask" title, or the tab chips
+// of a dialog before 2.1.340. It returns -1 when the page has neither.
+func questionHeader(rows []string) (int, string) {
+	if i := questionTitleRow(rows); i >= 0 {
+		return i, strings.TrimSpace(askUserQuestionTitleRe.FindStringSubmatch(rows[i])[1])
+	}
+	for i := len(rows) - 1; i >= 0 && len(rows)-i <= questionDialogMaxRows; i-- {
+		if m := askUserQuestionHeaderRe.FindStringSubmatch(rows[i]); m != nil {
+			return i, strings.TrimSpace(m[1])
+		}
+	}
+	return -1, ""
+}
+
+// questionTitleRow returns the index in rows, the rows above a dialog's
+// footer, of the "Ask" title, or -1. The title stands right under the rule
+// that opens the dialog, which is the last rule above the footer.
+func questionTitleRow(rows []string) int {
+	for i := len(rows) - 2; i >= 0 && len(rows)-i <= questionDialogMaxRows; i-- {
+		if isDialogRule(rows[i]) {
+			if askUserQuestionTitleRe.MatchString(rows[i+1]) {
+				return i + 1
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
+// parseUnrecognizedDialog returns the dialog lines end in when neither the
+// question nor the approval parser reads it but it ends in a dialog's
+// footer. Claude Code redraws its dialogs between releases, and a message
+// typed into one answers it, so a dialog gc cannot read is reported as a
+// question answered in the terminal instead of as an idle pane. Dialogs that
+// offer "enter to confirm" are not reported: they are the business of gc's own
+// dismissers (runtime.DismissMidSessionDialogs, runtime.AcceptStartupDialogs),
+// which a refused nudge would not reach. A multi-select question taller than
+// the pane shows that footer too, with its rule and title cut off, so two
+// kinds are reported all the same: one that lists numbered checkboxes, and one
+// whose footer stands under the row that counts what is cut off, as all the
+// checkboxes can be.
+func parseUnrecognizedDialog(lines []string) *parsedQuestion {
+	block := trimTrailingBlankRows(lines)
+	footer, hints := paneFooter(block)
+	if hints == nil || slices.Contains(hints, "enter to confirm") && !clippedAbove(block, footer) && !drawsChecklist(block) {
+		return nil
+	}
+	return &parsedQuestion{
+		Header:       "Dialog",
+		Question:     "gc does not recognize it (" + strings.Join(hints, " · ") + ")",
+		TerminalOnly: questionUnrecognized,
+	}
+}
+
+// clippedAbove reports whether the row above the footer, which starts at
+// block[footer], counts rows of its dialog that are not on screen.
+func clippedAbove(block []string, footer int) bool {
+	return footer > 0 && dialogClippedRe.MatchString(strings.TrimSpace(block[footer-1]))
+}
+
+// drawsChecklist reports whether the dialog at the bottom of block lists
+// numbered checkboxes. It looks no higher than the rule that opens a dialog,
+// so a task list in the history above one does not count.
+func drawsChecklist(block []string) bool {
+	for i := len(block) - 1; i >= 0 && len(block)-i <= questionDialogMaxRows; i-- {
+		if isDialogRule(block[i]) {
+			return false
+		}
+		if checklistRowRe.MatchString(strings.TrimSpace(block[i])) {
+			return true
+		}
+	}
+	return false
 }
 
 // joinTrimmedRows joins rows, each trimmed, with single spaces: the text of a
@@ -370,8 +481,9 @@ const QuestionSelectAction = "select"
 // nothing: they open a free-text field or a chat in the terminal, so
 // Respond does not pick them and Pending does not offer them.
 var questionMetaChoices = map[string]bool{
-	"Type something.": true,
-	"Chat about this": true,
+	"Type something.":     true,
+	"Type something else": true,
+	"Chat about this":     true,
 }
 
 // answerChoices are the labels of the options Respond may pick, in pane

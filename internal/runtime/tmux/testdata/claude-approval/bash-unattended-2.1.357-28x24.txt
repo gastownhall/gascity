@@ -1,0 +1,24 @@
+ printf '%s\n' ${(f)HOME}
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Claude Code can't be
+ │ sure it read this
+ │ command the way the
+ │ shell will, so it can't
+ │ rule out a dangerous
+ │ removal. Read the
+ │ command, and don't go
+ │ ahead if you can't tell
+ │ what it does.
+ ⚠ Claude Code will
+ automatically block this
+ request in 1:34, to avoid
+ holding up an unattended
+ session
+
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ ↑ 5 more lines
+ tab to amend · esc to
+ cancel
