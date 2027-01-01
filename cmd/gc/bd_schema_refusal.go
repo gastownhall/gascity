@@ -21,10 +21,11 @@ import (
 // output. gc's cursor read (bd_schema_gap.go) cannot see every database: a
 // proxy that serves only bd's handshake is closed to it, and the pinned bd can
 // know a newer schema than the beads library linked into gc. bd says so
-// itself, on stderr: a read-only open warns and carries on (a provider-owned
-// scope's `bd ping`, which exits 0), and a write or a migrate refuses. gc
-// recognizes those messages here, in one table, and turns each into the
-// scope's remedy, keeping bd's own text beside it so the two cannot drift.
+// itself, on stderr: a read-only open warns and carries on where it can read
+// the database (a provider-owned scope's `bd ping`, which exits 0) and refuses
+// where it cannot, and a write or a migrate refuses. gc recognizes those
+// messages here, in one table, and turns each into the scope's remedy, keeping
+// bd's own text beside it so the two cannot drift.
 
 // bdSchemaRefusalKind is what bd's message asks of an operator.
 type bdSchemaRefusalKind int
@@ -208,11 +209,13 @@ func withoutBdConsentRecommendations(lines []string) []string {
 }
 
 // What the pinned bd last said about each scope's schema is kept per city in
-// bdSchemaObservedFile: provider-owned ops record it from bd's stderr
-// (noteBdSchemaOutput), in whichever process ran them (the supervisor, for a
-// city it runs), and the notices gc start, the boot lifecycle, gc reload and
-// gc doctor print read it back (observedBdSchemaRefusal). Reading it costs no
-// bd run: the op that wrote it ran anyway.
+// bdSchemaObservedFile: provider-owned ops record it from bd's stderr, a
+// warning on an op that succeeded (noteBdSchemaOutput) or a refusal on one
+// that failed (noteBdSchemaRefusal), in whichever process ran them (the
+// supervisor, for a city it runs), and the notices gc start, the boot
+// lifecycle, gc reload and gc doctor print read it back
+// (observedBdSchemaRefusal). Reading it costs no bd run: the op that wrote it
+// ran anyway.
 
 // bdSchemaObservedFile is where a city keeps it, under its runtime directory.
 func bdSchemaObservedFile(cityPath string) string {
