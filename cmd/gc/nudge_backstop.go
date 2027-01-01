@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/fanout"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
@@ -233,6 +234,9 @@ func decideBackstopAction(attempts int, last, now time.Time) backstopAction {
 	return backstopActionNudge
 }
 
+// Bound concurrent store writes and runtime probes within one pass.
+const nudgeBackstopConcurrency = 5
+
 // runNudgeBackstop drives pred over sessionBeads: for each session it governs
 // that is running and has outstanding work, it paces re-delivery of pred's
 // nudge content through the shared grace → nudge → backoff → give-up engine,
@@ -267,31 +271,49 @@ func runNudgeBackstop(
 		workByID[w.ID] = w
 	}
 
+	// Select before starting workers: a repeated row may share its metadata
+	// map, and distinct rows can address the same runtime. Give each row
+	// and runtime at most one delivery opportunity, even after a refund.
+	seenIDs := make(map[string]bool)
+	seenNames := make(map[string]bool)
+	var sessions []*beads.Bead
 	for i := range sessionBeads {
 		s := &sessionBeads[i]
 		if !pred.governs(*s) {
 			continue
 		}
+		name := strings.TrimSpace(s.Metadata["session_name"])
+		if seenIDs[s.ID] || (name != "" && seenNames[name]) {
+			continue
+		}
+		seenIDs[s.ID], seenNames[name] = true, true
+		sessions = append(sessions, s)
+	}
+
+	// Each worker owns the row through reservation, delivery and any
+	// refund. Bounded joins them before the next pass sees these rows.
+	fanout.Bounded(len(sessions), nudgeBackstopConcurrency, func(i int) {
+		s := sessions[i]
 		sessName := strings.TrimSpace(s.Metadata["session_name"])
 		if sessName == "" || !sp.IsRunning(sessName) {
 			observeBackstopHold(pred, store, s, backstopHoldRuntimeNotRunning, stdout)
-			continue
+			return
 		}
 
 		target, resolution := pred.resolve(*s, workByID, sessName)
 		switch resolution {
 		case backstopResolutionHold:
-			continue
+			return
 		case backstopResolutionClear:
 			clearBackstop(pred, store, s, label, stdout)
-			continue
+			return
 		case backstopResolutionOutstanding:
 			// Continue below. The hold breadcrumb is cleared where the engine
 			// actually advances, not here: clearing on every outstanding tick
 			// would flap it against a standing revalidate hold, costing two
 			// writes per tick for as long as that hold lasts.
 		default:
-			continue
+			return
 		}
 
 		same, attempts, last := pred.state(*s, target)
@@ -306,25 +328,25 @@ func runNudgeBackstop(
 			clearBackstopHold(pred, store, s, stdout)
 			withdrawBackstopNotices(store, s, label, "the reminder's target changed", stdout)
 			pred.observe(store, s, target, now, stdout)
-			continue
+			return
 		}
 
 		action := decideBackstopAction(attempts, last, now)
 		if action != backstopActionWait && backstopContentHeld(*s) {
 			observeBackstopHold(pred, store, s, backstopHoldContentHeld, stdout)
-			continue
+			return
 		}
 		switch action {
 		case backstopActionWait:
 			clearBackstopHold(pred, store, s, stdout)
-			continue
+			return
 		case backstopActionExhausted:
 			clearBackstopHold(pred, store, s, stdout)
 			if backstopLastNoticeStands(store, s, target, last, now, label, stdout) {
-				continue
+				return
 			}
 			pred.exhausted(store, s, stdout)
-			continue
+			return
 		case backstopActionNudge:
 			resolution, hold := pred.revalidate(*s, sessName, target)
 			switch resolution {
@@ -333,22 +355,22 @@ func runNudgeBackstop(
 					hold = backstopHoldRevalidate
 				}
 				observeBackstopHold(pred, store, s, hold, stdout)
-				continue
+				return
 			case backstopResolutionClear:
 				clearBackstop(pred, store, s, label, stdout)
-				continue
+				return
 			case backstopResolutionOutstanding:
 				// Held before reserve so the open dialog costs no attempt. A
 				// dialog that opens after this look is refused at delivery,
 				// which refunds the attempt below.
 				if pendingInteractionBlocked(sp, sessName) {
 					observeBackstopHold(pred, store, s, backstopHoldPendingInteraction, stdout)
-					continue
+					return
 				}
 				clearBackstopHold(pred, store, s, stdout)
 				// Deliver below.
 			default:
-				continue
+				return
 			}
 			content := pred.content(*s)
 			if content == "" {
@@ -370,17 +392,17 @@ func runNudgeBackstop(
 				// change the two in lockstep, or a started seat is drained or
 				// held with nothing sent.
 				pred.exhausted(store, s, stdout)
-				continue
+				return
 			}
 			if lane := plannerNoticeLaneFor(store); lane != nil &&
 				proposeBackstopNotice(lane, pred, store, s, target, attempts, last, content, now, stdout, label) {
-				continue
+				return
 			}
 			// Write ahead of the external delivery. If the process crashes
 			// after this point, an attempt may be consumed without delivery,
 			// but a crash or store failure can never replay an unbounded nudge.
 			if !pred.reserve(store, s, target, attempts+1, now, stdout) {
-				continue
+				return
 			}
 			// A delivery whose turn start went unobserved
 			// (runtime.NudgeDelivered) is a delivery, logged as one.
@@ -395,7 +417,7 @@ func runNudgeBackstop(
 					// which is the write-ahead's ordinary failure mode.
 					pred.reserve(store, s, target, attempts, last, stdout)
 					fmt.Fprintf(stdout, "%s: %s is busy; deferred the nudge for %s without spending an attempt\n", label, sessName, target.ID) //nolint:errcheck // best-effort
-					continue
+					return
 				}
 				if nudgeRefusedBehindPendingInteraction(err) {
 					// A permission prompt or question opened after the
@@ -405,14 +427,14 @@ func runNudgeBackstop(
 					pred.reserve(store, s, target, attempts, last, stdout)
 					observeBackstopHold(pred, store, s, backstopHoldPendingInteraction, stdout)
 					fmt.Fprintf(stdout, "%s: %s is waiting on a pending interaction; deferred the nudge for %s without spending an attempt\n", label, sessName, target.ID) //nolint:errcheck // best-effort
-					continue
+					return
 				}
 				fmt.Fprintf(stdout, "%s: %s failed: %v\n", label, sessName, err) //nolint:errcheck // best-effort
-				continue
+				return
 			}
 			fmt.Fprintf(stdout, "%s: nudged %s for %s (attempt %d/%d)\n", label, sessName, target.ID, attempts+1, idleClaimNudgeMaxAttempts) //nolint:errcheck // best-effort
 		}
-	}
+	})
 }
 
 // proposeBackstopNotice is the backstop's delivery through the conversation

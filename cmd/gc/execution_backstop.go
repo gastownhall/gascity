@@ -210,6 +210,8 @@ func nudgeStalledPoolExecution(
 	if beads.IsNilStore(store) {
 		return
 	}
+	// The predicate and engine must serialize diagnostics on the same lock.
+	stdout = lockedStderr(stdout)
 	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, executionClaimNudgeLabel, poolExecutionBackstop{
 		cfg:          cfg,
 		sp:           sp,
