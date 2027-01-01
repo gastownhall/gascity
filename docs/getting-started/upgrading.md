@@ -193,8 +193,9 @@ can pull it.
 If you start the city before migrating, `gc start` fails with `bd`'s schema
 version mismatch, but it leaves Dolt running and the city registered. Run the
 `dolt commit` and `migrate schema` commands above, then `gc stop ~/my-city` and
-`gc start ~/my-city`. Without the `gc stop`, `gc start` repeats the old error:
-the supervisor waits an hour before it checks a schema failure again.
+`gc start ~/my-city`. Without the `gc stop`, `gc start` repeats the old error
+until the supervisor retries the city, which it does about once a minute while
+a database waits for its migration.
 </Note>
 
 ## Databases Gas City leaves to you
@@ -231,7 +232,10 @@ guide:
 
 - **Server mode, no Dolt remote:** run `bd migrate schema` once, from one
   workspace. Leave the city running: `gc stop` would stop the Dolt server the
-  command needs.
+  command needs. If `gc start` failed before you migrated, the supervisor
+  retries the city about once a minute and starts it at the first retry after
+  the migration; until then, `gc start` repeats the old error. To start the
+  city at once instead, run `gc stop`, then `gc start`.
 - **Server mode with a Dolt remote:** migrate from exactly one machine. Run
   `bd migrate schema` there first; a read such as `bd list` does not show
   the remote-migrate stops in server mode. If it prints an adopt, pull-first

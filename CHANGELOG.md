@@ -29,6 +29,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gc start` when the upgrade removed the old keg) rewrites the service with
   the stable link (#10488).
 
+- **The supervisor re-checks a city every minute again while bd refuses a
+  database that waits for a migration.** After `bd migrate schema`, a
+  server-mode city whose start bd had refused kept failing with the old
+  `schema version mismatch` error for up to an hour: since 1.6.0 the
+  supervisor parked every such failure as a structural init failure, because
+  the 60-second re-check of gc 1.5.2 (#9890, #9897) was never carried into
+  1.6. It is back, and reads bd 1.5's words as well as bd 1.4's: a city whose
+  database bd refuses until an operator migrates it (the read refusal, the
+  consent refusal, and the remote-migrate gate's refusal to auto-apply a
+  migration to a shared server or remote-backed database), or whose bd 1.4
+  refuses a database a bd 1.5 migrated, is re-checked every 60 seconds, so it
+  starts at the first check after the migration. The supervisor log names the
+  pending migration once, then each next check. A schema a gateway server
+  owns, a database past the beads library gc links, and an older skew still
+  wait an hour, and a changed bd binary still retries the city at once. The
+  server-mode steps in "Upgrading an Existing City" say so (#10461).
+
 - **gc commands keep using the controller's storage containment check while a
   Beads Cloud work store is refusing or timing out reads.** When the
   controller's recheck fails only because the work store answered 503 or 429,
