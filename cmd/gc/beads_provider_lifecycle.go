@@ -1548,9 +1548,13 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 	// bd's own schema message stays as bd wrote it: a refusal gets the
 	// scope's remediation appended, and a warning on a run that succeeded
 	// (bd's read-only `bd ping` reads through a pending migration) is kept
-	// for the notices gc start, the boot lifecycle and gc reload print.
+	// for the notices gc start, the boot lifecycle, gc reload and gc doctor
+	// print. So is a refusal: the boot lifecycle leaves a rig bd refuses
+	// unserved and starts the city, so its record is what names that rig
+	// there (#10456).
 	stderr, err := runProviderOwnedOpStrictOutput(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op)
 	if err != nil {
+		noteBdSchemaRefusal(cityPath, scopeRoot, liveBdSchemaDeps.binary(cityPath, scopeRoot), stderr)
 		return withBdSchemaRefusalRemediation(cityPath, scopeRoot, err)
 	}
 	noteBdSchemaOutput(cityPath, scopeRoot, liveBdSchemaDeps.binary(cityPath, scopeRoot), op, stderr)
@@ -1749,6 +1753,7 @@ func runProviderOwnedScopeInit(cityPath, dir, prefix, script string) (bool, erro
 	}
 	stderr, err := runProviderOwnedOpStrictOutput(context.Background(), providerOwnedOpTimeout("init", proxied), script, env, args...)
 	if err != nil {
+		noteBdSchemaRefusal(cityPath, dir, liveBdSchemaDeps.binary(cityPath, dir), stderr)
 		return false, withBdSchemaRefusalRemediation(cityPath, dir, err)
 	}
 	noteBdSchemaOutput(cityPath, dir, liveBdSchemaDeps.binary(cityPath, dir), "init", stderr)
@@ -1909,8 +1914,10 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 }
 
 // runProviderOwnedOpStrictOutput is runProviderOwnedOpStrict that also
-// returns what the op wrote to stderr when it succeeded, for the bd schema
-// warnings a read-only bd run prints and carries on past.
+// returns what the op wrote to stderr: when it succeeded, for the bd schema
+// warnings a read-only bd run prints and carries on past, and when it ran and
+// failed, for bd's schema refusal, which the error carries too. An op gc's
+// deadline or its caller cut short returns none.
 func runProviderOwnedOpStrictOutput(parent context.Context, timeout time.Duration, script string, environ []string, args ...string) (string, error) {
 	op := "provider operation"
 	if len(args) > 0 {
@@ -1938,16 +1945,17 @@ func runProviderOwnedOpStrictOutput(parent context.Context, timeout time.Duratio
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("provider-owned beads %s: %w", op, ctxErr)
 		}
-		msg := strings.TrimSpace(stderr.String())
+		output := stderr.String()
+		msg := strings.TrimSpace(output)
 		if msg == "" {
 			msg = err.Error()
 		}
 		text := fmt.Sprintf("provider-owned beads %s: %s", op, msg)
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return "", &providerOpExitError{text: text, exit: exitErr}
+			return output, &providerOpExitError{text: text, exit: exitErr}
 		}
-		return "", errors.New(text)
+		return output, errors.New(text)
 	}
 	return stderr.String(), nil
 }
