@@ -297,9 +297,9 @@ tools() {
     || die "cannot read the bd and dolt versions from $GASCITY_SRC/deps.env"
   pinned_tool bd install-bd-archive.sh "$bd_version"
   pinned_tool dolt install-dolt-archive.sh "$dolt_version"
-  record_version kind "$(kind version 2>/dev/null | head -1 || true)"
-  record_version kubectl "$(kubectl version --client 2>/dev/null | head -1 || true)"
-  record_version engine "$ENGINE $("$ENGINE" --version 2>/dev/null | head -1 || true)"
+  record_version kind "$(kind version 2>/dev/null | sed -n '1p' || true)"
+  record_version kubectl "$(kubectl version --client 2>/dev/null | sed -n '1p' || true)"
+  record_version engine "$ENGINE $("$ENGINE" --version 2>/dev/null | sed -n '1p' || true)"
   record_version node_image "$NODE_IMAGE"
 }
 
@@ -338,7 +338,7 @@ up() {
   wa_on pullalways && use_registry=1
   # Refuse anything that existed before this run: the harness only ever deletes
   # what it created, so it must also never adopt what it did not.
-  if bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -qxF "$HARNESS_NAME"; then
+  if bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -xF "$HARNESS_NAME" >/dev/null; then
     die "cluster $HARNESS_NAME already exists; refusing to reuse a cluster this run does not own"
   fi
   if [ "$use_registry" = 1 ] && bounded "$T_QUERY" "$ENGINE" inspect "$REGISTRY_NAME" >/dev/null 2>&1; then
@@ -638,7 +638,7 @@ smoke() {
   local out id t0=$SECONDS st left limit
   limit=$(cap_for "$SMOKE_TIMEOUT")
   out=$(cd "$CITY" && GCX_CAP=$T_GC gcx gc sling "$target" "k8s harness smoke: claim this bead with gc hook and close it.") || die "gc sling failed: $out"
-  id=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | head -1)
+  id=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | sed -n '1p')
   [ -n "$id" ] || die "sling printed no bead id: $out"
   printf 'bead_id=%s\nclosed=false\nverified_by=\n' "$id" > "$RUN/smoke.env"
   log "slung $id -> $target; waiting up to ${limit}s for the host to see it closed"
@@ -726,7 +726,7 @@ down() {
   done < <(grep '^image ' "$CREATED" 2>/dev/null | cut -d' ' -f2- | tac)
   was_made "city $CITY" && rm -rf "$CITY" "$GCHOME" "$GCUSERHOME"
   # Verify, do not assume: nothing owned may remain.
-  if was_made "cluster $HARNESS_NAME" && bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -qxF "$HARNESS_NAME"; then
+  if was_made "cluster $HARNESS_NAME" && bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -xF "$HARNESS_NAME" >/dev/null; then
     failed=1; grep -qxF "cluster $HARNESS_NAME" "$RUN/cleanup.leftovers" || echo "cluster $HARNESS_NAME" >> "$RUN/cleanup.leftovers"
   fi
   if [ -n "$(scoped_pids "start --foreground ${CITY}\$")" ]; then
