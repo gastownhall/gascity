@@ -778,7 +778,9 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 }
 
 // IsAttached reports whether a user terminal is connected to the tmux
-// session inside the pod.
+// session inside the pod. tmux reports #{session_attached} as the number of
+// attached clients, so any positive count is attached; a failed or unreadable
+// probe reports false.
 func (p *Provider) IsAttached(name string) bool {
 	ctx := context.Background()
 	podName, err := p.findRunningPod(ctx, name)
@@ -790,7 +792,8 @@ func (p *Provider) IsAttached(name string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(output) == "1"
+	clients, err := strconv.ParseUint(strings.TrimSpace(output), 10, 64)
+	return err == nil && clients > 0
 }
 
 // Attach shells out to kubectl exec -it for full TTY passthrough.
