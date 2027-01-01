@@ -22,13 +22,17 @@ import (
 // never-stop-an-owner predicate extends: every demand-class decider that can
 // stop a live session gets a row, every ownership variant a column, and the
 // negative controls (closed claim, released claim, claim owned elsewhere,
-// agent removed from config, agent suspended) prove the veto is not a blanket
-// keep-alive. Today the rows are the deciders sessionOwnsLiveClaim is wired
-// into; add a row whenever a decider starts consulting it.
+// claim handed to another identity, agent removed from config, agent
+// suspended) prove the veto is not a blanket keep-alive. Today the rows are
+// the deciders sessionOwnsLiveClaim is wired into; add a row whenever a
+// decider starts consulting it.
 
 const (
 	ownershipPoolTemplate = "claude"
 	ownershipWorkerName   = "claude-w1"
+	// ownershipOtherIdentity is an assignee that names no form of the worker:
+	// the agent a worker hands its bead to.
+	ownershipOtherIdentity = "reviewer"
 )
 
 // ownershipFailingGetStore fails Get for one armed bead id, standing in for a
@@ -112,6 +116,33 @@ func (f *ownershipFixture) claimOutOfProcess(t *testing.T) {
 	}
 	if err := f.backing.SetMetadata(f.session.ID, beadmeta.CurrentClaimBeadIDMetadataKey, f.work.ID); err != nil {
 		t.Fatalf("stamp current_claim_bead_id: %v", err)
+	}
+}
+
+// reassign is a plain bead write to the claimed bead (`gc bd update <bead>
+// --status=<status> --assignee=<assignee>` passes through to bd): the status
+// and the assignee move, and nothing touches the bead's gc.session_id or the
+// session's current_claim_bead_id, which still name the worker. It is how a
+// worker hands its claim to someone else. The write does not go through the
+// controller's cache.
+func (f *ownershipFixture) reassign(t *testing.T, status, assignee string) {
+	t.Helper()
+	if err := f.backing.Update(f.work.ID, beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
+		t.Fatalf("reassign work: %v", err)
+	}
+	work, err := f.backing.Get(f.work.ID)
+	if err != nil {
+		t.Fatalf("Get(work): %v", err)
+	}
+	if got := work.Metadata[beadmeta.SessionIDMetadataKey]; got != f.session.ID {
+		t.Fatalf("test premise broken: gc.session_id = %q after the reassignment, want it still %q", got, f.session.ID)
+	}
+	session, err := f.backing.Get(f.session.ID)
+	if err != nil {
+		t.Fatalf("Get(session): %v", err)
+	}
+	if got := session.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]; got != f.work.ID {
+		t.Fatalf("test premise broken: current_claim_bead_id = %q after the reassignment, want it still %q", got, f.work.ID)
 	}
 }
 
@@ -216,6 +247,24 @@ func ownershipVariants() []ownershipVariant {
 				t.Fatalf("restamp gc.session_id: %v", err)
 			}
 		}},
+		// The hand-off: the worker's stamp and the bead's gc.session_id both
+		// still name the worker, and only the assignee says the bead is someone
+		// else's now.
+		{name: "claim handed off: open, assigned to another identity, gc.session_id still this session's", kept: false, apply: func(t *testing.T, f *ownershipFixture) {
+			f.claimOutOfProcess(t)
+			f.reassign(t, "open", ownershipOtherIdentity)
+		}},
+		{name: "claim handed off: in progress, assigned to another identity, gc.session_id still this session's", kept: false, apply: func(t *testing.T, f *ownershipFixture) {
+			f.claimOutOfProcess(t)
+			f.reassign(t, "in_progress", ownershipOtherIdentity)
+		}},
+		// No row assigns the claim under a form the assigned-work guards match
+		// (the session's bead id, name or alias): those guards decide such a
+		// worker before these deciders ask the veto, and an orphaned drain
+		// already in flight is then canceled at its ack
+		// (cancelSessionDrainForAssignedWorkInfo), not on this tick.
+		// TestSessionOwnsLiveClaim pins that the veto reads each such form as
+		// the session's own.
 		{name: "agent removed from config", kept: false, apply: func(t *testing.T, f *ownershipFixture) {
 			f.claimOutOfProcess(t)
 			f.env.cfg = &config.City{Agents: []config.Agent{{Name: "other"}}}
@@ -451,6 +500,146 @@ func TestSessionOwnsLiveClaim(t *testing.T) {
 			t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (false, gc-missing, nil)", owns, claimID, err)
 		}
 	})
+	// The hand-off (`gc bd update <bead> --status=open --assignee=<other>`)
+	// clears neither the session's stamp nor the bead's gc.session_id, so the
+	// assignee is the only record that the bead left the session.
+	for _, status := range []string{"open", "in_progress"} {
+		t.Run("claim handed to another identity is not owned ("+status+")", func(t *testing.T) {
+			f := newOwnershipFixture(t)
+			f.claimOutOfProcess(t)
+			f.reassign(t, status, ownershipOtherIdentity)
+			owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, testSeatWork("", f.env.cfg, f.env.store, nil), f.env.sessionInfo(f.session.ID))
+			if owns || claimID != f.work.ID || err != nil {
+				t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (false, %q, nil): the bead is assigned to %q, which is none of the session's identities", owns, claimID, err, f.work.ID, ownershipOtherIdentity)
+			}
+		})
+	}
+	// Every form the session answers to is still its own claim, whatever the
+	// status: a bead it left open under its own name is its work to pick up.
+	t.Run("claim under each of the session's own identities is owned", func(t *testing.T) {
+		const alias, priorAlias = "rig/claude-nux", "rig/claude-slit"
+		own := map[string]func(f *ownershipFixture) string{
+			"session bead id":           func(f *ownershipFixture) string { return f.session.ID },
+			"session name":              func(*ownershipFixture) string { return ownershipWorkerName },
+			"alias":                     func(*ownershipFixture) string { return alias },
+			"prior alias":               func(*ownershipFixture) string { return priorAlias },
+			"pool route name":           func(*ownershipFixture) string { return ownershipPoolTemplate },
+			"no assignee, in progress":  func(*ownershipFixture) string { return "" },
+			"legacy control-plane name": func(*ownershipFixture) string { return "rig/workflow-control" },
+		}
+		for name, assignee := range own {
+			for _, status := range []string{"open", "in_progress"} {
+				if name == "no assignee, in progress" && status == "open" {
+					continue // open with no assignee is the released claim
+				}
+				t.Run(name+"/"+status, func(t *testing.T) {
+					f := newOwnershipFixture(t)
+					f.env.setSessionMetadata(&f.session, map[string]string{"alias": alias, "alias_history": priorAlias})
+					if name == "legacy control-plane name" {
+						f.env.setSessionMetadata(&f.session, map[string]string{"alias": "rig/control-dispatcher"})
+					}
+					f.claimOutOfProcess(t)
+					f.reassign(t, status, assignee(f))
+					owns, claimID, err := sessionOwnsLiveClaim("", f.env.cfg, f.env.store, testSeatWork("", f.env.cfg, f.env.store, nil), f.env.sessionInfo(f.session.ID))
+					if !owns || claimID != f.work.ID || err != nil {
+						t.Fatalf("sessionOwnsLiveClaim = (%v, %q, %v), want (true, %q, nil): assignee %q is the session's own", owns, claimID, err, f.work.ID, assignee(f))
+					}
+				})
+			}
+		}
+	})
+}
+
+// TestClaimedWorkStillHeldBy is the per-bead rule on its own: the bead's
+// record decides, and each way a claim leaves a session is one row.
+func TestClaimedWorkStillHeldBy(t *testing.T) {
+	const session = "gc-sess-1"
+	own := []string{session, "worker-1", "rig/worker"}
+	for _, tc := range []struct {
+		name     string
+		status   string
+		assignee string
+		stamp    string // gc.session_id on the work bead
+		want     bool
+	}{
+		{name: "in progress under the session id", status: "in_progress", assignee: session, stamp: session, want: true},
+		{name: "in progress under another own form", status: "in_progress", assignee: "rig/worker", stamp: session, want: true},
+		{name: "in progress under an own form, no stamp", status: "in_progress", assignee: "worker-1", want: true},
+		{name: "in progress with no assignee", status: "in_progress", stamp: session, want: true},
+		{name: "open under an own form", status: "open", assignee: "worker-1", stamp: session, want: true},
+		{name: "assignee compared after trimming", status: "in_progress", assignee: " worker-1 ", stamp: session, want: true},
+		{name: "closed", status: "closed", assignee: session, stamp: session},
+		{name: "released to the queue", status: "open", stamp: session},
+		{name: "claimed by another session since", status: "in_progress", assignee: "worker-1", stamp: "gc-sess-2"},
+		{name: "handed to another identity, open", status: "open", assignee: "rig/reviewer", stamp: session},
+		{name: "handed to another identity, in progress", status: "in_progress", assignee: "rig/reviewer", stamp: session},
+		{name: "handed to another identity, no stamp", status: "open", assignee: "rig/reviewer"},
+		{name: "an own form is matched whole, not by prefix", status: "in_progress", assignee: "worker-10", stamp: session},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := beads.Bead{ID: "gc-work-1", Status: tc.status, Assignee: tc.assignee, Metadata: map[string]string{}}
+			if tc.stamp != "" {
+				work.Metadata[beadmeta.SessionIDMetadataKey] = tc.stamp
+			}
+			if got := claimedWorkStillHeldBy(work, session, own); got != tc.want {
+				t.Fatalf("claimedWorkStillHeldBy(status=%q assignee=%q gc.session_id=%q) = %v, want %v", tc.status, tc.assignee, tc.stamp, got, tc.want)
+			}
+		})
+	}
+	// The session's bead id is its own form even when the caller's list
+	// leaves it out.
+	if !claimedWorkStillHeldBy(beads.Bead{Status: "in_progress", Assignee: session}, session, nil) {
+		t.Fatal("a claim assigned to the session's own bead id read as handed off")
+	}
+}
+
+// TestClaimOwnAssignees pins the assignee forms a session's claim can carry.
+// It is wide on purpose: a form left out reads the session's own claim as
+// handed off, and a demand drain then stops a session that is working.
+func TestClaimOwnAssignees(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Dir: "rig", MaxActiveSessions: intPtr(4), Namepool: "names.txt"}}}
+	// A namepool member as its row records it: the template qualified, and the
+	// agent name, like the alias, the member's own name.
+	info := sessionpkg.Info{
+		ID:                  "gc-sess-1",
+		SessionNameMetadata: "worker-gc-sess-1",
+		Alias:               "rig/nux",
+		AliasHistory:        []string{"rig/slit"},
+		AgentName:           "rig/nux",
+		Template:            "rig/worker",
+		PoolManaged:         true,
+	}
+	for _, c := range []struct {
+		name string
+		cfg  *config.City
+	}{{name: "with config", cfg: cfg}, {name: "without config", cfg: nil}} {
+		t.Run(c.name, func(t *testing.T) {
+			got := claimOwnAssignees(info, c.cfg)
+			for _, w := range []string{"gc-sess-1", "worker-gc-sess-1", "rig/nux", "rig/slit", "rig/worker"} {
+				if !containsString(got, w) {
+					t.Errorf("claimOwnAssignees = %v, want it to include %q", got, w)
+				}
+			}
+			if containsString(got, "") {
+				t.Errorf("claimOwnAssignees = %v, want no empty form: a bead with no assignee is judged by its status", got)
+			}
+		})
+	}
+	// A row that names its agent only in common_name: the template is the
+	// agent as config names it, a form only config supplies.
+	legacyRow := sessionpkg.Info{ID: "gc-sess-3", CommonName: "rig/worker"}
+	if got := claimOwnAssignees(legacyRow, cfg); !containsString(got, "rig/worker") {
+		t.Errorf("claimOwnAssignees(with config) = %v, want the agent's qualified name config resolves", got)
+	}
+	if got := claimOwnAssignees(legacyRow, nil); containsString(got, "rig/worker") {
+		t.Errorf("claimOwnAssignees(without config) = %v, want no form config would have had to supply", got)
+	}
+	// A control-dispatcher session also answers to its legacy workflow-control
+	// name: `gc hook --claim` adopts work assigned under it.
+	legacy := claimOwnAssignees(sessionpkg.Info{ID: "gc-sess-2", Alias: "rig/control-dispatcher"}, nil)
+	if !containsString(legacy, "rig/workflow-control") {
+		t.Errorf("claimOwnAssignees = %v, want the legacy workflow-control form of the alias", legacy)
+	}
 }
 
 // ownershipCountingStore counts Get calls, to pin how many store reads one
@@ -526,6 +715,12 @@ func TestSessionOwnsLiveClaim_StopsAtFoundBead(t *testing.T) {
 		}},
 		{name: "owned by another session", mutate: func(t *testing.T, work beads.Bead) {
 			if err := city.SetMetadata(work.ID, beadmeta.SessionIDMetadataKey, "gc-other"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "handed to another identity", mutate: func(t *testing.T, work beads.Bead) {
+			open, other := "open", ownershipOtherIdentity
+			if err := city.Update(work.ID, beads.UpdateOpts{Status: &open, Assignee: &other}); err != nil {
 				t.Fatal(err)
 			}
 		}},

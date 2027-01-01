@@ -21,9 +21,12 @@ import (
 
 // The stop request's tests (CONTRACT v5 D1, I6, I14, I15).
 
+// drainRowSessionName is drainRow's session name.
+const drainRowSessionName = "s-gc-1"
+
 // drainRow is row gc-1: active, generation 3, token tok-3, with meta.
 func drainRow(meta ...string) beads.Bead {
-	base := []string{"template", "worker", "session_name", "s-gc-1", "state", "active", "generation", "3", "instance_token", "tok-3"}
+	base := []string{"template", "worker", "session_name", drainRowSessionName, "state", "active", "generation", "3", "instance_token", "tok-3"}
 	return sessionRow("gc-1", append(base, meta...)...)
 }
 

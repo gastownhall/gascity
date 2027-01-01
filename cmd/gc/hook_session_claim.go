@@ -11,36 +11,80 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// sessionCurrentClaimFrontDoor opens the routed session-class write front door
-// for the city this process is running in. It is the shared root for the two
-// halves of the claim back-channel: `gc hook --claim` stamps the claimed bead id
-// onto the calling session's bead through it, and `gc hook current` reads that
-// stamp back through it.
+// claimBackChannel is the city the two halves of the claim back-channel stand
+// on: `gc hook --claim` stamps the claimed bead id onto the calling session's
+// bead, and `gc hook current` reads that stamp back and checks it against the
+// bead it names.
+type claimBackChannel struct {
+	// sessions is the routed session-class front door the stamp is written and
+	// read through.
+	sessions *session.Store
+	// cfg is the city's config, nil when it did not load. It names the forms
+	// a session's claims are assigned under (claimOwnAssignees).
+	cfg *config.City
+	// cfgErr is why cfg did not load, nil when it did. The forms config names
+	// are then missing from a session's identities, so a claim assigned under
+	// one of them cannot be told from a hand-off (doHookCurrent).
+	cfgErr error
+	// claimed reads a claimed bead by id from whichever store of the city holds
+	// it; beads.ErrNotFound when none does.
+	claimed func(id string) (beads.Bead, error)
+}
+
+// openClaimBackChannel opens the claim back-channel for the city this process
+// is running in.
 //
-// It routes through cliSessionFrontDoor so a [beads.classes.sessions] relocation
-// reaches both halves — a raw work-store front door would stamp the claim onto
-// the work store while the real session bead lives in the relocated store, and
-// `gc hook current` would then read back nothing forever. The no-refresh config
-// loader matches the other hook-path roots (cmd_prime.go's
-// persistPrimeHookProviderSessionKey): this runs on every claim, and a nil cfg
-// leaves cliSessionStore identity to the input store.
-func sessionCurrentClaimFrontDoor() (*session.Store, error) {
+// The front door routes through cliSessionFrontDoor so a
+// [beads.classes.sessions] relocation reaches both halves — a raw work-store
+// front door would stamp the claim onto the work store while the real session
+// bead lives in the relocated store, and `gc hook current` would then read
+// back nothing forever. The no-refresh config loader matches the other
+// hook-path roots (cmd_prime.go's persistPrimeHookProviderSessionKey): this
+// runs on every claim, and a nil cfg leaves cliSessionStore identity to the
+// input store. A config that does not load therefore fails nothing here; its
+// error is kept (cfgErr) for the reader that judges a claim by the forms
+// config names.
+//
+// The claimed bead is read on the one-shot plane's by-id path, the one `gc
+// wait` reads its dependencies through (loadWaitDependencyBead): the class
+// binding that owns the id first, then the city and rig stores the id's prefix
+// routes to. Nothing is opened for it until a claim is read.
+func openClaimBackChannel() (claimBackChannel, error) {
 	cityPath, err := resolveCity()
 	if err != nil {
-		return nil, err
+		return claimBackChannel{}, err
 	}
 	store, err := openCityStoreAt(cityPath)
 	if err != nil {
+		return claimBackChannel{}, err
+	}
+	cfg, cfgErr := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	return claimBackChannel{
+		sessions: cliSessionFrontDoor(store, cfg, cityPath),
+		cfg:      cfg,
+		cfgErr:   cfgErr,
+		claimed: func(id string) (beads.Bead, error) {
+			return loadWaitDependencyBead(cityPath, store, id)
+		},
+	}, nil
+}
+
+// sessionCurrentClaimFrontDoor opens the routed session-class write front door
+// for the city this process is running in (openClaimBackChannel): the stamp's
+// writers and its other readers go through it.
+func sessionCurrentClaimFrontDoor() (*session.Store, error) {
+	back, err := openClaimBackChannel()
+	if err != nil {
 		return nil, err
 	}
-	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-	return cliSessionFrontDoor(store, cfg, cityPath), nil
+	return back.sessions, nil
 }
 
 // hookStampSessionCurrentClaim records beadID as the work bead the session
