@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -288,19 +289,10 @@ func startManagedDoltProcessWithOptions(cityPath, host, port, user, logLevel str
 			return report, nil
 		}
 
+		foreignHolder := managedDoltPortHasForeignHolder(readyErr)
 		if readyReport.PIDAlive {
 			terminateManagedDoltStartedProcess(started)
-			_ = os.Remove(layout.PIDFile)
-			_ = writeDoltRuntimeStateFile(layout.StateFile, doltRuntimeState{
-				Running:   false,
-				PID:       0,
-				Port:      currentPort,
-				DataDir:   layout.DataDir,
-				StartedAt: time.Now().UTC().Format(time.RFC3339),
-			})
-			return report, fmt.Errorf("dolt server started (pid %d) but did not become query-ready within %s (check %s)", started.PID, timeout, layout.LogFile)
 		}
-
 		_ = os.Remove(layout.PIDFile)
 		_ = writeDoltRuntimeStateFile(layout.StateFile, doltRuntimeState{
 			Running:   false,
@@ -309,22 +301,18 @@ func startManagedDoltProcessWithOptions(cityPath, host, port, user, logLevel str
 			DataDir:   layout.DataDir,
 			StartedAt: time.Now().UTC().Format(time.RFC3339),
 		})
+		if readyReport.PIDAlive {
+			if err := managedDoltStoppedChildError(cityPath, layout, started.PID, timeout, readyErr); err != nil {
+				return report, err
+			}
+		}
 
 		startupOutput, readErr := managedDoltLogSuffixFn(layout.LogFile, logOffset)
-		if readErr == nil && doltStartupPortInUse(startupOutput) {
+		// A named foreign holder is conclusive without log text: our child may
+		// have been stopped before it wrote any.
+		if foreignHolder || (readErr == nil && doltStartupPortInUse(startupOutput)) {
 			report.AddressInUse = true
-			// Wait briefly on the originally requested port to outlast a
-			// TIME_WAIT socket before bumping ports. See
-			// `DoltStartAddressInUseRetryWindow` doc for the design rationale.
-			// Each port gets at most one wait; if dolt still cannot bind
-			// after that, fall through to the next free port.
-			if retryWindow > 0 && !waitedPorts[currentPort] &&
-				managedDoltStartWaitForPortFree(host, currentPort, retryWindow) {
-				waitedPorts[currentPort] = true
-				continue // retry the same port without bumping
-			}
-			waitedPorts[currentPort] = true
-			currentPort = nextAvailableManagedDoltPortForHost(host, currentPort+1)
+			currentPort = managedDoltPortAfterConflict(host, currentPort, retryWindow, waitedPorts)
 			report.Port = currentPort
 			continue
 		}
@@ -335,6 +323,48 @@ func startManagedDoltProcessWithOptions(cityPath, host, port, user, logLevel str
 	}
 
 	return report, fmt.Errorf("dolt server could not find a free port after repeated address-in-use failures (last port %d)", report.Port)
+}
+
+// managedDoltPortHasForeignHolder reports whether a readiness failure names
+// another process as the port's listener. An unidentified listener does not
+// count: it is no proof that the port is the problem.
+func managedDoltPortHasForeignHolder(readyErr error) bool {
+	var held *managedDoltPortHeldByOtherError
+	return errors.As(readyErr, &held) && held.HolderPID > 0
+}
+
+// managedDoltStoppedChildError decides what follows once a child that was alive
+// when its readiness wait failed has been stopped. It returns nil when a named
+// foreign process holds the port and the data dir is free for a relaunch.
+// Otherwise it returns the start's error, keeping the wait's reason if it gave
+// one.
+func managedDoltStoppedChildError(cityPath string, layout managedDoltRuntimeLayout, pid int, timeout time.Duration, readyErr error) error {
+	if readyErr == nil {
+		return fmt.Errorf("dolt server started (pid %d) but did not become query-ready within %s (check %s)", pid, timeout, layout.LogFile)
+	}
+	if !managedDoltPortHasForeignHolder(readyErr) {
+		return fmt.Errorf("dolt server started (pid %d) but did not become query-ready: %w (check %s)", pid, readyErr, layout.LogFile)
+	}
+	// The stopped child may still be flushing its journal, so the relaunch
+	// needs the same lock guard as the first start.
+	if err := waitForManagedDoltDataDirLockFree(layout.DataDir, managedDoltLockReleaseTimeoutFn(cityPath)); err != nil {
+		return fmt.Errorf("refusing to restart dolt sql-server for %s: %w (restarting because %w)", layout.DataDir, err, readyErr)
+	}
+	return nil
+}
+
+// managedDoltPortAfterConflict returns the port to try after port was found in
+// use. It waits briefly on the same port to outlast a TIME_WAIT socket before
+// bumping; see the `DoltStartAddressInUseRetryWindow` doc for the design
+// rationale. waitedPorts gives each port at most one wait; after that the next
+// free port is returned.
+func managedDoltPortAfterConflict(host string, port int, retryWindow time.Duration, waitedPorts map[int]bool) int {
+	wait := retryWindow > 0 && !waitedPorts[port]
+	waitedPorts[port] = true
+	if wait && managedDoltStartWaitForPortFree(host, port, retryWindow) {
+		return port
+	}
+	return nextAvailableManagedDoltPortForHost(host, port+1)
 }
 
 // doltPortInUsePattern matches what dolt 2.3.3 prints when another listener

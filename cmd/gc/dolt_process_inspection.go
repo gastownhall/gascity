@@ -116,36 +116,80 @@ func managedPIDFromPIDFileWithOptions(pidFile string, removeStale bool) int {
 // /proc/<pid>/fd read instead of a walk of every process. Hosts without
 // /proc/net (darwin) fall back to lsof.
 func findPortHolderPID(port string, candidates ...int) int {
+	pid, _ := findPortHolder(port, candidates...)
+	return pid
+}
+
+// findPortHolder is findPortHolderPID that also says when the lookup could not
+// answer: pid 0 with a nil error means no holder was found, pid 0 with an error
+// means the holder is unknown.
+func findPortHolder(port string, candidates ...int) (int, error) {
 	port = strings.TrimSpace(port)
 	if port == "" {
-		return 0
+		return 0, nil
 	}
 	portNum, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
-		return 0
+		return 0, nil
 	}
-	if pid, checked := pidutil.ListenerPID(int(portNum), candidates...); checked {
-		return pid
+	pid, checked := pidutil.ListenerPID(int(portNum), candidates...)
+	if !checked {
+		return findPortHolderPIDFromLsof(port)
 	}
-	return findPortHolderPIDFromLsof(port)
+	if pid > 0 || len(candidates) == 0 {
+		return pid, nil
+	}
+	inodes, _ := pidutil.ListeningSocketInodes(int(portNum))
+	return 0, procPortOwnerUnknown(candidates[0], inodes, pidutil.ProcessHoldsSocket)
 }
 
-func findPortHolderPIDFromLsof(port string) int {
-	if _, err := exec.LookPath("lsof"); err != nil {
-		return 0
+// procPortOwnerUnknown is for a port whose /proc lookup named no holder. It
+// returns an error when a socket is listening but pid's descriptors cannot be
+// read, so pid may be the holder.
+func procPortOwnerUnknown(pid int, inodes map[string]struct{}, holds func(int, map[string]struct{}) (bool, error)) error {
+	if len(inodes) == 0 {
+		return nil
 	}
-	out, err := lsofOutput("-nP", "-iTCP:"+port, "-sTCP:LISTEN", "-t")
+	_, err := holds(pid, inodes)
+	return err
+}
+
+// portOwnerLsofFn runs lsof for findPortHolderPIDFromLsof. Tests replace it to
+// produce runs that do not complete.
+var portOwnerLsofFn = lsofOutput
+
+// findPortHolderPIDFromLsof asks lsof for port's listener. pid 0 with an error
+// means a run did not complete, so the holder is unknown rather than nobody.
+func findPortHolderPIDFromLsof(port string) (int, error) {
+	out, err := portOwnerLsofFn("-nP", "-iTCP:"+port, "-sTCP:LISTEN", "-t")
 	if err == nil {
 		if pid := pidFromLsofPIDList(string(out)); pid > 0 {
-			return pid
+			return pid, nil
 		}
 	}
+	incomplete := lsofRunError(err)
 
-	out, err = lsofOutput("-nP", "-iTCP:"+port, "-sTCP:LISTEN")
-	if err != nil {
-		return 0
+	out, err = portOwnerLsofFn("-nP", "-iTCP:"+port, "-sTCP:LISTEN")
+	if err == nil {
+		if pid := pidFromPlainPortLsofOutput(string(out), port); pid > 0 {
+			return pid, nil
+		}
 	}
-	return pidFromPlainPortLsofOutput(string(out), port)
+	return 0, errors.Join(incomplete, lsofRunError(err))
+}
+
+// lsofRunError returns err when the lsof run did not complete: not on PATH,
+// failed to start, cut off by the deadline, or killed by a signal. A normal
+// exit of any status is a complete answer (lsof exits 1 when it finds nothing).
+func lsofRunError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var exit interface{ ExitCode() int }
+	if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+		return nil
+	}
+	return err
 }
 
 func pidFromLsofPIDList(output string) int {
