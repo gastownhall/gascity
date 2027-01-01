@@ -825,7 +825,9 @@ type AgentOverride struct {
 	// MinActiveSessions overrides the minimum number of sessions to keep alive.
 	MinActiveSessions *int `toml:"min_active_sessions,omitempty"`
 	// ScaleCheck overrides the shell command whose output reports new
-	// unassigned session demand for bead-backed reconciliation.
+	// unassigned session demand for bead-backed reconciliation. It follows the
+	// agent-level scale_check contract: one run per evaluation, whose printed
+	// integer is the whole count.
 	ScaleCheck *string `toml:"scale_check,omitempty"`
 	// ScaleCheckAuthoritative overrides whether this pool's ScaleCheck is the
 	// last word on new demand, its zeros included. See Agent.
@@ -4133,6 +4135,18 @@ type Agent struct {
 	// expands them using the same PathContext fields as work_dir and
 	// session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName,
 	// DefaultBranch) before running the command.
+	//
+	// gc runs the command once per evaluation, in the agent's own directory,
+	// and reads the integer it prints as the whole count of new demand: it
+	// does not run it again for other stores or add runs together. The run
+	// gets the agent's scope environment, except on a pool that backs a named
+	// session, which gets none. For an agent with scope = "city", the check
+	// must itself cover every store or external source whose work should raise
+	// demand. "gc ready" reads the city store and every non-suspended rig store
+	// in one run; it has no --label flag, so filter its JSON for label
+	// predicates. A check that reads only the city store still lets routed rig
+	// work wake a cold pool (one session, unless scale_check_authoritative is
+	// set), but that work never raises a warm pool's count.
 	ScaleCheck string `toml:"scale_check,omitempty"`
 	// ScaleCheckAuthoritative makes this pool's ScaleCheck the last word on
 	// new demand, its zeros included.
