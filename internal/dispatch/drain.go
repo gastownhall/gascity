@@ -2297,6 +2297,24 @@ func parseDrainManifest(raw string) (drainManifest, error) {
 	return manifest, nil
 }
 
+// DrainParentConvoyID returns the convoy the drain control took as its input:
+// the gc.drain_parent_convoy_id it stamps once it has expanded, or else the
+// parent convoy of the manifest it persists as soon as it starts expanding
+// (the only record a shared drain that closed with no rows leaves). A drain
+// takes the convoy its workflow root's gc.input_convoy_id names, so this is
+// that id as the drain read it. It is "" for a control that has not started
+// expanding or whose manifest does not parse.
+func DrainParentConvoyID(control beads.Bead) string {
+	if id := strings.TrimSpace(control.Metadata[beadmeta.DrainParentConvoyIDMetadataKey]); id != "" {
+		return id
+	}
+	manifest, err := parseDrainManifest(control.Metadata[drainManifestMetadataKey])
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(manifest.ParentConvoyID)
+}
+
 func drainMaxUnits(bead beads.Bead) (int, error) {
 	raw := strings.TrimSpace(bead.Metadata[beadmeta.DrainMaxUnitsMetadataKey])
 	if raw == "" {

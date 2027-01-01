@@ -71,6 +71,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reuses the first one's good read when the repairs between them wrote nothing,
   and reads live again after any write.
 
+- **`gc hook --claim` no longer retires a workflow as skipped right after the
+  workflow's own drain.** A drain works the members of the convoy its
+  workflow root's `gc.input_convoy_id` names, so after a successful drain
+  every member of that convoy is closed. The claim-time check added in 1.6.0
+  (#6475) read that as input work finished elsewhere: the next claim closed
+  the root and its open steps with `gc.outcome=skipped` and the close reason
+  "hook --claim: input convoy work already terminal; nothing to do" before the
+  stages after the drain ran, and the source bead stayed open. Every
+  `build-basic` run stopped this way after its implementation drain, as did
+  the other builds that extend `build-base`, whose decompose stage points
+  `gc.input_convoy_id` at the implementation convoy it creates, and
+  `implement`, which drains the convoy it was launched on. A convoy that one
+  of the workflow's own drains took no longer counts as finished input, nor as
+  purged input (#8954) when the city later deletes it or its members. Input
+  that another workflow drained, or that was already terminal before the
+  workflow's own drain took it, still retires the workflow.
+
 ## [1.6.1] - 2026-12-30
 
 Gas City 1.6.1 is a patch release on 1.6.0. It fixes the root-password race
