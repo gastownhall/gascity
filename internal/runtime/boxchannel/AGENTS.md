@@ -8,7 +8,9 @@ calls. The exported facade is exactly `HubConfig`, `NewHub`, `Hub.Serve`,
 `Hub.WaitReady`, `Hub.Exec`, `Hub.BoxSecretData` and `ExecResult`, in
 `facade.go`; nothing else is exported. The pod verifier and the informer gate
 are plain function values in `HubConfig` (the verifier has no session
-parameter); they are the only injection points.
+parameter); they are the only injection points. The unexported
+`Hub.afterAdmit`, a no-op that `Hub.Exec` calls just before dispatch, is a test
+scheduling hook, not a caller injection point.
 
 The facade keeps the master key, registry, dispatcher, errors, frame types,
 TLS configuration and handler private. Export no interface, error value,

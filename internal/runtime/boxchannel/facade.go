@@ -119,6 +119,9 @@ type Hub struct {
 	metrics  *channelMetrics
 	registry *connectionRegistry
 	inner    *hub
+	// afterAdmit runs in Exec between the readiness check and the dispatch,
+	// holding no lock. A no-op, replaced only by tests in package.
+	afterAdmit func()
 
 	mu       sync.Mutex
 	served   bool
@@ -135,7 +138,7 @@ func NewHub(cfg HubConfig) (*Hub, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("configuring runtime channel hub: %w", err)
 	}
-	h := &Hub{cfg: cfg, clock: clock.Real{}, calls: map[string]*sessionCalls{}, conns: map[*trackedConn]struct{}{}}
+	h := &Hub{cfg: cfg, clock: clock.Real{}, calls: map[string]*sessionCalls{}, conns: map[*trackedConn]struct{}{}, afterAdmit: func() {}}
 	var err error
 	if h.metrics, err = newChannelMetrics(cfg.Meter); err != nil {
 		return nil, err
@@ -489,6 +492,7 @@ func (h *Hub) Exec(ctx context.Context, session, launchID string, argv []string,
 	if entry == nil {
 		return ExecResult{}, &execError{class: string(failureUnavailable)}
 	}
+	h.afterAdmit()
 	result, err := entry.calls.exec(ctx, execArgs{Argv: argv, Stdin: stdin})
 	if err != nil {
 		if errors.Is(err, errOutputTooLarge) {
