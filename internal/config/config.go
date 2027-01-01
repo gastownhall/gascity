@@ -825,7 +825,9 @@ type AgentOverride struct {
 	// MinActiveSessions overrides the minimum number of sessions to keep alive.
 	MinActiveSessions *int `toml:"min_active_sessions,omitempty"`
 	// ScaleCheck overrides the shell command whose output reports new
-	// unassigned session demand for bead-backed reconciliation.
+	// unassigned session demand for bead-backed reconciliation. It follows the
+	// agent-level scale_check contract: one run per evaluation, whose printed
+	// integer is the whole count.
 	ScaleCheck *string `toml:"scale_check,omitempty"`
 	// ScaleCheckAuthoritative overrides whether this pool's ScaleCheck is the
 	// last word on new demand, its zeros included. See Agent.
@@ -3224,6 +3226,18 @@ type DaemonConfig struct {
 	// that budget can be cut short on that path even though the direct
 	// stop/unregister path always honors the full grace.
 	DoltStopTimeout string `toml:"dolt_stop_timeout,omitempty" jsonschema:"default=30s"`
+	// DoltUnresponsiveRestartAfter is how long recovery observes an owned,
+	// live, listening managed dolt server that keeps failing SQL probes before
+	// it stops and restarts that server. A probe that times out under load
+	// says nothing about whether the server answers a moment later, so a
+	// single failure no longer restarts it. The window is measured in wall
+	// time for one server instance (PID, process start time, and port).
+	// Duration string (e.g., "180s", "5m"). Defaults to "180s". Set to "0s"
+	// to restart on the first failed probe. Negative values are rejected at
+	// config load; malformed values warn and fall back to the default. If a
+	// fragment listed in `include` defines `[daemon]`, its table replaces the
+	// root's, so set this key in that fragment.
+	DoltUnresponsiveRestartAfter string `toml:"dolt_unresponsive_restart_after,omitempty" jsonschema:"default=180s"`
 	// DoltStartAddressInUseRetryWindow is how long the managed dolt start
 	// path waits on the originally requested port when dolt reports it in
 	// use ("address already in use", or "Port N already in use." from dolt
@@ -3641,6 +3655,19 @@ const DefaultDoltStopTimeout = 30 * time.Second
 // upstream rather than silently overriding it here.
 func (d *DaemonConfig) DoltStopTimeoutDuration() time.Duration {
 	return durationOr(d.DoltStopTimeout, DefaultDoltStopTimeout)
+}
+
+// DefaultDoltUnresponsiveRestartAfter is how long recovery observes a live,
+// listening managed dolt that fails SQL probes before restarting it when no
+// value is configured.
+const DefaultDoltUnresponsiveRestartAfter = 180 * time.Second
+
+// DoltUnresponsiveRestartAfterDuration returns the managed-dolt unresponsive
+// window as a time.Duration. Defaults to DefaultDoltUnresponsiveRestartAfter
+// (180s) when empty or unparseable. Zero is allowed and means recovery
+// restarts on the first failed probe.
+func (d *DaemonConfig) DoltUnresponsiveRestartAfterDuration() time.Duration {
+	return durationOr(d.DoltUnresponsiveRestartAfter, DefaultDoltUnresponsiveRestartAfter)
 }
 
 // DefaultDoltStartAddressInUseRetryWindow is the per-port retry window used
@@ -4108,6 +4135,18 @@ type Agent struct {
 	// expands them using the same PathContext fields as work_dir and
 	// session_setup (Agent, AgentBase, Rig, RigRoot, CityRoot, CityName,
 	// DefaultBranch) before running the command.
+	//
+	// gc runs the command once per evaluation, in the agent's own directory,
+	// and reads the integer it prints as the whole count of new demand: it
+	// does not run it again for other stores or add runs together. The run
+	// gets the agent's scope environment, except on a pool that backs a named
+	// session, which gets none. For an agent with scope = "city", the check
+	// must itself cover every store or external source whose work should raise
+	// demand. "gc ready" reads the city store and every non-suspended rig store
+	// in one run; it has no --label flag, so filter its JSON for label
+	// predicates. A check that reads only the city store still lets routed rig
+	// work wake a cold pool (one session, unless scale_check_authoritative is
+	// set), but that work never raises a warm pool's count.
 	ScaleCheck string `toml:"scale_check,omitempty"`
 	// ScaleCheckAuthoritative makes this pool's ScaleCheck the last word on
 	// new demand, its zeros included.

@@ -298,3 +298,33 @@ func TestWriteCLIMarkdown_TrimsExtraBlankEOF(t *testing.T) {
 		t.Fatalf("generated markdown has extra blank line at EOF")
 	}
 }
+
+func TestEscapeMDXTextKeepsShellVariablesOutOfMath(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"prose", "defaults to $GC_ALIAS, else $GC_AGENT", "defaults to &#36;GC_ALIAS, else &#36;GC_AGENT"},
+		{"braces", `ID="${ID:-$(gc hook current)}"`, `ID="&#36;&#123;ID:-&#36;(gc hook current)&#125;"`},
+		{"code span", "set `$A` or ``$B``, not $C", "set `$A` or ``$B``, not &#36;C"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := escapeMDXText(tt.in); got != tt.want {
+				t.Errorf("escapeMDXText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRenderHelpTextFencesIndentedCode(t *testing.T) {
+	in := "Reads $ID back:\n\n    ID=\"${ID:-$(gc hook current --id-only)}\"\n\n    echo <done>\n\nThen exits."
+	want := "Reads &#36;ID back:\n\n```\nID=\"${ID:-$(gc hook current --id-only)}\"\n\necho <done>\n```\n\nThen exits."
+	if got := renderHelpText(in); got != want {
+		t.Errorf("renderHelpText() = %q, want %q", got, want)
+	}
+}
+
+func TestRenderHelpTextKeepsListContinuationsAsProse(t *testing.T) {
+	in := "Modes:\n\n  --async    Returns at once.\n\n             Pass --wait to block."
+	if got := renderHelpText(in); got != in {
+		t.Errorf("renderHelpText() = %q, want it unchanged", got)
+	}
+}
