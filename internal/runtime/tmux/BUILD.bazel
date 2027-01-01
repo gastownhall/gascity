@@ -102,6 +102,7 @@ go_test(
         "copymode_cancel_test.go",
         "dialog_feedback_survey_integration_test.go",
         "dialog_feedback_survey_test.go",
+        "dialog_live_claude_integration_test.go",
         "dialog_model_switch_integration_test.go",
         "dialog_model_switch_test.go",
         "durable_withhold_bd_remote_test.go",
