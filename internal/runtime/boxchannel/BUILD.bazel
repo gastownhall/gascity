@@ -51,6 +51,7 @@ go_test(
         "codec_test.go",
         "dispatch_test.go",
         "exec_integration_test.go",
+        "exec_replacement_integration_test.go",
         "exec_signals_integration_test.go",
         "exec_test.go",
         "facade_dispatch_integration_test.go",
