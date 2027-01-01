@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.2] - 2027-01-01
+
+Gas City 1.6.2 is a patch release on 1.6.1. Its main fix is for Claude Code
+2.1.340 and later: gc took an open permission prompt, question or plan
+approval for an idle session and typed its next message into it, so a
+permission prompt could run the command it was holding back. gc now
+detects those dialogs, shows them as pending and does not type into them
+(see Security). It also fixes a Linux Homebrew upgrade refusal, a wait of up
+to an hour after a schema migration, a `gc start` that left a rig unserved
+without saying so, and build workflows that closed as skipped right after
+their drain (see Fixed). The store schema is unchanged, and bd 1.5.1 stays
+the pinned bd.
+
+### Upgrading Notes
+
+- **Linux Homebrew: run `gc supervisor install --force` once after this
+  upgrade.** If the supervisor service was written by gc 1.6.1 or earlier,
+  the first `gc start` after upgrading to 1.6.2 still refuses with "refusing
+  to hand the city to a supervisor running a different gc installation",
+  because the service names the old keg. Run `gc supervisor install --force`,
+  then `gc start`. The service then runs Homebrew's `opt/gascity/bin/gc` link,
+  and later upgrades need no extra step (see Fixed).
+
 ### Fixed
 
 - **On Linux the supervisor service runs a Homebrew gc through Homebrew's
@@ -90,15 +113,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt took the Enter as "1. Yes" and ran the command it was holding back,
   and a question took the message as its answer. The session showed no
   pending interaction, and gc reported the message as delivered. gc now reads
-  the new footers, plan approvals, and question pages whose options have
-  scrolled out of view. A dialog it still cannot read, but whose footer offers
-  "esc to cancel", is reported as a question to answer in the terminal;
-  dialogs that offer "enter to confirm" are left to gc's dismissers, as
-  before. The dialog shows as the session's pending interaction again, an
-  immediate nudge is refused, and a wait-idle nudge waits until the dialog is
-  answered. A permission prompt too tall for its pane can only be denied, and
-  a question whose free-text field has focus must be answered in the terminal
-  (#10190, #10425).
+  the new footers and question pages whose options have scrolled out of view.
+  A plan approval, and any other dialog gc still cannot read whose footer
+  offers "esc to cancel", is reported as a question to answer in the
+  terminal; dialogs that offer "enter to confirm" are left to gc's
+  dismissers, as before. The dialog shows as the session's pending
+  interaction again, an immediate nudge is refused, and a wait-idle nudge
+  waits until the dialog is answered. A permission prompt too tall for its
+  pane can only be denied, and a question whose free-text field has focus
+  must be answered in the terminal (#10190, #10425).
 
 ## [1.6.1] - 2026-12-30
 
