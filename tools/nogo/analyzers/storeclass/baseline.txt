@@ -1698,7 +1698,6 @@ cmd/gc/worker_handle.go	workerObserveSessionTargetWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerObserveSessionTargetWithRuntimeHintsWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerRespondSessionTargetWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerSessionCatalogWithConfig	raw-param	1
-cmd/gc/worker_handle.go	workerSessionTargetAliveWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerSessionTargetAttachedWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerSessionTargetLastActivityWithConfig	raw-param	1
 cmd/gc/worker_handle.go	workerSessionTargetPeekWithConfig	raw-param	1

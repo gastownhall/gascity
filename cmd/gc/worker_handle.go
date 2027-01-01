@@ -657,14 +657,6 @@ func workerSessionTargetRunningWithConfig(cityPath string, store beads.Store, sp
 	return obs.Running, nil
 }
 
-func workerSessionTargetAliveWithConfig(store beads.Store, sp runtime.Provider, cfg *config.City, target string, processNames []string) (bool, error) {
-	obs, err := workerObserveSessionTargetWithRuntimeHintsWithConfig("", store, sp, cfg, target, processNames)
-	if err != nil {
-		return false, err
-	}
-	return obs.Alive, nil
-}
-
 // workerSessionTargetAttachedWithConfig reports whether target has an attached
 // terminal. An attachment probe that could not tell answers (true, err) with
 // err wrapping runtime.ErrRuntimeUnavailable, so a destructive caller holds.

@@ -147,8 +147,10 @@ func runAdoptionBarrier(
 			}
 		}
 		processNames := processHints(cfg, cfgAgent)
-		alive, err := workerSessionTargetAliveWithConfig(nil, sp, nil, sessionName, processNames)
-		if err != nil || !alive {
+		// Liveness only: an observation that also reads activity fails whole
+		// when that read does, and a live runtime would go unadopted.
+		live, err := runtime.ObserveLivenessWithError(sp, sessionName, processNames)
+		if err != nil || !live.Alive {
 			result.Total--
 			continue
 		}
