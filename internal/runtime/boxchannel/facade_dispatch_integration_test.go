@@ -118,6 +118,25 @@ func TestHubFacadeDispatcherRetentionIsLazyAndBounded(t *testing.T) {
 	}
 }
 
+// A registration resolves its dispatcher before it installs into it, so the
+// lookup has to restart the retention clock: an expired entry that a sweep
+// dropped in between would leave a connection Exec cannot find.
+func TestHubResolvingDispatcherRestartsItsRetentionClock(t *testing.T) {
+	clock := &facadeTestClock{now: time.Unix(1000, 0)}
+	rig := newFacadeRigWithClock(t, nil, clock)
+	rig.hub.dispatcherFor("idle-session")
+	rig.hub.dispatcherFor("marking-session") // Marks the idle entry.
+	clock.advance(2 * rig.config.ReconnectMax)
+	resolved := rig.hub.dispatcherFor("idle-session")
+	rig.hub.dispatcherFor("sweeping-session")
+	rig.hub.mu.Lock()
+	entry := rig.hub.calls["idle-session"]
+	rig.hub.mu.Unlock()
+	if entry == nil || entry.calls != resolved {
+		t.Fatal("retention sweep dropped a dispatcher that had just been resolved")
+	}
+}
+
 func TestHubFacadeAppliesConfiguredInflightLimit(t *testing.T) {
 	rig := newFacadeRig(t, func(cfg *HubConfig) { cfg.MaxInflight = 1 })
 	_, message, _, _, _ := authFixture(t)
