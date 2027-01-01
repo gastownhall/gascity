@@ -1304,6 +1304,7 @@ go_test(
         "bd_schema_bd_owned_test.go",
         "bd_schema_gap_proxied_test.go",
         "bd_schema_gap_test.go",
+        "bd_schema_refusal_observed_test.go",
         "bd_split_allowlist_realbd_integration_test.go",
         "bd_split_graph_judge_realbd_integration_test.go",
         "bd_split_graph_judge_test.go",
