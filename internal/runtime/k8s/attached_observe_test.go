@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	execerr "k8s.io/client-go/util/exec"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -78,11 +79,24 @@ func TestIsAttachedWithError_SeveralClientsIsAttached(t *testing.T) {
 	assertAttachmentExec(t, f, "worker", 1)
 }
 
+// TestIsAttachedWithError_EmptyAnswerIsConfirmedDetached reads tmux's answer
+// for a missing target, exit 0 and an empty expansion, as no client attached.
+func TestIsAttachedWithError_EmptyAnswerIsConfirmedDetached(t *testing.T) {
+	for _, output := range []string{"", "\n"} {
+		t.Run(fmt.Sprintf("%q", output), func(t *testing.T) {
+			p, f := attachmentProvider()
+			f.setExecResult("worker", attachmentDisplayCommand(), output, nil)
+			attached, err := runtime.IsAttachedWithError(p, "worker")
+			assertAttachmentAnswer(t, attached, err, false, nil, false)
+			assertAttachmentExec(t, f, "worker", 1)
+		})
+	}
+}
+
 // TestIsAttachedWithError_UnreadableAnswerIsUnavailable holds on a successful
-// exec whose output is not a client count. tmux answers a missing target with
-// exit 0 and an empty expansion.
+// exec whose output is not a client count.
 func TestIsAttachedWithError_UnreadableAnswerIsUnavailable(t *testing.T) {
-	for _, output := range []string{"", "\n", "attached", "-1"} {
+	for _, output := range []string{"attached", "-1"} {
 		t.Run(fmt.Sprintf("%q", output), func(t *testing.T) {
 			p, f := attachmentProvider()
 			f.setExecResult("worker", attachmentDisplayCommand(), output, nil)
@@ -101,6 +115,24 @@ func TestIsAttachedWithError_NoTmuxSessionExitIsConfirmedDetached(t *testing.T) 
 	attached, err := runtime.IsAttachedWithError(p, "worker")
 	assertAttachmentAnswer(t, attached, err, false, nil, false)
 	assertAttachmentExec(t, f, "worker", 1)
+}
+
+// TestIsAttachedWithError_PodNotRunningIsConfirmedDetached covers a pod that
+// exists but has no running agent to attach to.
+func TestIsAttachedWithError_PodNotRunningIsConfirmedDetached(t *testing.T) {
+	for _, state := range []string{"pending", "terminating"} {
+		t.Run(state, func(t *testing.T) {
+			p, f := attachmentProvider()
+			if state == "pending" {
+				f.pods["worker"].Status.Phase = corev1.PodPending
+			} else {
+				f.pods["worker"].DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			}
+			attached, err := runtime.IsAttachedWithError(p, "worker")
+			assertAttachmentAnswer(t, attached, err, false, nil, false)
+			assertAttachmentExec(t, f, "", 0)
+		})
+	}
 }
 
 // TestIsAttachedWithError_NoPodIsNotFound keeps confirmed absence distinguishable.
