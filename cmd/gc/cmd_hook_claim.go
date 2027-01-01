@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/git"
@@ -2861,7 +2862,9 @@ func hookSkipIfInputDone(candidate beads.Bead, opts hookClaimOptions, ops hookCl
 // assigned to one of identityCandidates, keeps it pending. A root with no
 // input convoy, or a convoy with no resolvable members, is never complete. For
 // a live graph.v2 root, input that prove proves absent — the convoy itself, or
-// every member it tracks — is purged.
+// every member it tracks — is purged. A convoy the root's own drain took is
+// neither complete nor purged, whatever its members' state
+// (workflowInputDrainedByOwnDrain).
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2905,6 +2908,19 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	if convoyID == "" {
 		return pending, nil
 	}
+	// A verdict that would retire the workflow does not stand for a convoy the
+	// workflow's own drain took: the drain worked those members, so their being
+	// terminal or gone says nothing about the stages after it.
+	unlessOwnDrain := func(verdict workflowInputVerdict, err error) (workflowInputVerdict, error) {
+		if err != nil || verdict.State == workflowInputPending {
+			return verdict, err
+		}
+		drained, err := workflowInputDrainedByOwnDrain(graph, rootID, convoyID)
+		if err != nil || drained {
+			return pending, err
+		}
+		return verdict, nil
+	}
 	purgeable := prove != nil && workflowRootPurgeable(root)
 	// An absence proof reads the claim's own stores before the city: work,
 	// and graph when it is another store (an unrouted claim passes one store
@@ -2923,7 +2939,7 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 			if !errors.Is(err, beads.ErrNotFound) {
 				return pending, fmt.Errorf("reading input convoy %s: %w", convoyID, err)
 			}
-			return purgedIfProven(ctx, pending, graphLeg, []string{convoyID}, prove)
+			return unlessOwnDrain(purgedIfProven(ctx, pending, graphLeg, []string{convoyID}, prove))
 		}
 	}
 	members, err := convoy.MembersIn(convoy.MemberClasses{Convoy: work}, convoyID, true)
@@ -2934,7 +2950,7 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 		return pending, nil
 	}
 	if missing := unresolvedMemberIDs(members); purgeable && len(missing) == len(members) {
-		return purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove)
+		return unlessOwnDrain(purgedIfProven(ctx, pending, append([]workflowInputReader{work}, graphLeg...), missing, prove))
 	}
 	settled, err := workflowInputMembersSettled(members, identityCandidates, func() ([]string, error) {
 		return workflowStepAssignees(graph, rootID)
@@ -2942,7 +2958,7 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	if err != nil || !settled {
 		return pending, err
 	}
-	return workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil
+	return unlessOwnDrain(workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil)
 }
 
 // workflowInputMembersSettled reports whether every one of members is
@@ -3003,6 +3019,43 @@ func workflowStepAssignees(store beads.Store, rootID string) ([]string, error) {
 		}
 	}
 	return seats, nil
+}
+
+// workflowStepLister is the read workflowInputDrainedByOwnDrain makes of the
+// store that holds a workflow's root and steps.
+type workflowStepLister interface {
+	List(query beads.ListQuery) ([]beads.Bead, error)
+}
+
+// workflowInputDrainedByOwnDrain reports whether convoyID is the convoy a
+// drain control of the workflow rooted at rootID took as its input
+// (dispatch.DrainParentConvoyID). A drain takes the convoy its root's
+// gc.input_convoy_id names and works each member through an item workflow of
+// its own, so that convoy's members end terminal because the workflow did its
+// work, not because nothing is left for it to do. That holds for a formula
+// that drains the convoy it was poured on, such as implement, and for one
+// whose decompose step re-points the id at the implementation convoy it
+// created, such as build-basic and the other builds that extend build-base.
+// Only this root's drains count: input another workflow's drain worked is
+// still finished input to this one.
+func workflowInputDrainedByOwnDrain(steps workflowStepLister, rootID, convoyID string) (bool, error) {
+	drains, err := steps.List(beads.ListQuery{
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: rootID,
+			beadmeta.KindMetadataKey:       beadmeta.KindDrain,
+		},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		return false, fmt.Errorf("listing drains of %s: %w", rootID, err)
+	}
+	for _, drain := range drains {
+		if dispatch.DrainParentConvoyID(drain) == convoyID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // skipDoneWorkflow closes rootID and every open/in_progress step under it
