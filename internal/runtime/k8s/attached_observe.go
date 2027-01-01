@@ -20,7 +20,8 @@ var _ runtime.AttachmentObserverWithError = (*Provider)(nil)
 // read into "not attached". A session with no pod wraps
 // [runtime.ErrSessionNotFound]; a read that could not answer wraps
 // [runtime.ErrRuntimeUnavailable]. A pod whose agent is not running, and a
-// display command that exits non-zero, have no client attached.
+// display command that exits non-zero or prints nothing, have no client
+// attached.
 func (p *Provider) IsAttachedWithError(name string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), livenessObservationTimeout)
 	defer cancel()
@@ -58,8 +59,13 @@ func (p *Provider) IsAttachedWithError(name string) (bool, error) {
 		}
 		return false, fmt.Errorf("observing k8s session %q attachment: tmux probe: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}
+	// tmux exits 0 with an empty expansion when the target session is gone.
+	count := strings.TrimSpace(output)
+	if count == "" {
+		return false, nil
+	}
 	// session_attached is the number of attached clients.
-	clients, err := strconv.ParseUint(strings.TrimSpace(output), 10, 0)
+	clients, err := strconv.ParseUint(count, 10, 0)
 	if err != nil {
 		return false, fmt.Errorf("observing k8s session %q attachment: reading client count: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}

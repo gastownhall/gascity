@@ -23,9 +23,10 @@ describe those Pods as Restricted-compatible.
 
 ## Pod informer (controller only)
 
-Five session-pod reads are served from one shared, namespaced pod informer
+Six session-pod reads are served from one shared, namespaced pod informer
 (`informer.go`) instead of a LIST per operation: `ObserveLivenessWithError`,
-`ProcessAlive`, `getPodIdentityMeta`, `findRunningPodObject` and `findPod`.
+`IsAttachedWithError`, `ProcessAlive`, `getPodIdentityMeta`,
+`findRunningPodObject` and `findPod`.
 `Start`, `Stop` and `ListRunning` stay direct; they act on, or attest to the
 completeness of, the API server's answer, so a cache must never stand in for it.
 Keep it that way when adding a call site: a read that gates a destructive action
@@ -51,9 +52,9 @@ or a completeness claim lists directly.
   positive for the caller (no pod, or no running pod for the sites that need
   one), one direct list decides before the caller acts. A failed confirming
   list is an error, never absence (wrapped in `ErrRuntimeUnavailable` at the
-  two observation sites). For liveness, a cached running pod whose `agent`
-  container status is known not running is also a negative, because
-  `probeTmuxLiveness` treats it as definitive without exec, so it is confirmed
+  three observation sites). For liveness and attachment, a cached running pod
+  whose `agent` container status is known not running is also a negative,
+  because both treat it as definitive without exec, so it is confirmed
   directly.
 - **An unusable informer falls back, counted.** Not synced, initial sync failed
   or stopped each read directly, increment `fallbackCounts()[reason]`, and log
