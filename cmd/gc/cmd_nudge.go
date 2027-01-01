@@ -168,6 +168,9 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	// unobserved is the caller's failed observation of this session, if any
+	// (slingAbsence).
+	unobserved error
 	// fromClaim marks a target built from a contract ClaimTarget
 	// (fileClaimTarget): its queue keys are exactly claimKeys.
 	fromClaim bool

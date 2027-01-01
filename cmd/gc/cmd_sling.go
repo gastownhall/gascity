@@ -1800,6 +1800,7 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 				nudge := func() {
 					member := resolvePoolNudgeMember(cfg, a, ref.qualifiedInstance)
 					target := buildSlingNudgeTarget(member, cityName, cityPath, cfg, sessStore, ref.sessionName)
+					target.unobserved = err
 					deliverSlingNudge(target, sp, rawStore, city.store, cityPath, beadID, stdout, stderr)
 				}
 				switch {
@@ -1852,6 +1853,17 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 // leaves the session's state unknown. A session that is not found is an answer.
 func slingObservationFailed(err error) bool {
 	return err != nil && !errors.Is(err, session.ErrSessionNotFound) && !errors.Is(err, runtime.ErrSessionNotFound)
+}
+
+// slingAbsence is what a sling says of the named session when it does not
+// find it running. observeErr is the observation of it: one that failed is
+// written to stderr, and the session is not then known to be asleep.
+func slingAbsence(name string, observeErr error, stderr io.Writer) string {
+	if !slingObservationFailed(observeErr) {
+		return "is asleep"
+	}
+	fmt.Fprintf(stderr, "gc sling: could not observe session %q: %v\n", name, observeErr) //nolint:errcheck // best-effort
+	return "was not observed"
 }
 
 // slingCityStore is the city's store a sling nudge routes its lane notice
@@ -2068,13 +2080,15 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 		return
 	}
 	if onWorkerSite(target.cityPath) {
+		// This arm observes nothing: only a caller's failed look is known.
+		absence := slingAbsence(target.agent.QualifiedName(), target.unobserved, stderr)
 		outcome, err := requestWorkerSiteNudgeWake(target, store)
 		fmt.Fprintf(stderr, "gc sling: %s\n", workerSiteNudgeNotice(outcome)) //nolint:errcheck // best-effort
 		switch {
 		case err != nil:
 			fmt.Fprintf(stderr, "warning: bead routed but wake failed: %v\n", err) //nolint:errcheck // best-effort
 		case outcome == session.WakeRecorded:
-			fmt.Fprintf(stdout, "Session %q is asleep — recorded a wake for the remote controller\n", target.agent.QualifiedName()) //nolint:errcheck // best-effort
+			fmt.Fprintf(stdout, "Session %q %s — recorded a wake for the remote controller\n", target.agent.QualifiedName(), absence) //nolint:errcheck // best-effort
 		}
 		return
 	}
@@ -2088,13 +2102,7 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 	sessStore := cliSessionStore(store, target.cfg, target.cityPath)
 	obs, obsErr := workerObserveNudgeTarget(target, sessStore, sp)
 	running := obsErr == nil && obs.Running
-	// What is said of a target that is not running: one that could not be
-	// observed is not known to be asleep.
-	absence := "is asleep"
-	if slingObservationFailed(obsErr) {
-		absence = "was not observed"
-		fmt.Fprintf(stderr, "gc sling: could not observe session %q: %v\n", target.agent.QualifiedName(), obsErr) //nolint:errcheck // best-effort
-	}
+	absence := slingAbsence(target.agent.QualifiedName(), obsErr, stderr)
 	now := time.Now()
 	if running {
 		handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
