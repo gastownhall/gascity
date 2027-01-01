@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -62,6 +63,10 @@ type ProxiedEndpointPayload struct {
 	// PID and ControlPort come from the record as written.
 	PID         int `json:"pid,omitempty"`
 	ControlPort int `json:"control_port,omitempty"`
+	// ControlProto is the record's data-port protocol marker. beads v1.4.0
+	// writes 1; an older bd writes none. A marked proxy's data port accepts
+	// only bd's BDPROXY1 handshake, so doctor never probes it.
+	ControlProto int `json:"control_proto,omitempty"`
 	// Generation identifies the proxy process without printing its birth
 	// token, which embeds the host's boot id.
 	Generation string `json:"generation,omitempty"`
@@ -92,6 +97,11 @@ type ProxiedEndpointPayload struct {
 	// Detail is the failure behind a non-live verdict or an unserved probe.
 	Detail string `json:"detail,omitempty"`
 }
+
+// ProxiedEndpointIdleDetail is the endpoint detail for a finite-idle scope
+// whose proxy is not running: it retired on its idle timeout, and the next bd
+// command restarts it.
+const ProxiedEndpointIdleDetail = "idle: the proxy retired after its idle timeout; the next bd command restarts it"
 
 // beadsStoreDiagnostic is the subset of a store-open diagnostic the payload
 // projects. It keeps this file from depending on the whole beads open result.
@@ -224,7 +234,8 @@ func proxiedFallbackStoreMessage(proxied *beads.ProxiedDiagnostic) string {
 }
 
 // inspectProxiedEndpoint reads and classifies a proxied scope's endpoint, and
-// probes its data port when — and only when — the record proves a live proxy.
+// probes its data port when — and only when — the record proves a live proxy
+// that serves plain MySQL there (no control_proto marker).
 //
 // The order is what keeps this read-only and cheap. Reading the record and
 // checking the process table costs two small files and no connection at all; a
@@ -260,6 +271,7 @@ func inspectProxiedEndpoint(scopeRoot, database string) *ProxiedEndpointPayload 
 		Port:             ep.Record.Port,
 		PID:              ep.Record.PID,
 		ControlPort:      ep.Record.ControlPort,
+		ControlProto:     ep.Record.ControlProto,
 		Verdict:          ep.Verdict.String(),
 		Evidence:         ep.Liveness.Evidence.String(),
 		BirthEvidence:    ep.Liveness.Birth.String(),
@@ -277,12 +289,29 @@ func inspectProxiedEndpoint(scopeRoot, database string) *ProxiedEndpointPayload 
 		payload.Generation = proxyendpoint.NewPoolKey(ep.Record, database).Generation()
 	}
 	switch {
+	case ep.Verdict == proxyendpoint.VerdictNoRecord && sidecarErr == nil && idle.Kind == proxyendpoint.IdleFinite:
+		// A finite scope with no record is idle, not a gap: bd removed the
+		// record when the proxy retired on its idle timeout.
+		payload.Detail = ProxiedEndpointIdleDetail
 	case ep.Err != nil:
 		payload.Detail = ep.Err.Error()
 	case sidecarErr != nil:
 		payload.Detail = sidecarErr.Error()
 	}
 	if !ep.Verdict.Live() {
+		return payload
+	}
+	if ep.Record.RequiresDataAuth() {
+		// beads v1.4.0's data port accepts only bd's BDPROXY1 handshake. A
+		// plain MySQL probe there gets no greeting: it would sit out the whole
+		// session budget, hold one of bd's connections, and conclude nothing.
+		// Probe stays absent, which the payload already reads as "no probe
+		// attempted". A sidecar error already in Detail is kept ahead of it.
+		if payload.Detail != "" {
+			payload.Detail += "; " + bdProxy1NotProbedDetail
+		} else {
+			payload.Detail = bdProxy1NotProbedDetail
+		}
 		return payload
 	}
 
@@ -299,6 +328,10 @@ func inspectProxiedEndpoint(scopeRoot, database string) *ProxiedEndpointPayload 
 	return payload
 }
 
+// bdProxy1NotProbedDetail is the endpoint detail for a live proxy whose record
+// carries the control_proto marker.
+const bdProxy1NotProbedDetail = "bd 1.4 proxy: the data port accepts only bd's BDPROXY1 handshake; not probed"
+
 // expectedCursors is the linked library's schema pair.
 func expectedCursors() proxyendpoint.Cursors {
 	main, ignored := beads.PinnedSchemaCursors()
@@ -311,26 +344,20 @@ func scopeBeadsDir(scopeRoot string) string {
 	return filepath.Join(pathutil.NormalizePathForCompare(scopeRoot), ".beads")
 }
 
-// ProxiedIdleTimeoutCheck reports a gc-owned proxied scope whose sidecar does
-// not state, in writing, that its proxy has no idle timeout.
+// ProxiedIdleTimeoutCheck compares, for each gc-owned proxied scope, the idle
+// timeout gc is configured to give it ([beads] proxied_idle_timeout, the rig's
+// beads_proxied_idle_timeout, or GC_BEADS_PROXIED_IDLE_TIMEOUT) with what bd
+// persisted in the scope's sidecar, and with what the running proxy was
+// started with.
 //
-// bd tags the sidecar's idle_timeout `omitempty`, so an absent key is what a
-// scope initialized without the flag looks like — and bd's provider substitutes
-// a 30s window for it. On such a scope bd retires the proxy AND its Dolt child
-// after every quiet period, and the next gc command pays a cold start: about a
-// second of proxy adoption plus the Dolt child's own startup, per scope, on a
-// city that may have a dozen.
-//
-// gc's own provider script passes `--proxied-server-idle-timeout 0` at init,
-// which bd maps to IdleTimeoutNever before persisting, so a scope gc created
-// carries `-1`. An absent or non-negative value on a gc-owned scope therefore
-// means something rewrote the sidecar, or the scope was initialized by
-// something other than gc's front door — which is an ordinary thing for an
-// operator to have done and NOT a broken city. That is why it warns rather than
-// fails: the scope works, it is just slower than gc's topology intends, and gc
-// must not repair it by writing to a file bd owns.
+// Drift is advisory, never a failure: the scope works either way. bd offers no
+// verb that changes an initialized scope's idle timeout, and gc must not edit
+// the sidecar, which is bd's file — so the configured value applies to scopes
+// gc creates (gc init, gc rig add, gc beads city migrate-proxied), and an older
+// scope keeps the value it was created with until bd can change it.
 type ProxiedIdleTimeoutCheck struct {
 	cityPath   string
+	cfg        *config.City
 	scopeRoots []string
 }
 
@@ -352,27 +379,26 @@ func NewProxiedIdleTimeoutCheckForConfig(cityPath string, cfg *config.City, cfgE
 	if len(roots) == 0 {
 		return nil
 	}
-	return &ProxiedIdleTimeoutCheck{cityPath: cityPath, scopeRoots: roots}
+	if cfgErr != nil {
+		cfg = nil
+	}
+	return &ProxiedIdleTimeoutCheck{cityPath: cityPath, cfg: cfg, scopeRoots: roots}
 }
 
 // Name returns the check identifier.
 func (c *ProxiedIdleTimeoutCheck) Name() string { return "proxied-idle-timeout" }
 
-// Run reads each settled gc-owned proxied scope's sidecar and reports the ones
-// that do not pin their proxy resident.
+// Run compares each settled gc-owned proxied scope's configured, persisted and
+// running idle timeouts.
 //
-// A scope the journal records as still initializing is not an offender, and this
-// is the one check that could have said otherwise. bd writes metadata.json and
-// the sidecar in one batch, so the state that persists after a crashed `bd init`
-// is a scope with NO sidecar — which reads here as "absent idle_timeout", the
-// operator-misconfiguration message, with a hint to re-initialize a scope that is
-// mid-initialization. Every other proxied check names that state as pending
-// initialisation (see BeadsStoreCheck.Run's pendingScopeInitResult), and the lens
-// has to agree across checks or the operator is told to fix the wrong thing.
+// A scope the journal records as still initializing is not compared: bd writes
+// metadata.json and the sidecar in one batch, so a crashed `bd init` leaves a
+// scope with no sidecar, and every other proxied check names that state as
+// pending initialisation (see BeadsStoreCheck.Run's pendingScopeInitResult).
 func (c *ProxiedIdleTimeoutCheck) Run(_ *CheckContext) *CheckResult {
 	r := &CheckResult{Name: c.Name(), Severity: SeverityAdvisory}
 
-	var offenders, unreadable, pending []string
+	var drift, restart, notes, unreadable, pending []string
 	settled := 0
 	for _, scopeRoot := range c.scopeRoots {
 		label := proxiedScopeLabel(c.cityPath, scopeRoot)
@@ -381,18 +407,35 @@ func (c *ProxiedIdleTimeoutCheck) Run(_ *CheckContext) *CheckResult {
 			continue
 		}
 		settled++
-		sidecar, err := proxyendpoint.ReadSidecar(scopeBeadsDir(scopeRoot))
-		switch {
-		case err != nil:
+		rig := c.rigForScope(scopeRoot)
+		shares := rig != nil && proxyendpoint.SharesCityRoot(c.cityPath, scopeRoot)
+		want, ignored, err := config.ProxiedIdleTimeoutForScope(c.cfg, rig, shares)
+		if err != nil {
 			unreadable = append(unreadable, fmt.Sprintf("%s: %v", label, err))
-		case sidecar.ExplicitIdleNever():
 			continue
-		default:
-			offenders = append(offenders, fmt.Sprintf("%s (%s)", label, sidecar.IdlePolicy()))
+		}
+		if ignored {
+			notes = append(notes, fmt.Sprintf("%s: beads_proxied_idle_timeout is ignored because the rig shares the city's proxy root; it uses the city's value", label))
+		}
+		sidecar, err := proxyendpoint.ReadSidecar(scopeBeadsDir(scopeRoot))
+		if err != nil {
+			unreadable = append(unreadable, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		if !sidecar.IdleMatches(want.Duration) {
+			drift = append(drift, fmt.Sprintf("%s: configured %s (%s), scope has %s", label, want, want.Source, sidecar.IdlePolicy()))
+			continue
+		}
+		if argv, live := liveProxyIdlePolicy(scopeRoot); live && !sameIdlePolicy(argv, sidecar.IdlePolicy()) {
+			restart = append(restart, fmt.Sprintf("%s: running proxy has %s, scope has %s", label, argv, sidecar.IdlePolicy()))
 		}
 	}
+	envNote := ""
+	if env := strings.TrimSpace(os.Getenv(config.ProxiedIdleTimeoutEnv)); env != "" {
+		envNote = fmt.Sprintf("%s=%s overrides the configured idle timeout for every scope gc initializes from this environment", config.ProxiedIdleTimeoutEnv, env)
+	}
 
-	if len(offenders) == 0 && len(unreadable) == 0 {
+	if len(drift) == 0 && len(restart) == 0 && len(notes) == 0 && len(unreadable) == 0 {
 		if settled == 0 {
 			// Nothing to have an opinion about yet: every scope this check
 			// covers is still being initialized.
@@ -403,27 +446,83 @@ func (c *ProxiedIdleTimeoutCheck) Run(_ *CheckContext) *CheckResult {
 			return r
 		}
 		r.Status = StatusOK
-		r.Message = fmt.Sprintf("%d gc-owned proxied scope(s) pin their proxy resident (idle_timeout < 0)", settled)
+		r.Message = fmt.Sprintf("%d gc-owned proxied scope(s) carry the configured idle timeout", settled)
 		if len(pending) > 0 {
 			r.Message += fmt.Sprintf("; %d still initializing", len(pending))
-			r.Details = pending
 		}
+		if envNote != "" {
+			// Informational: the scopes match what this environment resolves.
+			r.Message += "; " + config.ProxiedIdleTimeoutEnv + " is set"
+			r.Details = append(r.Details, envNote)
+		}
+		r.Details = append(r.Details, pending...)
 		return r
+	}
+	if envNote != "" {
+		notes = append(notes, envNote)
 	}
 
 	r.Status = StatusWarning
 	switch {
-	case len(offenders) > 0:
-		r.Message = fmt.Sprintf(
-			"%d gc-owned proxied scope(s) do not pin their proxy resident: %s — bd retires the proxy and its Dolt child after each quiet period, so every later command pays a cold start",
-			len(offenders), strings.Join(offenders, ", "))
-		r.FixHint = "re-initialize the scope through gc (`gc rig add` / `gc init`), which passes --proxied-server-idle-timeout 0 and makes bd persist idle_timeout -1; gc will not edit the sidecar, which is bd's file"
+	case len(drift) > 0:
+		r.Message = fmt.Sprintf("%d gc-owned proxied scope(s) do not carry the configured idle timeout", len(drift))
+		r.FixHint = "bd cannot yet change an initialized scope's idle timeout, and gc will not edit the sidecar, which is bd's file: the configured value applies to scopes gc creates (gc init, gc rig add, gc beads city migrate-proxied) and takes effect on existing scopes once bd supports `bd dolt set idle-timeout`. To keep these scopes as they are and silence this, set the value they carry, e.g. `[beads] proxied_idle_timeout = \"0\"` for scopes that never idle"
+	case len(unreadable) > 0:
+		r.Message = fmt.Sprintf("could not compare the idle timeout of %d gc-owned proxied scope(s)", len(unreadable))
+		r.FixHint = "inspect <scope>/.beads/proxied_server_client_info.json and the city's idle-timeout config"
+	case len(restart) > 0:
+		r.Message = fmt.Sprintf("%d running proxy(ies) still use an older idle timeout", len(restart))
+		r.FixHint = "the scope's value takes effect at the proxy's next start: after its idle exit, or after `gc stop` and `gc start`"
 	default:
-		r.Message = fmt.Sprintf("could not read the proxied sidecar of %d gc-owned scope(s)", len(unreadable))
-		r.FixHint = "inspect <scope>/.beads/proxied_server_client_info.json; bd rewrites it on the next `bd init` for that scope"
+		r.Message = "the proxied idle timeout carries a note"
+		r.FixHint = "no action needed unless the note is unexpected"
 	}
-	r.Details = append(append(offenders, unreadable...), pending...) //nolint:gocritic // one detail list, offenders first
+	r.Details = append(append(append(append(drift, unreadable...), restart...), notes...), pending...) //nolint:gocritic // one detail list, drift first
 	return r
+}
+
+// rigForScope returns the configured rig whose path is scopeRoot, or nil for
+// the city and for a scope no rig names.
+func (c *ProxiedIdleTimeoutCheck) rigForScope(scopeRoot string) *config.Rig {
+	if c.cfg == nil || pathutil.SamePath(c.cityPath, scopeRoot) {
+		return nil
+	}
+	for i := range c.cfg.Rigs {
+		path := c.cfg.Rigs[i].Path
+		if path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(c.cityPath, path)
+		}
+		if pathutil.SamePath(path, scopeRoot) {
+			return &c.cfg.Rigs[i]
+		}
+	}
+	return nil
+}
+
+// liveProxyIdlePolicy reports the idle policy a scope's running proxy was
+// started with, read from its argv. live is false when no proxy runs or its
+// argv did not answer.
+func liveProxyIdlePolicy(scopeRoot string) (proxyendpoint.IdlePolicy, bool) {
+	root, err := proxyendpoint.ProviderRoot(scopeRoot)
+	if err != nil {
+		return proxyendpoint.IdlePolicy{}, false
+	}
+	ep := proxyendpoint.Inspect(root, proxiedEndpointProcessTable())
+	if !ep.Verdict.Live() || !ep.Liveness.IdlePolicy.Known() {
+		return proxyendpoint.IdlePolicy{}, false
+	}
+	return ep.Liveness.IdlePolicy, true
+}
+
+// sameIdlePolicy compares two policies by behavior, ignoring their sources.
+func sameIdlePolicy(a, b proxyendpoint.IdlePolicy) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	return a.Kind != proxyendpoint.IdleFinite || a.Timeout == b.Timeout
 }
 
 // CanFix returns false: the sidecar is bd's file, and the repair is a bd init

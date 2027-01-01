@@ -32,7 +32,7 @@ import (
 // the post-handoff record must already say asleep, and the heal that used to
 // discard the minted key must now be a genuine no-op.
 func TestPhantomReplacementSessionKeyRepro(t *testing.T) {
-	env := newRestartRequestTestEnv()
+	env := newRestartRequestTestEnv(t)
 	env.cfg = &config.City{
 		Workspace:     config.Workspace{Name: "test-city"},
 		Agents:        []config.Agent{{Name: "witness", StartCommand: "true", MaxActiveSessions: restartRequestTestIntPtr(1)}},
@@ -69,6 +69,10 @@ func TestPhantomReplacementSessionKeyRepro(t *testing.T) {
 	// Patrol formula pours a fresh bead and points the witness's assignee at
 	// it — the real trigger for cycleAliveSessionForFreshReassign.
 	workBead := beads.Bead{ID: "wb-B", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 

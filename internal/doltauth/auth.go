@@ -46,18 +46,21 @@ func Resolve(scopeRoot, fallbackUser, host string, port int) Resolved {
 // Projected BEADS_DOLT_PASSWORD is treated like an already-resolved fallback;
 // callers that switch auth scopes must clear stale projected passwords first.
 func ResolveFromEnv(scopeRoot, fallbackUser string, env map[string]string) Resolved {
-	return resolveFromEnv(scopeRoot, fallbackUser, env, true)
+	return resolveFromEnv(scopeRoot, fallbackUser, env, os.Getenv, true)
 }
 
 // ResolveScopedFromEnv returns effective Dolt auth for a GC-selected scope.
 // Unlike ResolveFromEnv, it does not fall back to ambient BEADS_DOLT_PASSWORD;
 // scoped GC projections must not let one external rig password contaminate
-// another scope's managed city/HQ connection.
-func ResolveScopedFromEnv(scopeRoot, fallbackUser string, env map[string]string) Resolved {
-	return resolveFromEnv(scopeRoot, fallbackUser, env, false)
+// another scope's managed city/HQ connection. ambientBeadsEnv reads the ambient
+// BEADS_CREDENTIALS_FILE fallback: a caller that builds scope envs while native
+// opens project BEADS_* keys into the process env passes a read that sees the
+// ambient value rather than another scope's transient projection.
+func ResolveScopedFromEnv(scopeRoot, fallbackUser string, env map[string]string, ambientBeadsEnv func(key string) string) Resolved {
+	return resolveFromEnv(scopeRoot, fallbackUser, env, ambientBeadsEnv, false)
 }
 
-func resolveFromEnv(scopeRoot, fallbackUser string, env map[string]string, allowAmbientBeadsPassword bool) Resolved {
+func resolveFromEnv(scopeRoot, fallbackUser string, env map[string]string, ambientBeadsEnv func(key string) string, allowAmbientBeadsPassword bool) Resolved {
 	host := strings.TrimSpace(env["GC_DOLT_HOST"])
 	port, ok := projectedPort(env)
 	if host == "" && ok {
@@ -68,7 +71,7 @@ func resolveFromEnv(scopeRoot, fallbackUser string, env map[string]string, allow
 	}
 	overridePath := strings.TrimSpace(env["BEADS_CREDENTIALS_FILE"])
 	if overridePath == "" {
-		overridePath = strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE"))
+		overridePath = strings.TrimSpace(ambientBeadsEnv("BEADS_CREDENTIALS_FILE"))
 	}
 	envPass := strings.TrimSpace(env["BEADS_DOLT_PASSWORD"])
 	return Resolved{
@@ -116,6 +119,15 @@ func resolvePasswordWithEnv(envPass, scopeRoot, host string, port int, overrideP
 		return ""
 	}
 	return ReadCredentialsPassword(lookupPath, host, port)
+}
+
+// ReadStoreLocalValue returns key's value from a scope-local .beads/.env
+// file, empty when the file or the key is absent.
+func ReadStoreLocalValue(scopeRoot, key string) string {
+	if strings.TrimSpace(scopeRoot) == "" {
+		return ""
+	}
+	return readSimpleEnvValue(filepath.Join(scopeRoot, ".beads", ".env"), key)
 }
 
 // ReadStoreLocalPassword returns the BEADS_DOLT_PASSWORD from a scope-local .beads/.env file.
@@ -171,6 +183,44 @@ func projectedPort(env map[string]string) (int, bool) {
 		return 0, false
 	}
 	return value, true
+}
+
+// ResolveCredentialsFile returns the absolute beads credentials file a child
+// process gc starts must name, given the operator's BEADS_CREDENTIALS_FILE
+// (override). A non-empty override is made absolute against the current
+// working directory. Otherwise bd's default path (DefaultCredentialsPath) is
+// returned, but only when that file exists: exporting a path that does not
+// resolve would only mask bd's own fallback. It returns "" when there is
+// nothing to name.
+//
+// The path must be absolute because the child may run elsewhere (a gate runs
+// in the store directory) and because bd keeps its
+// client_credentials token cache beside the credentials file and disables it
+// for a relative path.
+func ResolveCredentialsFile(override string) string {
+	if path := strings.TrimSpace(override); path != "" {
+		return absPath(path)
+	}
+	path := DefaultCredentialsPath()
+	if path == "" {
+		return ""
+	}
+	path = absPath(path)
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	return path
+}
+
+func absPath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
 }
 
 // DefaultCredentialsPath returns the default beads credentials file path for the current OS.

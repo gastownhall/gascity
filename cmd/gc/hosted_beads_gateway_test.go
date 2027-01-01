@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 // hostedEnvEntriesToMap collapses KEY=VALUE entries into a map for assertions
@@ -239,5 +241,105 @@ dolt.user: orchestrator
 	}
 	if got := hostedEnvEntriesToMap(env)["BEADS_DOLT_CREDENTIAL_COMMAND"]; got != "/usr/local/bin/eia-helper" {
 		t.Fatalf("BEADS_DOLT_CREDENTIAL_COMMAND = %q, want %q (projected from ambient GC_DOLT_CRED_CMD)", got, "/usr/local/bin/eia-helper")
+	}
+}
+
+// TestGCSpawnedBdEnvKeepsHTTPTokenCommand pins that the slice-merge paths every
+// gc-spawned bd goes through (mergeRuntimeEnv, overlayEnvEntries) keep bd's HTTP
+// credential command, which FilterInherited would otherwise strip because the
+// key contains "TOKEN", while the raw BEADS_HTTP_TOKEN secret stays filtered.
+func TestGCSpawnedBdEnvKeepsHTTPTokenCommand(t *testing.T) {
+	const cmdValue = "beads.example.test=token-helper --json"
+	environ := []string{
+		"BEADS_HTTP_TOKEN_COMMAND=" + cmdValue,
+		"BEADS_HTTP_TOKEN=raw-secret-value",
+		"PATH=/usr/bin",
+	}
+	for name, build := range map[string]func() []string{
+		"mergeRuntimeEnv":   func() []string { return mergeRuntimeEnv(environ, map[string]string{"GC_RIG": ""}) },
+		"overlayEnvEntries": func() []string { return overlayEnvEntries(environ, map[string]string{"GC_RIG": ""}) },
+	} {
+		got := hostedEnvEntriesToMap(build())
+		if got["BEADS_HTTP_TOKEN_COMMAND"] != cmdValue {
+			t.Errorf("%s: BEADS_HTTP_TOKEN_COMMAND = %q, want %q", name, got["BEADS_HTTP_TOKEN_COMMAND"], cmdValue)
+		}
+		if _, ok := got["BEADS_HTTP_TOKEN"]; ok {
+			t.Errorf("%s: BEADS_HTTP_TOKEN is a secret value and must stay filtered", name)
+		}
+	}
+	// An explicit override still wins over the inherited command.
+	got := hostedEnvEntriesToMap(mergeRuntimeEnv(environ, map[string]string{"BEADS_HTTP_TOKEN_COMMAND": "other.example.test=x"}))
+	if got["BEADS_HTTP_TOKEN_COMMAND"] != "other.example.test=x" {
+		t.Errorf("override lost: BEADS_HTTP_TOKEN_COMMAND = %q", got["BEADS_HTTP_TOKEN_COMMAND"])
+	}
+}
+
+// TestProjectBeadsHTTPTokenCommandExecEnv covers the exec-order projection that
+// condition checks rely on (they merge the order map over a filtered environ).
+func TestProjectBeadsHTTPTokenCommandExecEnv(t *testing.T) {
+	const ambient = "beads.example.test=token-helper"
+	t.Run("mirrors ambient", func(t *testing.T) {
+		t.Setenv("BEADS_HTTP_TOKEN_COMMAND", ambient)
+		env := map[string]string{}
+		projectBeadsHTTPTokenCommandExecEnv(env)
+		if env["BEADS_HTTP_TOKEN_COMMAND"] != ambient {
+			t.Fatalf("BEADS_HTTP_TOKEN_COMMAND = %q, want %q", env["BEADS_HTTP_TOKEN_COMMAND"], ambient)
+		}
+		merged := hostedEnvEntriesToMap(execenv.MergeEntries(nil, mergeRuntimeEnv(nil, env)))
+		if merged["BEADS_HTTP_TOKEN_COMMAND"] != ambient {
+			t.Fatalf("condition env lost BEADS_HTTP_TOKEN_COMMAND: %q", merged["BEADS_HTTP_TOKEN_COMMAND"])
+		}
+	})
+	t.Run("map value is kept", func(t *testing.T) {
+		t.Setenv("BEADS_HTTP_TOKEN_COMMAND", ambient)
+		env := map[string]string{"BEADS_HTTP_TOKEN_COMMAND": "other.example.test=x"}
+		projectBeadsHTTPTokenCommandExecEnv(env)
+		if env["BEADS_HTTP_TOKEN_COMMAND"] != "other.example.test=x" {
+			t.Fatalf("map value must win, got %q", env["BEADS_HTTP_TOKEN_COMMAND"])
+		}
+	})
+	t.Run("absent when ambient empty", func(t *testing.T) {
+		t.Setenv("BEADS_HTTP_TOKEN_COMMAND", "")
+		env := map[string]string{}
+		projectBeadsHTTPTokenCommandExecEnv(env)
+		if v, ok := env["BEADS_HTTP_TOKEN_COMMAND"]; ok {
+			t.Fatalf("want unset, got %q", v)
+		}
+	})
+}
+
+// TestOrderExecEnvProjectsHTTPTokenCommand pins the projection inside
+// orderExecEnvWithError: an exec order's env carries the ambient HTTP
+// credential command, it survives the merge over an inherited environ, and an
+// explicit [order.env] value replaces it because the [order.env] entries apply
+// after the projection.
+func TestOrderExecEnvProjectsHTTPTokenCommand(t *testing.T) {
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv(beadsHTTPTokenCommandEnv, "store.example.test=gc-token-helper")
+	// Empty reads as unset to every BEADS_ACTOR reader, and the order sets its
+	// own actor, so the ambient value cannot leak into the projection.
+	t.Setenv("BEADS_ACTOR", "")
+	cityDir := t.TempDir()
+	target := execStoreTarget{ScopeRoot: cityDir, ScopeKind: "city", Prefix: "pc"}
+	a := orders.Order{Name: "check", Trigger: "cooldown", Interval: "1m", Exec: "true"}
+	env, err := orderExecEnvWithError(cityDir, nil, target, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := beadsHTTPTokenCommandEnv + "=store.example.test=gc-token-helper"
+	if !slices.Contains(env, want) {
+		t.Fatalf("order exec env lacks %q: %v", want, env)
+	}
+	if merged := mergeOrderExecEnv([]string{beadsHTTPTokenCommandEnv + "=ambient"}, env); !slices.Contains(merged, want) {
+		t.Fatalf("merged env lacks %q: %v", want, merged)
+	}
+	a.Env = map[string]string{beadsHTTPTokenCommandEnv: "store.example.test=order-helper"}
+	env, err = orderExecEnvWithError(cityDir, nil, target, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(env, beadsHTTPTokenCommandEnv+"=store.example.test=order-helper") {
+		t.Fatalf("[order.env] value did not win: %v", env)
 	}
 }

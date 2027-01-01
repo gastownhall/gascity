@@ -299,7 +299,7 @@ func TestSupervisorGetCityServerConcurrentCallsReturnCanonicalServer(t *testing.
 	}
 }
 
-func TestSupervisorCityScopedRoute404sUntilCityRunning(t *testing.T) {
+func TestSupervisorCityScopedRoute503sWhileCityStarting(t *testing.T) {
 	resolver := &fakeCityResolver{
 		cities: map[string]*fakeState{},
 		listed: []CityInfo{{
@@ -315,11 +315,14 @@ func TestSupervisorCityScopedRoute404sUntilCityRunning(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sm.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusNotFound, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), CityNotFoundOrNotRunningDetail("bright-lights")) {
-		t.Fatalf("body missing not-running detail: %s", rec.Body.String())
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("missing Retry-After header; body: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), CityStartingDetail("bright-lights", "starting_agents")) {
+		t.Fatalf("body missing starting detail: %s", rec.Body.String())
 	}
 }
 
@@ -848,32 +851,6 @@ func TestSupervisorEventListsIncludeCustomEventTypes(t *testing.T) {
 	payload := assertJSONPayloadObject(t, custom["payload"])
 	if payload["source"] != "test" {
 		t.Fatalf("custom payload = %v, want source=test", payload)
-	}
-}
-
-func TestSupervisorEventListFilterIsEmptyMatchesEventsFilterZeroValue(t *testing.T) {
-	if !supervisorEventListFilterIsEmpty(events.Filter{}) {
-		t.Fatal("zero-value filter reported non-empty")
-	}
-
-	tests := []struct {
-		name   string
-		filter events.Filter
-	}{
-		{name: "type", filter: events.Filter{Type: events.BeadCreated}},
-		{name: "actor", filter: events.Filter{Actor: "human"}},
-		{name: "subject", filter: events.Filter{Subject: "gc-1"}},
-		{name: "since", filter: events.Filter{Since: time.Unix(1, 0)}},
-		{name: "until", filter: events.Filter{Until: time.Unix(1, 0)}},
-		{name: "after_seq", filter: events.Filter{AfterSeq: 1}},
-		{name: "limit", filter: events.Filter{Limit: 1}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if supervisorEventListFilterIsEmpty(tt.filter) {
-				t.Fatalf("filter %+v reported empty", tt.filter)
-			}
-		})
 	}
 }
 

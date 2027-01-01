@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,10 +17,11 @@ import (
 	"time"
 )
 
-// seedSQLiteGraphIDs writes one minimal bead per id in a single transaction on
-// the store's write handle. It bypasses Create on purpose: the point is to
-// reproduce an on-disk id population (including ids another process minted),
-// not to exercise the allocator while seeding it.
+// seedSQLiteGraphIDs writes one minimal bead row per id in a single
+// transaction on the store's write handle. It bypasses Create on purpose: the
+// point is to reproduce an on-disk id population (including ids another
+// process minted), not to exercise the allocator while seeding it. One
+// prepared insert per row keeps a large seed cheap under -race.
 func seedSQLiteGraphIDs(t *testing.T, s *SQLiteStore, ids []string) {
 	t.Helper()
 	ctx := context.Background()
@@ -28,14 +30,41 @@ func seedSQLiteGraphIDs(t *testing.T, s *SQLiteStore, ids []string) {
 		t.Fatalf("seed begin: %v", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO beads(id,tier,title,status,issue_type,created_at,updated_at,bead_json)
+		VALUES(?,'main','seed','open','task',?,?,?)`)
+	if err != nil {
+		t.Fatalf("seed prepare: %v", err)
+	}
+	defer stmt.Close() //nolint:errcheck
 	now := time.Now()
 	for _, id := range ids {
-		if err := s.upsertBeadTx(ctx, tx, Bead{ID: id, Title: "seed", Status: "open", Type: "task", CreatedAt: now, UpdatedAt: now}); err != nil {
+		payload, err := json.Marshal(Bead{ID: id, Title: "seed", Status: "open", Type: "task", CreatedAt: now, UpdatedAt: now})
+		if err != nil {
+			t.Fatalf("seed marshal %s: %v", id, err)
+		}
+		if _, err := stmt.ExecContext(ctx, id, now.UnixNano(), now.UnixNano(), string(payload)); err != nil {
 			t.Fatalf("seed %s: %v", id, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("seed commit: %v", err)
+	}
+}
+
+// seedSQLiteGraphIDRange inserts gcg-<first> .. gcg-<first+count-1> in one
+// statement. A recursive CTE keeps the row loop inside SQLite, so a large seed
+// stays cheap under -race, where per-row driver round trips dominate.
+func seedSQLiteGraphIDRange(t *testing.T, s *SQLiteStore, first int64, count int) {
+	t.Helper()
+	now := time.Now().UnixNano()
+	if _, err := s.db.ExecContext(context.Background(), `
+		WITH RECURSIVE n(i, k) AS (SELECT ?, 1 UNION ALL SELECT i+1, k+1 FROM n WHERE k < ?)
+		INSERT INTO beads(id,tier,title,status,issue_type,created_at,updated_at,bead_json)
+		SELECT 'gcg-'||i, 'main', 'seed', 'open', 'task', ?, ?,
+			json_object('id', 'gcg-'||i, 'title', 'seed', 'status', 'open', 'issue_type', 'task')
+		FROM n`, first, count, now, now); err != nil {
+		t.Fatalf("seed range gcg-%d x%d: %v", first, count, err)
 	}
 }
 
@@ -250,8 +279,101 @@ func TestSQLiteStoreWriteTxTakesWriteLockAtBegin(t *testing.T) {
 	}
 }
 
+// sqliteContendedWriterPause is how long a fixture's competing writer leaves
+// the write lock free after each commit. It is longer than the longest sleep of
+// SQLite's default busy handler (100 ms), so a writer waiting in BEGIN
+// IMMEDIATE polls at least once inside every pause, however long the competing
+// commit took. A ticker does not do that: on a loaded host a commit outlasts
+// the tick, the next tick is already waiting, and the writer re-takes the lock
+// microseconds after releasing it, so the waiting writer's polls keep missing
+// the gap until retryOnBusy gives up after 7 x 5 s (ga-rh8jgr).
+const sqliteContendedWriterPause = 150 * time.Millisecond
+
+// runPacedSQLiteWriter calls write(0), write(1), ... until stop is closed,
+// pausing sqliteContendedWriterPause after each call.
+func runPacedSQLiteWriter(stop <-chan struct{}, write func(i int)) {
+	for i := 0; ; i++ {
+		write(i)
+		select {
+		case <-stop:
+			return
+		case <-time.After(sqliteContendedWriterPause):
+		}
+	}
+}
+
+// TestPacedSQLiteWriterLeavesTheWriteLockToAWaitingWriter pins the pacing the
+// concurrent-writer fixtures rely on. Every transaction of the competing writer
+// holds the write lock for 20 ms, the way a commit does on a loaded host's
+// disk; the graph apply waiting behind it must still get in at once. Paced by
+// a 2 ms ticker instead, the same writer starves the apply until it fails with
+// "begin tx: database is locked" after 7 x 5 s (ga-rh8jgr).
+func TestPacedSQLiteWriterLeavesTheWriteLockToAWaitingWriter(t *testing.T) {
+	prevSleep := sqliteBusySleep
+	sqliteBusySleep = func(time.Duration) {}
+	t.Cleanup(func() { sqliteBusySleep = prevSleep })
+
+	cli := newSQLiteGraphApplyStore(t, t.TempDir(), WithSQLiteStoreIDPrefix(sqliteGraphPrefix))
+	writer, err := sql.Open("sqlite", sqliteStoreWriterDSN(cli.path))
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	writer.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = writer.Close() })
+
+	stop := make(chan struct{})
+	firstCommit := make(chan struct{})
+	var wg sync.WaitGroup
+	var commits atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runPacedSQLiteWriter(stop, func(i int) {
+			tx, err := writer.BeginTx(context.Background(), nil)
+			if err != nil {
+				return
+			}
+			defer tx.Rollback() //nolint:errcheck
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO kv(key,value) VALUES('paced-writer', ?)`, strconv.Itoa(i)); err != nil {
+				return
+			}
+			<-time.After(20 * time.Millisecond) // hold the write lock, as a slow commit does
+			if tx.Commit() == nil && commits.Add(1) == 1 {
+				close(firstCommit)
+			}
+		})
+	}()
+	select {
+	case <-firstCommit:
+	case <-time.After(30 * time.Second):
+		close(stop)
+		wg.Wait()
+		t.Fatal("competing writer never committed")
+	}
+
+	plan := &GraphApplyPlan{}
+	for i := 0; i < 30; i++ {
+		node := GraphApplyNode{Key: strconv.Itoa(i), Title: "step"}
+		if i > 0 {
+			node.ParentKey = "0"
+		}
+		plan.Nodes = append(plan.Nodes, node)
+	}
+	start := time.Now()
+	_, applyErr := cli.ApplyGraphPlan(context.Background(), plan)
+	waited := time.Since(start)
+	close(stop)
+	wg.Wait()
+	if applyErr != nil {
+		t.Fatalf("ApplyGraphPlan behind a paced writer: %v (writer commits: %d, waited %v)", applyErr, commits.Load(), waited)
+	}
+	if waited > 5*time.Second {
+		t.Fatalf("ApplyGraphPlan waited %v behind a paced writer, want well under one 5 s busy_timeout", waited)
+	}
+}
+
 // TestSQLiteStoreGraphCookUnderConcurrentWriter reproduces the maintainer-city
-// cook failure end to end: a large graph store holding an id at
+// cook failure end to end: a graph store holding an id at
 // math.MaxInt64-1 and a block of ids from the overflowed old allocator,
 // a fresh CLI process cooking a multi-node workflow, and a controller
 // committing continuously. Before the fix the cook reseeded next to
@@ -271,15 +393,11 @@ func TestSQLiteStoreGraphCookUnderConcurrentWriter(t *testing.T) {
 
 	dir := t.TempDir()
 	controller := newSQLiteGraphApplyStore(t, dir, WithSQLiteStoreIDPrefix(sqliteGraphPrefix))
-	ids := make([]string, 0, 25000)
-	for i := 1; i <= 20000; i++ {
-		ids = append(ids, "gcg-"+strconv.Itoa(i))
-	}
-	ids = append(ids, nearMaxGraphIDs()...)
-	wrapped := wrappedGraphIDs(2000)
-	ids = append(ids, wrapped...)
-	seedSQLiteGraphIDs(t, controller, ids)
-	floor := int64(math.MinInt64) + int64(len(wrapped)) - 1
+	const wrappedCount = 2000
+	seedSQLiteGraphIDRange(t, controller, 1, 5000)
+	seedSQLiteGraphIDRange(t, controller, math.MinInt64, wrappedCount)
+	seedSQLiteGraphIDs(t, controller, nearMaxGraphIDs())
+	floor := int64(math.MinInt64) + wrappedCount - 1
 	if _, err := RaiseSQLiteSequenceFloor(dir, sqliteGraphPrefix, floor); err != nil {
 		t.Fatalf("RaiseSQLiteSequenceFloor: %v", err)
 	}
@@ -295,25 +413,19 @@ func TestSQLiteStoreGraphCookUnderConcurrentWriter(t *testing.T) {
 	var wg sync.WaitGroup
 	var controllerWrites atomic.Int64
 	wg.Add(1)
-	// Paced far above the ~1 commit/s measured on the live city, but not a
-	// tight loop: a writer that re-takes the lock the instant it commits just
-	// measures SQLite's (unfair) busy-handler polling, not this store.
-	pace := time.NewTicker(2 * time.Millisecond)
-	defer pace.Stop()
+	// Paced above the ~1 commit/s measured on the live city, and never a tight
+	// loop: a writer that re-takes the lock the instant it commits just
+	// measures SQLite's (unfair) busy-handler polling, not this store (see
+	// sqliteContendedWriterPause).
 	go func() {
 		defer wg.Done()
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			case <-pace.C:
-			}
+		runPacedSQLiteWriter(stop, func(i int) {
 			if err := controller.SetMetadata(hot.ID, "tick", strconv.Itoa(i)); err == nil {
 				if controllerWrites.Add(1) == 1 {
 					close(firstCommit)
 				}
 			}
-		}
+		})
 	}()
 	select {
 	case <-firstCommit:
@@ -369,6 +481,20 @@ func TestSQLiteListMetadataQueriesDriveOffMetadataIndex(t *testing.T) {
 		"assignee":         {Metadata: source, Assignee: "worker"},
 		"list by metadata": {Metadata: source, Limit: 10, Sort: SortCreatedDesc},
 		"two keys":         {Metadata: map[string]string{"gc.source_bead_id": "mc-5495l", "gc.kind": "workflow"}},
+		// A label-filtered family read keyed by metadata — the shape a
+		// target-scoped durable queue read takes. The label stays a
+		// correlated residual probe; the metadata key must still drive.
+		"label, type, both tiers": {
+			Label: "gc:family", Type: "chore", Metadata: source,
+			TierMode: TierBoth, Sort: SortCreatedAsc,
+		},
+		// A bounded, oldest-first retention sweep over a family's retired
+		// records.
+		"label, closed, updated before, limit": {
+			Label: "gc:family", Metadata: source, Status: "closed",
+			UpdatedBefore: time.Unix(1_700_000_000, 0), Limit: 256,
+			TierMode: TierBoth, Sort: SortCreatedAsc, Live: true,
+		},
 	}
 	for name, q := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -442,5 +568,65 @@ func TestSQLiteStoreWriterDSNBeginsImmediate(t *testing.T) {
 		if got := parsed.Query().Get("_txlock"); got != "" {
 			t.Fatalf("shared/read DSN %s carries _txlock=%s; the read pool must stay deferred", dsn, got)
 		}
+	}
+}
+
+// TestMemStorePinnedIDSequenceMatchesSQLite: MemStore stands in for a class
+// database, so a pinned overflowed id must not drag its sequence to
+// math.MaxInt64 (and the next mint into negative ids) either: as in
+// SQLiteStore.normalizeCreate, only a positive "<prefix>-<n>" consumes a value.
+// The same pins run through a real SQLiteStore, and MemStore must mint the id
+// it mints, so the parity is pinned against the store it names rather than a
+// hard-coded answer.
+func TestMemStorePinnedIDSequenceMatchesSQLite(t *testing.T) {
+	pins := append(wrappedGraphIDs(3), sqliteGraphPrefix+"-41")
+	mintedAfterPins := func(store Store) (string, error) {
+		for _, id := range pins {
+			if _, err := store.Create(Bead{ID: id, Title: "pinned"}); err != nil {
+				return "", fmt.Errorf("create pinned %s: %w", id, err)
+			}
+		}
+		minted, err := store.Create(Bead{Title: "minted"})
+		if err != nil {
+			return "", fmt.Errorf("create minted: %w", err)
+		}
+		return minted.ID, nil
+	}
+
+	want, err := mintedAfterPins(newSQLiteGraphApplyStore(t, t.TempDir(), WithSQLiteStoreIDPrefix(sqliteGraphPrefix)))
+	if err != nil {
+		t.Fatalf("SQLiteStore: %v", err)
+	}
+	m := NewMemStore()
+	m.IDPrefix = sqliteGraphPrefix
+	m.HonorExplicitIDs = true
+	got, err := mintedAfterPins(m)
+	if err != nil {
+		t.Fatalf("MemStore: %v", err)
+	}
+	if got != want {
+		t.Fatalf("after pinning %v, MemStore minted %q but SQLiteStore minted %q", pins, got, want)
+	}
+}
+
+// TestMemStorePinnedIDPastMaxIntLeavesSequence: MemStore's sequence is an int,
+// so a pinned suffix past math.MaxInt is skipped rather than narrowed (no mint
+// can reach it, while int(n) would wrap the sequence negative). The suffix
+// only parses where int is 32-bit, so GOARCH=386 exercises the narrowing; on a
+// 64-bit int it overflows int64 and is never parsed.
+func TestMemStorePinnedIDPastMaxIntLeavesSequence(t *testing.T) {
+	m := NewMemStore()
+	m.IDPrefix = sqliteGraphPrefix
+	m.HonorExplicitIDs = true
+	pinned := fmt.Sprintf("%s-%d", sqliteGraphPrefix, uint64(math.MaxInt)+1)
+	if _, err := m.Create(Bead{ID: pinned, Title: "pinned"}); err != nil {
+		t.Fatalf("Create pinned %s: %v", pinned, err)
+	}
+	minted, err := m.Create(Bead{Title: "minted"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if want := sqliteGraphPrefix + "-1"; minted.ID != want {
+		t.Fatalf("MemStore minted %q after pinning %s, want %s", minted.ID, pinned, want)
 	}
 }

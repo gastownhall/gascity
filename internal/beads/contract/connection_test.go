@@ -1246,13 +1246,10 @@ func TestResolveDoltConnectionTargetManagedCity_EnvOverride(t *testing.T) {
 	}
 }
 
-// TestResolveDoltConnectionTargetManagedCity_EnvOverrideAppliesToTarget sets
-// the env to an invalid host and asserts the liveness check fails — proving
-// the override reaches the reachability probe, not just the returned target.
-// If the probe were still hardcoded to 127.0.0.1, it would succeed (the
-// listener is on loopback) and this test would fail.
+// TestResolveDoltConnectionTargetManagedCity_EnvOverrideAppliesToReachability
+// proves the override reaches the liveness probe, not just the returned target,
+// without assuming anything about whether a public address is routable.
 func TestResolveDoltConnectionTargetManagedCity_EnvOverrideAppliesToReachability(t *testing.T) {
-	// Use a non-routable TEST-NET-1 address so DialTimeout fails fast.
 	t.Setenv(ManagedCityHostEnv, "192.0.2.1")
 	fs := fsys.OSFS{}
 	city := t.TempDir()
@@ -1262,10 +1259,45 @@ func TestResolveDoltConnectionTargetManagedCity_EnvOverrideAppliesToReachability
 		EndpointStatus: EndpointStatusVerified,
 	})
 	writeCanonicalMetadata(t, fs, city, "hq")
-	writeReachableRuntimeState(t, fs, city)
+	writeRuntimeState(t, fs, city, fmt.Sprintf(
+		`{"running":true,"pid":%d,"port":3307,"data_dir":%q}`,
+		os.Getpid(),
+		filepath.Join(city, ".beads", "dolt"),
+	))
 
-	_, err := ResolveDoltConnectionTarget(fs, city, city)
+	var gotHost, gotPort string
+	probe := func(host, port string) bool {
+		gotHost, gotPort = host, port
+		return false
+	}
+
+	_, err := resolveDoltConnectionTarget(fs, city, city, probe)
 	if err == nil || !strings.Contains(err.Error(), "dolt runtime state unavailable") {
 		t.Fatalf("ResolveDoltConnectionTarget() error = %v, want unavailable (override routed liveness probe elsewhere)", err)
+	}
+	if gotHost != "192.0.2.1" || gotPort != "3307" {
+		t.Fatalf("reachability probe = %s:%s, want 192.0.2.1:3307", gotHost, gotPort)
+	}
+}
+
+// TestSameScope_ResolvesSymlinkedAncestorWithMissingLeaf pins the
+// ga-iawy13.7 canonical-path-at-ingest migration: sameScope must classify
+// two paths as the same scope when they reach an identical, not-yet-existing
+// leaf through different routes (one direct, one via a symlinked ancestor).
+// The pre-migration normalizeScopePathForCompare silently keeps the
+// unresolved path on EvalSymlinks failure, with no missing-path fallback;
+// pathutil.NormalizePathForCompare's ancestor-walk fallback fixes that.
+func TestSameScope_ResolvesSymlinkedAncestorWithMissingLeaf(t *testing.T) {
+	realDir := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	direct := filepath.Join(realDir, "missing-child")
+	viaLink := filepath.Join(linkDir, "missing-child")
+
+	if !sameScope(direct, viaLink) {
+		t.Errorf("sameScope(%q, %q) = false, want true (both resolve through pathutil to the same not-yet-existing leaf)", direct, viaLink)
 	}
 }

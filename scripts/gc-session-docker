@@ -55,7 +55,13 @@ PROMPT_NBSP=$'\302\240'
 # Strip controller-only connection coordinates; auth credentials
 # (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_SERVER_USER, BEADS_DOLT_PASSWORD)
 # pass through — agents need them to authenticate against Dolt.
-ENV_JQ='.env // {} | del(.GC_BEADS, .GC_SESSION, .GC_EVENTS, .GC_DOLT_HOST, .GC_DOLT_PORT, .BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT)'
+# A raw BEADS_HTTP_TOKEN is stripped too: every env entry below becomes a
+# `docker run -e` or `docker exec -e` argument, which any user on the host can
+# read in the process table, and `docker run` also stores it in the
+# container's config. gc already keeps it out of the start config of a
+# runtime whose handshake does not declare its boxes local, as this one's
+# does not; the del holds whoever calls the script.
+ENV_JQ='.env // {} | del(.GC_BEADS, .GC_SESSION, .GC_EVENTS, .GC_DOLT_HOST, .GC_DOLT_PORT, .BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT, .BEADS_HTTP_TOKEN)'
 
 # --- Helpers ---
 
@@ -263,7 +269,7 @@ cleanup_failed_start() {
     # Roll back with a single force-remove instead of a graceful "stop -t 10"
     # followed by "rm -f". A failed start has no live session worth draining,
     # and cooperative cancellation gives this cleanup only a short grace window:
-    # the exec provider force-kills the adapter ~2s after signaling interrupt.
+    # the exec provider force-kills the adapter ~2s after sending SIGTERM.
     # A graceful stop that waited out its timeout would be killed before "rm -f"
     # ran, leaking the container. "docker rm -f" sends SIGKILL and removes in one
     # bounded step, so rollback completes inside the grace window.
@@ -389,6 +395,9 @@ do_start() {
     # A successful docker run transfers ownership of the new container to
     # this script. Until startup completes, roll it back on every failure
     # by immutable ID while preserving the original status and diagnostic.
+    # The exec provider cancels by sending SIGTERM to the adapter's process
+    # group, so the TERM trap is the cancellation path; INT and HUP cover a
+    # human running the adapter by hand.
     FAILED_START_CONTAINER_ID="$created_id"
     FAILED_START_CONTAINER_NAME="$cname"
     trap cleanup_failed_start EXIT

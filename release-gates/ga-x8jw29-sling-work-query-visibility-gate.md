@@ -71,6 +71,10 @@ describe the code:
   hook, it does not let a failed leg pass as no work: while any leg failed, a
   no-work answer is reported as a probe error, because the other legs cannot
   prove the bead invisible.
+- The probe now mirrors the hook's store selection on main: the primary store
+  alone when the federated query already covers the city, otherwise the full
+  fan-out over serving rigs. An incomplete fan-out (a leg that could not be
+  built) is reported as a probe error, not as a strand.
 - Only output that `gc hook` treats as no work fails the sling, and only while
   the bead is ready, unassigned and not on hold. The error is a typed
   `*sling.WorkQueryInvisibleError` that says the bead was routed. Output that

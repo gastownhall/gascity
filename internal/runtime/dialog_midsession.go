@@ -30,7 +30,10 @@ type midSessionDialog struct {
 	match      func(string) bool
 	keys       []string
 	tailAnchor string
-	tailSpan   int
+	// tailAnchorFold matches tailAnchor case-insensitively, for a footer
+	// whose case varies across agent versions.
+	tailAnchorFold bool
+	tailSpan       int
 }
 
 // midSessionDialogs lists the dialogs known to appear during a running
@@ -58,7 +61,9 @@ var midSessionDialogs = []midSessionDialog{
 		match:      containsClaudeResumeDialog,
 		keys:       []string{"Enter"},
 		tailAnchor: "Enter to confirm",
-		tailSpan:   6,
+		// Claude Code 2.1.358 renders its footers lowercase.
+		tailAnchorFold: true,
+		tailSpan:       6,
 	},
 	{
 		// Periodic "How is Claude doing this session?" feedback prompt.
@@ -114,16 +119,44 @@ func DismissMidSessionDialogs(
 	if err != nil {
 		return false, err
 	}
+	dialog, ok := activeMidSessionDialog(content)
+	if !ok {
+		return false, nil
+	}
+	if err := sendDialogKeys(ctx, sendKeys, dialog.keys, bypassDialogConfirmDelay); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// MidSessionDialogShowing reports whether content, a pane's visible screen,
+// shows a dialog [DismissMidSessionDialogs] would dismiss, by the same
+// active-bottom-block rule. It sends nothing, so a caller can look before it
+// takes a lock to dismiss.
+func MidSessionDialogShowing(content string) bool {
+	_, ok := activeMidSessionDialog(content)
+	return ok
+}
+
+// activeMidSessionDialog returns the mid-session dialog that is content's
+// active bottom-most rendered block, as [DismissMidSessionDialogs] documents.
+func activeMidSessionDialog(content string) (midSessionDialog, bool) {
 	tail := lastNonBlankLine(content)
 	for _, dialog := range midSessionDialogs {
-		if dialog.match(lastNonBlankLines(content, dialog.tailSpan)) && strings.Contains(tail, dialog.tailAnchor) {
-			if err := sendDialogKeys(ctx, sendKeys, dialog.keys, bypassDialogConfirmDelay); err != nil {
-				return false, err
-			}
-			return true, nil
+		if dialog.match(lastNonBlankLines(content, dialog.tailSpan)) && tailHasAnchor(tail, dialog) {
+			return dialog, true
 		}
 	}
-	return false, nil
+	return midSessionDialog{}, false
+}
+
+// tailHasAnchor reports whether tail, the capture's last non-blank line,
+// carries dialog's tailAnchor, case-insensitively when tailAnchorFold is set.
+func tailHasAnchor(tail string, dialog midSessionDialog) bool {
+	if dialog.tailAnchorFold {
+		return strings.Contains(strings.ToLower(tail), strings.ToLower(dialog.tailAnchor))
+	}
+	return strings.Contains(tail, dialog.tailAnchor)
 }
 
 // lastNonBlankLine returns the final line of content that is not blank after
