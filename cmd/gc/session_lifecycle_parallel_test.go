@@ -1177,10 +1177,19 @@ func TestPrepareStartCandidate_AssignedWorkDirInAnotherPoolInstance(t *testing.T
 					want = f.concreteDir
 				}
 				f.prepareAndLaunch(t, candidate, want, snapshot)
-				if snapshot && f.store.liveInProgressAssigneeLists != 0 {
-					t.Fatal("snapshot should answer without a live assigned-work lookup")
+				// A named launch lists its claims live once per identity for the
+				// options they ask for; see OwnedTaskWorkDirPrecedence.
+				optionReads := make(map[string]bool)
+				if scenario == "named" {
+					for _, identity := range taskWorkDirAssignees(candidate, f.cfg) {
+						optionReads[identity] = true
+					}
+					delete(optionReads, "")
 				}
-				if !snapshot && f.store.liveInProgressAssigneeLists == 0 {
+				if snapshot && f.store.liveInProgressAssigneeLists != len(optionReads) {
+					t.Fatalf("live in-progress assignee List calls = %d, want %d when snapshot answers", f.store.liveInProgressAssigneeLists, len(optionReads))
+				}
+				if !snapshot && f.store.liveInProgressAssigneeLists <= len(optionReads) {
 					t.Fatal("no live assigned-work lookup occurred")
 				}
 			})
