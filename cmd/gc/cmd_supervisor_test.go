@@ -6645,7 +6645,49 @@ func TestStopSupervisorWithWaitTimesOutWhenSocketKeepsAnswering(t *testing.T) {
 	}
 }
 
+// writeHomebrewGCKeg writes a stand-in gc into the gascity keg for version
+// under a Homebrew prefix, <prefix>/Cellar/gascity/<version>/bin/gc, and
+// returns its path. On Linux that keg path is what os.Executable reports for
+// a Homebrew gc.
+func writeHomebrewGCKeg(t *testing.T, prefix, version string) string {
+	t.Helper()
+	binDir := filepath.Join(prefix, "Cellar", "gascity", version, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir keg bin: %v", err)
+	}
+	gc := filepath.Join(binDir, "gc")
+	if err := os.WriteFile(gc, []byte("#!/bin/sh\n# gascity "+version+"\n"), 0o755); err != nil {
+		t.Fatalf("write keg gc: %v", err)
+	}
+	return gc
+}
+
+// linkHomebrewGCKeg points the prefix's links at the gascity keg for version
+// with relative symlinks, as `brew install` and `brew upgrade` do:
+// opt/gascity -> ../Cellar/gascity/<version> and
+// bin/gc -> ../Cellar/gascity/<version>/bin/gc.
+func linkHomebrewGCKeg(t *testing.T, prefix, version string) {
+	t.Helper()
+	for _, l := range []struct{ link, target string }{
+		{filepath.Join(prefix, "opt", "gascity"), filepath.Join("..", "Cellar", "gascity", version)},
+		{filepath.Join(prefix, "bin", "gc"), filepath.Join("..", "Cellar", "gascity", version, "bin", "gc")},
+	} {
+		if err := os.MkdirAll(filepath.Dir(l.link), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(l.link), err)
+		}
+		if err := os.Remove(l.link); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("remove %s: %v", l.link, err)
+		}
+		if err := os.Symlink(l.target, l.link); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", l.link, l.target, err)
+		}
+	}
+}
+
 func TestResolveStableSupervisorBinaryPath(t *testing.T) {
+	// The search path is a candidate source too; only the cases that are
+	// about it set one.
+	t.Setenv("PATH", "")
 	newRunningExe := func(t *testing.T) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "gc")
@@ -6653,6 +6695,17 @@ func TestResolveStableSupervisorBinaryPath(t *testing.T) {
 			t.Fatalf("write running exe: %v", err)
 		}
 		return path
+	}
+	newDecoyDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "gc"), []byte("decoy"), 0o755); err != nil {
+			t.Fatalf("write decoy: %v", err)
+		}
+		return dir
+	}
+	searchPath := func(dirs ...string) string {
+		return strings.Join(dirs, string(os.PathListSeparator))
 	}
 
 	cases := []struct {
@@ -6757,6 +6810,127 @@ func TestResolveStableSupervisorBinaryPath(t *testing.T) {
 				return homeDir, "", running, running
 			},
 		},
+		{
+			// Linux reports a Homebrew gc by its versioned keg path.
+			name: "homebrew_keg_prefers_formula_opt_link",
+			setup: func(t *testing.T) (string, string, string, string) {
+				prefix := t.TempDir()
+				keg := writeHomebrewGCKeg(t, prefix, "1.6.2")
+				linkHomebrewGCKeg(t, prefix, "1.6.2")
+				return t.TempDir(), t.TempDir(), keg, filepath.Join(prefix, "opt", "gascity", "bin", "gc")
+			},
+		},
+		{
+			name: "homebrew_keg_without_opt_link_uses_prefix_bin_link",
+			setup: func(t *testing.T) (string, string, string, string) {
+				prefix := t.TempDir()
+				keg := writeHomebrewGCKeg(t, prefix, "1.6.2")
+				linkHomebrewGCKeg(t, prefix, "1.6.2")
+				if err := os.Remove(filepath.Join(prefix, "opt", "gascity")); err != nil {
+					t.Fatalf("remove opt link: %v", err)
+				}
+				return t.TempDir(), t.TempDir(), keg, filepath.Join(prefix, "bin", "gc")
+			},
+		},
+		{
+			// An older keg run directly, with the links on a newer one.
+			name: "homebrew_links_to_another_keg_fall_through",
+			setup: func(t *testing.T) (string, string, string, string) {
+				prefix := t.TempDir()
+				oldKeg := writeHomebrewGCKeg(t, prefix, "1.6.1")
+				writeHomebrewGCKeg(t, prefix, "1.6.2")
+				linkHomebrewGCKeg(t, prefix, "1.6.2")
+				return t.TempDir(), t.TempDir(), oldKeg, oldKeg
+			},
+		},
+		{
+			name: "homebrew_keg_without_links_falls_through",
+			setup: func(t *testing.T) (string, string, string, string) {
+				keg := writeHomebrewGCKeg(t, t.TempDir(), "1.6.2")
+				t.Setenv("PATH", searchPath(newDecoyDir(t)))
+				return t.TempDir(), t.TempDir(), keg, keg
+			},
+		},
+		{
+			name: "local_bin_wins_over_homebrew_links",
+			setup: func(t *testing.T) (string, string, string, string) {
+				prefix := t.TempDir()
+				keg := writeHomebrewGCKeg(t, prefix, "1.6.2")
+				linkHomebrewGCKeg(t, prefix, "1.6.2")
+				homeDir := t.TempDir()
+				binDir := filepath.Join(homeDir, ".local", "bin")
+				if err := os.MkdirAll(binDir, 0o755); err != nil {
+					t.Fatalf("mkdir local bin: %v", err)
+				}
+				local := filepath.Join(binDir, "gc")
+				if err := os.Symlink(filepath.Join(prefix, "bin", "gc"), local); err != nil {
+					t.Fatalf("symlink local: %v", err)
+				}
+				return homeDir, "", keg, local
+			},
+		},
+		{
+			name: "homebrew_links_win_over_path_entry",
+			setup: func(t *testing.T) (string, string, string, string) {
+				prefix := t.TempDir()
+				keg := writeHomebrewGCKeg(t, prefix, "1.6.2")
+				linkHomebrewGCKeg(t, prefix, "1.6.2")
+				pathDir := t.TempDir()
+				if err := os.Symlink(keg, filepath.Join(pathDir, "gc")); err != nil {
+					t.Fatalf("symlink path entry: %v", err)
+				}
+				t.Setenv("PATH", searchPath(pathDir))
+				return t.TempDir(), t.TempDir(), keg, filepath.Join(prefix, "opt", "gascity", "bin", "gc")
+			},
+		},
+		{
+			name: "first_path_entry_resolving_to_running_exe",
+			setup: func(t *testing.T) (string, string, string, string) {
+				running := newRunningExe(t)
+				linkDir := t.TempDir()
+				if err := os.Symlink(running, filepath.Join(linkDir, "gc")); err != nil {
+					t.Fatalf("symlink path entry: %v", err)
+				}
+				laterDir := t.TempDir()
+				if err := os.Symlink(running, filepath.Join(laterDir, "gc")); err != nil {
+					t.Fatalf("symlink later path entry: %v", err)
+				}
+				t.Setenv("PATH", searchPath(newDecoyDir(t), t.TempDir(), linkDir, laterDir))
+				return t.TempDir(), t.TempDir(), running, filepath.Join(linkDir, "gc")
+			},
+		},
+		{
+			// A shell already runs it by name; a link to it in an
+			// earlier PATH directory (a shim) may not outlive the session.
+			name: "running_exe_in_a_path_directory_is_kept",
+			setup: func(t *testing.T) (string, string, string, string) {
+				running := newRunningExe(t)
+				shimDir := t.TempDir()
+				if err := os.Symlink(running, filepath.Join(shimDir, "gc")); err != nil {
+					t.Fatalf("symlink shim: %v", err)
+				}
+				t.Setenv("PATH", searchPath(shimDir, filepath.Dir(running)))
+				return t.TempDir(), t.TempDir(), running, running
+			},
+		},
+		{
+			name: "relative_path_entries_are_skipped",
+			setup: func(t *testing.T) (string, string, string, string) {
+				running := newRunningExe(t)
+				cwd := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(cwd, "bin"), 0o755); err != nil {
+					t.Fatalf("mkdir relative bin: %v", err)
+				}
+				for _, link := range []string{filepath.Join(cwd, "gc"), filepath.Join(cwd, "bin", "gc")} {
+					if err := os.Symlink(running, link); err != nil {
+						t.Fatalf("symlink %s: %v", link, err)
+					}
+				}
+				t.Chdir(cwd)
+				t.Setenv("PATH", searchPath("", ".", "bin"))
+				return t.TempDir(), t.TempDir(), running, running
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -6808,6 +6982,49 @@ func TestBuildSupervisorServiceDataPrefersUserLocalBinExecPath(t *testing.T) {
 	}
 	wantExec := `ExecStart=` + stable + ` supervisor run`
 	if !strings.Contains(systemdContent, wantExec) {
+		t.Fatalf("systemd unit missing %q:\n%s", wantExec, systemdContent)
+	}
+}
+
+// On Linux os.Executable reports the resolved binary, so a gc run through a
+// link on PATH used to put the link's target in the unit. The unit records
+// the link.
+func TestBuildSupervisorServiceDataRecordsPATHLinkToRunningBinary(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlink behavior not exercised on windows here")
+	}
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	t.Setenv("GOPATH", filepath.Join(homeDir, "go"))
+	t.Setenv("XDG_RUNTIME_DIR", "/tmp/gc-run")
+
+	runningExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir PATH bin: %v", err)
+	}
+	link := filepath.Join(binDir, "gc")
+	if err := os.Symlink(runningExe, link); err != nil {
+		t.Fatalf("symlink PATH link: %v", err)
+	}
+	t.Setenv("PATH", strings.Join([]string{binDir, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if data.GCPath != link {
+		t.Fatalf("GCPath = %q, want the PATH link %q", data.GCPath, link)
+	}
+	systemdContent, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatalf("renderSupervisorTemplate: %v", err)
+	}
+	if wantExec := `ExecStart=` + link + ` supervisor run`; !strings.Contains(systemdContent, wantExec) {
 		t.Fatalf("systemd unit missing %q:\n%s", wantExec, systemdContent)
 	}
 }
