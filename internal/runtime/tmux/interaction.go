@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,7 +105,9 @@ func (p *Provider) RespondFenced(ctx context.Context, name string, fence runtime
 // between "⏺" and a space (or is prose such as "Running date command…"), the
 // "This command requires approval" line appears only in some permission
 // modes, labels wrap at the pane width, and the menu can have three or four
-// options. Detection therefore keys on the parts that carry meaning — a
+// options. 2.1.340 reworded the footer ("tab to amend · esc to cancel", see
+// footerHints) and draws "↑ 9 more lines" above it when the dialog is taller
+// than the pane. Detection therefore keys on the parts that carry meaning — a
 // "Do you want to …?" question followed by a numbered menu with the ❯
 // cursor, live at the bottom of the pane — and answers are chosen by option
 // label, never by position. See testdata/claude-approval for real captures.
@@ -125,7 +128,83 @@ var (
 	// indents everything it shows, so a command, diff or file content that
 	// contains such text cannot pose as the header.
 	toolHeaderRe = regexp.MustCompile(`^[●⏺] (\w+)(?:\((.+)\))?`)
+
+	// dialogClippedRe matches the row Claude Code draws above a dialog's
+	// footer when the dialog is taller than the pane ("↑ 9 more lines"). The
+	// rows it counts are not on screen. When options are among them it goes
+	// on ("· +2 more options · Option 3 selected"), which a narrow pane cuts
+	// short.
+	dialogClippedRe = regexp.MustCompile(`^[↑↓] \d+ more lines?(?:\s*[·…].*)?$`)
 )
+
+// dialogFooterMaxRows bounds how many rows a narrow pane wraps a dialog's
+// footer onto.
+const dialogFooterMaxRows = 5
+
+// footerHints returns the key hints of a Claude Code dialog's footer,
+// lower-cased ("tab to amend", "esc to cancel"), or nil when text is no such
+// footer: hints joined by " · ", one of them "esc to cancel". Releases
+// reorder, recase and reword the hints, a dialog changes them with its focus,
+// and a narrow pane drops the others, so only that one identifies a footer.
+// Each names a key and what it does, but for the plan file a plan approval
+// names.
+func footerHints(text string) []string {
+	hints := strings.Split(strings.ToLower(strings.TrimSpace(text)), " · ")
+	if !slices.Contains(hints, "esc to cancel") {
+		return nil
+	}
+	for _, hint := range hints {
+		if !strings.Contains(hint, " to ") && !strings.HasSuffix(hint, ".md") {
+			return nil
+		}
+	}
+	return hints
+}
+
+// paneFooter returns the index in block, which ends in a non-blank row, of the
+// row the dialog footer at its bottom starts on, and the footer's hints, or -1
+// and nil. A narrow pane wraps a footer onto adjacent rows, between hints and
+// between words, so the rows are read joined: the fewest of them that make a
+// whole footer, one with no "·" separator leading on to the row above. A blank
+// row ends it, and so does the "↑ 9 more lines" row. A lone "esc to cancel"
+// counts only indented, as a dialog draws it.
+func paneFooter(block []string) (int, []string) {
+	top := len(block)
+	for top > 0 && len(block)-top < dialogFooterMaxRows {
+		row := strings.TrimSpace(block[top-1])
+		if row == "" || dialogClippedRe.MatchString(row) {
+			break
+		}
+		top--
+	}
+	for start := len(block) - 1; start >= top; start-- {
+		if start > top && (strings.HasPrefix(strings.TrimSpace(block[start]), "·") || strings.HasSuffix(strings.TrimSpace(block[start-1]), "·")) {
+			continue
+		}
+		hints := footerHints(joinTrimmedRows(block[start:]))
+		if len(hints) > 1 || len(hints) == 1 && strings.HasPrefix(block[start], " ") {
+			return start, hints
+		}
+	}
+	return -1, nil
+}
+
+// namesAnswerKey reports whether hint names the key that picks or confirms an
+// answer, Enter or Space. The footers of other dialogs do; a permission
+// prompt's does not.
+func namesAnswerKey(hint string) bool {
+	return strings.HasPrefix(hint, "enter to ") || strings.HasPrefix(hint, "space to ")
+}
+
+// isApprovalFooter reports whether row is a permission prompt's footer on its
+// own, unwrapped.
+func isApprovalFooter(row string) bool {
+	if strings.HasPrefix(strings.ToLower(row), "esc to cancel") {
+		return true
+	}
+	hints := footerHints(row)
+	return hints != nil && !slices.ContainsFunc(hints, namesAnswerKey)
+}
 
 // nonApprovalQuestions are dialogs that share the question-and-menu layout
 // but are not tool approvals (they are handled by startup dialog dismissal).
@@ -197,23 +276,27 @@ func parseApprovalPrompt(paneText string) *parsedApproval {
 // parseApprovalCapture parses a pane capture for a live Claude Code approval
 // prompt or Codex approval overlay (see parseCodexApprovalOverlay). It returns
 // nil unless the pane ends with an approval question followed only by a
-// well-formed numbered menu (and the optional "Esc to cancel" footer): a menu
-// that has scrolled above the composer is history, and conversational text is
-// not a prompt.
+// well-formed numbered menu (and the optional footer, see isApprovalFooter): a
+// menu that has scrolled above the composer is history, and conversational text
+// is not a prompt.
 func parseApprovalCapture(c paneCapture) *parsedApproval {
 	lines := strings.Split(strings.ReplaceAll(c.text, "\r", ""), "\n")
 	if approval := parseCodexApprovalOverlay(lines, c.width, c.fromTop); approval != nil {
 		return approval
 	}
 
-	end := len(lines)
-	for end > 0 {
+	clipped := false
+	end := len(trimTrailingBlankRows(lines))
+	if start, hints := paneFooter(lines[:end]); start >= 0 && !slices.ContainsFunc(hints, namesAnswerKey) {
+		end = start
+	}
+	for ; end > 0; end-- {
 		trimmed := strings.TrimSpace(lines[end-1])
-		if trimmed == "" || strings.HasPrefix(trimmed, "Esc to cancel") {
-			end--
-			continue
+		if dialogClippedRe.MatchString(trimmed) {
+			clipped = true
+		} else if trimmed != "" && !isApprovalFooter(trimmed) {
+			break
 		}
-		break
 	}
 
 	question, menu := -1, -1
@@ -237,8 +320,31 @@ func parseApprovalCapture(c paneCapture) *parsedApproval {
 	}
 
 	approval := &parsedApproval{Question: questionText, Options: options}
-	describeApprovalTool(approval, lines[:question])
+	if clipped {
+		describeClippedApproval(approval, lines[:question])
+	} else {
+		describeApprovalTool(approval, lines[:question])
+	}
 	return approval
+}
+
+// describeClippedApproval fills in a prompt whose top rows do not fit the
+// pane. The heading and the start of the request are among them, so the
+// question stands in for both and the prompt is only denied. The request rows
+// still in view tell one such prompt from the next. They end at the ╌ rule
+// that closes the request: below it an unattended session counts down to
+// blocking the prompt, which must not change its ID.
+func describeClippedApproval(approval *parsedApproval, before []string) {
+	approval.Input = approval.Question
+	approval.Unreadable = "the pane is too short to show the whole request; enlarge it to read it"
+	end := len(before)
+	for i := end - 1; i >= 0; i-- {
+		if strings.HasPrefix(strings.TrimSpace(before[i]), "╌") {
+			end = i
+			break
+		}
+	}
+	approval.Fingerprint = strings.Join(before[:end], "\n")
 }
 
 // approvalQuestionMaxRows bounds how many pane rows one question may span.
@@ -251,7 +357,8 @@ const approvalQuestionMaxRows = 4
 // the index of the row after it, and whether lines[i] starts a question.
 func approvalQuestionAt(lines []string, i, width int) (string, int, bool) {
 	first := strings.TrimSpace(lines[i])
-	if !strings.HasPrefix(first, "Do you want to ") && first != "Approve edits?" {
+	// The space lets a pane wrap the question right after "to".
+	if !strings.HasPrefix(first+" ", "Do you want to ") && first != "Approve edits?" {
 		return "", 0, false
 	}
 	// Continuation rows share the first row's indent; a space the wrap put at
@@ -899,9 +1006,11 @@ type paneDialog struct {
 }
 
 // dialogInPane reads target's agent pane once for the dialog that owns its
-// input. A Codex overlay is read again from a capture that comes with the
-// pane's geometry, which says where Codex wrapped its rows and whether the
-// capture reaches the overlay's top (parseCodexApprovalOverlay).
+// input. A dialog that is neither an approval nor a question gc can read is
+// reported as a question answered in the terminal (parseUnrecognizedDialog).
+// A Codex overlay is read again from a capture that comes with the pane's
+// geometry, which says where Codex wrapped its rows and whether the capture
+// reaches the overlay's top (parseCodexApprovalOverlay).
 func (t *Tmux) dialogInPane(target string) (paneDialog, error) {
 	resolved, err := t.agentPaneTarget(target)
 	if err != nil {
@@ -911,11 +1020,15 @@ func (t *Tmux) dialogInPane(target string) (paneDialog, error) {
 	if err != nil {
 		return paneDialog{}, err
 	}
-	if q := parseQuestionDialog(strings.Split(strings.ReplaceAll(paneText, "\r", ""), "\n")); q != nil {
+	lines := strings.Split(strings.ReplaceAll(paneText, "\r", ""), "\n")
+	if q := parseQuestionDialog(lines); q != nil {
 		return paneDialog{question: q}, nil
 	}
 	approval := parseApprovalPrompt(paneText)
-	if approval == nil || !approval.Codex {
+	if approval == nil {
+		return paneDialog{question: parseUnrecognizedDialog(lines)}, nil
+	}
+	if !approval.Codex {
 		return paneDialog{approval: approval}, nil
 	}
 	pane, err := t.capturePaneWithGeometry(resolved)

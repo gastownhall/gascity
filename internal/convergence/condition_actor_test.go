@@ -90,3 +90,22 @@ func TestRunConditionScriptWritesAreNotAttributedToHuman(t *testing.T) {
 		t.Fatalf("check script ran as %q, want ACTOR=%s", strings.TrimSpace(result.Stdout), ConditionActor)
 	}
 }
+
+// A gate's bd carries bd's personal-remote opt-out on: it never selects a
+// personal remote or sends the user's saved login.
+func TestConditionEnvEnvironPinsBdPersonalRemotesOff(t *testing.T) {
+	t.Setenv("BD_NO_PERSONAL_REMOTES", "0")
+	env, err := ConditionEnv{CityPath: t.TempDir()}.Environ()
+	if err != nil {
+		t.Fatalf("Environ: %v", err)
+	}
+	var values []string
+	for _, entry := range env {
+		if key, value, ok := strings.Cut(entry, "="); ok && key == "BD_NO_PERSONAL_REMOTES" {
+			values = append(values, value)
+		}
+	}
+	if len(values) != 1 || values[0] != "1" {
+		t.Fatalf("gate env BD_NO_PERSONAL_REMOTES = %q, want exactly one entry set to 1", values)
+	}
+}

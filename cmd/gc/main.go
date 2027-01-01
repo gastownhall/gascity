@@ -45,6 +45,9 @@ func mainExitCode(args []string, stdout, stderr io.Writer) int {
 	// Also before dispatch: every MySQL connection config copies the driver
 	// logger when it is built (mysql_driver_log.go).
 	installMySQLDriverLogger()
+	// Also before dispatch, and after every init(): the beads "http" backend
+	// registration carries the resolved build version (distribution_http_backend.go).
+	registerHTTPBackend()
 	// A test-only cadence hook (internal/clock.BackstopSpeedupEnv) announces
 	// itself before anything else runs, active or ignored.
 	clock.AnnounceBackstopSpeedup(stderr)
@@ -246,9 +249,15 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 			return code
 		}
 	}
-	if target, _, findErr := root.Find(args); findErr == nil && invocationStoreMemoEligible(target) {
-		endStoreMemo := beginInvocationStoreMemo()
-		defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
+	if target, _, findErr := root.Find(args); findErr == nil {
+		defer beginInvocationConfigMemoFor(target)()
+		if invocationStoreMemoEligible(target) {
+			endStoreMemo := beginInvocationStoreMemo()
+			defer endInvocationStoreMemoLogged(endStoreMemo, stderr)
+		}
+		if invocationBdReadMemoEligible(target) {
+			defer installInvocationBdReadMemo()()
+		}
 	}
 	executedCommand, executeErr := root.ExecuteC()
 	lifecycle.attemptFinalOutcome(resolveProductMetricsFinalOutcome(executedCommand, classification))
@@ -1664,7 +1673,7 @@ func effectiveFileStorePrefix(scopeRoot, cityPath string) string {
 			return ""
 		}
 	}
-	cfg, _, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	cfg, _, err := loadComposedCityConfig(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), skipRevisionSnapshot)
 	if err != nil {
 		return ""
 	}

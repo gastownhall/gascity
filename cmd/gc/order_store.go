@@ -211,6 +211,18 @@ func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTa
 	// `gh` calls authenticate. Projected before the [order.env] loop below so an
 	// order can still scope its own GH_TOKEN; see projectGitHubTokenExecEnv.
 	projectGitHubTokenExecEnv(env)
+	// Same for the HTTP beads credential command, so condition checks that call
+	// bd reach an HTTP store authenticated; see projectBeadsHTTPTokenCommandExecEnv.
+	projectBeadsHTTPTokenCommandExecEnv(env)
+	// An http (library-extension) city's orders also get the controller's
+	// absolute credentials file (see projectLibraryBackendOrderEnv).
+	var rigs []config.Rig
+	if cfg != nil {
+		rigs = cfg.Rigs
+	}
+	if err := applyLibraryBackendCredentialEnv(env, cityPath, rigs, projectLibraryBackendOrderEnv); err != nil {
+		return nil, fmt.Errorf("building order env for %s: %w", a.ScopedName(), err)
+	}
 	// Order-supplied [order.env] entries take effect last so they can tune
 	// non-controller thresholds (e.g. raising GC_DOCTOR_LATENCY_WARN_S for a
 	// noisy city) without editing the order's shell scripts or the parent

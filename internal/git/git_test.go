@@ -879,18 +879,25 @@ HEAD def456
 branch refs/heads/feature-1
 
 `
+	// Paths come back in pathutil's canonical form, which resolves symlinks on
+	// the nearest existing ancestor. For a fixed literal that form depends on
+	// the host (on macOS /home is a symlink to /System/Volumes/Data/home), so
+	// the expectation is canonicalized the same way: this test pins parsing,
+	// not the host's directory layout.
+	wantRepo := pathutil.NormalizePathForCompare("/home/user/repo")
+	wantWT := pathutil.NormalizePathForCompare("/home/user/repo-wt")
 	wts := parseWorktreeList(output)
 	if len(wts) != 2 {
 		t.Fatalf("len(worktrees) = %d, want 2", len(wts))
 	}
-	if wts[0].Path != "/home/user/repo" {
-		t.Errorf("wts[0].Path = %q, want %q", wts[0].Path, "/home/user/repo")
+	if wts[0].Path != wantRepo {
+		t.Errorf("wts[0].Path = %q, want %q", wts[0].Path, wantRepo)
 	}
 	if wts[0].Branch != "main" {
 		t.Errorf("wts[0].Branch = %q, want %q", wts[0].Branch, "main")
 	}
-	if wts[1].Path != "/home/user/repo-wt" {
-		t.Errorf("wts[1].Path = %q, want %q", wts[1].Path, "/home/user/repo-wt")
+	if wts[1].Path != wantWT {
+		t.Errorf("wts[1].Path = %q, want %q", wts[1].Path, wantWT)
 	}
 	if wts[1].Branch != "feature-1" {
 		t.Errorf("wts[1].Branch = %q, want %q", wts[1].Branch, "feature-1")

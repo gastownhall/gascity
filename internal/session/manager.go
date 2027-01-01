@@ -273,6 +273,7 @@ type Info struct {
 	PendingCreateClaimMetadata string
 	PendingCreateStartedAt     string   // pending_create_started_at (raw RFC3339; stale-create sweep parses it)
 	WakeAttempts               int      // wake_attempts parsed as int (0 on missing/invalid)
+	DialogDismissAttempts      int      // dialog_dismiss_attempts parsed as int (0 on missing/invalid)
 	QuarantinedUntil           string   // quarantined_until (raw RFC3339; quarantine check parses it)
 	AliasHistory               []string // prior aliases (alias_history, normalized via session.AliasHistory)
 	// ContinuityEligible is the RAW continuity_eligible metadata, verbatim.
@@ -518,6 +519,10 @@ type Info struct {
 	// the verbatim string so that decode can be fed from Info instead of the bead map
 	// in Step 6b.
 	TemplateOverrides string // template_overrides (raw JSON)
+	// WorkPermissions is the RAW work_permissions metadata (a JSON object string):
+	// the permission options the last launch took from the session's work
+	// (WorkPermissionsMetadataKey).
+	WorkPermissions string // work_permissions (raw JSON)
 	// WakeAttemptsMetadata is the RAW wake_attempts metadata string, kept verbatim
 	// alongside the int-parsed WakeAttempts above. clearWakeFailures (cmd/gc) gates on
 	// the raw string (!= "" && != "0"), which the int form cannot reproduce (it collapses

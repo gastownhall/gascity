@@ -312,6 +312,76 @@ func TestDrainProjectedBlockerIDsRoutesMemberDepsToOwningStore(t *testing.T) {
 	}
 }
 
+// colonRefusingStore refuses every point read of an id holding a ':' with an
+// error that is not a not-found, the way a remote store answers such an id in
+// a URL path.
+type colonRefusingStore struct{ beads.Store }
+
+func (s colonRefusingStore) Get(id string) (beads.Bead, error) {
+	if strings.Contains(id, ":") {
+		return beads.Bead{}, errors.New("show: bd serve at https://bd.example answered 404 ROUTE_NOT_FOUND")
+	}
+	return s.Store.Get(id)
+}
+
+// TestDrainProjectionGatesAnExternalLiteralWithoutReadingIt: a split-city
+// member's blocks edge to a typed literal ("discovered-from:<id>"), which bd
+// files as external to the member, is gated as a blocker no store holds and
+// read from no store. A store that refuses such an id would otherwise fail
+// the drain on every pass.
+func TestDrainProjectionGatesAnExternalLiteralWithoutReadingIt(t *testing.T) {
+	ambient := beads.NewMemStore()
+	memberStore := beads.NewMemStore()
+	member, err := memberStore.Create(beads.Bead{Title: "member", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const literal = "discovered-from:gc-77"
+	mustDepAdd(t, memberStore, member.ID, literal, "blocks")
+	manifest := drainManifest{Version: 1, Rows: []drainManifestRow{{Index: 0, MemberID: member.ID, ItemRootID: "root-member"}}}
+	opts := ProcessOptions{Work: beadstest.Work(colonRefusingStore{Store: memberStore}), MemberTail: true}
+	projection, err := drainProjectedBlockerIDs(beadstest.Graph(colonRefusingStore{Store: ambient}), beads.Bead{ID: "drain"}, member.ID, manifest, opts)
+	if err != nil {
+		t.Fatalf("drainProjectedBlockerIDs: %v", err)
+	}
+	if !slices.Equal(projection.Gated, []string{literal}) || len(projection.BlockerIDs) != 1 {
+		t.Fatalf("projection = %+v; want the item behind one cross-store gate for %s", projection, literal)
+	}
+}
+
+// TestDrainProjectionReadsASamePrefixBlockerHoldingAColon: a ':'-holding
+// blocker with the member's own bd prefix is a bead id bd accepts
+// (`bd create --id gc-a:b`), so the drain reads it: closed, it constrains
+// nothing, and no gate is minted for it.
+func TestDrainProjectionReadsASamePrefixBlockerHoldingAColon(t *testing.T) {
+	ambient := beads.NewMemStore()
+	memberStore := beads.NewMemStore()
+	memberStore.HonorExplicitIDs = true
+	blocker, err := memberStore.Create(beads.Bead{ID: "gc-a:b", Title: "closed blocker", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := memberStore.Close(blocker.ID); err != nil {
+		t.Fatal(err)
+	}
+	member, err := memberStore.Create(beads.Bead{Title: "member", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beads.BdIDPrefix(member.ID) != beads.BdIDPrefix(blocker.ID) {
+		t.Fatalf("fixture: %s and %s do not share bd's prefix", member.ID, blocker.ID)
+	}
+	mustDepAdd(t, memberStore, member.ID, blocker.ID, "blocks")
+	manifest := drainManifest{Version: 1, Rows: []drainManifestRow{{Index: 0, MemberID: member.ID, ItemRootID: "root-member"}}}
+	projection, err := drainProjectedBlockerIDs(beadstest.Graph(ambient), beads.Bead{ID: "drain"}, member.ID, manifest, ProcessOptions{Work: beadstest.Work(memberStore), MemberTail: true})
+	if err != nil {
+		t.Fatalf("drainProjectedBlockerIDs: %v", err)
+	}
+	if len(projection.Gated) != 0 || len(projection.BlockerIDs) != 0 {
+		t.Fatalf("projection = %+v; want nothing: %s is closed", projection, blocker.ID)
+	}
+}
+
 func TestProcessDrainSeparateSucceedsForEmptyInputConvoy(t *testing.T) {
 	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
@@ -3417,11 +3487,11 @@ func seedCoResidentDrainMember(t *testing.T) (work, graph prefixDeclaringStore, 
 // unread leg reported as drainBlockerSatisfied omits one on the claim that a
 // blocker it never saw is terminal.
 func TestClassifyDrainBlockerFaultIsAnErrorNeverAnOmittedEdge(t *testing.T) {
-	work, graph, _, _ := seedCoResidentDrainMember(t)
+	work, graph, _, member := seedCoResidentDrainMember(t)
 	hardErr := errors.New("work store unavailable")
 	opts := ProcessOptions{Work: beadstest.Work(drainGetErrorStore{Store: work, prefix: "wrk", err: hardErr}), MemberTail: true}
 
-	residence, err := classifyDrainBlocker(beadstest.Graph(graph), "wrk-blocker-1", opts)
+	residence, err := classifyDrainBlocker(beadstest.Graph(graph), member.ID, "wrk-blocker-1", opts)
 	if !errors.Is(err, hardErr) {
 		t.Fatalf("classifyDrainBlocker error = %v, want %v", err, hardErr)
 	}
@@ -4773,4 +4843,96 @@ func TestDrainUnitConvoyControlID(t *testing.T) {
 	if got := DrainUnitConvoyControlID(beads.Bead{Type: "convoy", Metadata: itemRoot}); got != "" {
 		t.Fatalf("DrainUnitConvoyControlID(convoy of another kind) = %q, want empty", got)
 	}
+}
+
+// DrainParentConvoyID reads the convoy a drain took from the records its
+// expansion leaves: the gc.drain_parent_convoy_id stamp of an expanded drain,
+// the manifest alone for a shared drain that closed with no rows, and nothing
+// for a drain that has not started expanding.
+func TestDrainParentConvoyIDReadsTheConvoyTheDrainTook(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	opts := func(store *beads.MemStore) ProcessOptions {
+		return ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}
+	}
+
+	t.Run("expanded separate drain", func(t *testing.T) {
+		store, drain := seedDrainWorkflow(t)
+		parentID := mustGetBead(t, store, drain.Metadata["gc.root_bead_id"]).Metadata["gc.input_convoy_id"]
+		if got := DrainParentConvoyID(drain); got != "" {
+			t.Fatalf("DrainParentConvoyID before expansion = %q, want empty", got)
+		}
+		if _, err := ProcessControl(beadstest.Graph(store), drain, opts(store)); err != nil {
+			t.Fatalf("ProcessControl(drain expand): %v", err)
+		}
+		drain = mustGetBead(t, store, drain.ID)
+		if got := drain.Metadata["gc.drain_parent_convoy_id"]; got != parentID {
+			t.Fatalf("gc.drain_parent_convoy_id = %q, want %q", got, parentID)
+		}
+		if got := DrainParentConvoyID(drain); got != parentID {
+			t.Fatalf("DrainParentConvoyID = %q, want %q", got, parentID)
+		}
+	})
+
+	t.Run("shared drain closed with no rows", func(t *testing.T) {
+		store := beads.NewMemStore()
+		parent, err := store.Create(beads.Bead{Title: "empty parent", Type: "convoy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := store.Create(beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{
+			"gc.kind":             "workflow",
+			"gc.formula_contract": "graph.v2",
+			"gc.input_convoy_id":  parent.ID,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drain, err := store.Create(beads.Bead{Title: "drain", Type: "task", Metadata: map[string]string{
+			"gc.kind":                   "drain",
+			"gc.root_bead_id":           root.ID,
+			"gc.drain_context":          "shared",
+			"gc.drain_formula":          "drain-item",
+			"gc.drain_member_access":    "exclusive",
+			"gc.drain_item_single_lane": "true",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := ProcessControl(beadstest.Graph(store), drain, opts(store))
+		if err != nil || result.Action != "drain-succeeded" {
+			t.Fatalf("ProcessControl(empty shared drain) = %+v, %v; want drain-succeeded", result, err)
+		}
+		drain = mustGetBead(t, store, drain.ID)
+		if got := drain.Metadata["gc.drain_parent_convoy_id"]; got != "" {
+			t.Fatalf("gc.drain_parent_convoy_id = %q, want unstamped", got)
+		}
+		if got := DrainParentConvoyID(drain); got != parent.ID {
+			t.Fatalf("DrainParentConvoyID = %q, want the manifest's %q", got, parent.ID)
+		}
+	})
+
+	t.Run("one record", func(t *testing.T) {
+		manifest, err := json.Marshal(drainManifest{Version: 1, Context: "separate", ParentConvoyID: "gc-manifest", Formula: "drain-item"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			metadata map[string]string
+			want     string
+		}{
+			{name: "stamp only", metadata: map[string]string{"gc.drain_parent_convoy_id": "gc-stamp"}, want: "gc-stamp"},
+			{name: "manifest only", metadata: map[string]string{drainManifestMetadataKey: string(manifest)}, want: "gc-manifest"},
+			{name: "malformed manifest", metadata: map[string]string{drainManifestMetadataKey: "{"}},
+			{name: "neither"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := DrainParentConvoyID(beads.Bead{ID: "gc-drain", Metadata: tc.metadata}); got != tc.want {
+					t.Fatalf("DrainParentConvoyID = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
 }

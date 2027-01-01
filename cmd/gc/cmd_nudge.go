@@ -3030,8 +3030,8 @@ func (g queuedNudgeGate) admit(target nudgeTarget, sp runtime.Provider, delivery
 // stops waiting on that clock and asks the leaf's turn instead
 // (starvedQueuedNudgeBypass): a turn running, on the screen or, for a
 // provider declaring hold_mid_turn under the switch on, in the program's
-// own record, holds the pass before it claims, and admit asks again before
-// it sends. A claim that would deliver nothing and only dead-letter a stale
+// own record (or a record that does not decide), holds the pass before it
+// claims, and admit asks again before it sends. A claim that would deliver nothing and only dead-letter a stale
 // startup turn types nothing, so the gate opens for it (dropOnly): left
 // undone, that turn would read as due work on every tick until the session
 // idled.

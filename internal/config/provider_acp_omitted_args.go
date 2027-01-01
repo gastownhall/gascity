@@ -44,8 +44,8 @@ func acpOmittedArgs(layers []ProviderSpec) []string {
 // carries that the ACP launch, which takes its args from ACPArgs alone, does
 // not. An agent's args replace the provider's on the CLI launch, as Args
 // holds them normalized (mergeAgentOverrides), so they are what an agent
-// that declares args drops; otherwise ACPOmittedArgs is. Schema-managed
-// flags are never dropped: both launches carry them as option defaults. Nil
+// that declares args drops; otherwise ACPOmittedArgs is. Schema-managed and
+// permission flags are never dropped: both launches carry them as options. Nil
 // when nothing is dropped, and when ACPArgs is nil, because the ACP launch
 // then uses Args.
 func (rp *ResolvedProvider) ACPDroppedArgs(agent *Agent) []string {
@@ -54,7 +54,7 @@ func (rp *ResolvedProvider) ACPDroppedArgs(agent *Agent) []string {
 	}
 	dropped := rp.ACPOmittedArgs
 	if agent != nil && len(agent.Args) > 0 {
-		dropped = rp.Args
+		dropped = permissionProfileFor(rp.BuiltinAncestor).without(rp.Args)
 	}
 	if len(dropped) == 0 {
 		return nil

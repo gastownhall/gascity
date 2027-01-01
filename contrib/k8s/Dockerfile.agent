@@ -3,6 +3,8 @@
 # Built on top of gc-agent-base (Dockerfile.base) which has all system
 # dependencies. This layer only copies project binaries, so rebuilds
 # after code changes take ~5s instead of ~2.5 min.
+# The codex-builder stage (npm, keyed on CODEX_VERSION) is cached the same way
+# and only re-runs when CODEX_VERSION changes.
 #
 # Build:
 #   make docker-agent
@@ -11,11 +13,33 @@
 # Full rebuild (base + agent):
 #   make docker-base docker-agent
 #
-# The gc binary should be built first and placed in the build context root:
-#   CGO_ENABLED=0 go build -o gc ./cmd/gc
+# The gc binary should be built first and placed in the build context root,
+# with the Green Tea garbage collector off like release builds (#9156):
+#   GOEXPERIMENT=nogreenteagc CGO_ENABLED=0 go build -o gc ./cmd/gc
 
 # Local build-layer image produced by Dockerfile.base, not a registry pull.
 ARG BASE_IMAGE=gc-agent-base:latest
+ARG CODEX_VERSION=0.163.0
+
+# The npm package provides the official Codex CLI and its platform runtime
+# helpers. Copy the vendor tree so Codex retains its bundled rg, bwrap, and
+# code-mode host without adding Node.js to the final agent image.
+FROM node:22-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS codex-builder
+ARG CODEX_VERSION
+RUN npm install --global "@openai/codex@${CODEX_VERSION}" \
+    && mkdir -p /out/codex/bin \
+    && codex_bin="$(find /usr/local/lib/node_modules/@openai -type f -path '*/vendor/*/bin/codex' -print -quit)" \
+    && test -n "${codex_bin}" \
+    && codex_platform_dir="$(dirname "$(dirname "${codex_bin}")")" \
+    && codex_vendor_dir="$(dirname "${codex_platform_dir}")" \
+    && cp -a "${codex_vendor_dir}" /out/codex/ \
+    && ln -s "../vendor/$(basename "${codex_platform_dir}")/bin/codex" /out/codex/bin/codex \
+    && codex_runtime_dir="/out/codex/vendor/$(basename "${codex_platform_dir}")" \
+    && test -f "${codex_runtime_dir}/codex-package.json" \
+    && test -x "${codex_runtime_dir}/bin/codex-code-mode-host" \
+    && test -x "${codex_runtime_dir}/codex-path/rg" \
+    && test -x "${codex_runtime_dir}/codex-resources/bwrap" \
+    && test "$(/out/codex/bin/codex --version)" = "codex-cli ${CODEX_VERSION}"
 
 FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS bd-builder
 
@@ -23,17 +47,17 @@ FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120
 # deps.env BD_CURRENT_VERSION -- not deps.env BD_VERSION, which is the published
 # tarball CI installs and may lag. The `grep Version = "${bd_version}"` below
 # fails the build if this drifts from the fetched source.
-ARG BD_VERSION=v1.4.0
-ARG BD_SOURCE_REF=98652e20e06d6e1f5d20c54533dd5640119f6bc2
-ARG BD_SOURCE_SHA256=071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319
-ARG BD_BUILD=98652e20e06
+ARG BD_VERSION=v1.5.1
+ARG BD_SOURCE_REF=cdca88866aa12d50bbee4dd5fdef70593828c735
+ARG BD_SOURCE_SHA256=810753c44d4f6ed37c61da26777546ef6da1c0ef6bfef7cc4970b15f0f98b07d
+ARG BD_BUILD=cdca88866aa
 ARG BD_BRANCH=HEAD
 ARG GRPC_VERSION=1.83.2
 ARG THRIFT_VERSION=0.24.0
 ARG XNET_VERSION=0.64.0
 ARG JOSE_VERSION=4.1.6
 # klauspost/compress below 1.20.2 is affected by GO-2026-6865 (panic on
-# two-block frames). beads v1.4.0's go.mod already requires 1.20.2, so this
+# two-block frames). beads release/1.5.0's go.mod already requires 1.20.2, so this
 # `go get` is a no-op today; it stays as the floor check for later pins. 1.20.2
 # requires no other module, so its `go get` cannot move any of the pins above.
 ARG COMPRESS_VERSION=1.20.2
@@ -76,10 +100,29 @@ RUN bd_version="${BD_VERSION#v}" \
     && go version -m /out/bd | tr '\t' ' ' | grep -Fq "dep github.com/klauspost/compress v${COMPRESS_VERSION} "
 
 FROM ${BASE_IMAGE}
+ARG CODEX_VERSION
 
 # Build-time copies and ownership fixes require root; the final image drops
 # back to the numeric non-root fallback below.
 USER root
+
+# Codex CLI and its pinned platform runtime, extracted from the official npm
+# release package. The PATH symlink points directly to the native CLI binary.
+COPY --from=codex-builder /out/codex/ /opt/codex/
+RUN ln -s /opt/codex/bin/codex /usr/local/bin/codex \
+    && codex_home="$(mktemp -d /var/tmp/codex-home.XXXXXX)" \
+    && trap 'rm -rf "$codex_home"' EXIT \
+    && test "$(command -v codex)" = "/usr/local/bin/codex" \
+    && CODEX_HOME="${codex_home}" codex --version | grep -Fxq "codex-cli ${CODEX_VERSION}" \
+    && test ! -e /home/gcagent/.codex \
+    && rm -rf "${codex_home}" \
+    && test ! -e "${codex_home}" \
+    && codex_runtime_dir="$(find /opt/codex/vendor -type f -path '*/bin/codex' -print -quit | sed 's|/bin/codex$||')" \
+    && test -n "${codex_runtime_dir}" \
+    && test -f "${codex_runtime_dir}/codex-package.json" \
+    && test -x "${codex_runtime_dir}/bin/codex-code-mode-host" \
+    && test -x "${codex_runtime_dir}/codex-path/rg" \
+    && test -x "${codex_runtime_dir}/codex-resources/bwrap"
 
 # bd (beads) CLI, rebuilt above from checksum-pinned release source.
 COPY --from=bd-builder /out/bd /usr/local/bin/bd

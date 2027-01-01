@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -431,5 +432,230 @@ func TestStorageBootGateMeasuresABootVerdictDurationNoSleep(t *testing.T) {
 	}
 	if want := strandRecheckFreshness(strandRecheckIntervalFloor, 2*30*time.Second).Milliseconds(); l.FreshMS != want {
 		t.Fatalf("FreshMS = %d, want %d", l.FreshMS, want)
+	}
+}
+
+// TestStrandRecheckRefreshAhead pins the remote refresh-ahead wait itself:
+// never non-positive (run's Ticker.Reset panics on one), never shorter than the
+// floor nor than the check it follows, for every check the census deadline
+// allows; the cap less two checks and the margin while that is longer.
+func TestStrandRecheckRefreshAhead(t *testing.T) {
+	cases := []struct {
+		d, want time.Duration
+	}{
+		{0, strandRecheckFreshCap - strandRecheckRefreshMargin},
+		{time.Minute, 7 * time.Minute},
+		{3 * time.Minute, 3 * time.Minute},
+		{5 * time.Minute, 5 * time.Minute},
+		{9 * time.Minute, 9 * time.Minute},
+	}
+	for _, c := range cases {
+		if got := strandRecheckRefreshAhead(c.d); got != c.want {
+			t.Errorf("strandRecheckRefreshAhead(%s) = %s, want %s", c.d, got, c.want)
+		}
+	}
+	for d := time.Duration(0); d <= beads.RemoteLedgerScanDeadline; d += 5 * time.Second {
+		got := strandRecheckRefreshAhead(d)
+		if got <= 0 || got < strandRecheckIntervalFloor || got < d {
+			t.Fatalf("strandRecheckRefreshAhead(%s) = %s, want at least the floor %s and the check itself", d, got, strandRecheckIntervalFloor)
+		}
+	}
+}
+
+// TestStrandRecheckRemoteLeaseDoesNotLapse is the property the refresh-ahead
+// exists for: on a remote work store, after a tick that published a lease, a
+// next tick as slow as this one publishes its lease before this one lapses,
+// for every check up to about three minutes, the point past which no cadence
+// can (d + floor-or-d + d outgrows the cap). The published freshness is the
+// unchanged formula (publishLease); only the wait shrinks. A next tick up to
+// strandRecheckRefreshMargin slower still makes it while the wait is the
+// refresh-ahead one.
+func TestStrandRecheckRemoteLeaseDoesNotLapse(t *testing.T) {
+	edge := (strandRecheckFreshCap - strandRecheckRefreshMargin) / 3
+	for d := time.Duration(0); d <= edge; d += time.Second {
+		s := &strandRecheck{remote: true, lastCheckDuration: d}
+		interval := s.nextInterval()
+		fresh := strandRecheckFreshness(strandRecheckNextInterval(d), d)
+		if d+interval+d > fresh {
+			t.Fatalf("d=%s: the next tick publishes %s after this lease was taken, past its freshness %s", d, d+interval+d, fresh)
+		}
+		if interval < strandRecheckNextInterval(d) && d+interval+d+strandRecheckRefreshMargin > fresh {
+			t.Fatalf("d=%s: a next tick %s slower publishes past this lease's freshness %s", d, strandRecheckRefreshMargin, fresh)
+		}
+	}
+}
+
+// TestStrandRecheckLocalCadenceIsUnchanged pins that a local work store keeps
+// today's cadence and today's published freshness, whatever the check cost,
+// and that a remote one differs only in its wait: the fresh_ms it publishes is
+// the same.
+func TestStrandRecheckLocalCadenceIsUnchanged(t *testing.T) {
+	cityPath, _, target, _ := convergedCityWithRecheckLease(t)
+	report := confirmInfraContainment(cityPath, target, "gc start", io.Discard)
+	report.Target = target
+	for _, d := range []time.Duration{0, time.Second, 30 * time.Second, time.Minute, 3 * time.Minute, 9 * time.Minute} {
+		local := newStrandRecheckFixture(cityPath, target)
+		local.lastCheckDuration = d
+		if got, want := local.nextInterval(), strandRecheckNextInterval(d); got != want {
+			t.Errorf("local d=%s: nextInterval = %s, want the adaptive %s", d, got, want)
+		}
+		remote := newStrandRecheckFixture(cityPath, target)
+		remote.remote = true
+		remote.lastCheckDuration = d
+
+		takenAt := time.Now()
+		local.publishLease(report, takenAt)
+		remote.publishLease(report, takenAt)
+		want := strandRecheckFreshness(strandRecheckNextInterval(d), d).Milliseconds()
+		if got := local.routes.lease.Load().FreshMS; got != want {
+			t.Errorf("local d=%s: fresh_ms = %d, want %d", d, got, want)
+		}
+		if got := remote.routes.lease.Load().FreshMS; got != want {
+			t.Errorf("remote d=%s: fresh_ms = %d, want the same %d as a local store", d, got, want)
+		}
+	}
+}
+
+// TestStrandRecheckRemoteRefreshesAheadAfterAFailedTick: on a remote work
+// store a failed tick is followed by the same refresh-ahead wait as one that
+// published, not by the adaptive ten times its own duration, so a census that
+// failed slowly is retried before the last good lease lapses rather than half
+// an hour later. The last good lease is kept within its own cap: its taken_at
+// does not move. A local work store still waits the adaptive interval.
+func TestStrandRecheckRemoteRefreshesAheadAfterAFailedTick(t *testing.T) {
+	for _, remote := range []bool{true, false} {
+		name := "remote"
+		if !remote {
+			name = "local"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, _, s := workStoreStickyFixture(t)
+			s.remote = remote
+			before := s.routes.lease.Load()
+
+			prev := openInfraMigrationSource
+			openInfraMigrationSource = func(string) (beads.Store, error) {
+				return nil, errors.New(`Get "https://hosted-bd/v1/issues": dial tcp: i/o timeout`)
+			}
+			t.Cleanup(func() { openInfraMigrationSource = prev })
+			s.tick()
+
+			after := s.routes.lease.Load()
+			if after == nil || !after.RecheckFailing || !after.TakenAt.Equal(before.TakenAt) {
+				t.Fatalf("after a failed tick the lease = %+v, want the last good one kept, flagged, taken at %s", after, before.TakenAt)
+			}
+			if after.FreshMS > strandRecheckFreshCap.Milliseconds() {
+				t.Fatalf("the kept lease's fresh_ms %d is past the cap", after.FreshMS)
+			}
+			// A slow failed attempt is where the two cadences differ: three
+			// minutes failing waits the three-minute refresh-ahead on a remote
+			// store, and the adaptive half hour on a local one.
+			for _, failed := range []time.Duration{s.lastCheckDuration, 30 * time.Second, 2 * time.Minute, 3 * time.Minute, 9 * time.Minute} {
+				s.lastCheckDuration = failed
+				adaptive := strandRecheckNextInterval(failed)
+				want := adaptive
+				if remote {
+					want = min(adaptive, strandRecheckRefreshAhead(failed))
+				}
+				if got := s.nextInterval(); got != want {
+					t.Fatalf("after a %s failed tick nextInterval = %s, want %s (adaptive %s, refresh-ahead %s)", failed, got, want, adaptive, strandRecheckRefreshAhead(failed))
+				}
+				if remote && failed >= time.Minute && s.nextInterval() >= adaptive {
+					t.Fatalf("after a %s failed tick a remote recheck waits %s, the adaptive back-off, not the refresh-ahead %s", failed, s.nextInterval(), strandRecheckRefreshAhead(failed))
+				}
+			}
+			s.lastCheckDuration = 3 * time.Minute
+			if remote && s.nextInterval() != 3*time.Minute {
+				t.Fatalf("after a three-minute failed tick a remote recheck waits %s, want three minutes", s.nextInterval())
+			}
+			if !remote && s.nextInterval() != 30*time.Minute {
+				t.Fatalf("after a three-minute failed tick a local recheck waits %s, want the adaptive half hour", s.nextInterval())
+			}
+		})
+	}
+}
+
+// TestStrandRecheckRemoteKillSwitchKeepsTheFixedCadence: with the kill switch
+// set, a remote recheck keeps the fixed cadence after any tick, failed or not.
+func TestStrandRecheckRemoteKillSwitchKeepsTheFixedCadence(t *testing.T) {
+	resetContainmentLeaseKillSwitchForTest(t)
+	t.Setenv(containmentLeaseKillSwitchEnv, "off")
+	for _, d := range []time.Duration{0, time.Second, time.Minute, 3 * time.Minute} {
+		s := &strandRecheck{remote: true, lastCheckDuration: d}
+		if got := s.nextInterval(); got != strandRecheckInterval {
+			t.Errorf("kill switch, remote, d=%s: nextInterval = %s, want the fixed %s", d, got, strandRecheckInterval)
+		}
+	}
+}
+
+// slowCensusStore makes each containment census of the work store take d of
+// a synctest bubble's clock.
+type slowCensusStore struct {
+	beads.Store
+	d time.Duration
+}
+
+func (s slowCensusStore) ListFullScan(q beads.ListQuery) ([]beads.Bead, error) {
+	<-time.After(s.d)
+	return s.List(q)
+}
+
+// TestRemoteLeaseStaysAcceptableAcrossSlowCensuses is the lease-lapse case end
+// to end, on a synctest clock: a remote work store whose census takes three
+// minutes, rechecked by the controller's own run loop for an hour. At every
+// half minute a one-shot would find the lease acceptable — fresh, serving,
+// its basis its own — so it never reaches the shared verdict or waits behind
+// a census. The same store rechecked as a local one (the adaptive 10d cadence)
+// leaves its lease lapsed for most of each interval, which is the stall this
+// fixes.
+func TestRemoteLeaseStaysAcceptableAcrossSlowCensuses(t *testing.T) {
+	for _, remote := range []bool{true, false} {
+		name := "remote"
+		if !remote {
+			name = "local"
+		}
+		t.Run(name, func(t *testing.T) {
+			cityPath, _, source, target := convergedInfraCity(t)
+			basis, err := captureContainmentBasis(cityPath, target)
+			if err != nil {
+				t.Fatalf("capturing the one-shots' basis: %v", err)
+			}
+			const d = 3 * time.Minute
+			prev := openInfraMigrationSource
+			openInfraMigrationSource = func(string) (beads.Store, error) { return slowCensusStore{Store: source, d: d}, nil }
+			t.Cleanup(func() { openInfraMigrationSource = prev })
+
+			lapsed := 0
+			synctest.Test(t, func(t *testing.T) {
+				s := newStrandRecheckFixture(cityPath, target)
+				s.remote = remote
+				s.tick()
+				if s.lastCheckDuration < d {
+					t.Fatalf("fixture: the census took %s, want %s", s.lastCheckDuration, d)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() { defer close(done); s.run(ctx, s.nextInterval()) }()
+				for elapsed := time.Duration(0); elapsed < time.Hour; elapsed += 30 * time.Second {
+					advance(30 * time.Second)
+					lease := s.routes.lease.Load()
+					if lease == nil {
+						lapsed++
+						continue
+					}
+					if _, ok := acceptContainmentLease(lease.wire(time.Now()), target, basis); !ok {
+						lapsed++
+					}
+				}
+				cancel()
+				<-done
+			})
+			if remote && lapsed != 0 {
+				t.Fatalf("a one-shot found the remote lease unacceptable at %d of 120 samples, want none", lapsed)
+			}
+			if !remote && lapsed == 0 {
+				t.Fatal("fixture: the local cadence never let the lease lapse; this test would not tell the two apart")
+			}
+		})
 	}
 }

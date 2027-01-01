@@ -1193,3 +1193,86 @@ func TestStopTurnWithRestartRunsWithinACoveringDeadline(t *testing.T) {
 		t.Fatalf("StopTurnWith(restart, covering deadline) = %+v, %v; want a restart, nil", report, err)
 	}
 }
+
+// keylessExitStopFake's runtime exits during the stop's idle wait, which then
+// times out; unread fails a fresh liveness read of it stopped.
+type keylessExitStopFake struct {
+	*runtime.Fake
+	unread bool
+}
+
+func (p keylessExitStopFake) WaitForIdle(_ context.Context, name string, _ time.Duration) error {
+	return errors.Join(p.Stop(name), context.DeadlineExceeded)
+}
+
+func (p keylessExitStopFake) ObserveLivenessSince(name string, processNames []string, _ time.Time) (runtime.Liveness, error) {
+	if p.unread && !p.IsRunning(name) {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLivenessWithError(p.Fake, name, processNames)
+}
+
+// The restart on failure of StopTurnWith and of the turn-fenced InterruptTurn
+// (restartAfterFailedInterruptLocked) leaves a running pool worker with no
+// stored session key running, as interrupt_now's timeout restart does (#9608,
+// #9772): its resume would start a fresh conversation. Keyed and non-pool
+// sessions restart; so does a keyless worker a fresh read shows gone.
+func TestStopTurnRestartKeepsRunningKeylessPoolWorker(t *testing.T) {
+	pool := map[string]string{"pool_managed": "true"}
+	for _, tt := range []struct {
+		name, path, key string
+		meta            map[string]string
+		exit, unread    bool
+		want            string
+	}{
+		{name: "stop/keyless_running", path: "stop", meta: pool, want: `stops=0 starts=[] deliveries=0 restarted=false unknown=true running=true`},
+		{name: "stop/keyed", path: "stop", meta: pool, key: "k1", want: `stops=1 starts=["claude"] deliveries=0 restarted=true unknown=false running=true`},
+		{name: "stop/not_pool", path: "stop", want: `stops=1 starts=["claude"] deliveries=0 restarted=true unknown=false running=true`},
+		{name: "stop/keyless_exit", path: "stop", meta: pool, exit: true, want: `stops=2 starts=["claude"] deliveries=0 restarted=true unknown=false running=true`},
+		{name: "stop/keyless_exit_unread", path: "stop", meta: pool, exit: true, unread: true, want: `stops=1 starts=[] deliveries=0 restarted=false unknown=true running=false`},
+		{name: "turn/keyless_running", path: "turn", meta: pool, want: `stops=0 starts=[] deliveries=0 restarted=false unknown=true running=true`},
+		{name: "turn/keyed", path: "turn", meta: pool, key: "k1", want: `stops=1 starts=["claude"] deliveries=0 restarted=true unknown=false running=true`},
+		{name: "turn/not_pool", path: "turn", want: `stops=1 starts=["claude"] deliveries=0 restarted=true unknown=false running=true`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			var rt runtime.Provider = sp
+			if tt.path == "turn" {
+				rt = runtime.FullFake{Fake: sp}
+			}
+			mgr, info, _ := newFencedStopSessionOn(t, rt, sp, "claude", tt.meta, runtime.TurnInterruptKeystroke)
+			if tt.exit {
+				mgr.sp = keylessExitStopFake{sp, tt.unread}
+			}
+			if tt.key != "" {
+				if err := mgr.PersistSessionKey(info.ID, tt.key); err != nil {
+					t.Fatalf("setup: %v", err)
+				}
+			}
+			var report StopTurnReport
+			var err error
+			if tt.path == "turn" {
+				sp.TurnScripts = map[string][]string{info.SessionName: {"t1"}}
+				_, report, err = mgr.InterruptTurn(context.Background(), info.ID, "t1", stopTurnRestart(mgr, info, ActorController))
+			} else {
+				sp.WaitForIdleErrors[info.SessionName] = context.DeadlineExceeded
+				report, err = mgr.StopTurnWith(context.Background(), info.ID, StopTurnOptions{Restart: stopTurnRestart(mgr, info, ActorController)})
+			}
+			stops, deliveries, starts := 0, 0, []string{}
+			for _, c := range sp.SnapshotCalls() {
+				switch c.Method {
+				case "Stop":
+					stops++
+				case "Start":
+					starts = append(starts, c.Config.Command)
+				case "Nudge", "NudgeNow":
+					deliveries++
+				}
+			}
+			got := fmt.Sprintf("stops=%d starts=%q deliveries=%d restarted=%t unknown=%t running=%t", stops, starts, deliveries, report.Restarted, errors.Is(err, ErrInterruptOutcomeUnknown), sp.IsRunning(info.SessionName))
+			if got != tt.want {
+				t.Errorf("got  %s (err %v)\nwant %s", got, err, tt.want)
+			}
+		})
+	}
+}

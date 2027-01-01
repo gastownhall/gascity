@@ -151,7 +151,10 @@ func (f doneWorkflowSplitFixture) retire(t *testing.T, ops hookClaimOps, candida
 		IdentityCandidates: []string{"worker-1"},
 		RouteTargets:       []string{"worker"},
 	}
-	kept := retireDoneWorkflowCandidates([]beads.Bead{candidate}, opts, ops, "/work", &stderr)
+	kept, err := retireDoneWorkflowCandidates([]beads.Bead{candidate}, opts, ops, "/work", &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return kept, stderr.String()
 }
 
@@ -235,6 +238,33 @@ func TestClassRoutedHookKeepsABindingResidentWorkflowWithOpenInput(t *testing.T)
 	kept, stderr := f.retire(t, ops, f.step)
 	if len(kept) != 1 {
 		t.Fatalf("candidate %s dropped (stderr=%q); its input work is still open", f.step.ID, stderr)
+	}
+	f.assertOpen(t, f.root.ID, f.step.ID)
+}
+
+// A binding-resident workflow whose own drain took its input convoy is kept
+// although every member is terminal. The drain control is a step of the root,
+// read from the binding beside it, not from the work store that holds the
+// convoy and its members.
+func TestClassRoutedHookKeepsABindingResidentWorkflowAfterItsOwnDrain(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, true)
+	drain, err := f.binding.Create(beads.Bead{Title: "drain implementation", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:                beadmeta.KindDrain,
+		beadmeta.RootBeadIDMetadataKey:          f.root.ID,
+		beadmeta.DrainStateMetadataKey:          beadmeta.DrainStateSucceeded,
+		beadmeta.DrainParentConvoyIDMetadataKey: f.convoyID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.binding.CloseAll([]string{drain.ID}, map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}); err != nil {
+		t.Fatal(err)
+	}
+	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+	kept, stderr := f.retire(t, ops, f.step)
+	if len(kept) != 1 {
+		t.Fatalf("candidate %s dropped (stderr=%q); the input convoy %s is the one its workflow's own drain took", f.step.ID, stderr, f.convoyID)
 	}
 	f.assertOpen(t, f.root.ID, f.step.ID)
 }

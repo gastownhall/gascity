@@ -65,7 +65,10 @@ takeover: it fails when another agent already holds the bead. A failed claim
 means the bead is not yours: someone else holds it, or it is no longer open. Do
 not work it, and do not record an outcome on it or close it (step 3 is for a
 bead you hold): mail `{{escalation_target}}` the bead id and the claim's error,
-then stop. After a successful claim, run
+then stop. One exception: when gc says the claim "may still have landed" (the
+server lost its answer), run the same claim once more. It is safe to repeat,
+so if it succeeds the bead is yours; if it fails again, follow the rule above.
+After a successful claim, run
 `gc bd heartbeat "$WORK_BEAD_ID"` now, and again before any shell command you
 expect to run for many minutes (long builds, test sweeps). It refreshes your
 claim's lease so the dashboard can tell you are alive and working rather than

@@ -1884,18 +1884,15 @@ func TestDoStartSession_ReadyDelayOnly(t *testing.T) {
 	}
 }
 
+// The two deadline tests below expire their context from inside the step under
+// test (newExpiringCtx) instead of arming a wall-clock timeout: a timer can
+// fire during an earlier startup step on a loaded host, which fails the start
+// at that step instead of reaching the one the test names.
 func TestDoStartSession_TreatsDeadlineAfterReadyAsSuccessWhenSessionAlive(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
+	ctx := newExpiringCtx()
 	ops := &fakeStartOps{
 		hasSessionResult: true,
-		waitReadyHook: func() {
-			// Block until context expires so ctx.Err() is guaranteed non-nil when
-			// the hook returns. time.Sleep(N) races with the context timer under
-			// high parallel load: if the timer goroutine is delayed, ctx.Err() can
-			// return nil after the sleep, causing an extra acceptStartupDialogs call.
-			<-ctx.Done()
-		},
+		waitReadyHook:    ctx.expire,
 	}
 
 	cfg := runtime.Config{
@@ -1925,17 +1922,10 @@ func TestDoStartSession_TreatsDeadlineAfterReadyAsSuccessWhenSessionAlive(t *tes
 }
 
 func TestDoStartSession_TreatsDeadlineAfterPostReadyAsSuccessWhenSessionAlive(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	postReadyCalls := 0
+	ctx := newExpiringCtx()
 	ops := &fakeStartOps{
-		hasSessionResult: true,
-		acceptStartupDialogsHook: func() {
-			postReadyCalls++
-			if postReadyCalls == 2 {
-				time.Sleep(5 * time.Millisecond)
-			}
-		},
+		hasSessionResult:         true,
+		acceptStartupDialogsHook: expireOnCall(2, ctx.expire),
 	}
 
 	cfg := runtime.Config{
@@ -3804,7 +3794,9 @@ type partialPasteExecutor struct {
 func (f *partialPasteExecutor) execute(args []string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if row, ok := fakeAgentPaneRow(args); ok {
+	// The discard signals the pane's process for real, so the pane must name a
+	// pid no process can have.
+	if row, ok := fakeAgentPaneRowWithPID(args, noPaneProcess); ok {
 		return row, nil
 	}
 	// tmux invocations carry leading flags (-u, socket selection), so match the
@@ -3856,7 +3848,15 @@ func TestStartOpsSendKeysDiscardsPartialStartupOnFreshStart(t *testing.T) {
 	tm.exec = fe
 	ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
 
-	err := ops.sendKeys("gc-test-partial-fresh", largeCopilotPrompt())
+	// The discard signals the pane's process for real, so stop before it if the
+	// fake's pane names a pid that a process on this host could have.
+	const session = "gc-test-partial-fresh"
+	pane, err := tm.paneProcessState(session)
+	if err != nil || fmt.Sprint(pane.PID) != noPaneProcess {
+		t.Fatalf("fake pane process = %+v, %v; want pid %s, or the discard signals whatever process has it", pane, err, noPaneProcess)
+	}
+
+	err = ops.sendKeys(session, largeCopilotPrompt())
 	if !errors.Is(err, errPartialPasteDelivery) {
 		t.Fatalf("sendKeys() = %v, want errPartialPasteDelivery", err)
 	}

@@ -783,17 +783,23 @@ If it is not installed already, you can install it via your OS's package manager
 
 To load completions in your current shell session:
 
-	source &lt;(gc completion bash)
+```
+source <(gc completion bash)
+```
 
 To load completions for every new session, execute once:
 
 #### Linux:
 
-	gc completion bash &gt; /etc/bash_completion.d/gc
+```
+gc completion bash > /etc/bash_completion.d/gc
+```
 
 #### macOS:
 
-	gc completion bash &gt; $(brew --prefix)/etc/bash_completion.d/gc
+```
+gc completion bash > $(brew --prefix)/etc/bash_completion.d/gc
+```
 
 You will need to start a new shell for this setup to take effect.
 
@@ -811,11 +817,15 @@ Generate the autocompletion script for the fish shell.
 
 To load completions in your current shell session:
 
-	gc completion fish | source
+```
+gc completion fish | source
+```
 
 To load completions for every new session, execute once:
 
-	gc completion fish &gt; ~/.config/fish/completions/gc.fish
+```
+gc completion fish > ~/.config/fish/completions/gc.fish
+```
 
 You will need to start a new shell for this setup to take effect.
 
@@ -833,7 +843,9 @@ Generate the autocompletion script for powershell.
 
 To load completions in your current shell session:
 
-	gc completion powershell | Out-String | Invoke-Expression
+```
+gc completion powershell | Out-String | Invoke-Expression
+```
 
 To load completions for every new session, add the output of the above command
 to your powershell profile.
@@ -853,21 +865,29 @@ Generate the autocompletion script for the zsh shell.
 If shell completion is not already enabled in your environment you will need
 to enable it.  You can execute the following once:
 
-	echo "autoload -U compinit; compinit" &gt;&gt; ~/.zshrc
+```
+echo "autoload -U compinit; compinit" >> ~/.zshrc
+```
 
 To load completions in your current shell session:
 
-	source &lt;(gc completion zsh)
+```
+source <(gc completion zsh)
+```
 
 To load completions for every new session, execute once:
 
 #### Linux:
 
-	gc completion zsh &gt; "$&#123;fpath[1]&#125;/_gc"
+```
+gc completion zsh > "${fpath[1]}/_gc"
+```
 
 #### macOS:
 
-	gc completion zsh &gt; $(brew --prefix)/share/zsh/site-functions/_gc
+```
+gc completion zsh > $(brew --prefix)/share/zsh/site-functions/_gc
+```
 
 You will need to start a new shell for this setup to take effect.
 
@@ -1663,7 +1683,7 @@ protected. A dolt sql-server is reaped only when its scope is provably gone —
 its working directory is an unlinked inode (the kernel "(deleted)" cwd marker),
 or its --config path is on the test-config-path allowlist (/tmp/Test*,
 os.TempDir()/Test*, known Gas City test prefixes, ~/.gotmp/Test*,
-/var/tmp/gotmp/Test*, $GOTMPDIR/Test*). A server
+/var/tmp/gotmp/Test*, &#36;GOTMPDIR/Test*). A server
 whose --config has merely vanished while its working directory is still live is
 protected, not reaped, until an operator confirms; a lone missing-config
 observation is not proof of scope deletion. See the PROTECTED section of the
@@ -1743,7 +1763,7 @@ gc event emit <type> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--actor` | string |  | Actor name (default: $GC_ALIAS, else $GC_AGENT, else $GC_SESSION_ID, else "human") |
+| `--actor` | string |  | Actor name (default: &#36;GC_ALIAS, else &#36;GC_AGENT, else &#36;GC_SESSION_ID, else "human") |
 | `--bead-payload` | string |  | Bead ID whose stored row becomes the payload (the only payload source for bead.created/updated/closed/deleted) |
 | `--json` | bool |  | emit JSON summary |
 | `--message` | string |  | Event message |
@@ -2180,7 +2200,7 @@ does not.
 
 For controller-restartable sessions, equivalent to:
 
-  gc mail send $GC_ALIAS &lt;subject&gt; [message]
+  gc mail send &#36;GC_ALIAS &lt;subject&gt; [message]
   gc runtime request-restart
 
 The restart request is recorded on this session's row, bound to this
@@ -2282,7 +2302,26 @@ routed work that names no managed worktree, unless it runs in the pool's own
 directory for that work: the controller starts a session there for it. When
 that leaves the session nothing to claim, each such bead is named on stderr
 with where its session runs. Without --claim, that session's output leaves
-the same work out.
+the same work out. A claim whose write fails is settled by reading the bead
+back, because a write whose answer was lost (a hosted gateway's 502
+outcome_unknown, a timeout) may still have landed: a claim that landed is
+handed out as claimed, and when the bead cannot be read back either, --claim
+exits 1 without claiming other work or writing a drain result; the next run
+adopts the bead if the claim did land.
+
+With --claim --root &lt;root-bead-id&gt;: continue only that workflow, using the
+canonical ready frontier with the root predicate applied before selection.
+Pass root_bead_id from the prior claim result explicitly. With --json, this
+returns schema_version "2": action "work" names an owned same-root step;
+"wait" means the root is live with no eligible work; "complete" means the
+root is terminal. Every result echoes root_bead_id. Wait reasons are
+workflow_blocked, workflow_no_ready, or different_workflow_assignment when
+this session already owns work in another workflow. Wait never acquires other
+work or acknowledges a drain. A missing root or failed store read exits
+nonzero. --root requires --claim and refuses --drain-ack and --worktree
+(--worktree provisions a separate checkout per claimed bead). Without --root,
+generic acquisition retains schema_version "1". After continuation completes
+or is released, the caller may explicitly invoke generic acquisition.
 
 A work query that gets no answer from the bead store (a connection error, a
 timeout, a killed query, a locked database, or bd's circuit breaker failing
@@ -2304,7 +2343,7 @@ managed Dolt server is not running is named on stderr but does not hold the
 answer up. A failed query is also recorded as a session.work_query_failed event,
 one per store that failed, naming it.
 
-Before the work query, a session keyed by $GC_SESSION_ID is checked for a
+Before the work query, a session keyed by &#36;GC_SESSION_ID is checked for a
 pending drain (the drain fence), with and without --claim. A draining session
 gets the drain result instead of work. If the session row cannot be read, the
 fence depends on why. A store fault that may clear on its own (a timeout, a
@@ -2320,7 +2359,7 @@ closed.
 A bead whose gc.exclude_claimants metadata names this session is never
 claimed, adopted or pre-assigned by it, even when the bead is routed to its
 pool. The value is a comma-separated list of fully qualified identities,
-matched exactly against $GC_ALIAS, $GC_AGENT and the session's own
+matched exactly against &#36;GC_ALIAS, &#36;GC_AGENT and the session's own
 identities, so an eligible session in the same pool claims the bead instead.
 --claim enforces this on every claim tier and again on the store's canonical
 readback, so a custom work_query cannot bypass it. The default work query
@@ -2329,7 +2368,34 @@ at the head of the queue never hides the work behind it. An exclusion does
 not take back a claim the session already started: with --drain-ack it is
 still the started claim the session must finish.
 
-The agent is determined from $GC_AGENT or a positional argument.
+A bead whose blocking dependency (blocks, waits-for or conditional-blocks)
+closed with gc.work_outcome=blocked is not ready to gc, unless that
+dependency is a formula step whose gc.outcome is pass. bd's ready does not
+know the key, so where bd serves the work query (the default query on a city
+that relocates no class reads bd ready), --claim checks each candidate just
+before claiming it, as gc's own ready read does. On a store bd serves from
+its own Dolt engine the default query's rows carry their dependencies, so a
+candidate costs one read of its blockers when it has a blocking one;
+elsewhere, and for a custom work_query, its dependencies are read first.
+Once a candidate is passed over, the rest of the store's rows are checked
+together, so a claim makes at most two reads of each kind per store, and a
+read that fails is retried as the work query is. A candidate whose check
+cannot be read is not claimed, and only it; when nothing is then claimed,
+--claim exits as a failed work query (2 with GC_HOOK_STORE_UNAVAILABLE when
+the store did not answer, else 1) and writes no drain result. Work the
+session already holds in progress is resumed without the check.
+
+The default query cuts each tier to a window before the check runs, so
+withheld beads can fill a window and hide the work behind it. A store whose
+read claimed nothing because of them is read again past them, with every
+window grown by the withheld beads and one page, up to three times; then
+--claim drains no_work and says why. A read past them that found nothing is
+not repeated for one patrol interval while the store's answer is unchanged.
+A custom work_query is not read again. The check applies to gc hook claims
+and to gc's dispatch; explicit sling and raw bd claims are operator-directed
+and not checked.
+
+The agent is determined from &#36;GC_AGENT or a positional argument.
 
 ```
 gc hook [agent] [flags]
@@ -2341,6 +2407,7 @@ gc hook [agent] [flags]
 | `--drain-ack` | bool |  | with --claim, acknowledge runtime drain when no work is available |
 | `--inject` | bool |  | silent legacy Stop-hook compatibility; skip work query and exit 0 |
 | `--json` | bool |  | emit a JSON protocol result (always with --claim; on the discovery door only for a drain refusal) |
+| `--root` | string |  | with --claim, continue only this workflow root; emit v2 work/wait/complete results |
 | `--worktree` | bool |  | with --claim, create or verify a gc-owned git worktree for the claimed work (Git LFS content is not smudged) |
 
 | Subcommand | Description |
@@ -2353,16 +2420,18 @@ gc hook [agent] [flags]
 Prints the work bead this session most recently claimed with gc hook --claim.
 
 The claim protocol stamps the claimed bead id onto the calling session's own
-bead, because the environment cannot name it: $GC_BEAD_ID exists only in the
+bead, because the environment cannot name it: &#36;GC_BEAD_ID exists only in the
 controller's dispatch condition environment, never in a session shell, and no
 session shell carries the id of the bead that triggered its spawn. A
-demand-spawned session sees only $GC_SPAWN_ORIGIN=demand, a presence marker
+demand-spawned session sees only &#36;GC_SPAWN_ORIGIN=demand, a presence marker
 that names no bead; the pool is pull. A formula step that must close the bead
 it is running reads the stamp back here:
 
-    BEAD_ID="$&#123;GC_BEAD_ID:-$(gc hook current --id-only)&#125;"
+```
+BEAD_ID="${GC_BEAD_ID:-$(gc hook current --id-only)}"
+```
 
-The calling session is taken from $GC_SESSION_ID. Exits 1 when there is no
+The calling session is taken from &#36;GC_SESSION_ID. Exits 1 when there is no
 session identity and when the session has claimed nothing, so a caller that
 cannot name its bead fails loudly instead of skipping its own work.
 
@@ -2493,7 +2562,7 @@ gc import credential add <match> (--helper CMD | --token-file PATH | --token-env
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--global` | bool |  | Write $GC_HOME/credentials.toml instead of the city file |
+| `--global` | bool |  | Write &#36;GC_HOME/credentials.toml instead of the city file |
 | `--helper` | string |  | Command whose stdout is the token (executed per fetch) |
 | `--ssh-key-file` | string |  | Path to an SSH private key for git@/ssh:// sources |
 | `--token-env` | string |  | Name of an environment variable holding the token |
@@ -2518,7 +2587,7 @@ gc import credential remove <match> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--global` | bool |  | Remove from $GC_HOME/credentials.toml instead of the city file |
+| `--global` | bool |  | Remove from &#36;GC_HOME/credentials.toml instead of the city file |
 
 ## gc import install
 
@@ -2651,7 +2720,7 @@ gc init --template gascity --default-provider claude \
 | `--adopt-store` | bool |  | initialize even though the directory already holds a .gc/store binding (a previous city's infrastructure state); without it gc init refuses |
 | `--allow-supervisor-mismatch` | bool |  | register the city even when the running supervisor is a different gc installation than this binary |
 | `--beads-target` | string |  | beads target selector: local or external (or GC_BEADS_TARGET); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or GC_DOLT_HOST/GC_DOLT_PORT/GC_DOLT_DATABASE); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector |
-| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.5.0, selector or not, including the legacy --dolt-host alias |
+| `--beads-transport` | string |  | beads transport selector: direct or proxied (or GC_BEADS_TRANSPORT); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd &gt;= 1.4.0 and &lt; 1.6.0, selector or not, including the legacy --dolt-host alias |
 | `--bootstrap-profile` | string |  | bootstrap profile to apply for hosted/container defaults |
 | `--default-provider` | string |  | default readiness-aware provider to select from --providers |
 | `--dolt-database` | string |  | hosted beads project database, e.g. bd_prj_… (or GC_DOLT_DATABASE); required with --dolt-host |
@@ -2790,8 +2859,8 @@ Check for unread mail addressed to a session alias or mailbox.
 
 Without --inject: prints the count and exits 0 if mail exists, 1 if
 empty. With --inject: outputs a &lt;system-reminder&gt; block suitable for
-hook injection (always exits 0). The recipient defaults to $GC_SESSION_ID,
-$GC_ALIAS, $GC_AGENT, or "human".
+hook injection (always exits 0). The recipient defaults to &#36;GC_SESSION_ID,
+&#36;GC_ALIAS, &#36;GC_AGENT, or "human".
 
 ```
 gc mail check [session] [flags]
@@ -2813,7 +2882,7 @@ gc mail check mayor
 ## gc mail count
 
 Show total and unread message counts for a session alias or human.
-The recipient defaults to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human".
+The recipient defaults to &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human".
 
 ```
 gc mail count [session] [flags]
@@ -2842,7 +2911,7 @@ gc mail delete <id>... [flags]
 List all unread messages for a session alias or human.
 
 Shows message ID, sender, subject, and body in a table. The recipient defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Pass a session alias to view another inbox.
+to &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human". Pass a session alias to view another inbox.
 
 ```
 gc mail inbox [session] [flags]
@@ -2856,7 +2925,7 @@ gc mail inbox [session] [flags]
 
 Mark one or more messages as read without displaying them. They will no
 longer appear in inbox results. When multiple IDs are passed (as separate
-arguments, or as one whitespace-separated argument such as an unsplit "$IDS"),
+arguments, or as one whitespace-separated argument such as an unsplit "&#36;IDS"),
 each is marked in input order; a failure on one is reported and the rest are
 still marked.
 
@@ -2936,7 +3005,7 @@ gc mail reply <id> [-s subject] [-m body] [flags]
 Send a message to a session alias or human.
 
 Creates a message bead addressed to the recipient. The sender defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Use --notify to request
+to &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human". Use --notify to request
 a recipient turn after sending. In a managed city, it can request a wake for
 a non-running recipient. Unread mail alone does not request a wake.
 Use --from to override the sender identity.
@@ -2975,7 +3044,7 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 |------|------|---------|-------------|
 | `--all` | bool |  | broadcast to all live sessions (excludes sender and human) |
 | `--dedup` | string |  | suppress the send while a live message with this dedup key is in the same mailbox (provider permitting) |
-| `--from` | string |  | sender identity (default: $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human") |
+| `--from` | string |  | sender identity (default: &#36;GC_SESSION_ID, &#36;GC_ALIAS, &#36;GC_AGENT, or "human") |
 | `--json` | bool |  | emit JSONL result |
 | `-m`, `--message` | string |  | message body text |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
@@ -3191,7 +3260,7 @@ open or answer, or an op row does not decode), it names what it could not
 read on stderr and exits 1: the text view still lists the rest, and --json
 prints the failure record instead of a partial result.
 
-Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.
+Defaults to &#36;GC_ALIAS or &#36;GC_SESSION_ID when run inside a session.
 
 ```
 gc nudge status [session] [flags]
@@ -3721,8 +3790,8 @@ gc pack release verify <source> [flags]
 Outputs the behavioral prompt for an agent.
 
 Use it to prime any CLI coding agent with city-aware instructions:
-  claude "$(gc prime mayor)"
-  codex --prompt "$(gc prime worker)"
+  claude "&#36;(gc prime mayor)"
+  codex --prompt "&#36;(gc prime worker)"
 
 Runtime hook profiles may call `gc prime --hook`.
 When agent-name is omitted, `GC_ALIAS` is used (falling back to `GC_AGENT`).
@@ -3868,7 +3937,7 @@ class there is no graph store to add: it reads the city store and the rig
 stores.
 
 The flags mirror the "bd ready" contract the default work_query builds:
-  gc ready --metadata-field "gc.routed_to=$target" --unassigned \
+  gc ready --metadata-field "gc.routed_to=&#36;target" --unassigned \
            --exclude-type=epic --exclude-label "hold:mayor" \
            --exclude-label "hold:external" --exclude-label "human" \
            --json --limit=20
@@ -4605,8 +4674,8 @@ Run the gc that produced the start config (its env.GC_BIN) and check its
 exit status, for example:
 
   set -o pipefail
-  "$GC_BIN" runtime workdir-export --null "$WORK_DIR" |
-    tar -C "$WORK_DIR" --null --no-recursion -T - -czf -
+  "&#36;GC_BIN" runtime workdir-export --null "&#36;WORK_DIR" |
+    tar -C "&#36;WORK_DIR" --null --no-recursion -T - -czf -
 
 GNU tar reads a --null list verbatim only from 1.30; bsdtar always does.
 Older GNU tar unquotes backslash escapes even with --null, so a crafted
@@ -4617,8 +4686,8 @@ fails the pipeline. bsdtar rejects those options, so keep the form above
 there.
 
   set -o pipefail
-  "$GC_BIN" runtime workdir-export --null "$WORK_DIR" |
-    tar -C "$WORK_DIR" --null --verbatim-files-from --no-unquote \
+  "&#36;GC_BIN" runtime workdir-export --null "&#36;WORK_DIR" |
+    tar -C "&#36;WORK_DIR" --null --verbatim-files-from --no-unquote \
       --no-recursion -T - -czf -
 
 The protocol contract is docs/reference/exec-session-provider.md.
@@ -5243,7 +5312,7 @@ gc shell
 
 Install or update the gc shell completion hook.
 
-If no shell is specified, the shell is detected from $SHELL.
+If no shell is specified, the shell is detected from &#36;SHELL.
 The completion script is written to ~/.gc/completions/ and a source line
 is added to your shell RC file.
 
@@ -6088,13 +6157,29 @@ gc process records a gc_bd.vouch_used event. A gc whose pinned inventories
 differ from the ones the vouch was written under ignores it and walks the
 binary again.
 
+With --override, it records an operator override instead, in
+.gc/bd-inventory-override.json, for a bd build that gc cannot admit but that
+is a later OSS build of a supported pinned series (at or above that series'
+pin), built with gc's own cobra and pflag. --sha256 must be the full digest of
+the binary gc runs for the scope. gc bd then admits that exact build against
+the series' pin and also refuses every command and flag it changed (the
+quarantine, recomputed at every admission). --dry-run prints that quarantine
+and the reasons and writes no record and no event. An override is written only from a
+terminal, never from an agent session. gc doctor warns about every override.
+Removing the entry revokes it; a bd with other bytes at that path is not
+covered.
+
 ```
 gc storage vouch-bd [flags]
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dry-run` | bool |  | with --override: print what gc bd would refuse on the build, and write no record and no event |
+| `--note` | string |  | with --override: a note recorded with the override, which gc doctor shows |
+| `--override` | bool |  | record an operator override for a later build of a pinned series gc cannot admit (needs --sha256; from a terminal only) |
 | `--rig` | string |  | vouch for this rig's bd instead of the city's |
+| `--sha256` | string |  | with --override: the full sha256 of the bd binary gc runs for the scope |
 
 ## gc supervisor
 

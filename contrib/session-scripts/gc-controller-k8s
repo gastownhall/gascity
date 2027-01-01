@@ -189,6 +189,11 @@ bootstrap_controller_scope() {
 # pack expansion are applied before this shell script parses the composed TOML.
 # Bootstrap runs through gc bd after the controller starts so scope-local
 # endpoint resolution stays inside GC rather than this shell script.
+# Each bootstrap init runs with BD_NO_REMOTE_ADOPT=1, which gc bd hands on to
+# bd: given no remote, bd 1.5 derives one from git origin and refuses a
+# non-interactive init whose origin already has Dolt history, and a gc store
+# never adopts a remote. It is the variable, not --no-adopt, because bd 1.4.x
+# init has no such flag and ignores the variable.
 init_controller_beads() {
   local city_path="$1"
   local resolved_config
@@ -211,14 +216,14 @@ init_controller_beads() {
     hq_prefix=$(derive_prefix "$ws_name")
   fi
   echo "  HQ (prefix: $hq_prefix)..."
-  bootstrap_controller_scope "HQ" "cd /city && gc bd init -p '$hq_prefix' --skip-hooks"
+  bootstrap_controller_scope "HQ" "cd /city && BD_NO_REMOTE_ADOPT=1 gc bd init -p '$hq_prefix' --skip-hooks"
 
   local in_rig=false rig_name="" rig_prefix=""
   flush_rig() {
     [ -z "$rig_name" ] && return
     [ -z "$rig_prefix" ] && rig_prefix=$(derive_prefix "$rig_name")
     echo "  rig '$rig_name' (prefix: $rig_prefix)..."
-    bootstrap_controller_scope "rig '$rig_name'" "cd /city && gc bd --rig '$rig_name' init -p '$rig_prefix' --skip-hooks"
+    bootstrap_controller_scope "rig '$rig_name'" "cd /city && BD_NO_REMOTE_ADOPT=1 gc bd --rig '$rig_name' init -p '$rig_prefix' --skip-hooks"
     rig_name="" rig_prefix=""
   }
 

@@ -247,6 +247,7 @@ func TestMain(m *testing.M) {
 	maybeRunNativeFakeBd()
 	maybeRunFakeDoltSQLServer()
 	maybeRunControlDispatchSigtermChild()
+	maybeRunControlDispatcherLaunchChild()
 	// Infrastructure spawns never probe the host's systemd user manager from
 	// tests; tests that exercise scoping install a fake (infra_scope_test.go).
 	disableInfraScopeForTests()

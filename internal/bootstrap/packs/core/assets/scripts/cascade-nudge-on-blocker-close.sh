@@ -154,8 +154,8 @@ MEMBERS
 # fails, or that cannot be parsed, proves nothing either: the nudge goes out,
 # as it always has. Uses the dependent's rig args.
 still_held() {
-    _down="$(gc bd dep list "$1" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
-            --direction=down --type=blocks --json 2>/dev/null)" || return 0
+    _down="$(gc bd dep list ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
+            --direction=down --type=blocks --json -- "$1" 2>/dev/null)" || return 0
     printf '%s' "$_down" | jq -r --arg b "$2" '
         def closed_blocked:
             (.metadata // {}) as $m
@@ -190,8 +190,8 @@ while IFS= read -r blocker; do
 
     set_rig_args "$blocker"
     [ -z "$RIG_SUSPENDED" ] || continue
-    DEPS="$(gc bd dep list "$blocker" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
-            --direction=up --type=blocks --json 2>/dev/null)" || continue
+    DEPS="$(gc bd dep list ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
+            --direction=up --type=blocks --json -- "$blocker" 2>/dev/null)" || continue
     if [ -z "$DEPS" ] || [ "$DEPS" = "[]" ]; then continue; fi
 
     # Dependents that are still open/deferred and have somewhere to send the
