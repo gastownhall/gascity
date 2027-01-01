@@ -1758,9 +1758,12 @@ func checkBeadState(q BeadQuerier, beadID string, a config.Agent) beadCheckResul
 }
 
 // doSlingNudge sends a nudge to the target agent after routing.
-// For multi-session configs, nudges the first running instance. If the target is not
-// running, pokes the controller to trigger an immediate reconciler tick
-// so WakeWork can wake the session without waiting for the next patrol.
+// For multi-session configs, nudges the first instance observed running. With
+// none, the first instance that could not be observed takes the nudge
+// (deliverSlingNudge queues it and pokes the controller): it may be running. If
+// the target is not running, pokes the controller to trigger an immediate
+// reconciler tick so WakeWork can wake the session without waiting for the next
+// patrol.
 // When [ops] authoritative lists message, the target's session is looked up
 // in the city's store first (slingNudgeCityStore), where session rows live,
 // and the notice routes by the CLI's lane rules (deliverSlingNudge).
@@ -1782,6 +1785,8 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 
 	if a.SupportsInstanceExpansion() {
 		sp0 := scaleParamsFor(a)
+		// The first instance that could not be observed, across every store.
+		var nudgeUnobserved func()
 		tryNudgeStore := func(rawStore beads.Store) bool {
 			// Session lookups (pool refs, running check, target fence) route to the
 			// session coordination-class store; the queued-nudge enqueue inside
@@ -1792,13 +1797,20 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 			refs := resolvePoolSessionRefs(sessStore, cfg, a.Name, a.Dir, sp0, a, cityName, st, sp, stderr)
 			for _, ref := range refs {
 				running, err := workerSessionTargetRunningWithConfig(cityPath, sessStore, sp, cfg, ref.sessionName)
-				if err != nil || !running {
-					continue
+				nudge := func() {
+					member := resolvePoolNudgeMember(cfg, a, ref.qualifiedInstance)
+					target := buildSlingNudgeTarget(member, cityName, cityPath, cfg, sessStore, ref.sessionName)
+					deliverSlingNudge(target, sp, rawStore, city.store, cityPath, beadID, stdout, stderr)
 				}
-				member := resolvePoolNudgeMember(cfg, a, ref.qualifiedInstance)
-				target := buildSlingNudgeTarget(member, cityName, cityPath, cfg, sessStore, ref.sessionName)
-				deliverSlingNudge(target, sp, rawStore, city.store, cityPath, beadID, stdout, stderr)
-				return true
+				switch {
+				case slingObservationFailed(err):
+					if nudgeUnobserved == nil {
+						nudgeUnobserved = nudge
+					}
+				case err == nil && running:
+					nudge()
+					return true
+				}
 			}
 			return false
 		}
@@ -1816,6 +1828,10 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 				}
 			}
 		}
+		if nudgeUnobserved != nil {
+			nudgeUnobserved()
+			return
+		}
 		// No running config session — poke controller for immediate wake.
 		// Key-less (allocator): the wake is template demand, not a session.
 		if err := pokeController(cityPath); err != nil {
@@ -1830,6 +1846,12 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 
 	// Fixed agent: nudge directly.
 	slingFixedNudge(a, cityName, cityPath, cfg, sp, store, city, beadID, stdout, stderr)
+}
+
+// slingObservationFailed reports whether err, from observing a nudge target,
+// leaves the session's state unknown. A session that is not found is an answer.
+func slingObservationFailed(err error) bool {
+	return err != nil && !errors.Is(err, session.ErrSessionNotFound) && !errors.Is(err, runtime.ErrSessionNotFound)
 }
 
 // slingCityStore is the city's store a sling nudge routes its lane notice
@@ -2017,7 +2039,9 @@ const slingNoticePrincipal = "gc:sling"
 const slingNudgeText = "Work slung. Check your hook."
 
 // deliverSlingNudge nudges a running target, or queues the nudge for an asleep
-// one and pokes the controller to wake it. On a worker site it queues nothing,
+// one and pokes the controller to wake it. A target that could not be observed
+// is queued and poked the same way, with the error on stderr, and is not
+// reported asleep. On a worker site it queues nothing,
 // since the box's nudge queue is a local file the remote controller never
 // reads, and records the session's wake instead (requestWorkerSiteNudgeWake);
 // its notice says whether it recorded one. When [ops] authoritative lists
@@ -2062,8 +2086,15 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 	// a nudge shadow holds the city store. The zero beads.NudgesStore makes the
 	// enqueue open and own the city nudges-class store itself.
 	sessStore := cliSessionStore(store, target.cfg, target.cityPath)
-	obs, err := workerObserveNudgeTarget(target, sessStore, sp)
-	running := err == nil && obs.Running
+	obs, obsErr := workerObserveNudgeTarget(target, sessStore, sp)
+	running := obsErr == nil && obs.Running
+	// What is said of a target that is not running: one that could not be
+	// observed is not known to be asleep.
+	absence := "is asleep"
+	if slingObservationFailed(obsErr) {
+		absence = "was not observed"
+		fmt.Fprintf(stderr, "gc sling: could not observe session %q: %v\n", target.agent.QualifiedName(), obsErr) //nolint:errcheck // best-effort
+	}
 	now := time.Now()
 	if running {
 		handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
@@ -2105,9 +2136,9 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 		// The asleep target session is known by ID, runtime name, or both;
 		// with neither it degrades to the allocator key.
 		if err := enqueueController(cityPath, reconcilekey.SessionRef(target.sessionID, target.sessionName)); err != nil {
-			fmt.Fprintf(stderr, "Session %q is asleep; poke failed: %v\n", target.agent.QualifiedName(), err) //nolint:errcheck // best-effort
+			fmt.Fprintf(stderr, "Session %q %s; poke failed: %v\n", target.agent.QualifiedName(), absence, err) //nolint:errcheck // best-effort
 		} else {
-			fmt.Fprintf(stdout, "Session %q is asleep — poked controller for wake\n", target.agent.QualifiedName()) //nolint:errcheck // best-effort
+			fmt.Fprintf(stdout, "Session %q %s — poked controller for wake\n", target.agent.QualifiedName(), absence) //nolint:errcheck // best-effort
 		}
 	}
 	fmt.Fprintf(stdout, "Queued nudge for %s\n", target.agent.QualifiedName()) //nolint:errcheck // best-effort

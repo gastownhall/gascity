@@ -2523,6 +2523,23 @@ func (m *Manager) ObserveRuntimeForInfo(info Info, processNames []string) (Runti
 	return obs, nil
 }
 
+// RuntimeRunningForInfo reports whether the session of an already loaded Info
+// has a running runtime. It is the liveness read ObserveRuntimeForInfo makes
+// first, and nothing more: a caller that only needs to know whether input can
+// reach the session is not held up by an activity clock or an attach probe. A
+// probe that cannot tell is an error, never an absence. A session with no
+// runtime name, or a manager with no provider, is not running.
+func (m *Manager) RuntimeRunningForInfo(info Info, processNames []string) (bool, error) {
+	if strings.TrimSpace(info.SessionName) == "" || m.sp == nil {
+		return false, nil
+	}
+	liveness, err := runtime.ObserveLivenessWithError(m.sp, info.SessionName, processNames)
+	if err != nil {
+		return false, err
+	}
+	return liveness.Running, nil
+}
+
 // List returns all chat sessions, optionally filtered by state and template,
 // with the live runtime overlay applied. It is composed over the type+label
 // union feed (Store.ListAll) plus the shared filter-then-enrich (ListFromInfos).

@@ -819,7 +819,8 @@ func (h *SessionHandle) startCommand(id string) (string, error) {
 	}
 	if h.session.StartRefusal != nil {
 		// Without a command the manager starts nothing, and reaches a live runtime.
-		if obs, err := h.manager.ObserveRuntimeForInfo(info, h.session.Hints.ProcessNames); err == nil && obs.Running {
+		// Only liveness is asked: an unreadable activity clock withholds no input.
+		if running, err := h.manager.RuntimeRunningForInfo(info, h.session.Hints.ProcessNames); err == nil && running {
 			return "", nil
 		}
 		return "", h.startRefused(id)
