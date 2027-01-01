@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -343,6 +344,10 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 	return true
 }
 
+// Worktree removal mutates the shared Git worktree registry. Serialize the
+// safety probes and removal so parallel session closes cannot race there.
+var workerDirPruneMu sync.Mutex
+
 // pruneAgentHomeWorktreeIfSafeInfo is the session.Info form of
 // pruneAgentHomeWorktreeIfSafe: the worker_dir read routes through
 // session.WorkerDirFromInfo (the canonical→legacy Info fallback equivalent to
@@ -351,6 +356,8 @@ func pruneAgentHomeWorktreeIfSafe(session beads.Bead, cityPath string, cfg *conf
 // every safety gate and the removal itself are unchanged. Byte-identical to the
 // raw form, which survives for its test callers.
 func pruneAgentHomeWorktreeIfSafeInfo(info sessionpkg.Info, cityPath string, cfg *config.City, stderr io.Writer) {
+	workerDirPruneMu.Lock()
+	defer workerDirPruneMu.Unlock()
 	if cfg == nil || !cfg.Daemon.AutoPruneWorkerDirEnabled() {
 		return
 	}

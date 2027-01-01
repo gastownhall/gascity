@@ -2560,6 +2560,7 @@ go_test(
         "session_dolt_port_test.go",
         "session_drain_ack_min_floor_test.go",
         "session_drain_ack_rewake_regression_test.go",
+        "session_drain_parallel_test.go",
         "session_drain_skip_log_test.go",
         "session_drainack_info_equiv_test.go",
         "session_event_pump_acp_test.go",
