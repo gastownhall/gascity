@@ -193,8 +193,9 @@ can pull it.
 If you start the city before migrating, `gc start` fails with `bd`'s schema
 version mismatch, but it leaves Dolt running and the city registered. Run the
 `dolt commit` and `migrate schema` commands above, then `gc stop ~/my-city` and
-`gc start ~/my-city`. Without the `gc stop`, `gc start` repeats the old error:
-the supervisor waits an hour before it checks a schema failure again.
+`gc start ~/my-city`. Without the `gc stop`, `gc start` repeats the old error
+until the supervisor's first retry after the migration: it retries a city
+that waits for a migration about once a minute.
 </Note>
 
 ## Databases Gas City leaves to you
@@ -231,7 +232,10 @@ guide:
 
 - **Server mode, no Dolt remote:** run `bd migrate schema` once, from one
   workspace. Leave the city running: `gc stop` would stop the Dolt server the
-  command needs.
+  command needs. If `gc start` failed before you migrated, the supervisor
+  retries the city about once a minute and starts it at the first retry after
+  the migration; until then, `gc start` repeats the old error. After the
+  migration, to start the city at once, run `gc stop`, then `gc start`.
 - **Server mode with a Dolt remote:** migrate from exactly one machine. Run
   `bd migrate schema` there first; a read such as `bd list` does not show
   the remote-migrate stops in server mode. If it prints an adopt, pull-first
@@ -261,14 +265,16 @@ guide:
 
 A proxy from `bd` 1.4 or later serves only `bd`'s own handshake, so Gas City
 cannot read a database behind it. `gc start`, `gc reload` and `gc doctor`
-name such a database from the warning `bd` printed when Gas City's own
-readiness check last read through the pending migration, even while the city
-is stopped. Gas City never starts a proxy to check. Only when no readiness
-check by the current `bd` has been recorded does `gc doctor` warn that the
-database was not checked, naming the `bd list` command that shows the
-warning. The record belongs to the `bd` binary that wrote it, so pin one `bd`
-for the city (for example with `BD_BIN`) so the supervisor and your shell
-resolve the same one.
+name such a database from what `bd` printed when Gas City's own readiness
+check last opened it, even while the city is stopped: the warning of a read
+through the pending migration, or `bd`'s refusal to open the database. A
+migration does not change that record; the next readiness check does, so it
+clears when `gc start` restarts the city after the migration. Gas City never
+starts a proxy to check. Only when no readiness check by the current `bd` has
+been recorded does `gc doctor` warn that the database was not checked, naming
+the `bd list` command that shows the warning. The record belongs to the `bd`
+binary that wrote it, so pin one `bd` for the city (for example with
+`BD_BIN`) so the supervisor and your shell resolve the same one.
 
 A database `bd` serves in server mode for its own scope
 (`gc init --beads-transport direct`) is read at that server, with the
