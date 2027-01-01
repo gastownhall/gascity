@@ -29,6 +29,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gc start` when the upgrade removed the old keg) rewrites the service with
   the stable link (#10488).
 
+- **`gc hook --claim` no longer retires a workflow as skipped right after the
+  workflow's own drain.** A drain works the members of the convoy its
+  workflow root's `gc.input_convoy_id` names, so after a successful drain
+  every member of that convoy is closed. The claim-time check added in 1.6.0
+  (#6475) read that as input work finished elsewhere: the next claim closed
+  the root and its open steps with `gc.outcome=skipped` and the close reason
+  "hook --claim: input convoy work already terminal; nothing to do" before the
+  stages after the drain ran, and the source bead stayed open. Every
+  `build-basic` run stopped this way after its implementation drain, as did
+  the other builds that extend `build-base`, whose decompose stage points
+  `gc.input_convoy_id` at the implementation convoy it creates, and
+  `implement`, which drains the convoy it was launched on. A convoy that one
+  of the workflow's own drains took no longer counts as finished input, nor as
+  purged input (#8954) when the city later deletes it or its members. A drain
+  takes its convoy when it starts expanding it, and still counts if it then
+  fails or finds every member already closed. Input that none of the
+  workflow's drains took still retires the workflow: input another workflow
+  drained, and input already terminal at a claim made before the workflow's
+  own drain started.
+
 ### Security
 
 - **Text gc sends to a session on Claude Code 2.1.340 or later no longer
