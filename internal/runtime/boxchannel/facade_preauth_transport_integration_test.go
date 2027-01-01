@@ -64,6 +64,205 @@ func newPreAuthTransportRig(t *testing.T, deadline time.Duration) (*facadeRig, *
 	return rig, observer
 }
 
+// These are the product deadline and its asserted closure bound, rather than
+// setup watchdogs. A missing guard must fail before cleanup closes either peer.
+const (
+	preAuthPhaseDeadline   = time.Second
+	preAuthPhaseCloseBound = 3 * time.Second
+)
+
+func assertPreAuthPhaseSlot(t *testing.T, rig *facadeRig, want int) {
+	t.Helper()
+	rig.hub.peers.mu.Lock()
+	got := len(rig.hub.peers.active)
+	rig.hub.peers.mu.Unlock()
+	if got != want {
+		t.Fatalf("MaxPreAuth=1: occupied slots = %d, want %d", got, want)
+	}
+}
+
+func assertPreAuthPhaseClosedAndReusable(t *testing.T, rig *facadeRig, observer *preAuthTransportObserver, started time.Time) {
+	t.Helper()
+	remaining := preAuthPhaseCloseBound - time.Since(started)
+	if remaining <= 0 {
+		t.Fatal("pre-auth phase exceeded its declared server-close bound")
+	}
+	select {
+	case <-observer.closed:
+	case <-time.After(remaining):
+		t.Fatalf("server did not close the pre-auth phase within %s (deadline %s); client is still open", preAuthPhaseCloseBound, preAuthPhaseDeadline)
+	}
+	awaitPreAuthTransportSocketsClosed(t, rig)
+	assertPreAuthPhaseSlot(t, rig, 0)
+	elapsed := time.Since(started)
+	if _, err := dialPreAuthTransportTLS(t, rig); err != nil {
+		t.Fatalf("server-closed phase did not return the sole slot for a fresh TLS peer: %v", err)
+	}
+	assertPreAuthPhaseSlot(t, rig, 1)
+	t.Logf("server_close=%s declared_bound=%s product_deadline=%s slots_after_close=0 fresh_TLS_slots=1", elapsed, preAuthPhaseCloseBound, preAuthPhaseDeadline)
+}
+
+func TestHubPreAuthCompleteHeadersWithStalledBody(t *testing.T) {
+	rig, observer := newPreAuthTransportRig(t, preAuthPhaseDeadline)
+	peer := preAuthTransportPeer(t, rig, "tls")
+	assertPreAuthPhaseSlot(t, rig, 1)
+	if err := peer.SetDeadline(time.Now().Add(testutil.GoroutineRaceTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	// The full headers reach the real HTTP server. The small declared body is
+	// deliberately absent, so completing/refusing this request must not wait
+	// indefinitely while net/http drains it. The peer actively reads responses.
+	if _, err := io.WriteString(peer, "POST / HTTP/1.1\r\nHost: probe\r\nConnection: keep-alive\r\nContent-Length: 8\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	drained := make(chan error, 1)
+	go func() { _, err := io.Copy(io.Discard, peer); drained <- err }()
+	assertPreAuthPhaseClosedAndReusable(t, rig, observer, started)
+	select {
+	case err := <-drained:
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatalf("stalled-body peer saw its own read timeout instead of server closure: %v", err)
+		}
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("stalled-body reader did not observe the server-closed connection")
+	}
+}
+
+// preAuthPhaseListener puts its first peer on a real, unbuffered net.Conn.
+// Following accepts use the real TCP listener, including the slot-reuse proof.
+// Unlike a TCP send buffer, this transport cannot absorb the entire small HTTP
+// refusal when the client deliberately stops reading the server's TLS writes.
+type preAuthPhaseListener struct {
+	net.Listener
+	first net.Conn
+	once  sync.Once
+}
+
+func (l *preAuthPhaseListener) Accept() (net.Conn, error) {
+	var first net.Conn
+	l.once.Do(func() { first = l.first })
+	if first != nil {
+		return first, nil
+	}
+	return l.Listener.Accept()
+}
+
+type preAuthPhaseWriteConn struct {
+	net.Conn
+	armed  <-chan struct{}
+	writes chan<- int
+}
+
+func (c *preAuthPhaseWriteConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.armed:
+		select {
+		case c.writes <- len(p):
+		default:
+		}
+	default:
+	}
+	return c.Conn.Write(p)
+}
+
+func preAuthPhaseBlockedWriter(t *testing.T) (*facadeRig, *preAuthTransportObserver, net.Conn, <-chan int) {
+	t.Helper()
+	serverPipe, clientPipe := net.Pipe()
+	t.Cleanup(func() { _ = serverPipe.Close(); _ = clientPipe.Close() })
+	armed := make(chan struct{})
+	writes := make(chan int, 4)
+	observer := &preAuthTransportObserver{reads: make(chan net.Conn, 4), closed: make(chan net.Conn, 4)}
+	rig := newFacadeRigWithClock(t, func(cfg *HubConfig) {
+		cfg.HandshakeDeadline, cfg.MaxPreAuth = preAuthPhaseDeadline, 1
+	}, nil, func(listener net.Listener) net.Listener {
+		observer.Listener = &preAuthPhaseListener{Listener: listener, first: &preAuthPhaseWriteConn{Conn: serverPipe, armed: armed, writes: writes}}
+		return observer
+	})
+	peer := tls.Client(clientPipe, facadeClientTLS(t, rig))
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	if err := peer.HandshakeContext(ctx); err != nil {
+		t.Fatalf("real TLS setup before response backpressure: %v", err)
+	}
+	if err := peer.SetDeadline(time.Now().Add(testutil.GoroutineRaceTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	assertPreAuthPhaseSlot(t, rig, 1)
+	close(armed)
+	if _, err := io.WriteString(peer, "GET / HTTP/1.1\r\nHost: probe\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+		t.Fatalf("complete HTTP request after TLS setup: %v", err)
+	}
+	return rig, observer, clientPipe, writes
+}
+
+func TestHubPreAuthResponseWriteToNonReadingPeer(t *testing.T) {
+	rig, observer, _, writes := preAuthPhaseBlockedWriter(t)
+	started := time.Now()
+	select {
+	case size := <-writes:
+		t.Logf("server_response_write_bytes=%d client_read_bytes=0", size)
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("server never attempted the HTTP response write")
+	}
+	assertPreAuthPhaseClosedAndReusable(t, rig, observer, started)
+}
+
+func TestHubPreAuthSlowTLSResponseWrite(t *testing.T) {
+	rig, observer, rawPeer, writes := preAuthPhaseBlockedWriter(t)
+	started := time.Now()
+	select {
+	case size := <-writes:
+		if size <= 1 {
+			t.Fatalf("TLS response write has no remaining bytes to stall: %d", size)
+		}
+		t.Logf("server_TLS_write_bytes=%d client_read_bytes=1", size)
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("server never attempted the TLS response write")
+	}
+	// TLS setup is complete. Read one opaque wire byte, then stop: the real
+	// TLS application-record Write remains incomplete, rather than only the
+	// HTTP handler or a handshake-read deadline being stalled.
+	var first [1]byte
+	if n, err := rawPeer.Read(first[:]); err != nil || n != 1 {
+		t.Fatalf("client did not partially consume the TLS response write: n=%d err=%v", n, err)
+	}
+	assertPreAuthPhaseClosedAndReusable(t, rig, observer, started)
+}
+
+func TestHubPreAuthDoesNotServeSecondHTTPRequest(t *testing.T) {
+	rig, observer := newPreAuthTransportRig(t, preAuthPhaseDeadline)
+	peer := preAuthTransportPeer(t, rig, "tls")
+	assertPreAuthPhaseSlot(t, rig, 1)
+	if err := peer.SetDeadline(time.Now().Add(testutil.GoroutineRaceTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	request := "GET / HTTP/1.1\r\nHost: probe\r\nConnection: keep-alive\r\n\r\n"
+	if _, err := io.WriteString(peer, request+request); err != nil {
+		t.Fatalf("pipelined first and second HTTP requests: %v", err)
+	}
+	reader := bufio.NewReader(peer)
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("first ordinary HTTP refusal: %v", err)
+	}
+	if response.StatusCode != http.StatusBadRequest && response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("first non-upgrade request was not refused: %d", response.StatusCode)
+	}
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		t.Fatal(err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if prefix, err := reader.Peek(1); err != io.EOF {
+		t.Fatalf("second request was served or connection stayed open: next_response_prefix=%q err=%v, want server EOF", prefix, err)
+	}
+	assertPreAuthPhaseClosedAndReusable(t, rig, observer, started)
+}
+
 func awaitPreAuthTransportEvent(t *testing.T, event <-chan net.Conn, why string) {
 	t.Helper()
 	select {
