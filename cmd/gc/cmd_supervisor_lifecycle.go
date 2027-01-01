@@ -1796,7 +1796,13 @@ const (
 // supervisor service unit's ExecStart when one points at the same binary as
 // currentExe; otherwise it returns currentExe. This prevents `gc supervisor
 // install` from pinning the unit to a transient path (e.g. /tmp/gc) that
-// later install paths (`make install`, gcsync) never refresh.
+// later install paths (`make install`, gcsync) never refresh, or to a
+// versioned path that the next upgrade replaces. On Linux os.Executable
+// resolves symlinks, so a Homebrew gc reports its keg,
+// <prefix>/Cellar/<formula>/<version>/bin/gc, rather than the link it was run
+// through, and a unit recording the keg kept the supervisor on the old
+// version after every `brew upgrade`. stableSupervisorBinaryCandidates lists
+// the candidates in order; the search path is this process's PATH.
 func resolveStableSupervisorBinaryPath(homeDir, gopath, currentExe string) string {
 	if currentExe == "" {
 		return currentExe
@@ -1805,7 +1811,7 @@ func resolveStableSupervisorBinaryPath(homeDir, gopath, currentExe string) strin
 	if err != nil {
 		return currentExe
 	}
-	for _, candidate := range stableSupervisorBinaryCandidates(homeDir, gopath) {
+	for _, candidate := range stableSupervisorBinaryCandidates(homeDir, gopath, currentExe, os.Getenv("PATH")) {
 		if supervisorBinaryCandidateMatches(candidate, runningInfo) {
 			return candidate
 		}
@@ -1813,7 +1819,18 @@ func resolveStableSupervisorBinaryPath(homeDir, gopath, currentExe string) strin
 	return currentExe
 }
 
-func stableSupervisorBinaryCandidates(homeDir, gopath string) []string {
+// stableSupervisorBinaryCandidates lists, in order of preference, the paths a
+// service unit may record in place of currentExe: ~/.local/bin/gc and
+// $GOPATH/bin/gc; then, when currentExe runs from a Homebrew keg, the
+// formula's opt link and the prefix's bin link
+// (homebrewStableBinaryCandidates); then gc in each absolute directory of
+// searchPath, in order. The search path adds none when currentExe is itself
+// gc in one of its directories: a binary that runs from a PATH directory is
+// what a shell runs by name, so it is recorded as is rather than as a link
+// to it, which may live in a directory that does not outlive the session (a
+// temporary shim directory). resolveStableSupervisorBinaryPath takes the
+// first candidate that resolves to the running binary.
+func stableSupervisorBinaryCandidates(homeDir, gopath, currentExe, searchPath string) []string {
 	var out []string
 	if homeDir != "" {
 		out = append(out, filepath.Join(homeDir, supervisorUserLocalBinPath, supervisorBinaryName))
@@ -1821,7 +1838,48 @@ func stableSupervisorBinaryCandidates(homeDir, gopath string) []string {
 	if gopath != "" {
 		out = append(out, filepath.Join(gopath, supervisorGopathBinPath, supervisorBinaryName))
 	}
-	return out
+	out = append(out, homebrewStableBinaryCandidates(currentExe)...)
+	self := filepath.Clean(currentExe)
+	var onPath []string
+	for _, dir := range filepath.SplitList(searchPath) {
+		// A relative entry (including the empty one, the current
+		// directory) names no fixed file a unit could record.
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		candidate := filepath.Join(dir, supervisorBinaryName)
+		if candidate == self {
+			return out
+		}
+		onPath = append(onPath, candidate)
+	}
+	return append(out, onPath...)
+}
+
+// homebrewStableBinaryCandidates returns the stable links to a binary that
+// runs from a Homebrew keg, <prefix>/Cellar/<formula>/<version>/bin/<name>:
+// <prefix>/opt/<formula>/bin/<name>, which Homebrew points at the formula's
+// new keg on every upgrade and keeps while the formula is unlinked, then
+// <prefix>/bin/<name>, the link a shell with Homebrew's bin on its PATH runs.
+// The prefix is taken from the keg path itself, so every Homebrew prefix
+// works without asking brew. It returns nil for any other path.
+func homebrewStableBinaryCandidates(exe string) []string {
+	if !filepath.IsAbs(exe) {
+		return nil
+	}
+	exe = filepath.Clean(exe)
+	binDir := filepath.Dir(exe)
+	formulaDir := filepath.Dir(filepath.Dir(binDir))
+	cellarDir := filepath.Dir(formulaDir)
+	if filepath.Base(binDir) != "bin" || filepath.Base(cellarDir) != "Cellar" {
+		return nil
+	}
+	prefix := filepath.Dir(cellarDir)
+	name := filepath.Base(exe)
+	return []string{
+		filepath.Join(prefix, "opt", filepath.Base(formulaDir), "bin", name),
+		filepath.Join(prefix, "bin", name),
+	}
 }
 
 func supervisorBinaryCandidateMatches(candidate string, runningInfo os.FileInfo) bool {

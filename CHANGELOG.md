@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **On Linux the supervisor service runs a Homebrew gc through Homebrew's
+  stable link, so `gc start` no longer refuses after `brew upgrade gascity`.**
+  On Linux gc sees the resolved path of the binary it runs, so the service
+  recorded a Homebrew gc's versioned keg,
+  `<prefix>/Cellar/gascity/<version>/bin/gc`, and after every upgrade
+  `gc start` refused with "refusing to hand the city to a supervisor running
+  a different gc installation" until you ran `gc supervisor install --force`.
+  After `~/.local/bin/gc` and `$GOPATH/bin/gc`, as before, the service now
+  records the formula's `<prefix>/opt/gascity/bin/gc` link, or else the
+  prefix's `bin/gc` link, when it leads to the running gc. A gc that runs
+  from outside every `PATH` directory, reached through some other link, is
+  recorded as the first `gc` on `PATH` that leads to it; the resolved path
+  is kept only when nothing does. After an upgrade the recorded link leads to
+  the new gc, so `gc start` restarts the supervisor on it, as for any
+  in-place upgrade. A service written by an earlier gc still names the old
+  keg, so the first `gc start` after upgrading refuses once more: the fix it
+  names (`gc supervisor install --force`, or `gc supervisor stop --wait` then
+  `gc start` when the upgrade removed the old keg) rewrites the service with
+  the stable link (#10488).
+
 - **gc commands keep using the controller's storage containment check while a
   Beads Cloud work store is refusing or timing out reads.** When the
   controller's recheck fails only because the work store answered 503 or 429,
