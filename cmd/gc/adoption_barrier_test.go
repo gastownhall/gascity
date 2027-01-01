@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -979,6 +980,71 @@ func TestAdoptionBarrier_DryRun(t *testing.T) {
 	beadList, _ := store.ListByLabel(sessionBeadLabel, 0)
 	if len(beadList) != 0 {
 		t.Errorf("dry run created %d beads, want 0", len(beadList))
+	}
+}
+
+// unreadableActivityFake is a runtime.Fake whose activity read cannot be
+// answered.
+type unreadableActivityFake struct{ *runtime.Fake }
+
+func (unreadableActivityFake) GetLastActivity(string) (time.Time, error) {
+	return time.Time{}, fmt.Errorf("list-windows: %w", runtime.ErrRuntimeUnavailable)
+}
+
+// unansweredLivenessFake is a runtime.Fake whose liveness probe cannot be
+// answered. Its error comes with a live reading, so only the error skips it.
+type unansweredLivenessFake struct{ *runtime.Fake }
+
+func (unansweredLivenessFake) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	return runtime.Liveness{Running: true, Alive: true}, fmt.Errorf("has-session: %w", runtime.ErrRuntimeUnavailable)
+}
+
+func startedAdoptionFake(t *testing.T) *runtime.Fake {
+	t.Helper()
+	fake := runtime.NewFake()
+	if err := fake.Start(context.Background(), adoptedName, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	return fake
+}
+
+// Kills: a live runtime left without a row because its activity read failed.
+// The barrier decides on liveness alone.
+func TestAdoptionBarrier_AdoptsLiveSessionWithUnreadableActivity(t *testing.T) {
+	const liveToken = "440f67722bf9e7382ad684e057191659"
+	fake := startedAdoptionFake(t)
+	if err := fake.SetMeta(adoptedName, "GC_INSTANCE_TOKEN", liveToken); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, stderr := adoptOne(t, beads.NewMemStore(), unreadableActivityFake{fake}, false)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1; stderr: %s", len(rows), stderr)
+	}
+	if got := rows[0].Metadata["instance_token"]; got != liveToken {
+		t.Errorf("instance_token = %q, want the runtime's own %q", got, liveToken)
+	}
+	sid, err := fake.GetMeta(adoptedName, "GC_SESSION_ID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sid != rows[0].ID {
+		t.Errorf("runtime GC_SESSION_ID = %q, want the adopted row %q", sid, rows[0].ID)
+	}
+}
+
+func TestAdoptionBarrier_SkipsUnansweredLivenessProbe(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := unansweredLivenessFake{startedAdoptionFake(t)}
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	var stderr bytes.Buffer
+
+	result, passed := runAdoptionBarrier("", sessionFrontDoor(store), sp, cfg, "test-city", clock.Real{}, &stderr, false)
+	if !passed || result.Adopted != 0 || result.Total != 0 {
+		t.Fatalf("barrier passed=%v result=%+v, want the session skipped; stderr: %s", passed, result, stderr.String())
+	}
+	if rows, _ := store.ListByLabel(sessionBeadLabel, 0); len(rows) != 0 {
+		t.Fatalf("rows = %d, want none", len(rows))
 	}
 }
 
