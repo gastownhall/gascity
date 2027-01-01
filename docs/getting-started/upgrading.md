@@ -373,7 +373,7 @@ service written by a `gc` before 1.6.2 runs the binary's resolved path, so the
 first Homebrew upgrade from such a `gc`, whose path names the version, needs
 this step. From 1.6.2 the service runs Homebrew's `opt/gascity/bin/gc` link,
 which each upgrade points at the new `gc`. The supervisor serves every city
-registered on the machine, so this moves all of them to the new `gc`. If you
+registered on the machine, so the restart moves all of them to the new `gc`. If you
 upgraded without stopping the city, sessions that kept running keep the
 `GC_BIN` and `BD_BIN` they started with until they respawn. `gc doctor`
 reports anything left to repair; `gc doctor --fix` applies the fixes it can
