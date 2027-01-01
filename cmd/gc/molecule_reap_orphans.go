@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -14,6 +15,7 @@ import (
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/molecule"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // reapOrphanCloseReason is the close_reason metadata value stamped on
@@ -41,9 +43,12 @@ type reapOrphanResult struct {
 // reapOrphanMolecules finds molecule roots left open with no runnable work and
 // closes their subtrees (crn-vbsr0). A molecule's root and steps live together
 // in the graph store or, for v1 poured molecules on a split city, in the work
-// store, so both are scanned, at both tiers; a work-store root the graph store
-// also holds is a leftover copy and is skipped. The attached target beads are
-// work beads, always read through work. A root qualifies when: (1) it is a
+// store. The legs scanned come from the MoleculeRoots plan: the graph store,
+// then the work store when it is a different store. Each is read at both
+// tiers, and a failed read of either is an error, never an empty answer. A
+// work-store root the graph store also holds is a leftover copy and is
+// skipped, as is a bd proto template. The attached target beads are work
+// beads, always read through the work store. A root qualifies when: (1) it is a
 // non-terminal "molecule" bead; (2) it has at least one attached target bead
 // (metadata.molecule_id == root.ID) and every such target is terminal —
 // exactly the shape attachedMoleculeIsParked already protects, since #3474 is
@@ -56,34 +61,66 @@ type reapOrphanResult struct {
 // molecule is orphaned. Each closed root is announced on rec with the same
 // bead.closed / molecule.resolved pair the autoclose path records; a dry run
 // closes nothing and records nothing.
-func reapOrphanMolecules(graph beads.GraphStore, work beads.WorkStore, rec events.Recorder, opts reapOrphansOptions, stdout io.Writer) ([]reapOrphanResult, error) {
-	legs := []beads.MoleculeTarget{beads.GraphMolecule(graph)}
-	if !beads.SameStore(graph, work) {
-		legs = append(legs, beads.WorkMolecule(work))
+func reapOrphanMolecules(stores storeref.Stores, rec events.Recorder, opts reapOrphansOptions, stdout io.Writer) ([]reapOrphanResult, error) {
+	var workRefs []storeref.StoreRef
+	if !beads.SameStore(stores.Graph(), stores.Work()) {
+		workRefs = []storeref.StoreRef{storeref.WorkRef}
+	}
+	plan, err := stores.Plan(storeref.Molecule{
+		Kind: storeref.MoleculeRoots, Scope: storeref.WorkRef, Work: workRefs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("planning molecule roots: %w", err)
 	}
 
 	var results []reapOrphanResult
-	for _, leg := range legs {
-		reaped, err := reapOrphanMoleculesInLeg(leg, graph, work, rec, opts, stdout)
-		if err != nil {
-			return nil, err
+	var graph beads.FederatedReader // the plan's first leg, set before any work leg is visited
+	walked, err := storeref.Sweep(plan, func(leg storeref.TypedLeg, owner beads.ResidentStore) error {
+		if leg.Role == storeref.RoleAuthority {
+			graph = leg.Reader
 		}
+		reaped, err := reapOrphanMoleculesInLeg(leg, owner, graph, stores.Work(), rec, opts, stdout)
 		results = append(results, reaped...)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reaping orphan molecules: %w", err)
+	}
+	if err := reapOrphansPartialError(walked); err != nil {
+		return nil, err
 	}
 	return results, nil
 }
 
-// reapOrphanMoleculesInLeg reaps the orphan molecules resident in leg, one of
-// the stores reapOrphanMolecules scans.
-func reapOrphanMoleculesInLeg(leg beads.MoleculeTarget, graph beads.GraphStore, work beads.WorkStore, rec events.Recorder, opts reapOrphansOptions, stdout io.Writer) ([]reapOrphanResult, error) {
-	candidates, err := leg.List(beads.ListQuery{Type: "molecule", TierMode: beads.FederatedReadTier})
+// reapOrphansPartialError is the error for a sweep that could not read every
+// leg, or nil for a complete one. The plan degrades on a failed work leg; a
+// manual command must not report that as "nothing to reap".
+func reapOrphansPartialError(walked storeref.WalkResult) error {
+	var errs []error
+	for _, legErr := range walked.LegErrors {
+		errs = append(errs, fmt.Errorf("reaping orphan molecules in store %q: %w", legErr.Ref, legErr.Err))
+	}
+	if walked.Partial && len(errs) == 0 {
+		errs = append(errs, errors.New("reaping orphan molecules: not every store was read"))
+	}
+	return errors.Join(errs...)
+}
+
+// reapOrphanMoleculesInLeg reaps the orphan molecules resident in leg, one leg
+// of the plan reapOrphanMolecules sweeps. owner is the writable handle on leg's
+// store; graph reads the graph store, for the leftover-copy check.
+func reapOrphanMoleculesInLeg(leg storeref.TypedLeg, owner beads.ResidentStore, graph beads.FederatedReader, work beads.WorkStore, rec events.Recorder, opts reapOrphansOptions, stdout io.Writer) ([]reapOrphanResult, error) {
+	candidates, err := leg.Reader.List(beads.ListQuery{Type: "molecule", TierMode: beads.FederatedReadTier})
 	if err != nil {
 		return nil, fmt.Errorf("listing open molecules: %w", err)
 	}
 
 	var results []reapOrphanResult
 	for _, root := range candidates {
-		if !leg.IsGraph() {
+		if slices.Contains(root.Labels, bdTemplateLabel) {
+			continue
+		}
+		if leg.Role != storeref.RoleAuthority {
 			leftover, err := graphStoreHolds(graph, root.ID)
 			if err != nil {
 				return nil, err
@@ -93,7 +130,8 @@ func reapOrphanMoleculesInLeg(leg beads.MoleculeTarget, graph beads.GraphStore, 
 			}
 		}
 
-		orphan, err := isOrphanMolecule(leg, work, root)
+		target := storeref.MoleculeAt(owner, root)
+		orphan, err := isOrphanMolecule(target, work, root)
 		if err != nil {
 			return nil, fmt.Errorf("checking molecule %s: %w", root.ID, err)
 		}
@@ -107,7 +145,7 @@ func reapOrphanMoleculesInLeg(leg beads.MoleculeTarget, graph beads.GraphStore, 
 			continue
 		}
 
-		closed, err := molecule.CloseSubtreeWithMetadata(leg, root.ID, map[string]string{
+		closed, err := molecule.CloseSubtreeWithMetadata(target, root.ID, map[string]string{
 			"close_reason": reapOrphanCloseReason,
 		})
 		if err != nil {
@@ -123,7 +161,7 @@ func reapOrphanMoleculesInLeg(leg beads.MoleculeTarget, graph beads.GraphStore, 
 // graphStoreHolds reports whether the graph store owns a bead with this id, in
 // which case a work-store bead with the same id is a leftover copy whose state
 // says nothing about the live molecule.
-func graphStoreHolds(graph beads.GraphStore, id string) (bool, error) {
+func graphStoreHolds(graph beads.FederatedReader, id string) (bool, error) {
 	_, err := graph.Get(id)
 	if errors.Is(err, beads.ErrNotFound) {
 		return false, nil
@@ -220,8 +258,7 @@ orphaned subtree. Use --dry-run to preview without closing anything.
 			if err != nil {
 				return fmt.Errorf("opening store: %w", err)
 			}
-			stores := cliStores(cityPath, store)
-			results, err := reapOrphanMolecules(stores.Graph(), stores.Work(), openCityRecorderAt(cityPath, stderr), reapOrphansOptions{DryRun: dryRun}, stdout)
+			results, err := reapOrphanMolecules(cliStores(cityPath, store), openCityRecorderAt(cityPath, stderr), reapOrphansOptions{DryRun: dryRun}, stdout)
 			if err != nil {
 				return err
 			}

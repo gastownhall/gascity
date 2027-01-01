@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -56,7 +57,7 @@ func TestReapOrphans_ZeroProgressOrphanIsClosed(t *testing.T) {
 	rootID, stepIDs := orphanShape(t, store, 3)
 
 	var out bytes.Buffer
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, &out)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, &out)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -82,7 +83,7 @@ func TestReapOrphans_ZeroProgressOrphanIsClosed(t *testing.T) {
 	}
 
 	out.Reset()
-	results2, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, &out)
+	results2, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, &out)
 	if err != nil {
 		t.Fatalf("second reapOrphanMolecules: %v", err)
 	}
@@ -98,7 +99,7 @@ func TestReapOrphans_DryRunClosesNothing(t *testing.T) {
 	rootID, stepIDs := orphanShape(t, store, 2)
 
 	var out bytes.Buffer
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{DryRun: true}, &out)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{DryRun: true}, &out)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -139,7 +140,7 @@ func TestReapOrphans_TouchedOpenStepIsNotReaped(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, &out)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, &out)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -180,7 +181,7 @@ func TestReapOrphans_NoTargetBeadIsNotReaped(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, &out)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, &out)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -218,7 +219,7 @@ func TestReapOrphans_OpenTargetIsNotReaped(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, &out)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, &out)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -245,7 +246,7 @@ func TestReapOrphans_PublishesClosedAndResolvedEvents(t *testing.T) {
 
 	rec := events.NewFake()
 	var out bytes.Buffer
-	if _, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, rec, reapOrphansOptions{}, &out); err != nil {
+	if _, err := reapOrphanMolecules(testStores(store, store), rec, reapOrphansOptions{}, &out); err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
 
@@ -279,7 +280,7 @@ func TestReapOrphans_PublishesClosedAndResolvedEvents(t *testing.T) {
 	}
 
 	// A second run finds nothing, so it must publish nothing more.
-	if _, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, rec, reapOrphansOptions{}, &out); err != nil {
+	if _, err := reapOrphanMolecules(testStores(store, store), rec, reapOrphansOptions{}, &out); err != nil {
 		t.Fatalf("second reapOrphanMolecules: %v", err)
 	}
 	if n := len(rec.Events); n != 2 {
@@ -295,7 +296,7 @@ func TestReapOrphans_DryRunPublishesNoEvents(t *testing.T) {
 
 	rec := events.NewFake()
 	var out bytes.Buffer
-	if _, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, rec, reapOrphansOptions{DryRun: true}, &out); err != nil {
+	if _, err := reapOrphanMolecules(testStores(store, store), rec, reapOrphansOptions{DryRun: true}, &out); err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
 	if len(rec.Events) != 0 {
@@ -323,7 +324,7 @@ func TestReapOrphans_NonOrphanPublishesNoEvents(t *testing.T) {
 
 	rec := events.NewFake()
 	var out bytes.Buffer
-	if _, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, rec, reapOrphansOptions{}, &out); err != nil {
+	if _, err := reapOrphanMolecules(testStores(store, store), rec, reapOrphansOptions{}, &out); err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
 	if len(rec.Events) != 0 {
@@ -361,7 +362,7 @@ func TestReapOrphans_SplitStoresReadTargetsFromWorkStore(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: graphMem}, beads.WorkStore{Store: workMem}, events.Discard, reapOrphansOptions{}, &out)
+	results, err := reapOrphanMolecules(testStores(workMem, graphMem), events.Discard, reapOrphansOptions{}, &out)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -388,7 +389,7 @@ func TestReapOrphans_WorkResidentMoleculeIsReaped(t *testing.T) {
 		rootID, stepIDs := orphanShape(t, e.work, 2)
 
 		rec := events.NewFake()
-		results, err := reapOrphanMolecules(beads.GraphStore{Store: e.graphStore()}, beads.WorkStore{Store: e.work}, rec, reapOrphansOptions{}, io.Discard)
+		results, err := reapOrphanMolecules(testStores(e.work, e.graphStore()), rec, reapOrphansOptions{}, io.Discard)
 		if err != nil {
 			t.Fatalf("reapOrphanMolecules: %v", err)
 		}
@@ -438,7 +439,7 @@ func TestReapOrphans_LeftoverWorkCopyIsNotReaped(t *testing.T) {
 	}
 
 	rec := events.NewFake()
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: graphMem}, beads.WorkStore{Store: workMem}, rec, reapOrphansOptions{}, io.Discard)
+	results, err := reapOrphanMolecules(testStores(workMem, graphMem), rec, reapOrphansOptions{}, io.Discard)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -472,7 +473,7 @@ func TestReapOrphans_EphemeralRootIsReaped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, io.Discard)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, io.Discard)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
@@ -487,12 +488,61 @@ func TestReapOrphans_RootWithoutDescendantsIsNotReaped(t *testing.T) {
 	store := beads.NewMemStore()
 	rootID, _ := orphanShape(t, store, 0)
 
-	results, err := reapOrphanMolecules(beads.GraphStore{Store: store}, beads.WorkStore{Store: store}, events.Discard, reapOrphansOptions{}, io.Discard)
+	results, err := reapOrphanMolecules(testStores(store, store), events.Discard, reapOrphansOptions{}, io.Discard)
 	if err != nil {
 		t.Fatalf("reapOrphanMolecules: %v", err)
 	}
 	if len(results) != 0 {
 		t.Fatalf("results = %+v, want none (root %s has no descendants)", results, rootID)
+	}
+}
+
+// TestReapOrphans_WorkStoreReadFailureIsAnError pins that a split city whose
+// work store cannot be read fails the command. The plan only degrades on that
+// leg, and a degraded sweep must not read as "no orphan molecules found".
+func TestReapOrphans_WorkStoreReadFailureIsAnError(t *testing.T) {
+	injected := errors.New("injected work store list failure")
+	work := censusListFailStore{Store: beads.NewMemStore(), err: injected}
+
+	results, err := reapOrphanMolecules(testStores(work, beads.NewMemStore()), events.Discard, reapOrphansOptions{}, io.Discard)
+	if !errors.Is(err, injected) {
+		t.Fatalf("reapOrphanMolecules = %+v, %v; want an error wrapping %v", results, err, injected)
+	}
+}
+
+// TestReapOrphans_TemplateRootIsNotReaped pins that a bd proto template, which
+// is a molecule row too, is never a candidate. Without the label the same
+// shape is reaped (TestReapOrphans_ZeroProgressOrphanIsClosed).
+func TestReapOrphans_TemplateRootIsNotReaped(t *testing.T) {
+	store := beads.NewMemStore()
+	root, err := store.Create(beads.Bead{Title: "mol-proto", Type: "molecule", Labels: []string{bdTemplateLabel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "step", Type: "step", ParentID: root.ID}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := store.Create(beads.Bead{
+		Title:    "target work item",
+		Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: root.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(target.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := events.NewFake()
+	results, err := reapOrphanMolecules(testStores(store, store), rec, reapOrphansOptions{}, io.Discard)
+	if err != nil {
+		t.Fatalf("reapOrphanMolecules: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none (template root %s)", results, root.ID)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("template root published %d events, want 0: %+v", len(rec.Events), rec.Events)
 	}
 }
 
