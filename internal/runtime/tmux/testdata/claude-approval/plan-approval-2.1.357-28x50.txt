@@ -1,0 +1,50 @@
+
+  ⎿  /plan to preview
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Ready to code?
+   Here is Claude's plan:
+
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   Plan
+
+   1. Change parser
+      module number 1 and
+      add a test for the
+      new branch.
+   2. Change parser
+      module number 2 and
+      add a test for the
+      new branch.
+   3. Change parser
+      module number 3 and
+      add a test for the
+      new branch.
+   4. Change parser
+      module number 4 and
+      add a test for the
+      new branch.
+   5. Change parser
+      module number 5 and
+      add a test for the
+      new branch.
+   6. Change parser
+      module number 6 and
+      add a test for the
+      new branch.          ↓
+  ────────────────────────
+   Would you like to
+   proceed?
+
+   ❯ 1. Yes, and use auto
+        mode
+     2. Yes, manually
+        approve edits
+     3. Tell Claude what
+        to change
+        shift+tab to
+        approve with this
+        feedback
+
+   ctrl+g to edit in VS
+   Code · …-sparrow.md ·
+   esc to cancel

@@ -1,0 +1,14 @@
+  Ask · Scope
+
+  │ Which scope should the
+  │ change cover?
+    1. [ ] Small
+           Only the bug fix
+    2. [ ] Large
+           Only the bug fix
+  ❯ 3. [ ] Type something else
+       Submit
+ ↑ 1 more line
+  enter to confirm · ctrl+g to
+  edit in VS Code · esc to
+  cancel

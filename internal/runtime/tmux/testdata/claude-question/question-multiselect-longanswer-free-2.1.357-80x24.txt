@@ -1,0 +1,24 @@
+           12:04 build step 4: parser_test.go:104 expected 3 got 4
+           12:05 build step 5: parser_test.go:105 expected 3 got 4
+           12:06 build step 6: parser_test.go:106 expected 3 got 4
+           12:07 build step 7: parser_test.go:107 expected 3 got 4
+           12:08 build step 8: parser_test.go:108 expected 3 got 4
+           12:09 build step 9: parser_test.go:109 expected 3 got 4
+           12:00 build step 10: parser_test.go:110 expected 3 got 4
+           12:01 build step 11: parser_test.go:111 expected 3 got 4
+           12:02 build step 12: parser_test.go:112 expected 3 got 4
+           12:03 build step 13: parser_test.go:113 expected 3 got 4
+           12:04 build step 14: parser_test.go:114 expected 3 got 4
+           12:05 build step 15: parser_test.go:115 expected 3 got 4
+           12:06 build step 16: parser_test.go:116 expected 3 got 4
+           12:07 build step 17: parser_test.go:117 expected 3 got 4
+           12:08 build step 18: parser_test.go:118 expected 3 got 4
+           12:09 build step 19: parser_test.go:119 expected 3 got 4
+           12:00 build step 20: parser_test.go:120 expected 3 got 4
+           12:01 build step 21: parser_test.go:121 expected 3 got 4
+           12:02 build step 22: parser_test.go:122 expected 3 got 4
+           12:03 build step 23: parser_test.go:123 expected 3 got 4
+           12:04 build step 24: parser_test.go:124 expected 3 got 4
+       Submit
+ ↑ 8 more lines · +2 more options · Option 3 selected
+  enter to confirm · ctrl+g to edit in VS Code · esc to cancel

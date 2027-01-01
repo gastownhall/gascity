@@ -1,0 +1,24 @@
+
+────────────────────────────
+  Ask · Scope
+
+  │ Which scope should the
+  │ change cover?
+  ❯ 1. Option 1
+       A long description
+       that wraps over
+       several rows in a
+       narrow pane, so
+       that the dialog
+       grows taller than
+       the pane. A long
+       description that
+       wraps over several
+       rows in a narrow
+       pane, so that the
+       dialog grows taller
+       than the pane.
+    ↓ 4 more
+
+
+  esc to cancel
