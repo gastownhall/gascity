@@ -836,7 +836,10 @@ func TestClientMailListAllRigsMultipleStoreSlowReturnsTyped503BeforeClientTimeou
 		},
 	}
 	oldDeadline := mailReadDeadline
-	mailReadDeadline = 100 * time.Millisecond
+	// One deadline covers all three stores: a deadline for each in turn would
+	// take 3 s and outlast the client. The gap to the client's timeout leaves
+	// a loaded host time to answer.
+	mailReadDeadline = time.Second
 	ts := httptest.NewServer(newTestCityHandler(t, state))
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() {
@@ -845,7 +848,7 @@ func TestClientMailListAllRigsMultipleStoreSlowReturnsTyped503BeforeClientTimeou
 		close(releaseB)
 		close(releaseC)
 	})
-	c := newTestCityScopedClientWithTimeout(t, ts.URL, state.CityName(), 250*time.Millisecond)
+	c := newTestCityScopedClientWithTimeout(t, ts.URL, state.CityName(), 2500*time.Millisecond)
 
 	_, err := c.ListMailInbox("worker", "")
 	if err == nil {
