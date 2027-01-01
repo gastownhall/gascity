@@ -87,6 +87,40 @@ func TestBoundedExecGrandchildHoldingStdoutDoesNotHold(t *testing.T) {
 	}
 }
 
+// A herdr that answers and exits 0 while a grandchild keeps stdout open has
+// answered: the WaitDelay abandons the pipe, not the answer.
+func TestBoundedExecExitZeroWithHeldStdoutKeepsTheAnswer(t *testing.T) {
+	script := "#!/bin/sh\nsleep " + hangSecs + " &\nprintf '{\"result\":{\"ok\":true}}'\nexit 0\n"
+	for _, tc := range []struct {
+		name, want string
+		call       func(c *client) (string, error)
+	}{
+		{"envelope", `{"ok":true}`, func(c *client) (string, error) {
+			res, err := c.run(context.Background(), "agent", "list")
+			return string(res), err
+		}},
+		{"raw", `{"result":{"ok":true}}`, func(c *client) (string, error) {
+			return c.runRaw(context.Background(), "pane", "read", "%1")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newBoundedClient(t, script)
+			c.cliTimeout = time.Minute // only the WaitDelay can end this call
+			start := time.Now()
+			got, err := tc.call(c)
+			if err != nil {
+				t.Fatalf("err = %v; want the answer of a herdr that exited 0", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q; want %q", got, tc.want)
+			}
+			if elapsed := time.Since(start); elapsed > testWaitDlay+boundSlack {
+				t.Fatalf("returned after %v; want within the WaitDelay", elapsed)
+			}
+		})
+	}
+}
+
 // AT-H3: the four verbs that carry their own --timeout run past the (injected)
 // default bound, because each is bounded by its own timeout plus the margin.
 // Each stub answers after 250ms, past a 100ms default bound.
