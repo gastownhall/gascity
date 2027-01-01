@@ -448,3 +448,24 @@ func TestHubFacadeStopDuringPodLookupClosesThePeer(t *testing.T) {
 	}
 	_ = rebound.Close()
 }
+
+func TestHubPreAuthUpgradeHandsDeadlinesToTheWebsocket(t *testing.T) {
+	rig := newFacadeRig(t, nil)
+	_, message, _, _, _ := authFixture(t)
+	if _, _, _, err := rig.dial(t, message); err != nil {
+		t.Fatal(err)
+	}
+	rig.hub.mu.Lock()
+	defer rig.hub.mu.Unlock()
+	if len(rig.hub.conns) != 1 {
+		t.Fatalf("accepted connections = %d, want the upgraded one", len(rig.hub.conns))
+	}
+	for conn := range rig.hub.conns {
+		conn.mu.Lock()
+		upgraded := conn.upgraded
+		conn.mu.Unlock()
+		if !upgraded {
+			t.Fatal("the upgraded connection still cuts its websocket's write deadlines to the pre-upgrade phase")
+		}
+	}
+}

@@ -540,15 +540,82 @@ func (h *Hub) BoxSecretData(session, launchID string) (map[string][]byte, error)
 	return data, nil
 }
 
+// closeNotifyGrace is how long one write may still take after its pre-upgrade
+// phase has ended, so that a peer still reading gets its close_notify.
+const closeNotifyGrace = 100 * time.Millisecond
+
 // trackedConn is an accepted TCP connection beneath the TLS layer, recorded so
 // Serve can close every one of them: http.Server never touches a hijacked
 // websocket.
+//
+// Until the upgrade it also keeps write deadlines inside the phase they are set
+// in. crypto/tls allows close_notify five seconds of its own before it closes
+// the socket, which would hold the slot of a peer that stopped reading that far
+// past the handshake deadline.
 type trackedConn struct {
 	net.Conn
 	hub  *Hub
 	once sync.Once
 	slot uint64 // in hub.peers
+
+	mu       sync.Mutex // guards the fields below
+	upgraded bool       // from then on deadlines pass through
+	readBy   time.Time  // the current phase's read deadline
+	writeBy  time.Time  // when the current phase ends for writes
 }
+
+// SetReadDeadline starts a new phase when t is ahead. net/http also sets zero
+// and long-past deadlines, to clear one and to abort a read.
+func (c *trackedConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t.After(time.Now()) {
+		c.readBy, c.writeBy = t, time.Time{}
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets t, cut short before the upgrade to the end of the phase.
+func (c *trackedConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.upgraded && !t.IsZero() {
+		t = c.withinPhase(t, time.Now())
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// withinPhase returns the earlier of t and the latest a write may end now. The
+// first write deadline of a phase is the phase's end, unless the read deadline
+// has already passed: net/http arms a response deadline even for a request that
+// never arrived. The caller holds c.mu.
+func (c *trackedConn) withinPhase(t, now time.Time) time.Time {
+	if c.writeBy.IsZero() {
+		c.writeBy = t
+		if !c.readBy.IsZero() && c.readBy.Before(now) {
+			c.writeBy = c.readBy
+		}
+	}
+	latest := c.writeBy
+	if graced := now.Add(closeNotifyGrace); graced.After(latest) {
+		latest = graced
+	}
+	if t.After(latest) {
+		return latest
+	}
+	return t
+}
+
+// upgrade ends the phase bounds: the websocket sets its own deadlines.
+func (c *trackedConn) upgrade() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.upgraded = true
+}
+
+// beneathTLS returns the trackedConn under a connection of Serve's listener,
+// which is TLS over trackedListener.
+func beneathTLS(conn net.Conn) *trackedConn { return conn.(*tls.Conn).NetConn().(*trackedConn) }
 
 // releaseSlot frees the connection's MaxPreAuth slot; repeating it is harmless.
 func (c *trackedConn) releaseSlot() { c.hub.peers.release(c.slot) }
@@ -658,15 +725,19 @@ func (h *Hub) Serve(ctx context.Context, listener net.Listener) error {
 		// Each phase before the upgrade ends within HandshakeDeadline: the TLS
 		// handshake, the request with its body, and the response. The upgrade
 		// clears these, and the authentication handshake sets its own.
+		// trackedConn holds the TLS close to the same bounds.
 		ReadTimeout:    h.cfg.HandshakeDeadline,
 		WriteTimeout:   h.cfg.HandshakeDeadline,
 		MaxHeaderBytes: hubMaxHeaderBytes,
 		TLSNextProto:   map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		BaseContext:    func(net.Listener) context.Context { return ctx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
-			// The listener below is TLS over trackedListener.
-			tracked := conn.(*tls.Conn).NetConn().(*trackedConn)
-			return context.WithValue(ctx, authenticatedKey{}, tracked.releaseSlot)
+			return context.WithValue(ctx, authenticatedKey{}, beneathTLS(conn).releaseSlot)
+		},
+		ConnState: func(conn net.Conn, state http.ConnState) {
+			if state == http.StateHijacked {
+				beneathTLS(conn).upgrade()
+			}
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -270,4 +271,75 @@ func TestHubFacadeSystemTrustDoesNotPublishAPinOrPrivateCA(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deadlineRecorder remembers the write deadline it was last given.
+type deadlineRecorder struct {
+	net.Conn
+	write time.Time
+}
+
+func (r *deadlineRecorder) SetReadDeadline(time.Time) error { return nil }
+
+func (r *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	r.write = t
+	return nil
+}
+
+func TestHubPreAuthWriteDeadlineStaysInsideItsPhase(t *testing.T) {
+	start := time.Now()
+	const phase, closeNotify = time.Second, 5 * time.Second
+	end := start.Add(phase)
+	for _, tc := range []struct {
+		name            string
+		readBy, writeBy time.Time
+		now, asked      time.Time
+		want            time.Time
+	}{
+		{name: "a phase's first deadline stands", readBy: end, now: start, asked: end, want: end},
+		{name: "a later one is cut to the phase end", writeBy: end, now: start, asked: start.Add(closeNotify), want: end},
+		{
+			name: "a peer still reading gets the grace after the phase", writeBy: end,
+			now: end, asked: end.Add(closeNotify), want: end.Add(closeNotifyGrace),
+		},
+		{
+			name: "an expired read deadline ends the phase", readBy: end,
+			now: end.Add(time.Millisecond), asked: end.Add(phase), want: end.Add(time.Millisecond + closeNotifyGrace),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &trackedConn{readBy: tc.readBy, writeBy: tc.writeBy}
+			if got := conn.withinPhase(tc.asked, tc.now); !got.Equal(tc.want) {
+				t.Fatalf("write deadline = %v after the start, want %v", got.Sub(start), tc.want.Sub(start))
+			}
+		})
+	}
+}
+
+func TestHubPreAuthPhaseBoundsEndAtTheNextPhaseAndAtTheUpgrade(t *testing.T) {
+	recorder := &deadlineRecorder{}
+	conn := &trackedConn{Conn: recorder}
+	soon, later := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
+	write := func(asked, want time.Time, when string) {
+		t.Helper()
+		if err := conn.SetWriteDeadline(asked); err != nil {
+			t.Fatal(err)
+		}
+		if !recorder.write.Equal(want) {
+			t.Fatalf("%s: write deadline = %v, want %v", when, recorder.write, want)
+		}
+	}
+	write(soon, soon, "first phase")
+	write(later, soon, "same phase")
+	write(time.Time{}, time.Time{}, "cleared")
+	if err := conn.SetReadDeadline(later); err != nil {
+		t.Fatal(err)
+	}
+	write(later, later, "next phase")
+	if err := conn.SetReadDeadline(soon); err != nil {
+		t.Fatal(err)
+	}
+	write(soon, soon, "third phase")
+	conn.upgrade()
+	write(later, later, "after the upgrade")
 }
