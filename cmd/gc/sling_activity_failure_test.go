@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // slingActivityProvider can fail activity independently for each live instance.
@@ -224,6 +225,75 @@ func TestSlingPoolCleanAbsenceDoesNotQueueObservationFallback(t *testing.T) {
 				t.Errorf("clean absence lost normal output: stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 			}
 			f.assertNotTyped(t)
+		})
+	}
+}
+
+// A worker site records a wake instead of queueing text locally. The pool's
+// observation error must survive that handoff and must not be called sleep.
+func TestSlingWorkerSitePoolRecordsWakeWithUnavailableActivity(t *testing.T) {
+	f := newSlingActivityFixture(t, true)
+	_, id := f.instance(t, f.deps.Store, 1, "error")
+	sleepUnheld(t, f.deps.Store, id)
+	resetControlPlaneForTest(t)
+	makeWorkerSite(t, f.deps.CityPath)
+	dials := countSocketDials(t)
+	f.sp.Calls = nil
+
+	opts := testOpts(f.agent, "BL-1")
+	opts.Nudge = true
+	if code := doSling(opts, f.deps, nil, f.stdout, f.stderr); code != 0 {
+		t.Fatalf("sling returned %d: %s", code, f.stderr.String())
+	}
+
+	assertWakeRecordedForTheController(t, f.deps.Store, f.sp.Fake, id, 0)
+	assertNoNudgeQueued(t, f.deps.CityPath)
+	assertNudgeNotQueuedNotice(t, f.stderr.String(), true)
+	f.assertNotTyped(t)
+	if len(f.pollers) != 0 {
+		t.Errorf("pollers=%v, want none on a worker site", f.pollers)
+	}
+	if got := dials.Load(); got != 0 {
+		t.Errorf("sling dialed %d gc sockets on a worker site, want 0", got)
+	}
+	wantError := f.sp.activityErrors["activity-test-runtime-1"].Error()
+	if got := f.stderr.String(); !strings.Contains(got, "could not observe session") || !strings.Contains(got, "worker-1") || !strings.Contains(got, wantError) {
+		t.Errorf("stderr=%q, want failed observation of worker-1 with %q", got, wantError)
+	}
+	if got := f.stdout.String(); !strings.Contains(got, `Session "worker-1" was not observed`) || !strings.Contains(got, "recorded a wake for the remote controller") {
+		t.Errorf("stdout=%q, want an unobserved worker-1 with its recorded wake", got)
+	}
+	combined := f.stdout.String() + f.stderr.String()
+	if strings.Contains(combined, "is asleep") || strings.Contains(combined, "No running sessions") {
+		t.Errorf("unobservable instance reported as absent: stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
+	}
+}
+
+func TestSlingWorkerSiteKnownAbsenceKeepsAsleepDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "no observation error"},
+		{name: "runtime session not found", err: fmt.Errorf("runtime lookup: %w", runtime.ErrSessionNotFound)},
+		{name: "session not found", err: fmt.Errorf("session lookup: %w", session.ErrSessionNotFound)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, fake, target := dormantWorkerSiteSession(t)
+			target.unobserved = tc.err
+			beforeCalls := len(fake.Calls)
+			var stdout, stderr bytes.Buffer
+			deliverSlingNudge(target, fake, store, store, target.cityPath, "BL-1", &stdout, &stderr)
+
+			assertWakeRecordedForTheController(t, store, fake, target.sessionID, beforeCalls)
+			assertNoNudgeQueued(t, target.cityPath)
+			assertNudgeNotQueuedNotice(t, stderr.String(), true)
+			if got := stdout.String(); !strings.Contains(got, `Session "worker" is asleep`) || !strings.Contains(got, "recorded a wake for the remote controller") {
+				t.Errorf("stdout=%q, want the normal asleep wake diagnostic", got)
+			}
+			if got := stdout.String() + stderr.String(); strings.Contains(got, "could not observe session") || strings.Contains(got, "was not observed") {
+				t.Errorf("known absence reported as observation failure: stdout=%q stderr=%q", stdout.String(), stderr.String())
+			}
 		})
 	}
 }
