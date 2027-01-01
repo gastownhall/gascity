@@ -95,10 +95,6 @@ type ExecResult struct {
 // sessionCalls is one session's dispatcher and its retention bookkeeping.
 type sessionCalls struct {
 	calls *dispatcher
-	// hookGen is the dispatcher generation when the newest connection for the
-	// session was admitted to it. The connection is the dispatcher's current
-	// one only once the generation has moved past it.
-	hookGen uint64
 	// markSince and markGen record when the dispatcher was first seen idle at
 	// markGen; any connection change restarts the retention clock.
 	marked    bool
@@ -301,7 +297,8 @@ func (h *Hub) admitRegistration(hello) error {
 
 // dispatcherFor returns the session's dispatcher, creating it on first use. It
 // runs only after a hello has authenticated, so an unauthenticated peer cannot
-// grow the table.
+// grow the table. Resolving an entry restarts its retention clock, so a sweep
+// cannot drop it before the resolving connection installs.
 func (h *Hub) dispatcherFor(session string) *dispatcher {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -311,7 +308,7 @@ func (h *Hub) dispatcherFor(session string) *dispatcher {
 		entry = &sessionCalls{calls: &dispatcher{metrics: h.metrics, maxInflight: h.cfg.MaxInflight}}
 		h.calls[session] = entry
 	}
-	entry.hookGen, _ = entry.calls.state()
+	entry.marked = false
 	return entry.calls
 }
 
@@ -341,37 +338,14 @@ func (h *Hub) sweepLocked() {
 	}
 }
 
-// readiness reports the stage a launch has reached: whether its connection is
-// registered, and whether that same connection has declared proc.exec.
-func (h *Hub) readiness(session, launchID string) (connected, ready bool) {
-	if _, err := h.registry.lookup(session, launchID); err != nil {
-		return false, false
+// readiness returns the launch's registered connection, nil when it has none,
+// and whether that same connection has declared proc.exec.
+func (h *Hub) readiness(session, launchID string) (connection *registeredConnection, ready bool) {
+	connection, err := h.registry.lookup(session, launchID)
+	if err != nil {
+		return nil, false
 	}
-	h.mu.Lock()
-	entry := h.calls[session]
-	var hookGen uint64
-	if entry != nil {
-		hookGen = entry.hookGen
-	}
-	h.mu.Unlock()
-	if entry == nil {
-		return false, false
-	}
-	d := entry.calls
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	// Registration precedes the dispatcher reset, so until the generation has
-	// moved the dispatcher still shows the previous connection's declaration.
-	return true, d.generation > hookGen && d.send != nil && containsCapability(d.capabilities, capExec)
-}
-
-func containsCapability(capabilities []string, name string) bool {
-	for _, c := range capabilities {
-		if c == name {
-			return true
-		}
-	}
-	return false
+	return connection, connection.calls != nil && connection.calls.ready(connection.generation)
 }
 
 func (h *Hub) isStopping() bool {
@@ -392,14 +366,14 @@ func (h *Hub) WaitReady(ctx context.Context, session, launchID string) error {
 		if h.isStopping() {
 			return errors.New("runtime channel hub is stopped")
 		}
-		connected, ready := h.readiness(session, launchID)
+		connection, ready := h.readiness(session, launchID)
 		if ready {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			stage := "no authenticated connection for this launch"
-			if connected {
+			if connection != nil {
 				stage = "connected, no proc.exec declaration yet"
 			}
 			return fmt.Errorf("waiting for the box agent: %s: %w", stage, ctx.Err())
@@ -475,7 +449,10 @@ func checkExec(ctx context.Context, argv []string, stdin []byte) error {
 // Exec runs argv on the box of the launch (session, launchID) and waits for
 // its answer. It never waits for a connection, retries or replays: no
 // connection, a connection of another launch or a box that has not declared
-// proc.exec fails at once. A non-zero exit is returned as a result.
+// proc.exec fails at once. The call is bound to the connection that passed that
+// check: if it is replaced, even by the same launch, the call reports
+// unavailable and the replacement receives nothing. A non-zero exit is returned
+// as a result.
 func (h *Hub) Exec(ctx context.Context, session, launchID string, argv []string, stdin []byte) (ExecResult, error) {
 	if err := checkExec(ctx, argv, stdin); err != nil {
 		return ExecResult{}, err
@@ -483,17 +460,12 @@ func (h *Hub) Exec(ctx context.Context, session, launchID string, argv []string,
 	if h.isStopping() {
 		return ExecResult{}, &execError{class: string(failureUnavailable)}
 	}
-	if _, ready := h.readiness(session, launchID); !ready {
-		return ExecResult{}, &execError{class: string(failureUnavailable)}
-	}
-	h.mu.Lock()
-	entry := h.calls[session]
-	h.mu.Unlock()
-	if entry == nil {
+	connection, ready := h.readiness(session, launchID)
+	if !ready {
 		return ExecResult{}, &execError{class: string(failureUnavailable)}
 	}
 	h.afterAdmit()
-	result, err := entry.calls.exec(ctx, execArgs{Argv: argv, Stdin: stdin})
+	result, err := connection.calls.execOn(ctx, connection.generation, execArgs{Argv: argv, Stdin: stdin})
 	if err != nil {
 		if errors.Is(err, errOutputTooLarge) {
 			// The box has no meter; the hub counts the overflow it was told of.

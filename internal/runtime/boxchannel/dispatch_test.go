@@ -14,6 +14,20 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
+// connected installs send and records the reconnect, as the hub does around
+// publishing a connection.
+func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
+	generation, record := d.install(send)
+	record()
+	return generation
+}
+
+// exec runs argv on whichever connection is installed now.
+func (d *dispatcher) exec(ctx context.Context, args execArgs) (execResult, error) {
+	generation, _ := d.state()
+	return d.execOn(ctx, generation, args)
+}
+
 type dispatchAnswer struct {
 	result execResult
 	err    error

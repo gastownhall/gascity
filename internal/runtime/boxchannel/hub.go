@@ -214,35 +214,53 @@ func (c *hubConnection) registerWith(inner func(hello) error) func(hello) error 
 				return err
 			}
 		}
-		if c.hub.registry != nil {
-			c.registered = &registeredConnection{
-				session: message.Session, launchID: message.LaunchID, podUID: message.PodUID, bootID: message.BootID,
-				close: func(string) { closeWith(c.conn, websocket.CloseNormalClosure) },
-			}
-		}
 		if c.hub.dispatcher != nil {
 			c.calls = c.hub.dispatcher(message.Session)
 		}
-		if c.registered != nil {
-			if err := c.hub.registry.add(c.registered); err != nil {
-				return err
-			}
-		}
-		if c.calls != nil {
-			c.generation = c.calls.connected(c.send)
+		if err := c.register(message); err != nil {
+			return err
 		}
 		return c.send(controlFrame{Request: &request{ID: protocolRequestID, Op: "protocol"}})
 	}
 }
 
+// register makes c its session's current connection in the registry and in the
+// dispatcher, in one registry critical section, so both name the same one.
+func (c *hubConnection) register(message hello) error {
+	record := func() {}
+	install := func() {
+		if c.calls == nil {
+			return
+		}
+		c.generation, record = c.calls.install(c.send)
+		if c.registered != nil {
+			c.registered.generation = c.generation
+		}
+	}
+	if c.hub.registry == nil {
+		install()
+	} else {
+		c.registered = &registeredConnection{
+			session: message.Session, launchID: message.LaunchID, podUID: message.PodUID, bootID: message.BootID,
+			close:   func(string) { closeWith(c.conn, websocket.CloseNormalClosure) },
+			publish: install, calls: c.calls,
+		}
+		if c.calls != nil {
+			c.registered.retire = c.calls.disconnected
+		}
+		if err := c.hub.registry.add(c.registered); err != nil {
+			return err
+		}
+	}
+	record()
+	return nil
+}
+
 // unregister removes the connection and, if it was the current one, fails the
 // calls still pending on it.
 func (c *hubConnection) unregister() {
-	if c.registered == nil || !c.hub.registry.remove(c.registered) {
-		return
-	}
-	if c.calls != nil {
-		c.calls.disconnected()
+	if c.registered != nil {
+		c.hub.registry.remove(c.registered)
 	}
 }
 

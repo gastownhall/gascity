@@ -77,15 +77,25 @@ func (d *dispatcher) failOn(gen uint64, failure failureFrame) {
 	}
 }
 
-// exec runs argv on the box and waits for its answer. A canceled ctx sends a
-// matching cancel frame and reports a typed timeout.
-func (d *dispatcher) exec(ctx context.Context, args execArgs) (execResult, error) {
+// ready reports whether connection gen is still installed and has declared
+// proc.exec.
+func (d *dispatcher) ready(gen uint64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.generation == gen && d.send != nil && slices.Contains(d.capabilities, capExec)
+}
+
+// execOn runs argv on the box through connection gen and waits for its answer.
+// A connection that has replaced gen gets nothing and the call reports
+// errUnavailable. A canceled ctx sends a matching cancel frame and reports a
+// typed timeout.
+func (d *dispatcher) execOn(ctx context.Context, gen uint64, args execArgs) (execResult, error) {
 	d.mu.Lock()
 	switch {
 	case !slices.Contains(d.capabilities, capExec):
 		d.mu.Unlock()
 		return execResult{}, fmt.Errorf("%w: box did not declare %s", errUnavailable, capExec)
-	case d.send == nil:
+	case d.generation != gen || d.send == nil:
 		d.mu.Unlock()
 		return execResult{}, errUnavailable
 	case len(d.pending) >= d.maxInflight:
@@ -173,12 +183,14 @@ func (d *dispatcher) disconnected() {
 	}
 }
 
-// connected installs send as the new connection's writer and returns the
-// generation that names it. The new connection starts with no declared
-// capabilities. A connection that replaces one still installed (a supersede)
-// answers the old connection's pending calls with errUnavailable, since their
-// responses can no longer arrive.
-func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
+// install makes send the new connection's writer and returns the generation
+// that names it. The new connection starts with no declared capabilities. A
+// connection that replaces one still installed (a supersede) answers the old
+// connection's pending calls with errUnavailable, since their responses can no
+// longer arrive. install never blocks, so the registry can run it while it
+// publishes the connection; record, which calls the caller's meter, is run
+// after.
+func (d *dispatcher) install(send func(controlFrame) error) (generation uint64, record func()) {
 	d.mu.Lock()
 	reconnect := d.lost || d.send != nil
 	var orphaned map[uint64]*pendingExec
@@ -189,15 +201,16 @@ func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
 	d.send, d.lost = send, false
 	d.capabilities = nil
 	d.generation++
-	gen := d.generation
+	generation = d.generation
 	d.mu.Unlock()
 	for _, call := range orphaned {
 		call.done <- execOutcome{err: errUnavailable}
 	}
-	if reconnect {
-		d.metrics.addReconnect()
+	return generation, func() {
+		if reconnect {
+			d.metrics.addReconnect()
+		}
 	}
-	return gen
 }
 
 // boxDispatcher is the box side: it enforces its own in-flight cap, runs

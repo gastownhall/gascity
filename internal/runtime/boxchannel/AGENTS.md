@@ -66,6 +66,11 @@ Keep these boundaries when implementing the tests:
   Keep one live connection per sanitized session/current launch; stale launches
   cannot evict it. Registry state stays in memory. Superseded connection cleanup
   cannot remove its replacement.
+- The registry's critical section that publishes or removes a connection also
+  installs it in, or disconnects it from, the session's dispatcher, so the two
+  always name the same connection. Nothing that can block (the superseded
+  close, the caller's meter) runs inside it. `Hub.Exec` is bound to the
+  connection and generation that passed the launch check.
 - Serialize outbound frames through one writer. Prioritize controls within one
   counted bulk chunk. Bound stream buffers and return typed `slow_consumer` on
   overflow. Keep protocol size limits independent of operator tunables.
