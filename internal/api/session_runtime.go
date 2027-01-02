@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -452,6 +453,7 @@ func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, 
 	if command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, metadata); err == nil {
 		resolvedInfo.Command = command
 	} else {
+		logSessionResumeCommandFallback(info.ID)
 		resolvedInfo.Command = fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
 	}
 	resumeCommand := resolved.ResumeCommand
@@ -468,6 +470,17 @@ func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, 
 	programStatusArm, providerEnv := sessionProgramStatus(configuredProgramStatusMode(s.state.Config()), resolved, transport)
 	sessionEnv := cityAnchoredSessionEnv(s.state.CityPath(), configuredWorkspaceSessionEnv(s.state.Config()), providerEnv)
 	return session.BuildResumeCommand(resolvedInfo), withOperatorEnv(sessionResumeHints(resolved, workDir, sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved), nil
+}
+
+// logSessionResumeCommandFallback warns that a resume resolver could not build
+// the provider launch command and selected its fallback command. It takes only
+// the session ID: the resolution error can embed submitted option keys and
+// values, and commands and environment can carry private data, so none of them
+// reach the log. The resume resolvers call it from their fallback branches;
+// the ACP transport probe, which compares candidate commands without selecting
+// one, stays quiet.
+func logSessionResumeCommandFallback(sessionID string) {
+	log.Printf("gc api: warning: session %q: provider launch command resolution failed; using fallback launch command", sessionID)
 }
 
 func (s *Server) resolvedSessionRuntimeCommand(resolved *config.ResolvedProvider, transport, storedCommand string, metadata map[string]string) (string, error) {
@@ -577,6 +590,7 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	}
 	command, err := s.resolvedSessionRuntimeCommand(resolved, transport, info.Command, launch)
 	if err != nil {
+		logSessionResumeCommandFallback(info.ID)
 		command = fallbackSessionRuntimeCommand(resolved, transport, info.Command, info.Provider)
 	}
 	command, startRefusal := session.PermittedCommand(s.state.CityPath(), resolved, transport, command, launch)
