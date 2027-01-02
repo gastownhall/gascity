@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "boxProof": {
+      "properties": {
+        "proof_b": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "proof_b"
+      ]
+    },
+    "cancelFrame": {
+      "properties": {
+        "id": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id"
+      ]
+    },
+    "execArgs": {
+      "properties": {
+        "argv": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stdin": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "failureFrame": {
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "error": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "error"
+      ]
+    },
+    "hello": {
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "launch_id": {
+          "type": "string"
+        },
+        "pod_name": {
+          "type": "string"
+        },
+        "pod_uid": {
+          "type": "string"
+        },
+        "boot_id": {
+          "type": "string"
+        },
+        "box_version": {
+          "type": "string"
+        },
+        "bundle_digest": {
+          "type": "string"
+        },
+        "nonce_b": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "session",
+        "launch_id",
+        "pod_name",
+        "pod_uid",
+        "boot_id",
+        "box_version",
+        "bundle_digest",
+        "nonce_b"
+      ]
+    },
+    "hubProof": {
+      "properties": {
+        "nonce_h": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "proof_h": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "nonce_h",
+        "proof_h"
+      ]
+    },
+    "request": {
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "op": {
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/execArgs"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "op",
+        "args"
+      ]
+    },
+    "response": {
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "exit": {
+          "type": "integer"
+        },
+        "out": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "err": {
+          "type": "string",
+          "contentEncoding": "base64"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "exit"
+      ]
+    }
+  },
+  "anyOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/response"
+    },
+    {
+      "$ref": "#/$defs/hello"
+    },
+    {
+      "$ref": "#/$defs/hubProof"
+    },
+    {
+      "$ref": "#/$defs/boxProof"
+    },
+    {
+      "$ref": "#/$defs/cancelFrame"
+    },
+    {
+      "$ref": "#/$defs/failureFrame"
+    }
+  ]
+}

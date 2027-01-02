@@ -162,6 +162,12 @@ resource = "fixed_sleep"
 calls = 1
 
 [[count]]
+path = "cmd/gc/box_agent_process_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
 path = "cmd/gc/build_desired_state_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -2709,6 +2715,24 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/boxchannel/exec_signals_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
+path = "internal/runtime/boxchannel/mhol_integration_test.go"
+resource = "fixed_sleep"
+calls = 4
+tagged = true
+
+[[count]]
+path = "internal/runtime/boxchannel/pid1test/supervisor_pid1_integration_test.go"
+resource = "subprocess"
+calls = 4
+tagged = true
+
+[[count]]
 path = "internal/runtime/dialog_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -3537,6 +3561,16 @@ calls = 2
 path = "scripts/harness_reap_test.go"
 resource = "subprocess"
 calls = 4
+
+[[count]]
+path = "scripts/k8s_channel_evidence_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
+path = "scripts/k8s_channel_mhol_script_test.go"
+resource = "subprocess"
+calls = 1
 
 [[count]]
 path = "scripts/makefile_cgo_test.go"

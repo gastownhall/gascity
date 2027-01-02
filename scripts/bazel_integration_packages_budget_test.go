@@ -22,7 +22,11 @@ import (
 // INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
 // beads_test then went 11->16 and tmux_test 3->6 (95 actions, owner
 // decision 2026-11-21, see integrationPackagesTwoWaveExceptionPinned), and
-// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions);
+// //internal/beads/proxyendpoint and //internal/doctor joined (97 actions),
+// //internal/importsvc:importsvc_test joined (98 actions), beads_test went
+// 16->14 (96 actions, gascity #10278), and
+// //internal/runtime/boxchannel:boxchannel_test and
+// //internal/runtime/k8s:k8s_test joined (98 actions, ga-5eezk5ha);
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -51,8 +55,10 @@ var integrationPackagesShards = map[string]int{
 	"//internal/orders:orders_test":                              1,
 	"//internal/processgroup:processgroup_test":                  1,
 	"//internal/runtime/acp:acp_test":                            1,
+	"//internal/runtime/boxchannel:boxchannel_test":              1,
 	"//internal/runtime/exec:exec_test":                          1,
 	"//internal/runtime/herdr:herdr_test":                        1,
+	"//internal/runtime/k8s:k8s_test":                            1,
 	"//internal/runtime/ssh:ssh_test":                            1,
 	"//internal/runtime/subprocess:subprocess_test":              1,
 	"//internal/runtime/tmux:tmux_test":                          6,
@@ -240,7 +246,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // first scheduling wave. Farm owner maintainer-city-c3's before/after found
 // no lane gain and a farm guard regression (OSS queue-wait p95 8.9s->22.9s),
 // so #7795 was reverted and the lane is back to running in two waves under
-// the inherited --jobs=64. 86 test actions (aquery-verified, see
+// the inherited --jobs=64. 98 test actions (aquery-verified, see
 // integrationPackagesShards above) is accepted as a known, pinned exception
 // so the budget check still catches further growth. If the count grows
 // above this pin, that is this lane asking for a bigger second-wave tail,
@@ -273,6 +279,15 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // Raised by 1 to 98 for //internal/importsvc:importsvc_test (its real-git source test moved
 // behind the integration tag, ga-9vystb): one package-level action.
 // Together with the 2026-12-04 resharding and the two actions above, the pin is 95 + 2 + 1 = 98.
+// gascity #10278 then cut //internal/beads:beads_test 16->14 and left the pin,
+// so the lane ran 96 actions under it.
+// //internal/runtime/boxchannel:boxchannel_test (ga-ad6vticb) and
+// //internal/runtime/k8s:k8s_test (ga-4m1rvhog) take those two spare slots:
+// 98 test actions again, so the pin stays 98 with no raise (ga-5eezk5ha). Each
+// is one unsharded action for its whole package, admitted only while its own
+// uncached farm run with --config=integration is under 30 s. Later channel
+// proofs join these two actions; a shard_count above 1 or a second target from
+// either package is a new action under the raise rule below.
 //
 // What the pin protects is the lane's wall clock, not the farm's concurrency:
 // --jobs=64 is unchanged by a pin raise, so the in-flight footprint stays at

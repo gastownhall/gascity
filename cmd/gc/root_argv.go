@@ -1,12 +1,16 @@
 package main
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
 
 // rootCommandOptions controls side effects performed while constructing the
 // Cobra tree. invocationArgs is always the injected run(args) slice and never
 // includes argv[0].
 type rootCommandOptions struct {
 	invocationArgs            []string
+	boxAgentServe             func(context.Context, []string) (int, error)
 	discoverPackCommands      bool
 	eagerPackCommandDiscovery bool
 }
@@ -41,7 +45,7 @@ func rootCommandOptionsForArgs(args []string) rootCommandOptions {
 // overhead is most of its cost; discovery was about 0.13 s of it.
 func rootCommandSkipsPackDiscovery(command string) bool {
 	switch command {
-	case "metrics", "bd", "git-credential", "dolt-state", "dolt-config", "bd-store-bridge", "hook", "nudge", "mail", "prime", "ready", "session":
+	case "metrics", "bd", "git-credential", "dolt-state", "dolt-config", "bd-store-bridge", "box-agent", "hook", "nudge", "mail", "prime", "ready", "session":
 		return true
 	default:
 		return false

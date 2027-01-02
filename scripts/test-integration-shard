@@ -134,6 +134,8 @@ cmd_gc_integration_tests=(
   TestBdTrustRealPinnedBdPassesIdentity
   TestBlockedRepairOnRealBdIsHarmlessOnACleanStore
   TestBlockedRepairOnRealBdRestoresOverBlockedWork
+  TestBoxAgentCommandProcessHelper
+  TestBoxAgentProcessBypassesHomeConfigAndNoticeHooks
   TestCapstoneIntegrationRealMinter
   TestCityRestoreRoundTripsAManagedDoltSplitWithItsWisps
   TestCmdGCIntegrationNudgeStatusPreservesAvailableStore
@@ -149,6 +151,7 @@ cmd_gc_integration_tests=(
   TestInfraScopedManagedDoltPIDIdentityUnderRealSystemd
   TestInitJudgeSplitBDMatchesGcBdVerdictOnRealBinaries
   TestInitializingARealEmbeddedRigLetsItCreateGcTypedBeads
+  TestK8sChannelSupervisorStopsOnlyTheOwningCityHub
   TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind
   TestManagedBeadsNativeCLICompatibility
   TestPhase2RealTransportBoundsStayAHangDetector

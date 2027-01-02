@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -24,6 +25,15 @@ type k8sOps interface {
 	deletePod(ctx context.Context, name string, grace int64) error
 	listPods(ctx context.Context, selector string, fieldSelector string) ([]corev1.Pod, error)
 	execInPod(ctx context.Context, pod, container string, cmd []string, stdin io.Reader) (string, error)
+}
+
+// secretOps is the Secret surface of the per-launch runtime-channel Secret:
+// create, update and delete, never get, list or watch. It is separate from
+// k8sOps because only a launch with the channel needs it.
+type secretOps interface {
+	createSecret(ctx context.Context, secret *corev1.Secret) (*corev1.Secret, error)
+	updateSecret(ctx context.Context, secret *corev1.Secret) (*corev1.Secret, error)
+	deleteSecret(ctx context.Context, name string) error
 }
 
 // realK8sOps wraps a Kubernetes clientset and REST config for real API calls.
@@ -47,7 +57,25 @@ func (r *realK8sOps) deletePod(ctx context.Context, name string, grace int64) er
 	})
 }
 
+func (r *realK8sOps) createSecret(ctx context.Context, secret *corev1.Secret) (*corev1.Secret, error) {
+	return r.clientset.CoreV1().Secrets(r.namespace).Create(ctx, secret, metav1.CreateOptions{})
+}
+
+func (r *realK8sOps) updateSecret(ctx context.Context, secret *corev1.Secret) (*corev1.Secret, error) {
+	return r.clientset.CoreV1().Secrets(r.namespace).Update(ctx, secret, metav1.UpdateOptions{})
+}
+
+func (r *realK8sOps) deleteSecret(ctx context.Context, name string) error {
+	return r.clientset.CoreV1().Secrets(r.namespace).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
 func (r *realK8sOps) listPods(ctx context.Context, selector string, fieldSelector string) ([]corev1.Pod, error) {
+	// A selector the API server would refuse (a label value holding a rune
+	// outside the label alphabet) is refused here with the same meaning, so the
+	// caller sees an error rather than a request that can only fail.
+	if _, err := labels.Parse(selector); err != nil {
+		return nil, fmt.Errorf("invalid pod label selector %q: %w", selector, err)
+	}
 	opts := metav1.ListOptions{LabelSelector: selector}
 	if fieldSelector != "" {
 		opts.FieldSelector = fieldSelector
