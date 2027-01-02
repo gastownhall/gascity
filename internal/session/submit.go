@@ -167,7 +167,15 @@ func (m *Manager) submit(ctx context.Context, by Actor, id, message, resumeComma
 			if !m.supportsFollowUpLocked(b) {
 				return ErrInteractionUnsupported
 			}
-			if State(b.Metadata["state"]) == StateSuspended || !m.sp.IsRunning(sessName) {
+			running := m.sp.IsRunning(sessName)
+			if pendingConversationRestart(b) && !running {
+				if err := m.enqueueDeferredSubmitLocked(b, sessName, message, nudgequeue.SourceSubmit); err != nil {
+					return err
+				}
+				outcome.Queued = true
+				return nil
+			}
+			if State(b.Metadata["state"]) == StateSuspended || !running {
 				outcome.Queued, err = m.sendLocked(ctx, by, id, b, sessName, message, resumeCommand, hints, true, nudgequeue.SourceSubmit)
 				outcome.Deferred = outcome.Queued
 				return err

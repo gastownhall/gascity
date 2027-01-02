@@ -861,6 +861,94 @@ func TestSubmitFollowUpQueuesDeferredMessageForPoolManagedSession(t *testing.T) 
 	}
 }
 
+func TestSubmitFollowUpQueuesWhileRestartPending(t *testing.T) {
+	for _, marker := range []string{"continuation_reset_pending", "restart_requested"} {
+		t.Run(marker, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := runtime.NewFake()
+			cityPath := t.TempDir()
+			mgr := newTestManager(t, store, sp, WithCityPath(cityPath))
+			info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", ExtraMeta: map[string]string{"session_origin": "manual"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sp.Stop(info.SessionName); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SetMetadata(info.ID, marker, "true"); err != nil {
+				t.Fatal(err)
+			}
+			callsBefore := len(sp.Calls)
+			outcome, err := mgr.Submit(context.Background(), testActor(mgr, ActorOperator), info.ID, "after reset", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentFollowUp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !outcome.Queued {
+				t.Fatal("follow-up was not queued")
+			}
+			state, err := nudgequeue.LoadState(cityPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(state.Pending) != 1 || state.Pending[0].Message != "after reset" {
+				t.Fatalf("pending = %+v", state.Pending)
+			}
+			for _, call := range sp.Calls[callsBefore:] {
+				if call.Method == "Start" || call.Method == "Nudge" || call.Method == "NudgeNow" {
+					t.Fatalf("unexpected runtime call: %+v", call)
+				}
+			}
+		})
+	}
+}
+
+func TestSubmitFollowUpOnSuspendedSessionWithPendingResetQueues(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	cityPath := t.TempDir()
+	mgr := newTestManager(t, store, sp, WithCityPath(cityPath))
+	info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMetadataBatch(info.ID, map[string]string{"session_key": "old-key", "continuation_epoch": "4"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.RequestFreshRestart(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := len(sp.Calls)
+	out, err := mgr.Submit(context.Background(), testActor(mgr, ActorOperator), info.ID, "after reset", "claude --resume old-key", runtime.Config{WorkDir: info.WorkDir}, SubmitIntentFollowUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Queued {
+		t.Fatal("follow-up was not queued")
+	}
+	row, err := store.Get(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Metadata["state"] != string(StateSuspended) || row.Metadata["continuation_reset_pending"] == "" {
+		t.Fatalf("suspension or reset lost: %+v", row.Metadata)
+	}
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Pending) != 1 || state.Pending[0].Message != "after reset" || state.Pending[0].ContinuationEpoch != "" {
+		t.Fatalf("pending = %+v; want message eligible after reset", state.Pending)
+	}
+	for _, call := range sp.Calls[before:] {
+		if call.Method == "Start" || call.Method == "Nudge" || call.Method == "NudgeNow" {
+			t.Fatalf("unexpected runtime call: %+v", call)
+		}
+	}
+}
+
 func TestSubmitFollowUpOnSuspendedSessionFallsBackToImmediateSend(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
