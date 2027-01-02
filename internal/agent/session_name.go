@@ -43,6 +43,26 @@ func UnsanitizeQualifiedNameFromSession(name string) string {
 	return sessionNameQualifiedReverseReplacer.Replace(name)
 }
 
+// RouteIdentitiesEqual reports whether two route or identity strings name the
+// same qualified agent, tolerating the tmux-safe session-name encoding
+// (/ -> --, . -> __) alongside the canonical slash-qualified form: gc.routed_to
+// is written in canonical form, but an identity built from a runtime session
+// name is encoded. It is the single route-spelling matcher, shared by the
+// hook's claim and display paths and the dispatcher's root-holder pin; do not
+// fork a second one.
+//
+// The comparison is case-sensitive, because config accepts case-differing
+// spellings ("builder" and "Builder") as two distinct agents (ga-lmy6yj). It
+// does not collapse a legacy bound-template spelling ("dir/binding.name") onto
+// its unbound form ("dir/name") either: that migration rewrites the persisted
+// route as an explicit step.
+func RouteIdentitiesEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return UnsanitizeQualifiedNameFromSession(a) == UnsanitizeQualifiedNameFromSession(b)
+}
+
 // SessionNameFor returns the session name for a city agent.
 // This is the single source of truth for the naming convention.
 // sessionTemplate is a Go text/template string; empty means use the
