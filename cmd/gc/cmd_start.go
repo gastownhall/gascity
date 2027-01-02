@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/overlay"
@@ -1892,7 +1894,8 @@ var controllerOnlyEnvKeys = func() map[string]bool {
 // checked before either path and cannot be bypassed by an opt-in; those keys
 // come back pinned to the empty string rather than absent. The demand-spawn
 // keys (processenv.DemandSpawnEnvKeys) are skipped the same way: the
-// controller's own copy describes some other session's spawn.
+// controller's own copy describes some other session's spawn. So are the
+// session-scoped keys (execenv.SessionScopedEnvKeys).
 func passthroughEnv() map[string]string {
 	m := providerProcessPassthroughEnv()
 	explicitKeys := supervisorServiceExplicitEnvKeys(os.Getenv("GC_SUPERVISOR_ENV"))
@@ -1902,7 +1905,7 @@ func passthroughEnv() map[string]string {
 	}
 	for _, entry := range os.Environ() {
 		key, val, ok := strings.Cut(entry, "=")
-		if !ok || val == "" || controllerOnlyEnvKeys[key] || processenv.IsDemandSpawnEnv(key) {
+		if !ok || val == "" || controllerOnlyEnvKeys[key] || processenv.IsDemandSpawnEnv(key) || slices.Contains(execenv.SessionScopedEnvKeys, key) {
 			continue
 		}
 		if !strings.HasPrefix(key, "GC_") && !explicit[key] {
