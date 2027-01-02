@@ -77,13 +77,15 @@ func TestOnlyTheTestonlyGCLinkCarriesTheTestHooksStamp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"    testonly = True,\n",
-		`    tags = ["manual"],` + "\n",
 		"    visibility = [\n        \"//test/acceptance:__pkg__\",\n        \"//test/conversationlane:__pkg__\",\n    ],\n",
 		`    x_defs = {"github.com/gastownhall/gascity/` + testHooksStamp + `": "enabled"},` + "\n",
 	} {
 		if !strings.Contains(rule[1], want) {
 			t.Errorf("gc_testhooks lacks %q:\n%s", strings.TrimSpace(want), rule[1])
 		}
+	}
+	if !regexp.MustCompile(`(?ms)^    tags = \[[^\]]*"manual"[^\]]*\],$`).MatchString(starlarkCode(rule[1])) {
+		t.Errorf("gc_testhooks must carry the manual tag:\n%s", rule[1])
 	}
 	if n := strings.Count(starlarkCode(build), testHooksStamp); n != 1 {
 		t.Errorf("cmd/gc/BUILD.bazel mentions %s %d times; only gc_testhooks may stamp it", testHooksStamp, n)
