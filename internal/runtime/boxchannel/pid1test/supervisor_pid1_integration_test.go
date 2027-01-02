@@ -37,9 +37,15 @@ func TestTiniReapsOrphanWithoutStealingSupervisedChildStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The first keep-id run of an image can spend most of a minute building the
+	// ID-mapped copy of its files. Pay that once, outside the fixture deadlines.
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 18*testutil.ExecRaceTimeout)
+	defer setupCancel()
+	if output, err := runOwnedPID1Container(setupCtx, t, "--entrypoint=/bin/true", image); err != nil {
+		t.Fatalf("preparing the keep-id ID mapping of %s: %v (context: %v)\n%s", image, err, setupCtx.Err(), output)
+	}
 	for _, mode := range []string{"control", "supervise"} {
 		t.Run(mode, func(t *testing.T) {
-			token := "gc-boxchannel-" + strings.ToLower(rand.Text())
 			dir := t.TempDir()
 			// Relabel an owned copy, never the shared Bazel output.
 			fixtureExecutable := filepath.Join(dir, "test-bin")
@@ -48,20 +54,14 @@ func TestTiniReapsOrphanWithoutStealingSupervisedChildStatus(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*testutil.ExecRaceTimeout)
 			defer cancel()
-			args := []string{
-				"run", "--rm", "--pull=never", "--name", token, "--label", "gc.boxchannel-test=" + token,
-				"--network=none", "--cap-drop=all", "--security-opt=no-new-privileges",
-				"--userns=keep-id:uid=1001,gid=1001", "--user=1001:1001", "--env=GOMAXPROCS=2",
-				"--volume", fixtureExecutable + ":/fixtures/test-bin:ro,Z", "--volume", dir + ":/fixture:rw,Z",
-			}
+			args := []string{"--volume", fixtureExecutable + ":/fixtures/test-bin:ro,Z", "--volume", dir + ":/fixture:rw,Z"}
 			if mode == "supervise" {
 				args = append(args, "--entrypoint=/usr/bin/tini", image, "--", "/fixtures/test-bin")
 			} else {
 				args = append(args, "--entrypoint=/fixtures/test-bin", image)
 			}
 			args = append(args, "-test.run=^TestBoxPID1Fixture$", "--", pid1FixtureMarker, mode, "/fixture")
-			t.Cleanup(func() { cleanupPID1Container(t, token) })
-			output, runErr := exec.CommandContext(ctx, "podman", args...).CombinedOutput()
+			output, runErr := runOwnedPID1Container(ctx, t, args...)
 			if ctx.Err() != nil {
 				t.Fatalf("owned PID1 fixture did not finish: %v\n%s", ctx.Err(), output)
 			}
@@ -78,6 +78,20 @@ func TestTiniReapsOrphanWithoutStealingSupervisedChildStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// runOwnedPID1Container runs one labeled container under the isolation and user
+// mapping every run of this proof shares, and registers its cleanup on t.
+func runOwnedPID1Container(ctx context.Context, t *testing.T, tail ...string) ([]byte, error) {
+	t.Helper()
+	token := "gc-boxchannel-" + strings.ToLower(rand.Text())
+	args := append([]string{
+		"run", "--rm", "--pull=never", "--name", token, "--label", "gc.boxchannel-test=" + token,
+		"--network=none", "--cap-drop=all", "--security-opt=no-new-privileges",
+		"--userns=keep-id:uid=1001,gid=1001", "--user=1001:1001", "--env=GOMAXPROCS=2",
+	}, tail...)
+	t.Cleanup(func() { cleanupPID1Container(t, token) })
+	return exec.CommandContext(ctx, "podman", args...).CombinedOutput()
 }
 
 func cleanupPID1Container(t *testing.T, token string) {
