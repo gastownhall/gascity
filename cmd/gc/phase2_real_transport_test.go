@@ -128,6 +128,13 @@ func launchPhase2RealTransportSession(t *testing.T, tc phase2ProviderCase, mater
 			ExpectedStartupPrompt:    expectedStartupPrompt,
 		}
 	}
+	// A Codex session that launches with a prompt takes its nudge in that
+	// prompt, so nothing is typed into the turn the prompt starts.
+	expectedInput := materialized.Nudge
+	if tc.family == "codex" && expectedStartupPrompt != "" && materialized.Nudge != "" {
+		expectedStartupPrompt += "\n\n" + materialized.Nudge
+		expectedInput = ""
+	}
 	if err := os.WriteFile(expectedPromptPath, []byte(expectedStartupPrompt), 0o644); err != nil {
 		return phase2RealTransportRun{
 			Transport:                "tmux",
@@ -142,7 +149,7 @@ func launchPhase2RealTransportSession(t *testing.T, tc phase2ProviderCase, mater
 			AutonomousPath:           autonomousPath,
 			ErrorStage:               "expected_prompt_write",
 			Error:                    err.Error(),
-			ExpectedInput:            materialized.Nudge,
+			ExpectedInput:            expectedInput,
 			ExpectedSessionOrigin:    materialized.Env["GC_SESSION_ORIGIN"],
 			ExpectedStartupDelivered: materialized.Env[startupPromptDeliveredEnv],
 			ExpectedStartupPrompt:    expectedStartupPrompt,
@@ -170,7 +177,7 @@ func launchPhase2RealTransportSession(t *testing.T, tc phase2ProviderCase, mater
 			AutonomousPath:           autonomousPath,
 			ErrorStage:               "provider",
 			Error:                    err.Error(),
-			ExpectedInput:            materialized.Nudge,
+			ExpectedInput:            expectedInput,
 			ExpectedSessionOrigin:    materialized.Env["GC_SESSION_ORIGIN"],
 			ExpectedStartupDelivered: materialized.Env[startupPromptDeliveredEnv],
 			ExpectedStartupPrompt:    expectedStartupPrompt,
@@ -218,7 +225,7 @@ func launchPhase2RealTransportSession(t *testing.T, tc phase2ProviderCase, mater
 	cfg.Env["GC_REAL_TRANSPORT_EXPECTED_PROMPT_PATH"] = expectedPromptPath
 	cfg.Env["GC_REAL_TRANSPORT_AUTONOMOUS_PATH"] = autonomousPath
 	cfg.Env["GC_REAL_TRANSPORT_STOP_PATH"] = stopPath
-	cfg.Env["GC_REAL_TRANSPORT_INPUT_LINES"] = strconv.Itoa(runtimeInputLineCount(materialized.Nudge))
+	cfg.Env["GC_REAL_TRANSPORT_INPUT_LINES"] = strconv.Itoa(runtimeInputLineCount(expectedInput))
 	if cfg.PromptFlag != "" {
 		cfg.Env["GC_REAL_TRANSPORT_STARTUP_PROMPT_SOURCE"] = "flag"
 	} else if cfg.PromptSuffix != "" {
@@ -243,7 +250,7 @@ func launchPhase2RealTransportSession(t *testing.T, tc phase2ProviderCase, mater
 			AutonomousPath:           autonomousPath,
 			ErrorStage:               "start",
 			Error:                    err.Error(),
-			ExpectedInput:            materialized.Nudge,
+			ExpectedInput:            expectedInput,
 			ExpectedSessionOrigin:    materialized.Env["GC_SESSION_ORIGIN"],
 			ExpectedStartupDelivered: materialized.Env[startupPromptDeliveredEnv],
 			ExpectedStartupPrompt:    expectedStartupPrompt,
@@ -293,7 +300,7 @@ func launchPhase2RealTransportSession(t *testing.T, tc phase2ProviderCase, mater
 		AutonomousPath:           autonomousPath,
 		ErrorStage:               errorStage,
 		Error:                    errorDetail,
-		ExpectedInput:            materialized.Nudge,
+		ExpectedInput:            expectedInput,
 		ObservedInput:            phase2ObservedNudgeText(observedInput),
 		ExpectedSessionOrigin:    materialized.Env["GC_SESSION_ORIGIN"],
 		ObservedSessionOrigin:    strings.TrimSpace(observedSessionOrigin),
@@ -381,7 +388,7 @@ func phase2RealTransportResult(tc phase2ProviderCase, run phase2RealTransportRun
 			fmt.Sprintf("startup elapsed = %s, want <= %s", run.StartElapsed, phase2RealTransportBound)).WithEvidence(evidence)
 	default:
 		return workertest.Pass(tc.profileID, workertest.RequirementRealTransportProof,
-			"production tmux runtime launched, delivered the command-line startup prompt, and preserved stdin nudge delivery deterministically").WithEvidence(evidence)
+			"production tmux runtime launched and delivered the startup prompt and nudge deterministically").WithEvidence(evidence)
 	}
 }
 
