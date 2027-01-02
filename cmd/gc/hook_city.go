@@ -78,13 +78,14 @@ func (h *hookCity) recorder() events.Recorder {
 }
 
 // claimOps returns claim ops whose session seams (the drain-pending probe, the
-// session work-dir lookup, the current-claim stamp and its clear, and the
-// work_started write, removal and read) answer through the invocation's one
-// session front door, whose claim store refs are read off its loaded config, whose
-// workflow input absence proof reads the stores of its city that could hold the
-// input (proveInputAbsentAcrossCity), and whose events
-// and continuation nudge reach the invocation's city without resolving it again. Every other
-// seam is left to its default (hookClaimOps.applyDefaults).
+// session work-dir lookup, the current-claim stamp and its clear, the
+// work_started write, removal and read, and the lane of an input holder)
+// answer through the invocation's one session front door, whose claim store
+// refs are read off its loaded config, whose workflow input absence proof reads
+// the stores of its city that could hold the input
+// (proveInputAbsentAcrossCity), and whose events and continuation nudge reach
+// the invocation's city without resolving it again. Every other seam is left to
+// its default (hookClaimOps.applyDefaults).
 func (h *hookCity) claimOps() hookClaimOps {
 	var ops hookClaimOps
 	ops.InvokedAt = h.invokedAt
@@ -138,6 +139,9 @@ func (h *hookCity) claimOps() hookClaimOps {
 	}
 	ops.ProveInputAbsent = func(ctx context.Context, ids []string) (bool, error) {
 		return proveInputAbsentAcrossCity(ctx, h.path, h.cfg, ids)
+	}
+	ops.HolderSharesLane = func(holder string, routeTargets []string) (bool, error) {
+		return holderSharesLaneVia(h.sessionFront, h.cfg, holder, routeTargets)
 	}
 	return ops
 }

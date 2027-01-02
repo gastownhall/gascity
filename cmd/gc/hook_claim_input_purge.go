@@ -32,12 +32,13 @@ const (
 
 // workflowInputVerdict is the claim-time input check's answer for one
 // candidate: the workflow root it resolved to ("" for a candidate outside any
-// workflow), the state of that root's input, and, for purged input, the ids
-// proven absent.
+// workflow), the state of that root's input, for purged input the ids proven
+// absent, and for complete input the assignees of its non-terminal members.
 type workflowInputVerdict struct {
 	RootID     string
 	State      workflowInputState
 	MissingIDs []string
+	Holders    []string
 }
 
 // workflowInputAbsenceProver reports whether every one of ids is proven to
