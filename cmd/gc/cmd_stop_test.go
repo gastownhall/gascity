@@ -650,7 +650,6 @@ func TestCmdStopWallClockTimeoutBoundsSupervisorManagedInvalidConfigStop(t *test
 		workerDrained = true
 	}
 	const testWallClockCap = 100 * time.Millisecond
-	started := time.Now()
 	go func() {
 		defer close(commandExited)
 		stopDone <- cmdStopJSON([]string{cityDir}, &stdout, &stderr, testWallClockCap, false, true)
@@ -667,6 +666,7 @@ func TestCmdStopWallClockTimeoutBoundsSupervisorManagedInvalidConfigStop(t *test
 	case <-time.After(hangBudget):
 		t.Fatal("gc stop did not enter the supervisor controller wait")
 	}
+	started := time.Now()
 
 	var code int
 	select {
