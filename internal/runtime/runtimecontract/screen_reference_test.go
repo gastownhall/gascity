@@ -76,6 +76,8 @@ func TestScreenReferenceIsConformant(t *testing.T) {
 		ReqObservationClearScrollback: true,
 		ReqConnectionExec:             true, ReqConnectionIdleBoundary: true, ReqProvisionBoxWithoutAgent: true, ReqObserveInventoryHasActivity: true,
 		ReqProvisionLaunchStartsAgent: true, ReqProvisionLaunchReplaces: true, ReqProvisionLaunchFreshOnly: true, ReqProvisionLaunchIdentity: true,
+		// The script does not declare program-status.
+		ReqPStatusAnswers: true, ReqPStatusFollowsReport: true, ReqPStatusMissingSession: true,
 		ReqFSHostSharedView: true, ReqFSHostSameUser: true, ReqFSHostLocal: true, ReqFSHostRunsWhatItCarries: true, ReqFSHostAgentPIDOnHost: true, ReqFSHostHomeView: true,
 		ReqServerStopIdempotent: true, ReqServerStartAfterStop: true, ReqServerStopEndsSession: true,
 		ReqServerStopSparesOtherCities: true,
