@@ -311,7 +311,7 @@ work_bead_still_resettable() {
     local current_status
     local current_assignee
 
-    CURRENT_BEAD_JSON=$(gc bd show "$bead_id" --json 2>/dev/null) || return 1
+    CURRENT_BEAD_JSON=$(gc bd show --json -- "$bead_id" 2>/dev/null) || return 1
     current_status=$(printf '%s\n' "$CURRENT_BEAD_JSON" | jq -r "$first_bead_jq | .status // empty" 2>/dev/null) || return 1
     current_assignee=$(printf '%s\n' "$CURRENT_BEAD_JSON" | jq -r "$first_bead_jq | .assignee // empty" 2>/dev/null) || return 1
 
@@ -400,7 +400,7 @@ probe_session_candidate() {
     local session_json
     local verdict
     PROBED_SESSION_TERMINAL=0
-    if ! session_json=$(gc bd show "$session_id" --json 2>/dev/null); then
+    if ! session_json=$(gc bd show --json -- "$session_id" 2>/dev/null); then
         if session_probe_failure_is_unverifiable "$session_id" "$assignee"; then
             note_unreadable_session_candidate "$session_id"
             return 2
@@ -530,7 +530,7 @@ reset_orphan_if_current() {
     fi
 
     reset_output=$(gc bd release-if-current "$bead_id" "$expected_assignee" ${scope_args[@]+"${scope_args[@]}"} 2>/dev/null) || return 1
-    reset_state=$(printf '%s\n' "$reset_output" | awk 'NF { print $1; exit }')
+    reset_state=$(awk 'NF { print $1; exit }' <<<"$reset_output")
     case "$reset_state" in
         released)
             # The cause rides metadata, not notes: a claim on a graph step of a
@@ -539,7 +539,7 @@ reset_orphan_if_current() {
             # --append-notes whole (notes have no representation in the class
             # store contract), while every store serves --set-metadata. The
             # value is text, so bd and the class store both keep a string.
-            if ! gc bd update "$bead_id" --set-metadata "gc.orphan_sweep_reason=orphan-sweep: reset from assignee $expected_assignee -- no live session matched" ${scope_args[@]+"${scope_args[@]}"} >/dev/null 2>&1; then
+            if ! gc bd update --set-metadata "gc.orphan_sweep_reason=orphan-sweep: reset from assignee $expected_assignee -- no live session matched" ${scope_args[@]+"${scope_args[@]}"} -- "$bead_id" >/dev/null 2>&1; then
                 echo "orphan-sweep: failed to record the reset cause on $bead_id" >&2
             fi
             return 0

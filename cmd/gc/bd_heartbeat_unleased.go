@@ -75,11 +75,12 @@ func bdHeartbeatCapabilityRefused(text string) bool {
 		(strings.Contains(msg, "not supported by the") && strings.Contains(msg, "not advertised"))
 }
 
-// heartbeatActor is the actor a heartbeat names for its claim, as bd resolves
-// it from the environment: BEADS_ACTOR, then the deprecated BD_ACTOR. bd falls
-// back to git's user.name and $USER past those, which gc does not reproduce,
-// so it returns "" there and no claim is checked on the caller's behalf.
-func heartbeatActor(env []string) string {
+// bdEnvActor is the actor a bd write names, as bd resolves it from the
+// environment: BEADS_ACTOR, then the deprecated BD_ACTOR. It is the actor a
+// heartbeat names for its claim and the one a claim records. bd falls back to
+// git's user.name and $USER past those, which gc does not reproduce, so it
+// returns "" there and no claim is checked or settled on the caller's behalf.
+func bdEnvActor(env []string) string {
 	if actor := hookClaimEnvValue(env, "BEADS_ACTOR"); actor != "" {
 		return actor
 	}
@@ -153,7 +154,7 @@ func answerBdHeartbeatRefusal(exitCode int, bdStdout, bdStderr *bytes.Buffer, id
 		return 0, false
 	}
 	refusal := errors.New(strings.TrimSpace(bdStderr.String() + "\n" + bdStdout.String()))
-	actor := heartbeatActor(env)
+	actor := bdEnvActor(env)
 	if actor == "" || !isHeartbeatCapabilityRefusal(refusal) {
 		return 0, false
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -53,6 +54,9 @@ type bdSplitCommand struct {
 	// vets every flag bd declares for the command except those in exclude.
 	only    []string
 	exclude []string
+	// wordsOnly forwards the command with words only: every flag, its own
+	// and bd's global ones, is refused, except a bare -h or --help.
+	wordsOnly bool
 	// judge, when set, decides the command; nil means it writes no field
 	// coordclass.Classify reads and no edge.
 	judge bdSplitJudge
@@ -86,7 +90,7 @@ var bdSplitAllowlist = map[string]bdSplitCommand{
 	"info":           {why: "read"},
 	"context":        {why: "read"},
 	"version":        {why: "read"},
-	"help":           {why: "help text"},
+	"help":           {wordsOnly: true, why: "help text for the commands its words name"},
 	"human":          {why: "help text"},
 	"prime":          {why: "prints workflow context"},
 	"history":        {why: "read"},
@@ -202,6 +206,8 @@ var bdSplitRefusedAliases = map[string]string{
 	"formula primitives": "an alias of formula schema, which is not allowlisted",
 	"backup add":         "an alias of backup init; use backup init",
 	"backup rm":          "an alias of backup remove, which is not allowlisted",
+	"bdp show":           "an alias of bdp get, which is refused",
+	"bdp patch":          "an alias of bdp update, which is refused",
 }
 
 // bdSplitRefusal is the decision for a command path that is not allowlisted.
@@ -313,6 +319,38 @@ var bdSplitRefusals = map[string]bdSplitRefusal{
 	// bead the binding holds bd would answer from the work store. It fails
 	// closed until it is vetted.
 	"versions": {"not vetted on split cities yet", bdSplitAltRequest},
+
+	// bd 1.5.0's credential verbs for an HTTP server (bd serve, a hosted
+	// beads service). They read no bead store; they fail closed until vetted.
+	// auth login is refused with its own reason: for a credentials-file
+	// section with method = helper, bd runs the helper in its foreground
+	// process group with the terminal and no timeout, so a gc bd run inside
+	// an agent session would wait on a prompt (a device code, a browser)
+	// nobody answers.
+	"auth":       {"HTTP server credential administration is not vetted on split cities yet", bdSplitAltRequest},
+	"auth login": {"for a method = helper section bd runs the credential helper in the foreground with the terminal and no timeout, so it can wait on a prompt (a device code, a browser) that no agent session answers", bdSplitAltRequest},
+
+	// bd 1.5.0's experimental BDP client verbs. They talk to the BDP service
+	// the workspace is connected to (bd connect), never to a local store, and
+	// gc routes none of that service's reads or writes.
+	"bdp":     {"it runs BDP primitives against a BDP service gc does not route; its create, put, update and delete write there unjudged", bdSplitAltRequest},
+	"call":    {"it calls any operation of the connected BDP service, which gc does not route, so gc cannot judge what it writes", bdSplitAltRequest},
+	"pull":    {"it streams the connected BDP service's events, which gc does not route; not vetted", bdSplitAltRequest},
+	"reflect": {"it lists what the connected BDP service offers, which gc does not route; not vetted", bdSplitAltRequest},
+	"asbuilt": {"it runs the connected BDP service's own command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+	"stdlib":  {"it runs the BDP standard library's command tree, which bd builds at run time without parsing its flags, so gc cannot judge it", bdSplitAltRequest},
+
+	// bd 1.5.0-rc.2's personal HTTP and BDP services: `remote` names them,
+	// logs in to them and picks defaults (the global -R/--remote selects one
+	// for a command and is refused with the other redirect flags, and a
+	// qualified //NAME/ID operand is refused with it:
+	// bdQualifiedOperandRefusal), and
+	// `disconnect` undoes `connect`. None of it touches a store gc routes; it
+	// fails closed until vetted. remote login is refused with its own reason,
+	// as auth login is.
+	"remote":       {"personal HTTP and BDP service administration (named services, their logins and defaults) is not vetted on split cities yet", bdSplitAltRequest},
+	"remote login": {"it reads a token from stdin or runs a credential helper's login, which can wait on input that no agent session answers, and it stores the credential in the OS keychain", bdSplitAltRequest},
+	"disconnect":   {"it detaches the workspace from the HTTP or BDP service bd connect attached, which gc does not route", bdSplitAltRequest},
 }
 
 // bdSplitRedirectFlags are the flags, on any command, that point bd at a
@@ -348,6 +386,16 @@ var bdSplitRedirectFlags = map[string]string{
 	"--discard-remote": "it replaces remote history",
 	"--destroy-token":  "it authorizes destroying a store",
 }
+
+// A qualified //NAME/ID operand (bd 1.5.0-rc.2, beads cmd/bd/qualified.go
+// planQualified) sends the command to the named remote NAME, as the global
+// -R/--remote does. doBd refuses one on every city before this gate runs
+// (bdQualifiedOperandRefusal). On a split city resolveBdSplitCommandFor also
+// refuses a //-prefixed operand in any bead-id position of an allowlisted
+// command (bdSplitIDOperandPaths), after -- and under an alias too: a bead id
+// never starts with //. The bdp verbs planQualified also reads are refused outright
+// here. planQualified reads only positional operands: a show --id value is a
+// literal local id, and bd itself refuses a // line in delete --from-file.
 
 // bdSplitReviewedPathFlags are path-shaped flags that do NOT redirect the
 // store, and why. TestGcBdSplitRefusesEveryRedirectFlag requires every
@@ -431,6 +479,9 @@ func bdSplitVetted(cmd bdSplitCommand, local map[string]bool, long string) (bool
 	if why, refused := bdSplitRedirectFlags[long]; refused {
 		return false, why
 	}
+	if cmd.wordsOnly {
+		return false, "the command takes command names only"
+	}
 	if !local[long] {
 		return true, "" // a global flag, not a redirect
 	}
@@ -468,6 +519,10 @@ func (a bdSplitArgs) Bool(long string) bool {
 	return ok && v == "true"
 }
 
+// bdSplitHelpWordsOnlyMsg refuses a flag on bd's help command on a split
+// city.
+const bdSplitHelpWordsOnlyMsg = "gc bd: `help` takes command names only on a split city. Nothing was written."
+
 // bdSplitResolution is a gc bd argv resolved against the allowlist.
 type bdSplitResolution struct {
 	path    string
@@ -476,12 +531,24 @@ type bdSplitResolution struct {
 	refusal string
 }
 
-// resolveBdSplitCommand resolves bdArgs exactly as the bd build inv describes
-// would, and checks the result against the allowlist.
-func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot string) bdSplitResolution {
+// bdUnvettedHelpRefusal is the refusal of --help, under a non-exact
+// admission, for a command whose identity the walk did not prove.
+const bdUnvettedHelpRefusal = "help for a bd command gc has not vetted for this build"
+
+// resolveBdSplitCommandFor resolves bdArgs exactly as the admitted pinned
+// inventory describes (never the binary's own tree), and checks the result
+// against the allowlist. Under a non-exact admission (adm.exact() false)
+// bd's tree may differ from the pin outside what gc bd forwards and routes
+// through, so --help is forwarded only for a command whose identity the
+// walk proved (adm.verified), the help path's alias check is waived only
+// for such a command, and bare `gc bd` runs bd's root only when the root's
+// runnable state is the pinned one.
+func resolveBdSplitCommandFor(adm bdSplitAdmission, bdArgs []string, scopeRoot string) bdSplitResolution {
+	inv := adm.inv
 	refuse := func(format string, a ...any) bdSplitResolution {
 		return bdSplitResolution{refusal: fmt.Sprintf(format, a...)}
 	}
+	verified := func(path string) bool { return adm.exact() || adm.verified[path] }
 	res, err := inv.Resolve(bdArgs)
 	if err != nil {
 		return refuse("gc bd: refused on this split city: bd would reject this argv (%v), and gc forwards only vetted commands and flags here. Nothing was written.", err)
@@ -494,6 +561,69 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 	if res.DisableFlagParsing {
 		r, _ := bdSplitRefusalFor(path)
 		return refuse("gc bd %s: refused on this split city: bd does not parse this command's flags, so gc cannot judge them; %s. Instead: %s. Nothing was written.", label, r.why, r.alt)
+	}
+	if bdSplitAllowlist[path].wordsOnly {
+		// bd's help command prints help for the command its words name;
+		// its own flags do other work. Only the words, and a bare -h or
+		// --help (help for help), are forwarded.
+		for _, tok := range bdArgs {
+			if strings.HasPrefix(tok, "-") && tok != "-h" && tok != "--help" {
+				return refuse("%s", bdSplitHelpWordsOnlyMsg)
+			}
+		}
+	}
+	if !adm.exact() && bdSplitAllowlist[path].wordsOnly && len(res.Positionals) > 0 {
+		// bd's help command prints the help of the command its words name:
+		// under a non-exact admission, only a command whose identity the
+		// walk proved.
+		if named, err := inv.Resolve(res.Positionals); err != nil || !verified(named.Path) || len(named.Positionals) > 0 {
+			return refuse("gc bd %s: refused on this split city: %s (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", strings.Join(bdArgs, " "), bdUnvettedHelpRefusal, bdPinnedBuildLabel(inv))
+		}
+	}
+	if res.Help {
+		// bd prints the found command's help and runs nothing. Resolve
+		// looked the command up as bd does (a leading -h or --help takes
+		// the next word during the lookup), so pflag's reading of the
+		// command words need not match here. Under a non-exact admission
+		// that is only a command whose identity the walk proved.
+		if !verified(path) {
+			return refuse("gc bd %s --help: refused on this split city: %s (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdUnvettedHelpRefusal, bdPinnedBuildLabel(inv))
+		}
+		// Under a non-exact admission gc vouches only for the pinned
+		// commands, and the build may list others below the command gc
+		// resolved (under a route node, new commands are allowed), so help
+		// is forwarded only with no word after the command.
+		if !adm.exact() && len(res.Positionals) > 0 {
+			return refuse("gc bd %s --help: refused on this split city: on this bd build gc forwards help only as `gc bd <command> --help`, with no argument after the command (this bd build differs from the pinned bd %s outside what gc bd forwards). Nothing was written.", label, bdPinnedBuildLabel(inv))
+		}
+		// Under an override, help is refused for an argv that carries a
+		// quarantined flag or route-node name in any way bd reads it, as the
+		// command itself is: in the flags bd's own lookup and parse read
+		// (Resolve), in a whole-argv parse, and in a short-flag run whose
+		// last flag takes the next argument (which the two read
+		// differently, and the non-help path refuses too).
+		if !adm.quarantine.empty() {
+			if quarantined, why, hit := adm.quarantine.hit(inv, path, bdResolvedFlags(res)); hit {
+				return refuse("%s", bdQuarantineRefusal(quarantined, why))
+			}
+			specs := inv.FlagSpecs(path)
+			parsed, err := bdflags.ParseArgs(specs, bdArgs)
+			if err != nil {
+				return refuse("gc bd %s --help: refused on this split city: %v, and this bd build has a quarantine, so gc forwards only an argv it can read. Nothing was written.", label, err)
+			}
+			if quarantined, why, hit := adm.quarantine.hit(inv, path, parsed); hit {
+				return refuse("%s", bdQuarantineRefusal(quarantined, why))
+			}
+			for _, tok := range bdArgs {
+				if tok == "--" {
+					break
+				}
+				if bdflags.ClusterTakesNextToken(specs, tok) {
+					return refuse("gc bd %s --help: refused on this split city: the short-flag run %q ends in a flag that takes the next argument, which bd's command lookup and its flag parser read differently, and this bd build has a quarantine. Spell the value flag on its own (-X value). Nothing was written.", label, tok)
+				}
+			}
+		}
+		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 	}
 	tokens := strings.Fields(path)
 	// The words that name the command, as pflag reads the argv (flag values
@@ -515,6 +645,12 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 	if err != nil {
 		return refuse("gc bd %s: refused on this split city: %v. Nothing was written.", label, err)
 	}
+	// Under an override, nothing the build changed is forwarded: not the
+	// command or a parent of it, and no flag of it in any spelling pflag
+	// reads (--name, --name=value, -x alone, in a run, -xVALUE, -x=value).
+	if quarantined, why, hit := adm.quarantine.hit(inv, path, parsed); hit {
+		return refuse("%s", bdQuarantineRefusal(quarantined, why))
+	}
 	if len(parsed.Positionals) < len(tokens) {
 		return refuse("gc bd %s: refused on this split city: bd's command lookup and its flag parser disagree about which arguments name the command. Nothing was written.", label)
 	}
@@ -526,9 +662,6 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 		if !slices.Contains(inv.Command(cmdPath).Aliases, word) {
 			return refuse("gc bd %s: refused on this split city: bd's command lookup and its flag parser disagree about which arguments name the command (%q is read as the command by one and as an argument by the other). Nothing was written.", label, word)
 		}
-		if res.Help {
-			continue
-		}
 		alias := strings.TrimSpace(strings.Join(tokens[:i], " ") + " " + word)
 		if mapped, ok := bdSplitAllowedAliases[alias]; ok && mapped == cmdPath {
 			continue
@@ -539,14 +672,13 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 		}
 		return refuse("gc bd %s: refused on this split city: %q is %s. gc forwards only explicitly vetted aliases here. Nothing was written.", alias, word, why)
 	}
-	if res.Help {
-		// bd prints the command's help and runs nothing.
-		return bdSplitResolution{path: path, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
-	}
 	cmd, allowed := bdSplitAllowlist[path]
 	if path == "" {
 		if len(res.Positionals) > 0 {
 			return refuse("gc bd %s: refused on this split city: %q is not a bd command. Nothing was written.", res.Positionals[0], res.Positionals[0])
+		}
+		if !adm.exact() && !adm.rootRunnable {
+			return refuse("gc bd: refused on this split city: this bd build's root does not run as the pinned bd %s's does, so gc does not forward a bare gc bd to it. Nothing was written.", bdPinnedBuildLabel(inv))
 		}
 		cmd, allowed = bdSplitCommand{why: "bd's root prints its help or version"}, true
 	}
@@ -565,6 +697,16 @@ func resolveBdSplitCommand(inv *bdflags.Inventory, bdArgs []string, scopeRoot st
 		if ok, why := bdSplitVetted(cmd, local, long); !ok {
 			return refuse("gc bd %s: refused on this split city: %s is not allowed here (%s). gc forwards only vetted flags for %s (%s). Nothing was written.", label, long, why, label, bdSplitAltRequest)
 		}
+	}
+	// A judged verb is refused when a bd read its judge runs (J) would
+	// carry something quarantined: gc cannot trust that read's answer.
+	for _, read := range bdSplitJudgeNeeds(path) {
+		if quarantined, why, hit := adm.quarantine.hitArgv(inv, read); hit {
+			return refuse("gc bd %s: refused on this split city: gc judges it by reading `%s`, and `%s` is quarantined for this bd build (%s); run `gc doctor` for the list. Nothing was written.", label, strings.Join(read, " "), quarantined, why)
+		}
+	}
+	if bdSplitQualifiedIDOperand(path, res.Positionals) {
+		return refuse("%s", bdQualifiedOperandRefusalMsg)
 	}
 	return bdSplitResolution{path: path, cmd: cmd, args: bdSplitArgs{flags: res.Flags, positionals: res.Positionals}}
 }
@@ -590,9 +732,10 @@ const (
 type bdClassGuardDeps struct {
 	// stdin is what bd would read; the guard reads it for import - and batch.
 	stdin io.Reader
-	// inventory returns the pinned inventory the bd gc is about to run
-	// matches (bd_inventory_trust.go), or an error.
-	inventory func() (*bdflags.Inventory, error)
+	// admission returns how the bd gc is about to run is admitted: the
+	// pinned inventory argv resolves against, and whether it matched
+	// exactly (bd_inventory_trust.go); or an error.
+	admission func() (bdSplitAdmission, error)
 	// read returns the bead id resolves to in the work store, collision-aware.
 	read func(id string) (beads.Bead, bdReadResult)
 	// endpoints reads edge endpoints across the city's WORK stores (the
@@ -647,6 +790,19 @@ func (in bdClassGuardInput) refuse(format string, a ...any) bdClassGuard {
 
 func (in bdClassGuardInput) pass() bdClassGuard { return bdClassGuard{args: in.bdArgs} }
 
+// bdUninventoriedRefusal is gc bd's refusal on a split city whose bd gc
+// cannot admit. The key facts come first (the gc_bd.refused event keeps 400
+// characters): the binary's reported version, path and short sha256, and at
+// most bdRefusalDiffLimit one-line differences from the closest pinned
+// build; then the pinned builds by version, and the closest one to install.
+func bdUninventoriedRefusal(err error) string {
+	var uerr *bdUninventoriedError
+	if errors.As(err, &uerr) {
+		return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins, because another build can have commands and flags gc has not vetted (supported: %s). %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", uerr, bdPinnedVersionList(), bdCapitalize(uerr.remedy))
+	}
+	return fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd build it pins, because another build can have commands and flags gc has not vetted (supported: %s). Run `gc doctor` to check this city's bd, %s, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err, bdPinnedVersionList(), bdInstallRemedy(""))
+}
+
 // bdClassFlipGuard is gc bd's split-city gate: the bd build check, the
 // allowlist, then the allowlisted command's judge. It runs after the by-id
 // door (maybeRouteBdByID), which has served or refused every binding resident
@@ -665,19 +821,23 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	if holds == nil {
 		return bdClassGuard{args: args}
 	}
-	if deps.inventory == nil {
+	if deps.admission == nil {
 		return bdClassGuard{kind: bdRefusalUninventoried, refusal: "gc bd: refused on this split city: gc could not determine which bd command tree it would run. Run `gc doctor` to check this city's bd. Nothing was written."}
 	}
-	inv, err := deps.inventory()
-	if err != nil || inv == nil {
-		return bdClassGuard{kind: bdRefusalUninventoried, refusal: fmt.Sprintf("gc bd: refused on this split city: %v. gc forwards gc bd only to a bd whose command tree matches a pinned, vetted inventory, because a different tree can have commands and flags gc has not vetted. Run `gc doctor` to see the differences, install a pinned bd build, or have the gc maintainers inventory this build (internal/bdflags/inventorygen). Nothing was written.", err)}
+	adm, err := deps.admission()
+	if err != nil || adm.inv == nil {
+		return bdClassGuard{kind: bdRefusalUninventoried, refusal: bdUninventoriedRefusal(err)}
 	}
-	res := resolveBdSplitCommand(inv, args, scopeRoot)
+	inv := adm.inv
+	res := resolveBdSplitCommandFor(adm, args, scopeRoot)
 	if res.refusal != "" {
 		return bdClassGuard{kind: bdRefusalAllowlist, path: res.path, refusal: res.refusal}
 	}
 	if res.cmd.judge == nil {
 		return bdClassGuard{args: args}
+	}
+	if q := adm.quarantine; !q.empty() && deps.bdRead != nil {
+		deps.bdRead = bdQuarantinedReads(q, inv, deps.bdRead)
 	}
 	judged := &bdJudgedFiles{}
 	g := res.cmd.judge(bdClassGuardInput{
@@ -686,6 +846,13 @@ func bdClassFlipGuard(cfg *config.City, scopeRoot string, bdArgs []string, deps 
 	})
 	if g.refusal == "" {
 		g = judged.pin(inv, res.path, g)
+	}
+	// A judge that forwards another argv (mol wisp gc becomes a delete)
+	// forwards nothing quarantined either.
+	if q := adm.quarantine; g.refusal == "" && !q.empty() && !slices.Equal(g.args, args) {
+		if quarantined, why, hit := q.hitArgv(inv, g.args); hit {
+			g = bdClassGuard{refusal: fmt.Sprintf("gc bd %s: refused on this split city: gc would forward `%s` in its place, and `%s` is quarantined for this bd build (%s); run `gc doctor` for the list. Nothing was written.", res.path, strings.Join(g.args, " "), quarantined, why)}
+		}
 	}
 	if g.refusal != "" {
 		g.kind, g.path = bdRefusalJudge, res.path

@@ -484,6 +484,14 @@ const InitiatorMetadataKey = "gc.initiator"
 // label off. It is a note for that person: nothing reads it to decide.
 const LaunchRefusedMetadataKey = "gc.launch_refused"
 
+// CityPresenceMetadataKey holds, on a city presence record (a bead labeled
+// gc:city-presence, internal/citypresence), the JSON record that says which
+// city uses the bead store, from which host and directory, as which scope (its
+// city store or a named rig's), and until when the record is live. A running
+// controller rewrites it every refresh, so it is one key: a write replaces the
+// whole record and can never leave half of an old one behind.
+const CityPresenceMetadataKey = "gc.city_presence"
+
 // OwnerNamespaceMetadataKey is the creation stamp a rig with federation =
 // "rig" writes on every row created through its guarded store: the rig's
 // identity namespace ("<rig>/" under the actor fold). It marks a gc-created row
@@ -673,6 +681,7 @@ var KnownMetadataKeys = []string{
 	CheckPathMetadataKey,
 	CheckTimeoutMetadataKey,
 	CityPathMetadataKey,
+	CityPresenceMetadataKey,
 	ClaimedAtMetadataKey,
 	ClaimGenerationMetadataKey,
 	ClosedByAttemptMetadataKey,

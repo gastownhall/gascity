@@ -146,9 +146,11 @@ func (s *fullScanHookStore) List(q ListQuery) ([]Bead, error) {
 	return out, err
 }
 
-// A requested run that discards its merge, because a full Prime that listed
-// before the request merged first, re-arms the request: the run whose list
-// read comes after the request is still owed.
+// A requested run that discards its merge, because a full Prime started
+// beside it merged first, re-arms the request: the run whose list read comes
+// after the request is still owed. A reconcile no longer starts beside a full
+// Prime in flight (beginReconcile), so the Prime here is the one that can
+// still start beside a reconcile: an explicit Prime.
 func TestRequestReconcileSurvivesARunThatDiscardsItsMerge(t *testing.T) {
 	backing := &fullScanHookStore{MemStore: NewMemStore()}
 	cs := NewCachingStoreForTest(backing, nil)
@@ -156,17 +158,58 @@ func TestRequestReconcileSurvivesARunThatDiscardsItsMerge(t *testing.T) {
 		t.Fatalf("Prime: %v", err)
 	}
 	var calls atomic.Int32
-	primeListed := make(chan struct{})
 	reconcileListed := make(chan struct{})
 	primeDone := make(chan struct{})
 	backing.onList = func() {
-		switch calls.Add(1) {
-		case 1: // the full Prime's list
-			close(primeListed)
-			<-reconcileListed
-		case 2: // the requested reconcile's list
+		if calls.Add(1) == 1 { // the requested reconcile's list
 			close(reconcileListed)
 			<-primeDone
+		}
+	}
+	row, err := backing.Create(Bead{Title: "committed before the request"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.RequestReconcile()
+	done := make(chan struct{})
+	go func() {
+		cs.reconcileIfDue(time.Now())
+		close(done)
+	}()
+	<-reconcileListed
+	if err := cs.Prime(context.Background()); err != nil { // merges first
+		t.Fatalf("second Prime: %v", err)
+	}
+	close(primeDone)
+	<-done
+	backing.onList = nil
+	if d := cs.nextReconcileDelay(time.Now()); d != 0 {
+		t.Fatalf("delay after a requested run discarded its merge = %v, want the request still due", d)
+	}
+	cs.reconcileIfDue(time.Now())
+	if _, err := cs.Get(row.ID); err != nil {
+		t.Fatalf("the re-armed run did not cache the row: %v", err)
+	}
+}
+
+// A reconcile requested while a full Prime that listed before the request is
+// still in flight does not run beside it (beginReconcile): the request is not
+// spent on a scan the Prime's merge would only discard. It stays due, and the
+// run once the Prime has finished lists after it and caches the row the
+// Prime's list missed.
+func TestRequestReconcileWaitsOutAFullPrimeInFlight(t *testing.T) {
+	backing := &fullScanHookStore{MemStore: NewMemStore()}
+	cs := NewCachingStoreForTest(backing, nil)
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	var calls atomic.Int32
+	primeListed := make(chan struct{})
+	releasePrime := make(chan struct{})
+	backing.onList = func() {
+		if calls.Add(1) == 1 { // the full Prime's list
+			close(primeListed)
+			<-releasePrime
 		}
 	}
 	var wg sync.WaitGroup
@@ -184,22 +227,22 @@ func TestRequestReconcileSurvivesARunThatDiscardsItsMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs.RequestReconcile()
-	done := make(chan struct{})
-	go func() {
-		cs.reconcileIfDue(time.Now())
-		close(done)
-	}()
-	<-reconcileListed
-	wg.Wait() // the Prime merged first
-	close(primeDone)
-	<-done
+	cs.reconcileIfDue(time.Now())
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("a requested reconcile listed beside a full Prime in flight (%d full scans), want it to wait", got)
+	}
+	if d := cs.nextReconcileDelay(time.Now()); d != 0 {
+		t.Fatalf("delay while the Prime is in flight = %v, want the request still due", d)
+	}
+	close(releasePrime)
+	wg.Wait()
 	backing.onList = nil
 	if d := cs.nextReconcileDelay(time.Now()); d != 0 {
-		t.Fatalf("delay after a requested run discarded its merge = %v, want the request still due", d)
+		t.Fatalf("delay after the Prime finished = %v, want the request still due", d)
 	}
 	cs.reconcileIfDue(time.Now())
 	if _, err := cs.Get(row.ID); err != nil {
-		t.Fatalf("the re-armed run did not cache the row: %v", err)
+		t.Fatalf("the requested run after the Prime did not cache the row: %v", err)
 	}
 }
 

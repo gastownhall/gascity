@@ -107,7 +107,7 @@ set_rig_args() {
     [ -n "$_prefix" ] && [ "$_prefix" != "$1" ] || return 0
     _rig="$(printf '%s' "$RIGS_JSON" \
         | jq -r --arg p "$_prefix" '(.rigs // [])[] | select(.prefix == $p and (.hq != true)) | .name' 2>/dev/null \
-        | head -1)"
+        | sed -n '1p')"
     if [ -n "$_rig" ]; then
         RIG_ARG1="--rig"
         RIG_ARG2="$_rig"
@@ -162,7 +162,7 @@ while IFS= read -r gate_id; do
     # Re-fetch authoritative gate details: the bead.created payload omits
     # the gate type, so the event alone cannot tell a human gate from a timer/gh
     # gate. `gc bd show --json` returns an array; normalize to the first row.
-    GATE_JSON="$(gc bd show "$gate_id" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} --json 2>/dev/null \
+    GATE_JSON="$(gc bd show ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} --json -- "$gate_id" 2>/dev/null \
         | jq -c 'if type == "array" then .[0] else . end' 2>/dev/null)" || continue
     [ -n "$GATE_JSON" ] && [ "$GATE_JSON" != "null" ] || continue
 

@@ -11,6 +11,8 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/readywork"
+	"github.com/gastownhall/gascity/internal/storeref"
+	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
 var _ api.ReadyWorkReader = (*controllerState)(nil)
@@ -129,6 +131,7 @@ func (cs *controllerState) ReadyWork(ctx context.Context, q readywork.Query) ([]
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
+	ctx = readywork.WithLegNotices(ctx, countReadyLegNotice)
 	var rows []readywork.ReadyBead
 	var err error
 	// The refusal outranks an error from the same read: a read taken under a
@@ -146,6 +149,14 @@ func (cs *controllerState) ReadyWork(ctx context.Context, q readywork.Query) ([]
 		return nil, err
 	}
 	return rows, nil
+}
+
+// countReadyLegNotice counts a store a ready-work read answered as empty
+// instead of failing on (readywork.LegNotice) in gc.ready.leg_notices.total, by
+// leg and reason. The read also relays the notice to the CLI, which warns; the
+// counter is how a controller-side operator finds a sparse lane read as empty.
+func countReadyLegNotice(n readywork.LegNotice) {
+	telemetry.RecordReadyLegNotice(context.Background(), n.Leg, n.Reason)
 }
 
 // readyWorkScopedStore binds one leg's store to a request; a variable so a test
@@ -197,19 +208,38 @@ func (cs *controllerState) readyWorkLegs(ctx context.Context) ([]readywork.Leg, 
 }
 
 // readyLegsBoundTo returns legs with each store bound to ctx, so a request that
-// ends (the CLI's timeout, a client that hangs up) stops its leg reads. A
-// bd-backed store is read through a clone whose bd subprocesses ctx kills
-// (scopedStoreLike). A store that runs no subprocess, such as a native one, has
-// no clone and is read as held: readywork starts no read on it once ctx ends,
-// but a read already inside it runs to its end, beside the in-process read the
-// CLI falls back to. The legs are bound after they are planned, because the
-// plan tells legs apart by the identity of the stores held.
+// ends (the CLI's timeout, a client that hangs up) stops its leg reads,
+// including the one in flight. A bd-backed store is read through a clone whose
+// bd subprocesses ctx kills (scopedStoreLike). A store that runs no subprocess
+// is read through a view of the store held whose live reads run under ctx
+// (beads.BindReadContext), behind the same policy layer and, under the
+// split-strict gate, the same side of the same projection: a native store's
+// read in flight is canceled with the request, so a `gc ready` that gave up on
+// the controller and reads in-process is the only full read left running. The
+// view shares the store it views — the cache, the connection pool, the
+// reconnect gate — whose own readers (the cache's reconcile, the demand lane,
+// the census) keep their own contexts, and its policy layer is borrowed, so
+// nothing that closes the handle closes the store. A store neither can bind (a
+// ProxiedStore, a typed class handle) is read as held: readywork starts no
+// read on it once ctx ends, but a read already inside it runs to its end. The
+// legs are bound after they are planned, because the plan tells legs apart by
+// the identity of the stores held.
 func readyLegsBoundTo(ctx context.Context, cityPath string, cfg *config.City, legs []readywork.Leg) ([]readywork.Leg, error) {
 	bound := make([]readywork.Leg, len(legs))
 	for i, leg := range legs {
 		scoped, err := readyWorkScopedStore(ctx, cityPath, cfg, leg.Store)
 		if err != nil {
 			return nil, fmt.Errorf("%s store: binding to the request: %w", leg.Label, err)
+		}
+		if scoped == nil {
+			existing, regate := storeref.Unview(splitStrictSeam, leg.Store)
+			inner, policy, policyWrapped := unwrapBeadPolicyStore(existing)
+			if view, ok := beads.BindReadContext(ctx, inner); ok {
+				if policyWrapped {
+					view = borrowedStoreWithBeadPolicies(view, policy.cfg)
+				}
+				scoped = regate(view)
+			}
 		}
 		if scoped != nil {
 			leg.Store = scoped

@@ -464,19 +464,22 @@ func TestInitStorageSplitWritesTheBornSplitBlock(t *testing.T) {
 // Enterprise build reports 1.3.0, and an OSS build from main reports 1.3.2
 // with another tree, so a version floor alone misjudges both.
 func TestInitStorageSplitJudgesTheBDByItsCommandTree(t *testing.T) {
+	upgrade := "upgrade bd to " + bdOSSPinnedBuilds()[0].PinnedVersion()
 	for _, tc := range []struct {
 		name, version, inventory string
 		wantSplit                bool
+		// remedy is what the held notice tells the operator to do.
+		remedy string
 	}{
-		{name: "OSS 1.3.0 has no pinned tree", version: "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)"},
-		{name: "OSS 1.3.1 has 1.3.2's tree but predates the floor", version: "bd version 1.3.1 (c1c4b642a: HEAD@c1c4b642ac1c)", inventory: "bd-1.3.2"},
+		{name: "OSS 1.3.0 has no pinned tree", version: "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)", remedy: upgrade},
+		{name: "OSS 1.3.1 has 1.3.2's tree but predates the floor", version: "bd version 1.3.1 (c1c4b642a: HEAD@c1c4b642ac1c)", inventory: "bd-1.3.2", remedy: upgrade},
 		{name: "OSS 1.3.2", version: "bd version 1.3.2 (9b65b9e19: HEAD@9b65b9e198ac)", inventory: "bd-1.3.2", wantSplit: true},
 		{name: "OSS 1.3.3 has 1.3.4's tree", version: "bd version 1.3.3 (e86e46fd4: HEAD@e86e46fd462c)", inventory: "bd-1.3.4", wantSplit: true},
 		{name: "OSS 1.3.4", version: "bd version 1.3.4 (7ef2fd05e: HEAD@7ef2fd05eb0c)", inventory: "bd-1.3.4", wantSplit: true},
 		{name: "the pinned Enterprise 1.3.0 build", version: "bd version 1.3.0 (Enterprise dev, Observer unknown; 77612097cec0: enterprise@77612097cec0)", inventory: "bd-1.3.0-enterprise-77612097cec0", wantSplit: true},
-		{name: "an Enterprise build with no pinned tree", version: "bd version 1.3.0 (Enterprise dev, Observer unknown; d4c35678ec5e: enterprise@d4c35678ec5e)"},
-		{name: "an OSS main build reporting 1.3.2 with another tree", version: "bd version 1.3.2 (dev)"},
-		{name: "a release gc pins no tree for yet", version: "bd version 1.4.0"},
+		{name: "an Enterprise build with no pinned tree", version: "bd version 1.3.0 (Enterprise dev, Observer unknown; d4c35678ec5e: enterprise@d4c35678ec5e)", remedy: upgrade},
+		{name: "an OSS main build reporting 1.3.2 with another tree", version: "bd version 1.3.2 (dev)", remedy: upgrade},
+		{name: "a release gc pins no tree for yet", version: "bd version 1.4.1", remedy: "install bd 1.4.2"},
 		{name: "an unversioned build with a pinned tree", version: "bd (development build)", inventory: "bd-1.3.4", wantSplit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -502,7 +505,7 @@ func TestInitStorageSplitJudgesTheBDByItsCommandTree(t *testing.T) {
 			if cfg.Storage != nil {
 				t.Fatalf("a split request on %s wrote [storage] %+v; want single-store", tc.version, cfg.Storage)
 			}
-			for _, want := range []string{bd, "single-store", "1.3.2", "upgrade bd", "gc storage migrate"} {
+			for _, want := range []string{bd, "single-store", tc.remedy, "gc storage migrate"} {
 				if !strings.Contains(stderr, want) {
 					t.Errorf("stderr %q does not mention %q", stderr, want)
 				}
@@ -832,9 +835,13 @@ func TestInitSplitFloorAppliesToOSSPinnedInventoriesOnly(t *testing.T) {
 	sawEnterpriseBelowFloor := false
 	for _, inv := range bdflags.Inventories() {
 		t.Run(inv.Name, func(t *testing.T) {
-			stubInitBDVersion(t, "bd version "+inv.Version)
+			stubInitBDVersion(t, "bd version "+inv.PinnedVersion())
 			stubInitSplitBDJudge(t, inv.Name, nil)
-			belowFloor := compareVersions(inv.Version, initSplitBDMinVersion) < 0
+			cmp, err := bdflags.CompareBdVersions(inv.PinnedVersion(), initSplitBDMinVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			belowFloor := cmp < 0
 			enterprise := inventoryIsEnterprise(inv)
 			if belowFloor && enterprise {
 				sawEnterpriseBelowFloor = true
@@ -842,12 +849,12 @@ func TestInitSplitFloorAppliesToOSSPinnedInventoriesOnly(t *testing.T) {
 			notice := splitBDFloorHold().notice()
 			if wantAdmit := enterprise || !belowFloor; wantAdmit {
 				if notice != "" {
-					t.Errorf("bd v%s matching %s (enterprise=%t) held single-store: %s", inv.Version, inv.Name, enterprise, notice)
+					t.Errorf("bd v%s matching %s (enterprise=%t) held single-store: %s", inv.PinnedVersion(), inv.Name, enterprise, notice)
 				}
 				return
 			}
 			if notice == "" {
-				t.Fatalf("OSS bd v%s matching pinned %s admitted to split; the v%s floor holds OSS releases below it single-store", inv.Version, inv.Name, initSplitBDMinVersion)
+				t.Fatalf("OSS bd v%s matching pinned %s admitted to split; the v%s floor holds OSS releases below it single-store", inv.PinnedVersion(), inv.Name, initSplitBDMinVersion)
 			}
 			for _, want := range []string{"single-store", "upgrade bd", initSplitBDMinVersion} {
 				if !strings.Contains(notice, want) {
@@ -866,14 +873,26 @@ func TestInitSplitFloorAppliesToOSSPinnedInventoriesOnly(t *testing.T) {
 // OSS 1.3.0 (no pinned tree) and OSS 1.3.1 (1.3.2's tree, below the floor)
 // start single-store with the upgrade hint, and OSS 1.3.2 is admitted.
 func TestResolveInitStorageSplitAdmissionRuling(t *testing.T) {
+	upgrade := "upgrade bd to " + bdOSSPinnedBuilds()[0].PinnedVersion()
 	for _, tc := range []struct {
 		name, version, inventory string
 		wantSplit                bool
+		// want lists what a held notice names besides "single-store" and
+		// "gc storage migrate".
+		want []string
 	}{
 		{name: "enterprise 1.3.0 pinned tree", version: "bd version 1.3.0 (Enterprise dev, Observer unknown; 77612097cec0: enterprise@77612097cec0)", inventory: "bd-1.3.0-enterprise-77612097cec0", wantSplit: true},
-		{name: "OSS 1.3.0", version: "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)"},
-		{name: "OSS 1.3.1", version: "bd version 1.3.1 (c1c4b642a: HEAD@c1c4b642ac1c)", inventory: "bd-1.3.2"},
+		{name: "OSS 1.3.0", version: "bd version 1.3.0 (f45b249ce: HEAD@f45b249ce6b4)", want: []string{upgrade}},
+		{name: "OSS 1.3.1", version: "bd version 1.3.1 (c1c4b642a: HEAD@c1c4b642ac1c)", inventory: "bd-1.3.2", want: []string{upgrade, "v" + initSplitBDMinVersion}},
 		{name: "OSS 1.3.2", version: "bd version 1.3.2 (9b65b9e19: HEAD@9b65b9e198ac)", inventory: "bd-1.3.2", wantSplit: true},
+		// A prerelease of the floor orders below it by semver precedence
+		// (compareVersions read 1.3.2-rc.1 as 1.3.2.1, above the floor).
+		{name: "OSS 1.3.2-rc.1, a prerelease of the floor", version: "bd version 1.3.2-rc.1 (dev)", inventory: "bd-1.3.2", want: []string{upgrade, "v" + initSplitBDMinVersion}},
+		{name: "OSS 1.3.3-rc.1, a prerelease above the floor", version: "bd version 1.3.3-rc.1 (dev)", inventory: "bd-1.3.2", wantSplit: true},
+		// A version gc cannot order is held, never guessed above the floor.
+		{name: "unorderable version", version: "bd version 1.3.x (dev)", inventory: "bd-1.3.2", want: []string{"cannot order", `"1.3.x"`, "install a bd build gc supports: " + bdPinnedVersionList()}},
+		// At the floor exactly, on a later pinned tree: admitted.
+		{name: "OSS 1.3.2 on 1.3.4's tree", version: "bd version 1.3.2 (dev)", inventory: "bd-1.3.4", wantSplit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("GC_BEADS", "bd")
@@ -894,7 +913,7 @@ func TestResolveInitStorageSplitAdmissionRuling(t *testing.T) {
 			if storage != nil {
 				t.Fatalf("storage = %+v; want single-store", storage)
 			}
-			for _, want := range []string{"single-store", "upgrade bd", "v" + initSplitBDMinVersion, "gc storage migrate"} {
+			for _, want := range append([]string{"single-store", "gc storage migrate"}, tc.want...) {
 				if !strings.Contains(notice, want) {
 					t.Errorf("notice %q does not mention %q", notice, want)
 				}
@@ -1028,7 +1047,7 @@ func TestInitFromSplitStorageNoticeAppliesPlainInitAdmission(t *testing.T) {
 				stubInitSplitBDJudge(t, "", nil)
 				return bd
 			},
-			wantNotice: []string{"matches no pinned gc bd inventory", "single-store", "upgrade bd"},
+			wantNotice: []string{"matches no pinned gc bd inventory", "single-store", "upgrade bd to " + bdOSSPinnedBuilds()[0].PinnedVersion()},
 		},
 		{
 			name:   "remote session runtime",

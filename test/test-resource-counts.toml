@@ -67,6 +67,17 @@ resource = "net_listen"
 calls = 1
 
 [[count]]
+path = "cmd/gc/bd_help_flag_lookup_realbd_integration_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
+
+[[count]]
+path = "cmd/gc/bd_schema_gap_proxied_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
 path = "cmd/gc/beads_provider_lifecycle_initlock_unix_test.go"
 resource = "slow_process_gate"
 calls = 1
@@ -120,7 +131,7 @@ medium = 1
 [[count]]
 path = "cmd/gc/beads_provider_lifecycle_test.go"
 resource = "subprocess"
-calls = 51
+calls = 52
 medium = 8
 
 [[count]]
@@ -128,6 +139,11 @@ path = "cmd/gc/beads_provider_ready_topology_test.go"
 resource = "subprocess"
 calls = 1
 medium = 1
+
+[[count]]
+path = "cmd/gc/beads_provider_recover_cooldown_test.go"
+resource = "subprocess"
+calls = 1
 
 [[count]]
 path = "cmd/gc/beads_provider_script_scope_lifecycle_linux_test.go"
@@ -850,7 +866,47 @@ calls = 1
 
 [[count]]
 path = "cmd/gc/dolt_recover_managed_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_managed_test.go"
 resource = "subprocess"
+calls = 2
+
+[[count]]
+path = "cmd/gc/dolt_recover_slow_probe_test.go"
+resource = "slow_process_gate"
+calls = 5
+
+[[count]]
+path = "cmd/gc/dolt_recover_slow_probe_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_slow_probe_test.go"
+resource = "syscall_listen"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_unresponsive_reset_test.go"
+resource = "fixed_sleep"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_unresponsive_reset_test.go"
+resource = "slow_process_gate"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_unresponsive_reset_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
+path = "cmd/gc/dolt_recover_unresponsive_test.go"
+resource = "net_listen"
 calls = 2
 
 [[count]]
@@ -1506,6 +1562,11 @@ calls = 1
 [[count]]
 path = "cmd/gc/supervisor_tmux_sockets_test.go"
 resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "cmd/gc/symlink_preflight_test.go"
+resource = "listener_helper"
 calls = 1
 
 [[count]]
@@ -2203,6 +2264,18 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/beads/library_backend_delegated_auth_integration_test.go"
+resource = "fixed_sleep"
+calls = 2
+tagged = true
+
+[[count]]
+path = "internal/beads/library_backend_delegated_auth_integration_test.go"
+resource = "subprocess"
+calls = 6
+tagged = true
+
+[[count]]
 path = "internal/beads/native_dolt_store_claim_role_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -2217,6 +2290,23 @@ tagged = true
 path = "internal/beads/native_dolt_store_reconnect_test.go"
 resource = "fixed_sleep"
 calls = 4
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "fixed_sleep"
+calls = 1
+tagged = true
+
+[[count]]
+path = "internal/beads/native_list_remote_full_scan_integration_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
+
+[[count]]
+path = "internal/beads/native_list_remote_one_read_test.go"
+resource = "http_test_server"
+calls = 1
 
 [[count]]
 path = "internal/beads/proxied_admission_test.go"
@@ -2243,6 +2333,11 @@ calls = 1
 path = "internal/bootstrap/packs/core/escalate_script_test.go"
 resource = "subprocess"
 calls = 1
+
+[[count]]
+path = "internal/bootstrap/packs/core/scope_bd_script_test.go"
+resource = "subprocess"
+calls = 2
 
 [[count]]
 path = "internal/builtinpacks/filemode_windows_test.go"
@@ -2838,7 +2933,7 @@ calls = 1
 [[count]]
 path = "internal/runtime/proctable/kill_unix_test.go"
 resource = "subprocess"
-calls = 2
+calls = 4
 
 [[count]]
 path = "internal/runtime/proctable/kill_windows_test.go"
@@ -3572,7 +3667,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/beads_proxied_suspension_quiescence_test.go"
 resource = "fixed_sleep"
-calls = 2
+calls = 3
 tagged = true
 
 [[count]]

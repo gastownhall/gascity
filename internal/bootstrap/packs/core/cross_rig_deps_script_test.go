@@ -73,7 +73,14 @@ func TestCrossRigDepsConvertsExternalBlockOnQueryHit(t *testing.T) {
 	binDir, logPath := fakeGCBin(t, `case "$*" in
 bd\ query\ status=closed*) printf '[{"id":"ga-blocker","status":"closed"}]\n' ;;
 rig\ list*) printf '{"rigs":[]}\n' ;;
-bd\ dep\ list\ ga-blocker*) printf '[{"id":"external:dep-1"}]\n' ;;
+bd\ dep\ list\ *)
+    # The id is the one argument after a whole "--".
+    id=''; seen=''
+    for a in "$@"; do
+        if [ -n "$seen" ]; then id="$a"; break; fi
+        [ "$a" = "--" ] && seen=1
+    done
+    [ "$id" = ga-blocker ] && printf '[{"id":"external:dep-1"}]\n' ;;
 bd\ dep\ remove*) ;;
 bd\ dep\ add*) ;;
 esac
@@ -90,10 +97,10 @@ exit 0
 	if readErr != nil {
 		t.Fatalf("read gc log: %v", readErr)
 	}
-	if !strings.Contains(string(logged), "gc bd dep remove external:dep-1 external:ga-blocker") {
+	if !strings.Contains(string(logged), "gc bd dep remove -- external:dep-1 external:ga-blocker") {
 		t.Fatalf("expected the blocks dep to be removed, got:\n%s", logged)
 	}
-	if !strings.Contains(string(logged), "gc bd dep add external:dep-1 external:ga-blocker --type=related") {
+	if !strings.Contains(string(logged), "gc bd dep add --type=related -- external:dep-1 external:ga-blocker") {
 		t.Fatalf("expected the related dep to be added, got:\n%s", logged)
 	}
 }

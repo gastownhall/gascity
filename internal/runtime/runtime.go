@@ -875,6 +875,38 @@ type DialogProvider interface {
 	DismissKnownDialogs(ctx context.Context, name string, timeout time.Duration) error
 }
 
+// MidSessionDialogDismisser is an optional extension for runtimes that can
+// clear, on a running session and outside any nudge, a blocking dialog
+// [DismissMidSessionDialogs] knows: the provider session-limit chooser, the
+// token-ceiling resume selector and the feedback prompt. It is not
+// [DialogProvider], which runs the startup dialog chain; that chain's
+// rate-limit step answers a different menu and would pick the wrong option
+// on these.
+//
+// It looks at the session's visible screen first and sends nothing unless
+// one of those dialogs is its active bottom block ([MidSessionDialogShowing]).
+// Then it takes the lock the runtime's nudges take for that session, looks
+// again under it, and sends that dialog's keys, so a nudge clearing the same
+// dialog never types its keys a second time into the prompt. dismissed
+// reports whether it sent them. A non-nil err means the look, the lock or
+// the send failed. Under a runtime input fence in ctx every key it sends is
+// fenced.
+//
+// Composites do not implement it: it is read on the session's routed leaf
+// ([MidSessionDialogDismisserFor]).
+type MidSessionDialogDismisser interface {
+	DismissMidSessionDialog(ctx context.Context, name string) (dismissed bool, err error)
+}
+
+// MidSessionDialogDismisserFor returns the [MidSessionDialogDismisser] of the
+// backend serving session name, the leaf [ResolveBackend] names, and false
+// when that backend has none.
+func MidSessionDialogDismisserFor(p Provider, name string) (MidSessionDialogDismisser, bool) {
+	leaf, _, _ := ResolveBackend(p, name)
+	d, ok := leaf.(MidSessionDialogDismisser)
+	return d, ok
+}
+
 // SessionRosterProvider is an optional extension for providers whose
 // per-session attribute reads are otherwise expensive (e.g. one subprocess
 // fork per call). Callers iterating a full session roster should prefer

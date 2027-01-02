@@ -33,7 +33,7 @@ next to that code; read the matching file before changing it.
 | `internal/runtime/acp/` | `internal/runtime/acp/AGENTS.md` |
 | Session creation or lifecycle from `cmd/gc` or `internal/api` | `internal/worker/AGENTS.md` |
 | `internal/cliauth/`, `gc login`, `gc whoami` | `internal/cliauth/AGENTS.md` |
-| `scripts/`, test runners, or git hooks | `scripts/AGENTS.md` |
+| Shell, `scripts/`, test runners, hooks | `scripts/AGENTS.md` |
 | Any test | `TESTING.md` |
 | Anything under `docs/` | `.claude/skills/gascity-docs/SKILL.md` |
 | New SDK surface or a new primitive | `engdocs/contributors/primitive-test.md` |
@@ -226,8 +226,8 @@ becoming more useful as models improve — it becomes LESS useful instead.
 - `cobra` for CLI, `github.com/BurntSushi/toml` for config
 - Atomic file writes: temp file → `os.Rename`
 - No panics in library code — return errors
-- Windows `gc init`/`gc start` require symlinks;
-  give Developer Mode/elevation guidance, never copy.
+- Windows without symlinks: refuse Git < 2.54, warn;
+  no formula links, junction skills, never copy.
 - Error messages include context: `fmt.Errorf("adding rig %q: %w", name, err)`
 - Don't swallow errors: no silently filled-in defaults, masked decode
   failures, or ignored timeouts.

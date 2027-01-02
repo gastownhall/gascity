@@ -105,6 +105,7 @@ differs, fix code and prove the row with a test.
 | RUNTIME-SEL-010 | Tmux socket defaults to city name | The tmux provider's socket name defaults to the city name when session config does not set one, so cities never share a default tmux server. | `cmd/gc/providers.go` (`tmuxConfigFromSession`); `cmd/gc/providers_test.go` `TestTmuxConfigFromSessionDefaultsSocketToCityName` |
 | RUNTIME-SEL-012 | Cloudflare delivery independence | The Cloudflare runtime ships as the `runtime-cloudflare` pack (gascity-packs), not a gascity builtin: a nested Go module with zero gascity imports emits `gc-runtime-cloudflare` speaking RPP v0, and `[runtimes.cloudflare]` resolves `session = "cloudflare"` to it per city (RUNTIME-SEL-011). `internal/runtime/cloudflare` is deleted; bumping the pack changes runtime behavior under an unchanged `gc` binary (RUNTIME-PLAN-004, now landed). A city without the pack that selects `cloudflare` falls through to the tmux fallback (RUNTIME-SEL-006). | `cmd/gc/runtime_registry.go`; `cmd/gc/runtime_registry_test.go` `TestCloudflareIsNoLongerABuiltin`; pack + RPP conformance: `gascity-packs/runtime-cloudflare/` (`conformance.sh` → `gc runtime check`) |
 | RUNTIME-SEL-011 | Pack-declared runtimes | `[runtimes.<name>]` in pack.toml (required `command`, pack-relative or PATH name; `protocol`, version 0 only) composes into `City.Runtimes` city-wide — rig-imported packs included — with invalid names/commands/protocols and conflicting re-declarations failing composition (identical diamond re-declarations dedupe). `runtimeRegistryForCity` registers each name on a clone of the builtin registry (the global registry is never mutated; concurrent cities stay isolated), resolving to the exec proxy bound to the declared command; builtin-name collisions fail city config load (every loader, the controller's hot-reload included) and provider construction; dedupe is same-pack only — cross-pack re-declarations error even when identical. A config reload that changes (or adds/removes) the declaration behind the selected provider name rebuilds the session provider, since the exec proxy binds the command at construction. A `pack-runtimes` doctor check verifies each declared executable is installed and answers the protocol handshake (missing `protocol` op = v0 floor, not a failure). | `internal/config/pack_runtimes.go`; `internal/config/pack_runtimes_test.go`; `cmd/gc/runtime_registry.go` (`runtimeRegistryForCity`, `packRuntimeDeclarationChanged`); `cmd/gc/runtime_registry_test.go` `TestRuntimeRegistryForCity_*`, `TestLoadCityConfig_PackRuntime*`, `TestTryReloadConfig_PackRuntime*`; `cmd/gc/cmd_reload_test.go` `TestReloadConfigTracedRebuildsProviderWhenPackRuntimeCommandChanges`; `cmd/gc/doctor_pack_runtimes.go`; `cmd/gc/doctor_pack_runtimes_test.go` |
+| RUNTIME-SEL-015 | Client-free selection inside a generated agent pod | A process with `GC_K8S_WORKER_POD=true` (`config.K8sWorkerPodMarkerEnv`, the marker the k8s provider sets in every agent pod it generates) and a non-empty `GC_SESSION_ID` resolves a `k8s` or `hybrid` selection to the client-free `k8s.WorkerProvider`. That provider serves only the pod's own session metadata and liveness through the pod's local tmux server, and refuses lifecycle operations and every other session with `guard.ErrControllerOwnedRuntime`. A worker site still gets the guard provider first, whatever the marker says. Other selections are unaffected, including one a `GC_SESSION` override supplies, and without the marker `k8s` and `hybrid` construct their ordinary providers. | `cmd/gc/providers.go` (`resolveWorkerSpec`); `cmd/gc/cmd_convoy_dispatch.go` (`isK8sManagedWorker`); `internal/runtime/k8s/worker.go`; `cmd/gc/dispatch_session_provider_lazy_test.go` `TestK8sWorkerResolvesClientFreeSessionProvider`, `TestUnmarkedK8sProviderResolutionStillRequiresClientConfig`, `TestK8sWorkerMarkerDoesNotSkipSessionProviderOverride`; `cmd/gc/worker_site_test.go` `TestWorkerSiteResolveWorkerSpecReturnsTheGuard`; `internal/runtime/k8s/worker_test.go` |
 
 ### Provider Contract
 
@@ -137,16 +138,46 @@ differs, fix code and prove the row with a test.
 
 ### Windows Known Gaps
 
-Formulas and skills require symbolic links; there is no copy fallback.
-`gc init` and `gc start` probe directory-symlink creation in a temporary
-directory before initializing or starting a city. Enable Windows Developer
-Mode or run `gc` in an elevated shell. Machines whose policy blocks Developer
-Mode need elevation or cannot run `gc`. The probe checks the current process's
-privilege, not every city's filesystem; destination filesystems must also
-support symbolic links.
+Without the symbolic-link privilege (no Developer Mode, no elevated shell)
+`gc` degrades, and never copies files, but only with Git 2.54.0 or later:
+`gc init`, `gc start` and `gc supervisor run` refuse to run when Git is older,
+missing or of unknown version. Older Git for Windows follows a directory
+junction in `git worktree remove` and deletes the files behind it, which here
+are the pack's own skills; the skill materializer refuses to create a junction
+under the same condition. The three commands probe directory-symlink creation
+once per process and, when they go on without it, print a one-line warning;
+the `windows-symlinks` doctor check explains the cost (advisory) or the
+refusal (blocking). No new formula links are made in `.beads/formulas`, so external `bd`,
+including `gc bd` passthroughs (`gc bd formula show`, `gc bd mol wisp`),
+cannot name pack formulas, while `gc` resolves formulas itself. Links that
+still point at their winner are kept; stale links are still pruned and real
+files are left alone. Skills are linked with directory junctions, which the
+materializer and the dangling-sink check own like symlinks, junction aliases
+of an owned root included; replacing a junction is not atomic. Junctions need
+a local drive path, so skills on UNC paths cannot be linked in this mode; such
+an unsupported target leaves the existing link in place. Once
+symlinks work again, a junction that already points at the right skill stays a
+junction; it becomes a symlink only when it needs replacing. The probe checks the
+current process's privilege, not every city's filesystem.
 
 Evidence: `cmd/gc/symlink_preflight.go`, `TestSymlinkPreflight`,
-`TestSymlinkPreflightDoesNothingOnUnix`.
+`TestSymlinkPreflightDoesNothingOnUnix`,
+`TestCheckSymlinksOrSafeGit`,
+`TestInitAndStartWarnInsteadOfRefusingWithoutSymlinks`,
+`TestInitStartAndSupervisorRefuseWithoutSymlinksOnOldGit`,
+`TestCheckJunctionSafeVersion`,
+`TestCheckWorktreeRemoveKeepsJunctionTargetsFailsClosed`,
+`TestWindowsSymlinksCheck`,
+`TestResolveFormulas_WithoutSymlinksCreatesNothingAndWarnsOncePerTarget`,
+`TestResolveFormulas_WithoutSymlinksReportsFailedRemovalEveryTime`,
+`TestRunLinksSkillsWithJunctionsWithoutSymlinkPrivilege`,
+`TestRunTreatsJunctionAliasesOfOwnedRootsAsOwned`,
+`TestRunReplacesJunctionWhenLinkCreationSucceeds`,
+`TestRunRefusesJunctionsOnUnsafeGit`,
+`TestReplaceWithJunctionKeepsLinkOnUnsupportedTarget`,
+`TestSkillDanglingSinkCheckHandlesJunctions`, `TestCreateDirJunction`,
+`TestCreateDirJunctionRefusesATargetOffADriveLetter`,
+`TestResolveDirJunctions`.
 
 ### Windows Runtime Scanning
 

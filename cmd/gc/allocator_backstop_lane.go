@@ -48,8 +48,12 @@ import (
 // published wakes the lane, whose next pass publishes it. Only a source with
 // no result yet whose read has outlived its budget publishes
 // errSourceTimeout. A leg turns partial only when its result goes stale or
-// failed. The lane wakes the allocator when a publish changes content or
-// turns a stale source fresh.
+// failed. A demand leg's read that fails outright, or that the live-read
+// backoff skips (demand_live_backoff.go), leaves the leg's last good result in
+// place while that result is fresh, as a read in flight does, so the pass
+// serves the same rows either way, never past their freshness; the leg still
+// counts as failing for the steps (keepLastGood). The lane wakes the allocator
+// when a publish changes content or turns a stale source fresh.
 //
 // After publishing, the pass starts its due steps, each on its own goroutine
 // under a deadline, one run in flight per step, so a slow step never delays
@@ -57,13 +61,20 @@ import (
 // (POOL-019/020), at most once a minute from the end of
 // the last run, in legacy order over every leg: the session stamp, the
 // control-dispatcher route repair (which emits control.dispatcher_scope_gap
-// itself), and the four migration repairs. The four stay in the lane by owner
-// decision (2026-10-05): ops step G′'s counts were never taken, and the doctor
-// --fix move is re-measured after cutover. Those writes run only under v2;
-// legacy keeps them in its tick, so the two never both run. The planner
-// runtime adds C8's waits, nudges and orphan-release steps
-// (reconcile_steps_*.go). A closed wait dependency runs the waits step alone,
-// without reading the legs (GUAR-010).
+// itself), and the four migration repairs. It is gated on the legs' open
+// Lists alone, and its assigned half also on their Ready, so a leg whose Ready
+// keeps failing leaves the routed half's repairs running (demandRepairs). It
+// serves a lane-fed leg's reads from the recording when that holds a good read
+// taken since its last run; its other live reads of the legs go through the
+// same live-read backoff as the sources: a repairs read that fails holds the
+// sources' reads of that store, whose last good result the pass keeps serving
+// (keepLastGood), and the step stays gated until a read answers.
+// The four stay in the lane by owner decision (2026-10-05): ops step G′'s
+// counts were never taken, and the doctor --fix move is re-measured after
+// cutover. Those writes run only under v2; legacy keeps them in its tick, so
+// the two never both run. The planner runtime adds C8's waits, nudges and
+// orphan-release steps (reconcile_steps_*.go). A closed wait dependency runs
+// the waits step alone, without reading the legs (GUAR-010).
 //
 // A pass reads every leg, suspended city or not (CONTRACT v5 R4), so a
 // suspended city's drains keep their work reads. Its custom scale_checks and
@@ -80,6 +91,19 @@ import (
 // one's wakes the planner even with the same counts (wakes), so the decide's
 // claim subtraction (claimsAfterRun) ends within about one run of the claim:
 // the lane's minimum gap, the run, then the planner's pass.
+//
+// A demand source whose read ran past the source deadline and answered is
+// paced (paceLateRead): the lane's duty cycle measures its passes, which never
+// outlast the deadline, not the background read, so without this a slow store
+// would hold one read in flight back to back. Its next read waits until
+// notBefore, max(patrol, D) after that read's end, where D is how long the read
+// ran; a key-less poke (poke) may start it once D has passed since that end.
+// The pass still publishes the source's last result and the steps still run,
+// as they do while a read is in flight. A read that failed is not paced: the
+// live-read backoff governs it, unchanged, so the two never stack. Beside a
+// read the backoff skipped, the one that answered is paced, but released no
+// later than the skipped read may run again (lateReadRelease). A read that
+// ends inside the deadline is never paced.
 //
 // Across a config reload the scale_check source serves the result the last
 // publish served, less the templates whose check changed, until the new
@@ -106,6 +130,10 @@ const (
 	// externalReadsFreshPatrols is how many patrol intervals a source result
 	// stays fresh after its read ended.
 	externalReadsFreshPatrols = 3
+	// externalReadsPaceDouble is how many times longer than a paced source's
+	// late read its next read may run and still end while that read's result
+	// is fresh (latePaceGap).
+	externalReadsPaceDouble = 2
 	// externalReadsSafeTickTrigger names the lane in safeTick panic lines.
 	externalReadsSafeTickTrigger = "v2-external-reads"
 )
@@ -123,6 +151,9 @@ const (
 	sourceScaleCheck                    // sourcePayload.ScaleCheck
 	// sourceNone is a step's legs when it reads no recorded leg.
 	sourceNone sourceKind = -1
+	// sourceDemandOpen is a step's legs when it needs only the demand legs'
+	// open Lists (RawOpen): it is gated on those alone, not on their Ready.
+	sourceDemandOpen sourceKind = -2
 )
 
 // sourceKey names one source: its kind and the store behind the policy front
@@ -152,11 +183,14 @@ type sourcePayload struct {
 // and ended, its error, and what it read, which a failed read keeps when the
 // reader returned rows with its error. InFlightSince, set only on a published
 // copy, is when the source's next read started, still running at publish.
+// FailedRead, on a demand leg's last good result kept in place of a newer
+// read that failed (keepLastGood), is that read's failure.
 type sourceResult struct {
 	StartedAt     time.Time
 	EndedAt       time.Time
 	InFlightSince time.Time
 	Err           error
+	FailedRead    error
 	sourcePayload
 }
 
@@ -254,16 +288,52 @@ func (r *externalReadsRecording) scaleCheckRun(now time.Time) (*scaleCheckResult
 }
 
 // failing reports whether a kind source r publishes holds a failed read.
+// For sourceDemandOpen it is whether a demand source holds a failed open
+// List: the source failed whole, or its open List did, now or in the read a
+// kept result stands in for (keepLastGood).
 func (r *externalReadsRecording) failing(kind sourceKind) bool {
 	if r == nil {
 		return false
 	}
 	for key, s := range r.Sources {
-		if key.kind == kind && (s.Err != nil || s.Leg.RawOpenErr != nil || s.Leg.ReadyAllErr != nil) {
+		if kind == sourceDemandOpen && key.kind == sourceDemand && s.rawOpenFailing() {
+			return true
+		}
+		if key.kind == kind && (s.Err != nil || s.FailedRead != nil || s.Leg.RawOpenErr != nil || s.Leg.ReadyAllErr != nil) {
 			return true
 		}
 	}
 	return false
+}
+
+// rawOpenFailing reports whether a demand leg's result holds a failed open
+// List, its own or the one its FailedRead names.
+func (s sourceResult) rawOpenFailing() bool {
+	return s.Err != nil || s.Leg.RawOpenErr != nil || failedDemandRead(s.FailedRead, demandLiveReadOpen)
+}
+
+// demandReadFailure is a demand leg's outright failure (demandFailure) and
+// the read that failed: demandLiveReadOpen, demandLiveReadReady, or "" for
+// the source as a whole. It reads as the failure itself.
+type demandReadFailure struct {
+	read demandLiveRead
+	err  error
+}
+
+func (f *demandReadFailure) Error() string { return f.err.Error() }
+func (f *demandReadFailure) Unwrap() error { return f.err }
+
+// failedDemandRead reports whether err, a FailedRead, is a failure of read or
+// of the whole source. A failure that does not name its read counts as any.
+func failedDemandRead(err error, read demandLiveRead) bool {
+	if err == nil {
+		return false
+	}
+	var f *demandReadFailure
+	if !errors.As(err, &f) {
+		return true
+	}
+	return f.read == "" || f.read == read
 }
 
 // sameContent reports whether r and o hold the same sources with the same
@@ -384,7 +454,15 @@ type externalReadsLane struct {
 	results  map[sourceKey]sourceResult // each source's latest ended read
 	inFlight map[sourceKey]*sourceRead
 	late     bool // a late read ended since the last collect
-	steps    []*laneStep
+	// paced holds each demand source whose last read ran past the source
+	// deadline and answered (paceLateRead); pokedAt is when the last key-less
+	// poke asked for a pass (poke); pacedWake is the wake set for the earliest
+	// paced source's next read, due at pacedWakeAt.
+	paced       map[sourceKey]sourcePace
+	pokedAt     time.Time
+	pacedWake   *time.Timer
+	pacedWakeAt time.Time
+	steps       []*laneStep
 	// servedScaleCheck is the scale_check result the last collect
 	// published, and the config it was published for; scaleCheckVoidBefore
 	// is when the last collect without the scale_check source ran.
@@ -415,6 +493,9 @@ type externalReadsLane struct {
 	// clock alone. ladderTurns caches what it read, per seat.
 	turnReaderFor func(env externalReadsEnv) ladderTurnReader
 	ladderTurns   ladderTurns
+	// repairsEnded is when the demand repairs step's last run ended: a
+	// recorded read the step serves must have started after it.
+	repairsEnded atomic.Pointer[time.Time]
 }
 
 // sourceRead is one read in flight.
@@ -422,6 +503,22 @@ type sourceRead struct {
 	started time.Time
 	// late: a pass has published without it, so its end wakes the lane.
 	late bool
+	// freshFor is how long a result stays fresh, as of the read's launch
+	// (keepLastGood): the interval may change while a read is in flight.
+	freshFor time.Duration
+	// patrol and deadline are the interval and the source deadline as of the
+	// read's launch (paceLateRead).
+	patrol, deadline time.Duration
+}
+
+// sourcePace is when a paced demand source's next read may start: at
+// notBefore, or at pokeAt once a key-less poke has come since its late read
+// started. took is how long that read ran.
+type sourcePace struct {
+	started   time.Time
+	took      time.Duration
+	pokeAt    time.Time
+	notBefore time.Time
 }
 
 // newExternalReadsLane returns a lane paced at interval (the patrol) that
@@ -436,9 +533,9 @@ func newExternalReadsLane(interval time.Duration, env func() (externalReadsEnv, 
 		interval: interval, env: env, onChange: onChange, safeTick: safeTick, events: rec, stderr: stderr, now: time.Now,
 		sourceDeadline: externalReadsSourceDeadline, scaleCheckBudget: parseBDProbeTimeout(stderr),
 		runner: shellScaleCheck, queryEnv: controllerQueryRuntimeEnv, wakeCh: make(chan struct{}, 1),
-		results: make(map[sourceKey]sourceResult), inFlight: make(map[sourceKey]*sourceRead),
+		results: make(map[sourceKey]sourceResult), inFlight: make(map[sourceKey]*sourceRead), paced: make(map[sourceKey]sourcePace),
 	}
-	l.steps = []*laneStep{{name: "demand-repairs", every: externalReadsRepairInterval, legs: sourceDemand, run: l.demandRepairs}}
+	l.steps = []*laneStep{{name: "demand-repairs", every: externalReadsRepairInterval, legs: sourceDemandOpen, run: l.demandRepairs}}
 	return l
 }
 
@@ -447,6 +544,18 @@ func newExternalReadsLane(interval time.Duration, env func() (externalReadsEnv, 
 func (l *externalReadsLane) wake() {
 	l.wantReads.Store(true)
 	l.signal()
+}
+
+// poke is wake for a key-less, allocator or control-dispatch enqueue or a
+// reload (plannerRuntime.wakeReads): it also lets a paced source's next read
+// start once its late read's run time has passed since that read ended, not
+// the whole pacing interval (pacedUntil). Pokes that land before then join
+// the one read that starts then.
+func (l *externalReadsLane) poke() {
+	l.mu.Lock()
+	l.pokedAt = l.now()
+	l.mu.Unlock()
+	l.wake()
 }
 
 func (l *externalReadsLane) signal() {
@@ -460,13 +569,14 @@ func (l *externalReadsLane) signal() {
 func (l *externalReadsLane) recording() *externalReadsRecording { return l.rec.Load() }
 
 // start runs the lane until ctx ends and returns a channel closed when it
-// has. The first pass runs at once: until a recording exists every lane-fed
+// has, its paced wake stopped. The first pass runs at once: until a recording exists every lane-fed
 // leg reads partial. A pass that declines (held, no env, shutdown) does not
 // pace the next wake. start may run again once the
 // channel closed.
 func (l *externalReadsLane) start(ctx context.Context) <-chan struct{} {
 	l.wake()
-	return startGatedPacedLane(ctx, l.interval, externalReadsMinGap, l.wakeCh, func(woken bool) bool {
+	done := make(chan struct{})
+	loop := startGatedPacedLane(ctx, l.interval, externalReadsMinGap, l.wakeCh, func(woken bool) bool {
 		reads, steps := l.wantReads.Swap(false), l.wantSteps.Swap(false)
 		ran := false
 		panicked := l.safeTick(func() {
@@ -478,6 +588,23 @@ func (l *externalReadsLane) start(ctx context.Context) <-chan struct{} {
 		}, externalReadsSafeTickTrigger)
 		return ran || panicked
 	})
+	go func() {
+		<-loop
+		l.stopPacedWake()
+		close(done)
+	}()
+	return done
+}
+
+// stopPacedWake stops the wake set for a paced source once the lane has
+// stopped. A restart's first pass, which runs at once, sets it again.
+func (l *externalReadsLane) stopPacedWake() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pacedWake != nil {
+		l.pacedWake.Stop()
+	}
+	l.pacedWake, l.pacedWakeAt = nil, time.Time{}
 }
 
 // join waits until every read and step the lane started has ended, or ctx
@@ -613,25 +740,174 @@ wait:
 	return l.collect(sources)
 }
 
-// launch starts a read of each source neither in flight nor in started, adds
-// it to started, and returns how many it started. late marks reads the pass
-// does not wait for.
+// launch starts a read of each source neither in flight, nor in started, nor
+// paced (pacedUntil), adds it to started, and returns how many it started.
+// late marks reads the pass does not wait for. A paced source it skips sets a
+// wake for when its next read may start.
 func (l *externalReadsLane) launch(sources []externalSource, started map[sourceKey]bool, late bool, ended chan<- struct{}) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.now()
+	var wakeAt time.Time
 	n := 0
 	for _, s := range sources {
 		if l.inFlight[s.key] != nil || started[s.key] {
 			continue
 		}
-		r := &sourceRead{started: l.now(), late: late}
+		if due, held := l.pacedUntil(s.key, now); held {
+			if wakeAt.IsZero() || due.Before(wakeAt) {
+				wakeAt = due
+			}
+			continue
+		}
+		delete(l.paced, s.key)
+		r := &sourceRead{started: now, late: late, freshFor: externalReadsFreshPatrols * l.interval, patrol: l.interval, deadline: l.sourceDeadline}
 		l.inFlight[s.key] = r
 		started[s.key] = true
 		n++
 		l.wg.Add(1)
 		go l.readSource(s, r, ended)
 	}
+	if !wakeAt.IsZero() {
+		l.wakePacedAt(wakeAt, now)
+	}
 	return n
+}
+
+// pacedUntil reports whether key is paced at now, and until when: its
+// notBefore, or its pokeAt once a poke has come since its late read started.
+// Callers hold mu.
+func (l *externalReadsLane) pacedUntil(key sourceKey, now time.Time) (time.Time, bool) {
+	p, ok := l.paced[key]
+	if !ok {
+		return time.Time{}, false
+	}
+	due := p.notBefore
+	if !l.pokedAt.IsZero() && !l.pokedAt.Before(p.started) && p.pokeAt.Before(due) {
+		due = p.pokeAt
+	}
+	return due, now.Before(due)
+}
+
+// wakePacedAt wakes the lane at at, unless a wake no later than at is already
+// set. Callers hold mu.
+func (l *externalReadsLane) wakePacedAt(at, now time.Time) {
+	if l.pacedWake != nil && l.pacedWakeAt.After(now) && !l.pacedWakeAt.After(at) {
+		return
+	}
+	if l.pacedWake != nil {
+		l.pacedWake.Stop()
+	}
+	l.pacedWake, l.pacedWakeAt = time.AfterFunc(at.Sub(now), l.wake), at
+}
+
+// paceLateRead paces key's source after its read r ended with res: a demand
+// source whose read ran longer than the source deadline, and whose leg reads
+// each answered whole or were skipped by the live-read backoff with at least
+// one answering, waits latePaceGap after that end before its next read, or,
+// once a poke has come, as long as that read ran (pokeAt), whichever is
+// sooner; and never past the release lateReadRelease sets for a skipped read.
+// It paces only when the lane serves this read's own result: beside a skip,
+// keepLastGood may serve an earlier good one, whose freshness the gap was not
+// cut for. Any other ended read clears the source's pacing: a failed read
+// keeps the live-read backoff's path unchanged. Callers hold mu.
+func (l *externalReadsLane) paceLateRead(s externalSource, res sourceResult, r *sourceRead) {
+	delete(l.paced, s.key)
+	took := res.EndedAt.Sub(res.StartedAt)
+	if s.key.kind != sourceDemand || took <= r.deadline || res.Err != nil {
+		return
+	}
+	release, ok := lateReadRelease(res, took)
+	if !ok {
+		return
+	}
+	// Beside a skip, keepLastGood may serve an earlier good result: pace only
+	// when the lane serves this read's, so the gap's freshness bound holds.
+	if served := l.results[s.key]; !served.EndedAt.Equal(res.EndedAt) {
+		return
+	}
+	gap := latePaceGap(r.patrol, r.freshFor, r.deadline, took)
+	if gap <= 0 {
+		return
+	}
+	p := sourcePace{started: res.StartedAt, took: took, pokeAt: res.EndedAt.Add(min(took, gap)), notBefore: res.EndedAt.Add(gap)}
+	if !release.IsZero() {
+		p.notBefore = earlierTime(p.notBefore, release)
+		p.pokeAt = earlierTime(p.pokeAt, release)
+	}
+	l.paced[s.key] = p
+	if gcDebugEnabled() {
+		fmt.Fprintf(l.stderr, "external reads: pacing late demand source %s: read took %s, next read not before %s (on a poke, %s)\n", beads.PhysicalStoreKey(s.key.store), took, p.notBefore.Format(time.RFC3339), p.pokeAt.Format(time.RFC3339)) //nolint:errcheck
+	}
+}
+
+// lateReadRelease reports whether a late demand read may pace its source, and
+// the latest time its next read may start: each of the leg's two live reads
+// answered or was skipped by the live-read backoff (a skip ran nothing), and at
+// least one answered; a failure of either leaves the backoff's path unchanged.
+// release is zero, or, for a skipped read, its backoff window's end less where
+// that read runs in the source (ReadyAll after RawOpen, about took), so the
+// skipped read is tried again no later than it would be unpaced (within the
+// lane's minimum wake gap): the two waits never stack.
+func lateReadRelease(res sourceResult, took time.Duration) (release time.Time, ok bool) {
+	answered := false
+	for _, read := range []struct {
+		err   error
+		after time.Duration
+	}{{res.Leg.RawOpenErr, 0}, {res.Leg.ReadyAllErr, took}} {
+		if read.err == nil {
+			answered = true
+			continue
+		}
+		var skipped *demandLiveReadSkipped
+		if !errors.As(read.err, &skipped) {
+			return time.Time{}, false
+		}
+		if at := skipped.until.Add(-read.after); release.IsZero() || at.Before(release) {
+			release = at
+		}
+	}
+	return release, answered
+}
+
+func earlierTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// latePaceGap is how long after a late read that took took ends its source's
+// next timer or late-end read waits: max(patrol, took), cut so that the next
+// read stays inside freshness. Zero or less paces nothing.
+//
+// Freshness invariant. A result that ended at E is served until E + freshFor
+// (3 × patrol). The paced source's next read starts by E + gap + deadline: the
+// lane sets a wake for E + gap, and a woken pass waits at most as long as the
+// previous pass ran, which waits at most deadline for its reads; a pass already
+// running at E + gap starts the read when its deadline passes. A poke only
+// starts it sooner. That read ends by E + gap + deadline + D', D' its run
+// time, so with gap ≤ freshFor − deadline − 2·took the next read may run up to
+// twice as long as the late one, start one source deadline late, and still end
+// while the result it replaces is fresh. Its late end is published after at
+// most one woken pass's wait, p (no more than a source deadline; about the 2 s
+// minimum wake gap unless another pass has just run), so the leg never goes
+// stale across the gap while D' ≤ 2·took − p. At a
+// 60 s patrol that leaves max(patrol, took) uncut for reads up to 55 s,
+// shortens the gap for slower reads (50 s at 60 s, 30 s at 70 s), and paces
+// none from 85 s: there freshness wins, and the reads run back to back as
+// before.
+//
+// Visibility. A change written just after a paced read took its rows shows
+// once the next read's result is published: within took + gap + deadline +
+// D' + p of the write, which the cut bounds by freshFor − took + D' + p. That
+// is 3 × patrol + p ≤ 3 × patrol + deadline when the next read runs as long as
+// the late one, and 3 × patrol + took + deadline at the doubling edge
+// (D' = 2·took). The worst-case visibility of a change on a paced source is
+// therefore 3 × patrol + took + one source deadline. With no start or publish
+// delay it is 2·took + gap. An unpaced source is as before.
+func latePaceGap(patrol, freshFor, deadline, took time.Duration) time.Duration {
+	return min(max(patrol, took), freshFor-deadline-externalReadsPaceDouble*took)
 }
 
 // readSource runs one read and stores its result, waking the lane when the
@@ -641,8 +917,9 @@ func (l *externalReadsLane) readSource(s externalSource, r *sourceRead, ended ch
 	p, err := guardedRead(s.read)
 	res := sourceResult{StartedAt: r.started, EndedAt: l.now(), Err: err, sourcePayload: p}
 	l.mu.Lock()
-	l.results[s.key] = res
+	l.results[s.key] = l.keepLastGood(s.key, res, r.freshFor)
 	delete(l.inFlight, s.key)
+	l.paceLateRead(s, res, r)
 	late := r.late
 	l.late = l.late || late
 	l.mu.Unlock()
@@ -650,6 +927,50 @@ func (l *externalReadsLane) readSource(s externalSource, r *sourceRead, ended ch
 	if late {
 		l.wake()
 	}
+}
+
+// keepLastGood is the result a source's ended read res stores. A demand leg's
+// read that failed outright, or that the live-read backoff skipped, stores the
+// leg's last good result instead while that result is fresh, marked with the
+// failure (FailedRead): a failure says nothing new about the leg's rows, so
+// the pass serves its last good rows, as it does while a read is in flight,
+// until they go stale on their own end time. The kept result holds both of the
+// leg's reads from one earlier pass, so a fresh read of one kind beside a
+// failed read of the other is not merged into it; with the backoff published,
+// a failed read holds the other back anyway. A partial read answered, and
+// replaces it like a good read. Callers hold mu.
+func (l *externalReadsLane) keepLastGood(key sourceKey, res sourceResult, freshFor time.Duration) sourceResult {
+	failure := res.demandFailure()
+	if key.kind != sourceDemand || failure == nil {
+		return res
+	}
+	prev, ok := l.results[key]
+	if !ok || !prev.goodDemand() || res.EndedAt.Sub(prev.EndedAt) > freshFor {
+		return res
+	}
+	prev.FailedRead = failure
+	return prev
+}
+
+// demandFailure is a demand leg's result's outright failure: the source's own
+// error, or a leg read's error that is not a partial result; nil when every
+// read answered.
+func (s sourceResult) demandFailure() error {
+	if s.Err != nil {
+		return &demandReadFailure{err: s.Err}
+	}
+	for i, err := range []error{s.Leg.RawOpenErr, s.Leg.ReadyAllErr} {
+		if err != nil && !beads.IsPartialResult(err) {
+			return &demandReadFailure{read: demandLiveReads[i], err: err}
+		}
+	}
+	return nil
+}
+
+// goodDemand reports whether s is a demand leg's result whose every read
+// answered whole: the pass serves it as complete.
+func (s sourceResult) goodDemand() bool {
+	return s.Err == nil && s.Leg.RawOpenErr == nil && s.Leg.ReadyAllErr == nil && s.Leg.ReadyGateErr == nil
 }
 
 // collect returns what a pass publishes for sources: each one's latest ended
@@ -690,6 +1011,11 @@ func (l *externalReadsLane) collect(sources []externalSource) map[sourceKey]sour
 	for key := range l.results {
 		if _, keep := out[key]; !keep {
 			delete(l.results, key)
+		}
+	}
+	for key := range l.paced {
+		if !slices.ContainsFunc(sources, func(s externalSource) bool { return s.key == key }) {
+			delete(l.paced, key)
 		}
 	}
 	return out
@@ -740,7 +1066,10 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 		out = append(out, externalSource{key: key, budget: l.sourceDeadline, read: read})
 	}
 	demandLegs := externalReadLegs(env, l.stderr)
-	reads := legacyDemandReads{}
+	// Legacy's reads, whose live ones skip a leg that just failed them, as
+	// legacy's tick does (demand_live_backoff.go): the skip is recorded as the
+	// leg's failed read, which the pass serves as it serves the failure.
+	reads := legacyDemandReads{backoff: demandLiveBackoffFor(env.CityPath), patrol: l.interval}
 	gateLegs := crossStoreGateLegs(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths)
 	var gate *readywork.LegGate
 	if gateLegs != nil {
@@ -867,28 +1196,71 @@ func (l *externalReadsLane) runStep(ctx context.Context, env externalReadsEnv, s
 
 // demandRepairs is the demand repairs step: legacy's repair sequence, then
 // one control.dispatcher_scope_gap event per scope gap the run found.
+//
+// Each half runs on the reads it needs. The step is gated on the demand legs'
+// open Lists alone (sourceDemandOpen), which is all the routed half reads;
+// the assigned half, which also reads their Ready, runs only when no demand
+// leg's read is failing in the latest recording. So a leg whose Ready keeps
+// failing leaves the routed half's repairs running.
+//
+// A lane-fed leg's open List and Ready come from the recording when it holds
+// a good read of them that is fresh and started after this step's last run
+// ended, so the step sees that run's writes (laneRecordedReads). Any other
+// live read goes through the city's live-read backoff, as the lane's sources
+// do (sources), so a store whose read just failed, here or in a source, is
+// not read again inside its window, and a failure here holds the sources'
+// reads of that store too. A lane-fed leg's Ready the recording cannot serve
+// is not read live: the assigned collection reads that leg partial.
 func (l *externalReadsLane) demandRepairs(ctx context.Context, env externalReadsEnv) {
-	gaps := runBackstopDemandRepairs(ctx, env, l.stderr)
-	emitControlDispatcherScopeGapEvents(l.events, env.CityName, gaps, l.now())
+	rec, now := l.recording(), l.now()
+	var after time.Time
+	if ended := l.repairsEnded.Load(); ended != nil {
+		after = *ended
+	}
+	reads := legacyDemandReads{
+		backoff: demandLiveBackoffFor(env.CityPath), patrol: l.interval,
+		lane: &laneRecordedReads{rec: rec, now: now, after: after},
+	}
+	gaps := runBackstopDemandRepairs(ctx, env, reads, !rec.failing(sourceDemand), l.stderr)
+	ended := l.now()
+	l.repairsEnded.Store(&ended)
+	emitControlDispatcherScopeGapEvents(l.events, env.CityName, gaps, ended)
 }
 
 // runBackstopDemandRepairs is legacy's demand-pass repair sequence
 // (buildDesiredStateWithSessionBeadsAt), collections included, in legacy
-// order: each collection is read live right before the repairs over it, so
+// order: each collection is read right before the repairs over it (live, or
+// with the lane's reads from a recording taken since the step's last run), so
 // the unassigned collection sees the assigned repairs' writes, and the work
 // dir repair runs before the stamp that must get the last word. It stops
 // between the halves once ctx ends (shutdown or the step deadline), and
-// returns the control dispatcher scope gaps it found.
-func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, stderr io.Writer) []ControlDispatcherScopeGap {
+// returns the control dispatcher scope gaps it found. Both collections read
+// through reads; nil is legacy's reads, unchanged.
+//
+// The two collections read the same stores' open Lists. When the assigned
+// repairs write nothing, the steady state, the routed collection takes the
+// assigned collection's good open Lists of this run (rawOpenRunReads) instead
+// of reading them again; after any write, as each repair counts its own, it
+// reads them all live.
+//
+// The assigned half (its collection and its three repairs) runs only when
+// assignedHalf is set. The routed half always runs; with no assigned half it
+// made no writes, so it reads as it does after an assigned half that wrote
+// nothing.
+func runBackstopDemandRepairs(ctx context.Context, env externalReadsEnv, reads demandReads, assignedHalf bool, stderr io.Writer) []ControlDispatcherScopeGap {
 	cfg := env.Cfg
-	assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCache())
-	repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
-	stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
-	canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
+	assignedReads, routedReads := rawOpenRunReads(reads)
+	writes := 0
+	if assignedHalf {
+		assigned, assignedStores, _, _, _ := collectAssignedWorkBeadsWithStores(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCacheWithReads(assignedReads))
+		writes += repairPoolSlotWorkDirClobber(cfg, assigned, assignedStores, stderr)
+		writes += stampRunSessionIdentity(cfg, assigned, assignedStores, env.Sessions, stderr)
+		writes += canonicalizeLegacyBoundAssignedWork(cfg, assigned, assignedStores, env.Sessions, stderr)
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	routed, routedStores, routedRefs, _ := collectOpenUnassignedRoutedWork(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, nil)
+	routed, routedStores, routedRefs, _ := collectOpenUnassignedRoutedWork(env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, routedReads(writes))
 	repairPoolSlotWorkDirClobber(cfg, routed, routedStores, stderr)
 	canonicalizeLegacyBoundUnassignedRoutedWork(cfg, routed, routedStores, stderr)
 	collapseSlotSuffixedRoutedWork(cfg, routed, routedStores, stderr)

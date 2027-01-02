@@ -459,8 +459,16 @@ const (
 	// upgrade scenario's v1.5.0-rc1 half; no new job, trigger, permission or
 	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
 	// link): the workflow BD_VERSION env value only. Then Beads v1.4.0 ->
-	// v1.4.2: the workflow BD_VERSION env value only.
-	expectedNightlyExecutionHash = "a5c1cd401c780625d565fb44142745094e8afe9c086372017858f8b0025eaa45"
+	// v1.4.2: the workflow BD_VERSION env value only. Then Beads v1.4.2 ->
+	// v1.5.0-rc.1 (the beads 1.5 link): the workflow BD_VERSION env value only.
+	// Then v1.5.0-rc.1 -> v1.5.0-rc.2: the workflow BD_VERSION env value only.
+	// Then v1.5.0-rc.2 -> v1.5.0-rc.3: the workflow BD_VERSION env value only.
+	// Then v1.5.0-rc.3 -> v1.5.1: the workflow BD_VERSION env value only.
+	// Then (ga-1gn23y) the "Verify bd supports proxied-server" step captures
+	// `bd init --help` into a variable and greps a here-string, so grep -q no
+	// longer ends a pipe under pipefail (SIGPIPE flipped a match into a miss);
+	// the step's script only, no new step, job, trigger, permission or secret.
+	expectedNightlyExecutionHash = "beea1f98cab3350478047b8670d0263d188cbc4a6bc12bb0bc34c72e223c3105"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version

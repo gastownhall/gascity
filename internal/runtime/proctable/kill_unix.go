@@ -14,8 +14,9 @@ import (
 
 // KillRuntime terminates a runtime the process-table scan found. The runtime's
 // root leads a process group, and KillByPID signals that group, so the root's
-// PID reaches the whole tree. KillByPID reads the target's start identity
-// itself; the Unix scan does not record one yet.
+// PID reaches the whole tree and the kill waits for the members captured from
+// it when the kill began. KillByPID reads the target's start identity itself;
+// the Unix scan does not record one yet.
 func KillRuntime(live runtime.LiveRuntime) error {
 	return KillByPID(live.PID)
 }
@@ -28,7 +29,12 @@ const RescanAfterTermination = false
 // KillByPID terminates pid with SIGTERM, then SIGKILL after
 // runtime.ManagedProcessStopGrace, then waits (bounded by
 // runtime.ManagedProcessReapGrace) for the process to be confirmed dead — gone
-// or a zombie — before returning. Already-gone processes are success. A process
+// or a zombie — before returning. When pid leads a process group, the process
+// is not dead until every member captured from that group when the kill began
+// is dead too, or has left the group: a member still shutting down after the
+// leader has exited keeps the kill waiting. If the process table cannot be
+// read, only the leader is confirmed (see [originalGroup]).
+// Already-gone processes are success. A process
 // that survives its own SIGKILL past the reap grace (e.g. wedged in D-state
 // under I/O) yields an error so callers can refuse to start a name-reused
 // replacement that would race it for the same work.
@@ -100,10 +106,85 @@ func killByPIDIdentity(pid int, identity string, readIdentity func(int) (string,
 // false for a different live PID, which is what stops a recycled PID from
 // receiving a process-group SIGKILL. A version that returns bare existence
 // checks passes every process-level test and still ships the bug.
+//
+// A probe also reads the target as live while an ORIGINAL member of the group
+// it led is still runnable (see [originalGroup]): the leader can exit on SIGTERM
+// and be reaped while another member is still in its own shutdown, and the
+// target is not dead until that member is.
 func killLivenessFuncsForPID(pid int) (termLive, runLive func(int) bool) {
 	startTime, _ := pidutil.StartTime(pid)
-	return func(p int) bool { return pidAliveWithIdentity(p, startTime) },
-		func(p int) bool { return pidutil.AliveWithStartTime(p, startTime) }
+	group := &originalGroup{leader: pid, leaderStart: startTime}
+	// The group is asked first: its capture must run on the first probe,
+	// while the leader is still live, and a leader-first || would skip it.
+	return func(p int) bool { return group.anyLive(p) || pidAliveWithIdentity(p, startTime) },
+		func(p int) bool { return group.anyLive(p) || pidutil.AliveWithStartTime(p, startTime) }
+}
+
+// originalGroup is the set of processes that were in the process group the
+// kill target led when the first liveness probe ran, each held by its own start
+// identity. Probes run from one goroutine, one after another.
+//
+// Members are captured only while the leader is live under its bound identity,
+// so a PID that has already been recycled owns no members. A member counts as
+// live only while it is the same process, is not a zombie, and still has the
+// leader's PID as its group: once every original member is gone or has left,
+// the group number may name an unrelated group, and no probe reads it as ours,
+// so no signal is sent to it. A process that joins the group after the capture
+// receives the group signals but is not waited for. If the process table cannot
+// be read, no members are captured and only the leader is confirmed.
+type originalGroup struct {
+	leader      int
+	leaderStart string
+	captured    bool
+	members     []ProcessRecord
+}
+
+// anyLive reports whether pid is the group's leader and an original member of
+// its group other than the leader is still runnable.
+func (g *originalGroup) anyLive(pid int) bool {
+	if pid != g.leader {
+		return false
+	}
+	if !g.captured {
+		g.capture()
+	}
+	for _, m := range g.members {
+		if g.memberLive(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// capture records the members of the leader's group, if the leader is live
+// under its bound identity.
+func (g *originalGroup) capture() {
+	g.captured = true
+	if g.leaderStart == "" || !pidAliveWithIdentity(g.leader, g.leaderStart) {
+		return
+	}
+	records, err := SnapshotProcessTree()
+	if err != nil {
+		return
+	}
+	for _, r := range records {
+		if r.PGID == g.leader && r.PID != g.leader {
+			g.members = append(g.members, r)
+		}
+	}
+}
+
+// memberLive reports whether m is still the same runnable process and still in
+// the leader's group.
+func (g *originalGroup) memberLive(m ProcessRecord) bool {
+	if !pidutil.Alive(m.PID) {
+		return false
+	}
+	if identity, err := ProcessIdentity(m.PID); errors.Is(err, ErrProcessGone) || err == nil && identity != m.StartTime {
+		return false
+	}
+	pgid, err := syscall.Getpgid(m.PID)
+	return err == nil && pgid == g.leader
 }
 
 // pidAliveWithIdentity is the cheap kill(0) liveness used across the SIGTERM

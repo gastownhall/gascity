@@ -31,6 +31,12 @@ var _ ExactBatchGetter = (*NativeDoltStore)(nil)
 // a listing client-side, before any round trip (filterReadyByWorkOutcome): the
 // batch then reports ErrExactBatchGetUnsupported, and callers read per id.
 func (s *NativeDoltStore) GetExactBatch(ids []string) (map[string]Bead, []string, error) {
+	return s.getExactBatch(s.withReadRetry, ids)
+}
+
+// getExactBatch is GetExactBatch with each chunk's retry chain supplied
+// (nativeReadRunner).
+func (s *NativeDoltStore) getExactBatch(retry nativeReadRunner, ids []string) (map[string]Bead, []string, error) {
 	found := make(map[string]Bead, len(ids))
 	var asked []string
 	for _, id := range ids {
@@ -45,7 +51,7 @@ func (s *NativeDoltStore) GetExactBatch(ids []string) (map[string]Bead, []string
 			rows  map[string]Bead
 			tally nativeListTally
 		)
-		err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+		err := retry(func(ctx context.Context, storage beadslib.Storage) error {
 			tally = nativeListTally{}
 			var err error
 			rows, err = s.exactBatchChunk(ctx, storage, chunk, &tally)

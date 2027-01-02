@@ -28,10 +28,13 @@ import (
 // --profile and --server-url are value flags of the bd 1.3.0 Enterprise build
 // the fleet runs (`--profile string`, `--server-url string`); OSS bd 1.3.x no
 // longer registers them and rejects them, so carrying them is a safe superset.
+// -R/--remote (`--remote string`, a named service for one command) is bd
+// 1.5.0-rc.2's; an older bd rejects it, so it is the same safe superset.
 var globalValueFlags = map[string]bool{
 	"--actor": true, "--database": true, "--db": true, "-C": true,
 	"--directory": true, "--dolt-auto-commit": true, "--format": true,
 	"--mem-profile": true, "--profile": true, "--server-url": true,
+	"-R": true, "--remote": true,
 }
 
 // globalBoolFlags are accepted by every bd subcommand and take no value.
@@ -49,7 +52,9 @@ var globalBoolFlags = map[string]bool{
 // defines every subcommand this package knows about — see Known/Subcommands.
 //
 // Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04, and bd 1.3.0
-// Enterprise, 2026-10-26: TestBdFlagManifestCurrent passes against both).
+// Enterprise, 2026-10-26: TestBdFlagManifestCurrent passes against both),
+// plus the flags bd 1.5.0 adds (beads v1.5.0-rc.2 at 441f485f2fb9,
+// 2026-12-27): ready and update --ttl.
 var valueFlagsBySub = map[string]map[string]bool{
 	"create": {
 		"--acceptance": true, "--append-notes": true, "-a": true, "--assignee": true,
@@ -93,6 +98,8 @@ var valueFlagsBySub = map[string]map[string]bool{
 		// bd 1.3.0 Enterprise: -l is --add-label's shorthand, --if-revision
 		// the revision compare-and-set.
 		"-l": true, "--if-revision": true,
+		// bd 1.5.0: with --claim, the claim's lease length.
+		"--ttl": true,
 	},
 	"close": {
 		"-r": true, "--reason": true, "--reason-file": true, "--session": true,
@@ -114,6 +121,8 @@ var valueFlagsBySub = map[string]map[string]bool{
 		"--max-rows": true, "--metadata-field": true, "--mol": true,
 		"--mol-type": true, "--offset": true, "--parent": true, "-p": true,
 		"--priority": true, "-s": true, "--sort": true, "-t": true, "--type": true,
+		// bd 1.5.0: with --claim, the claim's lease length.
+		"--ttl": true,
 	},
 	"list": {
 		"-a": true, "--assignee": true, "--closed-after": true, "--closed-before": true,
@@ -174,7 +183,8 @@ var valueFlagsBySub = map[string]map[string]bool{
 // boolFlagsBySub holds each subcommand's boolean (no-value) flags beyond the
 // global set. Same keying convention as valueFlagsBySub.
 //
-// Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04). A flag whose
+// Sourced from `bd <sub> --help` (bd 1.3.4, 2026-11-04; bd 1.5.0 adds list
+// --include-all-types and show --head, 2026-12-27). A flag whose
 // help renders as `string[="default"]` — cobra's NoOptDefVal — belongs here,
 // not in valueFlagsBySub: it never consumes the next argv token, so
 // `bd list --deps all` leaves "all" positional.
@@ -210,11 +220,13 @@ var boolFlagsBySub = map[string]map[string]bool{
 		"--no-parent": true, "--no-pinned": true, "--overdue": true, "--pinned": true,
 		"--pretty": true, "--ready": true, "-r": true, "--reverse": true,
 		"--skip-labels": true, "--tree": true, "-w": true, "--watch": true,
+		"--include-all-types": true,
 	},
 	"show": {
 		"--brief-deps": true, "--children": true, "--current": true, "--include-comments": true,
 		"--include-dependents": true, "--local-time": true, "--long": true,
 		"--refs": true, "--short": true, "--thread": true, "-w": true, "--watch": true,
+		"--head": true,
 	},
 	"mol current": {},
 	"mol pour": {

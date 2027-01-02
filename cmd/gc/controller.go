@@ -190,8 +190,9 @@ func startControllerSocket(
 // doorbell naming the journal rows to refresh, replying ok, "ok, rows
 // waiting for a retry: <n>", no-host or refused <reason>; laneReplyPoked
 // reads the reply), "lane-status" (the conversation-lane
-// host's status, for doctor), and "storage-verdict" (this process's live
-// containment lease for cityPath, or no reply at all when none is
+// host's status, for doctor), "demand-ready" (the v2 controller's watch of
+// its live demand Ready reads, for doctor), and "storage-verdict" (this
+// process's live containment lease for cityPath, or no reply at all when none is
 // registered or none has been captured yet; #9237 follow-up).
 func handleControllerConn(
 	conn net.Conn,
@@ -281,6 +282,8 @@ func handleControllerConn(
 			conn.Write([]byte(laneSocketReply(cityPath, line[len(laneSocketPrefix):]) + "\n")) //nolint:errcheck // best-effort reply
 		case line == laneStatusCommand:
 			writeJSONLine(conn, conversationLaneStatusFor(cityPath, time.Now()))
+		case line == demandReadyStatusCommand:
+			writeJSONLine(conn, demandReadyStatusFor(cityPath, time.Now()))
 		}
 	}
 }

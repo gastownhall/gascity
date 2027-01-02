@@ -1267,54 +1267,63 @@ func rateLimitedMoves(t *testing.T, c *ladderCity) []string {
 func TestWorkLadderPartialSnapshotHoldsTheRestart(t *testing.T) {
 	for _, waits := range []bool{true, false} {
 		t.Run(fmt.Sprintf("the unlisted claim waits on a person %v", waits), func(t *testing.T) {
-			w := newRLWorld(t, false, "claude")
-			s := w.seats[0]
-			s.restartAfter = 1 << 30
-			w.claimFor(s, "the step")
-			hidden := w.claimFor(s, "on a store the snapshot did not reach")
-			if waits {
-				if err := w.work.Update(hidden, beads.UpdateOpts{Metadata: map[string]string{beadmeta.AwaitingHumanMetadataKey: s.id}}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			w.lane.summary = func() *allocSummary {
-				sum := w.summary()
-				sum.Partial = true
-				for i := len(sum.AssignedWork) - 1; i >= 0; i-- {
-					if sum.AssignedWork[i].ID == hidden {
-						sum.AssignedWork = slices.Delete(sum.AssignedWork, i, i+1)
-						sum.AssignedStores = slices.Delete(sum.AssignedStores, i, i+1)
-						sum.AssignedStoreRefs = slices.Delete(sum.AssignedStoreRefs, i, i+1)
-					}
-				}
-				return sum
-			}
-			if !w.runUntil(time.Hour, func() bool { return w.phaseOf(s) == workladder.RateLimitOpen }) {
-				t.Fatalf("no episode: %v", w.transitions(s))
-			}
-			since := w.cellOf(s).RateLimit.Since
-			before := len(s.delivered)
-			w.runUntil(since.Add(workladder.DefaultPausedCap+workladder.DefaultCap+15*time.Minute).Sub(w.now), nil)
-			reasons, _ := w.alertsOf(s)
-			if w.rowOf(s).Metadata["restart_requested"] != "" || !slices.Equal(w.transitions(s), []string{"opened", "held(blocked)"}) ||
-				!slices.Equal(reasons, []string{workladder.AlertRateLimitedHeld}) {
-				t.Fatalf("under an incomplete snapshot: moves %v, alerts %v, restart %q", w.transitions(s), reasons, w.rowOf(s).Metadata["restart_requested"])
-			}
-			took := s.delivered[before:]
-			if len(took) < 5 {
-				t.Fatalf("nudges taken under the incomplete snapshot %v: want the readable step paced on", took)
-			}
-			for i := 1; i < len(took); i++ {
-				if gap := took[i].Sub(took[i-1]); gap < workladder.DefaultPausedCap {
-					t.Fatalf("paused nudges %v apart", gap)
-				}
-			}
-			w.lane.summary = w.summary // every store answers again
-			restarted := w.runUntil(time.Hour, func() bool { return w.rowOf(s).Metadata["restart_requested"] == "true" })
-			if restarted == waits {
-				t.Fatalf("restarted %v once the snapshot listed every claim, want %v: moves %v", restarted, !waits, w.transitions(s))
-			}
+			testWorkLadderPartialSnapshotHoldsTheRestart(t, waits, false)
 		})
+	}
+}
+
+// testWorkLadderPartialSnapshotHoldsTheRestart is the test over a partial
+// summary that may be partial only in its Ready probes (readyProbeOnly),
+// which the ladder holds on all the same.
+func testWorkLadderPartialSnapshotHoldsTheRestart(t *testing.T, waits, readyProbeOnly bool) {
+	t.Helper()
+	w := newRLWorld(t, false, "claude")
+	s := w.seats[0]
+	s.restartAfter = 1 << 30
+	w.claimFor(s, "the step")
+	hidden := w.claimFor(s, "on a store the snapshot did not reach")
+	if waits {
+		if err := w.work.Update(hidden, beads.UpdateOpts{Metadata: map[string]string{beadmeta.AwaitingHumanMetadataKey: s.id}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.lane.summary = func() *allocSummary {
+		sum := w.summary()
+		sum.Partial = true
+		sum.PartialReadyProbeOnly = readyProbeOnly
+		for i := len(sum.AssignedWork) - 1; i >= 0; i-- {
+			if sum.AssignedWork[i].ID == hidden {
+				sum.AssignedWork = slices.Delete(sum.AssignedWork, i, i+1)
+				sum.AssignedStores = slices.Delete(sum.AssignedStores, i, i+1)
+				sum.AssignedStoreRefs = slices.Delete(sum.AssignedStoreRefs, i, i+1)
+			}
+		}
+		return sum
+	}
+	if !w.runUntil(time.Hour, func() bool { return w.phaseOf(s) == workladder.RateLimitOpen }) {
+		t.Fatalf("no episode: %v", w.transitions(s))
+	}
+	since := w.cellOf(s).RateLimit.Since
+	before := len(s.delivered)
+	w.runUntil(since.Add(workladder.DefaultPausedCap+workladder.DefaultCap+15*time.Minute).Sub(w.now), nil)
+	reasons, _ := w.alertsOf(s)
+	if w.rowOf(s).Metadata["restart_requested"] != "" || !slices.Equal(w.transitions(s), []string{"opened", "held(blocked)"}) ||
+		!slices.Equal(reasons, []string{workladder.AlertRateLimitedHeld}) {
+		t.Fatalf("under an incomplete snapshot: moves %v, alerts %v, restart %q", w.transitions(s), reasons, w.rowOf(s).Metadata["restart_requested"])
+	}
+	took := s.delivered[before:]
+	if len(took) < 5 {
+		t.Fatalf("nudges taken under the incomplete snapshot %v: want the readable step paced on", took)
+	}
+	for i := 1; i < len(took); i++ {
+		if gap := took[i].Sub(took[i-1]); gap < workladder.DefaultPausedCap {
+			t.Fatalf("paused nudges %v apart", gap)
+		}
+	}
+	w.lane.summary = w.summary // every store answers again
+	restarted := w.runUntil(time.Hour, func() bool { return w.rowOf(s).Metadata["restart_requested"] == "true" })
+	if restarted == waits {
+		t.Fatalf("restarted %v once the snapshot listed every claim, want %v: moves %v", restarted, !waits, w.transitions(s))
 	}
 }
 

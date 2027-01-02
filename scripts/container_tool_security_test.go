@@ -69,9 +69,9 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 
 func TestAgentImageRebuildsBDAndGCWithPatchedGRPC(t *testing.T) {
 	const (
-		bdSourceRef    = "581c4b783230bee1a89d4f4818922f19881697cc"
-		bdSourceSHA256 = "7861e2ce20d01188bbe7d4f44990780716c9b2cdcc749a0cff3ecb0b916f3884"
-		bdBuild        = "581c4b78323"
+		bdSourceRef    = "cdca88866aa12d50bbee4dd5fdef70593828c735"
+		bdSourceSHA256 = "810753c44d4f6ed37c61da26777546ef6da1c0ef6bfef7cc4970b15f0f98b07d"
+		bdBuild        = "cdca88866aa"
 		bdBranch       = "HEAD"
 	)
 
@@ -221,6 +221,11 @@ func TestMCPMailImagePinsPatchedPythonDependencies(t *testing.T) {
 		if !strings.Contains(lock, want) {
 			t.Errorf("mcp-agent-mail hashed lock missing patched dependency %q", want)
 		}
+	}
+	// No orjson release fixes PYSEC-2026-4403 and PYSEC-2026-4406. mcp-agent-mail
+	// declares orjson but never imports it, so an override drops it from the lock.
+	if strings.Contains(lock, "\norjson==") {
+		t.Error("mcp-agent-mail hashed lock pins orjson; regenerate it with the override that drops orjson")
 	}
 }
 

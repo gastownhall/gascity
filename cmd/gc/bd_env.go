@@ -1376,6 +1376,7 @@ var recoverManagedBDCommand = func(cityPath string) error {
 	applyBdContributorRoutingOptOut(overrides)
 	environ := mergeRuntimeEnv(processEnvSnapshotExcludingNativeDoltOpen(), overrides)
 	environ = append(environ, providerLifecycleDoltPathEnv(cityPath)...)
+	environ = withManagedDoltRecoverCaller(environ, managedDoltRecoverCallerBdRetry)
 	return runProviderOpWithEnv(script, environ, "recover")
 }
 
@@ -1893,8 +1894,13 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 			if !cityOwnsInitializedBdStore(cityPath) {
 				return out, err
 			}
+			// A deferred restart left the server running, so the retry below
+			// can still reach it. Any other recovery failure ends here.
 			if recErr := recoverManagedBDCommand(cityPath); recErr != nil {
-				return out, err
+				var deferred *providerRecoverDeferredError
+				if !errors.As(recErr, &deferred) {
+					return out, err
+				}
 			}
 		}
 		bdCommandRetrySleep(bdCommandRetryBaseDelay)
@@ -2741,8 +2747,11 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 	// Every env this builds is for a child gc runs for its own store,
 	// lifecycle or probe work, so it never carries bd's migrate consent
 	// (PHASE3 P3-03b): an operator's exported BD_ALLOW_MIGRATE must not let
-	// gc's first bd read migrate every store.
-	return beads.WithoutBDMigrateConsentEnv(out)
+	// gc's first bd read migrate every store. Nor a bd remote selector: gc
+	// resolves the scope's store itself (beads.BDRemoteSelectorEnvKeys). And
+	// bd's personal-remote opt-out is pinned on, so the child authenticates
+	// through the credential ladder gc projects, never a saved login.
+	return beads.WithoutBDAmbientRemotes(beads.WithoutBDMigrateConsentEnv(out))
 }
 
 // hostedBeadsCredentialPassthroughKeys are env vars the bd provider needs to

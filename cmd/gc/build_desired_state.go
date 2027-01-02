@@ -657,7 +657,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// it is nil, and records nothing, without a trace.
 	pass := newDemandPassTrace(trace, cfg)
 	subPhaseStart := trace.demandNow()
-	allOpenSessionInfos, openSessionBeadsErr := collectAllOpenSessionInfos(cityPath, cfg, store, rigStores, suspendedRigPaths, pass)
+	allOpenSessionInfos, openSessionFailures, openSessionBeadsErr := collectOpenSessionInfos(cityPath, cfg, store, rigStores, suspendedRigPaths, true, false, pass)
+	if openSessionBeadsErr == nil {
+		openSessionBeadsErr = openSessionFailures.joined()
+		bp.sessionCensusStorelessRigs, bp.sessionCensusOnlyStorelessGaps = storelessRigCensusGaps(cityPath, cfg, openSessionFailures)
+	}
 	bp.sessionOccupancyInfos = allOpenSessionInfos
 	recordDemandSubPhase(trace, "demand_snapshot.collect_open_session_beads", subPhaseStart, map[string]any{
 		"beads":   len(allOpenSessionInfos),
@@ -666,6 +670,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	if openSessionBeadsErr != nil {
 		bp.sessionSnapshotComplete = false
 		fmt.Fprintf(stderr, "collectAllOpenSessionInfos: PARTIAL — %v (cold-pool detection may undercount running sessions)\n", openSessionBeadsErr) //nolint:errcheck
+		if bp.sessionCensusOnlyStorelessGaps {
+			fmt.Fprintf(stderr, "collectAllOpenSessionInfos: rig %s has no bead store; only its own templates hold new pool sessions, and the city and the other rigs proceed\n", strings.Join(sortedRigNames(bp.sessionCensusStorelessRigs), ", ")) //nolint:errcheck
+		}
 	}
 
 	desired := make(map[string]TemplateParams)
@@ -699,7 +706,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// rewrites gc.routed_to on open ready work, so it uses its own cache; the
 	// scale-check and named-session probes read after those writes and share a
 	// second cache created below. See readyDemandCache.
-	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+	//
+	// Every read point reads through passReads: legacy's reads, whose live
+	// ones skip a store that just failed them while this city's controller runs
+	// here (demand_live_backoff.go).
+	passReads := controllerDemandReads(cityPath, cfg)
+	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 	if store != nil {
 		subPhaseStart = trace.demandNow()
 		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
@@ -783,7 +795,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pool never wakes for it.
 		subPhaseStart = trace.demandNow()
 		var unassignedRoutedPartial bool
-		unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, unassignedRoutedPartial = collectOpenUnassignedRoutedWork(cityPath, cfg, store, rigStores, suspendedRigPaths, stderr, pass, nil)
+		unassignedRoutedBeads, unassignedRoutedStores, unassignedRoutedStoreRefs, unassignedRoutedPartial = collectOpenUnassignedRoutedWork(cityPath, cfg, store, rigStores, suspendedRigPaths, stderr, pass, passReads)
 		// Same repair as above, over the open/unassigned collection: a bead
 		// released back to open by a drain is clobbered the same way an
 		// in_progress one is, and never appears in assignedWorkBeads once
@@ -820,7 +832,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// pre-rewrite legacy routes and miss the canonical cold pool, because
 		// an explicit-handle CachingStore returns its memoized pre-write live
 		// snapshot as the authoritative demand read.
-		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		demandReadyCache := newTracedReadyDemandCache(pass, demandReadPointDemand).withDemandReads(passReads).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 		recordDemandSubPhase(trace, "demand_snapshot.collect_unassigned_routed", subPhaseStart, map[string]any{
 			"beads": len(unassignedRoutedBeads),
 		})
@@ -1707,9 +1719,12 @@ func collectAllOpenSessionInfos(
 	cityStore beads.Store,
 	rigStores map[string]beads.Store,
 	suspendedRigPaths map[string]bool,
-	pass *demandPassTrace,
 ) ([]session.Info, error) {
-	return collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, true, false, pass)
+	infos, failures, err := collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, true, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	return infos, failures.joined()
 }
 
 // collectAllOpenSessionAvailabilityInfos preserves distinct identifier
@@ -1727,9 +1742,49 @@ func collectAllOpenSessionAvailabilityInfos(
 	// This read runs only inside the complete identifier lock set. Live bypasses
 	// production CachingStore snapshots so an external store mutation committed
 	// after the planning census participates in the lock-time proof.
-	return collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, false, true, nil)
+	infos, failures, err := collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, false, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	return infos, failures.joined()
 }
 
+// sessionCensusLegFailure is one session-census leg that did not answer
+// completely: its ref, the resolver's error policy for it, and its error.
+type sessionCensusLegFailure struct {
+	ref     string
+	onError storeref.ErrPolicy
+	err     error
+}
+
+// sessionCensusLegFailures are the legs of one census read that failed.
+type sessionCensusLegFailures []sessionCensusLegFailure
+
+// joined is the census error every consumer has always seen: each failed leg,
+// named, in plan order; nil when every leg answered. A degraded (rig) leg's
+// failure is a hard error here, as before, so no consumer can read an
+// unreadable leg as an empty one.
+func (f sessionCensusLegFailures) joined() error {
+	if len(f) == 0 {
+		return nil
+	}
+	errs := make([]error, 0, len(f))
+	for _, leg := range f {
+		ref := strings.TrimSpace(leg.ref)
+		if ref == "" {
+			ref = "<unscoped>"
+		}
+		errs = append(errs, fmt.Errorf("session census leg %q: %w", ref, leg.err))
+	}
+	return errors.Join(errs...)
+}
+
+// collectOpenSessionInfos reads every session-census leg and reports each
+// failed leg on its own, with the error policy the resolver gave it, so the
+// pool-create decision can tell a store-less rig's gap from any other
+// (storelessRigCensusGaps). Every other caller folds the failures into the
+// joined error (sessionCensusLegFailures.joined). err is the leg-set refusal,
+// which answers nothing.
 func collectOpenSessionInfos(
 	cityPath string,
 	cfg *config.City,
@@ -1739,7 +1794,7 @@ func collectOpenSessionInfos(
 	firstLegWins bool,
 	live bool,
 	pass *demandPassTrace,
-) ([]session.Info, error) {
+) ([]session.Info, sessionCensusLegFailures, error) {
 	// Sessions arm of the reconciler frame, over the Plan(Session) leg set: the
 	// sessions binding, the city work store, then the serving rigs.
 	// CachingStore-wrapped stores are used when available.
@@ -1747,13 +1802,14 @@ func collectOpenSessionInfos(
 	if legErr != nil {
 		// A refused city. Undercounting running sessions misclassifies a pool as
 		// cold, so this is reported rather than answered with zero.
-		return nil, legErr
+		return nil, nil, legErr
 	}
 
 	type storeResult struct {
-		infos []session.Info
-		err   error
-		ref   string
+		infos   []session.Info
+		err     error
+		ref     string
+		onError storeref.ErrPolicy
 	}
 	results := make([]storeResult, len(stores))
 	tier := demandReadTierCached
@@ -1776,13 +1832,13 @@ func collectOpenSessionInfos(
 			start := pass.now()
 			infos, err := sessionFrontDoor(source.store).ListAll(session.ListAllOptions{Live: live})
 			pass.read(demandStoreRead{point: demandReadPointSessionCensus, leg: label, op: "list_sessions", tier: tier}, start, len(infos), err)
-			results[idx] = storeResult{infos: infos, err: err, ref: source.ref}
+			results[idx] = storeResult{infos: infos, err: err, ref: source.ref, onError: source.onError}
 		}()
 	}
 	wg.Wait()
 
 	var allInfos []session.Info
-	var errs []error
+	var failures sessionCensusLegFailures
 	seen := make(map[string]struct{})
 	keep := func(infos []session.Info) {
 		for _, info := range infos {
@@ -1800,11 +1856,7 @@ func collectOpenSessionInfos(
 	}
 	for _, r := range results {
 		if r.err != nil {
-			ref := strings.TrimSpace(r.ref)
-			if ref == "" {
-				ref = "<unscoped>"
-			}
-			errs = append(errs, fmt.Errorf("session census leg %q: %w", ref, r.err))
+			failures = append(failures, sessionCensusLegFailure{ref: r.ref, onError: r.onError, err: r.err})
 			if beads.IsPartialResult(r.err) {
 				keep(r.infos)
 			}
@@ -1812,10 +1864,7 @@ func collectOpenSessionInfos(
 		}
 		keep(r.infos)
 	}
-	if len(errs) > 0 {
-		return allInfos, errors.Join(errs...)
-	}
-	return allInfos, nil
+	return allInfos, failures, nil
 }
 
 // cloneSessionCensusRigStores freezes a constructor INPUT for a later
@@ -1976,6 +2025,7 @@ func collectAssignedWorkBeadsWithStores(
 		// A refused city has told this scan nothing, and an empty assigned-work
 		// snapshot presented as complete is the drain-a-live-holder shape. Report
 		// it partial so every consumer retains rather than reaps.
+		cache.markReleaseInputsPartial()
 		return nil, nil, nil, nil, true
 	}
 
@@ -2102,10 +2152,11 @@ func collectAssignedWorkBeadsWithStores(
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
-		for _, err := range r.errs {
-			log.Printf("collectAssignedWorkBeads: %v", err)
-			partial = true
-		}
+		logAssignedWorkErrs(r.errs)
+		partial = partial || len(r.errs) > 0
+	}
+	if partial {
+		cache.markReleaseInputsPartial()
 	}
 	// Skip the Ready handoff probe only for assignees that already have a
 	// GENUINELY-ready captured bead in that store (in-progress, molecule root,
@@ -2174,12 +2225,23 @@ func collectAssignedWorkBeadsWithStores(
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
-		for _, err := range r.errs {
-			log.Printf("collectAssignedWorkBeads: %v", err)
-			partial = true
-		}
+		logAssignedWorkErrs(r.errs)
+		partial = partial || len(r.errs) > 0
 	}
 	return result, resultStores, resultStoreRefs, readyAssigned, partial
+}
+
+// logAssignedWorkErrs logs one leg's assigned-work read failures, each of
+// which makes the collection partial. A live read the backoff skipped is left
+// out: the backoff logs it once per window (demandLiveBackoff), and the Ready
+// pass would repeat it once per assignee on every pass.
+func logAssignedWorkErrs(errs []error) {
+	for _, err := range errs {
+		if errors.Is(err, errDemandLiveReadBackedOff) {
+			continue
+		}
+		log.Printf("collectAssignedWorkBeads: %v", err)
+	}
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {
@@ -3235,7 +3297,7 @@ func listBothTiersForControllerDemand(store beads.Store, query beads.ListQuery) 
 // latency on the demand path (see readyDemandCache): this pays one live
 // backing-store read rather than over-counting blocked work as demand.
 func listOpenForControllerDemandLive(store beads.Store) ([]beads.Bead, error) {
-	return beads.HandlesFor(store).Live.List(beads.ListQuery{Status: "open", AllowScan: true})
+	return beads.HandlesFor(store).Live.List(beads.ControllerDemandRawOpenQuery())
 }
 
 func readyForControllerDemand(store beads.Store) ([]beads.Bead, error) {
@@ -3355,6 +3417,28 @@ type readyDemandCache struct {
 	// answers: every controller and gc start pass leads with the sessions
 	// store already.
 	sessions beads.SessionStore
+	// releaseInputsFailed is set by an assigned-work collection that read
+	// through this cache when a read other than its Ready handoff probes
+	// failed (releaseInputsPartial).
+	releaseInputsFailed atomic.Bool
+}
+
+// releaseInputsPartial reports whether the assigned-work collection that read
+// through c (collectAssignedWorkBeadsWithStores) was partial outside its Ready
+// handoff pass: its leg set was refused, or on some leg the cached
+// in_progress List, the live open List or the cached open List failed in any
+// way (partial, skipped by the backoff, or a panic). Those three reads hold
+// every row orphan release can act on (open or in_progress, routed): the
+// Ready pass only adds rows they already hold, or rows with no route. A nil
+// cache reports false.
+func (c *readyDemandCache) releaseInputsPartial() bool {
+	return c != nil && c.releaseInputsFailed.Load()
+}
+
+func (c *readyDemandCache) markReleaseInputsPartial() {
+	if c != nil {
+		c.releaseInputsFailed.Store(true)
+	}
 }
 
 // withSessionsStore names the session-class store the closed named-session
@@ -3949,6 +4033,7 @@ func applyClientProviderChatStartupPrompt(bp *agentBuildParams, cfgAgent, resolv
 	}
 	beacon := runtime.FormatBeaconAt(bp.cityName, identity, false, bp.beaconTime)
 	tp.Prompt = composeStartupPrompt(beacon, "", suppressStartupPromptForAgent(resolveAgent))
+	tp.ClientProviderChat = true
 }
 
 // overlayVerdict is classifyOverlaySession's answer for one open session row.
@@ -6168,7 +6253,7 @@ func selectPreferredPoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent
 // planFreshPoolSessionBead reserves a fresh slot for request and returns the
 // create plan, or the reason no fresh session can start this tick.
 func planFreshPoolSessionBead(bp *agentBuildParams, cfgAgent *config.Agent, template string, request SessionRequest, usedSlots map[int]bool) (*poolSessionCreatePlan, error) {
-	if !bp.hasCompleteSessionSnapshot() {
+	if !bp.hasCompleteSessionSnapshotForCreate(cfgAgent) {
 		return nil, errPoolSessionCreatePartial
 	}
 	slot, err := claimFreshPoolSlotInfo(bp, cfgAgent, usedSlots)
@@ -6298,14 +6383,13 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 // stable bead ID with different alias/name/identity fields are deliberately
 // retained: either spelling may still be observed by a concurrent runtime and
 // must continue to reserve its namespace for this build.
-func freshPoolAvailabilityInfos(v poolCreateView) ([]session.Info, error) {
-	fresh, err := collectAllOpenSessionAvailabilityInfos(
-		v.cityPath,
-		v.city,
-		v.store,
-		v.rigStores,
-		v.suspendedRigPaths,
-	)
+func freshPoolAvailabilityInfos(v poolCreateView, cfgAgent *config.Agent) ([]session.Info, error) {
+	// This read runs only inside the complete identifier lock set, and Live
+	// bypasses CachingStore snapshots (collectAllOpenSessionAvailabilityInfos).
+	fresh, failures, err := collectOpenSessionInfos(v.cityPath, v.city, v.store, v.rigStores, v.suspendedRigPaths, false, true, nil)
+	if err == nil {
+		err = storelessRigCensusGapRefusal(v.cityPath, v.city, failures, cfgAgent)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("refreshing complete pool session availability: %w", err)
 	}
@@ -6754,7 +6838,7 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		// but the pre-lock planning census is not current enough to prove absence.
 		// Re-read the full session topology under the lock. Any partial leg makes
 		// both alias and runtime-name answers unprovable, so fail before mutation.
-		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v)
+		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v, cfgAgent)
 		lockedStart = seg.since(poolCreateSegmentCensus, lockedStart)
 		if availabilityErr != nil {
 			return fmt.Errorf("checking locked pool availability for template %q: %w", template, availabilityErr)
@@ -6977,10 +7061,11 @@ func sessionBeadIdentifierInfo(info session.Info) string {
 // what is already on the bead, so steady-state reconciles perform no writes;
 // only a newly claimed (or reassigned) bead triggers a single write. A write
 // failure is logged and skipped — stamping is best-effort observability and
-// must never block reconciliation.
-func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) {
+// must never block reconciliation. It returns the writes it made, roots
+// included, a failed one too, since a failed write may still have landed.
+func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) (writes int) {
 	if sessionBeads == nil || len(workBeads) != len(workStores) {
-		return
+		return 0
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	// Roots stamped this pass, so a multi-step run's shared root is resolved
@@ -7018,6 +7103,7 @@ func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStore
 			patch[beadmeta.WorkDirMetadataKey] = workDir
 		}
 		if len(patch) > 0 {
+			writes++
 			if err := store.SetMetadataBatch(wb.ID, patch); err != nil && stderr != nil {
 				fmt.Fprintf(stderr, "stampRunSessionIdentity: %s: %v\n", wb.ID, err) //nolint:errcheck
 			}
@@ -7027,8 +7113,11 @@ func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStore
 		// workBeads and route-time stamping skips it for pool agents. The
 		// dashboard's root-only snapshot reads the root's own metadata, so a
 		// worked step back-fills its root via gc.root_bead_id. (#2843)
-		stampRunRootFromStep(cfg, store, wb, sessionName, workDir, !isPoolManagedSessionInfo(sbInfo), stampedRoots, stderr)
+		if stampRunRootFromStep(cfg, store, wb, sessionName, workDir, !isPoolManagedSessionInfo(sbInfo), stampedRoots, stderr) {
+			writes++
+		}
 	}
+	return writes
 }
 
 // workDirStampHasOwnershipEvidence reports whether existing bead metadata
@@ -7048,20 +7137,21 @@ func workDirStampHasOwnershipEvidence(metadata map[string]string, workDir string
 // workflow root (gc.root_bead_id), once per root per pass. Idempotent: it reads
 // the root and writes only the keys that differ. Best-effort — a root that is
 // in another store, already gone, or already stamped is silently skipped (a
-// cross-store root gets stamped on its own store's reconcile pass).
-func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, sessionName, workDir string, allowUnownedWorkDir bool, stampedRoots map[string]struct{}, stderr io.Writer) {
+// cross-store root gets stamped on its own store's reconcile pass). It
+// reports whether it wrote, a failed write included.
+func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, sessionName, workDir string, allowUnownedWorkDir bool, stampedRoots map[string]struct{}, stderr io.Writer) (wrote bool) {
 	rootID := strings.TrimSpace(step.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID == "" || rootID == step.ID {
-		return
+		return false
 	}
 	if _, done := stampedRoots[rootID]; done {
-		return
+		return false
 	}
 	root, err := store.Get(rootID)
 	if err != nil {
 		// Cross-store / missing / transient — do NOT mark stamped, so a later
 		// step this pass (or a later reconcile) can retry resolving the root.
-		return
+		return false
 	}
 	stampedRoots[rootID] = struct{}{}
 	patch := map[string]string{}
@@ -7074,11 +7164,12 @@ func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, 
 		patch[beadmeta.WorkDirMetadataKey] = workDir
 	}
 	if len(patch) == 0 {
-		return
+		return false
 	}
 	if err := store.SetMetadataBatch(rootID, patch); err != nil && stderr != nil {
 		fmt.Fprintf(stderr, "stampRunSessionIdentity root %s: %v\n", rootID, err) //nolint:errcheck
 	}
+	return true
 }
 
 // canonicalizeLegacyBoundAssignedWork re-homes the Assignee and gc.routed_to of
@@ -7114,16 +7205,17 @@ func stampRunRootFromStep(cfg *config.City, store beads.Store, step beads.Bead, 
 // Idempotent by design: it writes only when the canonical identity differs from
 // what is already on the bead, so steady-state reconciles perform no writes. A
 // write failure is logged and skipped — recovery is best-effort and must never
-// block reconciliation.
-func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) {
+// block reconciliation. It returns the writes it made, a failed one included,
+// since a failed write may still have landed.
+func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bead, workStores []beads.Store, sessionBeads *sessionBeadSnapshot, stderr io.Writer) (writes int) {
 	if cfg == nil || len(workBeads) != len(workStores) {
-		return
+		return 0
 	}
 	// A nil or load-errored snapshot is incomplete: the live-session guard below
 	// cannot prove a legacy owner is gone, so re-homing could strand a live
 	// session's in-flight work. Skip and let a later complete tick converge it.
 	if sessionBeads == nil || sessionBeads.LoadError() != nil {
-		return
+		return 0
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	for i, wb := range workBeads {
@@ -7161,10 +7253,12 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 		if routedChanged {
 			opts.Metadata = map[string]string{beadmeta.RoutedToMetadataKey: canonicalRouted}
 		}
+		writes++
 		if err := store.Update(wb.ID, opts); err != nil && stderr != nil {
 			fmt.Fprintf(stderr, "canonicalizeLegacyBoundAssignedWork: %s: %v\n", wb.ID, err) //nolint:errcheck
 		}
 	}
+	return writes
 }
 
 // canonicalizeLegacyBoundUnassignedRoutedWork rewrites the gc.routed_to of open,
@@ -8178,7 +8272,7 @@ func selectOrPlanDependencyPoolSessionBead(
 		normalized, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, info)
 		return normalized, slot, nil, err
 	}
-	if !bp.hasCompleteSessionSnapshot() {
+	if !bp.hasCompleteSessionSnapshotForCreate(cfgAgent) {
 		return session.Info{}, 0, nil, errPoolSessionCreatePartial
 	}
 	slot, err := claimFreshPoolSlotInfo(bp, cfgAgent, make(map[int]bool))

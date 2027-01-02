@@ -459,6 +459,12 @@ func TestResolveTemplateForLibraryBackendCityControllerCredentialsFileWinsAndWar
 	if n := strings.Count(stderr.String(), "gc: warning: city "); n != 1 {
 		t.Fatalf("warning printed %d times, want once per city:\n%s", n, stderr.String())
 	}
+	// Sessions on a remote box do get the operator's value (the controller's
+	// file is not there), so the warning must not tell every operator to move
+	// it to the controller's environment.
+	if !strings.Contains(stderr.String(), "Only sessions whose boxes run elsewhere (k8s and ssh sessions, and exec runtimes that do not declare their boxes local) use the value you set") {
+		t.Fatalf("the warning does not name the remote sessions that use the operator's value:\n%s", stderr.String())
+	}
 
 	// A non-http city that sets one is not warned about.
 	plain := t.TempDir()

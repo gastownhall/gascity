@@ -166,7 +166,7 @@ fi
 
 # Warn when the read did not reach back to the previous mark (the walk was
 # bounded by WINDOW or truncated): routings in that gap are not seen.
-MIN_SEQ="$(printf '%s\n' "$EVENTS" | jq -r '.seq // empty' 2>/dev/null | sort -n | head -1)" || MIN_SEQ=""
+MIN_SEQ="$(printf '%s\n' "$EVENTS" | jq -r '.seq // empty' 2>/dev/null | sort -n | sed -n '1p')" || MIN_SEQ=""
 case "$MIN_SEQ" in ''|*[!0-9]*) MIN_SEQ=0 ;; esac
 if [ "$LAST_SEQ" -gt 0 ] && [ "$MIN_SEQ" -gt $((LAST_SEQ + 1)) ]; then
     echo "nudge-on-route: events $((LAST_SEQ + 1))..$((MIN_SEQ - 1)) were not read (outside WINDOW or truncated walk); routings in that range are skipped" >&2

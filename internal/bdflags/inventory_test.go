@@ -54,25 +54,36 @@ func fuzzTokens(inv *Inventory, paths []string) []string {
 }
 
 // TestResolveMatchesCobraExecuteC fuzzes Resolve (cobra Find, then pflag
-// Parse on the found command) against cobra's own ExecuteC on the same mirror
-// tree: the command run, its flags and its positionals must agree for every
-// argv either accepts.
+// Parse on the found command) against cobra's own ExecuteC on the tree bd's
+// lookup sees (no default help flags until ExecuteC adds one to the found
+// command): the command that answers (runs, or prints its help), its flags
+// and its positionals must agree for every argv either accepts. The pool
+// includes -h and --help in every spelling, anywhere in the argv.
 func TestResolveMatchesCobraExecuteC(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for _, inv := range Inventories() {
-		pool := fuzzTokens(inv, []string{"", "update", "create", "swarm create", "merge-slot create", "human respond", "mol wisp", "mol wisp create", "dep add", "label add", "cook", "close"})
-		for n := 0; n < 1500; n++ {
+		paths := []string{"", "update", "create", "swarm create", "merge-slot create", "human respond", "mol wisp", "mol wisp create", "dep add", "dep list", "label add", "cook", "close", "show", "list"}
+		for _, ic := range inv.Commands {
+			if ic.DisableFlagParsing {
+				paths = append(paths, ic.Path)
+			}
+		}
+		pool := fuzzTokens(inv, paths)
+		for _, s := range []string{"-h", "--help", "-h=true", "-h=false", "--help=true", "--help=false", "-h=x"} {
+			if !slices.Contains(pool, s) {
+				pool = append(pool, s)
+			}
+		}
+		for n := 0; n < 3000; n++ {
 			argv := make([]string, 1+rng.Intn(6))
 			for i := range argv {
 				argv[i] = pool[rng.Intn(len(pool))]
 			}
-			if slices.ContainsFunc(argv, func(s string) bool {
-				return s == "help" || s == "completion" || strings.HasPrefix(s, "--help") || s == "-h" || strings.Contains(s, "h") && strings.HasPrefix(s, "-") && !strings.HasPrefix(s, "--")
-			}) {
+			if slices.ContainsFunc(argv, func(s string) bool { return s == "help" || s == "completion" }) {
 				continue
 			}
 			res, rerr := inv.Resolve(argv)
-			root, byCmd := inv.buildCobra()
+			root, byCmd := inv.buildCobraLookup()
 			var ran *cobra.Command
 			var ranArgs []string
 			var walk func(c *cobra.Command)
@@ -88,21 +99,38 @@ func TestResolveMatchesCobraExecuteC(t *testing.T) {
 			root.SetArgs(argv)
 			root.SetOut(io.Discard)
 			root.SetErr(io.Discard)
-			_, xerr := root.ExecuteC()
-			if xerr != nil || ran == nil {
+			answered, xerr := root.ExecuteC()
+			if xerr != nil {
 				if rerr == nil && !res.Help && inv.Command(res.Path).Runnable {
 					t.Fatalf("%s: %q: Resolve accepted %q, ExecuteC refused (%v)", inv.Name, argv, res.Path, xerr)
 				}
 				continue
 			}
 			if rerr != nil {
-				t.Fatalf("%s: %q: ExecuteC ran %q, Resolve refused (%v)", inv.Name, argv, byCmd[ran], rerr)
+				t.Fatalf("%s: %q: ExecuteC answered as %q, Resolve refused (%v)", inv.Name, argv, byCmd[answered], rerr)
 			}
-			if byCmd[ran] != res.Path || !reflect.DeepEqual(append([]string{}, ranArgs...), append([]string{}, res.Positionals...)) {
-				t.Fatalf("%s: %q: ExecuteC ran %q %q, Resolve says %q %q", inv.Name, argv, byCmd[ran], ranArgs, res.Path, res.Positionals)
+			if byCmd[answered] != res.Path {
+				t.Fatalf("%s: %q: ExecuteC answered as %q, Resolve says %q", inv.Name, argv, byCmd[answered], res.Path)
+			}
+			if ran == nil {
+				// ExecuteC printed the command's help: asked for, or the
+				// command is not runnable.
+				if !res.Help && inv.Command(res.Path).Runnable {
+					t.Fatalf("%s: %q: ExecuteC printed %q's help, Resolve says it runs", inv.Name, argv, res.Path)
+				}
+			} else {
+				if res.Help {
+					t.Fatalf("%s: %q: ExecuteC ran %q, Resolve says it prints help", inv.Name, argv, res.Path)
+				}
+				if !reflect.DeepEqual(append([]string{}, ranArgs...), append([]string{}, res.Positionals...)) {
+					t.Fatalf("%s: %q: ExecuteC ran %q %q, Resolve says %q %q", inv.Name, argv, byCmd[ran], ranArgs, res.Path, res.Positionals)
+				}
+			}
+			if answered.DisableFlagParsing {
+				continue
 			}
 			got := map[string][]string{}
-			ran.Flags().Visit(func(f *pflag.Flag) {
+			answered.Flags().Visit(func(f *pflag.Flag) {
 				if sv, ok := f.Value.(pflag.SliceValue); ok {
 					got["--"+f.Name] = sv.GetSlice()
 					return

@@ -44,6 +44,22 @@ func TestRenderBeadsMigrateCommandFillsEveryFieldAndQuotes(t *testing.T) {
 	}
 }
 
+// TestRenderBeadsMigrateCommandCarriesForce pins {{.Force}}: "--force"
+// where bd takes only the forced verb, and empty otherwise, so one template
+// names both steps, and load validation renders the forced form too.
+func TestRenderBeadsMigrateCommandCarriesForce(t *testing.T) {
+	tmpl := "{{.Bd}} migrate schema {{.Force}}"
+	for force, want := range map[string]string{"": "bd migrate schema", "--force": "bd migrate schema --force"} {
+		got, err := RenderBeadsMigrateCommand(tmpl, BeadsMigrateCommandData{Bd: "bd", Force: force})
+		if err != nil || got != want {
+			t.Fatalf("Force %q rendered %q (err %v), want %q", force, got, err, want)
+		}
+	}
+	if err := validateBeadsMigrateCommand(`{{if .Force}}{{.Nope}}{{end}}bd migrate schema`); err == nil {
+		t.Fatal("load validation did not render the forced form")
+	}
+}
+
 // TestRenderBeadsMigrateCommandTrimsTheResult pins that leading or trailing
 // space a template's actions leave behind is not part of the command.
 func TestRenderBeadsMigrateCommandTrimsTheResult(t *testing.T) {

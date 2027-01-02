@@ -3794,7 +3794,9 @@ type partialPasteExecutor struct {
 func (f *partialPasteExecutor) execute(args []string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if row, ok := fakeAgentPaneRow(args); ok {
+	// The discard signals the pane's process for real, so the pane must name a
+	// pid no process can have.
+	if row, ok := fakeAgentPaneRowWithPID(args, noPaneProcess); ok {
 		return row, nil
 	}
 	// tmux invocations carry leading flags (-u, socket selection), so match the
@@ -3846,7 +3848,15 @@ func TestStartOpsSendKeysDiscardsPartialStartupOnFreshStart(t *testing.T) {
 	tm.exec = fe
 	ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
 
-	err := ops.sendKeys("gc-test-partial-fresh", largeCopilotPrompt())
+	// The discard signals the pane's process for real, so stop before it if the
+	// fake's pane names a pid that a process on this host could have.
+	const session = "gc-test-partial-fresh"
+	pane, err := tm.paneProcessState(session)
+	if err != nil || fmt.Sprint(pane.PID) != noPaneProcess {
+		t.Fatalf("fake pane process = %+v, %v; want pid %s, or the discard signals whatever process has it", pane, err, noPaneProcess)
+	}
+
+	err = ops.sendKeys(session, largeCopilotPrompt())
 	if !errors.Is(err, errPartialPasteDelivery) {
 		t.Fatalf("sendKeys() = %v, want errPartialPasteDelivery", err)
 	}

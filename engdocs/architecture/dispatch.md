@@ -216,6 +216,34 @@ changes; tests `TestPoolDemandPredicateSharedWithWorkQuery` (structural) and
 `TestPoolDemandAndWorkQueryAgreeOnRoutedSemantics` (behavioral) guard against
 regressions.
 
+### Custom `scale_check` contract
+
+The correspondence above covers the generated count form. A custom
+`scale_check` is the pool's own count, and gc treats it as opaque:
+
+- **One run per evaluation.** gc runs the command once for the agent, in the
+  agent's own directory, on the demand pass and on the allocator's
+  external-reads lane. It does not run it once per store or add runs together,
+  for any scope or pool shape, so a check that queries an external system is
+  called once per evaluation.
+- **The printed integer is the whole count** of new demand.
+- **Scope environment.** The run gets the agent's scope environment, except on
+  a pool that backs a named session, which gets none.
+- **A city-scoped agent covers its own sources.** `gc hook` lets such an agent
+  claim work in rig stores, so its check must count every store or external
+  source whose work should raise demand. `gc ready` reads the city store and
+  every non-suspended rig store in one run; it has no `--label` flag, so filter
+  its JSON for label predicates. A check that loops over rigs itself stays
+  valid.
+- **Cold wake.** A cold pool is also probed by gc's own ready, routed-work
+  count over every active store, clamped to one session, so routed rig work
+  wakes a pool whose check reads only the city store. That probe never raises a
+  warm pool's count. `scale_check_authoritative` drops it when the check
+  cleanly answers 0.
+
+`TestCityScopedCustomScaleCheckRunsOncePerEvaluation` and
+`TestCityScopedCustomScaleCheckColdPoolWakesForRigRoutedWork` pin this.
+
 ## Invariants
 
 1. **Sling query placeholder is always `{}`.** The `buildSlingCommand`

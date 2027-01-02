@@ -1,8 +1,8 @@
 package main
 
 import (
-	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strings"
@@ -31,12 +31,12 @@ func readV2SessionMigration(cityPath, cityName string, cfg *config.City, session
 		return tallyV2SessionMigration(cfg, cityName, nil), err
 	}
 	var rows []session.Info
-	var errs []error
+	var failures sessionCensusLegFailures
 	seen := make(map[string]bool)
 	for _, leg := range legs {
 		infos, err := sessionFrontDoor(leg.store).ListAll(session.ListAllOptions{Live: true, TierMode: beads.FederatedReadTier})
 		if err != nil {
-			errs = append(errs, fmt.Errorf("session census leg %q: %w", leg.ref, err))
+			failures = append(failures, sessionCensusLegFailure{ref: leg.ref, onError: leg.onError, err: err})
 		}
 		for _, info := range infos {
 			if id := strings.TrimSpace(info.ID); !info.Closed && !seen[id] {
@@ -45,7 +45,14 @@ func readV2SessionMigration(cityPath, cityName string, cfg *config.City, session
 			}
 		}
 	}
-	return tallyV2SessionMigration(cfg, cityName, rows), errors.Join(errs...)
+	// A rig leg whose scope provably has no store holds no row v2 could
+	// refuse, so it does not hold the boot (storelessRigCensusGaps); every
+	// other failed leg does.
+	if gaps, only := storelessRigCensusGaps(cityPath, cfg, failures); only {
+		log.Printf("v2 boot census: rig %s has no bead store; it holds no session row, so the boot census goes on without it: %v", strings.Join(sortedRigNames(gaps), ", "), failures.joined()) //nolint:gosec // rig names and errors, not secrets
+		return tallyV2SessionMigration(cfg, cityName, rows), nil
+	}
+	return tallyV2SessionMigration(cfg, cityName, rows), failures.joined()
 }
 
 // tallyV2SessionMigration counts open rows, already folded, by class.

@@ -240,12 +240,16 @@ go_test(
         "workquery_inprogress_federation_test.go",
         "workquery_inprogress_hold_test.go",
         "workquery_mail_starves_routed_test.go",
+        "workquery_metadata_filter_genshell_test.go",
+        "workquery_metadata_filter_test.go",
+        "workquery_metadata_typed_test.go",
         "workquery_named_routed_gate_test.go",
         "workquery_parity_test.go",
         "workquery_patterns_test.go",
         "workquery_recovery_test.go",
         "workquery_single_session_routed_test.go",
         "workquery_whitespace_identity_test.go",
+        "workquery_withheld_continuation_test.go",
     ],
     data = glob(
         ["**"],
@@ -263,6 +267,8 @@ go_test(
         "//internal/builtinpacks",
         "//internal/coordclass",
         "//internal/fsys",
+        "//internal/genshell",
+        "//internal/genshell/genshelltest",
         "//internal/pathdurability",
         "//internal/pathutil",
         "//internal/pricing",
@@ -277,13 +283,7 @@ go_test(
         "@com_github_burntsushi_toml//:toml",
         "@org_golang_x_mod//modfile",
         "@org_golang_x_mod//module",
-    ] + select({
-        "@rules_go//go/platform:windows": [
-            "//internal/genshell",
-            "//internal/genshell/genshelltest",
-        ],
-        "//conditions:default": [],
-    }),
+    ],
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
