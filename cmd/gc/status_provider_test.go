@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -45,33 +46,28 @@ func (p *statusProbeProvider) ObserveLivenessWithError(string, []string) (runtim
 }
 
 func TestStatusProviderTimeoutDoesNotStickAcrossCalls(t *testing.T) {
-	origTimeout := statusProviderCallTimeout
-	origWarn := statusProviderTimeoutWarning
-	t.Cleanup(func() {
-		statusProviderCallTimeout = origTimeout
-		statusProviderTimeoutWarning = origWarn
+	synctest.Test(t, func(t *testing.T) {
+		setStatusProviderCallTimeoutForTest(t, 10*time.Millisecond)
+		var warnings atomic.Int32
+		setStatusProviderTimeoutWarningForTest(t, func() { warnings.Add(1) })
+
+		base := newStatusProbeProvider()
+		base.running.Store(true)
+		base.delay.Store(int64(100 * time.Millisecond))
+		wrapped := newBoundedStatusProvider(base)
+
+		if wrapped.IsRunning("worker") {
+			t.Fatal("first IsRunning returned true, want timeout fallback false")
+		}
+		<-time.After(100 * time.Millisecond)
+		synctest.Wait()
+		if !wrapped.IsRunning("worker") {
+			t.Fatal("second IsRunning returned false, want the provider's answer once it arrived")
+		}
+		if got := warnings.Load(); got != 1 {
+			t.Fatalf("timeout warnings = %d, want 1", got)
+		}
 	})
-	statusProviderCallTimeout = 10 * time.Millisecond
-	var warnings atomic.Int32
-	statusProviderTimeoutWarning = func() {
-		warnings.Add(1)
-	}
-
-	base := newStatusProbeProvider()
-	base.running.Store(true)
-	base.delay.Store(int64(100 * time.Millisecond))
-	wrapped := newBoundedStatusProvider(base)
-
-	if wrapped.IsRunning("worker") {
-		t.Fatal("first IsRunning returned true, want timeout fallback false")
-	}
-	base.delay.Store(0)
-	if !wrapped.IsRunning("worker") {
-		t.Fatal("second IsRunning returned false, want fresh provider result after timeout")
-	}
-	if got := warnings.Load(); got != 1 {
-		t.Fatalf("timeout warnings = %d, want 1", got)
-	}
 }
 
 func TestStatusProviderPreservesNativeLivenessObservation(t *testing.T) {
