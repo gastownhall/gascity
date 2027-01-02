@@ -358,7 +358,17 @@ func waitProcessExit(pid int, bound time.Duration) bool {
 // no release yet), or a disk stall held the backend's boot past the deadline.
 // The failed init leaves .beads behind with that port recorded, and bd init
 // then refuses the scope, so a retry has to start from a clean .beads.
-const bdProxyStartTimeout = "timeout waiting for proxy to become ready on its OS-assigned port"
+//
+// The signature is the substring shared by three of bd's wordings (v1.4.0 and
+// v1.4.2): "timeout waiting for proxy to become ready on ...", "timeout waiting
+// for proxy on ...; safe child kill failed: ..." and "hard timeout waiting for
+// proxy on ...; safe child kill failed: ...". A fourth, "hard timeout
+// (<duration>) waiting for proxy on ...", does not match and is not retried
+// (ga-c9udoq6p). In the two "safe child kill failed" wordings bd tried to kill
+// the proxy child but could not confirm that it exited. The reset below kills
+// the processes the scope's pid records name; that may not include a proxy that
+// never became ready, because bd writes proxy.pid only after its backend starts.
+const bdProxyStartTimeout = "timeout waiting for proxy "
 
 // retryOnBdProxyStartTimeout runs init once more, after reset, when the first
 // attempt failed with bdProxyStartTimeout. Any other failure is returned as is.
@@ -374,7 +384,8 @@ func retryOnBdProxyStartTimeout(init func() (string, error), reset func() error)
 }
 
 func TestRetryOnBdProxyStartTimeoutRetriesOnlyKnownSignature(t *testing.T) {
-	timeoutOut := "Error: failed to open uow provider: uow: get proxy endpoint: " + bdProxyStartTimeout
+	timeoutOut := "Error: failed to open uow provider: uow: get proxy endpoint: " +
+		"timeout waiting for proxy to become ready on its OS-assigned port"
 	errExit := fmt.Errorf("exit status 1")
 
 	t.Run("retries once from a reset scope", func(t *testing.T) {
@@ -396,14 +407,58 @@ func TestRetryOnBdProxyStartTimeoutRetriesOnlyKnownSignature(t *testing.T) {
 			t.Fatalf("calls = %s, want init,reset,init", got)
 		}
 	})
+	// The other two matched wordings: bd's kill of the stalled proxy child was not
+	// confirmed either.
+	for name, wording := range map[string]string{
+		"safe child kill failed": "Error: failed to open uow provider: uow: get proxy endpoint: " +
+			"timeout waiting for proxy on its OS-assigned port; safe child kill failed: timeout (5s) waiting for pid 324",
+		"hard timeout, safe child kill failed": "Error: failed to open uow provider: uow: get proxy endpoint: " +
+			"hard timeout waiting for proxy on its OS-assigned port; safe child kill failed: timeout (5s) waiting for pid 324",
+	} {
+		t.Run("retries once from a reset scope after: "+name, func(t *testing.T) {
+			var calls []string
+			out, err := retryOnBdProxyStartTimeout(
+				func() (string, error) {
+					calls = append(calls, "init")
+					if len(calls) == 1 {
+						return wording, errExit
+					}
+					return "ok", nil
+				},
+				func() error { calls = append(calls, "reset"); return nil },
+			)
+			if err != nil || out != "ok" {
+				t.Fatalf("got (%q, %v), want (ok, nil)", out, err)
+			}
+			if got := strings.Join(calls, ","); got != "init,reset,init" {
+				t.Fatalf("calls = %s, want init,reset,init", got)
+			}
+		})
+		t.Run("retries at most once after: "+name, func(t *testing.T) {
+			calls := 0
+			_, err := retryOnBdProxyStartTimeout(
+				func() (string, error) { calls++; return wording, errExit },
+				func() error { return nil },
+			)
+			if err == nil || calls != 2 {
+				t.Fatalf("err = %v after %d calls, want the second failure after 2 calls", err, calls)
+			}
+		})
+	}
 	t.Run("does not retry other failures", func(t *testing.T) {
-		calls := 0
-		_, err := retryOnBdProxyStartTimeout(
-			func() (string, error) { calls++; return "Error: database not found", errExit },
-			func() error { t.Fatal("reset called for an unrelated failure"); return nil },
-		)
-		if err == nil || calls != 1 {
-			t.Fatalf("err = %v after %d call(s), want the first failure after 1 call", err, calls)
+		for _, out := range []string{
+			"Error: database not found",
+			// Same family of words, but not bd's proxy-start timeout.
+			"Error: timeout waiting for the dolt server to accept connections",
+		} {
+			calls := 0
+			_, err := retryOnBdProxyStartTimeout(
+				func() (string, error) { calls++; return out, errExit },
+				func() error { t.Fatalf("reset called for an unrelated failure %q", out); return nil },
+			)
+			if err == nil || calls != 1 {
+				t.Fatalf("%q: err = %v after %d call(s), want the first failure after 1 call", out, err, calls)
+			}
 		}
 	})
 	t.Run("retries at most once", func(t *testing.T) {
