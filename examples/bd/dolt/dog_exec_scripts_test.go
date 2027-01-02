@@ -897,7 +897,7 @@ case "$query" in
         printf 'remote existence probe unavailable\n' >&2
         exit 60
         ;;
-      below_threshold|remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_push_tip_unmoved|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote|multiple_remotes_with_origin|backup_remote_reconcile|backup_remote_push_failure|backup_remote_filters_non_file_and_authoritative)
+      below_threshold|remote_success|remote_active_branch|remote_invalid_active_branch|remote_ahead|remote_ahead_reconciled|remote_fetch_failure|remote_fetch_failure_once|remote_push_failure|remote_push_tip_unmoved|remote_advances_before_push|remote_gc_failure_once|remote_empty_head_push_failure|remote_ancestry_probe_failure|remote_writer_race_before_flatten|pending_gc_marker_disappears_remote|multiple_remotes_with_origin|backup_remote_reconcile|backup_remote_push_failure|backup_remote_below_threshold|backup_remote_below_threshold_push_failure|backup_remote_filters_non_file_and_authoritative)
         print_cell 1
         ;;
       *)
@@ -938,7 +938,7 @@ case "$query" in
       explicit_backup_remote)
         print_cell 1
         ;;
-      backup_remote_reconcile|backup_remote_push_failure)
+      backup_remote_reconcile|backup_remote_push_failure|backup_remote_below_threshold|backup_remote_below_threshold_push_failure)
         print_cell 2
         ;;
       backup_remote_filters_non_file_and_authoritative)
@@ -952,7 +952,7 @@ case "$query" in
     ;;
   *"SELECT name FROM dolt_remotes ORDER BY name LIMIT 1"*)
     case "$mode" in
-      multiple_remotes_no_origin|multiple_remotes_probe_failure|backup_remote_reconcile|backup_remote_push_failure|backup_remote_filters_non_file_and_authoritative)
+      multiple_remotes_no_origin|multiple_remotes_probe_failure|backup_remote_reconcile|backup_remote_push_failure|backup_remote_below_threshold|backup_remote_below_threshold_push_failure|backup_remote_filters_non_file_and_authoritative)
         # Real Dolt always names the first remote when any exist.
         print_cell backup
         ;;
@@ -970,7 +970,7 @@ case "$query" in
     ;;
   *"SELECT name, url FROM dolt_remotes ORDER BY name"*)
     case "$mode" in
-      backup_remote_reconcile|backup_remote_push_failure)
+      backup_remote_reconcile|backup_remote_push_failure|backup_remote_below_threshold|backup_remote_below_threshold_push_failure)
         print_remote_rows origin "https://example.test/beads" backup "file:///data/backup/beads"
         ;;
       backup_remote_filters_non_file_and_authoritative)
@@ -1097,11 +1097,14 @@ case "$query" in
       printf 'dolt_log unavailable\n' >&2
       exit 42
     fi
-    if [ "$mode" = "below_threshold" ]; then
-      print_cell 499
-    else
-      print_cell 600
-    fi
+    case "$mode" in
+      below_threshold|backup_remote_below_threshold|backup_remote_below_threshold_push_failure)
+        print_cell 499
+        ;;
+      *)
+        print_cell 600
+        ;;
+    esac
     exit 0
     ;;
   *"SELECT HASHOF('HEAD')"*)
@@ -1751,7 +1754,7 @@ case "$query" in
     exit 0
     ;;
   *"DOLT_PUSH('--force', '--set-upstream', 'backup', 'main')"*)
-    if [ "$mode" = "backup_remote_push_failure" ]; then
+    if [ "$mode" = "backup_remote_push_failure" ] || [ "$mode" = "backup_remote_below_threshold_push_failure" ]; then
       printf 'push unavailable\n' >&2
       exit 53
     fi

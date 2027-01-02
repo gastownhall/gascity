@@ -77,6 +77,8 @@
 # GC_DOLT_COMPACT_PENDING_PUSH_MAX_AGE_SECS gets one final automatic retry and,
 # if that does not clear it, a single operator alert (see
 # ensure_remote_push_retry_fresh).
+# file:// backup remotes keep their own compact-pending-push-backup markers,
+# retried the same way before threshold skips. They never fail the run.
 # A database marked .no-sync (same marker the sync and pull commands honor) has
 # no remote phase at all: it is never fetched or pushed, never gets a
 # pending-push marker, and an existing one is cleared so it cannot block flatten.
@@ -3240,20 +3242,119 @@ push_remote_after_compaction() {
   return 0
 }
 
+# backup_head_recorded DB NAME HEAD
+#   True when NAME's pending backup marker vouches for HEAD: it is the commit
+#   an earlier flatten started from, or the remote HEAD that flatten found in
+#   local history. Later flattens squash both out of dolt_log.
+backup_head_recorded() {
+  _br_key="$1.$2"
+  has_compact_marker "$pending_push_backup_dir" "$_br_key" || return 1
+  [ "$(compact_marker_value "$pending_push_backup_dir" "$_br_key" remote)" = "$2" ] || return 1
+  [ "$(compact_marker_value "$pending_push_backup_dir" "$_br_key" compacted_from_head)" = "$3" ] && return 0
+  [ "$(compact_marker_value "$pending_push_backup_dir" "$_br_key" expected_remote_head)" = "$3" ] &&
+    [ "$(compact_marker_value "$pending_push_backup_dir" "$_br_key" expected_remote_head_verified)" = "1" ]
+}
+
+# preflight_backup_remotes DB AUTHORITATIVE REMOTE_BRANCH
+#   Print "<name> <head> <verified>" for every backup remote whose HEAD is
+#   known. Run before the flatten: a backup that is merely behind sits on a
+#   commit the flatten squashes, so afterwards nothing local can tell it from
+#   one with commits of its own. When the fetch fails the tracking ref still
+#   holds the last known HEAD; the push fetches again and re-checks it. Never
+#   fails the run. Diagnostics go to stderr. Runs in a subshell because the
+#   helpers assign globals the flatten is using.
+preflight_backup_remotes() (
+  backup_db="$1"
+  backup_branch="$3"
+  set -f
+  backup_names=$(backup_remotes "$backup_db" "$2") || return 0
+  for backup_name in $backup_names; do
+    valid_remote_name "$backup_name" || continue
+    if ! skip_fetch_for_db "$backup_db" && ! fetch_remote "$backup_db" "$backup_name" >/dev/null 2>&1; then
+      printf 'compact: db=%s backup remote=%s fetch failed before flatten — using its last known HEAD\n' \
+        "$backup_db" "$backup_name" >&2
+    fi
+    backup_head=$(remote_branch_head "$backup_db" "$backup_name" "$backup_branch") || continue
+    case "$backup_head" in
+      ''|*[!A-Za-z0-9]*) continue ;;
+    esac
+    backup_head_verified=0
+    if [ "$(commit_exists_in_local_log "$backup_db" "$backup_head" || true)" = "1" ] ||
+      backup_head_recorded "$backup_db" "$backup_name" "$backup_head"; then
+      backup_head_verified=1
+    fi
+    printf '%s %s %s\n' "$backup_name" "$backup_head" "$backup_head_verified"
+  done
+)
+
+# retry_backup_pushes DB
+#   Retry every pending backup push of DB, with the same age gate and ancestry
+#   checks as the authoritative retry. Runs before the threshold check, so a
+#   backup that missed a push does not wait for the next flatten. The caller
+#   ignores the result: a backup never fails the run. Runs in a subshell
+#   because the helpers assign globals.
+retry_backup_pushes() (
+  backup_db="$1"
+  backup_pending=0
+  for backup_marker in "$pending_push_backup_dir/$backup_db".*; do
+    [ -f "$backup_marker" ] && backup_pending=1
+  done
+  [ "$backup_pending" = "1" ] || return 0
+  set -f
+  authoritative=$(select_remote "$backup_db") || return 0
+  backup_names=$(backup_remotes "$backup_db" "$authoritative") || return 0
+  for backup_name in $backup_names; do
+    valid_remote_name "$backup_name" || continue
+    backup_key="$backup_db.$backup_name"
+    has_compact_marker "$pending_push_backup_dir" "$backup_key" || continue
+    [ "$(compact_marker_value "$pending_push_backup_dir" "$backup_key" remote)" = "$backup_name" ] || continue
+    if no_sync_database "$backup_db"; then
+      if [ -n "$dry_run" ]; then
+        printf 'compact: db=%s backup remote=%s pending_push=present but remote sync disabled (.no-sync) — dry-run (would clear deferred push)\n' "$backup_db" "$backup_name"
+        continue
+      fi
+      printf 'compact: db=%s backup remote=%s pending_push=present but remote sync disabled (.no-sync) — clearing deferred push\n' "$backup_db" "$backup_name"
+      clear_compact_marker "$pending_push_backup_dir" "$backup_key"
+      continue
+    fi
+    backup_head=$(compact_marker_value "$pending_push_backup_dir" "$backup_key" expected_remote_head)
+    backup_head_verified=$(compact_marker_value "$pending_push_backup_dir" "$backup_key" expected_remote_head_verified)
+    backup_from_head=$(compact_marker_value "$pending_push_backup_dir" "$backup_key" compacted_from_head)
+    backup_local_branch=$(compact_marker_value "$pending_push_backup_dir" "$backup_key" local_branch)
+    backup_remote_branch=$(compact_marker_value "$pending_push_backup_dir" "$backup_key" remote_branch)
+    case "$backup_head$backup_from_head" in
+      *[!A-Za-z0-9]*)
+        printf 'compact: db=%s backup remote=%s pending_push marker has an invalid commit — manual intervention required\n' "$backup_db" "$backup_name" >&2
+        continue
+        ;;
+    esac
+    ensure_remote_push_retry_fresh "$pending_push_backup_dir" "$backup_key" "backup pending_push" || continue
+    if [ -n "$dry_run" ]; then
+      printf 'compact: db=%s backup remote=%s pending_push=present — dry-run (would retry backup push)\n' "$backup_db" "$backup_name"
+      continue
+    fi
+    printf 'compact: db=%s backup remote=%s pending_push=present — retrying backup push\n' "$backup_db" "$backup_name"
+    push_remote_after_compaction "$backup_db" "$backup_name" "$backup_head" "${backup_head_verified:-0}" "retry" "$backup_from_head" \
+      "$backup_local_branch" "$backup_remote_branch" "$pending_push_backup_dir" "$backup_key" || true
+  done
+)
+
 # reconcile_backup_remotes pushes the compacted database to every file://
 # backup remote (backup_remotes), reusing push_remote_after_compaction's
 # fetch/verify/push protocol unchanged for each. Each backup remote gets its
 # own compact-pending-push-backup marker, namespaced by "$db.$name" so a
 # failure on one backup remote never collides with the authoritative push's
-# marker or another backup remote's marker. Always returns success: a backup
-# remote is a redundancy measure, never a condition the authoritative push
-# depends on.
+# marker or another backup remote's marker. BACKUP_HEADS is what
+# preflight_backup_remotes printed before the flatten. Always returns success:
+# a backup remote is a redundancy measure, never a condition the authoritative
+# push depends on.
 reconcile_backup_remotes() {
   db="$1"
   authoritative="$2"
   compacted_from_head="$3"
   local_branch="${4:-main}"
   remote_branch="${5:-$local_branch}"
+  backup_heads="${6:-}"
 
   backup_tmp=$(mktemp)
   if ! backup_remotes "$db" "$authoritative" > "$backup_tmp"; then
@@ -3266,7 +3367,9 @@ reconcile_backup_remotes() {
       printf 'compact: db=%s backup remote name=%s invalid — skipping\n' "$db" "$name" >&2
       continue
     fi
-    push_remote_after_compaction "$db" "$name" "" 0 "initial" "$compacted_from_head" "$local_branch" "$remote_branch" \
+    backup_head=$(printf '%s\n' "$backup_heads" | awk -v name="$name" '$1 == name { print $2 }')
+    backup_head_verified=$(printf '%s\n' "$backup_heads" | awk -v name="$name" '$1 == name { print $3 }')
+    push_remote_after_compaction "$db" "$name" "$backup_head" "${backup_head_verified:-0}" "initial" "$compacted_from_head" "$local_branch" "$remote_branch" \
       "$pending_push_backup_dir" "$db.$name" || true
   done < "$backup_tmp"
   rm -f "$backup_tmp"
@@ -3908,6 +4011,8 @@ flatten_database() {
     return 0
   fi
 
+  retry_backup_pushes "$db" || true
+
   if has_compact_marker "$pending_push_dir" "$db" && no_sync_database "$db"; then
     # The marker records a push this database must never make. Keeping it would
     # block flatten forever: the retry branch below returns before the flatten
@@ -4087,6 +4192,7 @@ flatten_database() {
   remote_branch="main"
   expected_remote_head=""
   expected_remote_head_verified=0
+  preflight_backup_heads=""
   if no_sync_database "$db"; then
     printf 'compact: db=%s remote sync disabled (.no-sync) — compacting locally only\n' "$db"
   elif probed_remote=$(select_remote "$db"); then
@@ -4157,6 +4263,10 @@ flatten_database() {
       fi
       rm -f "$fetch_err_tmp"
     fi
+  fi
+
+  if [ -n "$remote" ]; then
+    preflight_backup_heads=$(preflight_backup_remotes "$db" "$remote" "$remote_branch" || true)
   fi
 
   ensure_repair_marker_paths_writable "$db" "$remote" || return 1
@@ -4646,7 +4756,7 @@ flatten_database() {
     primary_push_rc=0
     push_remote_after_compaction "$db" "$remote" "$expected_remote_head" "$expected_remote_head_verified" "initial" "$compacted_from_head" "$local_branch" "$remote_branch" || primary_push_rc=$?
     if [ -n "$remote" ]; then
-      reconcile_backup_remotes "$db" "$remote" "$compacted_from_head" "$local_branch" "$remote_branch" || true
+      reconcile_backup_remotes "$db" "$remote" "$compacted_from_head" "$local_branch" "$remote_branch" "$preflight_backup_heads" || true
     fi
     return "$primary_push_rc"
   fi

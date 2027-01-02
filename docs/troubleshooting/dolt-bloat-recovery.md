@@ -349,6 +349,11 @@ rewritten branch, plus any `file://` backup remotes. Every other clone must
 then re-clone or hard-reset to the remote. Do not set the opt-in on the
 scheduled `mol-dog-compactor` order.
 
+If a backup remote cannot be reached, the run still succeeds and leaves a
+marker in `compact-pending-push-backup`. The next compact run with the same
+opt-in retries that push, even when the database is below the threshold. A
+backup that holds commits this database never had is not overwritten.
+
 ### The `gc-compact-base` watermark
 
 The first time compact sees a database, it creates the Dolt tag
