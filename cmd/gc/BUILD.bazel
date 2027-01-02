@@ -2206,6 +2206,7 @@ go_test(
         "order_dispatch_reserved_test.go",
         "order_dispatch_root_bound_test.go",
         "order_dispatch_seam_test.go",
+        "order_dispatch_stale_stamp_test.go",
         "order_dispatch_suppression_test.go",
         "order_dispatch_test.go",
         "order_dispatch_tracking_index_race_test.go",
