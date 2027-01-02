@@ -1176,6 +1176,7 @@ func TestCityRuntimeV2FullTickRunsOnlyMaintenance(t *testing.T) {
 		}
 	}
 	assertLinesEqual(t, "v2 tick bead_reconcile sub-steps", subSteps, []string{
+		"bead_reconcile.emit_due_compute_facts",
 		"bead_reconcile.sweep_detached_handoff_orphans",
 		"bead_reconcile.nudge_dispatch_tick",
 	})

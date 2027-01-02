@@ -211,6 +211,34 @@ func liveModelSweepCandidate(info session.Info) bool {
 		strings.TrimSpace(info.AwakeStartedAt) != ""
 }
 
+// usageAccountingStats captures candidate counts and I/O durations for one pass.
+type usageAccountingStats struct {
+	liveCandidates, terminalCandidates, closedCandidates int
+	get, list, marker                                    time.Duration
+	sweep                                                worker.UsageSweepTiming
+}
+
+func (s usageAccountingStats) fields() map[string]any {
+	return map[string]any{
+		"live_candidates": s.liveCandidates, "terminal_candidates": s.terminalCandidates, "closed_candidates": s.closedCandidates,
+		"store_get_ms": s.get.Milliseconds(), "transcript_ms": s.sweep.Transcript.Milliseconds(),
+		"sink_record_ms": s.sweep.Record.Milliseconds(), "marker_write_ms": (s.marker + s.sweep.Marker).Milliseconds(),
+		"closed_list_ms": s.list.Milliseconds(),
+	}
+}
+
+type timedUsageSink struct {
+	usage.Sink
+	elapsed *time.Duration
+}
+
+func (s timedUsageSink) Record(ctx context.Context, fact usage.Fact) error {
+	start := time.Now()
+	err := s.Sink.Record(ctx, fact)
+	*s.elapsed += time.Since(start)
+	return err
+}
+
 // emitDueComputeFacts accounts for terminal compute intervals and incrementally
 // sweeps model usage from awake sessions. It reuses the reconcile tick's already-loaded
 // Info snapshot for the cheap candidate filters (computeFactGetCandidate,
@@ -231,7 +259,7 @@ func liveModelSweepCandidate(info session.Info) bool {
 // the first steady-state tick costs one tick of billing latency and keeps startup
 // off the critical path (the same trade beadReconcileTick makes for the pool
 // sweep); a closed row's interval still ends at its usage_closed_at.
-func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []session.Info, bootReconcile bool) {
+func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []session.Info, bootReconcile bool) (stats usageAccountingStats) {
 	if cr.cs == nil {
 		return
 	}
@@ -239,6 +267,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	if sink == nil || sink == usage.Discard {
 		return
 	}
+	sink = timedUsageSink{Sink: sink, elapsed: &stats.sweep.Record}
 	// Every bead this lane touches is a session bead (Get by session id,
 	// SetMetadata of the usage markers), so it reads the sessions class, not the
 	// work store. Identity to the work store on a city that relocates nothing.
@@ -282,7 +311,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			return nil
 		}
 		f, ferr := workerFactoryWithAttribution(cr.cityPath, store, cr.sp, cr.cfg, nil,
-			cr.formulaBeadResolver(cr.cfg, nil), cr.formulaMemo())
+			cr.formulaBeadResolver(cr.cfg, nil), cr.formulaMemo(), &stats.sweep)
 		if ferr != nil {
 			logf("usage: building worker factory for model-usage sweep failed: %v", ferr)
 			return nil
@@ -327,6 +356,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		// instead of being lost. sweepSettled defaults true so a nil factory / no-op
 		// sink never blocks the compute commit.
 		sweepSettled := true
+		swept := false
 		if factory := modelSweepFactory(); factory != nil && awakeStart != "" &&
 			strings.TrimSpace(b.Metadata[usageModelSweptAtKey]) != awakeStart {
 			_, settled, serr := factory.SweepSessionModelUsage(ctx, b.ID, b.Metadata, now)
@@ -334,18 +364,29 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 				logf("usage: model-usage sweep for session %s failed; will retry: %v", b.ID, serr)
 			}
 			sweepSettled = settled
-			if settled {
-				if merr := store.SetMetadata(b.ID, usageModelSweptAtKey, awakeStart); merr != nil {
-					logf("usage: marking model-usage swept for session %s failed; may re-sweep (deduped by idempotency key): %v", b.ID, merr)
-				}
-			}
+			swept = settled
 		}
 		// Commit the interval (stamp usage_compute_emitted_at) only once the sweep
 		// has settled — an unsettled sweep leaves the interval a
 		// candidate so both lanes retry next tick. The compute fact itself is always
 		// recorded (idempotent), so wall-time accounting is never delayed by a pending
 		// sweep.
-		emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
+		recorded := emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, false)
+		patch := make(map[string]string, 2)
+		if swept {
+			patch[usageModelSweptAtKey] = awakeStart
+		}
+		if recorded && sweepSettled {
+			patch[usageComputeEmittedAtKey] = awakeStart
+		}
+		if len(patch) > 0 {
+			started := time.Now()
+			err := store.SetMetadataBatch(b.ID, patch)
+			stats.marker += time.Since(started)
+			if err != nil {
+				logf("usage: marking session %s usage failed; may retry (deduped by idempotency key): %v", b.ID, err)
+			}
+		}
 	}
 	for _, info := range sessions {
 		// A canceled tick (controller shutdown, reconcile deadline) stops here
@@ -355,10 +396,21 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			return
 		}
 		liveCandidate := liveLane && liveModelSweepCandidate(info)
-		if info.UsageClosePending != "true" && !computeFactGetCandidate(info) && !liveCandidate {
+		terminalCandidate := computeFactGetCandidate(info)
+		switch {
+		case info.UsageClosePending == "true":
+			stats.closedCandidates++
+		case terminalCandidate:
+			stats.terminalCandidates++
+		case liveCandidate:
+			stats.liveCandidates++
+		}
+		if info.UsageClosePending != "true" && !terminalCandidate && !liveCandidate {
 			continue
 		}
+		started := time.Now()
 		b, err := store.Get(info.ID)
+		stats.get += time.Since(started)
 		if err != nil {
 			logf("usage: loading session %s for usage facts failed: %v", info.ID, err)
 			continue
@@ -367,7 +419,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		// interval first: its live and terminal branches would read the
 		// reopened state, not the interval the close ended.
 		if b.Metadata[session.MetadataKeyUsageClosePending] == "true" {
-			cr.settleClosedInterval(ctx, sink, sessionsStore, b, runtimeKind, now, logf, modelSweepFactory)
+			cr.settleClosedInterval(ctx, sink, sessionsStore, b, runtimeKind, now, logf, modelSweepFactory, &stats)
 			continue
 		}
 		processSessionBead(b)
@@ -380,7 +432,10 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		return
 	}
 	cr.nextClosedUsageListAt.Store(now.Add(liveModelSweepMinInterval).UnixNano())
+	started := time.Now()
 	marked, err := store.List(closedUsageListQuery())
+	stats.list += time.Since(started)
+	stats.closedCandidates += len(marked)
 	if err != nil {
 		logf("usage: listing closed sessions with unsettled usage failed: %v", err)
 		return
@@ -389,8 +444,9 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		if ctx.Err() != nil {
 			return
 		}
-		cr.settleClosedInterval(ctx, sink, sessionsStore, b, runtimeKind, now, logf, modelSweepFactory)
+		cr.settleClosedInterval(ctx, sink, sessionsStore, b, runtimeKind, now, logf, modelSweepFactory, &stats)
 	}
+	return
 }
 
 // closedUsageListQuery lists the session rows whose usage close is pending,
@@ -439,24 +495,25 @@ func (cr *CityRuntime) settleClosedInterval(
 	now time.Time,
 	logf func(string, ...any),
 	modelSweepFactory func() *worker.Factory,
+	stats *usageAccountingStats,
 ) {
 	interval := session.UsageClosedIntervalMetadata(b.Metadata)
 	awakeStart := strings.TrimSpace(interval["awake_started_at"])
 	startedAt, startErr := time.Parse(time.RFC3339, awakeStart)
 	if startErr != nil || strings.TrimSpace(b.Metadata[usageComputeEmittedAtKey]) == awakeStart {
-		clearUsageCloseMarkers(store, b.ID, logf)
+		clearUsageCloseMarkers(store, b.ID, logf, stats)
 		return
 	}
 	closedAt, closedErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(b.Metadata[session.MetadataKeyUsageClosedAt]))
 	if closedErr == nil && startedAt.After(closedAt) {
 		cr.usageOutcomef("usage: session %s woke on a new interval before its closed interval was settled; that interval's usage is lost", b.ID)
-		clearUsageCloseMarkers(store, b.ID, logf)
+		clearUsageCloseMarkers(store, b.ID, logf, stats)
 		return
 	}
 	// current: the row has not started a newer interval since the close.
 	current := awakeStart == strings.TrimSpace(b.Metadata["awake_started_at"])
 	if current && b.Status != "closed" && isLiveModelSweepState(b.Metadata["state"]) {
-		clearUsageCloseMarkers(store, b.ID, logf)
+		clearUsageCloseMarkers(store, b.ID, logf, stats)
 		return
 	}
 	// One attempt per liveModelSweepMinInterval per session; the first is never
@@ -490,7 +547,10 @@ func (cr *CityRuntime) settleClosedInterval(
 			patch[usageModelSweptAtKey] = awakeStart
 		}
 	}
-	if err := store.SetMetadataBatch(b.ID, patch); err != nil {
+	started := time.Now()
+	err := store.SetMetadataBatch(b.ID, patch)
+	stats.marker += time.Since(started)
+	if err != nil {
 		logf("usage: settling closed session %s failed; will retry (deduped by idempotency key): %v", b.ID, err)
 		return
 	}
@@ -530,8 +590,11 @@ func (cr *CityRuntime) sweepClosedInterval(
 
 // clearUsageCloseMarkers drops a row's usage close markers without accounting
 // an interval.
-func clearUsageCloseMarkers(store beads.SessionStore, id string, logf func(string, ...any)) {
-	if err := store.SetMetadataBatch(id, session.UsageCloseClearPatch()); err != nil {
+func clearUsageCloseMarkers(store beads.SessionStore, id string, logf func(string, ...any), stats *usageAccountingStats) {
+	started := time.Now()
+	err := store.SetMetadataBatch(id, session.UsageCloseClearPatch())
+	stats.marker += time.Since(started)
+	if err != nil {
 		logf("usage: clearing the usage close marker of session %s failed; will retry: %v", id, err)
 	}
 }

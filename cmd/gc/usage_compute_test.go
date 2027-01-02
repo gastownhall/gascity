@@ -1948,3 +1948,74 @@ func TestEmitDueComputeFactsSettlesClosedClaudeIntervalByKey(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageAccountingTerminalMarkerWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider string
+		failCompute    bool
+		wantKeys       string
+	}{
+		{name: "settled", provider: "unknown", wantKeys: "usage_compute_emitted_at,usage_model_swept_at"},
+		{name: "compute failure", provider: "unknown", failCompute: true, wantKeys: "usage_model_swept_at"},
+		{name: "unsettled", provider: "codex", wantKeys: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			store := &opRecordingStore{Store: beads.NewMemStore()}
+			start := "2026-06-15T10:00:00Z"
+			b, err := store.Store.Create(beads.Bead{Type: session.BeadType, Status: "open", Labels: []string{session.LabelSession}, Metadata: map[string]string{
+				"state": "asleep", "awake_started_at": start, "provider": tc.provider, "session_key": codexSweepSessionKey,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sink usage.Sink = &captureSink{}
+			if tc.failCompute {
+				sink = &erroringSink{}
+			}
+			cs := &controllerState{cityBeadStore: store, usageSink: sink, cityName: "demo", cityPath: cityPath}
+			cr := &CityRuntime{cs: cs, cfg: &config.City{Daemon: config.DaemonConfig{ObservePaths: []string{t.TempDir()}}}, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
+			cr.emitDueComputeFacts(context.Background(), []session.Info{{ID: b.ID, MetadataState: "asleep", AwakeStartedAt: start}}, false)
+			var writes []string
+			for _, op := range store.recorded() {
+				if strings.Contains(op, "usage_model_swept_at") || strings.Contains(op, "usage_compute_emitted_at") {
+					writes = append(writes, op)
+				}
+			}
+			var want []string
+			if tc.wantKeys != "" {
+				want = []string{"SetMetadataBatch " + b.ID + " " + tc.wantKeys}
+			}
+			if !slices.Equal(writes, want) {
+				t.Fatalf("marker writes = %v, want %v", writes, want)
+			}
+			got, err := store.Store.Get(b.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{usageComputeEmittedAtKey, usageModelSweptAtKey} {
+				wantValue := ""
+				if strings.Contains(tc.wantKeys, key) {
+					wantValue = start
+				}
+				if got.Metadata[key] != wantValue {
+					t.Errorf("%s = %q, want %q", key, got.Metadata[key], wantValue)
+				}
+			}
+		})
+	}
+}
+
+func TestUsageAccountingCounts(t *testing.T) {
+	cr, _ := newPhaseFixtureRuntime(t, false, false)
+	cr.cs.usageSink = &captureSink{}
+	rows := []session.Info{
+		{MetadataState: "active", AwakeStartedAt: "2026-06-15T10:00:00Z", ID: "missing-live"},
+		{MetadataState: "asleep", AwakeStartedAt: "2026-06-15T10:00:00Z", ID: "missing-terminal"},
+		{MetadataState: "active", UsageClosePending: "true", ID: "missing-closed"},
+	}
+	stats := cr.emitDueComputeFacts(context.Background(), rows, false)
+	if stats.liveCandidates != 1 || stats.terminalCandidates != 1 || stats.closedCandidates != 1 {
+		t.Fatalf("counts = %+v, want one candidate per lane", stats)
+	}
+}

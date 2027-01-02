@@ -62,6 +62,7 @@ func workerFactoryWithAttribution(
 	waiter session.StaleKeyDetectionWaiter,
 	resolveBead func(id string) (beads.Bead, error),
 	memo *worker.FormulaNameMemo,
+	timings ...*worker.UsageSweepTiming,
 ) (*worker.Factory, error) {
 	var (
 		resolveTransport func(template, provider string) string
@@ -103,6 +104,10 @@ func workerFactoryWithAttribution(
 		}
 		searchPaths = worker.MergeSearchPaths(cfg.Daemon.ObservePaths)
 	}
+	var usageTiming *worker.UsageSweepTiming
+	if len(timings) > 0 {
+		usageTiming = timings[0]
+	}
 	return worker.NewFactory(worker.FactoryConfig{
 		Store:                   store,
 		Provider:                sp,
@@ -111,6 +116,7 @@ func workerFactoryWithAttribution(
 		SearchPaths:             searchPaths,
 		Recorder:                cliFactoryEventsRecorder(cityPath, cfg),
 		UsageSink:               usageSinkForCity(cfg, cityPath),
+		UsageSweepTiming:        usageTiming,
 		ResolveTransport:        resolveTransport,
 		ResolveSessionRuntime:   workerSessionRuntimeResolverWithConfig(cityPath, cfg),
 		StaleKeyDetectionWaiter: waiter,

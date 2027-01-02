@@ -572,6 +572,14 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 	return usages
 }
 
+// UsageSweepTiming accumulates the synchronous model-usage sweep's I/O durations.
+// A caller supplies a fresh value for one pass and must not share it concurrently.
+type UsageSweepTiming struct {
+	Transcript time.Duration
+	Record     time.Duration
+	Marker     time.Duration
+}
+
 // SweepSessionModelUsage is the controller-tick counterpart to the prompt-op
 // recordInvocationTelemetry seam: it recovers a terminal session's trailing
 // model-token usage that no prompt operation ever recorded. A pool-routed,
@@ -687,7 +695,11 @@ func (f *Factory) sweepSessionModelUsage(
 			slog.String("session_id", id), slog.String("provider", strings.TrimSpace(meta["provider"])))
 		return 0, true, nil
 	}
+	started := time.Now()
 	path, scanClean, emptyIsPermanent := discover(family, id, meta, now)
+	if f.usageSweepTiming != nil {
+		f.usageSweepTiming.Transcript += time.Since(started)
+	}
 	keyless := strings.TrimSpace(meta["session_key"]) == ""
 	keylessCodex := family == "codex" && keyless
 	keylessClaude := family == "claude" && keyless
@@ -753,7 +765,11 @@ func (f *Factory) DiscoverSweepTranscript(id string, meta map[string]string, now
 	if _, ok := invocationUsageSpecs[family]; !ok {
 		return "", true
 	}
+	started := time.Now()
 	path, scanClean, emptyIsPermanent := f.discoverSweepTranscript(family, id, meta, now)
+	if f.usageSweepTiming != nil {
+		f.usageSweepTiming.Transcript += time.Since(started)
+	}
 	keyless := strings.TrimSpace(meta["session_key"]) == ""
 	keylessCodex := family == "codex" && keyless
 	keylessClaude := family == "claude" && keyless
@@ -803,7 +819,11 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 	// window must reach, so a sweep that falls more than one window behind
 	// still recovers the whole backlog instead of the tail's last few entries.
 	cursor := strings.TrimSpace(meta[sessionpkg.MetadataKeyInvocationUsageCursor])
+	started := time.Now()
 	usages, extractErr := f.Adapter().InvocationUsage(family, path, cursor)
+	if f.usageSweepTiming != nil {
+		f.usageSweepTiming.Transcript += time.Since(started)
+	}
 	if extractErr != nil {
 		// Transient: a torn mid-write tail can fail the parse; retry on a later tick.
 		slog.Debug("model-usage sweep: usage extraction failed; will retry",
@@ -842,7 +862,12 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 			telemetry.RecordInvocationCostEstimate(ctx, labels, cost)
 		}
 		fact := modelUsageFact(u, meta, id, id, workerName, family, cost, priced, now, formulaName)
-		if recErr := sink.Record(ctx, fact); recErr != nil {
+		started := time.Now()
+		recErr := sink.Record(ctx, fact)
+		if f.usageSweepTiming != nil {
+			f.usageSweepTiming.Record += time.Since(started)
+		}
+		if recErr != nil {
 			// Stop at the first failure and advance the cursor only through the last
 			// success, so the next sweep resumes here instead of skipping the gap.
 			err = recErr
@@ -852,7 +877,12 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 		lastRecorded = usageIdentity(u)
 	}
 	if lastRecorded != "" {
-		if cursorErr := f.manager.PersistInvocationUsageCursor(id, lastRecorded); cursorErr != nil {
+		started := time.Now()
+		cursorErr := f.manager.PersistInvocationUsageCursor(id, lastRecorded)
+		if f.usageSweepTiming != nil {
+			f.usageSweepTiming.Marker += time.Since(started)
+		}
+		if cursorErr != nil {
 			slog.Debug("model-usage sweep: persisting invocation usage cursor failed; next sweep may re-record",
 				slog.String("session_id", id), slog.Any("error", cursorErr))
 		}

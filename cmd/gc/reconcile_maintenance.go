@@ -1,6 +1,9 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // The v2 session reconciler owns every session phase of the tick and of the
 // startup step (tickPhase.session); the controller keeps the rest. A
@@ -12,7 +15,9 @@ import "fmt"
 var beadReconcileMaintenancePhases = []tickPhase{
 	{name: "emit_due_compute_facts", run: func(cr *CityRuntime, p *tickPass) bool {
 		if cr.cityBeadStore() != nil {
-			cr.emitDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), false)
+			start := time.Now()
+			stats := cr.emitDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), false)
+			p.recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.emit_due_compute_facts", start, stats.fields())
 		}
 		return false
 	}},
@@ -33,7 +38,9 @@ var beadReconcileMaintenancePhases = []tickPhase{
 var bootBeadReconcileMaintenancePhases = []tickPhase{
 	{name: "emit_due_compute_facts", run: func(cr *CityRuntime, p *tickPass) bool {
 		if cr.cityBeadStore() != nil {
-			cr.emitDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), true)
+			start := time.Now()
+			stats := cr.emitDueComputeFacts(p.ctx, p.sessionBeads.OpenInfos(), true)
+			p.recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.emit_due_compute_facts", start, stats.fields())
 		}
 		return false
 	}},
