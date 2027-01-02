@@ -4,6 +4,7 @@ package dolttest
 
 import (
 	"os"
+	"os/exec"
 
 	"github.com/gastownhall/gascity/internal/pidutil"
 )
@@ -49,6 +50,10 @@ func platformPIDAlive(pid int) bool {
 func requestStop(_ int) {}
 
 func forceKill(_ int) {}
+
+// detachSession is a no-op: ArmOwnerReaper returns before starting a watchdog
+// where /proc is unavailable, so nothing here needs a session of its own.
+func detachSession(_ *exec.Cmd) {}
 
 // reraise ends an interrupted run. Windows has no signal to re-raise, and the
 // handler has already suppressed the default Ctrl+C termination, so the
