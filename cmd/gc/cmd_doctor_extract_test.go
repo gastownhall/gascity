@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -11,6 +12,8 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 )
+
+var updateDoctorCheckNamesGolden = flag.Bool("update-doctor-check-names", false, "rewrite the doctor check names golden")
 
 func TestBuildDoctorChecks_NameSetUnchanged(t *testing.T) {
 	cityDir := t.TempDir()
@@ -43,6 +46,12 @@ func TestBuildDoctorChecks_NameSetUnchanged(t *testing.T) {
 		want = strings.Replace(want, "bd-version-range\n", "bd-version-range\nbd-batch-file\nwindows-symlinks\n", 1)
 	}
 	got := strings.Join(names, "\n")
+	if *updateDoctorCheckNamesGolden {
+		if err := os.WriteFile(filepath.Join("testdata", "doctor_check_names.golden"), []byte(got+"\n"), 0o644); err != nil {
+			t.Fatalf("write golden: %v", err)
+		}
+		return
+	}
 	if got != want {
 		t.Fatalf("doctor check names changed\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}

@@ -6644,7 +6644,9 @@ func TestCityRuntimeReloadRestartsConfigWatcherWithNewPackTargets(t *testing.T) 
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
-	cr.restartConfigWatcher()
+	if err := cr.restartConfigWatcher(); err != nil {
+		t.Fatalf("config watcher failed to start: %v", err)
+	}
 	defer cr.stopConfigWatcher()
 
 	writeCityRuntimeConfigWithIncludes(t, tomlPath, []string{"packs/extra"})

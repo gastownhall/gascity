@@ -325,6 +325,7 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		reconcilerCheck = newSessionReconcilerDoctorCheck(cfg, reconcilerModeLookupEnv)
 		register(reconcilerCheck)
 		register(newLedgerFeedDoctorCheck(cfg, queryLedgerFeedStatus))
+		register(&configWatcherDoctorCheck{query: queryConfigWatcherStatus})
 		// Asks only the controller socket, so it opens no store and needs
 		// no store gate: a stopped city's state is unknown.
 		register(newV2DemandReadyDoctorCheck(queryDemandReadyStatus))
