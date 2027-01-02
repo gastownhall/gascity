@@ -3907,6 +3907,136 @@ func TestHandleProviderSessionCreateWithMessageRollsBackOnDeliveryFailure(t *tes
 	}
 }
 
+// A provider session whose runtime has no input channel (a subprocess
+// session) cannot take its initial message. The create keeps the session and
+// ends in request.failed message_delivery_unsupported naming it: a retry would
+// only create another session that cannot take the message either.
+func TestHandleProviderSessionCreateWithMessageKeepsASessionWithNoInputChannel(t *testing.T) {
+	fs := newSessionFakeState(t)
+	provider := &failNudgeProvider{Fake: runtime.NewFake(), err: fmt.Errorf("subprocess: %w", runtime.ErrNudgeUnsupported)}
+	wrappedState := &stateWithSessionProvider{fakeState: fs, provider: provider}
+	srv := New(wrappedState)
+	// No title model: the title is the message itself.
+	srv.LookPathFunc = lookPathNotFound
+	h := newTestCityHandlerWith(t, wrappedState, srv)
+
+	body := `{"kind":"provider","name":"test-agent","message":"fix the login bug","project_id":"p-1"}`
+	rec := postSessionAction(t, h, cityURL(fs, "/sessions"), "one-shot-create", body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("create status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	}
+
+	firstBody := rec.Body.String()
+	accepted := decodeAsyncAccepted(t, strings.NewReader(firstBody))
+	success, failure := waitForSessionCreateResult(t, fs.eventProv, accepted.RequestID)
+	if success != nil || failure == nil {
+		t.Fatalf("result success=%+v failure=%+v, want request.failed: the message was not delivered", success, failure)
+	}
+	if failure.ErrorCode != "message_delivery_unsupported" {
+		t.Fatalf("failure error_code = %q, want message_delivery_unsupported; message=%s", failure.ErrorCode, failure.ErrorMessage)
+	}
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), provider, session.WithCityPath(fs.cityPath))
+	sessions, err := mgr.List("", "")
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 1 || failure.SessionID != sessions[0].ID {
+		t.Fatalf("sessions %+v, failure session_id %q: want the one created session kept and named", sessions, failure.SessionID)
+	}
+	// The kept session is finished like any other create.
+	kept, err := fs.cityBeadStore.Get(sessions[0].ID)
+	if err != nil {
+		t.Fatalf("get kept session: %v", err)
+	}
+	if kept.Title != "fix the login bug" || kept.Metadata["real_world_app_project_id"] != "p-1" {
+		t.Fatalf("kept session title %q, project %q: want the message as title and project p-1",
+			kept.Title, kept.Metadata["real_world_app_project_id"])
+	}
+
+	// A same-key retry replays the 202 instead of creating another session.
+	retry := postSessionAction(t, h, cityURL(fs, "/sessions"), "one-shot-create", body)
+	if retry.Code != http.StatusAccepted || retry.Body.String() != firstBody {
+		t.Fatalf("retry status = %d body %s, want the first 202 %s replayed", retry.Code, retry.Body.String(), firstBody)
+	}
+	if ids := sessionBeadIDs(t, fs); len(ids) != 1 {
+		t.Fatalf("session beads after retry = %v, want still the one session", ids)
+	}
+}
+
+// A message to a session whose runtime has no input channel fails with
+// message_delivery_unsupported, on /messages and /submit alike, not with the
+// generic failure a retry might fix.
+func TestSessionMessageToASessionWithNoInputChannelIsUnsupported(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		failure  func(*testing.T, events.Provider, string) *RequestFailedPayload
+	}{
+		{"/messages", func(t *testing.T, prov events.Provider, requestID string) *RequestFailedPayload {
+			_, failure := waitForSessionMessageResult(t, prov, requestID)
+			return failure
+		}},
+		{"/submit", func(t *testing.T, prov events.Provider, requestID string) *RequestFailedPayload {
+			_, failure := waitForSessionSubmitResult(t, prov, requestID)
+			return failure
+		}},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			h := newTestCityHandler(t, fs)
+			info := createTestSession(t, fs.cityBeadStore, fs.sp, "One-shot")
+			fs.sp.NudgeErrors = map[string]error{info.SessionName: fmt.Errorf("subprocess: %w", runtime.ErrNudgeUnsupported)}
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, newPostRequest(cityURL(fs, "/session/")+info.ID+tc.endpoint, strings.NewReader(`{"message":"hello"}`)))
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+			}
+			failure := tc.failure(t, fs.eventProv, decodeAsyncAccepted(t, rec.Body).RequestID)
+			if failure == nil || failure.ErrorCode != messageDeliveryUnsupportedCode {
+				t.Fatalf("failure = %+v, want %s", failure, messageDeliveryUnsupportedCode)
+			}
+		})
+	}
+}
+
+// The legacy synchronous create keeps the session too, answering 422
+// message_delivery_unsupported instead of rolling it back with a 500.
+func TestLegacySessionCreateWithMessageKeepsASessionWithNoInputChannel(t *testing.T) {
+	fs := newSessionFakeState(t)
+	provider := &failNudgeProvider{Fake: runtime.NewFake(), err: fmt.Errorf("subprocess: %w", runtime.ErrNudgeUnsupported)}
+	srv := New(&stateWithSessionProvider{fakeState: fs, provider: provider})
+
+	body := `{"kind":"provider","name":"test-agent","message":"hello","title":"One-shot"}`
+	create := func() *httptest.ResponseRecorder {
+		req := newPostRequest("/v0/sessions", strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", "one-shot-create")
+		rec := httptest.NewRecorder()
+		srv.legacySessionHandler().ServeHTTP(rec, req)
+		return rec
+	}
+	rec := create()
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "message_delivery_unsupported") {
+		t.Fatalf("create status = %d body %s, want 422 message_delivery_unsupported", rec.Code, rec.Body.String())
+	}
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), provider, session.WithCityPath(fs.cityPath))
+	sessions, err := mgr.List("", "")
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 1 || !strings.Contains(rec.Body.String(), sessions[0].ID) {
+		t.Fatalf("sessions %+v, body %s: want the one created session kept and named", sessions, rec.Body.String())
+	}
+
+	// A same-key retry replays the answer instead of creating another session.
+	retry := create()
+	if retry.Code != http.StatusUnprocessableEntity || !strings.Contains(retry.Body.String(), sessions[0].ID) {
+		t.Fatalf("retry status = %d body %s, want the first answer replayed", retry.Code, retry.Body.String())
+	}
+	if after, err := mgr.List("", ""); err != nil || len(after) != 1 {
+		t.Fatalf("sessions after retry = %+v (err %v), want still the one session", after, err)
+	}
+}
+
 func TestHandleSessionCreatePersistsAlias(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)

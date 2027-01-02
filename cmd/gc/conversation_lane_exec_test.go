@@ -480,6 +480,8 @@ func TestLaneExecDeliveryResultMapping(t *testing.T) {
 	someErr := errors.New("tmux exploded")
 	permissionPrompt := fmt.Errorf("%w: session %q is waiting on a permission prompt (Edit file, request tmux-1); answer it with respond (approve or deny) before sending text",
 		runtime.ErrPendingInteraction, "s")
+	unsupported := fmt.Errorf("subprocess %q: %w", "s", runtime.ErrNudgeUnsupported)
+	sentNothingEver := opjournal.Rejected{Arm: opjournal.ArmFailed, Reason: opjournal.ReasonInputUnsupported, Cause: unsupported}
 	for _, tc := range []struct {
 		name       string
 		res        worker.NudgeResult
@@ -521,6 +523,8 @@ func TestLaneExecDeliveryResultMapping(t *testing.T) {
 		{name: "not sent", err: fmt.Errorf("%w: nudge lock timeout for session %q", runtime.ErrNudgeNotSent, "s"), transient: true},
 		{name: "deferred while a turn runs", err: fmt.Errorf("sending message to session: %w: session %q is still running a turn", runtime.ErrSessionBusy, "s"), transient: true},
 		{name: "steer deferred while a turn runs", err: fmt.Errorf("sending message to session: %w: session %q is still running a turn", runtime.ErrSessionBusy, "s"), steer: true, transient: true},
+		{name: "runtime with no input channel", err: unsupported, want: sentNothingEver},
+		{name: "steer to a runtime with no input channel", err: unsupported, steer: true, want: sentNothingEver},
 		{name: "anything else may have delivered", err: someErr, wantUnknwn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -58,11 +58,14 @@ func (p *Provider) fencedConn(name string, f runtime.InputFence) (*sessionConn, 
 	return sc, nil
 }
 
-// NudgeFenced is Nudge (a no-op: a subprocess has no input channel) after
-// the fence check.
+// NudgeFenced checks the fence, then returns runtime.ErrNudgeUnsupported: a
+// subprocess has no input channel, so nothing is delivered. A fence that does
+// not match is still reported as the miss.
 func (p *Provider) NudgeFenced(_ context.Context, name string, _ []runtime.ContentBlock, n runtime.FencedNudge) error {
-	_, err := p.fencedConn(name, n.Fence)
-	return err
+	if _, err := p.fencedConn(name, n.Fence); err != nil {
+		return err
+	}
+	return runtime.ErrNudgeUnsupported
 }
 
 // SendKeysFenced is SendKeys (a no-op) after the fence check.

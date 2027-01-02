@@ -489,7 +489,8 @@ func (q *MemoryNudgeQueue) ReleaseClaims(ids []string, notBefore time.Time) erro
 // dead-lettered. Requeued items are not reported: the caller's dead-letter
 // handling must not fire for an item that is going to be retried.
 //
-// A fence mismatch is permanent and dead-letters on the first failure. That
+// A permanent cause (storebinding.NudgeFailureIsPermanent: a fence mismatch,
+// or a runtime with no input channel) dead-letters on the first failure. That
 // rule is contract vocabulary rather than provider policy, so the reference
 // carries it: the suite's own proof is that every assertion it does not
 // capability-guard passes here, and an exempt reference would leave the
@@ -498,7 +499,7 @@ func (q *MemoryNudgeQueue) RecordFailure(ids []string, cause error, now time.Tim
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.verbPrologueLocked(now)
-	permanent := errors.Is(cause, storebinding.ErrNudgeSessionFenceMismatch)
+	permanent := storebinding.NudgeFailureIsPermanent(cause)
 	rejected := errors.Is(cause, storebinding.ErrNudgeDeliveryRejected)
 	var dead []nudgequeue.Item
 	for _, id := range ids {

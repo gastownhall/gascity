@@ -15,8 +15,8 @@ import (
 //
 // Subprocess is the DEGENERATE case for the split: the child process IS the
 // agent (Provision and launch are welded) and there is no terminal to drive, so
-// the Transport/Attachment are the "detached" no-op forms — exactly the no-ops
-// the legacy Provider already returns (Nudge/Peek/SendKeys/ClearScrollback;
+// the Transport/Attachment are the "detached" forms — exactly what the legacy
+// Provider already returns (no-op Peek/SendKeys/ClearScrollback; Nudge and
 // Attach unsupported). This isolates the compat + MetaStore mechanics from
 // carrier complexity before the load-bearing exec/ssh providers.
 
@@ -167,12 +167,13 @@ type detachedAttachment struct{ place *subprocessPlace }
 
 var _ runtime.Attachment = (*detachedAttachment)(nil)
 
-// The five driving verbs are best-effort no-ops — subprocess has no terminal
-// (matching the legacy Provider's no-op Peek/Nudge/SendKeys/ClearScrollback).
+// The driving verbs are best-effort no-ops — subprocess has no terminal
+// (matching the legacy Provider's no-op Peek/SendKeys/ClearScrollback). Nudge
+// returns ErrNudgeUnsupported instead, because callers read nil as delivered.
 func (a *detachedAttachment) Peek(context.Context, int) (string, error) { return "", nil }
 
 func (a *detachedAttachment) Nudge(context.Context, []runtime.ContentBlock) error {
-	return nil
+	return runtime.ErrNudgeUnsupported
 }
 
 func (a *detachedAttachment) SendKeys(context.Context, ...string) error { return nil }

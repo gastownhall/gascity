@@ -1211,3 +1211,15 @@ func TestSubprocessSeedsIdentityTokenEpochID(t *testing.T) {
 		}
 	}
 }
+
+func TestNudgeReturnsUnsupported(t *testing.T) {
+	p := newTestProvider(t)
+
+	err := p.Nudge("one-shot-session", runtime.TextContent("wake up"))
+	if !errors.Is(err, runtime.ErrNudgeUnsupported) {
+		t.Fatalf("Nudge = %v, want runtime.ErrNudgeUnsupported", err)
+	}
+	if runtime.NudgeDelivered(err) {
+		t.Fatalf("runtime.NudgeDelivered(%v) = true, want false", err)
+	}
+}

@@ -304,6 +304,10 @@ func TestWorkLadderSettlesItsNoticeFromItsOutcome(t *testing.T) {
 		{"failed provider_unavailable", 30 * time.Second, func(lc *ladderLaneCity, op opjournal.Op) {
 			lc.closeOp(op.ID, failed(opjournal.ReasonProviderUnavailable))
 		}, want{false, 0, 1, 1, 0, 1}},
+		// A runtime with no input channel refuses as an unavailable one does.
+		{"failed input_unsupported", 30 * time.Second, func(lc *ladderLaneCity, op opjournal.Op) {
+			lc.closeOp(op.ID, failed(opjournal.ReasonInputUnsupported))
+		}, want{false, 0, 1, 1, 0, 1}},
 		{"canceled", 30 * time.Second, func(lc *ladderLaneCity, op opjournal.Op) {
 			if _, _, err := lc.st().Cancel(op.ID, "operator", "not now"); err != nil {
 				t.Fatal(err)

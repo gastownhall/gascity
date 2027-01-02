@@ -181,6 +181,12 @@ func NudgeDelivered(err error) bool {
 // errors.Is.
 var ErrNudgeDeliveryUnconfirmed = errors.New("nudge delivery unconfirmed")
 
+// ErrNudgeUnsupported reports that a runtime provider does not support
+// delivering nudges to a running session (for example, the no-terminal
+// subprocess provider). Nothing was delivered, and retrying Nudge on the
+// same provider cannot succeed.
+var ErrNudgeUnsupported = errors.New("nudge is unsupported by runtime provider")
+
 // ErrNudgeNotSent reports that a nudge failed before any of its input
 // reached the session: nothing was delivered, so a retry cannot deliver the
 // message twice. Providers wrap their own pre-send failures with this
