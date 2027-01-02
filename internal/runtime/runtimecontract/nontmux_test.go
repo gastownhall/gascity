@@ -11,9 +11,21 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime/runtimecontract/reference"
 )
 
+// detailWindow is the read window of the cases that assert on what the last
+// peek showed, so one peek must finish inside it: wide enough for a slow
+// sh, and still short since those cases wait it out.
+const detailWindow = time.Second
+
+// runNonTmuxIdle is the probe for a case expected not to pass. A peek that
+// never shows the started command waits out the idle read window, so the
+// window is short. Only the window: a short OpTimeout would bound the
+// handshake and the other ops too, and on a CPU-starved host a handshake past
+// it reads as an undeclared idle-boundary SKIP (ga-bizu6). A case expected to
+// pass never waits the window out and calls runNonTmuxIdleOptions with the
+// defaults.
 func runNonTmuxIdle(t *testing.T, override map[string]string) Result {
 	t.Helper()
-	return runNonTmuxIdleOptions(t, override, Options{OpTimeout: 500 * time.Millisecond})
+	return runNonTmuxIdleOptions(t, override, Options{readWindow: 500 * time.Millisecond})
 }
 
 func runNonTmuxIdleOptions(t *testing.T, override map[string]string, opts Options) Result {
@@ -40,7 +52,7 @@ func runNonTmuxIdleOptions(t *testing.T, override map[string]string, opts Option
 }
 
 func TestNonTmuxIdleBoundaryIsGated(t *testing.T) {
-	if r := runNonTmuxIdle(t, nil); r.Status != StatusPass || !strings.Contains(r.Detail, "get-meta answers the ready prompt") {
+	if r := runNonTmuxIdleOptions(t, nil, Options{}); r.Status != StatusPass || !strings.Contains(r.Detail, "get-meta answers the ready prompt") {
 		t.Fatalf("golden = %s, %s", r.Status, r.Detail)
 	}
 	for _, tc := range []struct{ op, body string }{
@@ -70,7 +82,7 @@ func TestNonTmuxIdleBoundaryIsGated(t *testing.T) {
 func TestNonTmuxIdleBoundaryWaitsForScreen(t *testing.T) {
 	peek := `if [ ! -f "$S/peek-called" ]; then touch "$S/peek-called"; echo 'screen not rendered'; exit 0; fi
 ` + reference.NonTmuxBodies()["peek"]
-	if r := runNonTmuxIdle(t, map[string]string{"peek": peek}); r.Status != StatusPass {
+	if r := runNonTmuxIdleOptions(t, map[string]string{"peek": peek}, Options{}); r.Status != StatusPass {
 		t.Fatalf("delayed screen = %s, %s", r.Status, r.Detail)
 	}
 }
@@ -88,7 +100,7 @@ func TestNonTmuxIdleBoundaryFailureDetails(t *testing.T) {
 		{"store-lossy", "get-meta", "echo '_ '", `answered "_ "`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := runNonTmuxIdle(t, map[string]string{tc.op: tc.body})
+			r := runNonTmuxIdleOptions(t, map[string]string{tc.op: tc.body}, Options{readWindow: detailWindow})
 			if r.Status != StatusFail || !strings.Contains(r.Detail, tc.detail) {
 				t.Errorf("got %s, %s; want FAIL with %q", r.Status, r.Detail, tc.detail)
 			}
@@ -103,20 +115,35 @@ func TestNonTmuxIdleBoundaryFailureDetails(t *testing.T) {
 // of the screen the pack actually showed.
 func TestNonTmuxIdleBoundaryKeepsTheLastRealRead(t *testing.T) {
 	peek := `if [ -f "$box/peeked" ]; then exec sleep 30; fi; : > "$box/peeked"; echo first-screen`
-	r := runNonTmuxIdleOptions(t, map[string]string{"peek": peek}, Options{OpTimeout: 500 * time.Millisecond})
+	r := runNonTmuxIdleOptions(t, map[string]string{"peek": peek}, Options{readWindow: detailWindow})
 	if r.Status != StatusFail || !strings.Contains(r.Detail, "first-screen") || strings.Contains(r.Detail, "canceled") {
 		t.Errorf("got %s, %s; want FAIL naming first-screen, not the canceled peek", r.Status, r.Detail)
 	}
 }
 
 // A hung peek is cut at the read window, min(3s, OpTimeout), and reported as
-// a timeout. It calls opsPeekShows directly, so only the peek runs under the
+// a timeout. A test's readWindow stands in for OpTimeout there, and its zero
+// value changes nothing. It calls opsPeekShows directly, so only the peek runs under the
 // 100ms bound: through run the bound also covered the handshake, and on a
 // CPU-starved host a handshake past 100ms read as an undeclared idle-boundary
 // SKIP (ga-8xk44z8s).
 // Kills: a window not capped by the op timeout (3s), and a peek neither the
-// window nor the op timeout bounds (the 30s sleep runs out).
+// window nor the op timeout bounds (the 30s sleep runs out); and an unset
+// readWindow that moves the window off min(3s, OpTimeout).
 func TestNonTmuxIdleBoundaryPeekBound(t *testing.T) {
+	for _, tc := range []struct {
+		opts Options
+		want time.Duration
+	}{
+		{Options{OpTimeout: 100 * time.Millisecond}, 100 * time.Millisecond},
+		{Options{OpTimeout: 30 * time.Second}, 3 * time.Second},
+		{Options{OpTimeout: 30 * time.Second, readWindow: time.Second}, time.Second},
+	} {
+		if got := tc.opts.idleReadWindow(); got != tc.want {
+			t.Errorf("window with OpTimeout %s, readWindow %s = %s, want %s", tc.opts.OpTimeout, tc.opts.readWindow, got, tc.want)
+		}
+	}
+
 	b := reference.NonTmuxBodies()
 	b["peek"] = "exec sleep 30"
 	r := &runner{path: writeScript(t, t.TempDir(), b), opts: Options{OpTimeout: 100 * time.Millisecond}}
@@ -142,7 +169,7 @@ func TestNonTmuxIdleBoundaryGatesOnTheDeclaration(t *testing.T) {
 		{"unknown alongside", `"carrier.ops","carrier.future","idle-boundary","report-activity","report-attachment"`, reference.NonTmuxBodies()["peek"], StatusPass},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := runNonTmuxIdle(t, map[string]string{"protocol": `echo '{"version":0,"capabilities":[` + tc.caps + `]}'`, "peek": tc.peek})
+			r := runNonTmuxIdleOptions(t, map[string]string{"protocol": `echo '{"version":0,"capabilities":[` + tc.caps + `]}'`, "peek": tc.peek}, Options{})
 			if r.Status != tc.want {
 				t.Errorf("got %s, %s, want %s", r.Status, r.Detail, tc.want)
 			}

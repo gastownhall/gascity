@@ -1,6 +1,7 @@
 package runtimecontract
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -340,11 +341,17 @@ func probeOpsIdleBoundary(ctx context.Context, r *runner, hs runtime.ProtocolInf
 	return StatusPass, "carrier.ops is-running is true, peek 120 shows the started agent's command line or output, and get-meta answers the ready prompt set-meta stored" + idleBoundaryPeersNote(hs, opsIdleBoundaryPeers)
 }
 
+// idleReadWindow is how long opsPeekShows polls: min(3s, OpTimeout), with
+// readWindow in OpTimeout's place when a test sets it.
+func (o Options) idleReadWindow() time.Duration {
+	return min(3*time.Second, cmp.Or(o.readWindow, o.OpTimeout))
+}
+
 // opsPeekShows polls peek 120 until it shows sentinel. A screen-only peek can
-// race the command's first rendered output after start, so the window,
-// min(3s, the op timeout), bounds the whole poll, not each peek.
+// race the command's first rendered output after start, so the window
+// (idleReadWindow) bounds the whole poll, not each peek.
 func opsPeekShows(ctx context.Context, r *runner, name, sentinel string) (Status, string) {
-	readLimit := min(3*time.Second, r.opts.OpTimeout)
+	readLimit := r.opts.idleReadWindow()
 	readCtx, cancel := context.WithTimeout(ctx, readLimit)
 	defer cancel()
 	// lastDetail describes the last peek that completed inside the window. A
