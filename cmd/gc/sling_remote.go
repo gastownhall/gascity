@@ -18,8 +18,14 @@ import (
 // scope, force, title) and renders the result. Inline text and --stdin create
 // the task bead remotely first (see createRemoteInlineBead), then sling it by
 // ID. Modes that require local state are refused with a clear message: the
-// 1-arg form (infers the target from local rig config), and the
-// --dry-run/--nudge flags the server API does not model.
+// 1-arg form (infers the target from local rig config), and the --nudge flag
+// the server API does not model.
+//
+// --dry-run is the one mode that is NOT forwarded and NOT refused: it writes
+// nothing, so it is answered here as a read-only pre-flight (remoteSlingPreflight)
+// instead. That keeps the operator promise the flag exists for — "tell me what
+// this route would do before I make it" — available from a city context, while
+// the mutation itself stays exactly as wide as it was.
 func cmdSlingRemote(c *api.Client, target *remoteTarget, args []string, isFormula, doNudge, force bool, title string, vars []string, merge string, noConvoy, owned, reassign bool, onFormula string, noFormula, fromStdin, dryRun bool, scopeKind, scopeRef string, jsonOutput bool, stdout, stderr io.Writer) int {
 	fail := func(code, message string) int {
 		if jsonOutput {
@@ -29,9 +35,6 @@ func cmdSlingRemote(c *api.Client, target *remoteTarget, args []string, isFormul
 		return 1
 	}
 
-	if dryRun {
-		return fail("unsupported_remote", "gc sling: --dry-run is not supported for a remote city")
-	}
 	// --nudge stays refused for a remote city: it needs server-side delivery
 	// wiring. --on and the metadata flags (--merge/--no-convoy/--owned/
 	// --no-formula) are server-expressible and forwarded below. A current server
@@ -40,6 +43,27 @@ func cmdSlingRemote(c *api.Client, target *remoteTarget, args []string, isFormul
 	// that attached it to the container instead.
 	if doNudge {
 		return fail("unsupported_remote", "gc sling: --nudge delivery for a remote city lands separately; sling without --nudge")
+	}
+
+	// --dry-run is answered here, from reads only, before any form resolution
+	// that would read stdin or create a bead. It pre-flights target resolution,
+	// the bead's class, and the same store-agreement predicate the local path
+	// refuses on (a cross-store route silently wedges pools — tr-6s7yx) so
+	// widening this flag widens nothing else: a --dry-run of a form whose sling
+	// must write first (inline text, --stdin) or that the pre-flight cannot
+	// model (--on) still refuses, before any request leaves the process.
+	if dryRun {
+		switch {
+		case fromStdin:
+			return fail("unsupported_remote", "gc sling: --dry-run with --stdin is not supported for a remote city; --dry-run pre-flights an existing bead by ID or formula")
+		case onFormula != "":
+			return fail("unsupported_remote", "gc sling: --dry-run with --on is not supported for a remote city; --dry-run pre-flights an existing bead by ID or formula")
+		case len(args) != 2:
+			return fail("invalid_arguments", "gc sling: a remote city requires an explicit target and a bead, formula, or inline text: gc sling <target> <bead-or-formula>")
+		case !isFormula && strings.ContainsAny(args[1], " 	\n"):
+			return fail("unsupported_remote", "gc sling: --dry-run with inline text is not supported for a remote city; --dry-run pre-flights an existing bead by ID or formula")
+		}
+		return remoteSlingPreflight(c, target, args, isFormula, jsonOutput, stdout, stderr)
 	}
 
 	work, errCode, errMsg := resolveRemoteSlingWork(args, isFormula, fromStdin)

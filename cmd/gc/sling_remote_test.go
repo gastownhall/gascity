@@ -92,15 +92,8 @@ func TestCmdSlingRemote_RefusesUnsupportedModes(t *testing.T) {
 		invoke func(stdout, stderr io.Writer) int
 		want   string
 	}{
-		{"stdin-dry-run", func(stdout, stderr io.Writer) int {
-			return cmdSlingRemote(base(), remoteTestTarget(srv.URL), []string{"mayor"}, false, false, false, "", nil, "", false, false, false, "", false, true /*stdin*/, true /*dryRun*/, "", "", false, stdout, stderr)
-		}, "--dry-run is not supported"},
-		{"inline-dry-run", func(stdout, stderr io.Writer) int {
-			return cmdSlingRemote(base(), remoteTestTarget(srv.URL), []string{"mayor", "write a readme"}, false, false, false, "", nil, "", false, false, false, "", false, false, true /*dryRun*/, "", "", false, stdout, stderr)
-		}, "--dry-run is not supported"},
-		{"dry-run", func(stdout, stderr io.Writer) int {
-			return cmdSlingRemote(base(), remoteTestTarget(srv.URL), []string{"mayor", "BL-1"}, false, false, false, "", nil, "", false, false, false, "", false, false, true /*dryRun*/, "", "", false, stdout, stderr)
-		}, "--dry-run is not supported"},
+		// --dry-run is no longer a refused mode: it is answered as a read-only
+		// pre-flight (see TestCmdSlingRemote_DryRun* in remote_sling_test.go).
 		{"nudge", func(stdout, stderr io.Writer) int {
 			return cmdSlingRemote(base(), remoteTestTarget(srv.URL), []string{"mayor", "BL-1"}, false, true /*nudge*/, false, "", nil, "", false, false, false, "", false, false, false, "", "", false, stdout, stderr)
 		}, "sling without --nudge"},
