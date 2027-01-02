@@ -2,8 +2,12 @@ package beads
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -317,5 +321,207 @@ func TestRaiseSQLiteSequenceFloorPastAWrappedRange(t *testing.T) {
 	}
 	if minted.ID != fmt.Sprintf("gcg-%d", wrapped+1) {
 		t.Fatalf("minted %s, want the id after the wrapped high-water", minted.ID)
+	}
+}
+
+// quickCheckFixture writes a closed, checkpointed SQLite store large enough
+// that issue #9231's damage pattern lands on b-tree pages, and returns its
+// database path.
+func quickCheckFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := OpenSQLiteStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := store.Create(Bead{Title: strings.Repeat("x", 200)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.(interface{ CloseStore() error }).CloseStore(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, sqliteStoreFilename)
+	if err := CheckpointSQLiteWAL(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// overwriteSQLiteBytes writes 0xA5 over n bytes at every offset from start to
+// the end of the file, step bytes apart.
+func overwriteSQLiteBytes(t *testing.T, path string, start, step int64, n int) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck // test fixture
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	junk := []byte(strings.Repeat("\xa5", n))
+	for off := start; off < info.Size(); off += step {
+		if _, err := f.WriteAt(junk, off); err != nil {
+			t.Fatal(err)
+		}
+		if step <= 0 {
+			break
+		}
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSQLiteQuickCheckClassifiesDamage runs SQLiteQuickCheck over a healthy
+// database, damaged b-tree pages (issue #9231's pattern), a damaged header,
+// a missing file, a canceled context and an unreadable file: only the two
+// damaged databases are ErrSQLiteCorrupt.
+func TestSQLiteQuickCheckClassifiesDamage(t *testing.T) {
+	ctx := context.Background()
+	t.Run("healthy", func(t *testing.T) {
+		path := quickCheckFixture(t)
+		if err := SQLiteQuickCheck(ctx, path); err != nil {
+			t.Fatalf("SQLiteQuickCheck of a healthy database: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name        string
+		start, step int64
+		n           int
+	}{
+		{name: "damaged pages", start: 8192, step: 16384, n: 256},
+		{name: "damaged header", start: 0, step: 0, n: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := quickCheckFixture(t)
+			overwriteSQLiteBytes(t, path, tc.start, tc.step, tc.n)
+			err := SQLiteQuickCheck(ctx, path)
+			if !errors.Is(err, ErrSQLiteCorrupt) {
+				t.Fatalf("SQLiteQuickCheck of a %s database = %v, want ErrSQLiteCorrupt", tc.name, err)
+			}
+			text := err.Error()
+			if !strings.Contains(text, path) {
+				t.Errorf("the refusal %q does not name the database %s", text, path)
+			}
+			if _, finding, _ := strings.Cut(text, path+": "); strings.TrimSpace(finding) == "" {
+				t.Errorf("the refusal %q carries no finding after the path", text)
+			}
+		})
+	}
+	t.Run("missing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "absent.sqlite")
+		err := SQLiteQuickCheck(ctx, path)
+		if err == nil || errors.Is(err, ErrSQLiteCorrupt) || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("SQLiteQuickCheck of a missing file = %v, want fs.ErrNotExist and not ErrSQLiteCorrupt", err)
+		}
+		if _, statErr := os.Stat(path); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("SQLiteQuickCheck created %s (stat: %v)", path, statErr)
+		}
+	})
+	t.Run("canceled context", func(t *testing.T) {
+		path := quickCheckFixture(t)
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		err := SQLiteQuickCheck(canceled, path)
+		if err == nil || errors.Is(err, ErrSQLiteCorrupt) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("SQLiteQuickCheck under a canceled context = %v, want context.Canceled and not ErrSQLiteCorrupt", err)
+		}
+	})
+	t.Run("permission denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads a mode-000 file")
+		}
+		path := quickCheckFixture(t)
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+		err := SQLiteQuickCheck(ctx, path)
+		if err == nil || errors.Is(err, ErrSQLiteCorrupt) {
+			t.Fatalf("SQLiteQuickCheck of an unreadable file = %v, want an unclassified error", err)
+		}
+	})
+}
+
+// TestSQLiteQuickCheckReportsABusyDatabaseUnclassified holds a rollback-mode
+// database under BEGIN EXCLUSIVE and proves the probe answers busy — a fact
+// about the lock, not about the pages — rather than corruption, once its
+// busy_timeout has run out.
+func TestSQLiteQuickCheckReportsABusyDatabaseUnclassified(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "busy.sqlite")
+	db, err := sql.Open("sqlite", sqliteFileURI(path, url.Values{"mode": []string{"rwc"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close() //nolint:errcheck // test fixture
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() //nolint:errcheck // test fixture
+	if _, err := conn.ExecContext(context.Background(), "CREATE TABLE t (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatalf("taking the exclusive lock: %v", err)
+	}
+	err = SQLiteQuickCheck(context.Background(), path)
+	if err == nil || errors.Is(err, ErrSQLiteCorrupt) {
+		t.Fatalf("a busy database: %v; want an unclassified busy error", err)
+	}
+	if !strings.Contains(err.Error(), "locked") && !strings.Contains(err.Error(), "BUSY") {
+		t.Fatalf("a busy database answered as something other than busy: %v", err)
+	}
+}
+
+// TestSQLiteQuickCheckLeavesALiveWALDatabaseUntouched checks a WAL database
+// while its writer holds it open with an un-checkpointed WAL: the check
+// passes, the database file and its -wal are byte-for-byte unchanged, and the
+// writer keeps committing afterwards.
+func TestSQLiteQuickCheckLeavesALiveWALDatabaseUntouched(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenSQLiteStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.(interface{ CloseStore() error }).CloseStore() //nolint:errcheck // test cleanup
+	for i := 0; i < 100; i++ {
+		if _, err := store.Create(Bead{Title: strings.Repeat("w", 200)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, sqliteStoreFilename)
+	walPath := path + "-wal"
+	if info, err := os.Stat(walPath); err != nil || info.Size() == 0 {
+		t.Fatalf("the fixture has no un-checkpointed WAL (stat: %v)", err)
+	}
+	digest := func(p string) [sha256.Size]byte {
+		t.Helper()
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(data)
+	}
+	dbBefore, walBefore := digest(path), digest(walPath)
+
+	if err := SQLiteQuickCheck(context.Background(), path); err != nil {
+		t.Fatalf("SQLiteQuickCheck of a healthy live WAL database: %v", err)
+	}
+
+	if digest(path) != dbBefore {
+		t.Error("SQLiteQuickCheck changed the database file")
+	}
+	if digest(walPath) != walBefore {
+		t.Error("SQLiteQuickCheck changed the -wal file")
+	}
+	if _, err := store.Create(Bead{Title: "after"}); err != nil {
+		t.Fatalf("the writer cannot commit after the check: %v", err)
 	}
 }

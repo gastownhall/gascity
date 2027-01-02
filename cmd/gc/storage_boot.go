@@ -387,6 +387,14 @@ type storageBootGateOpts struct {
 	// recheck itself, and every test that does not opt in explicitly —
 	// leaves it false and always runs the full check.
 	lease bool
+	// proveBindingPages, true only from controllerStorageBootGate, reads
+	// every page of a converged (marked) binding with PRAGMA quick_check
+	// before its convergence is confirmed (proveInfraBindingPages), so a
+	// binding damaged while the city was stopped refuses the boot as
+	// binding-corrupt instead of serving reads that fail. It costs a scan
+	// proportional to the binding's size, which is why only the controller
+	// pays it: the one-shot CLI funnel and the v2 probe leave it false.
+	proveBindingPages bool
 }
 
 // storageBootGate decides how this process serves each coordination class, and
@@ -401,9 +409,17 @@ func storageBootGate(cityPath string, cfg *config.City, logPrefix string, rec ev
 	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{})
 }
 
+// controllerStorageBootGate is storageBootGate for the controller's own boot
+// (newCityRuntime): it also proves a converged binding's pages
+// (storageBootGateOpts.proveBindingPages) before serving it.
+func controllerStorageBootGate(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
+	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{proveBindingPages: true})
+}
+
 // storageBootGateWith is storageBootGate, threading opts down to
 // checkInfraClassConvergenceWith — the only difference opts can make. Only
-// the CLI funnel calls it with opts.lease set.
+// the CLI funnel calls it with opts.lease set, and only
+// controllerStorageBootGate with opts.proveBindingPages.
 func storageBootGateWith(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer, opts storageBootGateOpts) (*storageRoutes, error) {
 	// A gc older than the split's recorded floor reads none of it, whatever
 	// the config says (storage_min_gc_version.go). One failed stat on a city
@@ -950,6 +966,7 @@ var storageBindingEventTypes = map[infraMigrationOutcome]string{
 	infraMigrationGenesisBlocked:   events.StorageBindingUnconverged,
 	infraMigrationRetained:         events.StorageBindingUnconverged,
 	infraMigrationIdentityMismatch: events.StorageBindingUnconverged,
+	infraMigrationBindingCorrupt:   events.StorageBindingUnconverged,
 	infraMigrationUncheckable:      events.StorageBindingUncheckable,
 }
 
