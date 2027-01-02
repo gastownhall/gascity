@@ -108,6 +108,10 @@
       },
       "additionalProperties": true
     },
+    "orphan_check_degraded": {
+      "type": "boolean",
+      "description": "True when the orphan list was built from the rig-metadata fallback over an unconfirmed rig set. The entries in orphans are then unverified candidates, not confirmed orphans."
+    },
     "orphans": {
       "type": "array",
       "items": {

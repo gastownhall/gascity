@@ -16,6 +16,10 @@ PACK_DIR="${GC_PACK_DIR:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}"
 GC_DOLT_PROXIED_HANDLED=1
 . "$PACK_DIR/assets/scripts/runtime.sh"
 
+# Set by metadata_files() when it could not confirm the full rig set. The
+# orphan check reports it only if it has to rely on that set.
+rig_discovery_degraded=false
+
 metadata_files() {
   printf '%s\n' "$GC_CITY_PATH/.beads/metadata.json"
 
@@ -27,22 +31,35 @@ metadata_files() {
     # slow-but-healthy gc on a busy host (~16s observed) because the
     # fallback scan only sees the city directory and silently drops
     # external rig databases (gascity#2740).
-    rig_paths=$(run_bounded "$GC_DOLT_RIG_LIST_TIMEOUT_SECS" gc rig list --json 2>/dev/null \
-      | if command -v jq >/dev/null 2>&1; then
-          jq -r '.rigs[].path' 2>/dev/null
+    rig_paths=""
+    # empty ({"rigs":[]}) -> confirmed no external rigs, not degraded (without jq an empty parse is degraded);
+    # failed/unreadable (non-zero, timeout, no output, no .rigs array) -> degraded
+    if rig_list_json=$(run_bounded "$GC_DOLT_RIG_LIST_TIMEOUT_SECS" gc rig list --json 2>/dev/null); then
+      if command -v jq >/dev/null 2>&1; then
+        if [ "$(printf '%s' "$rig_list_json" | jq -r '.rigs | type' 2>/dev/null)" = "array" ]; then
+          rig_paths=$(printf '%s' "$rig_list_json" | jq -r '.rigs[].path' 2>/dev/null) || rig_discovery_degraded=true
         else
-          grep '"path"' | sed 's/.*"path": *"//;s/".*//'
-        fi) || true
+          rig_discovery_degraded=true
+        fi
+      else
+        rig_paths=$(printf '%s' "$rig_list_json" | grep '"path"' | sed 's/.*"path": *"//;s/".*//') || true
+        [ -n "$rig_paths" ] || rig_discovery_degraded=true
+      fi
+    else
+      rig_discovery_degraded=true
+    fi
     if [ -n "$rig_paths" ]; then
       printf '%s\n' "$rig_paths" | while IFS= read -r p; do
         [ -n "$p" ] && printf '%s\n' "$p/.beads/metadata.json"
       done
       return
     fi
+  else
+    rig_discovery_degraded=true
   fi
 
   # Fallback: scan local rigs/ directory only. Cannot discover external rigs
-  # when gc is unavailable — acceptable degradation.
+  # when gc is unavailable — acceptable degradation, flagged above.
   find "$GC_CITY_PATH/rigs" -path '*/.beads/metadata.json' 2>/dev/null || true
 }
 
@@ -451,6 +468,7 @@ fi
 # unavailable (gc itself may be the failure this patrol is detecting).
 orphan_list=""
 orphan_count=0
+orphan_check_degraded=false
 if [ -d "$data_dir" ]; then
   orphan_names=""
   cleanup_ok=false
@@ -463,6 +481,7 @@ if [ -d "$data_dir" ]; then
   fi
 
   if [ "$cleanup_ok" != true ]; then
+    orphan_check_degraded=$rig_discovery_degraded
     # Fallback: approximate orphans from rig metadata (every DB whose name is
     # not referenced by a rig's metadata.json dolt_database). Less reliable
     # than the cleanup authority — used only when gc/jq are unavailable.
@@ -742,6 +761,7 @@ JSONEOF
 
     ]
   },
+  "orphan_check_degraded": $orphan_check_degraded,
   "orphans": [
 JSONEOF
   first=true
@@ -837,7 +857,15 @@ if [ "$quarantine_count" -gt 0 ]; then
   done
 fi
 
-if [ "$orphan_count" -gt 0 ]; then
+if [ "$orphan_check_degraded" = true ]; then
+  echo ""
+  echo "Orphans: UNKNOWN — rig discovery degraded (gc rig list failed, timed out, or gc is unavailable)."
+  echo "  Databases below may belong to live rigs. Do not clean up anything from this report."
+  echo "$orphan_list" | while IFS='|' read -r name size; do
+    [ -z "$name" ] && continue
+    echo "  ? $name ($size)"
+  done
+elif [ "$orphan_count" -gt 0 ]; then
   echo ""
   echo "Orphans: $orphan_count"
   echo "$orphan_list" | while IFS='|' read -r name size; do
