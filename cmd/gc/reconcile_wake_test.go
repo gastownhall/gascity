@@ -255,6 +255,14 @@ var wakeSources = []wakeSource{
 		after:  func(w *controllerWake, _ wakeInput) { w.WakeMaintenance() },
 	},
 	{
+		// The API city toggle published through mutateAndPokeLocked before
+		// it became runtime-only, so its pre-wake send is that site's.
+		site:   "api_state.go:setCitySuspended",
+		call:   "WakeMaintenance()",
+		before: func(p, d chan<- struct{}, _ wakeInput) { legacyEnqueue(p, d, allocatorKey...) }, // was cs.Enqueue(reconcilekey.Allocator())
+		after:  func(w *controllerWake, _ wakeInput) { w.WakeMaintenance() },
+	},
+	{
 		site:   "api_state.go:startBeadEventWatcher",
 		call:   "OnEventGap()",
 		count:  5,                                          // no provider, unresolved cursor, watch error, regressed seq, broken tail
