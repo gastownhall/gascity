@@ -362,13 +362,11 @@ func TestBeadPrefixAllowsAlphanumericPrefixes(t *testing.T) {
 // at. Both must stay exactly as they are.
 func TestResolveStoreByPrefixKeepsRigRouteResolution(t *testing.T) {
 	state, alphaStore, betaStore := configureBeadRouteState(t)
-	s := New(state)
-
 	loaded := loadedWorkLegs(state.Stores())
-	if got, ok := s.resolveRefByPrefix("ga", loaded); !ok || got != storeref.RigRef("alpha") {
+	if got, ok := resolveRefByPrefix(state, "ga", loaded); !ok || got != storeref.RigRef("alpha") {
 		t.Errorf("resolveRefByPrefix(ga) = %q, %t, want the alpha rig (store %p)", got, ok, alphaStore)
 	}
-	if got, ok := s.resolveRefByPrefix("gb", loaded); !ok || got != storeref.RigRef("beta") {
+	if got, ok := resolveRefByPrefix(state, "gb", loaded); !ok || got != storeref.RigRef("beta") {
 		t.Errorf("resolveRefByPrefix(gb) = %q, %t, want the beta rig (store %p)", got, ok, betaStore)
 	}
 }
@@ -390,7 +388,7 @@ func TestResolveRefByPrefixStopsAtAnUnloadedOwner(t *testing.T) {
 	}
 	state.cfg.Rigs[0].Prefix = "ga"
 	s := New(state)
-	if ref, ok := s.resolveRefByPrefix("ga", loadedWorkLegs(state.Stores())); ok {
+	if ref, ok := resolveRefByPrefix(state, "ga", loadedWorkLegs(state.Stores())); ok {
 		t.Fatalf("resolveRefByPrefix(ga) = %q with alpha, the prefix's owner, unloaded; want no route", ref)
 	}
 	if got := referenceStoreByPrefix(s, "ga"); got != nil {
@@ -416,7 +414,7 @@ func TestResolveStoreByPrefixDoesNotCaptureForeignRoute(t *testing.T) {
 	}
 	s := New(state)
 
-	if got, ok := s.resolveRefByPrefix("gz", loadedWorkLegs(state.Stores())); ok {
+	if got, ok := resolveRefByPrefix(state, "gz", loadedWorkLegs(state.Stores())); ok {
 		t.Fatalf("resolveRefByPrefix(gz) = %q, want no route (route resolves outside every rig); alpha is %p", got, alphaStore)
 	}
 	got := s.beadStoresForID("gz-1")

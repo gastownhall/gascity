@@ -242,7 +242,7 @@ func workflowGraphStore(stores []workflowStoreInfo) (workflowStoreInfo, bool) {
 // read fault, or a bead that is not this workflow's root. The caller's sweep
 // then reads every store and reports any fault itself.
 func (s *Server) graphBindingWorkflowRoot(st storeref.Stores, graph workflowStoreInfo, workflowID string) (beads.Bead, bool) {
-	plan, err := storeref.Plan(storeref.ByID{ID: workflowID, WorkAxis: apiWorkAxis{s: s, st: st}}, st.Topology())
+	plan, err := storeref.Plan(storeref.ByID{ID: workflowID, WorkAxis: &apiWorkAxis{state: s.state, st: st}}, st.Topology())
 	if err != nil {
 		return beads.Bead{}, false
 	}
@@ -729,6 +729,8 @@ func workflowStoresIncludingRetiredRigs(state State) []workflowStoreInfo {
 
 // workflowLegQuery is which Workflow legs a reader asks workflowLegs for.
 type workflowLegQuery struct {
+	// Only the optional event projection leaves suspended rigs cold.
+	skipSuspendedRigs bool
 	// includeRetiredRigs keeps a relic-free rig (storeref.Workflow's
 	// IncludeRetiredRigs).
 	includeRetiredRigs bool
@@ -747,8 +749,8 @@ type workflowLegQuery struct {
 // relocated graph binding graph:<city>, the city work store city:<city>, then
 // each rig rig:<name> ascending. On a relocated city the city and rig legs
 // are relic legs, and a rig proven relic-free is dropped unless q keeps it;
-// the city leg is never retired (OD-T7-11). Every workflow reader here reads
-// a suspended rig, as it did over BeadStores(), so the plan reads them too.
+// the city leg is never retired (OD-T7-11). Only event projection opts out of
+// reading suspended rigs.
 //
 // Each entry's leg reads through the plan leg's gate role (Reader) or
 // strictly (Strict), for a read that carried no marker. resident is the
@@ -761,9 +763,13 @@ type workflowLegQuery struct {
 // A plan the epoch cannot make (no store at all) is no legs, as the hand
 // list was empty.
 func workflowLegs(st storeref.Stores, cityName string, q workflowLegQuery) ([]workflowStoreInfo, func(workflowStoreInfo) beads.ResidentStore) {
+	suspended := storeref.WorkflowReadsSuspendedRigs
+	if q.skipSuspendedRigs {
+		suspended = storeref.WorkflowSkipsSuspendedRigs
+	}
 	plan, err := st.Plan(storeref.Workflow{
 		IncludeRetiredRigs: q.includeRetiredRigs,
-		SuspendedRigs:      storeref.WorkflowReadsSuspendedRigs,
+		SuspendedRigs:      suspended,
 	})
 	resident := func(info workflowStoreInfo) beads.ResidentStore {
 		owner, _, _ := storeref.WalkOwner(plan, func(leg storeref.TypedLeg) (bool, error) {

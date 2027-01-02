@@ -173,12 +173,12 @@ func findWorkStore(st storeref.Stores, cityName, rig string) (beads.WorkStore, b
 // mapping the resolved store path back to the leg's ref. loaded is the legs
 // the epoch holds a store for (loadedWorkLegs): a route to any other answers
 // nothing.
-func (s *Server) resolveRefByPrefix(prefix string, loaded map[storeref.StoreRef]bool) (storeref.StoreRef, bool) {
-	cfg := s.state.Config()
+func resolveRefByPrefix(state State, prefix string, loaded map[storeref.StoreRef]bool) (storeref.StoreRef, bool) {
+	cfg := state.Config()
 	if cfg == nil {
 		return "", false
 	}
-	cityPath := strings.TrimSpace(s.state.CityPath())
+	cityPath := strings.TrimSpace(state.CityPath())
 	rigLeg := func(name string) (storeref.StoreRef, bool) {
 		ref := storeref.RigRef(name)
 		return ref, loaded[ref]

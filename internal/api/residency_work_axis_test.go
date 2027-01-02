@@ -14,7 +14,7 @@ import (
 
 // workAxisRefs is the by-id work axis's answer for id, as refs.
 func workAxisRefs(s *Server, id string) []storeref.StoreRef {
-	return apiWorkAxis{s: s, st: s.state.Stores()}.WorkLegsForID(id)
+	return (&apiWorkAxis{state: s.state, st: s.state.Stores()}).WorkLegsForID(id)
 }
 
 // TestUnroutedWorkAxisListsTheCityOnce is E4 (typed-stores T7 plan §4.6,
@@ -113,7 +113,7 @@ func TestWorkAxisMatchesTheFrozenRouter(t *testing.T) {
 				for _, id := range []string{"tc-1", "mr-1", "mr-dp-1", "ot-1", "ga-1", "gb-1", "gz-1", "zz-1", "unrouted"} {
 					want := dedupeWorkLegs(referenceWorkAxis{s}.WorkLegs(id))
 					var got []storeref.Leg
-					for _, ref := range (apiWorkAxis{s: s, st: stores}).WorkLegsForID(id) {
+					for _, ref := range (&apiWorkAxis{state: s.state, st: stores}).WorkLegsForID(id) {
 						leg, ok := topologyWorkLeg(topo, ref)
 						if !ok {
 							t.Fatalf("%s, %s: the axis routed to %q, which the epoch holds no store for", name, id, ref)

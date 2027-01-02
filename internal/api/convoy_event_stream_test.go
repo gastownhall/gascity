@@ -670,3 +670,64 @@ func marshalToJSONFields(t *testing.T, v any) map[string]json.RawMessage {
 	}
 	return fields
 }
+
+func TestProjectWorkflowEventRoutesSubject(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want [3]int32
+	}{
+		{"ct-1", [3]int32{1, 0, 0}},
+		{"zz-task", [3]int32{0, 1, 0}},
+		{"sl-1", [3]int32{}},
+		{"unknown-1", [3]int32{1, 1, 0}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			state, city, warm, cold := convoyReadFixture(t)
+			event := events.Event{Type: events.BeadUpdated, Subject: tc.id, Payload: wrappedBeadPayload(t, tc.id)}
+			if got := projectWorkflowEvent(state, event); got != nil {
+				t.Fatalf("plain bead projected as %+v", got)
+			}
+			if got := [3]int32{city.gets.Load(), warm.gets.Load(), cold.gets.Load()}; got != tc.want {
+				t.Errorf("Get counts [city warm suspended] = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCityEventStreamLeavesSuspendedRootCold(t *testing.T) {
+	for _, hint := range []string{"rig:asleep", ""} {
+		t.Run("hint="+hint, func(t *testing.T) {
+			state, _, _, cold := convoyReadFixture(t)
+			payload, err := json.Marshal(beads.Bead{ID: "zz-step", Metadata: map[string]string{
+				"gc.root_bead_id": "sl-root", "gc.root_store_ref": hint,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recorder := newTestEventRecorder(t, state.fakeState)
+			recorder.Record(events.Event{Type: events.BeadUpdated, Subject: "zz-step", Payload: payload})
+			frame := streamFirstCityEventFrame(t, state.fakeState)
+			if frame["subject"] != "zz-step" || frame["workflow"] != nil || cold.gets.Load() != 0 {
+				t.Errorf("got frame %v, %d suspended reads; want original event without projection or suspended reads", frame, cold.gets.Load())
+			}
+		})
+	}
+}
+
+func TestProjectWorkflowEventSubjectAmbiguity(t *testing.T) {
+	state, city, warm, _ := convoyReadFixture(t)
+	city.Store = beads.NewMemStoreFrom(1, []beads.Bead{
+		{ID: "zz-task", Title: "duplicate", Type: "task"},
+		{ID: "legacy-1", Type: "task"},
+	}, nil)
+	warm.Store = beads.NewMemStoreFrom(1, []beads.Bead{
+		{ID: "zz-task", Title: "owner", Type: "task"},
+		{ID: "legacy-1", Type: "task"},
+	}, nil)
+	if b, ok := workflowEventBeadFromSubject(state, "zz-task"); !ok || b.Title != "owner" {
+		t.Errorf("routed duplicate = %+v, %v, want the prefix owner", b, ok)
+	}
+	if b, ok := workflowEventBeadFromSubject(state, "legacy-1"); ok {
+		t.Errorf("ambiguous legacy subject resolved to %+v", b)
+	}
+}
