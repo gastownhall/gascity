@@ -151,6 +151,8 @@ Violating any fails the build. Details live in the linked files.
 - **Agent config field sync.** A new `config.Agent` field is wired in every
   copy and merge site (`TestAgentFieldSync` and siblings;
   `internal/config/AGENTS.md`).
+- **Session-pass parity.** Each legacy step names its v2 twin
+  (`internal/session/AGENTS.md`).
 
 **Session-first (completed `dd90ac0a` on Mar 8 2026).** The former Agent
 Protocol primitive was removed; responsibilities moved to
@@ -173,8 +175,6 @@ These decisions are final. Do not revisit them.
 - **Mayor is overseer, not worker.** The mayor plans; coding agents work.
 - **`internal/` packages for now.** SDK exports (`pkg/`) are future work.
   Everything is private to the `gc` binary until the API stabilizes.
-- **ZERO hardcoded roles.** Roles are pure configuration. No role name
-  appears in Go source code.
 
 ## Key design principles
 
