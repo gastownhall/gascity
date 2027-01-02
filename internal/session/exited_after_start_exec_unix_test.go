@@ -1,3 +1,15 @@
+//go:build unix
+
+// These tests stay out of the Windows build: each writes a "#!/bin/sh" script
+// with os.WriteFile and runs it directly as the exec pack, and Windows cannot
+// execute that file ("executable file not found in %PATH%"; a pack that
+// cannot run cannot answer peek, so the startup death loses its "last pane
+// output:"). Windows gap: the preserved startup diagnostics of a dead box and
+// the fresh/resumed/fresh stale-key recovery on an exec pack have no Windows
+// coverage here. A twin needs a per-OS pack fixture, following
+// internal/runtime/acp (fixture_windows_test.go, fixture_other_test.go);
+// tracked by ga-cmfibg8r.
+
 package session
 
 import (

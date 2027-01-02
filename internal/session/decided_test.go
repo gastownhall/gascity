@@ -3,6 +3,7 @@ package session
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -263,8 +264,13 @@ func TestCommitResults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// A counter, not the clock: a coarse clock (Windows) hands two
+			// attempts the same value, so the second write changes nothing and
+			// the fence sees no race.
+			var writes int
 			racing := &everyGetStore{Store: store, afterGet: func(id string) {
-				_ = backing.SetMetadata(id, "last_nudge_delivered_at", time.Now().String())
+				writes++
+				_ = backing.SetMetadata(id, "last_nudge_delivered_at", strconv.Itoa(writes))
 			}}
 			res, err := NewStore(beads.SessionStore{Store: racing}).Commit(Decide(snapshot, FactsLegacyStopPending), patch)
 			if err != nil || res != CommitContended {

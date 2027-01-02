@@ -286,9 +286,13 @@ func TestKillFallsBackToTheFlock(t *testing.T) {
 	prev := log.Writer()
 	log.SetOutput(&buf)
 	defer log.SetOutput(prev)
-	if _, err := m.mgr.leaseForStop(context.Background(), m.operator(nil), m.info.ID, "renamed", 0); err != nil {
+	releaseFallback, err := m.mgr.leaseForStop(context.Background(), m.operator(nil), m.info.ID, "renamed", 0)
+	if err != nil {
 		t.Fatalf("stop on a record it cannot take: %v", err)
 	}
+	// Registered after the fixture's t.TempDir, so it runs first: an open
+	// flock handle blocks that directory's removal on Windows.
+	t.Cleanup(releaseFallback)
 	if !strings.Contains(buf.String(), "under the name's flock alone") {
 		t.Fatalf("log = %q, want the fallback named", buf.String())
 	}
@@ -296,7 +300,7 @@ func TestKillFallsBackToTheFlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer flock.Release()
+	t.Cleanup(flock.Release)
 	if _, err := m.mgr.leaseForStop(context.Background(), m.as(ActorController), m.info.ID, m.info.SessionName, 0); !errors.Is(err, ErrRuntimeLeaseBusy) || errors.Is(err, ErrSessionStarting) {
 		t.Fatalf("controller stop under a held flock = %v, want the bare busy", err)
 	}
@@ -346,10 +350,14 @@ func TestLeasedClosesRefuseALostLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each release is registered after its own t.TempDir (LIFO), so it runs
+	// before that directory's removal: an open flock blocks it on Windows.
+	t.Cleanup(stale.Release)
 	taker, err := TryRuntimeLease(front, req(t.TempDir(), leaseT0.Add(leaseTTL)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(taker.Release)
 	if closed, _, err := front.RollbackPendingCreateAtomicallyUnder(context.Background(), info, rollbackClosePatch(), nil, stale); closed || err != nil {
 		t.Fatalf("rollback under a lost lease = %v, %v; want refused", closed, err)
 	}

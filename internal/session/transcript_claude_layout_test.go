@@ -9,7 +9,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/runtime"
-	"github.com/gastownhall/gascity/internal/sessionlog"
 )
 
 // TestTranscriptPathClaudeLayoutNeverReadsCodexTree pins the narrowed lookup:
@@ -61,7 +60,7 @@ func TestTranscriptPathClaudeLayoutNeverReadsCodexTree(t *testing.T) {
 		t.Fatalf("Claude-layout lookup = (%q, %v), want (\"\", TranscriptAbsent)", path, lookup)
 	}
 
-	slugDir := filepath.Join(claudeRoot, sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(claudeRoot, claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll slug: %v", err)
 	}

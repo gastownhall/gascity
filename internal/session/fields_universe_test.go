@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -145,7 +146,7 @@ func scanFiles(files []parsedFile) *census {
 				if fd.Recv != nil {
 					methods[ff.name] = append(methods[ff.name], ff)
 				} else {
-					c.byCall[filepath.Dir(p.rel)+":"+ff.name] = ff
+					c.byCall[path.Dir(p.rel)+":"+ff.name] = ff
 				}
 			}
 		}
@@ -173,7 +174,7 @@ func scanFiles(files []parsedFile) *census {
 
 func inCensusDirs(rel string) bool {
 	for _, d := range censusDirs {
-		if filepath.Dir(rel) == d {
+		if path.Dir(rel) == d {
 			return true
 		}
 	}
@@ -207,7 +208,7 @@ func collectConsts(files []parsedFile) (map[string]map[string]string, map[string
 	}
 	var aliases, listDecls []pending
 	for _, p := range files {
-		dir := filepath.Dir(p.rel)
+		dir := path.Dir(p.rel)
 		if consts[dir] == nil {
 			consts[dir] = map[string]string{}
 		}
@@ -238,7 +239,7 @@ func collectConsts(files []parsedFile) (map[string]map[string]string, map[string
 	for range 3 {
 		for _, a := range aliases {
 			if v, ok := resolverFor(a.p, consts).key(a.expr); ok {
-				consts[filepath.Dir(a.p.rel)][a.name] = v
+				consts[path.Dir(a.p.rel)][a.name] = v
 			}
 		}
 	}
@@ -260,17 +261,17 @@ type keyResolver struct {
 }
 
 func resolverFor(p parsedFile, consts map[string]map[string]string) keyResolver {
-	r := keyResolver{consts: consts, dir: filepath.Dir(p.rel), imports: map[string]string{}}
+	r := keyResolver{consts: consts, dir: path.Dir(p.rel), imports: map[string]string{}}
 	for _, imp := range p.f.Imports {
-		path, _ := strconv.Unquote(imp.Path.Value)
-		if !strings.HasPrefix(path, modulePath) {
+		importPath, _ := strconv.Unquote(imp.Path.Value)
+		if !strings.HasPrefix(importPath, modulePath) {
 			continue
 		}
-		name := filepath.Base(path)
+		name := path.Base(importPath)
 		if imp.Name != nil {
 			name = imp.Name.Name
 		}
-		r.imports[name] = strings.TrimPrefix(path, modulePath)
+		r.imports[name] = strings.TrimPrefix(importPath, modulePath)
 	}
 	return r
 }
@@ -816,6 +817,9 @@ var infoKeyCodec = []infoKeySpec{{"wake_request", func(i *Info, v string) { i.Wa
 	}
 	c := scanFiles([]parsedFile{{"internal/session/info_codec.go", codec}, {"cmd/gc/x.go", f}})
 	ff := c.funcs["cmd/gc/x.go:shapes"]
+	if ff == nil {
+		t.Fatalf("census has no cmd/gc/x.go:shapes among its %d functions", len(c.funcs))
+	}
 	var clears []string
 	for k, v := range ff.kinds {
 		if v&kClear != 0 {

@@ -21,6 +21,18 @@ import (
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
+// sessionMutationLockHeld reports whether some caller holds id's session
+// mutation lock.
+func sessionMutationLockHeld(id string) bool {
+	sessionMutationLocksMu.Lock()
+	lock := sessionMutationLocks[id]
+	sessionMutationLocksMu.Unlock()
+	if lock == nil {
+		return false
+	}
+	return sessionMutationLockEntryHeld(lock)
+}
+
 // --- fenceTurn: the exhaustive property -------------------------------------
 
 const fenceSess = "s-fence"
