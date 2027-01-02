@@ -135,7 +135,9 @@ func TestExecutePreparedStartWave_ResumeSessionKeyStaleCheckAfterInTimeStartStay
 		cfg: runtime.Config{Command: "claude --resume resume-key"},
 	}
 
-	const startupTimeout = 50 * time.Millisecond
+	// The stale-key check takes two seconds; keep the successful Start well
+	// inside its deadline while that post-start check outlasts it.
+	const startupTimeout = time.Second
 	before := time.Now()
 	results := executePreparedStartWaveForCity(
 		context.Background(),
@@ -155,6 +157,9 @@ func TestExecutePreparedStartWave_ResumeSessionKeyStaleCheckAfterInTimeStartStay
 	r := results[0]
 	if elapsed <= startupTimeout {
 		t.Fatalf("wave returned in %v, which is <= startupTimeout %v; stale-key detection did not cross the deadline", elapsed, startupTimeout)
+	}
+	if elapsed < staleKeyDetectDelay {
+		t.Fatalf("wave returned in %v before stale-key detection could finish its %v wait", elapsed, staleKeyDetectDelay)
 	}
 	if r.outcome != "success" {
 		t.Fatalf("outcome = %q, err = %v; want success because Start returned before the deadline and the session stayed alive", r.outcome, r.err)
