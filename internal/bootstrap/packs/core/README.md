@@ -41,19 +41,28 @@ cycle. This order ships that workaround.
 
 **Event contract.** Triggers on `bead.updated`. For each event whose bead
 carries a non-empty `metadata.gc.routed_to`, nudges that target with
-`check for assigned work`.
+`check for assigned work`. A bead whose newest event says it is no longer open
+is skipped: a claim or a close emits `bead.updated` with the route too.
 
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a
 pool-routed bead's `routed_to` is the members' `template`, not a name
-`gc session nudge` can resolve. The script handles both: it enumerates the
-pool's active members via `gc session list --template <routed_to>` and nudges
-each, falling back to a direct `gc session nudge <routed_to>` when the target
-has no members (a single-session agent or an explicit slot). Without this,
-nudges to a pool base silently no-op — defeating the warm-idle pool wake this
-order exists to provide.
+`gc session nudge` can resolve. The script reads active members via
+`gc session list --template <routed_to>` once per target per run. It orders
+them by `last_active`, oldest first, with missing timestamps last and ties by
+name, then sends one `--delivery=wait-idle` nudge. For multiple new routings
+to the same target it cycles through that order. When no members can be
+resolved, including a failed lookup, it nudges the target directly.
 
-**Idempotence.** A `(bead, routed_to)` pair is nudged at most once. The
+With more than one member to choose from, it also reads the city's in-progress
+beads once per run (`gc ready --status in_progress`) and leaves out members that
+hold one, as long as another member is free. When every member holds work, or
+that read fails, the member that has been quiet longest is nudged. A nudge is a
+wake-up, not an assignment: a member that already holds work gets it at its next
+idle boundary and may not take the bead, and the routing is not nudged again.
+
+**Idempotence.** A `(bead, routed_to)` pair is recorded only after its nudge
+is delivered or queued. A failed nudge is not recorded, so the next run retries it. The
 reconciler re-emits `bead.updated` for an actively-routed bead, so the dedup
 state's last-seen timestamp is refreshed on every sighting and the pair is
 never pruned-then-renudged while the routing is live.
@@ -111,10 +120,10 @@ pool base (`NormalizePoolRouteTarget`), which is the members' `template`,
 not a name `gc session nudge` can resolve. The order enumerates the pool's
 active members via `gc session list --template <routed_to>` and nudges each,
 falling back to a direct `gc session nudge <routed_to>` when the target has
-no members (a single-session agent or an explicit slot) — the same
-resolution `nudge-on-route` applies at route time. A dependent with both an
-assignee and a route is nudged at its assignee only: a claimed bead belongs
-to its session.
+no members (a single-session agent or an explicit slot). Unlike
+`nudge-on-route`, this order still nudges every active member. A dependent
+with both an assignee and a route is nudged at its assignee only: a claimed
+bead belongs to its session.
 
 Either way, it skips a dependent that a `blocks` blocker still holds as gc's
 readiness rule judges it
