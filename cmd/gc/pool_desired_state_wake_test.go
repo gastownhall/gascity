@@ -175,27 +175,31 @@ func TestApplyNestedCaps_WakeKnownIdentityRanksBeforeNew(t *testing.T) {
 // assigned work bound to a row the pool cannot materialize.
 //
 // The table pins the discriminating branches: a fresh-wake agent must SKIP the
-// asleep resume and plan a clean session bound to the same work
-// (Tier:"wake-known-identity" with no SessionBeadID) — including under the
-// default min_active_sessions=0, where no min-fill request exists to cover it;
-// a default/resume-wake agent must STILL resume the asleep session (the guard
-// must not over-fire); and a fresh-wake agent must still resume a LIVE session
-// (the guard is asleep-specific, not a blanket fresh-agent block).
+// resume of a drained (stranded) session and plan a clean session bound to the
+// same work (Tier:"wake-known-identity" with no SessionBeadID) — including
+// under the default min_active_sessions=0, where no min-fill request exists to
+// cover it; a default/resume-wake agent must STILL resume the asleep session
+// (the guard must not over-fire); and a fresh-wake agent must still resume a
+// LIVE session (the guard is asleep-specific, not a blanket fresh-agent block).
+// An asleep, undrained session the awake set wakes for the work resumes
+// instead of gaining a clean sibling
+// (TestComputePoolDesiredStates_FreshWakeResumesOwnerTheAwakeSetWakes).
 func TestComputePoolDesiredStates_FreshWakeSkipsAsleepResume(t *testing.T) {
 	const sessionID = "sess-1"
 	cases := []struct {
 		name           string
 		wakeMode       string
 		sessionState   string
+		sleepReason    string
 		minSessions    int
 		wantTier       string
 		wantSessionID  string // resume target; "" when a clean session is expected
 		wantWorkBeadID string
 	}{
 		{
-			name:           "fresh wake skips asleep resume and plans a clean session",
+			name:           "fresh wake skips drained resume and plans a clean session",
 			wakeMode:       "fresh",
-			sessionState:   "asleep",
+			sessionState:   "drained",
 			minSessions:    1,
 			wantTier:       "wake-known-identity",
 			wantSessionID:  "",
@@ -207,18 +211,19 @@ func TestComputePoolDesiredStates_FreshWakeSkipsAsleepResume(t *testing.T) {
 			// replacement or the work is stranded.
 			name:           "fresh wake plans a clean session at default min_active_sessions",
 			wakeMode:       "fresh",
-			sessionState:   "asleep",
+			sessionState:   "drained",
 			minSessions:    0,
 			wantTier:       "wake-known-identity",
 			wantSessionID:  "",
 			wantWorkBeadID: "w1",
 		},
 		{
-			// normalizeInfoState folds "drained" into StateAsleep, so a
-			// drained session takes the same path.
-			name:           "fresh wake treats drained as asleep",
+			// Asleep with sleep_reason=drained is drained too
+			// (isDrainedSessionInfo): the overlay never revives it.
+			name:           "fresh wake treats asleep-drained as drained",
 			wakeMode:       "fresh",
-			sessionState:   "drained",
+			sessionState:   "asleep",
+			sleepReason:    "drained",
 			minSessions:    0,
 			wantTier:       "wake-known-identity",
 			wantSessionID:  "",
@@ -248,7 +253,11 @@ func TestComputePoolDesiredStates_FreshWakeSkipsAsleepResume(t *testing.T) {
 			agent := poolAgent("claude", "", intPtr(5), tc.minSessions)
 			agent.WakeMode = tc.wakeMode
 			cfg := &config.City{Agents: []config.Agent{agent}}
-			sessions := []beads.Bead{poolSessionBeadWithState(sessionID, tc.sessionState, "")}
+			session := poolSessionBeadWithState(sessionID, tc.sessionState, "")
+			if tc.sleepReason != "" {
+				session.Metadata["sleep_reason"] = tc.sleepReason
+			}
+			sessions := []beads.Bead{session}
 			work := []beads.Bead{workBead("w1", "claude", sessionID, "in_progress", 2)}
 
 			result := ComputePoolDesiredStates(cfg, work, sessionInfosFromBeads(sessions), nil)
@@ -270,11 +279,11 @@ func TestComputePoolDesiredStates_FreshWakeSkipsAsleepResume(t *testing.T) {
 				t.Errorf("WorkBeadID = %q, want %q — the replacement session must stay bound to the assigned work", reqs[0].WorkBeadID, tc.wantWorkBeadID)
 			}
 			// The doomed-resume regression: a fresh-wake agent must never carry a
-			// resume for the stale asleep session.
-			if tc.wakeMode == "fresh" && tc.sessionState == "asleep" {
+			// resume for a stranded session.
+			if tc.wakeMode == "fresh" && tc.wantSessionID == "" {
 				for _, r := range reqs {
 					if r.Tier == "resume" && r.SessionBeadID == sessionID {
-						t.Errorf("fresh-wake agent resumed stale asleep session %s: %#v", sessionID, r)
+						t.Errorf("fresh-wake agent resumed stranded session %s: %#v", sessionID, r)
 					}
 				}
 			}
@@ -347,7 +356,8 @@ func TestComputePoolDesiredStates_FreshWakeSkipsUnreadyOpenStep(t *testing.T) {
 }
 
 // TestComputePoolDesiredStates_FreshWakeGatesOnReadiness pins the actionable
-// side of the fresh-wake readiness gate: proven-ready open work and claimed
+// side of the fresh-wake readiness gate for a drained (stranded) owner, the
+// one the clean session serves: proven-ready open work and claimed
 // in-progress work still get exactly one clean wake-known-identity request
 // (#4849's recovery), an unready open bead listed first does not consume the
 // template's single wake slot, and nil readiness keeps the actionable-input
@@ -398,7 +408,7 @@ func TestComputePoolDesiredStates_FreshWakeGatesOnReadiness(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			reqs := freshWakeRequests(t, "asleep", 0, tc.work, tc.ready)
+			reqs := freshWakeRequests(t, "drained", 0, tc.work, tc.ready)
 			if len(reqs) != 1 {
 				t.Fatalf("requests = %+v, want exactly one", reqs)
 			}
@@ -435,6 +445,91 @@ func TestComputePoolDesiredStates_FreshWakeGateLeavesResumesUnchanged(t *testing
 			if req.Tier != "resume" || req.SessionBeadID != "sess-1" || req.WorkBeadID != "w1" {
 				t.Errorf("request = {Tier:%q SessionBeadID:%q WorkBeadID:%q}, want {resume \"sess-1\" \"w1\"}",
 					req.Tier, req.SessionBeadID, req.WorkBeadID)
+			}
+		})
+	}
+}
+
+// TestComputePoolDesiredStates_FreshWakeResumesOwnerTheAwakeSetWakes pins
+// the narrowing of the #4849 clean session: a wake_mode="fresh" agent whose
+// asleep, undrained session holds actionable assigned work resumes that
+// session instead of planning a clean sibling, because the awake set wakes the
+// owner for the same work in the same tick and the sibling could not claim the
+// owner's bead (it would boot, find no work and drain). The first case is the
+// drain-ack-with-work shape finalizePatch writes (asleep, sleep_reason idle,
+// continuation reset re-armed). Owners the awake set does not wake (held,
+// quarantined, wait-held, or holding only blocked work) keep the clean session.
+//
+// Each case also runs ComputeAwakeSet on the same rows, so the pool planner's
+// predicate (freshOwnerWokenForAssignedWork) cannot drift from the awake set.
+func TestComputePoolDesiredStates_FreshWakeResumesOwnerTheAwakeSetWakes(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour).Format(time.RFC3339)
+	past := now.Add(-time.Hour).Format(time.RFC3339)
+	blocked := true
+	cases := []struct {
+		name      string
+		meta      map[string]string
+		status    string
+		isBlocked *bool
+		ready     []bool
+		wantOwner bool // true: resume sess-1; false: clean wake-known-identity
+	}{
+		{
+			name:      "drain-acked with work: asleep idle, reset re-armed",
+			meta:      map[string]string{"sleep_reason": "idle", "continuation_reset_pending": "true"},
+			status:    "in_progress",
+			ready:     []bool{false},
+			wantOwner: true,
+		},
+		{name: "asleep owner of in-progress work", status: "in_progress", ready: []bool{false}, wantOwner: true},
+		{name: "asleep owner of ready open work", status: "open", ready: []bool{true}, wantOwner: true},
+		{name: "expired hold does not suppress", meta: map[string]string{"held_until": past}, status: "in_progress", ready: []bool{false}, wantOwner: true},
+		{name: "held owner keeps the clean session", meta: map[string]string{"held_until": future}, status: "in_progress", ready: []bool{false}},
+		{name: "quarantined owner keeps the clean session", meta: map[string]string{"quarantined_until": future}, status: "in_progress", ready: []bool{false}},
+		{name: "wait-held owner keeps the clean session", meta: map[string]string{"wait_hold": "true"}, status: "in_progress", ready: []bool{false}},
+		{name: "blocked in-progress work keeps the clean session", status: "in_progress", isBlocked: &blocked, ready: []bool{false}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := poolAgent("claude", "", intPtr(5), 0)
+			agent.WakeMode = "fresh"
+			cfg := &config.City{Agents: []config.Agent{agent}}
+			owner := poolSessionBeadWithState("sess-1", "asleep", "")
+			for k, v := range tc.meta {
+				owner.Metadata[k] = v
+			}
+			infos := sessionInfosFromBeads([]beads.Bead{owner})
+			wb := workBead("w1", "claude", "sess-1", tc.status, 2)
+			wb.IsBlocked = tc.isBlocked
+			work := []beads.Bead{wb}
+
+			states := computePoolDesiredStatesParkedAt(cfg, work, tc.ready, infos, nil, nil, now, nil, nil)
+			var reqs []SessionRequest
+			for _, ds := range states {
+				reqs = append(reqs, ds.Requests...)
+			}
+			if len(reqs) != 1 {
+				t.Fatalf("requests = %+v, want exactly one", reqs)
+			}
+			req := reqs[0]
+			if req.WorkBeadID != "w1" {
+				t.Errorf("WorkBeadID = %q, want w1", req.WorkBeadID)
+			}
+			if tc.wantOwner {
+				if req.Tier != "resume" || req.SessionBeadID != "sess-1" {
+					t.Errorf("request = {Tier:%q SessionBeadID:%q}, want {resume sess-1}: the awake set wakes the owner, a clean sibling would boot with nothing to claim", req.Tier, req.SessionBeadID)
+				}
+			} else if req.Tier != "wake-known-identity" || req.SessionBeadID != "" {
+				t.Errorf("request = {Tier:%q SessionBeadID:%q}, want {wake-known-identity \"\"}: nothing wakes this owner, so #4849's clean session must stay", req.Tier, req.SessionBeadID)
+			}
+
+			input := newAwakeInputFromSnapshot(cfg, func(*config.Agent) bool { return false },
+				infos, nil, nil, nil, nil, nil, work, tc.ready, now)
+			decision := ComputeAwakeSet(input)[owner.Metadata["session_name"]]
+			woken := decision.ShouldWake && decision.Reason == "assigned-work"
+			if woken != tc.wantOwner {
+				t.Errorf("awake set: ShouldWake=%v reason=%q, want assigned-work wake=%v: freshOwnerWokenForAssignedWork must mirror the awake set", decision.ShouldWake, decision.Reason, tc.wantOwner)
 			}
 		})
 	}

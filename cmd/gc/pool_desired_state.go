@@ -240,6 +240,14 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 type PoolDesiredState struct {
 	Template string
 	Requests []SessionRequest // accepted requests (within all caps)
+	// LeftDemandCreates are the session bead IDs of the template's pending
+	// creates whose stamped trigger is no longer in the template's demand,
+	// with no free demand row to take instead
+	// (splitPendingCreatesLeftDemand). No request carries them, and the
+	// caller keeps them out of the desired set so the controller rolls the
+	// create back or drains it rather than launching a session with nothing
+	// to claim.
+	LeftDemandCreates []string
 }
 
 // ReconcileDecision is the output of the nested cap enforcement.
@@ -388,9 +396,17 @@ func computePoolDesiredStatesParkedAt(
 	namedSessionBeadIDs := make(map[string]bool)
 	// asleepSessionBeadIDs marks non-closed sessions whose runtime state is
 	// asleep (normalizeInfoState also folds "drained" into StateAsleep). A
-	// wake_mode="fresh" agent must not resume one of these stale rows — see the
-	// resume-tier guard below.
+	// wake_mode="fresh" agent resumes one of these rows only when the awake
+	// set wakes it for its assigned work — see the resume-tier guard below.
+	// sessionInfoByID holds every row by session bead ID, for that check and
+	// the in-flight lease below.
 	asleepSessionBeadIDs := make(map[string]bool)
+	sessionInfoByID := make(map[string]sessionpkg.Info, len(sessionInfos))
+	for _, info := range sessionInfos {
+		if info.ID != "" {
+			sessionInfoByID[info.ID] = info
+		}
+	}
 	for _, sb := range sessionInfos {
 		if sb.Closed {
 			continue
@@ -489,7 +505,17 @@ func computePoolDesiredStatesParkedAt(
 				// already uses. A live (non-asleep) session still resumes;
 				// agents with unset or wake_mode="resume" are unaffected.
 				// (gastownhall/gascity#4849)
-				if agent.EffectiveWakeMode() == "fresh" && asleepSessionBeadIDs[sessionBeadID] {
+				//
+				// The clean session is only for an owner nothing else will
+				// wake. An asleep owner the awake set wakes for this same work
+				// this tick (freshOwnerWokenForAssignedWork) comes back by
+				// itself, and the clean session cannot claim the bead (it is
+				// assigned to the owner's identity), so it would boot, find
+				// no work and drain. Such an owner resumes below instead,
+				// which also keeps it in the desired set the awake set acts
+				// on.
+				if agent.EffectiveWakeMode() == "fresh" && asleepSessionBeadIDs[sessionBeadID] &&
+					!freshOwnerWokenForAssignedWork(sessionInfoByID[sessionBeadID], wb, w, ready, decisionTime) {
 					// Open work without a store-scoped readiness proof (a
 					// blocked continuation step, say) is not demand: a clean
 					// session could not claim it and would drain and respawn
@@ -592,13 +618,7 @@ func computePoolDesiredStatesParkedAt(
 	// after them, and count toward no limit or floor.
 	resumeRequests, parkedRequests := splitParkedRequests(resumeRequests)
 	protectedNewRequests, inFlightNewRequests := poolNewDemandRequests(cfg, sessionInfos, resumeSessionBeadIDs, decisionTime)
-	sessionInfoByID := make(map[string]sessionpkg.Info, len(sessionInfos))
-	for _, info := range sessionInfos {
-		if info.ID == "" {
-			continue
-		}
-		sessionInfoByID[info.ID] = info
-	}
+	var leftDemandCreates map[string][]string
 	// A wake-known request has assigned work but no surviving concrete session
 	// identity. Freshly completed unassigned pool sessions are valid concrete
 	// capacity for that request. Bind them before calculating residual protected
@@ -637,6 +657,19 @@ func computePoolDesiredStatesParkedAt(
 		template := agent.QualifiedName()
 		scaleCount, hasScaleCount := scaleCheckCounts[template]
 		protected := protectedNewRequests[template]
+		// A pending create whose trigger left demand, with no free demand
+		// row to take instead, is not spent demand: drop it before it is
+		// counted or carried, and report it so the caller keeps it out of
+		// the desired set.
+		keptInFlight, leftDemand := splitPendingCreatesLeftDemand(
+			inFlightNewRequests[template], protected, scaleCheckDemand[template], scaleCount, scaleCheckDemand != nil,
+			func(sessionBeadID string) bool { return pendingCreateStartLaunched(sessionInfoByID[sessionBeadID]) })
+		for _, req := range leftDemand {
+			if leftDemandCreates == nil {
+				leftDemandCreates = make(map[string][]string)
+			}
+			leftDemandCreates[template] = append(leftDemandCreates[template], req.SessionBeadID)
+		}
 		if !hasScaleCount && len(protected) == 0 {
 			// A template with no demand never becomes a key in
 			// scaleCheckCounts, so without this record the skip is silent and
@@ -656,7 +689,7 @@ func computePoolDesiredStatesParkedAt(
 		if _, ok := aliasHeldTemplates[template]; ok {
 			continue
 		}
-		inFlight := inFlightNewRequests[template]
+		inFlight := keptInFlight
 		inFlightFloor := 0
 		for _, req := range inFlight {
 			if info, ok := sessionInfoByID[req.SessionBeadID]; ok && poolSessionWithinPendingCreateLease(info, cfg, decisionTime) {
@@ -698,7 +731,192 @@ func computePoolDesiredStatesParkedAt(
 		}
 	}
 
-	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
+	states := withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
+	return withLeftDemandCreates(states, leftDemandCreates)
+}
+
+// splitPendingCreatesLeftDemand separates a template's in-flight pending
+// creates (poolNewDemandRequests) whose stamped trigger bead left the
+// template's demand from those still worth starting.
+//
+// A pending create is rebuilt every tick from the trigger stamped on it at
+// session creation. When that bead has since been claimed, closed or
+// rerouted, the create can only boot, find nothing to claim and drain. It
+// stays worth starting while a free demand row is left for it: the
+// allocator then rebinds it to that row (allocateScaleDemandToConcrete),
+// which this split mirrors. Concrete requests are matched to demand in
+// order, protected first, and each unmatched one takes the next free row;
+// an in-flight create whose trigger is outside the demand and that finds no
+// free row is returned in left. A create with no stamped trigger is always
+// kept, and so is a create already launched: the v2 allocator's stand-in for
+// a submitted create (standInPrefix), whose reservation keeps the demand
+// floor until its own row shows, and a create whose start has launched
+// (launched, by session bead ID: pendingCreateStartLaunched). Nothing here
+// can stop that start, and once it runs its agent may claim the trigger
+// itself while the row still says creating; dropping it then would orphan
+// a live session holding its work.
+//
+// The split judges only demand it can read whole: demandProbed (the
+// default scale probe ran this pass), not NameOnly, and naming exactly
+// scaleCount rows. A custom count the probe does not enumerate keeps every
+// create, as before.
+func splitPendingCreatesLeftDemand(inFlight, protected []SessionRequest, demand scaleCheckDemand, scaleCount int, demandProbed bool, launched func(sessionBeadID string) bool) (kept, left []SessionRequest) {
+	if !demandProbed || demand.NameOnly || len(inFlight) == 0 {
+		return inFlight, nil
+	}
+	// Every trigger still demanded (or blank, or an already-launched create)
+	// keeps every create whatever the free rows: answer without allocating.
+	if !slices.ContainsFunc(inFlight, func(req SessionRequest) bool {
+		return !pendingCreateAlwaysKept(req, demand.WorkBeadIDs, launched)
+	}) {
+		return inFlight, nil
+	}
+	ids, demanded := uniqueScaleDemandIDs(demand)
+	if len(ids) != scaleCount {
+		return inFlight, nil
+	}
+	matched := make(map[string]struct{}, len(ids))
+	match := func(req SessionRequest) bool {
+		id := strings.TrimSpace(req.WorkBeadID)
+		if _, ok := demanded[id]; !ok {
+			return false
+		}
+		if _, taken := matched[id]; taken {
+			return false
+		}
+		matched[id] = struct{}{}
+		return true
+	}
+	protectedUnmatched := 0
+	for _, req := range protected {
+		if !match(req) {
+			protectedUnmatched++
+		}
+	}
+	inFlightMatched := make([]bool, len(inFlight))
+	for i, req := range inFlight {
+		inFlightMatched[i] = match(req)
+	}
+	free := max(len(ids)-len(matched)-protectedUnmatched, 0)
+	for i, req := range inFlight {
+		if inFlightMatched[i] {
+			kept = append(kept, req)
+			continue
+		}
+		switch {
+		case free > 0:
+			free--
+			kept = append(kept, req)
+		case pendingCreateAlwaysKept(req, ids, launched):
+			kept = append(kept, req)
+		default:
+			left = append(left, req)
+		}
+	}
+	return kept, left
+}
+
+// pendingCreateAlwaysKept reports whether splitPendingCreatesLeftDemand keeps
+// req whatever the free rows: its trigger is blank or still among workBeadIDs,
+// or the create is already launched (a submitted create's stand-in, or a
+// session whose start launched).
+func pendingCreateAlwaysKept(req SessionRequest, workBeadIDs []string, launched func(sessionBeadID string) bool) bool {
+	trigger := strings.TrimSpace(req.WorkBeadID)
+	if trigger == "" || strings.HasPrefix(req.SessionBeadID, standInPrefix) {
+		return true
+	}
+	if launched != nil && launched(req.SessionBeadID) {
+		return true
+	}
+	return slices.ContainsFunc(workBeadIDs, func(id string) bool { return strings.TrimSpace(id) == trigger })
+}
+
+// pendingCreateStartLaunched reports whether a pending create's start has
+// already launched: the start stamps last_woke_at (the same mark
+// pendingCreateStartInFlightAt times its lease from).
+func pendingCreateStartLaunched(info sessionpkg.Info) bool {
+	return strings.TrimSpace(info.LastWokeAt) != ""
+}
+
+// withLeftDemandCreates records each template's left-demand pending creates
+// on its state, adding a request-less state for a template that has none.
+func withLeftDemandCreates(states []PoolDesiredState, left map[string][]string) []PoolDesiredState {
+	added := false
+	for template, ids := range left {
+		if len(ids) == 0 {
+			continue
+		}
+		i := slices.IndexFunc(states, func(s PoolDesiredState) bool { return s.Template == template })
+		if i < 0 {
+			states = append(states, PoolDesiredState{Template: template})
+			i = len(states) - 1
+			added = true
+		}
+		states[i].LeftDemandCreates = append(states[i].LeftDemandCreates, ids...)
+	}
+	if added {
+		sort.Slice(states, func(i, j int) bool { return states[i].Template < states[j].Template })
+	}
+	return states
+}
+
+// pendingCreatesLeftDemand is the set, by session bead ID, of the
+// LeftDemandCreates of states whose template's demand read was whole. A
+// template in partial (pool scale_check partial retention) keeps its pending
+// creates: a failed read is not proof the trigger left demand, and the
+// session overlay retains them through the partial tick.
+func pendingCreatesLeftDemand(states []PoolDesiredState, partial map[string]bool) map[string]bool {
+	var out map[string]bool
+	for _, state := range states {
+		if partial[state.Template] {
+			continue
+		}
+		for _, id := range state.LeftDemandCreates {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// freshOwnerWokenForAssignedWork reports whether the awake set
+// (computeAwakeSetKeyed's assigned-work pass) wakes owner, an asleep session
+// of a wake_mode="fresh" pool agent, for wb, the work bead at index w that is
+// assigned to it, once the owner is in the desired set. That pass wakes a
+// non-closed session holding in_progress work that is not blocked, or open
+// work that is ready; a suspend, a hold, a quarantine or a wait hold
+// suppresses the wake.
+//
+// A drained owner is excluded: the session overlay never revives a drained
+// pool seat (classifyOverlaySession), so it is the stranded owner the clean
+// wake-known-identity session exists for (gastownhall/gascity#4849). A
+// drain-ack that still holds work finalizes as asleep, not drained
+// (finalizePatch), and is woken.
+//
+// ready follows computePoolDesiredStatesParkedAt: nil means the caller
+// already supplied actionable work. Anything the pass cannot prove (an
+// unparseable or unjudgeable hold, a dependency-only row) answers false,
+// which keeps the clean session.
+func freshOwnerWokenForAssignedWork(owner sessionpkg.Info, wb beads.Bead, w int, ready []bool, decisionTime time.Time) bool {
+	if owner.ID == "" || owner.Closed || owner.DependencyOnly || isDrainedSessionInfo(owner) {
+		return false
+	}
+	// BlocksConsume is the awake set's suppression (a suspend, a wait, a
+	// live hold or quarantine) plus an unreadable timer, which the pass
+	// cannot judge. With no decision time every set timer counts as live.
+	if sessionpkg.DispositionOfInfo(owner).BlocksConsume(decisionTime) {
+		return false
+	}
+	switch wb.Status {
+	case "in_progress":
+		return wb.IsBlocked == nil || !*wb.IsBlocked
+	case "open":
+		return ready == nil || (w < len(ready) && ready[w])
+	default:
+		return false
+	}
 }
 
 // splitParkedRequests separates a parked seat's requests from the counted
@@ -762,19 +980,7 @@ func concreteNestedCapRequests(
 // is independent of scale demand.
 func allocateScaleDemandToConcrete(demand scaleCheckDemand, concrete []SessionRequest) ([]SessionRequest, []string) {
 	allocated := append([]SessionRequest(nil), concrete...)
-	uniqueDemand := make([]string, 0, len(demand.WorkBeadIDs))
-	demandSet := make(map[string]struct{}, len(demand.WorkBeadIDs))
-	for _, rawID := range demand.WorkBeadIDs {
-		id := strings.TrimSpace(rawID)
-		if id == "" {
-			continue
-		}
-		if _, seen := demandSet[id]; seen {
-			continue
-		}
-		demandSet[id] = struct{}{}
-		uniqueDemand = append(uniqueDemand, id)
-	}
+	uniqueDemand, demandSet := uniqueScaleDemandIDs(demand)
 
 	matched := make(map[string]struct{}, len(allocated))
 	unmatchedConcrete := make([]int, 0, len(allocated))
@@ -802,6 +1008,25 @@ func allocateScaleDemandToConcrete(demand scaleCheckDemand, concrete []SessionRe
 		allocated[idx] = requestWithScaleDemandProvenance(allocated[idx], demand, remaining[i])
 	}
 	return allocated, remaining[rebound:]
+}
+
+// uniqueScaleDemandIDs returns demand's work bead IDs trimmed, without blanks
+// or repeats, in order, with the same IDs as a set.
+func uniqueScaleDemandIDs(demand scaleCheckDemand) ([]string, map[string]struct{}) {
+	unique := make([]string, 0, len(demand.WorkBeadIDs))
+	set := make(map[string]struct{}, len(demand.WorkBeadIDs))
+	for _, rawID := range demand.WorkBeadIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, seen := set[id]; seen {
+			continue
+		}
+		set[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique, set
 }
 
 func requestWithScaleDemandProvenance(request SessionRequest, demand scaleCheckDemand, workBeadID string) SessionRequest {
