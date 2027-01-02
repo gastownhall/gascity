@@ -417,6 +417,10 @@ type hookClaimOps struct {
 	// row the controller counted when it spawned the seat, read only by the
 	// demand/claim divergence diagnostics after the drain result is written.
 	ReadSessionTrigger hookReadSessionTriggerFunc
+	// workQueryStartedAt is the start of this invocation's first candidate
+	// query. The after-drain demand/claim diagnostic uses it to distinguish a
+	// route that arrived while the query was running from one the query missed.
+	workQueryStartedAt time.Time
 	// StoreRef names the work leg at dir as the work cells key a claim that
 	// resides in it (claimStoreRef), or "" when it is not knowable. A claim
 	// the class route took resides in the binding instead: the cells' key for
