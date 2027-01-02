@@ -574,8 +574,9 @@ func ProjectLifecycle(input LifecycleInput) LifecycleView {
 	identity := projectIdentity(input, namedIdentity, baseState, continuityEligible)
 
 	wakeCauses := projectWakeCauses(input)
-	runtimeProjection, reconciledState, resetContinuation := projectRuntimeProjection(input, baseState, compatState, sleepReason, wakeCauses)
-	blockers, heldUntil, quarantinedUntil := projectBlockers(input, now, baseState, identity)
+	heldUntil, held := heldUntilActive(input.HeldUntil, now)
+	runtimeProjection, reconciledState, resetContinuation := projectRuntimeProjection(input, held, baseState, compatState, sleepReason, wakeCauses)
+	blockers, quarantinedUntil := projectBlockers(input, now, held, baseState, identity)
 	desired := projectDesiredState(input, terminal, blockers, wakeCauses)
 
 	return LifecycleView{
@@ -709,7 +710,7 @@ func projectIdentity(input LifecycleInput, namedIdentity string, base BaseState,
 	return IdentityNone
 }
 
-func projectBlockers(input LifecycleInput, now time.Time, base BaseState, identity IdentityProjection) ([]LifecycleBlocker, time.Time, time.Time) {
+func projectBlockers(input LifecycleInput, now time.Time, held bool, base BaseState, identity IdentityProjection) ([]LifecycleBlocker, time.Time) {
 	var blockers []LifecycleBlocker
 	if input.ConfigMissing || base == BaseStateOrphaned {
 		blockers = appendUniqueBlocker(blockers, BlockerMissingConfig)
@@ -721,12 +722,8 @@ func projectBlockers(input LifecycleInput, now time.Time, base BaseState, identi
 		blockers = appendUniqueBlocker(blockers, BlockerDuplicateCanonical)
 	}
 
-	var heldUntil time.Time
-	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(input.HeldUntil)); err == nil && !t.IsZero() {
-		heldUntil = t
-		if now.Before(t) {
-			blockers = appendUniqueBlocker(blockers, BlockerHeld)
-		}
+	if held {
+		blockers = appendUniqueBlocker(blockers, BlockerHeld)
 	}
 
 	var quarantinedUntil time.Time
@@ -737,7 +734,19 @@ func projectBlockers(input LifecycleInput, now time.Time, base BaseState, identi
 		}
 	}
 
-	return blockers, heldUntil, quarantinedUntil
+	return blockers, quarantinedUntil
+}
+
+// heldUntilActive parses held_until and reports whether the hold is in force
+// at now. ProjectLifecycle reads it once, so BlockerHeld and the alive
+// suspended guard follow the same window. The parsed time is returned even
+// when the hold has lapsed, and is zero when raw is empty or unparseable.
+func heldUntilActive(raw string, now time.Time) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, now.Before(t)
 }
 
 // unobservedCreatingTimeout bounds how long a creating bead may sit when the
@@ -755,7 +764,7 @@ func projectBlockers(input LifecycleInput, now time.Time, base BaseState, identi
 // future consumer that reads a projection built without runtime facts.
 const unobservedCreatingTimeout = 15 * time.Minute
 
-func projectRuntimeProjection(input LifecycleInput, base BaseState, compat State, sleepReason string, wakeCauses []WakeCause) (RuntimeProjection, State, bool) {
+func projectRuntimeProjection(input LifecycleInput, held bool, base BaseState, compat State, sleepReason string, wakeCauses []WakeCause) (RuntimeProjection, State, bool) {
 	if !input.Runtime.Observed {
 		if base == BaseStateCreating && creatingUnobservedExpired(input) {
 			return RuntimeProjectionStaleCreating, StateAsleep, shouldResetContinuation(base, input, sleepReason)
@@ -763,6 +772,13 @@ func projectRuntimeProjection(input LifecycleInput, base BaseState, compat State
 		return RuntimeProjectionUnknown, compat, false
 	}
 	if input.Runtime.Alive {
+		// An operator's suspend leaves the runtime up for its drain to stop.
+		// While the hold is in force the row stays suspended; a suspend that
+		// landed mid-start (pending_create_claim) keeps the awake projection
+		// that recoverRunningPendingCreate rolls the start back through.
+		if base == BaseStateSuspended && !input.PendingCreateClaim && held {
+			return RuntimeProjectionAlive, StateSuspended, false
+		}
 		return RuntimeProjectionAlive, StateAwake, false
 	}
 	if base == BaseStateNone || base == BaseStateClosed || base == BaseStateClosing {

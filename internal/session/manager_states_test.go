@@ -3,12 +3,14 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -451,6 +453,99 @@ func TestConformance_SuspendActiveSessionUnchanged(t *testing.T) {
 	}
 	if after.Metadata["suspended_at"] == "" {
 		t.Error("suspended_at not stamped on an ordinary active suspend")
+	}
+}
+
+// A row that reads suspended is no proof its runtime is down. A managed
+// suspend (`gc session suspend` while the controller runs) writes suspended
+// and leaves the runtime up for the controller's user-hold drain, and the
+// legacy heal keeps the row suspended for that whole drain (SESSION-LIFE-005).
+// The city stop sweep and an operator's suspend in that window stop the
+// runtime, with the wake stamp cleared first. The sweep writes nothing else,
+// so the operator's hold survives the stop; an operator's suspend stamps its
+// hold again before the stop. A failed stop is the suspend's error and leaves
+// the row as it was. The idle auto-suspend writes no hold, so it leaves the
+// row and its runtime to the drain.
+func TestConformance_SuspendOfASuspendedRowStopsItsLiveRuntime(t *testing.T) {
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	const woke = "2026-10-08T11:30:00Z"
+	lifecycleKeys := []string{"state", "sleep_intent", "held_until", "suspended_at", "last_woke_at", "sleep_reason", "slept_at"}
+	for _, in := range suspendIntents {
+		for _, fail := range []bool{false, true} {
+			if in.soft && fail {
+				continue // the idle auto-suspend stops nothing here
+			}
+			t.Run(fmt.Sprintf("%s/fail=%v", in.name, fail), func(t *testing.T) {
+				store := beads.NewMemStore()
+				b := wakeRow(t, store)
+				if err := store.SetMetadata(b.ID, "last_woke_at", woke); err != nil {
+					t.Fatal(err)
+				}
+				// The managed suspend: the hold is written, the runtime stays up.
+				if _, err := NewStore(beads.SessionStore{Store: store}).OperatorSuspend(b.ID, now.Add(-time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				sp := &stopSeesProvider{Fake: runtime.NewFake(), store: store, id: b.ID, fail: fail}
+				if err := sp.Start(context.Background(), "s-wake", runtime.Config{}); err != nil {
+					t.Fatal(err)
+				}
+				before := mustGet(t, store, b.ID).Metadata
+				m := newTestManager(t, store, sp, WithClock(&clock.Fake{Time: now}))
+				err := m.Suspend(context.Background(), testActor(m, in.kind), b.ID, in.soft)
+				after := mustGet(t, store, b.ID).Metadata
+				if in.soft {
+					if err != nil || sp.seen != nil || !sp.IsRunning("s-wake") || !maps.Equal(after, before) {
+						t.Fatalf("idle Suspend = %v (stopped=%v running=%v), row %v -> %v; want the row and its runtime left to the drain",
+							err, sp.seen != nil, sp.IsRunning("s-wake"), before, after)
+					}
+					return
+				}
+				if sp.seen == nil {
+					t.Fatalf("Suspend = %v and stopped nothing: the live runtime under the suspended row outlives it", err)
+				}
+				if got := sp.seen["last_woke_at"]; got != "" {
+					t.Errorf("the stop found last_woke_at=%q, want it cleared first", got)
+				}
+				if fail {
+					if err == nil || !strings.Contains(err.Error(), "stopping runtime session") {
+						t.Fatalf("Suspend = %v, want the failed stop's error", err)
+					}
+					if !sp.IsRunning("s-wake") {
+						t.Fatal("the failed stop left no runtime (test premise)")
+					}
+					for _, k := range lifecycleKeys {
+						if after[k] != before[k] {
+							t.Errorf("after the failed stop %s=%q, want %q as before", k, after[k], before[k])
+						}
+					}
+					return
+				}
+				if err != nil || sp.IsRunning("s-wake") {
+					t.Fatalf("Suspend = %v (running=%v), want the runtime stopped", err, sp.IsRunning("s-wake"))
+				}
+				want := maps.Clone(before)
+				want["last_woke_at"] = ""
+				if in.kind == ActorOperator {
+					// The hold in force is stamped again (its suspended_at),
+					// its held_until kept.
+					want["suspended_at"] = now.Format(time.RFC3339)
+					if sp.seen["suspended_at"] != want["suspended_at"] {
+						t.Errorf("the stop found suspended_at=%q, want the operator's hold %q stamped first", sp.seen["suspended_at"], want["suspended_at"])
+					}
+				}
+				for _, k := range lifecycleKeys {
+					if after[k] != want[k] {
+						t.Errorf("after the stop %s=%q, want %q", k, after[k], want[k])
+					}
+				}
+				if after["state"] != string(StateSuspended) || after["sleep_intent"] != string(SleepReasonUserHold) {
+					t.Errorf("row state=%q sleep_intent=%q, want suspended under the operator's hold", after["state"], after["sleep_intent"])
+				}
+				if in.kind == ActorSweep && !maps.Equal(after, want) {
+					t.Errorf("sweep wrote %v, want only the wake stamp cleared: %v", after, want)
+				}
+			})
+		}
 	}
 }
 
