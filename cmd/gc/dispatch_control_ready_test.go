@@ -405,35 +405,40 @@ esac
 	}
 }
 
-// TestControlReadyLegReadyLogsWhenResultHitsLimit is ga-bbj6wv Finding 1: a
-// leg that comes back at exactly controlReadyScanLimit is a truncation signal
-// (some candidate/route may have been starved of ready beads that exist but
-// didn't fit) and must be observable, not silent.
-func TestControlReadyLegReadyLogsWhenResultHitsLimit(t *testing.T) {
-	store := beads.NewMemStore()
-	for i := 0; i < controlReadyScanLimit; i++ {
-		if _, err := store.Create(beads.Bead{Title: fmt.Sprintf("ready-%d", i), Type: "task"}); err != nil {
-			t.Fatalf("seed ready bead %d: %v", i, err)
-		}
+// TestNewControlStepBehindALongReadyListIsServed: a store holds many open,
+// ready items that no dispatcher works on, and one new control step behind
+// them. The step is served however long that list is. A shared cap used to
+// keep the first 5,000 and drop the step.
+func TestNewControlStepBehindALongReadyListIsServed(t *testing.T) {
+	query := workflowServeControlReadyQuery(config.Agent{Name: "core.control-dispatcher", Dir: "fixture"}, "gascity--control-dispatcher")
+	parsed, ok := parseControlReadyQuery(query)
+	if !ok {
+		t.Fatalf("parseControlReadyQuery: not recognized: %q", query)
 	}
-
-	var logBuf bytes.Buffer
-	restore := captureLogOutput(&logBuf)
-	defer restore()
-
-	dir := t.TempDir()
-	result, err := controlReadyLegReady(dir, store)
-	if err != nil {
-		t.Fatalf("controlReadyLegReady: %v", err)
-	}
-	if len(result) != controlReadyScanLimit {
-		t.Fatalf("len(result) = %d, want %d", len(result), controlReadyScanLimit)
-	}
-	if !strings.Contains(logBuf.String(), "may be truncated") {
-		t.Fatalf("expected a truncation warning in log output, got: %q", logBuf.String())
-	}
-	if !strings.Contains(logBuf.String(), dir) {
-		t.Fatalf("expected log to name the dir %q, got: %q", dir, logBuf.String())
+	for _, others := range []int{4998, 4999, 5000, 5001, 6000} {
+		t.Run(fmt.Sprintf("%d other ready items", others), func(t *testing.T) {
+			store := beads.NewMemStore()
+			for i := 0; i < others; i++ {
+				if _, err := store.Create(beads.Bead{Title: fmt.Sprintf("note %d", i), Type: "task"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			step, err := store.Create(beads.Bead{Title: "a control step", Type: "task", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: parsed.target}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready, err := controlReadyLegReady(t.TempDir(), store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			served := evaluateControlReady(ready, parsed, nil)
+			if len(ready) != others+1 {
+				t.Errorf("the leg kept %d of %d ready items", len(ready), others+1)
+			}
+			if len(served) != 1 || served[0].ID != step.ID {
+				t.Errorf("the control step is not served")
+			}
+		})
 	}
 }
 
