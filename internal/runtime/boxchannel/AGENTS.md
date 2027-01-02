@@ -58,8 +58,11 @@ Keep these boundaries when implementing the tests:
   `gc.runtime_channel.auth_failures` counter; the hub writes no log line for a
   refusal. No report carries a key, nonce, proof or input.
 - Count every connection against `MaxPreAuth` from accept until it
-  authenticates or closes, and end every phase before authentication within
-  `HandshakeDeadline`. Keep HTTP keep-alives off: an idle connection is a phase.
+  authenticates or closes. One timer, armed at accept, closes the raw socket of
+  a connection still unauthenticated after three `HandshakeDeadline`s, and its
+  slot is free only once that close returns. This lifetime is the bound: phase
+  deadlines, which end a phase in order within `HandshakeDeadline`, do not reach
+  every write. Keep HTTP keep-alives off: an idle connection is a phase.
 - Derive keys per session and launch. Keep the master key on the hub, publish
   identity files atomically with private permissions, and reuse persisted
   identities across restart. Never silently replace malformed identities.

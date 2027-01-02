@@ -17,7 +17,8 @@ import (
 const protocolRequestID = 0
 
 // authenticatedKey carries, in a request's context, a func to call once the
-// peer has authenticated: Hub.Serve frees the connection's accept slot with it.
+// peer has authenticated: Hub.Serve ends the connection's pre-authentication
+// lifetime and frees its accept slot with it.
 type authenticatedKey struct{}
 
 // hub is the websocket endpoint the boxes dial. It authenticates each

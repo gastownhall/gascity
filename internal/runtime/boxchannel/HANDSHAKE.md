@@ -151,8 +151,8 @@ Each edge names the layer that ends it and what an observer sees.
 | TLS 1.2 offered | TLS | The handshake fails; no upgrade. |
 | Plain HTTP request to the hub, or no completed TLS 1.3 handshake | HTTP | 426 before any work. Nothing is read, counted or registered. |
 | Hub not validly configured (no budget, liveness or authentication hook) | HTTP | 503 before the upgrade, after the 426 check. Verifier never called. |
-| Pre-auth slots full (cap + 1 concurrent unauthenticated connections, in any phase) | TCP | `Hub.Serve` closes the connection at accept: no TLS handshake and no HTTP response. A `hub` handler run without `Serve` answers 503 before the upgrade. |
-| Stall before the upgrade (TLS handshake, request headers or body, unread response) | transport | `Hub.Serve` closes the connection. Each phase ends within the handshake deadline. |
+| Pre-auth slots full (cap + 1 concurrent unauthenticated connections, in any phase, each for at most three handshake deadlines) | TCP | `Hub.Serve` closes the connection at accept: no TLS handshake and no HTTP response. A `hub` handler run without `Serve` answers 503 before the upgrade. |
+| Stall before the upgrade (TLS handshake, request headers or body, unread response) | transport | `Hub.Serve` closes the connection. A phase its deadlines reach ends within the handshake deadline. A write they do not reach (a TLS alert or KeyUpdate reply made inside a read, before or after the upgrade, or the 101) ends with the connection's lifetime, three handshake deadlines after accept. |
 | Request that does not upgrade | HTTP | Answered, then closed. Keep-alives are off, so there is no idle phase. |
 | Malformed hello, wrong stage, unknown or binary frame before auth | websocket | Close code 1008 |
 | Non-canonical launch id, stale pod UID, unsynced cache, verifier error | websocket | Close code 1008 |
@@ -161,7 +161,7 @@ Each edge names the layer that ends it and what an observer sees.
 | Whole-handshake deadline (silent after upgrade, or stalled after the hub proof) | websocket | Close code 1008 at the deadline, no data processed. Counted as `handshake_timeout`. |
 | Hello over the cap (cap + 1 bytes) | websocket | Close code **1009**, sent by the websocket library itself when the read limit trips. The hub's own 1008 follows on a connection that already holds a close and is not delivered. A hello of exactly the cap is read. No verifier call. Counted as `hello_too_large`. |
 | Peer vanishes or resets before authentication | transport | No close frame reaches the peer. Counted as `read_failed`. |
-| Slot release | TCP, HTTP and websocket | A connection holds its slot from accept until it authenticates or closes; its websocket handshake also holds one from the upgrade. Both are returned on every exit: success, refusal, deadline, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath` and the `TestHubPreAuthTransport*` tests. |
+| Slot release | TCP, HTTP and websocket | A connection holds its slot from accept until it authenticates or closes, and never stays unauthenticated past three handshake deadlines (30 seconds at the default): `Hub.Serve` then closes the socket, whatever is blocked on it, and frees the slot once that close returns. Its websocket handshake also holds one from the upgrade. Both are returned on every exit: success, refusal, deadline, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath` and the `TestHubPreAuthTransport*` tests. |
 | Bad `proof_h` (box side) | websocket | Box closes with 1008 and sends no proof. |
 
 The generic close code is **1008** (`authCloseCode`). Every websocket-state
@@ -208,7 +208,11 @@ budget (`hub_preauth_integration_test.go`):
 `TestHubPreAuthRefusesOneConnectionAboveTheCapBeforeUpgrade` and
 `TestHubPreAuthSlotIsReleasedOnEveryExitPath`. The phases before the upgrade,
 through `Hub.Serve` (`facade_preauth_transport_integration_test.go`):
-the `TestHubPreAuthTransport*` tests.
+the `TestHubPreAuthTransport*` tests. The connection lifetime
+(`facade_lifetime_test.go` and `facade_lifetime_integration_test.go`): the
+`TestHubLifetime*` tests, over every known stall of an unauthenticated peer.
+Peers that stop reading run over `net.Pipe`, which shows that closing the raw
+socket ends a blocked write and says nothing about TCP buffering.
 
 Related: `TestNonceRandomnessAndEntropyFailure` (fresh nonces; an entropy
 failure fabricates none), the pre-authentication budget tests
@@ -221,11 +225,11 @@ identity persistence tests.
 
 The unauthenticated-connection cap is **global**, not per source address or per
 session: a peer that can open a TCP connection to the listener can hold every
-slot, each for as long as the phase deadlines allow (a small multiple of the
-handshake deadline), then reconnect, and so deny new boxes a connection. This is denial of service, not an
-authentication bypass: no held slot is a registered connection, and an
+slot, each for the connection's lifetime (three times the handshake deadline),
+then reconnect, and so deny new boxes a connection. This is denial of service,
+not an authentication bypass: no held slot is a registered connection, and an
 authenticated connection is not counted against the cap. It is bounded by the
-deadline, and rate limiting by source belongs to the network layer.
+lifetime, and rate limiting by source belongs to the network layer.
 
 DESIGN-1 section 8.6 accepts this: the box agent process can read its own
 derived key `K` from its mounted Secret, so a compromised agent can

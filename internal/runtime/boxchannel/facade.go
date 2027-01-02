@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -54,7 +55,10 @@ type HubConfig struct {
 
 	// HandshakeDeadline bounds the TLS handshake, the HTTP request with its
 	// refusal response, the authentication handshake and each pod lookup.
-	// Hub-only.
+	// Reads before the upgrade stop at nine tenths of it, leaving the rest for
+	// close_notify. A connection that has not authenticated three of these
+	// after accept (30 seconds at the 10-second default) is closed, whatever it
+	// is doing. Hub-only.
 	HandshakeDeadline time.Duration
 	// HelloCap bounds the hello frame in bytes. Hub-only.
 	HelloCap int
@@ -544,6 +548,29 @@ func (h *Hub) BoxSecretData(session, launchID string) (map[string][]byte, error)
 	return data, nil
 }
 
+// lifetimeDeadlines is how long, in handshake deadlines, an accepted
+// connection may stay unauthenticated.
+const lifetimeDeadlines = 3
+
+// preAuthLifetime is lifetimeDeadlines times deadline, saturating rather than
+// wrapping.
+func preAuthLifetime(deadline time.Duration) time.Duration {
+	if deadline > math.MaxInt64/lifetimeDeadlines {
+		return math.MaxInt64
+	}
+	return lifetimeDeadlines * deadline
+}
+
+// connState is where a connection stands with its lifetime. It leaves
+// connPending once, for one of the other two.
+type connState uint8
+
+const (
+	connPending connState = iota
+	connAuthenticated
+	connClosing
+)
+
 // closeNotifyShare is the part of a pre-upgrade phase, one in this many, that
 // its reads leave unused, so that a peer still reading gets close_notify before
 // the phase ends.
@@ -552,6 +579,10 @@ const closeNotifyShare = 10
 // trackedConn is an accepted TCP connection beneath the TLS layer, recorded so
 // Serve can close every one of them: http.Server never touches a hijacked
 // websocket.
+//
+// Until the peer authenticates, one timer bounds the connection's whole life:
+// expiry closes the socket, which ends any read or write blocked on it, whatever
+// deadlines are set then.
 //
 // Until the upgrade it also keeps write deadlines inside the phase they are set
 // in. crypto/tls allows close_notify five seconds of its own before it closes
@@ -565,9 +596,11 @@ type trackedConn struct {
 	slot     uint64        // in hub.peers
 	reserve  time.Duration // what a phase's reads leave for close_notify
 
-	mu       sync.Mutex // guards the fields below
-	upgraded bool       // from then on deadlines pass through
-	phaseEnd time.Time  // no write deadline is later
+	mu           sync.Mutex // guards the fields below; not held while closing
+	upgraded     bool       // from then on deadlines pass through
+	phaseEnd     time.Time  // no write deadline is later
+	state        connState
+	stopLifetime func() // stops the lifetime timer; nil until armed
 }
 
 // SetReadDeadline sets t. Before the upgrade a t that is ahead starts a phase
@@ -609,15 +642,59 @@ func (c *trackedConn) upgrade() {
 // which is TLS over trackedListener.
 func beneathTLS(conn net.Conn) *trackedConn { return conn.(*tls.Conn).NetConn().(*trackedConn) }
 
-// releaseSlot frees the connection's MaxPreAuth slot; repeating it is harmless.
-func (c *trackedConn) releaseSlot() { c.hub.peers.release(c.slot) }
+// startLifetime arms the timer that closes c unless it authenticates first.
+func (c *trackedConn) startLifetime() {
+	arm := c.hub.afterFunc
+	if arm == nil {
+		arm = func(after time.Duration, expire func()) func() {
+			timer := time.AfterFunc(after, expire)
+			return func() { timer.Stop() }
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopLifetime = arm(preAuthLifetime(c.hub.cfg.HandshakeDeadline), c.expire)
+}
+
+// leavePending moves a pending connection to next and stops its lifetime timer.
+// It reports false, changing nothing, once the connection has left connPending.
+func (c *trackedConn) leavePending(next connState) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state != connPending {
+		return false
+	}
+	c.state = next
+	if c.stopLifetime != nil {
+		c.stopLifetime()
+	}
+	return true
+}
+
+// expire ends the lifetime of a connection that is still pending. A timer that
+// fired as the peer authenticated changes nothing.
+func (c *trackedConn) expire() {
+	if c.leavePending(connClosing) {
+		_ = c.Close()
+	}
+}
+
+// releaseSlot records that the peer has authenticated: the lifetime ends and
+// the MaxPreAuth slot is free. A closing connection keeps its slot until Close
+// has closed the socket.
+func (c *trackedConn) releaseSlot() {
+	if c.leavePending(connAuthenticated) {
+		c.hub.peers.release(c.slot)
+	}
+}
 
 // Close closes the socket and then frees its MaxPreAuth slot, which is not free
 // while the socket is open. An overlapping Close waits for the first one.
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
+		c.leavePending(connClosing)
 		c.closeErr = c.Conn.Close()
-		c.releaseSlot()
+		c.hub.peers.release(c.slot) // nothing to free once authenticated
 		c.hub.mu.Lock()
 		delete(c.hub.conns, c)
 		c.hub.mu.Unlock()
@@ -647,7 +724,8 @@ func (l trackedListener) Accept() (net.Conn, error) {
 	}
 }
 
-// track records conn for Serve to close, refusing it once the hub is stopping.
+// track records conn for Serve to close and starts its lifetime, refusing it
+// once the hub is stopping.
 func (l trackedListener) track(conn *trackedConn) (net.Conn, error) {
 	l.hub.mu.Lock()
 	defer l.hub.mu.Unlock()
@@ -656,6 +734,7 @@ func (l trackedListener) track(conn *trackedConn) (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	l.hub.conns[conn] = struct{}{}
+	conn.startLifetime()
 	return conn, nil
 }
 
@@ -717,10 +796,11 @@ func (h *Hub) Serve(ctx context.Context, listener net.Listener) error {
 			defer h.handlers.Done()
 			h.inner.ServeHTTP(w, r)
 		}),
-		// Each phase before the upgrade ends within HandshakeDeadline: the TLS
-		// handshake, and the request with its body and response. The upgrade
-		// clears these, and the authentication handshake sets its own.
-		// trackedConn holds every write, the TLS close included, to its phase.
+		// These bound each phase before the upgrade: the TLS handshake, and the
+		// request with its body and response. The upgrade clears them, and the
+		// authentication handshake sets its own. trackedConn keeps close_notify
+		// inside them. A write crypto/tls makes on its own during a read, or
+		// the 101, is outside them: the connection's lifetime ends those.
 		ReadTimeout:    h.cfg.HandshakeDeadline,
 		WriteTimeout:   h.cfg.HandshakeDeadline,
 		MaxHeaderBytes: hubMaxHeaderBytes,
