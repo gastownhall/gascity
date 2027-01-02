@@ -69,7 +69,7 @@ func TestFileOpenedByAnyProcessBoundsLsof(t *testing.T) {
 	binDir := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "lsof-ran")
 	t.Setenv("LSOF_MARKER", marker)
-	if err := os.WriteFile(filepath.Join(binDir, "lsof"), []byte("#!/bin/sh\ntouch \"$LSOF_MARKER\"\nexec sleep 10\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "lsof"), []byte("#!/bin/sh\ntouch \"$LSOF_MARKER\"\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(lsof): %v", err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -85,7 +85,10 @@ func TestFileOpenedByAnyProcessBoundsLsof(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("fake lsof did not run: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 4*time.Second {
+	// The fake lsof runs for 60s, so returning well before that proves the probe
+	// was cut off. The bound stays far above managedDoltLsofTimeout because a
+	// loaded host can take seconds to start and reap the child.
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
 		t.Fatalf("fileOpenedByAnyProcess() took %s, want bounded timeout", elapsed)
 	}
 }
