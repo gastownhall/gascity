@@ -345,7 +345,7 @@ type templateFailingPoolCreateStore struct {
 
 func (s *templateFailingPoolCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
 	if bead.Type == sessionBeadType && bead.Metadata["template"] == s.template {
-		return beads.Bead{}, errors.New("injected pool create failure")
+		return beads.Bead{}, fmt.Errorf("injected pool create failure: %w", beads.ErrStoreClosed)
 	}
 	return s.MemStore.Create(bead)
 }

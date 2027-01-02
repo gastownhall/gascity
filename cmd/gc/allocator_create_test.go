@@ -452,7 +452,7 @@ func TestCreateEffect_NeverProbesProvider(t *testing.T) {
 	if err := fake.Start(context.Background(), ids.sessionName, runtime.Config{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], plan.Template, plan.QualifiedInstance, plan.Slot, nil); !errors.Is(err, errPoolSessionNameUnavailable) {
+	if _, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], plan.Template, plan.QualifiedInstance, plan.Slot); !errors.Is(err, errPoolSessionNameUnavailable) {
 		t.Fatalf("control: legacy create = %v, want the provider probe to refuse", err)
 	}
 
