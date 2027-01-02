@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/config"
 )
 
@@ -254,6 +255,37 @@ func TestResolveWorkDirPathStrictDoesNotAutoIsolateExplicitPoolAgents(t *testing
 		t.Fatalf("explicit pool agent %q got auto-isolated by ResolveWorkDirPathStrict (base=%q instance=%q); "+
 			"ValidatePoolWorkDirIsolation is responsible for rejecting this misconfiguration, not this fallback",
 			a.QualifiedName(), basePath, instancePath)
+	}
+}
+
+// TestResolveWorkDirPathStrictExplicitZeroMinDirlessAgentIsolatesAltIdentity
+// pins the runtime consequence of treating an explicit min_active_sessions = 0
+// as "no pool signal": a dir-less, work_dir-less agent with only that setting
+// keeps the bare city path for its canonical identity, but an alternate
+// identity takes the isolated-worktree fallback instead of sharing it.
+func TestResolveWorkDirPathStrictExplicitZeroMinDirlessAgentIsolatesAltIdentity(t *testing.T) {
+	cityPath := t.TempDir()
+	a := config.Agent{Name: "idle", MinActiveSessions: intPtr(0)}
+
+	basePath, err := ResolveWorkDirPathStrict(cityPath, "gastown", a.QualifiedName(), a, nil)
+	if err != nil {
+		t.Fatalf("resolving canonical identity path: %v", err)
+	}
+	if want := ResolveDirPath(cityPath, ""); basePath != want {
+		t.Fatalf("canonical identity path = %q, want bare city path %q", basePath, want)
+	}
+
+	altName := a.QualifiedInstanceName("idle-alt")
+	altPath, err := ResolveWorkDirPathStrict(cityPath, "gastown", altName, a, nil)
+	if err != nil {
+		t.Fatalf("resolving alternate identity path: %v", err)
+	}
+	want := filepath.Join(WorktreesRoot(cityPath), agent.SanitizeQualifiedNameForSession(altName))
+	if altPath != want {
+		t.Fatalf("alternate identity %q path = %q, want isolated worktree %q", altName, altPath, want)
+	}
+	if altPath == basePath {
+		t.Fatalf("alternate identity %q shares canonical path %q", altName, basePath)
 	}
 }
 
