@@ -54,7 +54,7 @@ func carriedPoolRoute(b beads.Bead) string {
 		if !workflowRunTargetFallbackEligible(b) {
 			return ""
 		}
-		return route
+		return routeInRootScope(b, route)
 	}
 	// Broaden beyond workflow roots to plain standalone work beads. Any non-empty
 	// gc.kind reaching here is a control-dispatcher or workflow-topology construct
@@ -66,7 +66,27 @@ func carriedPoolRoute(b beads.Bead) string {
 	if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) != "" {
 		return ""
 	}
-	return strings.TrimSpace(b.Metadata[beadmeta.RunTargetMetadataKey])
+	return routeInRootScope(b, b.Metadata[beadmeta.RunTargetMetadataKey])
+}
+
+// routeInRootScope keeps a recovered route inside the workflow's owning rig.
+// City-scoped and older unscoped work retain their conventional local routes.
+func routeInRootScope(b beads.Bead, carried string) string {
+	route := strings.TrimSpace(carried)
+	rig, product := strings.CutPrefix(strings.TrimSpace(b.Metadata[beadmeta.RootStoreRefMetadataKey]), "rig:")
+	if !product {
+		return route
+	}
+	if rig == "" || route == "" {
+		return ""
+	}
+	if !strings.Contains(route, "/") {
+		return rig + "/" + route
+	}
+	if strings.HasPrefix(route, rig+"/") {
+		return route
+	}
+	return ""
 }
 
 // routeRecoveryLaneOf returns this runtime's lane, creating it on first use so a

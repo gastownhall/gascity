@@ -17,8 +17,7 @@ expressed — as beads composed into formulas — was powerful enough to abstrac
 roles into configuration. Gas City extracts that insight into an SDK where Gas
 Town becomes one configuration among many.
 
-This file holds only what applies everywhere. Rules for a specific area live
-next to that code; read the matching file before changing it.
+Read area-specific rules beside the code before changing it.
 
 ## Read first
 
@@ -26,6 +25,7 @@ next to that code; read the matching file before changing it.
 |---|---|
 | Asked to run or try Gas City, not change it | README "Get it running" (no build) |
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
+| `cmd/gc/` route recovery | `cmd/gc/AGENTS.md` |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
 | `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
 | `internal/session/` | `internal/session/AGENTS.md` |
