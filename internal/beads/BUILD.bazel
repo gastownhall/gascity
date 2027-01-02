@@ -354,6 +354,7 @@ go_test(
         "sqlite_store_test.go",
         "sqlite_store_tx_retry_test.go",
         "testenv_import_test.go",
+        "transient_test.go",
         "unread_store_notice_internal_test.go",
         "unread_store_notice_test.go",
         "update_reporting_test.go",

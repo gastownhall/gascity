@@ -1986,30 +1986,64 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 	)
 }
 
+const (
+	// nudgeObserveTransientAttempts/nudgeObserveTransientBackoff mirror
+	// beads.BdStore.runBDTransientRead: the notify observe/read is
+	// idempotent, so a bounded retry on a transient Dolt connection drop
+	// (see beads.IsTransientConnError) is safe and prevents the nudge from
+	// being silently lost to a blip.
+	nudgeObserveTransientAttempts = 3
+	nudgeObserveTransientBackoff  = 50 * time.Millisecond
+)
+
+// workerObserveNudgeTarget observes a nudge target, retrying a bounded
+// number of times on a transient Dolt/bd connection error. On persistent
+// failure the error is returned to the caller rather than swallowed, so it
+// can be logged instead of silently dropping the notice.
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
 	programShadowDecideForTarget(target)
-	if target.sessionName != "" {
-		obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
-		if err != nil {
-			return worker.LiveObservation{}, err
+	return retryTransientNudgeObserve(func() (worker.LiveObservation, error) {
+		if target.sessionName != "" {
+			obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+			if err != nil {
+				return worker.LiveObservation{}, err
+			}
+			matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+			if err != nil {
+				return worker.LiveObservation{}, err
+			}
+			if !matches {
+				obs.Running = false
+				obs.Alive = false
+				obs.Attached = false
+				obs.AttachedErr = nil
+				obs.LastActivity = nil
+			}
+			return obs, nil
 		}
-		matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
-		if err != nil {
-			return worker.LiveObservation{}, err
+		if target.sessionID != "" {
+			return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionID)
 		}
-		if !matches {
-			obs.Running = false
-			obs.Alive = false
-			obs.Attached = false
-			obs.AttachedErr = nil
-			obs.LastActivity = nil
+		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+	})
+}
+
+// retryTransientNudgeObserve runs observe up to nudgeObserveTransientAttempts
+// times, retrying only while it fails with a transient connection error
+// (beads.IsTransientConnError), and returns the last result.
+func retryTransientNudgeObserve(observe func() (worker.LiveObservation, error)) (worker.LiveObservation, error) {
+	var (
+		obs worker.LiveObservation
+		err error
+	)
+	for attempt := 1; attempt <= nudgeObserveTransientAttempts; attempt++ {
+		obs, err = observe()
+		if err == nil || !beads.IsTransientConnError(err) || attempt == nudgeObserveTransientAttempts {
+			return obs, err
 		}
-		return obs, nil
+		time.Sleep(time.Duration(attempt) * nudgeObserveTransientBackoff)
 	}
-	if target.sessionID != "" {
-		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionID)
-	}
-	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+	return obs, err
 }
 
 func nudgeTargetLiveGenerationMatches(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (bool, error) {
