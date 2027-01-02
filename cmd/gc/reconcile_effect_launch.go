@@ -352,6 +352,9 @@ func startLaunch(ctx context.Context, c txCaps, in launchPass) (startOutcome, er
 		if final.Outcome == settledLanded && c.start.rec != nil {
 			c.start.rec.Record(woke)
 		}
+		if final.Outcome == settledFailed && final.Cause != causeStartDeferred && final.Cause != causeAttribution { // the last two are deferrals
+			claimStallGuardFor(in.w.CityPath).observeStart(in.row.Template, in.row.ID, final.Cause == causeCapacity)
+		}
 	})
 	sources := rowOptionSources(c.reads, in.w, in.row)
 	sources.read = func() (workOptions, error) { return in.ticket.work, in.ticket.workErr }
