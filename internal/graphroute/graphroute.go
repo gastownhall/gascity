@@ -755,15 +755,8 @@ func ApplyGraphRouting(recipe *formula.Recipe, a *config.Agent, routedTo string,
 		if deps.Resolver == nil {
 			return nil
 		}
-		// Pass the full qualified routedTo (not a rig-prefix-stripped bare
-		// name) as the resolver's name argument. Stripping the rig prefix
-		// here and relying on the resolver to reconstruct it from rigContext
-		// alone loses information for resolvers that match only on the
-		// qualified identity, causing rig-scoped one-shot targets to fail
-		// resolution and fall through the `!ok` early-return below without
-		// ever stamping gc.routed_to or clearing stale session-affinity
-		// metadata. Passing routedTo preserves existing behavior for bare
-		// (unscoped) names, since routedTo == baseName in that case.
+		// Pass the qualified routedTo so resolvers need not reconstruct the
+		// rig prefix from rigContext.
 		resolved, ok := deps.Resolver.ResolveAgent(cfg, routedTo, rigContext)
 		if !ok {
 			return nil

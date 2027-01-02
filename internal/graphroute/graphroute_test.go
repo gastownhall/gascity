@@ -1757,7 +1757,7 @@ func TestApplyGraphRouting_OrderDispatchNilAgent_RigScopedOneShot_IndependentSte
 
 	t.Run("testAgentResolver (matches bare name too)", func(t *testing.T) {
 		recipe := newRecipe()
-		if err := ApplyGraphRouting(recipe, nil, "rig1/oneshot", nil, "", "", "", "", beads.NewMemStore(), cfg.Workspace.Name, cfg, Deps{Resolver: testAgentResolver{}}); err != nil {
+		if err := ApplyGraphRouting(recipe, nil, "rig1/oneshot", nil, "", "", "", "", beadstest.Sessions(beads.NewMemStore()), cfg.Workspace.Name, cfg, Deps{Resolver: testAgentResolver{}}); err != nil {
 			t.Fatalf("ApplyGraphRouting: %v", err)
 		}
 		assertIndependent(t, recipe)
@@ -1765,7 +1765,7 @@ func TestApplyGraphRouting_OrderDispatchNilAgent_RigScopedOneShot_IndependentSte
 
 	t.Run("qualifiedOnlyAgentResolver (rig-scoped only)", func(t *testing.T) {
 		recipe := newRecipe()
-		if err := ApplyGraphRouting(recipe, nil, "rig1/oneshot", nil, "", "", "", "", beads.NewMemStore(), cfg.Workspace.Name, cfg, Deps{Resolver: qualifiedOnlyAgentResolver{}}); err != nil {
+		if err := ApplyGraphRouting(recipe, nil, "rig1/oneshot", nil, "", "", "", "", beadstest.Sessions(beads.NewMemStore()), cfg.Workspace.Name, cfg, Deps{Resolver: qualifiedOnlyAgentResolver{}}); err != nil {
 			t.Fatalf("ApplyGraphRouting: %v", err)
 		}
 		assertIndependent(t, recipe)
