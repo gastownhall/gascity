@@ -3,10 +3,12 @@ package doltorphan
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -59,6 +61,117 @@ func storeDirFor(dir string, markerDepth int) string {
 }
 
 func noLsofHits(context.Context) ([]byte, error) { return nil, nil }
+
+// TestSweep_DefaultLsofScansWholeHost pins the scan's arguments: no file or
+// directory selection, because each one hides some held files (see lsofArgs).
+func TestSweep_DefaultLsofScansWholeHost(t *testing.T) {
+	root := t.TempDir()
+	old := time.Now().Add(-2 * time.Hour)
+	held := mkStoreDir(t, root, "held1", 1, old)
+	argsFile := filepath.Join(t.TempDir(), "lsof.args")
+	body := `printf '%s\n' "$@" > ` + argsFile + `
+printf '%s\n' 'n` + held + `/.dolt/noms'`
+	command := writeRawLsofStub(t, body)
+
+	result := Sweep(SweepConfig{Root: root, lsofCommand: command})
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", argsFile, err)
+	}
+	wantArgs := "-w\n-n\n-P\n-F\nn\n"
+	if runtime.GOOS == "linux" {
+		wantArgs += "-K\ni\n"
+	}
+	if string(args) != wantArgs {
+		t.Fatalf("lsof args = %q, want %q", args, wantArgs)
+	}
+	requireHeld(t, result, held)
+}
+
+// TestSweep_HeldNameForms covers the forms in which lsof can name an open file
+// of a held store. Each must keep the store, and none may keep its neighbor.
+func TestSweep_HeldNameForms(t *testing.T) {
+	for _, tc := range []struct {
+		name, child, line string
+	}{
+		{"linked file", "held", "n%s/.dolt/noms/LOCK"},
+		{"unlinked file", "held", "n%s/.dolt/noms/LOCK (deleted)"},
+		{"the child itself", "held", "n%s"},
+		{"the child itself with a note", "held", "n%s (stat: Permission denied)"},
+		{"space in the child's name", "held store", "n%s/.dolt/noms/LOCK (deleted)"},
+		{"space in the child's name with a note", "held store", "n%s (deleted)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			old := time.Now().Add(-2 * time.Hour)
+			held := mkStoreDir(t, root, tc.child, 1, old)
+			orphan := mkStoreDir(t, root, "orphan1", 1, old)
+			out := []byte("p1234\nfcwd\nn/\nf7\n" + fmt.Sprintf(tc.line, held) + "\n")
+
+			result := Sweep(SweepConfig{Root: root, RunLsof: func(context.Context) ([]byte, error) { return out, nil }})
+
+			requireHeld(t, result, held)
+			if len(result.Removed) != 1 || result.Removed[0] != orphan {
+				t.Fatalf("Removed = %v, want [%s]", result.Removed, orphan)
+			}
+		})
+	}
+}
+
+// TestSweep_KeepsChildLsofCannotNameVerbatim: lsof escapes these names, so
+// the scan cannot show that nothing holds them.
+func TestSweep_KeepsChildLsofCannotNameVerbatim(t *testing.T) {
+	// The subtest name goes into t.TempDir's path, so it must stay plain.
+	for desc, name := range map[string]string{
+		"non-ASCII": "caf\u00e9",
+		"tab":       "tab\there",
+		"backslash": `back\slash`,
+		"newline":   "line\nbreak",
+	} {
+		t.Run(desc, func(t *testing.T) {
+			root := t.TempDir()
+			dir := mkStoreDir(t, root, name, 1, time.Now().Add(-2*time.Hour))
+
+			result := Sweep(SweepConfig{Root: root, RunLsof: noLsofHits})
+
+			requireHeld(t, result, dir)
+		})
+	}
+}
+
+// TestSweep_RootSpellingKeepsHeldStore: lsof reports absolute, resolved paths,
+// so a root given as a symlink or relative path must be matched in that form.
+func TestSweep_RootSpellingKeepsHeldStore(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	held := mkStoreDir(t, filepath.Join(base, "real"), "held1", 1, time.Now().Add(-2*time.Hour))
+	if err := os.Symlink("real", filepath.Join(base, "link")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	t.Chdir(base)
+	out := []byte("n" + held + "/.dolt/noms/LOCK\n")
+
+	for name, root := range map[string]string{"symlink": filepath.Join(base, "link"), "relative": "real"} {
+		t.Run(name, func(t *testing.T) {
+			result := Sweep(SweepConfig{Root: root, RunLsof: func(context.Context) ([]byte, error) { return out, nil }})
+
+			requireHeld(t, result, held)
+		})
+	}
+}
+
+func requireHeld(t *testing.T, result SweepResult, dir string) {
+	t.Helper()
+	if len(result.Errors) != 0 {
+		t.Fatalf("Errors = %v, want none", result.Errors)
+	}
+	if result.Skipped != 1 {
+		t.Fatalf("Skipped = %d, want 1 (Removed = %v)", result.Skipped, result.Removed)
+	}
+	requireExist(t, dir)
+}
 
 func TestSweep_RemovesOldMarkedUnheldDir(t *testing.T) {
 	root := t.TempDir()
@@ -269,6 +382,8 @@ func TestSweep_LsofUnexpectedExitStatusFailsClosed(t *testing.T) {
 	}
 }
 
+// TestSweep_LsofEmptyOutputFailsClosed: a whole-host scan always lists at
+// least lsof's own open files, so empty output means the scan did not work.
 func TestSweep_LsofEmptyOutputFailsClosed(t *testing.T) {
 	for _, status := range []string{"0", "1"} {
 		t.Run("exit "+status, func(t *testing.T) {
