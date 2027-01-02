@@ -50,7 +50,7 @@ var sweepDetachedHandoffOrphansPhase = tickPhase{name: "sweep_detached_handoff_o
 
 var nudgeDispatchTickPhase = tickPhase{name: "nudge_dispatch_tick", run: func(cr *CityRuntime, p *tickPass) bool {
 	if cr.cityBeadStore() != nil {
-		cr.runNudgeDispatchTick(p.ctx, p.recordPhase)
+		cr.runNudgeDispatchTick(p.ctx, p.recordPhase, p.sessionBeads)
 	}
 	return false
 }}

@@ -267,7 +267,7 @@ cmd/gc/census_residency.go	sessionCensusStoreCandidates	raw-param	2
 cmd/gc/chat_autosuspend.go	autoSuspendChatSessions	raw-param	1
 cmd/gc/city_runtime.go	CityRuntime	raw-field	4
 cmd/gc/city_runtime.go	CityRuntime.applySoftReloadAcceptance	unwrap	1
-cmd/gc/city_runtime.go	CityRuntime.beadReconcileTick	unwrap	3
+cmd/gc/city_runtime.go	CityRuntime.beadReconcileTick	unwrap	2
 cmd/gc/city_runtime.go	CityRuntime.buildDesiredState	unwrap	2
 cmd/gc/city_runtime.go	CityRuntime.cityBeadStore	raw-result	1
 cmd/gc/city_runtime.go	CityRuntime.controlDispatcherTick	unwrap	3
