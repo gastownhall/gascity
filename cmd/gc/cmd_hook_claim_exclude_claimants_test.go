@@ -381,3 +381,46 @@ func TestHookDrainAckFenceHoldsAnExcludedStartedClaim(t *testing.T) {
 		t.Fatalf("result %+v, acked %v, stderr %q; want started_claim_held for p-1 and no ack", got, l.acked, stderr)
 	}
 }
+
+// A do-work step does not carry gc.exclude_claimants. Pool routing stamps that
+// list on the input work bead. The excluded seat must not claim the step; a
+// seat that is not listed still does.
+func TestHookClaimStepHonorsInputWorkBeadExclusion(t *testing.T) {
+	step := `{"id":"step-1","status":"open","issue_type":"task","assignee":"","metadata":{"gc.routed_to":"` + excludeTestPool + `","` + beadmeta.RootBeadIDMetadataKey + `":"wf-1"}}`
+	output := `[` + step + `]`
+	work := beads.Bead{ID: "work-1", Metadata: map[string]string{
+		beadmeta.ExcludeClaimantsMetadataKey: excludeTestReviewer,
+	}}
+	lookup := func(context.Context, string, []string, beads.Bead) ([]beads.Bead, error) {
+		return []beads.Bead{work}, nil
+	}
+
+	excluded := &excludeTestRecorder{}
+	ops := excluded.ops(t, output)
+	ops.InputWorkBeads = lookup
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), ops, &stdout, &stderr)
+	if len(excluded.claims) != 0 {
+		t.Fatalf("excluded reviewer claimed %v; the input work bead excludes them", excluded.claims)
+	}
+	if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "drain" || got.Reason != hookClaimReasonNoWork {
+		t.Fatalf("excluded reviewer got action=%q reason=%q, want drain/%s (stderr %q)", got.Action, got.Reason, hookClaimReasonNoWork, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "work-1") {
+		t.Fatalf("stderr %q, want the input work bead id", stderr.String())
+	}
+
+	eligible := &excludeTestRecorder{}
+	ops = eligible.ops(t, output)
+	ops.InputWorkBeads = lookup
+	stdout.Reset()
+	stderr.Reset()
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestOther), ops, &stdout, &stderr)
+	got := decodeExcludeTestResult(t, stdout.String())
+	if got.Action != "work" || got.BeadID != "step-1" || got.Assignee != excludeTestOther {
+		t.Fatalf("eligible reviewer got action=%q bead=%q assignee=%q, want work step-1 (stderr %q)", got.Action, got.BeadID, got.Assignee, stderr.String())
+	}
+	if len(eligible.claims) != 1 || eligible.claims[0] != "step-1" {
+		t.Fatalf("eligible claims = %v, want step-1", eligible.claims)
+	}
+}
