@@ -76,7 +76,7 @@ func assertCompactCommandWiring(t *testing.T, fn *ast.FuncDecl, deadlineBound bo
 	var contextCall, commandCall, waitDelay, outputCall token.Pos
 	contextCount, commandCount, waitDelayCount := 0, 0, 0
 	ast.Inspect(fn.Body, func(node ast.Node) bool {
-		if call, ok := node.(*ast.CallExpr); ok && compactSelector(call.Fun, "cmd", "CombinedOutput") {
+		if call, ok := node.(*ast.CallExpr); ok && compactCollectsOutput(call) {
 			outputCall = call.Pos()
 		}
 		assignment, ok := node.(*ast.AssignStmt)
@@ -115,6 +115,14 @@ func assertCompactCommandWiring(t *testing.T, fn *ast.FuncDecl, deadlineBound bo
 		t.Fatalf("%s must pass its %s context to one command and set doltCallWaitDelay before collecting output (ctx=%d cmd=%d delay=%d)",
 			fn.Name.Name, compactContextKind(deadlineBound), contextCount, commandCount, waitDelayCount)
 	}
+}
+
+// compactCollectsOutput reports whether call runs cmd and collects its output:
+// cmd.CombinedOutput(), or doltStdout(cmd), which keeps stderr apart from the
+// stdout the helpers parse.
+func compactCollectsOutput(call *ast.CallExpr) bool {
+	return compactSelector(call.Fun, "cmd", "CombinedOutput") ||
+		(compactIdent(call.Fun, "doltStdout") && len(call.Args) == 1 && compactIdent(call.Args[0], "cmd"))
 }
 
 func compactContextKind(deadlineBound bool) string {
