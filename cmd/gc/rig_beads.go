@@ -46,8 +46,14 @@ func generateRoutesFor(from rigRoute, all []rigRoute) ([]routeEntry, error) {
 // gets a routes.jsonl in its .beads/ directory mapping all known prefixes
 // to relative paths.
 func writeAllRoutes(rigs []rigRoute) error {
-	for _, rig := range rigs {
-		routes, err := generateRoutesFor(rig, rigs)
+	return writeRoutesInto(rigs, rigs)
+}
+
+// writeRoutesInto writes routes.jsonl into each of targets' .beads/
+// directory, every one mapping all of all's prefixes to relative paths.
+func writeRoutesInto(targets, all []rigRoute) error {
+	for _, rig := range targets {
+		routes, err := generateRoutesFor(rig, all)
 		if err != nil {
 			return fmt.Errorf("generating routes for %q: %w", rig.Prefix, err)
 		}

@@ -237,6 +237,90 @@ func TestDoRigAdd_WarnsWhenControllerReloadIncomplete(t *testing.T) {
 	}
 }
 
+// TestDoRigAdd_ReportsARigTheControllerLeftUnserved pins that when the
+// controller applies the add but its bead lifecycle leaves the new rig
+// unserved, gc rig add still succeeds and says so: the provider's reason and
+// the remedy reach stderr instead of a silent success.
+func TestDoRigAdd_ReportsARigTheControllerLeftUnserved(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "my-frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv("GC_BEADS", "bd")
+
+	const reason = "exec beads init: managed Dolt server unreachable while inspecting existing store 'mf'; refusing to force-reinitialize (data-safety)"
+	oldSend := sendReloadControlRequestHook
+	t.Cleanup(func() { sendReloadControlRequestHook = oldSend })
+	sendReloadControlRequestHook = func(string, reloadControlRequest) (reloadControlReply, error) {
+		return reloadControlReply{
+			Outcome:      reloadOutcomeApplied,
+			Warnings:     []string{"config reload: " + unservedRigReport("my-frontend", reason)},
+			UnservedRigs: []unservedRigReply{{Name: "my-frontend", Reason: reason}},
+		}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("doRigAdd returned %d, stderr: %s", code, stderr.String())
+	}
+	for _, want := range []string{`init rig "my-frontend" beads: ` + reason + "; leaving the rig unserved", "run gc reload"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestReloadControllerAfterRigAdd_DoesNotWaitForARigLeftUnserved pins that a
+// deferred rig the controller left unserved is reported at once instead of
+// waited on: nothing initializes it before the next reload, so the wait could
+// only time out into a "controller init still pending" warning. Another
+// unserved rig is not the added rig's business.
+func TestReloadControllerAfterRigAdd_DoesNotWaitForARigLeftUnserved(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		unserved []unservedRigReply
+		wantWait bool
+	}{
+		{name: "the added rig is unserved", unserved: []unservedRigReply{{Name: "other", Reason: "exec beads init: down"}, {Name: "my-frontend", Reason: "exec beads init: unreachable"}}},
+		{name: "only another rig is unserved", unserved: []unservedRigReply{{Name: "other", Reason: "exec beads init: down"}}, wantWait: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			t.Setenv("GC_BEADS", "bd")
+			if !cityUsesBdStoreContract(cityPath) {
+				t.Fatal("precondition: the city does not use the bd store contract, so no wait would run")
+			}
+			oldReload, oldWait := rigReloadControllerConfig, rigWaitForStoreAccessible
+			t.Cleanup(func() { rigReloadControllerConfig, rigWaitForStoreAccessible = oldReload, oldWait })
+			rigReloadControllerConfig = func(string) (reloadControlReply, error) {
+				return reloadControlReply{Outcome: reloadOutcomeApplied, UnservedRigs: tc.unserved}, nil
+			}
+			waited := false
+			rigWaitForStoreAccessible = func(string, string, time.Duration) error {
+				waited = true
+				return nil
+			}
+
+			var stderr bytes.Buffer
+			reloadControllerAfterRigAdd(cityPath, filepath.Join(cityPath, "my-frontend"), "my-frontend", true, &stderr)
+
+			if waited != tc.wantWait {
+				t.Fatalf("waited for the rig's store = %v, want %v; stderr:\n%s", waited, tc.wantWait, stderr.String())
+			}
+			if strings.Contains(stderr.String(), `"other"`) {
+				t.Fatalf("stderr reports a rig other than the added one:\n%s", stderr.String())
+			}
+			reported := strings.Contains(stderr.String(), `init rig "my-frontend" beads: exec beads init: unreachable; leaving the rig unserved`)
+			if reported == tc.wantWait {
+				t.Fatalf("added rig reported unserved = %v, want %v; stderr:\n%s", reported, !tc.wantWait, stderr.String())
+			}
+		})
+	}
+}
+
 // TestDoRigAdd_WarnsWhenControllerExchangeFails pins that a running
 // controller whose reload exchange fails (unparsable reply, unresponsive)
 // still leaves the rig added, but tells the user to run `gc reload` instead
