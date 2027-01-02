@@ -36,6 +36,13 @@ type (
 
 var statusStoreReadTimeout = time.Second
 
+// statusMailCountTimeout bounds the mail count. Counting messages scans the
+// beads store for every open message, which costs more than the single-row
+// reads statusStoreReadTimeout covers, so it gets its own budget: sharing the
+// one-second budget made a slow mail count mark the whole city partial
+// ("mail: count timed out after 1s") while every other section was complete.
+var statusMailCountTimeout = 5 * time.Second
+
 // statusResponseTTLFloor lets non-blocking status requests reuse a recently
 // built body after the time-bucket entry has rolled over. The shared
 // time-bucket cache (responseCacheTimeBucket / timeBucketResponseCacheTTL in
@@ -1299,8 +1306,8 @@ func statusMailCountWithTimeout(mp interface {
 	select {
 	case result := <-done:
 		return result.total, result.unread, result.err
-	case <-time.After(statusStoreReadTimeout):
-		return 0, 0, fmt.Errorf("count timed out after %s", statusStoreReadTimeout)
+	case <-time.After(statusMailCountTimeout):
+		return 0, 0, fmt.Errorf("count timed out after %s", statusMailCountTimeout)
 	}
 }
 
