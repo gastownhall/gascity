@@ -147,7 +147,7 @@ func TestTestGoPkgsBoundsGoTestByGoTestBudget(t *testing.T) {
 		vars []string
 		want string
 	}{
-		{name: "default", want: "-timeout 15m ./x"},
+		{name: "default", want: "-timeout 20m ./x"},
 		{name: "override", vars: []string{"GO_TEST_BUDGET=3m"}, want: "-timeout 3m ./x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
