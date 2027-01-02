@@ -2089,7 +2089,12 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 	// failure is the exec run's failure text ("" on success); the deferred close
 	// stamps it into the tracking bead's close_reason.
 	var failure string
+	// finished is set once the outcome write has closed the tracking bead too.
+	finished := false
 	defer func() {
+		if finished {
+			return
+		}
 		// The tracking bead was born in the orders store, so its close has to
 		// address that store: closing through the target scope on a split city
 		// finds nothing, and the marker that suppresses re-dispatch stays open
@@ -2138,10 +2143,22 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 		if execOverlay == nil {
 			execOverlay = vars
 		}
-		failure = m.dispatchExec(childCtx, front, target, a, cityPath, trackingID, execOverlay)
+		failure, finished = m.dispatchExec(childCtx, front, target, a, cityPath, trackingID, execOverlay)
 	} else {
-		m.dispatchWisp(childCtx, store, target, a, cityPath, trackingID, vars)
+		finished = m.dispatchWisp(childCtx, store, target, a, cityPath, trackingID, vars)
 	}
+}
+
+// finishTrackingRun records a run's outcome and closes its tracking bead in one
+// write. If that write fails it stamps the outcome alone and reports the run as
+// not closed, which leaves the close to dispatchOne's verified, retrying one.
+func (m *memoryOrderDispatcher) finishTrackingRun(front *orders.Store, scoped, trackingID string, outcome orders.RunOutcome, failure string) (closed bool, err error) {
+	finishErr := front.FinishRun(trackingID, outcome, orderTrackingCloseReason(failure))
+	if finishErr == nil {
+		return true, nil
+	}
+	logDispatchError(m.stderr, "gc: order %s: %v; recording the outcome and the close apart", scoped, finishErr)
+	return false, front.SetOutcome(trackingID, outcome)
 }
 
 func closeOrderTrackingBead(ctx context.Context, store beads.Store, trackingID, reason string) error {
@@ -2270,8 +2287,9 @@ func openOrderTrackingIDs(store beads.Store, ids []string) ([]string, error) {
 }
 
 // dispatchExec runs an exec order's shell command. It returns the failure text
-// when the command did not run or did not succeed, and "" otherwise.
-func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars map[string]string) string {
+// when the command did not run or did not succeed, and "" otherwise, and whether
+// it closed the tracking bead along with recording the outcome.
+func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars map[string]string) (failure string, closed bool) {
 	scoped := a.ScopedName()
 	outcome := orders.RunOutcomeExec
 	var headSeq uint64
@@ -2292,7 +2310,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				Subject: scoped,
 				Message: errMsg,
 			})
-			return errMsg
+			return errMsg, false
 		}
 		hasEventCursor = true
 		// Event-triggered exec orders persist the cursor before the command
@@ -2309,7 +2327,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				Subject: scoped,
 				Message: fmt.Sprintf("exec tracking bead %s event cursor label failed for seq=%d: %v", trackingID, headSeq, err),
 			})
-			return fmt.Sprintf("event cursor label failed for seq=%d: %v", headSeq, err)
+			return fmt.Sprintf("event cursor label failed for seq=%d: %v", headSeq, err), false
 		}
 	}
 
@@ -2357,9 +2375,14 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 		}
 	}
 
+	if execErrMsg != "" && hasEventCursor {
+		execErrMsg = fmt.Sprintf("seq=%d: %s", headSeq, execErrMsg)
+	}
+
 	// Label tracking bead with outcome via store (not CLI). For event execs,
 	// cursor labels were already persisted before the command ran.
-	if err := front.SetOutcome(trackingID, outcome); err != nil {
+	closed, err = m.finishTrackingRun(front, scoped, trackingID, outcome, execErrMsg)
+	if err != nil {
 		logDispatchError(m.stderr, "gc: order %s: failed to label exec tracking bead %s: %v", scoped, trackingID, err)
 		msg := fmt.Sprintf("exec tracking bead %s label failed: %v", trackingID, err)
 		if hasEventCursor {
@@ -2373,19 +2396,16 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 		})
 		// The run's own outcome stands: a command that exited 0 is not failed
 		// by a bookkeeping label that did not stick.
-		return execErrMsg
+		return execErrMsg, closed
 	}
 	if execErrMsg != "" {
-		if hasEventCursor {
-			execErrMsg = fmt.Sprintf("seq=%d: %s", headSeq, execErrMsg)
-		}
 		m.rec.Record(events.Event{
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
 			Message: execErrMsg,
 		})
-		return execErrMsg
+		return execErrMsg, closed
 	}
 	m.rec.Record(events.Event{
 		Type:    events.OrderCompleted,
@@ -2395,7 +2415,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 	if declared != nil {
 		recordOrderOutcome(m.rec, m.stderr, scoped, declared)
 	}
-	return ""
+	return "", closed
 }
 
 // orderFormulaVars returns the vars an order's formula is invoked with. It
@@ -2858,8 +2878,9 @@ func sweepStoreListContains(stores []beads.Store, want beads.Store) bool {
 	return false
 }
 
-// dispatchWisp instantiates a wisp from the order's formula.
-func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars map[string]string) {
+// dispatchWisp instantiates a wisp from the order's formula. It reports whether
+// it closed the tracking bead along with recording the outcome.
+func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.Store, target execStoreTarget, a orders.Order, cityPath, trackingID string, vars map[string]string) bool {
 	scoped := a.ScopedName()
 
 	if err := ctx.Err(); err != nil {
@@ -2870,7 +2891,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Message: orderRunErrorText(ctx, err),
 		})
 		m.orderFrontDoorFor(store).SetOutcome(trackingID, orders.RunOutcomeWispCanceled) //nolint:errcheck // best-effort
-		return
+		return false
 	}
 
 	// Capture event head before wisp creation for event triggers. Event runs
@@ -2889,7 +2910,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 				Message: errMsg,
 			})
 			m.markTrackingFailure(store, trackingID, scoped, a, 0)
-			return
+			return false
 		}
 	}
 
@@ -2904,7 +2925,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Message: orderRunErrorText(ctx, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
-		return
+		return false
 	}
 	// Same fix as `gc order run` (cmd_order.go): validate against the resolved
 	// invocation vars (declared defaults applied), not the caller's raw --var
@@ -2920,7 +2941,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Message: err.Error(),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
-		return
+		return false
 	}
 	if warning := poolOrderRouteVisibilityWarning(a, recipe); warning != "" {
 		if poolOrderRouteVisibilityFailFast(a, recipe, m.cfg) {
@@ -2949,7 +2970,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 				Message: err.Error(),
 			})
 			m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
-			return
+			return false
 		}
 	}
 
@@ -2976,7 +2997,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Message: err.Error(),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
-		return
+		return false
 	}
 
 	// Same fix as `gc order run` (cmd_order.go): thread the resolved
@@ -2997,7 +3018,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Message: orderRunErrorText(ctx, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
-		return
+		return false
 	}
 	rootID := cookResult.RootID
 	if cookResult.GraphWorkflow {
@@ -3037,7 +3058,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Message: fmt.Sprintf("wisp %s created but label failed: %v", rootID, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
-		return
+		return false
 	}
 
 	m.rec.Record(events.Event{
@@ -3046,8 +3067,9 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 		Subject: scoped,
 	})
 
-	// Label tracking bead with outcome.
-	m.orderFrontDoorFor(store).SetOutcome(trackingID, orders.RunOutcomeWisp) //nolint:errcheck // best-effort
+	// Label tracking bead with outcome, and close it.
+	closed, _ := m.finishTrackingRun(m.orderFrontDoorFor(store), scoped, trackingID, orders.RunOutcomeWisp, "") //nolint:errcheck // best-effort
+	return closed
 }
 
 // orderRigSuspended reports whether the order targets a suspended rig.
