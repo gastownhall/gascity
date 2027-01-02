@@ -1,0 +1,12 @@
+› Summarize the log
+
+• The command is still running.
+
+• Working (4s • esc to interrupt) · 1 background terminal running
+  └ Tip: Start a message with / to autocomplete slash commands.
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  gpt-6.1-sol low · ~/work
+  ← for agents · ? for shortcuts
