@@ -459,12 +459,12 @@ func TestFindCodexSessionFilesByIDSharesCandidateInspectionAcrossDuplicateSessio
 		[]string{root},
 		targets,
 		readDir,
-		func(path string) string {
+		func(path string) (CodexSessionCandidate, bool) {
 			cwdReads++
 			if path != want {
 				t.Fatalf("readSessionCWD path = %q, want %q", path, want)
 			}
-			return workDir
+			return CodexSessionCandidate{WorkDir: workDir}, true
 		},
 		func(name string, targetsBySessionID map[string][]int) (string, bool) {
 			entryLookups++
@@ -893,3 +893,58 @@ func (e codexBatchFakeDirEntry) Name() string               { return e.name }
 func (e codexBatchFakeDirEntry) IsDir() bool                { return e.mode.IsDir() }
 func (e codexBatchFakeDirEntry) Type() os.FileMode          { return e.mode.Type() }
 func (e codexBatchFakeDirEntry) Info() (os.FileInfo, error) { return nil, os.ErrInvalid }
+
+func TestCodexBatchPhysicalWorkDir(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(tmp, "state")
+	newDir := filepath.Join(tmp, "other")
+	for _, p := range []string{realDir, newDir} {
+		if err := os.MkdirAll(filepath.Join(p, "work"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(tmp, "release")
+	if err := os.Symlink(realDir, alias); err != nil {
+		t.Skip(err)
+	}
+	dir := filepath.Join(alias, "work")
+	cwd := filepath.Join(realDir, "work")
+	root := t.TempDir()
+	now := time.Date(2026, 6, 10, 14, 30, 0, 0, time.Local)
+	const id = "019e9966-aaaa-7000-8000-26a2dd7e1502"
+	want := writeBatchCodexRolloutAt(t, root, now.Add(-time.Hour), id, cwd)
+	check := func(name, wd, expected string, roots ...string) {
+		t.Helper()
+		target := CodexSessionTarget{Key: "one", SessionID: id, WorkDir: wd, NotBefore: now.Add(-time.Hour * 2), NotAfter: now, AllowPhysicalTelemetryDir: true}
+		got := FindCodexSessionFilesByID(roots, []CodexSessionTarget{target})["one"]
+		if got != expected {
+			t.Errorf("%s: got %q want %q", name, got, expected)
+		}
+	}
+	if got := FindCodexSessionFileByID([]string{root}, dir, id, now.Add(-time.Hour*2), now); got != "" {
+		t.Fatal("ordinary exact lookup widened")
+	}
+	bad := t.TempDir()
+	wrong := writeBatchCodexRolloutAt(t, bad, now.Add(-time.Hour), "other", cwd)
+	if err := os.Rename(wrong, strings.Replace(wrong, "-other.jsonl", "-"+id+".jsonl", 1)); err != nil {
+		t.Fatal(err)
+	}
+	check("foreign header", dir, "", bad)
+	check("physical", cwd, want, root)
+	check("release points to recorded directory", dir, want, root)
+	check("different directory", filepath.Join(newDir, "work"), "", root)
+	second := t.TempDir()
+	writeBatchCodexRolloutAt(t, second, now.Add(-time.Hour), id, cwd)
+	check("duplicate", dir, "", root, second)
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	check("missing", dir, "", root)
+	if err := os.Symlink(newDir, alias); err != nil {
+		t.Fatal(err)
+	}
+	check("redirected", dir, "", root)
+}

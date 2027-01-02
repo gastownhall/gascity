@@ -339,7 +339,7 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	for i, row := range pageIdx {
 		pageSessions[i] = sessions[row]
 	}
-	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
+	keyedTranscriptPaths := session.ResolveListTelemetryPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
 	items := make([]sessionResponse, len(pageSessions))
 	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
 	activeWork := s.newActiveWorkLookup(r.Context())

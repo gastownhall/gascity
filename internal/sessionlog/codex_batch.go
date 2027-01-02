@@ -19,6 +19,8 @@ type CodexSessionTarget struct {
 	SessionID string
 	NotBefore time.Time
 	NotAfter  time.Time
+	// Only list telemetry may match a physical cwd through a launch alias.
+	AllowPhysicalTelemetryDir bool
 }
 
 // FindCodexSessionFilesByID resolves exact Codex rollout paths for a batch of
@@ -55,13 +57,14 @@ const (
 )
 
 type codexBatchTarget struct {
-	key       string
-	workDir   string
-	sessionID string
-	firstDay  time.Time
-	lastDay   time.Time
-	seen      map[string]bool
-	matches   []string
+	key                       string
+	workDir                   string
+	allowPhysicalTelemetryDir bool
+	sessionID                 string
+	firstDay                  time.Time
+	lastDay                   time.Time
+	seen                      map[string]bool
+	matches                   []string
 }
 
 type codexBatchDay struct {
@@ -86,17 +89,17 @@ func findCodexSessionFilesByIDWithReadDir(
 	targets []CodexSessionTarget,
 	readDir func(string) ([]os.DirEntry, error),
 ) map[string]string {
-	return findCodexSessionFilesByIDWithReaders(searchPaths, targets, readDir, codexSessionCWD, lookupCodexBatchEntrySessionID)
+	return findCodexSessionFilesByIDWithReaders(searchPaths, targets, readDir, codexSessionCandidate, lookupCodexBatchEntrySessionID)
 }
 
 func findCodexSessionFilesByIDWithReaders(
 	searchPaths []string,
 	targets []CodexSessionTarget,
 	readDir func(string) ([]os.DirEntry, error),
-	readSessionCWD func(string) string,
+	readCandidate func(string) (CodexSessionCandidate, bool),
 	lookupEntry codexBatchEntryLookup,
 ) map[string]string {
-	if len(targets) == 0 || readDir == nil || readSessionCWD == nil || lookupEntry == nil {
+	if len(targets) == 0 || readDir == nil || readCandidate == nil || lookupEntry == nil {
 		return make(map[string]string)
 	}
 	states := buildCodexBatchTargets(targets)
@@ -117,7 +120,7 @@ func findCodexSessionFilesByIDWithReaders(
 		return make(map[string]string)
 	}
 	collectCodexBatchMatches(states, days)
-	return resolveCodexBatchResults(states, readSessionCWD)
+	return resolveCodexBatchResults(states, readCandidate)
 }
 
 // buildCodexBatchTargets validates and normalizes batch targets into per-target
@@ -146,12 +149,13 @@ func buildCodexBatchTargets(targets []CodexSessionTarget) []codexBatchTarget {
 			continue
 		}
 		states = append(states, codexBatchTarget{
-			key:       target.Key,
-			workDir:   workDir,
-			sessionID: sessionID,
-			firstDay:  firstDay,
-			lastDay:   lastDay,
-			seen:      make(map[string]bool),
+			key:                       target.Key,
+			workDir:                   workDir,
+			allowPhysicalTelemetryDir: target.AllowPhysicalTelemetryDir,
+			sessionID:                 sessionID,
+			firstDay:                  firstDay,
+			lastDay:                   lastDay,
+			seen:                      make(map[string]bool),
 		})
 	}
 	return states
@@ -396,25 +400,42 @@ func addCodexBatchTargetMatches(state *codexBatchTarget, paths []string) {
 // resolveCodexBatchResults returns the found path for every target with exactly
 // one match whose rollout session_meta cwd equals the requested workdir. Each
 // distinct path's cwd is read at most once.
-func resolveCodexBatchResults(states []codexBatchTarget, readSessionCWD func(string) string) map[string]string {
+func resolveCodexBatchResults(states []codexBatchTarget, readCandidate func(string) (CodexSessionCandidate, bool)) map[string]string {
 	found := make(map[string]string)
-	cwdByPath := make(map[string]string)
+	byPath := make(map[string]CodexSessionCandidate)
 	for i := range states {
 		state := &states[i]
 		if len(state.matches) != 1 {
 			continue
 		}
 		path := state.matches[0]
-		cwd, ok := cwdByPath[path]
+		candidate, ok := byPath[path]
 		if !ok {
-			cwd = readSessionCWD(path)
-			cwdByPath[path] = cwd
+			if item, valid := readCandidate(path); valid {
+				candidate = item
+			}
+			byPath[path] = candidate
 		}
-		if cwd == state.workDir {
+		if candidate.WorkDir == state.workDir || state.matchesPhysicalTelemetryDir(candidate) {
 			found[state.key] = state.matches[0]
 		}
 	}
 	return found
+}
+
+// Only resolve the caller's existing launch directory. Never follow a
+// path supplied by a rollout, or reconstruct a missing directory from a parent.
+// Keep the stricter literal rule for history, turn handling and worker custody.
+func (s *codexBatchTarget) matchesPhysicalTelemetryDir(c CodexSessionCandidate) bool {
+	if !s.allowPhysicalTelemetryDir || c.sessionID != s.sessionID || !filepath.IsAbs(s.workDir) || !filepath.IsAbs(c.WorkDir) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(s.workDir)
+	if err != nil || resolved != c.WorkDir {
+		return false
+	}
+	info, err := os.Stat(resolved)
+	return err == nil && info.IsDir()
 }
 
 func lookupCodexBatchEntrySessionID(name string, targetsBySessionID map[string][]int) (string, bool) {

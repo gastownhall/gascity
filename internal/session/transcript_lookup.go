@@ -42,6 +42,16 @@ func HasKeyedTranscriptLookup(info Info, fallbackProvider string) bool {
 // consulted only when an Info row has no persisted provider identity, which
 // preserves workspace-default behavior for legacy session rows.
 func ResolveKeyedTranscriptPaths(infos []Info, searchPaths []string, fallbackProvider string) map[string]string {
+	return resolveKeyedPaths(infos, searchPaths, fallbackProvider, false)
+}
+
+// ResolveListTelemetryPaths accepts an exact Codex session through a live
+// launch alias only for model, context and activity metadata on a list page.
+func ResolveListTelemetryPaths(infos []Info, searchPaths []string, fallbackProvider string) map[string]string {
+	return resolveKeyedPaths(infos, searchPaths, fallbackProvider, true)
+}
+
+func resolveKeyedPaths(infos []Info, searchPaths []string, fallbackProvider string, telemetry bool) map[string]string {
 	paths := make(map[string]string)
 	if len(searchPaths) == 0 {
 		searchPaths = sessionlog.DefaultSearchPaths()
@@ -67,11 +77,12 @@ func ResolveKeyedTranscriptPaths(infos []Info, searchPaths []string, fallbackPro
 			}
 			key := strconv.Itoa(i)
 			codexTargets = append(codexTargets, sessionlog.CodexSessionTarget{
-				Key:       key,
-				WorkDir:   workDir,
-				SessionID: sessionKey,
-				NotBefore: info.CreatedAt,
-				NotAfter:  anchor,
+				Key:                       key,
+				WorkDir:                   workDir,
+				SessionID:                 sessionKey,
+				NotBefore:                 info.CreatedAt,
+				NotAfter:                  anchor,
+				AllowPhysicalTelemetryDir: telemetry,
 			})
 			codexInfoIDs[key] = info.ID
 		default:

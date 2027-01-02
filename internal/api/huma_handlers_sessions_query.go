@@ -80,7 +80,7 @@ func (s *Server) humaHandleSessionList(ctx context.Context, input *SessionListIn
 	for j, i := range pageIdx {
 		pageSessions[j] = sessions[i]
 	}
-	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
+	keyedTranscriptPaths := session.ResolveListTelemetryPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
 	page := make([]sessionResponse, len(pageSessions))
 	activeWork := s.newActiveWorkLookup(ctx)
 	for j, sess := range pageSessions {
