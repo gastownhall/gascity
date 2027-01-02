@@ -208,6 +208,46 @@ func TestNativeDoltStoreGetPropagatesUpstreamError(t *testing.T) {
 	}
 }
 
+func TestNativeDoltStoreConversionKeepsUpdatedAtAndSender(t *testing.T) {
+	updatedAt := time.Date(2026, 5, 4, 10, 30, 15, 987654321, time.UTC)
+	tests := []struct {
+		name     string
+		sender   string
+		metadata string
+		wantFrom string
+	}{
+		{name: "sender column", sender: "mayor", metadata: `{"from":"witness"}`, wantFrom: "mayor"},
+		{name: "metadata fallback", metadata: `{"from":"witness"}`, wantFrom: "witness"},
+		{name: "neither", wantFrom: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			issue := &beadslib.Issue{
+				ID:        "gc-updated",
+				Title:     "updated",
+				Status:    beadslib.StatusOpen,
+				IssueType: beadslib.TypeTask,
+				Priority:  1,
+				UpdatedAt: updatedAt,
+				Sender:    tt.sender,
+			}
+			if tt.metadata != "" {
+				issue.Metadata = json.RawMessage(tt.metadata)
+			}
+			bead, err := beadFromNativeIssue(issue)
+			if err != nil {
+				t.Fatalf("beadFromNativeIssue: %v", err)
+			}
+			if want := updatedAt.Truncate(time.Second); !bead.UpdatedAt.Equal(want) {
+				t.Fatalf("UpdatedAt = %v, want %v (truncated to the second, as BdStore returns it)", bead.UpdatedAt, want)
+			}
+			if bead.From != tt.wantFrom {
+				t.Fatalf("From = %q, want %q", bead.From, tt.wantFrom)
+			}
+		})
+	}
+}
+
 func TestNativeDoltStoreConvertsDefaultPriorityAsUnset(t *testing.T) {
 	bead, err := beadFromNativeIssue(&beadslib.Issue{
 		ID:        "gc-unset-priority",
