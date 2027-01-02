@@ -46,7 +46,8 @@ func TestLockRuntimeNameTakesTheNameFlock(t *testing.T) {
 // caller to defer; an operator's kill waits, then fails retryably.
 func TestControllerKillsNeverWait(t *testing.T) {
 	store, bead, city := newKillPokeSession(t, "s-gc-ctl-kill")
-	defer sessionpkg.SetOperatorLeaseWaitForTest(400 * time.Millisecond)()
+	operatorWait := 400 * time.Millisecond
+	defer sessionpkg.SetOperatorLeaseWaitForTest(operatorWait)()
 	inner := wrapKillPokeProvider(t, &killHookProvider{})
 	held, err := sessionpkg.TryRuntimeLease(sessionFrontDoor(store), sessionpkg.RuntimeLeaseRequest{
 		City: city, Name: "s-gc-ctl-kill", ID: bead.ID, TTL: time.Minute,
@@ -59,14 +60,22 @@ func TestControllerKillsNeverWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A kill that waits gives up just before the wait ends, so half of a long
+	// wait separates it from a slow machine.
+	controllerWait := 20 * time.Second
+	restoreWait := sessionpkg.SetOperatorLeaseWaitForTest(controllerWait)
 	began := time.Now()
 	err = controllerKillSessionRow(city, store, sp, nil, sessionInfoFromBead(mustGetBead(t, store, bead.ID)))
-	if !errors.Is(err, sessionpkg.ErrRuntimeLeaseBusy) || errors.Is(err, sessionpkg.ErrSessionStarting) || time.Since(began) > 300*time.Millisecond {
-		t.Fatalf("controller kill = %v after %v, want ErrRuntimeLeaseBusy at once", err, time.Since(began))
+	elapsed := time.Since(began)
+	restoreWait()
+	if !errors.Is(err, sessionpkg.ErrRuntimeLeaseBusy) || errors.Is(err, sessionpkg.ErrSessionStarting) || elapsed >= controllerWait/2 {
+		t.Fatalf("controller kill = %v after %v, want ErrRuntimeLeaseBusy without the %v operator wait", err, elapsed, controllerWait)
 	}
 	began = time.Now()
-	if err := workerKillSessionTargetWithConfig(city, store, sp, nil, bead.ID); !errors.Is(err, sessionpkg.ErrSessionStarting) || time.Since(began) < 150*time.Millisecond {
-		t.Fatalf("operator kill = %v after %v, want ErrSessionStarting after the wait", err, time.Since(began))
+	err = workerKillSessionTargetWithConfig(city, store, sp, nil, bead.ID)
+	elapsed = time.Since(began)
+	if !errors.Is(err, sessionpkg.ErrSessionStarting) || elapsed < 150*time.Millisecond {
+		t.Fatalf("operator kill = %v after %v, want ErrSessionStarting after its wait", err, elapsed)
 	}
 	if !inner.IsRunning("s-gc-ctl-kill") {
 		t.Fatal("a kill stopped the runtime under another holder's lease")

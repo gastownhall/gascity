@@ -120,22 +120,27 @@ func (unreportable) SleepCapability(string) runtime.SessionSleepCapability {
 // activity read: the read past the pass's bound is unknown, and the others
 // are read.
 func TestReadActivitiesIsBounded(t *testing.T) {
-	leaf := newActivityLeaf(t)
-	leaf.at["a"], leaf.block["w"] = gatherNow, true
-	attrs := map[string]InventoryAttrs{"a": {}, "w": {}}
-	hosts := map[string]runtime.Provider{"a": leaf, "w": leaf}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { readActivities(ctx, attrs, hosts, 2); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a wedged activity read held the pass past its bound")
-	}
-	if attrs["w"].ActivityKnown || !attrs["a"].ActivityKnown {
-		t.Fatalf("attrs %+v, want the wedged read unknown and the other known", attrs)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		leaf := newActivityLeaf(t)
+		leaf.at["a"], leaf.block["w"] = gatherNow, true
+		attrs := map[string]InventoryAttrs{"a": {}, "w": {}}
+		hosts := map[string]runtime.Provider{"a": leaf, "w": leaf}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		done := make(chan struct{})
+		go func() { readActivities(ctx, attrs, hosts, 2); close(done) }()
+
+		// The bubble is idle only after a has answered and w is blocked; its
+		// deadline then advances without relying on host scheduling.
+		synctest.Wait()
+		if !attrs["a"].ActivityKnown {
+			t.Fatal("the clean activity read did not finish before the deadline")
+		}
+		<-done // the bubble advances to the context deadline while all reads are blocked
+		if attrs["w"].ActivityKnown || !attrs["a"].ActivityKnown {
+			t.Fatalf("attrs %+v, want the wedged read unknown and the other known", attrs)
+		}
+	})
 }
 
 // TestActivityNeverCarriesOver (C6a2b). Kills a stale activity fact: a pass
