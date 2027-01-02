@@ -1118,6 +1118,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: a.ScopedName(),
+			RunID:   trackingBead.ID,
 			Message: msg,
 		})
 		return true
@@ -2110,6 +2111,7 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: err.Error(),
 		})
 		return
@@ -2123,6 +2125,7 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 		Type:    events.OrderFired,
 		Actor:   "controller",
 		Subject: scoped,
+		RunID:   trackingID,
 	})
 
 	if a.IsExec() {
@@ -2290,6 +2293,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				Type:    events.OrderFailed,
 				Actor:   "controller",
 				Subject: scoped,
+				RunID:   trackingID,
 				Message: errMsg,
 			})
 			return errMsg
@@ -2307,6 +2311,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 				Type:    events.OrderFailed,
 				Actor:   "controller",
 				Subject: scoped,
+				RunID:   trackingID,
 				Message: fmt.Sprintf("exec tracking bead %s event cursor label failed for seq=%d: %v", trackingID, headSeq, err),
 			})
 			return fmt.Sprintf("event cursor label failed for seq=%d: %v", headSeq, err)
@@ -2326,6 +2331,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 		outcome = orders.RunOutcomeExecEnvFailed
 		logDispatchError(m.stderr, "gc: order exec %s env failed: %s", scoped, redacted)
 	} else {
+		env = append(env, "GC_ORDER_DISPATCH_ID="+trackingID)
 		outcomeFile, outcomeErr := newOrderOutcomeFile()
 		if outcomeErr != nil {
 			// The order still runs; it just has nowhere to declare a skip.
@@ -2369,6 +2375,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: msg,
 		})
 		// The run's own outcome stands: a command that exited 0 is not failed
@@ -2383,6 +2390,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: execErrMsg,
 		})
 		return execErrMsg
@@ -2391,6 +2399,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 		Type:    events.OrderCompleted,
 		Actor:   "controller",
 		Subject: scoped,
+		RunID:   trackingID,
 	})
 	if declared != nil {
 		recordOrderOutcome(m.rec, m.stderr, scoped, declared)
@@ -2867,6 +2876,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: orderRunErrorText(ctx, err),
 		})
 		m.orderFrontDoorFor(store).SetOutcome(trackingID, orders.RunOutcomeWispCanceled) //nolint:errcheck // best-effort
@@ -2886,6 +2896,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 				Type:    events.OrderFailed,
 				Actor:   "controller",
 				Subject: scoped,
+				RunID:   trackingID,
 				Message: errMsg,
 			})
 			m.markTrackingFailure(store, trackingID, scoped, a, 0)
@@ -2901,6 +2912,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: orderRunErrorText(ctx, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -2917,6 +2929,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: err.Error(),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -2929,6 +2942,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 				Type:    events.OrderFailed,
 				Actor:   "controller",
 				Subject: scoped,
+				RunID:   trackingID,
 				Message: warning,
 			})
 			m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -2946,6 +2960,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 				Type:    events.OrderFailed,
 				Actor:   "controller",
 				Subject: scoped,
+				RunID:   trackingID,
 				Message: err.Error(),
 			})
 			m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -2973,6 +2988,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: err.Error(),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -2994,6 +3010,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: orderRunErrorText(ctx, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -3034,6 +3051,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
+			RunID:   trackingID,
 			Message: fmt.Sprintf("wisp %s created but label failed: %v", rootID, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
@@ -3044,6 +3062,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 		Type:    events.OrderCompleted,
 		Actor:   "controller",
 		Subject: scoped,
+		RunID:   trackingID,
 	})
 
 	// Label tracking bead with outcome.
