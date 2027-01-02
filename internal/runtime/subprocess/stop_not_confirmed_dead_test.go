@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,12 +30,16 @@ func TestProcessStopErrorPreservesCauses(t *testing.T) {
 	}
 }
 
-// stuckSessionConn is a tracked session whose process never exits: done and
-// reaped stay open, as for a process that outlives SIGKILL. The nil-process
-// command makes the signals no-ops, so no real process is involved.
+// stuckSessionConn is a tracked session whose done and reaped channels stay
+// open, as for a process that outlives SIGKILL. On Unix the nil-process command
+// makes the signals no-ops; on Windows a nil process counts as already stopped,
+// so there the stand-in is a real child whose exit is never reported.
 func stuckSessionConn(t *testing.T) *sessionConn {
 	t.Helper()
 	sc := &sessionConn{cmd: &exec.Cmd{}, done: make(chan struct{}), reaped: make(chan struct{})}
+	if goruntime.GOOS == "windows" {
+		sc.cmd, sc.pgid = startSilentChild(t)
+	}
 	t.Cleanup(func() {
 		close(sc.done)
 		close(sc.reaped)
@@ -41,11 +47,45 @@ func stuckSessionConn(t *testing.T) *sessionConn {
 	return sc
 }
 
-func shortenSessionStopGrace(t *testing.T) {
+// startSilentChild starts a child that is reaped and its job released as the
+// provider does, so the stop sees an emptied tree and an exit nobody reported;
+// the job kills the child if the test process dies.
+func startSilentChild(t *testing.T) (*exec.Cmd, int) {
 	t.Helper()
+	cmd := exec.Command("ping.exe", "-n", "61", "127.0.0.1")
+	pgid, err := processgroup.StartCommand(cmd, processgroup.KillOnRelease)
+	if err != nil {
+		t.Fatalf("StartCommand: %v", err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		_ = processgroup.ReleaseCommandIfEmpty(cmd)
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		if err := processgroup.ReleaseCommand(cmd); err != nil {
+			t.Errorf("ReleaseCommand: %v", err)
+			return
+		}
+		<-exited
+	})
+	return cmd, pgid
+}
+
+// shortenSessionStopGrace sets a 10ms stop grace and returns the group stops
+// run in, so none still reads the grace when it is restored. Call it before
+// stuckSessionConn, whose cleanup (run first) lets a blocked stop return.
+func shortenSessionStopGrace(t *testing.T) *sync.WaitGroup {
+	t.Helper()
+	var stops sync.WaitGroup
 	old := sessionStopGrace
 	sessionStopGrace = 10 * time.Millisecond
-	t.Cleanup(func() { sessionStopGrace = old })
+	t.Cleanup(func() {
+		stops.Wait()
+		sessionStopGrace = old
+	})
+	return &stops
 }
 
 // hangGuard bounds a call that must return once the process is declared not
@@ -112,11 +152,11 @@ func TestStopBySocketKeepsUnexpectedResponseForOtherReplies(t *testing.T) {
 // Kills: the owner answering "ok" (or hanging) for a stop whose process outlived
 // SIGKILL: the "stop" command must reply the not-confirmed-dead token.
 func TestHandleSessionConnStopRepliesNotConfirmedDead(t *testing.T) {
-	shortenSessionStopGrace(t)
+	stops := shortenSessionStopGrace(t)
 	sc := stuckSessionConn(t)
 	client, owner := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
-	go handleSessionConn(owner, sc)
+	stops.Go(func() { handleSessionConn(owner, sc) })
 
 	if _, err := client.Write([]byte("stop\n")); err != nil {
 		t.Fatalf("write stop: %v", err)
@@ -153,13 +193,17 @@ func TestStopSocketTimeoutOutlastsStopGraceAndReapGrace(t *testing.T) {
 // Kills: Stop re-publishing the session after a not-confirmed-dead result, and
 // IsRunning answering false while the process may still be alive.
 func TestStopNotConfirmedDeadDropsEntryAndIsRunningFollowsSocket(t *testing.T) {
-	shortenSessionStopGrace(t)
+	stops := shortenSessionStopGrace(t)
 	p := newProbeProvider(t)
 	name := "stuck"
 	p.procs[name] = stuckSessionConn(t)
 	p.ops.dial = fakeSocketDial(t, map[string]socketOutcome{p.sockPath(name): socketOK})
 
-	err := runGuarded(t, "Stop", func() error { return p.Stop(name) })
+	stops.Add(1)
+	err := runGuarded(t, "Stop", func() error {
+		defer stops.Done()
+		return p.Stop(name)
+	})
 	if !errors.Is(err, runtime.ErrProcessNotConfirmedDead) {
 		t.Fatalf("Stop error = %v, want ErrProcessNotConfirmedDead", err)
 	}
