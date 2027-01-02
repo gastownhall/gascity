@@ -56,13 +56,19 @@ func stateInodeForTest(t *testing.T, city string) uint64 {
 	return ino
 }
 
-// within fails the test when fn takes longer than limit.
-func within(t *testing.T, what string, limit time.Duration, fn func()) {
+// completesWhileLocked proves fn returns before the held lock is released.
+// The timer detects a hang only; a timeout releases the lock before joining
+// the worker so it cannot outlive the fixture.
+func completesWhileLocked(t *testing.T, what string, release func(), fn func()) {
 	t.Helper()
-	start := time.Now()
-	fn()
-	if elapsed := time.Since(start); elapsed > limit {
-		t.Fatalf("%s took %s, want under %s", what, elapsed, limit)
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	select {
+	case <-done:
+	case <-time.After(hangBudget):
+		release()
+		<-done
+		t.Fatalf("%s did not complete while the queue lock was held", what)
 	}
 }
 
@@ -80,10 +86,10 @@ func TestNudgeSiblingPollersTakeNoLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	restore := nudgequeue.SetLockWaitForTest(2 * time.Second)
+	restore := nudgequeue.SetLockWaitForTest(2 * hangBudget)
 	defer restore()
 	before := stateInodeForTest(t, h.city)
-	holdNudgeQueueLockForTest(t, h.city)
+	release := holdNudgeQueueLockForTest(t, h.city)
 	h.lockHeldByTest = true
 	h.rec.Reset()
 
@@ -93,9 +99,9 @@ func TestNudgeSiblingPollersTakeNoLock(t *testing.T) {
 		gate := newNudgePollGate()
 		skips := &nudgePollSkips{cityPath: h.city}
 		census := h.census
-		within(t, "a sibling's gate and skip check", 200*time.Millisecond, func() {
+		completesWhileLocked(t, "a sibling's gate and skip check", release, func() {
 			if gate.hasDue(sibling, nil, now) {
-				t.Fatalf("sibling s-%d sees due work fenced to live s-1", i)
+				t.Errorf("sibling s-%d sees due work fenced to live s-1", i)
 			}
 			// The poll loop's skip check after a tick that delivered nothing.
 			countNudgePollSkip(gate, skips, sibling, nil, nil, now, nil)
@@ -107,10 +113,10 @@ func TestNudgeSiblingPollersTakeNoLock(t *testing.T) {
 			t.Fatalf("sibling s-%d's gate asked the census %d times, want at most once", i, asked)
 		}
 		census = h.census
-		within(t, "a sibling's claim", 200*time.Millisecond, func() {
+		completesWhileLocked(t, "a sibling's claim", release, func() {
 			claimed, err := claimDueQueuedNudgeBatchForTarget(h.city, sibling, nil, now)
 			if err != nil || len(claimed) != 0 {
-				t.Fatalf("sibling s-%d claim = %v, %v; want nothing and no error", i, nqCharItems(claimed), err)
+				t.Errorf("sibling s-%d claim = %v, %v; want nothing and no error", i, nqCharItems(claimed), err)
 			}
 		})
 		if asked := h.census - census; asked > 1 {
@@ -192,40 +198,40 @@ func TestNudgeNoOpVerbsTakeNoLock(t *testing.T) {
 	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), later); err != nil {
 		t.Fatal(err)
 	}
-	restore := nudgequeue.SetLockWaitForTest(300 * time.Millisecond)
+	restore := nudgequeue.SetLockWaitForTest(2 * hangBudget)
 	defer restore()
 	before := stateInodeForTest(t, h.city)
 	release := holdNudgeQueueLockForTest(t, h.city)
 	h.lockHeldByTest = true
 
 	now := time.Now()
-	within(t, "a claim with nothing claimable", 50*time.Millisecond, func() {
+	completesWhileLocked(t, "a claim with nothing claimable", release, func() {
 		claimed, err := claimDueQueuedNudgesForTarget(h.city, alpha, nil, now)
 		if err != nil || len(claimed) != 0 {
-			t.Fatalf("claim = %v, %v", nqCharItems(claimed), err)
+			t.Errorf("claim = %v, %v", nqCharItems(claimed), err)
 		}
 	})
-	within(t, "ListFor", 50*time.Millisecond, func() {
+	completesWhileLocked(t, "ListFor", release, func() {
 		pending, _, _, err := listQueuedNudgesForTarget(h.city, alpha, now)
 		if err != nil || len(pending) != 1 {
-			t.Fatalf("ListFor = %v, %v", nqCharItems(pending), err)
+			t.Errorf("ListFor = %v, %v", nqCharItems(pending), err)
 		}
 	})
-	within(t, "ListForAgent", 50*time.Millisecond, func() {
+	completesWhileLocked(t, "ListForAgent", release, func() {
 		pending, _, _, err := listQueuedNudges(h.city, "alpha", now)
 		if err != nil || len(pending) != 1 {
-			t.Fatalf("ListForAgent = %v, %v", nqCharItems(pending), err)
+			t.Errorf("ListForAgent = %v, %v", nqCharItems(pending), err)
 		}
 	})
-	within(t, "Lookup", 50*time.Millisecond, func() {
+	completesWhileLocked(t, "Lookup", release, func() {
 		buckets, err := openNudgeQueue(h.city, beads.NudgesStore{}).Queue.Lookup([]string{"n-later", "n-none"}, now)
 		if err != nil || buckets["n-later"] != nudgequeue.BucketPending || len(buckets) != 1 {
-			t.Fatalf("Lookup = %v, %v", buckets, err)
+			t.Errorf("Lookup = %v, %v", buckets, err)
 		}
 	})
-	within(t, "an ack of an id the queue does not hold", 50*time.Millisecond, func() {
+	completesWhileLocked(t, "an ack of an id the queue does not hold", release, func() {
 		if err := ackQueuedNudgesWithOutcome(h.city, []string{"n-none"}, "injected", "", "provider-nudge-return"); err != nil {
-			t.Fatal(err)
+			t.Error(err)
 		}
 	})
 	if after := stateInodeForTest(t, h.city); after != before {
@@ -234,6 +240,8 @@ func TestNudgeNoOpVerbsTakeNoLock(t *testing.T) {
 
 	// A day on, the item has expired: the claim's maintenance changes the
 	// state, so it needs the lock, and times out against the held one.
+	shortRestore := nudgequeue.SetLockWaitForTest(300 * time.Millisecond)
+	defer shortRestore()
 	_, err := claimDueQueuedNudgesForTarget(h.city, alpha, nil, now.Add(defaultQueuedNudgeTTL+time.Hour))
 	if !errors.Is(err, nudgequeue.ErrQueueBusy) {
 		t.Fatalf("a claim whose maintenance expires an item under a held lock: err = %v, want ErrQueueBusy", err)

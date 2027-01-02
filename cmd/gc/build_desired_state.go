@@ -3411,6 +3411,8 @@ type readyDemandCache struct {
 	// reads, so a blocker is read once per read point rather than once per
 	// gated snapshot (a store's live and cached snapshots are both gated).
 	gate *readywork.LegGate
+	// gateDeadline is the judgment budget for this cache.
+	gateDeadline time.Duration
 	// sessions is the session-class store the closed named-session index is
 	// built from, set by withSessionsStore for a pass led by a WORK store
 	// (gc doctor's demand-migration sweep). Unset, the pass's leading store
@@ -3485,7 +3487,7 @@ func (c *readyDemandCache) gateSnapshot(store beads.Store, rows []beads.Bead, er
 	if c == nil || len(c.gateLegs) == 0 {
 		return rows, err
 	}
-	gated, gateErr := gateReadyRows(c.gate, crossStoreGateLeg(c.gateLegs, store), rows, err, crossStoreGateDeadline)
+	gated, gateErr := gateReadyRows(c.gate, crossStoreGateLeg(c.gateLegs, store), rows, err, c.gateDeadline)
 	return gated, joinGateErr(err, gateErr)
 }
 
@@ -3506,10 +3508,11 @@ func newReadyDemandCache() *readyDemandCache {
 // handed to, records under point.
 func newTracedReadyDemandCache(pass *demandPassTrace, point string) *readyDemandCache {
 	return &readyDemandCache{
-		live:   make(map[beads.Store]*readyDemandEntry),
-		cached: make(map[beads.Store]*readyDemandEntry),
-		pass:   pass,
-		point:  point,
+		gateDeadline: crossStoreGateDeadline,
+		live:         make(map[beads.Store]*readyDemandEntry),
+		cached:       make(map[beads.Store]*readyDemandEntry),
+		pass:         pass,
+		point:        point,
 	}
 }
 
