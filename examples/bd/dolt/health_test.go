@@ -361,6 +361,134 @@ func TestHealthOrphansFromCleanupAuthority(t *testing.T) {
 	}
 }
 
+// TestHealthOrphansFallBackWhenCleanupDryRunFails pins #7681: a cleanup dry
+// run that could not scan (errors_total > 0) or carries a force blocker other
+// than rig-protection still exits 0 with a dropped.names array, but that list
+// is not authoritative, so health takes the metadata fallback in JSON and
+// human output alike. No metadata.json names gco, so its presence shows the
+// fallback ran. A rig-protection blocker alone (a rig whose metadata is
+// missing or lacks dolt_database, protected under its rig name) leaves the
+// dry-run list vetted, so it stays the source; and when the fallback does
+// run, it still skips the databases the dry run reported in rigs_protected,
+// so a live rig with sparse metadata is never listed as an orphan (#3200).
+func TestHealthOrphansFallBackWhenCleanupDryRunFails(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed; skipping")
+	}
+	if _, errT := exec.LookPath("timeout"); errT != nil {
+		if _, errG := exec.LookPath("gtimeout"); errG != nil {
+			t.Skip("neither timeout nor gtimeout installed; skipping")
+		}
+	}
+	fallback := []string{"gco", "orphan_x"}
+	// The ext cases add a rig outside the city whose live database is ext;
+	// extMeta "-" leaves its metadata.json absent. The blockers are the ones
+	// gc dolt-cleanup reports for such a rig (rigProtections).
+	const (
+		rigsProtected = `"rigs_protected":[{"rig":"hq","db":"hq"},{"rig":"ext","db":"ext"}]`
+		missingMeta   = `{"kind":"rig-protection","name":"ext","error":"missing rig metadata EXT/.beads/metadata.json; cannot verify live dolt database name"}`
+		noDoltDB      = `{"kind":"rig-protection","name":"ext","error":"rig metadata EXT/.beads/metadata.json lacks dolt_database; cannot verify live dolt database name"}`
+		legacyPort    = `{"kind":"legacy-fallback-port","error":"x"}`
+		probeFailed   = `{"kind":"live-session-probe-failed","error":"x"}`
+		sparseMeta    = `{"backend":"dolt"}`
+		fullMeta      = `{"backend":"dolt","dolt_database":"ext"}`
+		vetted        = `"dropped":{"count":1,"names":["orphan_x"]},"summary":{"errors_total":0},"errors":[]`
+		unscanned     = `"dropped":{"count":0,"names":[]},"summary":{"errors_total":0},"errors":[]`
+		dialErr       = `"dropped":{"count":0,"names":[]},"summary":{"errors_total":1},"errors":[{"stage":"drop","error":"dial tcp 127.0.0.1:1: connect: connection refused"}]`
+	)
+	for _, tc := range []struct {
+		name, extMeta, cleanup string
+		want                   []string
+	}{
+		{"clean", "", `{"force_blockers":[],"dropped":{"count":1,"names":["orphan_x"]},"summary":{"errors_total":0},"errors":[]}`, []string{"orphan_x"}},
+		{"clean zero", "", `{"force_blockers":[],"dropped":{"count":0,"names":[]},"summary":{"errors_total":0},"errors":[]}`, nil},
+		{"failed", "", `{"force_blockers":[],"dropped":{"count":0,"names":[]},"summary":{"errors_total":1},"errors":[{"stage":"drop","error":"dial tcp 127.0.0.1:1: connect: connection refused"}]}`, fallback},
+		{"force blocker", "", `{"force_blockers":[{"kind":"legacy-fallback-port","error":"x"}],"dropped":{"count":0,"names":[]},"summary":{"errors_total":0},"errors":[]}`, fallback},
+		{"live session probe failed", "", `{"force_blockers":[` + probeFailed + `],` + vetted + `}`, fallback},
+		{"blocker without kind", "", `{"force_blockers":[{"name":"ext","error":"x"}],` + vetted + `}`, fallback},
+		{"blockers not a list", "", `{"force_blockers":"rig-protection",` + vetted + `}`, fallback},
+		{"nonzero no output", "", "", fallback},
+		{"ext full metadata", fullMeta, `{"force_blockers":[],` + rigsProtected + `,` + vetted + `}`, []string{"orphan_x"}},
+		{"ext missing metadata", "-", `{"force_blockers":[` + missingMeta + `],` + rigsProtected + `,` + vetted + `}`, []string{"orphan_x"}},
+		{"ext lacks dolt_database", sparseMeta, `{"force_blockers":[` + noDoltDB + `],` + rigsProtected + `,` + vetted + `}`, []string{"orphan_x"}},
+		{"ext sparse mixed blockers", "-", `{"force_blockers":[` + missingMeta + `,` + legacyPort + `],` + rigsProtected + `,` + unscanned + `}`, fallback},
+		{"ext sparse probe failed", sparseMeta, `{"force_blockers":[` + noDoltDB + `,` + probeFailed + `],` + rigsProtected + `,` + vetted + `}`, fallback},
+		{"ext sparse cleanup errors", sparseMeta, `{"force_blockers":[` + noDoltDB + `],` + rigsProtected + `,` + dialErr + `}`, fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, dataDir, binDir, extDir := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"), []byte(`{"database":"dolt","backend":"dolt","dolt_database":"hq"}`), 0o644); err != nil {
+				t.Fatalf("write metadata: %v", err)
+			}
+			dbs := []string{"hq", "gco", "orphan_x"}
+			rigList := "exit 1"
+			if tc.extMeta != "" {
+				dbs = append(dbs, "ext")
+				rigList = "printf '%s' '{\"rigs\":[{\"name\":\"hq\",\"path\":\"" + cityPath + "\"},{\"name\":\"ext\",\"path\":\"" + extDir + "\"}]}'; exit 0"
+				if tc.extMeta != "-" {
+					if err := os.MkdirAll(filepath.Join(extDir, ".beads"), 0o755); err != nil {
+						t.Fatalf("mkdir ext rig: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(extDir, ".beads", "metadata.json"), []byte(tc.extMeta), 0o644); err != nil {
+						t.Fatalf("write ext metadata: %v", err)
+					}
+				}
+			}
+			for _, db := range dbs {
+				if err := os.MkdirAll(filepath.Join(dataDir, db, ".dolt"), 0o755); err != nil {
+					t.Fatalf("mkdir db %s: %v", db, err)
+				}
+			}
+			cleanup := "exit 1"
+			if tc.cleanup != "" {
+				cleanup = "printf '%s' '" + tc.cleanup + "'; exit 0"
+			}
+			writeExecutable(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nif [ \"${1:-}\" = \"dolt-cleanup\" ]; then\n  "+cleanup+"\nfi\nif [ \"${1:-}\" = \"rig\" ] && [ \"${2:-}\" = \"list\" ]; then\n  "+rigList+"\nfi\nexit 1\n")
+			writeExecutable(t, filepath.Join(binDir, "nc"), "#!/bin/sh\nexit 1\n")
+			writeExecutable(t, filepath.Join(binDir, "dolt"), "#!/bin/sh\nexit 1\n")
+			env := append(filteredEnv("GC_DOLT_PORT", "PATH", "GC_DOLT_DATA_DIR"),
+				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"GC_CITY_PATH="+cityPath, "GC_PACK_DIR="+repoRoot(t), "GC_DOLT_DATA_DIR="+dataDir,
+				"GC_DOLT_HOST=127.0.0.1", "GC_DOLT_PORT=3306", "GC_DOLT_USER=root", "GC_DOLT_PASSWORD=",
+				"GC_HEALTH_SKIP_ZOMBIE_SCAN=1", fakeLsofEnv(t, binDir, "#!/bin/sh\nexit 1\n"))
+
+			out, err := newHealthScriptCmd(repoRoot(t), env, "--json").Output()
+			var report struct {
+				Orphans []struct {
+					Name string `json:"name"`
+				} `json:"orphans"`
+			}
+			if err != nil || json.Unmarshal(out, &report) != nil {
+				t.Fatalf("health.sh --json: err=%v\n%s", err, out)
+			}
+			var gotJSON, gotHuman []string
+			for _, o := range report.Orphans {
+				gotJSON = append(gotJSON, o.Name)
+			}
+			human, err := newHealthScriptCmd(repoRoot(t), env).Output()
+			var exitErr *exec.ExitError
+			if err != nil && !errors.As(err, &exitErr) {
+				t.Fatalf("health.sh: %v\n%s", err, human)
+			}
+			if m := regexp.MustCompile(`(?m)^Orphans: (\d+)\n((?:  \S+ \(.*\)\n)*)`).FindSubmatch(human); m != nil {
+				for _, line := range strings.Split(strings.TrimSpace(string(m[2])), "\n") {
+					gotHuman = append(gotHuman, strings.Fields(line)[0])
+				}
+				if string(m[1]) != strconv.Itoa(len(gotHuman)) {
+					t.Errorf("human Orphans: %s lists %v", m[1], gotHuman)
+				}
+			}
+			want := strings.Join(tc.want, ",")
+			if strings.Join(gotJSON, ",") != want || strings.Join(gotHuman, ",") != want {
+				t.Errorf("orphans json=%v text=%v, want %v\n%s", gotJSON, gotHuman, tc.want, human)
+			}
+		})
+	}
+}
+
 // TestHealthScriptToleratesSlowRigListDiscovery pins the health half of
 // gascity#2740: `gc rig list --json` regularly takes longer than the old 5s
 // discovery bound on busy hosts. When the bound expires, metadata_files
