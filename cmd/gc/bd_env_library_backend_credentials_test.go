@@ -592,3 +592,30 @@ func TestApplyResolvedDoltAuthEnvForwardsAbsoluteCredentialsFile(t *testing.T) {
 		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q", got, want)
 	}
 }
+
+func TestWorkerResumeLibraryBackendOperatorEnvPrecedence(t *testing.T) {
+	isolateLibraryBackendCredentialEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("BEADS_HTTP_CA_FILE", "beads.example.test=/controller/ca.pem")
+	cityPath := writeLibraryBackendScope(t)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "http-city", Env: map[string]string{"BEADS_HTTP_CA_FILE": "beads.example.test=/workspace/ca.pem"}},
+		Providers: config.BuiltinProviders(),
+		Agents:    []config.Agent{{Name: "worker", Provider: "copilot"}},
+	}
+	resolved, err := config.ResolveProvider(&cfg.Agents[0], &cfg.Workspace, cfg.Providers, func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, finalize := workerSessionEnvParts(cityPath, cfg, resolved, "worker", "worker", "")
+	if finalize == nil {
+		t.Fatal("missing scope finalizer")
+	}
+	startEnv, err := finalize(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := startEnv["BEADS_HTTP_CA_FILE"]; got != "beads.example.test=/workspace/ca.pem" {
+		t.Fatalf("resume CA = %q, want workspace value", got)
+	}
+}
