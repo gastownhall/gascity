@@ -3789,12 +3789,12 @@ func TestBdCursorUsesRowsFromPartialTierError(t *testing.T) {
 		err: fmt.Errorf("wisps tier unavailable"),
 	}
 
-	got, _, err := bdCursorAcrossStores("digest", nil, store)
+	got, err := bdCursorAcrossStores("digest", nil, store)
 	if err != nil {
-		t.Fatalf("bdCursor: %v", err)
+		t.Fatalf("bdCursorAcrossStores: %v", err)
 	}
-	if got != 42 {
-		t.Fatalf("bdCursor() = %d, want 42 from surviving rows", got)
+	if got.Cursor != 42 {
+		t.Fatalf("bdCursorAcrossStores().Cursor = %d, want 42 from surviving rows", got.Cursor)
 	}
 }
 
