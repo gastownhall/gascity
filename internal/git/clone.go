@@ -358,6 +358,12 @@ var cloneEnvBypassBlacklist = map[string]bool{
 func defaultCloneRunner(ctx context.Context, args, env []string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = env
+	// A transport helper (git-remote-https, ssh) inherits the output pipe and
+	// outlives a git killed by the deadline; without a bound the call would
+	// stay open for as long as the helper lives.
+	if _, ok := ctx.Deadline(); ok {
+		cmd.WaitDelay = gitWaitDelay
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git clone: %s: %w", strings.TrimSpace(string(out)), err)
