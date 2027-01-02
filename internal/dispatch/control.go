@@ -57,7 +57,9 @@ type attemptEvaluation struct {
 // return ErrControlPending to defer the verdict while a precondition outside
 // the attempt itself settles (a still-running member of a closed ralph
 // iteration): the control re-enters evaluation and the attempt is neither
-// logged nor spent until a verdict lands.
+// logged nor spent until a verdict lands. beforeHardFailClose, when set, runs
+// on a hard-failed attempt with the control's close metadata before the
+// control closes, and returns how many members it skipped.
 type controlAttemptStrategy struct {
 	kind        string // "retry" | "ralph" — trace text only
 	subjectNoun string // "attempt" | "iteration" — error/trace text
@@ -65,11 +67,18 @@ type controlAttemptStrategy struct {
 	evaluate    func(store beads.GraphStore, bead, attempt beads.Bead, attemptNum int, opts ProcessOptions) (attemptEvaluation, error)
 	onPass      func(closeMetadata map[string]string, attempt beads.Bead)
 	exhaust     func(store beads.GraphStore, beadID string, attemptNum int, reason, attemptLog string) (ControlResult, error)
+
+	beforeHardFailClose func(store beads.GraphStore, bead beads.Bead, closeMetadata map[string]string, opts ProcessOptions) (int, error)
 }
 
 // processRetryControl handles a retry control bead when it becomes ready
-// (its blocking dep on the latest attempt has resolved).
+// (its blocking dep on the latest attempt has resolved). A control that
+// already recorded its hard_fail decision resumes it (resumeRetryHardFail)
+// instead of classifying its attempt again.
 func processRetryControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions) (ControlResult, error) {
+	if logicalRetryHardFail(bead) {
+		return resumeRetryHardFail(store, bead, opts)
+	}
 	onExhausted := bead.Metadata[beadmeta.OnExhaustedMetadataKey]
 	if onExhausted == "" {
 		onExhausted = beadmeta.DispositionHardFail
@@ -82,9 +91,10 @@ func processRetryControl(store beads.GraphStore, bead beads.Bead, opts ProcessOp
 		onPass: func(closeMetadata map[string]string, attempt beads.Bead) {
 			copyNonGCMetadata(closeMetadata, attempt.Metadata)
 		},
-		exhaust: func(store beads.GraphStore, beadID string, attemptNum int, reason, attemptLog string) (ControlResult, error) {
-			return handleRetryExhaustion(store, beadID, attemptNum, reason, onExhausted, attemptLog)
+		exhaust: func(store beads.GraphStore, _ string, attemptNum int, reason, attemptLog string) (ControlResult, error) {
+			return handleRetryExhaustion(store, bead, attemptNum, reason, onExhausted, attemptLog, opts)
 		},
+		beforeHardFailClose: skipRetryHardFailDownstream,
 	}
 	return processAttemptControl(store, bead, opts, strategy)
 }
@@ -190,6 +200,13 @@ func processAttemptControl(store beads.GraphStore, bead beads.Bead, opts Process
 			beadmeta.FinalDispositionMetadataKey: beadmeta.DispositionHardFail,
 		}
 		clearControllerSpawnErrorMetadata(closeMetadata)
+		downstreamSkipped := 0
+		if strategy.beforeHardFailClose != nil {
+			downstreamSkipped, err = strategy.beforeHardFailClose(store, bead, closeMetadata, opts)
+			if err != nil {
+				return ControlResult{}, err
+			}
+		}
 		closed, err := closeWithMetadata(store, bead.ID, closeMetadata)
 		if err != nil {
 			return ControlResult{}, fmt.Errorf("%s: closing hard-failed: %w", bead.ID, err)
@@ -199,7 +216,7 @@ func processAttemptControl(store beads.GraphStore, bead beads.Bead, opts Process
 		if err != nil {
 			return ControlResult{}, fmt.Errorf("%s: reconciling enclosing scope: %w", bead.ID, err)
 		}
-		return ControlResult{Processed: true, Action: "hard-fail", Skipped: scopeResult.Skipped}, nil
+		return ControlResult{Processed: true, Action: "hard-fail", Skipped: downstreamSkipped + scopeResult.Skipped}, nil
 
 	case attemptContinue:
 		if attemptNum >= maxAttempts {
@@ -822,7 +839,12 @@ func isTransientWorkQueryFailure(msg string) bool {
 	return false
 }
 
-func handleRetryExhaustion(store beads.GraphStore, beadID string, attemptNum int, reason, onExhausted, attemptLog string) (ControlResult, error) {
+// handleRetryExhaustion closes a retry control whose last attempt failed
+// transiently with max_attempts reached: pass/soft_fail under
+// on_exhausted=soft_fail, otherwise fail/hard_fail after skipping the
+// control's downstream (skipRetryHardFailDownstream).
+func handleRetryExhaustion(store beads.GraphStore, control beads.Bead, attemptNum int, reason, onExhausted, attemptLog string, opts ProcessOptions) (ControlResult, error) {
+	beadID := control.ID
 	if onExhausted == beadmeta.DispositionSoftFail {
 		closeMetadata := map[string]string{
 			beadmeta.AttemptLogMetadataKey:       attemptLog,
@@ -848,10 +870,14 @@ func handleRetryExhaustion(store beads.GraphStore, beadID string, attemptNum int
 		beadmeta.FinalDispositionMetadataKey: beadmeta.DispositionHardFail,
 	}
 	clearControllerSpawnErrorMetadata(closeMetadata)
+	skipped, err := skipRetryHardFailDownstream(store, control, closeMetadata, opts)
+	if err != nil {
+		return ControlResult{}, err
+	}
 	if err := updateMetadataAndClose(store, beadID, closeMetadata); err != nil {
 		return ControlResult{}, fmt.Errorf("%s: closing exhausted: %w", beadID, err)
 	}
-	return ControlResult{Processed: true, Action: "fail"}, nil
+	return ControlResult{Processed: true, Action: "fail", Skipped: skipped}, nil
 }
 
 // spawnNextAttempt deserializes the frozen step spec, builds an attempt recipe,

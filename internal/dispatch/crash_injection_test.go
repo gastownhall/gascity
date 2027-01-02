@@ -1190,3 +1190,77 @@ func TestCrashInjectionDrainScope(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) { runCrashScenario(t, sc) })
 	}
 }
+
+// --- retry hard_fail: downstream skip and workflow failure (#5869) ---
+
+func retryHardFailDownstreamCrashScenario(name, formulaDir, failureClass string) crashScenario {
+	var rootID string
+	return crashScenario{
+		name: name,
+		build: func(t *testing.T, wrap func(beads.Store) beads.Store) crashFixture {
+			store := newBdClosePolicyStore()
+			cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), retryDownstreamFormulaName, []string{formulaDir}, molecule.Options{})
+			if err != nil {
+				t.Fatalf("Cook: %v", err)
+			}
+			rootID = cooked.RootID
+			dispatch := wrap(store)
+			work := draftAttemptFails(failureClass)
+			return crashFixture{
+				ledger:   []*beads.MemStore{store.MemStore},
+				dispatch: dispatch,
+				opts:     ProcessOptions{Work: beadstest.Work(dispatch)},
+				work: func(t *testing.T) bool {
+					ready := readyWorkBeads(t, store, rootID)
+					if len(ready) == 0 {
+						return false
+					}
+					if err := updateMetadataAndClose(beadstest.Graph(store), ready[0].ID, work(ready[0])); err != nil {
+						t.Fatalf("worker close %s: %v", ready[0].ID, err)
+					}
+					return true
+				},
+			}
+		},
+		check: func(t *testing.T, ledger []ledgerBead) {
+			requireClosedWithOutcome(t, ledger, 0, rootID, beadmeta.OutcomeFail)
+			for _, b := range ledger {
+				if b.Status != "closed" {
+					t.Fatalf("uninterrupted run left %s open", b)
+				}
+				switch strings.TrimPrefix(b.Metadata[beadmeta.StepRefMetadataKey], retryDownstreamFormulaName+".") {
+				case "review", "publish":
+					if b.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped || b.Metadata["close_reason"] != retryHardFailSkippedCloseReason {
+						t.Fatalf("uninterrupted run: downstream %s was not skipped by the retry hard-fail", b)
+					}
+				case "lint", "cleanup":
+					if b.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
+						t.Fatalf("uninterrupted run: independent %s did not pass", b)
+					}
+				}
+			}
+		},
+	}
+}
+
+// TestCrashInjectionRetryHardFailDownstream: an unscoped retry that hard-fails
+// skips its downstream and fails the workflow whichever single dispatcher write
+// crashes or fails transiently; no downstream bead runs and the root never
+// closes pass.
+func TestCrashInjectionRetryHardFailDownstream(t *testing.T) {
+	t.Parallel()
+	formulaDir := t.TempDir()
+	formula := retryDownstreamFormula(retryDownstreamShape{maxAttempts: 1, onExhausted: beadmeta.DispositionHardFail, extras: true})
+	if err := os.WriteFile(filepath.Join(formulaDir, retryDownstreamFormulaName+".toml"), []byte(formula), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+	for _, sc := range []crashScenario{
+		retryHardFailDownstreamCrashScenario("exhausted", formulaDir, beadmeta.FailureClassTransient),
+		retryHardFailDownstreamCrashScenario("hard-attempt", formulaDir, beadmeta.FailureClassHard),
+	} {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			runCrashScenario(t, sc)
+		})
+	}
+}
