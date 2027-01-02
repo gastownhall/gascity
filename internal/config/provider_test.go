@@ -5,6 +5,46 @@ import (
 	"testing"
 )
 
+func TestTitleModelFlagArgsOpenAndClosedModelOptions(t *testing.T) {
+	choice := OptionChoice{Value: "listed", FlagArgs: []string{"--model", "listed-alias"}}
+	tests := []struct {
+		name     string
+		model    string
+		option   ProviderOption
+		wantArgs []string
+	}{
+		{
+			name:     "open option renders undeclared title model",
+			model:    "new-model",
+			option:   ProviderOption{Key: "model", Choices: []OptionChoice{choice}, FlagTemplate: []string{"--model", OptionValuePlaceholder}},
+			wantArgs: []string{"--model", "new-model"},
+		},
+		{
+			name:     "declared choice keeps its own flag args",
+			model:    "listed",
+			option:   ProviderOption{Key: "model", Choices: []OptionChoice{choice}, FlagTemplate: []string{"--model", OptionValuePlaceholder}},
+			wantArgs: []string{"--model", "listed-alias"},
+		},
+		{
+			name:   "closed option omits undeclared title model",
+			model:  "new-model",
+			option: ProviderOption{Key: "model", Choices: []OptionChoice{choice}},
+		},
+		{
+			name:   "empty title model emits no flags",
+			option: ProviderOption{Key: "model", FlagTemplate: []string{"--model", OptionValuePlaceholder}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rp := &ResolvedProvider{TitleModel: tt.model, OptionsSchema: []ProviderOption{tt.option}}
+			if got := rp.TitleModelFlagArgs(); !reflect.DeepEqual(got, tt.wantArgs) {
+				t.Errorf("TitleModelFlagArgs() = %v, want %v", got, tt.wantArgs)
+			}
+		})
+	}
+}
+
 func TestBuiltinProviders(t *testing.T) {
 	providers := BuiltinProviders()
 	order := BuiltinProviderOrder()
