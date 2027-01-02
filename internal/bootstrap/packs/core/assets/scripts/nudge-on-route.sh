@@ -10,8 +10,11 @@
 #
 # This order is exactly that workaround, shipped. It subscribes to
 # bead.updated events; whenever a bead carries a gc.routed_to target it
-# runs `gc session nudge <target> "<message>"`. Idempotent: a given
-# (bead, routed_to) pair is nudged at most once. Dedup state lives in
+# nudges one active member of that target, one that holds no work when there
+# is one, or the target itself when no members can be resolved (see
+# nudge_routed_target).
+# Idempotent: a given (bead, routed_to) pair is handled at most once.
+# Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
 # pack-scoped — multi-city installs never cross-pollinate.
 #
@@ -39,6 +42,13 @@ if ! command -v jq >/dev/null 2>&1; then
     echo "nudge-on-route: jq is required but not found in PATH" >&2
     exit 1
 fi
+
+# A native Windows jq ends its lines with a carriage return, which would become
+# part of every bead id, target and member name read below. pipefail keeps jq's
+# own exit status.
+jq() {
+    command jq "$@" | tr -d '\r'
+}
 
 CITY="${GC_CITY:-.}"
 # Upper bound on how far back one run reads. The real cut is the persisted
@@ -68,30 +78,92 @@ duration_to_seconds() {
     esac
 }
 
-# Nudge the session(s) named by a routed_to target. A multi-session pool
-# routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
-# which is the members' `template`, not a session name — `gc session nudge`
-# resolves a single session and cannot target a pool base. So enumerate the
-# pool's active members by template and nudge each; a target with no members
-# (a single-session agent, or an explicit slot name) is nudged directly.
-# Returns 0 if at least one nudge succeeded, non-zero otherwise.
+# Resolve active pool members once per target per run, ordered by last activity
+# (unknown last activity last) and name. Members that hold an in-progress bead
+# are left out while another member is free: a holder does not take a second
+# bead, and the routing counts as handled once one member was told. Each new
+# routing picks the next member, and each member is tried once per run: after
+# that, further routings count as handled if at least one member was told.
+# wait-idle requests a safe boundary; a queued nudge also counts as handled. If
+# no member can be resolved, try the target directly. A failed nudge is not
+# recorded, no second member is tried for that pair, and when nobody could be
+# reached the target's other routings of this run are left unrecorded too.
+TARGET_LOOKUPS='{}'
+# Targets with no member left to try, one per line: somebody was told, or nobody
+# could be reached.
+TOLD_TARGETS=$'\n'
+UNREACHED_TARGETS=$'\n'
+
+# True when the line-separated list $1 contains the line $2.
+has_line() {
+    case "$1" in
+        *$'\n'"$2"$'\n'*) return 0 ;;
+    esac
+    return 1
+}
+
+# Assignees of every in-progress bead in the city, read at most once per run
+# and only when a target has more than one member to choose from. `gc ready`
+# reads every store a member can hold work in; `gc bd list` reads only one. A
+# failed read leaves the list empty, so every member counts as free.
+HELD_BY=""
+load_held_by() {
+    [ -z "$HELD_BY" ] || return 0
+    HELD_BY="$(gc ready --status in_progress --json 2>/dev/null | jq -ce '
+        if type != "array" then error("invalid claims list") else
+          [.[] | .assignee? // empty | strings | select(. != "")] | unique
+        end' 2>/dev/null)" || HELD_BY='[]'
+}
+
+lookup_target() {
+    _target="$1"
+    if printf '%s\n' "$TARGET_LOOKUPS" | jq -e --arg t "$_target" 'has($t)' >/dev/null 2>&1; then
+        return 0
+    fi
+    _raw=""
+    _raw="$(gc session list --json --state active --template "$_target" 2>/dev/null)" || _raw=""
+    _members="$(printf '%s\n' "$_raw" | jq -ce '
+        if type != "object" or (.sessions | type) != "array" then error("invalid session list") else
+          [.sessions[] | {name: (.name // .id // ""), last: (.last_active // ""),
+                          ids: [.id, .name, .session_name, .alias, .agent_name]}]
+          | if any(.[]; (.name | type) != "string" or .name == "" or (.last | type) != "string")
+            then error("invalid session") else . end
+          | sort_by([(.last == ""), .last, .name])
+        end' 2>/dev/null)" || _members='[]'
+    if printf '%s\n' "$_members" | jq -e 'length > 1' >/dev/null 2>&1; then
+        load_held_by
+    fi
+    # agent_name can be the target itself, which names no single member.
+    _members="$(printf '%s\n' "$_members" | jq -c --arg t "$_target" --argjson held "${HELD_BY:-[]}" '
+        map(select((.ids - [$t]) - $held == (.ids - [$t]))) as $free
+        | (if ($free | length) > 0 then $free else . end) | map(.name)')"
+    _members="$(printf '%s\n' "$_members" | jq -c --arg t "$_target" 'if length == 0 then [$t] else . end')"
+    TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
+        --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0, told:false}')"
+}
+
 nudge_routed_target() {
     _target="$1"
-    _members="$(gc session list --json --state active --template "$_target" 2>/dev/null \
-        | jq -r '(.sessions // [])[] | .name // .id' 2>/dev/null)" || _members=""
-    if [ -n "$_members" ]; then
-        _any=1
-        while IFS= read -r _m; do
-            [ -n "$_m" ] || continue
-            if gc session nudge "$_m" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
-                _any=0
-            fi
-        done <<MEMBERS
-$_members
-MEMBERS
-        return "$_any"
+    _NUDGE_SENT=0
+    if has_line "$TOLD_TARGETS" "$_target"; then return 0; fi
+    if has_line "$UNREACHED_TARGETS" "$_target"; then return 1; fi
+
+    lookup_target "$_target"
+    IFS="$(printf '\t')" read -r _member _last _told <<< "$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" \
+        '.[$t] | [.members[.next], .next + 1 >= (.members | length), .told] | @tsv')"
+    if gc session nudge "$_member" "$NUDGE_MESSAGE" --delivery=wait-idle >/dev/null 2>&1; then
+        _NUDGE_SENT=1
+        _told=true
     fi
-    gc session nudge "$_target" "$NUDGE_MESSAGE" >/dev/null 2>&1
+    if [ "$_last" != true ]; then
+        TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c --arg t "$_target" --argjson told "$_told" \
+            '.[$t] |= (.next += 1 | .told = $told)')"
+    elif [ "$_told" = true ]; then
+        TOLD_TARGETS="${TOLD_TARGETS}${_target}"$'\n'
+    else
+        UNREACHED_TARGETS="${UNREACHED_TARGETS}${_target}"$'\n'
+    fi
+    [ "$_NUDGE_SENT" -eq 1 ]
 }
 
 # Pull recent events. Best-effort: a read failure (API down) must not crash
@@ -126,15 +198,18 @@ fi
 # (.payload.bead // .payload): the API envelope wraps the bead under
 # .payload.bead while the `gc events` local fallback emits the bead fields
 # directly under .payload (#5968) — same normalization as the sibling
-# notify-on-human-gate-creation.sh.
+# notify-on-human-gate-creation.sh. A bead whose newest event says it is no
+# longer open is left out: its claim or close also emits bead.updated with the
+# route, and nobody needs to be woken for it.
 PAIRS="$(printf '%s\n' "$EVENTS" \
-    | jq -r --argjson last "$LAST_SEQ" '
+    | jq -c --argjson last "$LAST_SEQ" '
         select((.seq // 0) > $last
                and (.type == "bead.created" or .type == "bead.updated"))
         | (.payload.bead // .payload) as $b
         | select($b.metadata."gc.routed_to" != null
                  and $b.metadata."gc.routed_to" != "")
-        | [$b.id, $b.metadata."gc.routed_to"] | @tsv' 2>/dev/null \
+        | {seq: (.seq // 0), id: $b.id, to: $b.metadata."gc.routed_to", status: ($b.status // "open")}' 2>/dev/null \
+    | jq -rs 'group_by(.id)[] | select(max_by(.seq).status == "open") | .[] | [.id, .to] | @tsv' 2>/dev/null \
     | sort -u)" || PAIRS=""
 
 # Advance the high-water mark to the newest event seen, regardless of type,
@@ -158,25 +233,54 @@ fi
 # A missing or corrupt file resets to an empty object rather than failing.
 STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
 echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
+KNOWN_KEYS="$(printf '%s\n' "$STATE" | jq -r 'keys[]')"
+KNOWN_KEYS=$'\n'"$KNOWN_KEYS"$'\n'
+PENDING_KEYS=""
+PENDING_COUNT=0
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
+
+flush_state() {
+    [ -n "$PENDING_KEYS" ] || return 0
+    _keys="$(printf '%s' "$PENDING_KEYS" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+    STATE="$(printf '%s\n' "$STATE" | jq -c --argjson keys "$_keys" --arg now "$NOW" \
+        'reduce $keys[] as $k (. ; .[$k] = $now)')"
+    PENDING_KEYS=""
+    PENDING_COUNT=0
+}
+
+remember_key() {
+    _key="$1"
+    KNOWN_KEYS="${KNOWN_KEYS}${_key}"$'\n'
+    PENDING_KEYS="${PENDING_KEYS}${_key}"$'\n'
+    PENDING_COUNT=$((PENDING_COUNT + 1))
+    if [ "$PENDING_COUNT" -ge 50 ]; then
+        flush_state
+    fi
+}
+
 while IFS="$(printf '\t')" read -r bead_id routed_to; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
-    if echo "$STATE" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1; then
-        # Already nudged. Refresh last-seen so this still-active routing is
+    if has_line "$KNOWN_KEYS" "$key"; then
+        # Already handled. Refresh last-seen so this still-active routing is
         # not pruned and re-nudged while it keeps re-emitting.
-        STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+        remember_key "$key"
         continue
     fi
+    # Record a successful delivery or queue operation, and routings beyond the
+    # number of members once somebody was told.
     if nudge_routed_target "$routed_to"; then
-        STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
-        NUDGED=$((NUDGED + 1))
+        remember_key "$key"
+        if [ "$_NUDGE_SENT" -eq 1 ]; then
+            NUDGED=$((NUDGED + 1))
+        fi
     fi
 done <<EOF
 $PAIRS
 EOF
+flush_state
 advance_seq
 
 # Prune entries older than RETENTION so the state file stays bounded.
