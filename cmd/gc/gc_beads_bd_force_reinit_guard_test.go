@@ -326,6 +326,12 @@ esac
 		"holds bd tables but its bd schema stayed unreadable across retries",
 		"refusing to force-reinitialize",
 		"'hq'",
+		// The refusal must name the upstream failure mode it is preventing
+		// and the command that inspects the store, so the operator hit by
+		// it can act without reading gc's source (#5673's quickstart
+		// failure surfaced bd's raw dirty-tables error instead).
+		"gastownhall/beads#4566",
+		"bd dolt status",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("refusal is not self-describing, missing %q:\n%s", want, got)

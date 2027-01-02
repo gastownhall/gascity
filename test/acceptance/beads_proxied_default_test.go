@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -907,9 +908,30 @@ func TestBeadsProxiedDefaultInit(t *testing.T) {
 		p.initDefault(t)
 	})
 
+	t.Run("init-never-forces-reinit", func(t *testing.T) {
+		// A fresh default init hands store creation to bd's proxied server
+		// and never force-reinitializes it. Forcing was the gastownhall/gascity#5673
+		// failure: bd's --force preflight could stop partway through its
+		// migrations and leave dirty tables that its main init then refused
+		// (gastownhall/beads#4566). That cut-off depended on host load, so a
+		// fast host would init cleanly with --force back in place; only the
+		// argv gc and its provider script handed bd shows the mechanism.
+		//
+		// This must read the recording before anything resets it.
+		assertFreshInitNeverForcesBdInit(t, p.bdCalls.Invocations(), p.bdCalls.Describe())
+	})
+
 	t.Run("doctor-green", func(t *testing.T) {
 		assertDoctorGreen(t, p.city, "a fresh proxied city")
 		assertDoctorReportsBdOwnedProxiedStore(t, p.city, "a fresh proxied city")
+	})
+
+	t.Run("bd-front-door", func(t *testing.T) {
+		// The quickstart's own finish line (#5673): a fresh default init is
+		// only done when the ordinary bd front door works against the store
+		// it produced. createBead drives `gc bd create`, `list` and `show`
+		// and fails on the first one that does not round-trip.
+		p.createBead(t)
 	})
 
 	t.Run("bd-forks-are-counted", func(t *testing.T) {
@@ -946,6 +968,51 @@ func TestBeadsProxiedDefaultInit(t *testing.T) {
 		t.Logf("gc doctor --json on a 0-rig proxied city: %d bd fork(s), %d ping(s)\n%s",
 			bdCalls.Count(), bdCalls.Count("ping"), bdCalls.Describe())
 	})
+}
+
+// assertFreshInitNeverForcesBdInit fails unless the recorded bd forks hold at
+// least one `bd init --proxied-server` and no `bd init` carrying a forced
+// reinitialization flag. Every recorded init counts, including the retries
+// City.Init makes after a proxy open stall.
+func assertFreshInitNeverForcesBdInit(t *testing.T, invocations []helpers.Invocation, described string) {
+	t.Helper()
+	proxiedInits := 0
+	for _, invocation := range invocations {
+		// The verb is matched anywhere in argv: global flags may precede it.
+		if !slices.Contains(invocation.Argv, "init") {
+			continue
+		}
+		if flag, ok := argvForcedReinitFlag(invocation.Argv); ok {
+			t.Errorf("fresh default gc init ran bd init with %s: %q\n%s", flag, invocation.Argv, described)
+		}
+		if argvHasFlag(invocation.Argv, "--proxied-server") {
+			proxiedInits++
+		}
+	}
+	if proxiedInits == 0 {
+		t.Fatalf("no `bd init --proxied-server` recorded during a fresh default gc init; the no-force check above saw no proxied init to inspect:\n%s", described)
+	}
+}
+
+// argvForcedReinitFlag returns the forced-reinitialization flag argv carries,
+// in either its bare or its `--flag=value` form.
+func argvForcedReinitFlag(argv []string) (string, bool) {
+	for _, flag := range []string{"--force", "--reinit-local"} {
+		if argvHasFlag(argv, flag) {
+			return flag, true
+		}
+	}
+	return "", false
+}
+
+// argvHasFlag reports whether argv carries flag, bare or as `flag=value`.
+func argvHasFlag(argv []string, flag string) bool {
+	for _, arg := range argv {
+		if arg == flag || strings.HasPrefix(arg, flag+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 // TestBeadsProxiedDefaultNativeLane is the PR2 native-lane gate on a city of
