@@ -26,6 +26,8 @@ import (
 //	FAKE_UNSUPPORTED_SCOPES  scopes where backup is refused (proxied, bd v1.3.0)
 //	FAKE_CONFIGURED_DBS      databases that already have a backup destination
 //	FAKE_STATUS_FAIL_DBS     databases whose backup status fails
+//	FAKE_STATUS_OUTPUT_DBS   databases whose backup status succeeds but prints FAKE_STATUS_OUTPUT
+//	FAKE_STATUS_OUTPUT       stdout of those status calls, verbatim (default: empty)
 //	FAKE_INIT_FAIL_DBS       databases whose backup init fails
 //	FAKE_FAILURE_DETAIL      text appended to the unreachable, status, and init errors
 //	FAKE_SYNC_FAIL_UNTIL     fail each database's first N syncs (default 0)
@@ -90,6 +92,9 @@ case "${1:-} ${2:-}" in
       status)
         case " ${FAKE_STATUS_FAIL_DBS:-} " in
           *" $db "*) printf 'Error: backup status failed for %%s%%s\n' "$db" "${FAKE_FAILURE_DETAIL:+ $FAKE_FAILURE_DETAIL}" >&2; exit 1 ;;
+        esac
+        case " ${FAKE_STATUS_OUTPUT_DBS:-} " in
+          *" $db "*) printf '%%s' "${FAKE_STATUS_OUTPUT:-}"; exit 0 ;;
         esac
         configured=false
         case " ${FAKE_CONFIGURED_DBS:-} " in *" $db "*) configured=true ;; esac
@@ -307,6 +312,63 @@ func TestBackupOrderCountsFailedDestinationRegistration(t *testing.T) {
 	outcome, ok := readBackupOutcome(t, outcomeFile)
 	if !ok || outcome.Outcome != "partial" || len(outcome.Scopes) != 1 || outcome.Scopes[0].Scope != "rig:archive" {
 		t.Fatalf("outcome = %+v (declared %v), want partial naming rig:archive", outcome, ok)
+	}
+}
+
+// A zero-status `backup status` that does not report .dolt.configured as a
+// boolean has not said whether a destination exists, so the scope fails
+// before the artifact dir is created or `backup init` runs (gascity#10240).
+func TestBackupOrderFailsScopeOnUnreadableBackupStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+	}{
+		{"empty output", ""},
+		{"whitespace only", "  \n\t "},
+		{"not json", "Backup destination: configured"},
+		{"truncated json", `{"backup":{},"dolt":{"configu`},
+		{"no dolt object", `{"backup":{}}`},
+		{"no configured field", `{"backup":{},"dolt":{}}`},
+		{"null configured", `{"backup":{},"dolt":{"configured":null}}`},
+		{"string configured", `{"backup":{},"dolt":{"configured":"false"}}`},
+		{"dolt not an object", `{"backup":{},"dolt":"configured"}`},
+		{"two documents", "{\"dolt\":{\"configured\":false}}\n{\"dolt\":{\"configured\":true}}"},
+		{"two documents with one false", "{\"dolt\":{\"configured\":false}}\n{}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := resolvedTempDir(t)
+			binDir := t.TempDir()
+			gc := writeBackupFakeGC(t, binDir)
+			outcomeFile := filepath.Join(t.TempDir(), "outcome.json")
+
+			out := mustRunBackupOrder(t, binDir, cityPath,
+				"FAKE_STATUS_OUTPUT_DBS=prod",
+				"FAKE_STATUS_OUTPUT="+tc.status,
+				"GC_ORDER_OUTCOME_FILE="+outcomeFile,
+			)
+			if !strings.Contains(out, "synced: 0/1") {
+				t.Fatalf("unexpected backup summary:\n%s", out)
+			}
+			log := gc.log(t)
+			if strings.Contains(log, " backup init file://") {
+				t.Fatalf("backup init must not run on an unreadable status:\n%s", log)
+			}
+			if got := syncAttempts(t, binDir, "prod"); got != 0 {
+				t.Fatalf("sync must not run for a scope whose status could not be read (ran %d times)", got)
+			}
+			if _, err := os.Stat(filepath.Join(cityPath, ".dolt-backup", "prod")); !os.IsNotExist(err) {
+				t.Fatalf("artifact dir for prod must not be created on an unreadable status (stat err %v)", err)
+			}
+			for _, want := range []string{"1/1 databases failed to sync", "prod(backup init failed)", "backup status did not report dolt.configured as true or false"} {
+				if !strings.Contains(log, want) {
+					t.Fatalf("failure escalation missing %q:\n%s", want, log)
+				}
+			}
+			outcome, ok := readBackupOutcome(t, outcomeFile)
+			if !ok || len(outcome.Scopes) != 1 || outcome.Scopes[0].Scope != "city" || outcome.Scopes[0].Reason != "backup destination failed" {
+				t.Fatalf("outcome = %+v (declared %v), want the city scope skipped as backup destination failed", outcome, ok)
+			}
+		})
 	}
 }
 
