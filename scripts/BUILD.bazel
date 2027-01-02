@@ -159,6 +159,7 @@ go_test(
         "go_module_fetch_test.go",
         "go_test_observable_helpers_test.go",
         "go_test_observable_test.go",
+        "go_test_package_rows_test.go",
         "go_test_run_script_test.go",
         "go_toolchain_pin_test.go",
         "gomod_replace_guard_test.go",

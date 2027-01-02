@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Print the package results of one finished test job, as `go test` prints them:
+#
+#   ok  <TAB>package<TAB>1.234s
+#   --- FAIL: TestX (0.01s)
+#   FAIL<TAB>package<TAB>1.234s
+#
+# usage: scripts/go-test-package-rows <job log>
+#
+# The failed tests of a package, and the "running tests:" list of a timeout,
+# come directly before its FAIL row. A package without a result gets no row.
+#
+# A job that ran through scripts/go-test-observable names its JSON record in the
+# job log; the rows come from that record, because the job log shows only the
+# end of the output. Any other job log is raw `go test` output.
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: scripts/go-test-package-rows <job log>" >&2
+  exit 2
+fi
+job_log="$1"
+
+# A test can print text that looks like a result. Only a row that go wrote for
+# the package itself, and a failure line that names its own test, count.
+json_rows() {
+  jq -rn '
+    foreach (inputs | select(.Package != null)) as $e ({held: {}, panic: {}, out: []};
+      .out = []
+      | $e.Package as $p
+      | if $e.Action == "fail" or $e.Action == "pass" or $e.Action == "skip" then
+          if $e.Test == null then del(.held[$p], .panic[$p]) else . end
+        elif $e.Action != "output" then .
+        else
+          (($e.Output // "") | rtrimstr("\n")) as $line
+          | if $e.Test == null and ($line | startswith("ok  \t" + $p + "\t")) then
+              .out = [$line]
+            elif $e.Test == null and ($line | startswith("FAIL\t" + $p + "\t") or startswith("FAIL\t" + $p + " ")) then
+              .out = (.held[$p] // []) + [$line]
+            elif $e.Test != null and ($line | startswith("--- FAIL: " + $e.Test + " (")) then
+              .held[$p] += [$line]
+            elif $line | startswith("panic: test timed out after ") then
+              .panic[$p] = true | .held[$p] += [$line]
+            elif .panic[$p] and $line == "" then
+              .panic[$p] = false
+            elif .panic[$p] then
+              .held[$p] += [$line]
+            else . end
+        end;
+      .out[])' "$1"
+}
+
+# Raw output does not say who wrote a line, so a test that prints a result line
+# at the start of a line is taken at its word here.
+raw_rows() {
+  awk '
+    /^panic: test timed out after / { panic = 1 }
+    panic && /^$/ { panic = 0 }
+    panic || /^ *--- FAIL: / { held = held $0 "\n"; next }
+    /^ok  \t/ { print; held = "" }
+    /^FAIL\t/ { printf "%s%s\n", held, $0; held = "" }
+  ' "$1"
+}
+
+records="$(sed -n 's/^observable go test: log=//p' "$job_log")"
+if [ -z "$records" ]; then
+  raw_rows "$job_log"
+  exit 0
+fi
+while IFS= read -r record; do
+  json_rows "$record"
+done <<<"$records"

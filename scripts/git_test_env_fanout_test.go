@@ -3,6 +3,7 @@
 package scripts_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,30 @@ import (
 // regression TestShardTestEnvsIgnoreUserGitConfiguration above cannot
 // detect since it only counts a string, not the variable's export scope.
 func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
+	logDir := t.TempDir()
+	probeCmd := `if [ -n "${GIT_CONFIG_GLOBAL:-}" ] && [ -f "$GIT_CONFIG_GLOBAL" ] && [ -w "$GIT_CONFIG_GLOBAL" ]; then printf "GIT_CONFIG_GLOBAL_OK=%s\n" "$GIT_CONFIG_GLOBAL"; else printf "GIT_CONFIG_GLOBAL_MISSING\n"; exit 1; fi`
+
+	out, runErr := runFanOut(t, logDir, 1, []string{"probe::" + probeCmd}, nil)
+	probeLog := filepath.Join(logDir, "probe.log")
+	probeOut, readErr := os.ReadFile(probeLog)
+
+	if runErr != nil {
+		t.Fatalf("run_fan_out worker did not receive a usable GIT_CONFIG_GLOBAL: %v\nharness output:\n%s\nprobe log (err=%v):\n%s",
+			runErr, out, readErr, probeOut)
+	}
+	if readErr != nil {
+		t.Fatalf("read probe log %s: %v\nharness output:\n%s", probeLog, readErr, out)
+	}
+	if !strings.Contains(string(probeOut), "GIT_CONFIG_GLOBAL_OK=") {
+		t.Fatalf("probe job did not confirm GIT_CONFIG_GLOBAL; probe log:\n%s\nharness output:\n%s", probeOut, out)
+	}
+}
+
+// runFanOut runs the live run_fan_out function of scripts/test-local-parallel
+// over jobspecs, with its job logs in logDir, and returns the shared output.
+// env holds extra "NAME=value" settings the script exports to its workers.
+func runFanOut(t *testing.T, logDir string, parallel int, jobspecs, env []string) ([]byte, error) {
+	t.Helper()
 	repoRoot := repoRoot(t)
 	scriptPath := filepath.Join(repoRoot, "scripts", "test-local-parallel")
 	data, err := os.ReadFile(scriptPath)
@@ -47,9 +72,15 @@ func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
 	}
 	fanOutBody := content[bodyStart : bodyStart+endIdx]
 
-	logDir := t.TempDir()
-	probeCmd := `if [ -n "${GIT_CONFIG_GLOBAL:-}" ] && [ -f "$GIT_CONFIG_GLOBAL" ] && [ -w "$GIT_CONFIG_GLOBAL" ]; then printf "GIT_CONFIG_GLOBAL_OK=%s\n" "$GIT_CONFIG_GLOBAL"; else printf "GIT_CONFIG_GLOBAL_MISSING\n"; exit 1; fi`
-
+	quoted := make([]string, 0, len(jobspecs))
+	for _, spec := range jobspecs {
+		quoted = append(quoted, shellQuote(spec))
+	}
+	exports := make([]string, 0, len(env))
+	for _, setting := range env {
+		name, value, _ := strings.Cut(setting, "=")
+		exports = append(exports, "export "+name+"="+shellQuote(value))
+	}
 	lines := []string{
 		"#!/usr/bin/env bash",
 		"set -euo pipefail",
@@ -59,8 +90,8 @@ func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
 		fanOutBody,
 		"}",
 		`gate_fd=""`,
-		"local_jobs=1",
-		"jobspecs=('probe::" + probeCmd + "')",
+		fmt.Sprintf("local_jobs=%d", parallel),
+		"jobspecs=(" + strings.Join(quoted, " ") + ")",
 		"export LOCAL_TEST_LOG_DIR=" + shellQuote(logDir),
 		`export TEST_LOCAL_NICE=""`,
 		"export TEST_LOCAL_GOPATH=" + shellQuote(goEnvValue(t, "GOPATH")),
@@ -68,6 +99,7 @@ func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
 		"export TEST_LOCAL_GOMODCACHE=" + shellQuote(goEnvValue(t, "GOMODCACHE")),
 		"export TEST_LOCAL_GOTMPDIR=" + shellQuote(goEnvValue(t, "GOTMPDIR")),
 		"export TEST_LOCAL_GOROOT=" + shellQuote(goEnvValue(t, "GOROOT")),
+		strings.Join(exports, "\n"),
 		"set +e",
 		"run_fan_out",
 		"status=$?",
@@ -79,18 +111,5 @@ func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
 		t.Fatalf("write harness script: %v", err)
 	}
 
-	out, runErr := testCommand("bash", harnessPath).CombinedOutput()
-	probeLog := filepath.Join(logDir, "probe.log")
-	probeOut, readErr := os.ReadFile(probeLog)
-
-	if runErr != nil {
-		t.Fatalf("run_fan_out worker did not receive a usable GIT_CONFIG_GLOBAL: %v\nharness output:\n%s\nprobe log (err=%v):\n%s",
-			runErr, out, readErr, probeOut)
-	}
-	if readErr != nil {
-		t.Fatalf("read probe log %s: %v\nharness output:\n%s", probeLog, readErr, out)
-	}
-	if !strings.Contains(string(probeOut), "GIT_CONFIG_GLOBAL_OK=") {
-		t.Fatalf("probe job did not confirm GIT_CONFIG_GLOBAL; probe log:\n%s\nharness output:\n%s", probeOut, out)
-	}
+	return testCommand("bash", harnessPath).CombinedOutput()
 }
