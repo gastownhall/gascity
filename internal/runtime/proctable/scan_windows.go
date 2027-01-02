@@ -36,6 +36,9 @@ func ScanBySessionIDForExecutables(id string, executables []string) ([]runtime.L
 	if err := windowsScanGuard(); err != nil {
 		return []runtime.LiveRuntime{}, err
 	}
+	if err := orphanScanGuard(id); err != nil {
+		return []runtime.LiveRuntime{}, err
+	}
 	table, err := readProcessTable()
 	if err != nil {
 		return []runtime.LiveRuntime{}, err
