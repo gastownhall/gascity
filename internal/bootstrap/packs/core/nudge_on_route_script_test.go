@@ -3,6 +3,7 @@
 package core
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,4 +222,84 @@ func TestNudgeOnRouteSeqCutAndCreatedEvents(t *testing.T) {
 			t.Fatalf("seq mark = %q, want 3 after reset", got)
 		}
 	})
+}
+
+// TestNudgeOnRouteKilledRunKeepsProgress pins the order's behavior under the
+// controller's order timeout. A run killed partway through a multi-routing
+// backlog (a slow `gc session nudge` under host load) must have persisted the
+// routings it finished: the next run resumes after them, so neither the seq
+// mark nor the dedup state is lost with the killed run, and one timeout costs
+// only that run's unfinished tail.
+func TestNudgeOnRouteKilledRunKeepsProgress(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; nudge-on-route.sh requires it")
+	}
+
+	dir := t.TempDir()
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	var events []string
+	for i, target := range []string{"a", "b", "c", "d"} {
+		events = append(events, fmt.Sprintf(
+			`{"seq":%d,"type":"bead.updated","actor":"gc","subject":"ga-%s","payload":{"bead":{"id":"ga-%s","status":"open","metadata":{"gc.routed_to":"gascity/%s"}}}}`,
+			i+1, target, target, target))
+	}
+	if err := os.WriteFile(eventsPath, []byte(strings.Join(events, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("write events: %v", err)
+	}
+	// The nudge to gascity/c kills the script (its parent) while the marker
+	// file exists, as the order timeout would; the call is logged first.
+	dieMarker := filepath.Join(dir, "die")
+	if err := os.WriteFile(dieMarker, nil, 0o644); err != nil {
+		t.Fatalf("write die marker: %v", err)
+	}
+	body := `if [ "$1" = session ] && [ "$2" = nudge ] && [ "$3" = gascity/c ] && [ -e '` + dieMarker + `' ]; then kill -9 $PPID; exit 1; fi
+` + cascadeFake{eventsPath: eventsPath, failDir: dir}.body()
+	binDir, logPath := fakeGCBin(t, body)
+	stateDir := filepath.Join(dir, "state")
+	run := func() error {
+		_, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
+			[]string{"GC_PACK_STATE_DIR=" + stateDir})
+		return err
+	}
+
+	if err := run(); err == nil {
+		t.Fatal("first run exited cleanly, want it killed at the nudge to gascity/c")
+	}
+	seq, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-seq"))
+	if err != nil {
+		t.Fatalf("read seq mark after killed run: %v", err)
+	}
+	if got := strings.TrimSpace(string(seq)); got != "2" {
+		t.Fatalf("seq mark after killed run = %q, want 2 (the last finished routing)", got)
+	}
+	state, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-state.json"))
+	if err != nil {
+		t.Fatalf("read dedup state after killed run: %v", err)
+	}
+	for _, key := range []string{"ga-a|gascity/a", "ga-b|gascity/b"} {
+		if !strings.Contains(string(state), key) {
+			t.Fatalf("dedup state after killed run lacks %q:\n%s", key, state)
+		}
+	}
+
+	if err := os.Remove(dieMarker); err != nil {
+		t.Fatalf("remove die marker: %v", err)
+	}
+	if err := run(); err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+	for target, want := range map[string]int{"gascity/a": 1, "gascity/b": 1, "gascity/c": 2, "gascity/d": 1} {
+		if got := countNudgesTo(t, logPath, target); got != want {
+			_, logged := countNudges(t, logPath)
+			t.Fatalf("nudges to %s = %d, want %d (a and b done before the kill; c retried once); gc calls:\n%s",
+				target, got, want, logged)
+		}
+	}
+	seq, err = os.ReadFile(filepath.Join(stateDir, "nudge-on-route-seq"))
+	if err != nil {
+		t.Fatalf("read seq mark after second run: %v", err)
+	}
+	if got := strings.TrimSpace(string(seq)); got != "4" {
+		t.Fatalf("seq mark after second run = %q, want 4", got)
+	}
 }
