@@ -67,6 +67,40 @@ func TestFactorySessionAndCatalogShareWorkerBoundary(t *testing.T) {
 	}
 }
 
+func TestFactoryObserveSessionByIDResolvesRuntimeHints(t *testing.T) {
+	store := beads.NewMemStore()
+	b, err := store.Create(beads.Bead{Type: sessionpkg.BeadType, Status: "open", Metadata: map[string]string{
+		"session_name": "provider-session", "state": "active", "provider": "stub",
+		"real_world_app_session_kind": "provider",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := runtime.NewFake()
+	if err := sp.Start(context.Background(), "provider-session", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	sp.Zombies["provider-session"] = true
+	var gotKind string
+	factory, err := NewFactory(FactoryConfig{
+		Store: store, Provider: sp, CityPath: t.TempDir(),
+		ResolveSessionRuntime: func(_ sessionpkg.Info, kind string, _ map[string]string) (*ResolvedRuntime, error) {
+			gotKind = kind
+			return &ResolvedRuntime{Hints: runtime.Config{ProcessNames: []string{"provider-process"}}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := factory.ObserveSessionByID(context.Background(), b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !obs.Running || obs.Alive || gotKind != "provider" {
+		t.Fatalf("observation = %+v, resolved kind = %q; want running runtime with an exited provider process", obs, gotKind)
+	}
+}
+
 func TestFactoryThreadsStaleKeyDetectionWaiterToSessionHandles(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
