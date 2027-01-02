@@ -1192,8 +1192,10 @@ func validManagedRuntimeState(
 	if !state.Running || state.Port <= 0 || state.PID <= 0 {
 		return false
 	}
-	expectedDataDir := filepath.Join(cityRoot, ".beads", "dolt")
-	if filepath.Clean(strings.TrimSpace(state.DataDir)) != filepath.Clean(expectedDataDir) {
+	// gc's runtime writer records the symlink-resolved data dir, so compare
+	// locations rather than spellings, as validDoltRuntimeStateIdentity does.
+	dataDir := strings.TrimSpace(state.DataDir)
+	if dataDir == "" || !pathutil.SamePath(dataDir, filepath.Join(cityRoot, ".beads", "dolt")) {
 		return false
 	}
 	host := managedCityHost()
