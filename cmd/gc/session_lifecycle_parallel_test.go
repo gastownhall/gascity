@@ -156,7 +156,7 @@ type taskWorkDirLiveListCountingStore struct {
 }
 
 func (s *taskWorkDirLiveListCountingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if query.Live && query.Status == "in_progress" && query.Assignee != "" {
+	if query.Live && query.Status == "in_progress" && (query.Assignee != "" || len(query.Assignees) > 0) {
 		s.liveInProgressAssigneeLists++
 	}
 	return s.Store.List(query)

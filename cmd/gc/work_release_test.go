@@ -935,7 +935,7 @@ type liveListCounter struct {
 }
 
 func (s *liveListCounter) List(q beads.ListQuery) ([]beads.Bead, error) {
-	if q.Live && q.Assignee != "" {
+	if q.Live && (q.Assignee != "" || len(q.Assignees) > 0) {
 		s.live++
 	}
 	return s.Store.List(q)

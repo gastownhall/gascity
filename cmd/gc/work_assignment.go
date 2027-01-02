@@ -116,12 +116,15 @@ func (w workAssignment) ReadyAssignedTo(assignee string, tierMode beads.TierMode
 // keeps a dead session bead from closing.
 func (w workAssignment) HasNonSessionWork(items []beads.Bead) bool {
 	for _, item := range items {
-		if sessionpkg.IsSessionBeadOrRepairable(item) || beadmail.IsMessageBead(item) {
-			continue
+		if isNonSessionWork(item) {
+			return true
 		}
-		return true
 	}
 	return false
+}
+
+func isNonSessionWork(item beads.Bead) bool {
+	return !sessionpkg.IsSessionBeadOrRepairable(item) && !beadmail.IsMessageBead(item)
 }
 
 // excludeMailMessageBeads filters mail message beads (beadmail.IsMessageBead)

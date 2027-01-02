@@ -328,7 +328,7 @@ func TestReconcileSessionBeads_KilledPoolSeatSkipsTheReleaseWithoutASnapshotClai
 	workflow := e.addWork(t, "open", e.seat.ID, map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow})
 	var startedReads int
 	e.store.afterList = func(q beads.ListQuery, _ []beads.Bead) {
-		if q.Status == "in_progress" && q.Assignee == e.seat.ID && q.TierMode == beads.TierBoth {
+		if q.Status == "in_progress" && queryIncludesAssignee(q, e.seat.ID) && q.TierMode == beads.TierBoth {
 			startedReads++
 		}
 	}
@@ -616,7 +616,7 @@ func TestReconcileSessionBeads_KilledPoolSeatWorkAssignedAfterReleaseRefusesTheC
 	e.store.afterList = func(q beads.ListQuery, _ []beads.Bead) {
 		mu.Lock()
 		defer mu.Unlock()
-		if late.ID == "" && q.Assignee == e.seat.ID && e.reload(t, unstarted.ID).Assignee == "" {
+		if late.ID == "" && queryIncludesAssignee(q, e.seat.ID) && e.reload(t, unstarted.ID).Assignee == "" {
 			late = e.addWork(t, "open", name, routedClaim())
 		}
 	}
