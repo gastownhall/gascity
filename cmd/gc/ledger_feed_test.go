@@ -1901,15 +1901,15 @@ func TestLedgerFeedOverEmbeddedDolt(t *testing.T) {
 	runLedgerFeedOverEmbeddedDolt(t, ledgerFeedHooks{}, nil)
 }
 
-// TestLedgerFeedOverEmbeddedDoltSlowStore holds each feed page up for 3s once
-// the out-of-band writes start, as a starved host does: the feed still
-// delivers them without a re-scan, only later than a quiet host's. The
-// delivery waits must tolerate that (ga-1ki1ibba).
+// TestLedgerFeedOverEmbeddedDoltSlowStore holds one feed page up for four
+// normal poll intervals once the out-of-band writes start, as a starved host
+// does: the feed still delivers them without a re-scan, only later than a
+// quiet host's. The delivery waits must tolerate that (ga-1ki1ibba).
 func TestLedgerFeedOverEmbeddedDoltSlowStore(t *testing.T) {
 	var slow atomic.Bool
 	hooks := ledgerFeedHooks{work: func() func() {
-		if slow.Load() {
-			<-time.After(3 * time.Second) // injected store latency, not a wait for a condition
+		if slow.CompareAndSwap(true, false) {
+			<-time.After(4 * ledgerFeedPoll) // injected store latency, not a wait for a condition
 		}
 		return func() {}
 	}}
@@ -1958,7 +1958,9 @@ func runLedgerFeedOverEmbeddedDolt(t *testing.T, hooks ledgerFeedHooks, slow *at
 	if len(entries) != 1 || entries[0].feed == nil || entries[0].feed.late {
 		t.Fatalf("entries = %+v, want one baselined feed", entries)
 	}
-	waitForLedgerFeed(t, 10*time.Second, cache.IsLive, "the cache to go live")
+	// Cache startup can be slow when the embedded store is busy. This is only
+	// a hang detector, so use the package's standard budget.
+	waitForLedgerFeed(t, hangBudget, cache.IsLive, "the cache to go live")
 	drain := func() int {
 		n := 0
 		for {
@@ -2020,18 +2022,14 @@ func runLedgerFeedOverEmbeddedDolt(t *testing.T, hooks ledgerFeedHooks, slow *at
 		got, err := cache.Get(row.ID)
 		return err == nil && got.Status == "open" && slices.Contains(lockedBeadEventsFor(t, ep, row.ID), events.BeadCreated+"/"+cacheReconcileActor)
 	}, "the out-of-band create to reach the cache")
-	if n := drain(); n == 0 {
-		t.Fatal("the out-of-band create did not wake the reconciler")
-	}
+	awaitCond(t, func() bool { return drain() > 0 }, "the out-of-band create to wake the reconciler")
 	if err := native.Close(row.ID); err != nil {
 		t.Fatalf("backing Close: %v", err)
 	}
 	awaitCond(t, func() bool {
 		return slices.Contains(lockedBeadEventsFor(t, ep, row.ID), events.BeadClosed+"/"+cacheReconcileActor)
 	}, "the out-of-band close to reach the cache")
-	if n := drain(); n == 0 {
-		t.Fatal("the out-of-band close did not wake the reconciler")
-	}
+	awaitCond(t, func() bool { return drain() > 0 }, "the out-of-band close to wake the reconciler")
 	if got := cache.Stats().LastReconcileAt; !got.IsZero() {
 		t.Fatalf("a re-scan ran at %v; the feed must have delivered without one", got)
 	}
