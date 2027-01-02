@@ -74,7 +74,7 @@ func newH5Env(t *testing.T) *h5Env {
 	if err := os.MkdirAll(e.pulls, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(e.bin, "gh"), []byte(h5GhStub), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(e.bin, "gh"), []byte(h5GhStub), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return e
@@ -144,7 +144,7 @@ git -C "$dir" rev-parse HEAD >"$dir/../b.sha"
 `
 	root2 := t.TempDir()
 	fixture := filepath.Join(root2, "fixture.sh")
-	if err := os.WriteFile(fixture, []byte(fixtureScript), 0o755); err != nil {
+	if err := writeFixtureFile(fixture, []byte(fixtureScript), 0o755); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
 	dir = filepath.Join(root2, "worker-repo")

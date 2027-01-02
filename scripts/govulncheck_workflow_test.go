@@ -62,7 +62,7 @@ func TestGovulncheckGateReportsWhatItFails(t *testing.T) {
 				}
 			}
 			stub := "#!/bin/sh\necho 'Vulnerability #1: GO-2026-0001'\necho '    stub finding body'\nexit \"$STUB_STATUS\"\n"
-			if err := os.WriteFile(filepath.Join(bin, "govulncheck"), []byte(stub), 0o755); err != nil {
+			if err := writeFixtureFile(filepath.Join(bin, "govulncheck"), []byte(stub), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			summary := filepath.Join(dir, "summary")

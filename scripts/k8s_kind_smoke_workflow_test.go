@@ -620,7 +620,7 @@ func kindSmokeSandbox(t *testing.T) string {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(destination, body, 0o755)
+			return writeFixtureFile(destination, body, 0o755)
 		})
 		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)

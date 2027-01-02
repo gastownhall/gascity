@@ -391,7 +391,7 @@ func TestRBEForkCredentialRetries(t *testing.T) {
 		"curl":  rbeForkMintCertStub,
 		"sleep": "#!/bin/sh\necho \"sleep $*\" >>\"$RBE_TEST_MINT_LOG\"\n",
 	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+		if err := writeFixtureFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -587,7 +587,7 @@ func TestRBEHotPrecheckInput(t *testing.T) {
 		t.Helper()
 		dir := t.TempDir()
 		step := filepath.Join(dir, "check.sh")
-		if err := os.WriteFile(step, []byte(check.Run), 0o755); err != nil {
+		if err := writeFixtureFile(step, []byte(check.Run), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		tmp := filepath.Join(dir, "tmp")
@@ -673,7 +673,7 @@ func TestRBEHotPrecheckInput(t *testing.T) {
 	runInput := func(digest, actor, canary string) (string, error) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "input.sh")
-		if err := os.WriteFile(path, []byte(input.Run), 0o755); err != nil {
+		if err := writeFixtureFile(path, []byte(input.Run), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		summary := filepath.Join(dir, "summary")

@@ -545,7 +545,7 @@ func TestRealtimeAlertMatchesTheRealtimeLanes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(realtimeAlertGHStub), 0o755); err != nil {
+			if err := writeFixtureFile(filepath.Join(bin, "gh"), []byte(realtimeAlertGHStub), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			issues := tc.issues

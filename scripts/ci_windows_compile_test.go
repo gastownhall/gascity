@@ -524,7 +524,7 @@ func newWindowsCompileFixture(t *testing.T, rootPackages, darwinPackages, toolPa
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "go"), append([]byte("#!"+python+"\n"), double...), 0o700); err != nil {
+	if err := writeFixtureFile(filepath.Join(bin, "go"), append([]byte("#!"+python+"\n"), double...), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	log := filepath.Join(root, "go-calls.jsonl")
@@ -626,7 +626,7 @@ func copyWindowsRunnerReferences(t *testing.T, root, source string) {
 		if err := os.MkdirAll(filepath.Dir(copyPath), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(copyPath, data, 0o700); err != nil {
+		if err := writeFixtureFile(copyPath, data, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}

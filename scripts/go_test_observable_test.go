@@ -62,11 +62,11 @@ if [ "$1" = "list" ]; then
 fi
 exec %q "$@"
 `, probeLog, realGo)
-	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte(fakeGo), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(fakeBin, "go"), []byte(fakeGo), 0o755); err != nil {
 		t.Fatalf("write fake go: %v", err)
 	}
 	fakeGetconf := fmt.Sprintf("#!/bin/sh\nprintf 'getconf\\n' >> %q\nexit 1\n", probeLog)
-	if err := os.WriteFile(filepath.Join(fakeBin, "getconf"), []byte(fakeGetconf), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(fakeBin, "getconf"), []byte(fakeGetconf), 0o755); err != nil {
 		t.Fatalf("write fake getconf: %v", err)
 	}
 	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -275,7 +275,7 @@ if [ "$1" = "test" ] && [ "$2" = "-json" ]; then
 fi
 exit 99
 `, moduleStatus, moduleStatus, eventsFile, productStatus)
-	if err := os.WriteFile(fakeGo, []byte(fakeGoScript), 0o755); err != nil {
+	if err := writeFixtureFile(fakeGo, []byte(fakeGoScript), 0o755); err != nil {
 		t.Fatalf("write fake go: %v", err)
 	}
 
@@ -426,7 +426,7 @@ if [ "$1" = "list" ]; then printf 'github.com/gastownhall/gascity\n'; exit 0; fi
 if [ "$1" = "test" ] && [ "$2" = "-json" ]; then cat %q; exit %d; fi
 exit 99
 `, f.events, productStatus)
-	if err := os.WriteFile(filepath.Join(f.bin, "go"), []byte(script), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(f.bin, "go"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -718,7 +718,7 @@ func TestGoTestObservableHousekeepingFailureKeepsProductResult(t *testing.T) { /
 		t.Run(fmt.Sprintf("status-%d", productStatus), func(t *testing.T) {
 			f := newObservableLogFixture(t, `{"Action":"pass","Package":"example","Elapsed":0.1}`+"\n", productStatus)
 			find := filepath.Join(f.bin, "find")
-			if err := os.WriteFile(find, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			if err := writeFixtureFile(find, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			path, output := f.run(t, nil, productStatus)
@@ -779,7 +779,7 @@ func TestGoTestObservableDeleteFailureWarnsAndKeepsProductResult(t *testing.T) {
 				t.Fatal(err)
 			}
 			ageObservableFile(t, old, 4321)
-			if err := os.WriteFile(filepath.Join(f.bin, "rm"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			if err := writeFixtureFile(filepath.Join(f.bin, "rm"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			path, output := f.run(t, nil, productStatus)
@@ -847,7 +847,7 @@ if [ "$1" = "test" ]; then
 fi
 exit 99
 `
-	if err := os.WriteFile(filepath.Join(f.bin, "go"), []byte(blockingGo), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(f.bin, "go"), []byte(blockingGo), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cmd := f.command(t, nil)

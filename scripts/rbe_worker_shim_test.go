@@ -169,7 +169,7 @@ func rbeWorkerFixture(t *testing.T) (dir, mainSHA, offMainSHA string) {
 	t.Helper()
 	root := t.TempDir()
 	fixture := filepath.Join(root, "fixture.sh")
-	if err := os.WriteFile(fixture, []byte(localUpstreamFixture), 0o755); err != nil {
+	if err := writeFixtureFile(fixture, []byte(localUpstreamFixture), 0o755); err != nil {
 		t.Fatalf("write fixture script: %v", err)
 	}
 	upstream := filepath.Join(root, "upstream")
@@ -200,7 +200,7 @@ func rbeWorkerFetchCopy(t *testing.T, upstream, pinfile, pinContent string) stri
 	script = strings.Replace(script, want, "url=file://"+upstream, 1)
 	dir := t.TempDir()
 	copyPath := filepath.Join(dir, "fetch.sh")
-	if err := os.WriteFile(copyPath, []byte(script), 0o755); err != nil {
+	if err := writeFixtureFile(copyPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fetch.sh copy: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, pinfile), []byte(pinContent+"\n"), 0o644); err != nil {
@@ -344,7 +344,7 @@ func TestRBEWorkerFetchFileSchemeRequiresTestFlag(t *testing.T) {
 	// with a growing backoff, and a protocol refusal fails every attempt
 	// the same way; this keeps the test from waiting out that backoff.
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := writeFixtureFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write sleep stub: %v", err)
 	}
 	env := append(os.Environ(),
@@ -399,7 +399,7 @@ git -C "$dir" rev-parse HEAD >"$dir/../main.sha"
 func TestRBEWorkerFetchIgnoresAFilterDriverFromConfig(t *testing.T) {
 	root := t.TempDir()
 	fixture := filepath.Join(root, "fixture.sh")
-	if err := os.WriteFile(fixture, []byte(filterDriverUpstreamFixture), 0o755); err != nil {
+	if err := writeFixtureFile(fixture, []byte(filterDriverUpstreamFixture), 0o755); err != nil {
 		t.Fatalf("write fixture script: %v", err)
 	}
 	upstream := filepath.Join(root, "upstream")
@@ -419,7 +419,7 @@ func TestRBEWorkerFetchIgnoresAFilterDriverFromConfig(t *testing.T) {
 	marker := filepath.Join(root, "evil-ran")
 	filterScript := filepath.Join(root, "evil-filter.sh")
 	filterBody := "#!/bin/sh\necho ran >>" + marker + "\ncat\n"
-	if err := os.WriteFile(filterScript, []byte(filterBody), 0o755); err != nil {
+	if err := writeFixtureFile(filterScript, []byte(filterBody), 0o755); err != nil {
 		t.Fatalf("write filter script: %v", err)
 	}
 	home := filepath.Join(root, "home")
@@ -521,7 +521,7 @@ func rbeWorkerRefusalFixture(t *testing.T) refusalFixture {
 	t.Helper()
 	root := t.TempDir()
 	fixture := filepath.Join(root, "fixture.sh")
-	if err := os.WriteFile(fixture, []byte(refusalUpstreamFixture), 0o755); err != nil {
+	if err := writeFixtureFile(fixture, []byte(refusalUpstreamFixture), 0o755); err != nil {
 		t.Fatalf("write fixture script: %v", err)
 	}
 	upstream := filepath.Join(root, "upstream")
@@ -602,7 +602,7 @@ dir=${1:?} upstream=${2:?}
 git init -q "$dir"
 git -C "$dir" fetch -q --no-tags "$upstream" "+refs/heads/*:refs/remotes/origin/*"
 `
-	if err := os.WriteFile(seed, []byte(seedScript), 0o755); err != nil {
+	if err := writeFixtureFile(seed, []byte(seedScript), 0o755); err != nil {
 		t.Fatalf("write seed.sh: %v", err)
 	}
 	if _, stderr, err := runRBEScript(runnerTemp, os.Environ(), seed, clone, upstream); err != nil {
@@ -612,7 +612,7 @@ git -C "$dir" fetch -q --no-tags "$upstream" "+refs/heads/*:refs/remotes/origin/
 	// Confirm the object is present before fetch.sh ever runs: decouples
 	// "it's fetched" from fetch.sh's own behavior.
 	catFile := filepath.Join(t.TempDir(), "cat-file.sh")
-	if err := os.WriteFile(catFile, []byte("#!/usr/bin/env bash\nset -euo pipefail\ngit -C \"$1\" cat-file -e \"$2^{commit}\"\n"), 0o755); err != nil {
+	if err := writeFixtureFile(catFile, []byte("#!/usr/bin/env bash\nset -euo pipefail\ngit -C \"$1\" cat-file -e \"$2^{commit}\"\n"), 0o755); err != nil {
 		t.Fatalf("write cat-file.sh: %v", err)
 	}
 	if _, stderr, err := runRBEScript(clone, os.Environ(), catFile, clone, offMainSHA); err != nil {
@@ -625,7 +625,7 @@ git -C "$dir" fetch -q --no-tags "$upstream" "+refs/heads/*:refs/remotes/origin/
 	if noWipe == content {
 		t.Fatalf("fetch.sh: no rm -rf \"$dir\" line to remove for this test")
 	}
-	if err := os.WriteFile(script, []byte(noWipe), 0o755); err != nil {
+	if err := writeFixtureFile(script, []byte(noWipe), 0o755); err != nil {
 		t.Fatalf("rewrite fetch.sh copy: %v", err)
 	}
 
@@ -718,7 +718,7 @@ func TestRBEWorkerFetchRefusesSymlinks(t *testing.T) {
 		t.Run(variant, func(t *testing.T) {
 			root := t.TempDir()
 			fixture := filepath.Join(root, "fixture.sh")
-			if err := os.WriteFile(fixture, []byte(symlinkUpstreamFixture), 0o755); err != nil {
+			if err := writeFixtureFile(fixture, []byte(symlinkUpstreamFixture), 0o755); err != nil {
 				t.Fatalf("write fixture script: %v", err)
 			}
 			upstream := filepath.Join(root, "upstream")
@@ -997,7 +997,7 @@ git -C "$dir" checkout -q main
 func TestRBEWorkerFetchCanary(t *testing.T) {
 	root := t.TempDir()
 	fixture := filepath.Join(root, "fixture.sh")
-	if err := os.WriteFile(fixture, []byte(canaryUpstreamFixture), 0o755); err != nil {
+	if err := writeFixtureFile(fixture, []byte(canaryUpstreamFixture), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	upstream := filepath.Join(root, "upstream")
