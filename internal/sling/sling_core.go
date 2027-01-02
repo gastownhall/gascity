@@ -827,6 +827,7 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 			}
 			wfResult, wfErr := doStartGraphWorkflow(mResult.RootID, "", beadID, SlingMergeStrategy(opts.Merge, beadID, deps, a), a, method, deps)
+			wfResult.SourceBeadID = beadID
 			wfResult.FormulaName = formulaName
 			if wfErr != nil {
 				// Same store the snapshot was taken from and the replacement
@@ -1280,6 +1281,7 @@ func doStartGraphWorkflow(rootID, sourceBeadID, workBeadID, mergeStrategy string
 	result.Target = a.QualifiedName()
 	result.Method = method
 	result.WorkflowID = rootID
+	result.SourceBeadID = sourceBeadID
 	result.BeadID = rootID
 
 	SlingTracef("workflow-start begin root=%s source=%s agent=%s method=%s", rootID, sourceBeadID, a.QualifiedName(), method)

@@ -458,16 +458,39 @@ func TestBuildSlingCommand(t *testing.T) {
 	}
 }
 
+func TestPrintSlingResultAttachedWorkflowSourceBead(t *testing.T) {
+	for _, method := range []string{"on-formula", "default-on-formula"} {
+		for _, sourceID := range []string{"source-1", ""} {
+			t.Run(method+"/"+sourceID, func(t *testing.T) {
+				var stdout bytes.Buffer
+				printSlingResult(sling.SlingResult{
+					Method: method, BeadID: "workflow-1", WorkflowID: "workflow-1",
+					SourceBeadID: sourceID, FormulaName: "mol-do-work",
+				}, &stdout, io.Discard)
+				wantID := sourceID
+				if wantID == "" {
+					wantID = "workflow-1"
+				}
+				want := "Attached workflow workflow-1 (formula \"mol-do-work\") to " + wantID + "\n"
+				if got := stdout.String(); got != want {
+					t.Fatalf("output = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 func TestSlingJSONFromResult(t *testing.T) {
 	result := sling.SlingResult{
-		Target:      "repo-a/polecat",
-		Method:      "formula",
-		BeadID:      "repo-a-1",
-		FormulaName: "pack-review",
-		WorkflowID:  "wf-1",
-		ConvoyID:    "convoy-1",
-		Routed:      1,
-		NudgeAgent:  &config.Agent{Name: "polecat", Dir: "repo-a"},
+		Target:       "repo-a/polecat",
+		Method:       "formula",
+		BeadID:       "repo-a-1",
+		FormulaName:  "pack-review",
+		WorkflowID:   "wf-1",
+		SourceBeadID: "source-1",
+		ConvoyID:     "convoy-1",
+		Routed:       1,
+		NudgeAgent:   &config.Agent{Name: "polecat", Dir: "repo-a"},
 	}
 
 	got := slingJSONFromResult(result)
@@ -477,8 +500,40 @@ func TestSlingJSONFromResult(t *testing.T) {
 	if got.Target != "repo-a/polecat" || got.BeadID != "repo-a-1" || got.Formula != "pack-review" {
 		t.Fatalf("payload = %+v, want target/bead/formula refs", got)
 	}
+	if got.SourceBeadID != "source-1" {
+		t.Fatalf("source bead = %q, want source-1", got.SourceBeadID)
+	}
 	if !got.Routed || !got.Queued || got.WorkflowID != "wf-1" || got.ConvoyID != "convoy-1" {
 		t.Fatalf("payload = %+v, want routed queued workflow convoy refs", got)
+	}
+}
+
+func TestSlingJSONSourceBeadID(t *testing.T) {
+	for _, sourceID := range []string{"source-1", ""} {
+		t.Run(sourceID, func(t *testing.T) {
+			payload := slingJSONFromResult(sling.SlingResult{
+				BeadID: "workflow-1", WorkflowID: "workflow-1", SourceBeadID: sourceID,
+			})
+			data, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Decode only the string references; the payload also contains booleans.
+			var refs struct {
+				BeadID       string `json:"bead_id"`
+				WorkflowID   string `json:"workflow_id"`
+				SourceBeadID string `json:"source_bead_id"`
+			}
+			if err := json.Unmarshal(data, &refs); err != nil {
+				t.Fatal(err)
+			}
+			if refs.BeadID != "workflow-1" || refs.WorkflowID != "workflow-1" || refs.SourceBeadID != sourceID {
+				t.Fatalf("JSON references = %+v", refs)
+			}
+			if present := bytes.Contains(data, []byte(`"source_bead_id"`)); present != (sourceID != "") {
+				t.Fatalf("source_bead_id presence in %s does not match source %q", data, sourceID)
+			}
+		})
 	}
 }
 

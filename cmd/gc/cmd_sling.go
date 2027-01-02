@@ -1031,7 +1031,11 @@ func printSlingResult(result sling.SlingResult, stdout, _ io.Writer) {
 	if result.WorkflowID != "" {
 		switch result.Method {
 		case "on-formula", "default-on-formula":
-			fmt.Fprintf(stdout, "Attached workflow %s (formula %q) to %s\n", result.WorkflowID, result.FormulaName, result.BeadID) //nolint:errcheck
+			sourceBeadID := result.SourceBeadID
+			if sourceBeadID == "" {
+				sourceBeadID = result.BeadID
+			}
+			fmt.Fprintf(stdout, "Attached workflow %s (formula %q) to %s\n", result.WorkflowID, result.FormulaName, sourceBeadID) //nolint:errcheck
 		default:
 			fmt.Fprintf(stdout, "Started workflow %s (formula %q) → %s\n", result.WorkflowID, result.FormulaName, result.Target) //nolint:errcheck
 		}
@@ -1295,6 +1299,7 @@ type slingJSONResult struct {
 	Formula       string                 `json:"formula,omitempty"`
 	MoleculeID    string                 `json:"molecule_id,omitempty"`
 	WorkflowID    string                 `json:"workflow_id,omitempty"`
+	SourceBeadID  string                 `json:"source_bead_id,omitempty"`
 	ConvoyID      string                 `json:"convoy_id,omitempty"`
 	Routed        bool                   `json:"routed"`
 	Queued        bool                   `json:"queued"`
@@ -1333,6 +1338,7 @@ func slingJSONFromResult(result sling.SlingResult) slingJSONResult {
 		Formula:       result.FormulaName,
 		MoleculeID:    result.WispRootID,
 		WorkflowID:    result.WorkflowID,
+		SourceBeadID:  result.SourceBeadID,
 		ConvoyID:      result.ConvoyID,
 		Routed:        result.Routed > 0 || (!result.Idempotent && result.BeadID != "" && !result.DryRun),
 		Queued:        result.NudgeAgent != nil,
