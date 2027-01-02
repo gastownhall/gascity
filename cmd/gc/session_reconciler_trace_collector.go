@@ -700,7 +700,11 @@ func (c *SessionReconcilerTraceCycle) RecordDecision(site TraceSiteCode, reason 
 			rec.Fields[k] = v
 		}
 	}
-	if _, ok := c.detailSource(template); !ok {
+	// A restart can otherwise wait a full pass without a visible cause.
+	if site == TraceSiteReconcilerRestart {
+		rec.TraceMode = TraceModeBaseline
+		rec.TraceSource = TraceSourceAlwaysOn
+	} else if _, ok := c.detailSource(template); !ok {
 		if c.ensureAutoArm(template, reason, outcome) {
 			rec.TraceSource = TraceSource(c.sourceFor(template))
 		} else {

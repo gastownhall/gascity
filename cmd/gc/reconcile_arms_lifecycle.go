@@ -83,7 +83,9 @@ func armRestartRequested(r *rowFacts) (intent, bool) {
 // (the #7879 review; legacy clears it).
 func (r *rowFacts) restartPending() bool {
 	// The runtime-marker clause is deprecated (runtimeRestartRequested).
-	return (r.rowRestartRequested() || r.runtimeRestartRequested() && !r.pinnedCollateral()) && !operatorDormantStop(r.row.Info, r.w.Now) && !r.drained()
+	_, _, committed := resetPendingCommittedAtInfo(r.row.Info)
+	resetLive := committed && !r.row.Info.PendingCreateClaim && r.entry != nil && r.entry.Liveness.alive()
+	return (resetLive || r.rowRestartRequested() || r.runtimeRestartRequested() && !r.pinnedCollateral()) && !operatorDormantStop(r.row.Info, r.w.Now) && !r.drained()
 }
 
 // pinnedMarkerClear reports legacy's pinned skip of the runtime's own
