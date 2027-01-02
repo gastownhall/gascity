@@ -787,8 +787,10 @@ fi
 # process, so report reachability of the remote server rather than the
 # local-process "not running" signal that would misread as a downed server
 # (su-deol8).
-if [ "$server_running" = true ]; then
+if [ "$server_running" = true ] && [ "$server_reachable" = true ]; then
   echo "Server: running (PID $server_pid, port $GC_DOLT_PORT, latency ${server_latency}ms)"
+elif [ "$server_running" = true ]; then
+  echo "Server: running but not answering queries (PID $server_pid, port $GC_DOLT_PORT; SELECT 1 failed or timed out)"
 elif [ "$is_external" = true ] && [ "$server_reachable" = true ]; then
   echo "Server: external endpoint reachable ($host:$GC_DOLT_PORT, latency ${server_latency}ms)"
 elif [ "$is_external" = true ]; then
