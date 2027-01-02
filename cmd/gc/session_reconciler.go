@@ -4326,7 +4326,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// that excludes reset_committed_at, so that durable next-tick marker stays off
 		// this tick's snapshot exactly as the old raw refresh kept it off; #2345.)
 		infoAsleepDrift := infoByID[id]
-		skipAsleepDriftRepair := driftRestartedInPlace ||
+		// A held restart is still queued even after its ordinary lease expires.
+		// Repairing it as asleep would discard its resume key and skip this wave.
+		skipAsleepDriftRepair := driftRestartedInPlace || (capacityHeld && pendingCreateQueuedOrCreatingState(infoAsleepDrift.MetadataState)) ||
 			pendingResumePreservingNamedRestartInfo(infoAsleepDrift, clk, startupTimeout)
 		if !alive && desired && isNamedSessionInfo(infoByID[id]) && !skipAsleepDriftRepair {
 			template := tp.TemplateName
@@ -4983,6 +4985,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				tp:         target.tp,
 				order:      len(startCandidates),
 				configured: configuredNames[name],
+				hasWork:    decision.HasAssignedWork,
 			})
 		}
 

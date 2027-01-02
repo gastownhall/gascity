@@ -60,6 +60,17 @@ type startDeferralPass struct {
 // newStartDeferralMemo returns an empty memo.
 func newStartDeferralMemo() *startDeferralMemo { return &startDeferralMemo{} }
 
+// previousDeferrals returns a read-only snapshot for ordering every wave
+// in a pass. finish replaces the published map and never mutates it.
+func (m *startDeferralMemo) previousDeferrals() map[string]struct{} {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.committed
+}
+
 // beginPass opens a run whose planning snapshot contained the never-started
 // pending creates in seen. A nil memo returns a nil pass.
 func (m *startDeferralMemo) beginPass(seen map[string]struct{}) *startDeferralPass {
