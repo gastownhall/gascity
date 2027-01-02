@@ -455,6 +455,16 @@ stubbed `ExecRunner`) with no external infrastructure dependencies. See
   escalation from its persisted attempt count; it does not restart the
   grace window.
 
+- **A heartbeat keeps an undesired pool seat**: while the same hold is in
+  force, a pool seat that leaves the desired set (a scale-down, or its work
+  moving to another pool) is not drained as orphaned, and an orphaned drain
+  already in flight is canceled, until the hold lapses unrenewed. The seat
+  keeps its slot, so an agent that keeps renewing its heartbeat defers
+  scale-down. Named sessions, removing the agent from config, suspending the
+  agent, its rig or the city, and a hold beside an operator's sleep reason
+  (`user-hold`, `killed`, `city-stop`) are not kept; the agent's own
+  drain-ack still stops the seat.
+
 - **Order dispatch goroutines are drained on controller exit**:
   Each due order launches a goroutine whose completion is tracked
   by an in-flight counter and channel signal. Controller shutdown

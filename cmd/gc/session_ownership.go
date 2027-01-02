@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -27,6 +28,11 @@ import (
 //     the claim becomes visible;
 //   - the no-wake-reason / idle drain (reconcileSessionBeads, !shouldWake &&
 //     alive arm).
+//
+// The orphaned drain also keeps a seat an agent heartbeat holds
+// (heartbeatKeepsUndesiredSeat, #6173): the held seat is excluded from new
+// work, so the desired set stops holding it, but the heartbeat says the run on
+// it is still going.
 //
 // Intent-class stops (user suspend or kill, agent removed from config, city
 // stop, config drift, max-age, the agent's own drain-ack, execution-stalled)
@@ -56,6 +62,38 @@ func liveClaimVetoApplies(cityPath string, cfg *config.City, info sessionpkg.Inf
 		return false
 	}
 	return !isAgentEffectivelySuspendedWith(cfg, cityPath, agentCfg, suspState)
+}
+
+// heartbeatKeepsUndesiredSeat reports whether an agent heartbeat
+// (Disposition.HeartbeatHeld) keeps info, a live seat the desired set no
+// longer holds, from its orphaned drain. Its scope is the live-claim veto's
+// (liveClaimVetoApplies): removing the agent from config or suspending it
+// still drains the seat.
+func heartbeatKeepsUndesiredSeat(cityPath string, cfg *config.City, info sessionpkg.Info, suspState suspensionstate.State, now time.Time) bool {
+	return heartbeatHoldsConfiguredPoolSeat(cfg, info, now) &&
+		liveClaimVetoApplies(cityPath, cfg, info, suspState)
+}
+
+// heartbeatHoldsConfiguredPoolSeat is the pure half of
+// heartbeatKeepsUndesiredSeat, without the suspension read: an agent heartbeat
+// holds info, a pool-managed, non-named seat whose agent is configured. A hold
+// beside an operator's sleep reason (Disposition.Reason: user-hold, killed,
+// city-stop) is the operator's, not a heartbeat, even with no sleep_intent. The
+// v2 decide uses it alone, because its allocation already classifies a
+// suspended agent's, rig's or city's seat as a suspended drain, never an
+// orphaned one.
+func heartbeatHoldsConfiguredPoolSeat(cfg *config.City, info sessionpkg.Info, now time.Time) bool {
+	if cfg == nil || !isPoolManagedSessionInfo(info) || isNamedSessionInfo(info) || sessionAgentConfigInfo(cfg, info) == nil {
+		return false
+	}
+	d := sessionpkg.DispositionOfInfo(info)
+	return d.HeartbeatHeld(now) && d.Reason == ""
+}
+
+// heartbeatHeldUntil is info's heartbeat hold read off its Disposition, in the
+// form `gc runtime heartbeat` prints, for the heartbeat keep's traces.
+func heartbeatHeldUntil(info sessionpkg.Info) string {
+	return sessionpkg.DispositionOfInfo(info).Heartbeat.UTC().Format(time.RFC3339)
 }
 
 // sessionOwnsLiveClaim reports whether the session still owns the work bead it
