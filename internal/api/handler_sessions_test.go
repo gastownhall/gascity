@@ -1389,6 +1389,121 @@ func TestHandleSessionGetAllowsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T)
 	}
 }
 
+// TestHandleSessionGetKeepsKnownCodexKeyTelemetryExact: sessions A and B run in
+// one directory, each with its own Codex key. A get of B answers with B's model
+// and context or with none, never with A's, through both get handlers.
+func TestHandleSessionGetKeepsKnownCodexKeyTelemetryExact(t *testing.T) {
+	const (
+		keyA = "019e9966-aaaa-7000-8000-26a2dd7e15b3"
+		keyB = "019e9966-bbbb-7000-8000-26a2dd7e15b3"
+	)
+	for _, tc := range []struct {
+		name     string
+		symlink  bool // B starts through a symlink; Codex records the physical directory
+		bNewest  bool
+		bMissing bool
+	}{
+		{name: "other rollout newest"},
+		{name: "own rollout newest", bNewest: true},
+		{name: "own rollout missing", bMissing: true},
+		{name: "symlink, other rollout newest", symlink: true},
+		{name: "symlink, own rollout newest", symlink: true, bNewest: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			searchBase := newHermeticCodexSessionSearchPath(t)
+			t.Setenv("USERPROFILE", os.Getenv("HOME"))
+			workDir := t.TempDir()
+			workDirB, recordedB := workDir, workDir
+			if tc.symlink {
+				workDirB = filepath.Join(t.TempDir(), "release")
+				if err := os.Symlink(workDir, workDirB); err != nil {
+					t.Skipf("symlink not available: %v", err)
+				}
+				var err error
+				if recordedB, err = filepath.EvalSymlinks(workDirB); err != nil {
+					t.Fatalf("EvalSymlinks: %v", err)
+				}
+			}
+
+			mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+			create := func(title, dir, key string) string {
+				t.Helper()
+				info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: title, Command: "codex", WorkDir: dir, Provider: "remote-openai", ExtraMeta: map[string]string{"session_origin": "manual", "provider_kind": "codex"}})
+				if err != nil {
+					t.Fatalf("Create %s: %v", title, err)
+				}
+				if err := mgr.PersistSessionKey(info.ID, key); err != nil {
+					t.Fatalf("PersistSessionKey %s: %v", title, err)
+				}
+				return info.ID
+			}
+			create("A", workDir, keyA)
+			idB := create("B", workDirB, keyB)
+
+			now := time.Now()
+			rollout := func(key, dir, model string, inputTokens, cachedInputTokens int, written time.Time) {
+				t.Helper()
+				writeCanonicalCodexTelemetryRollout(t, searchBase, now, key, dir, model, inputTokens, cachedInputTokens)
+				paths, err := filepath.Glob(filepath.Join(searchBase, "*", "*", "*", "rollout-*-"+key+".jsonl"))
+				if err != nil || len(paths) != 1 {
+					t.Fatalf("rollout of %s = %v, %v; want one", key, paths, err)
+				}
+				if err := os.Chtimes(paths[0], written, written); err != nil {
+					t.Fatalf("Chtimes: %v", err)
+				}
+			}
+			rollout(keyA, workDir, "gpt-5.4", 25_840, 5_840, now.Add(-time.Minute))
+			if !tc.bMissing {
+				written := now.Add(-time.Hour)
+				if tc.bNewest {
+					written = now
+				}
+				rollout(keyB, recordedB, "gpt-5.5", 129_200, 29_200, written)
+			}
+
+			srv := New(fs)
+			srv.sessionLogSearchPaths = []string{searchBase}
+			for _, view := range []struct {
+				name, path string
+				handler    http.Handler
+			}{
+				{name: "city", path: cityURL(fs, "/session/") + idB, handler: newTestCityHandlerWith(t, fs, srv)},
+				{name: "legacy", path: "/v0/session/" + idB, handler: srv.legacySessionHandler()},
+			} {
+				t.Run(view.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					view.handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, view.path, nil))
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+					}
+					var resp sessionResponse
+					if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+						t.Fatalf("decode: %v", err)
+					}
+					if resp.ID != idB || !resp.Running {
+						t.Fatalf("session = %q running=%t, want %q running", resp.ID, resp.Running, idB)
+					}
+					got := fmt.Sprintf("model=%q", resp.Model)
+					if resp.ContextPct != nil {
+						got += fmt.Sprintf(" context_pct=%d", *resp.ContextPct)
+					}
+					if resp.ContextWindow != nil {
+						got += fmt.Sprintf(" context_window=%d", *resp.ContextWindow)
+					}
+					want := `model=""`
+					if !tc.bMissing {
+						want = fmt.Sprintf(`model="gpt-5.5" context_pct=50 context_window=%d`, codexTestContextWindow)
+					}
+					if got != want {
+						t.Errorf("telemetry of B: %s, want %s", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestHandleSessionListActiveBeadUsesCachedListWhenAvailable(t *testing.T) {
 	fs := newSessionFakeState(t)
 	store := &cachedOnlyListStoreForSessionTest{MemStore: beads.NewMemStore(), blockList: true}

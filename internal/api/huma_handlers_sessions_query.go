@@ -187,7 +187,7 @@ func (s *Server) humaHandleSessionGet(ctx context.Context, input *SessionGetInpu
 	}
 	wantPeek := input.Peek && !input.PeekStrict
 	resp := sessionResponseWithReason(info, pr, cfg, s.state.SessionProvider(), strings.TrimSpace(s.state.CityPath()) != "")
-	s.enrichSessionResponse(&resp, info, cfg, sp, wantPeek, nil, true, input.PeekLines)
+	s.enrichSessionResponse(&resp, info, cfg, sp, wantPeek, nil, sessionGetAllowsWorkdirTranscript(info, cfg), input.PeekLines)
 	if input.PeekStrict {
 		resp.LastOutput = strictOutput
 	}
