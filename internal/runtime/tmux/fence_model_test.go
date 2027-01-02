@@ -39,6 +39,7 @@ type fenceModel struct {
 
 	buffers map[string]string
 	bare    [][]string // send-keys/paste-buffer argv run outside if-shell
+	guarded [][]string // send-keys/paste-buffer argv run inside if-shell
 	events  []string   // input that reached the pane
 	calls   [][]string
 	guards  int
@@ -206,6 +207,8 @@ func (m *fenceModel) dispatch(args []string, nested bool) (string, error) {
 	case "send-keys", "paste-buffer":
 		if !nested {
 			m.bare = append(m.bare, slices.Clone(args))
+		} else {
+			m.guarded = append(m.guarded, slices.Clone(args))
 		}
 		return m.input(args)
 	case "capture-pane":
@@ -503,6 +506,14 @@ func (m *fenceModel) snapshot() (bare [][]string, events []string, buffers int) 
 	return slices.Clone(m.bare), slices.Clone(m.events), len(m.buffers)
 }
 
+// guardedInputs returns the input commands the model ran inside a guard's
+// if-shell, so a test can assert the flags they carried.
+func (m *fenceModel) guardedInputs() [][]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.guarded)
+}
+
 // fenceModelProvider is a tmux Provider over m with fast nudge timings.
 func fenceModelProvider(m *fenceModel) *Provider {
 	cfg := DefaultConfig()
@@ -516,6 +527,10 @@ func fenceModelProvider(m *fenceModel) *Provider {
 }
 
 var testFence = runtime.InputFence{Generation: 2, Epoch: 3, Token: "model-token"}
+
+// fenceMultilineMessage is a short multi-line nudge: under the send-keys
+// limit, so the route it takes is the one issue #6028 is about.
+const fenceMultilineMessage = "First paragraph MARKER_ONE.\n\nSecond paragraph MARKER_TWO.\n\nFinal paragraph."
 
 // ownFenced makes m's pane hold f as its own fence.
 func (m *fenceModel) ownFenced(f runtime.InputFence) *fenceModel {
@@ -556,6 +571,7 @@ func fencedScenarios() []fencedScenario {
 	return []fencedScenario{
 		{name: "claude short immediate", model: claudeModel(""), run: nudgeOp("run the tests;", true), want: "text:run the tests;"},
 		{name: "claude short wait-idle", model: claudeModel(""), run: nudgeOp("run the tests", false), want: "text:run the tests"},
+		{name: "claude multi-line short", model: claudeModel(""), run: nudgeOp(fenceMultilineMessage, true), want: "text:" + fenceMultilineMessage},
 		{name: "claude long", model: claudeModel(""), run: nudgeOp(long, true), want: "text:" + long},
 		{name: "claude with a draft to clear", model: claudeModel("stale draft"), run: nudgeOp("hello", true), want: "key:C-k"},
 		{name: "claude copy mode parked", model: func() *fenceModel {
@@ -773,6 +789,9 @@ func TestFencedInputMatchesUnfencedInputEvents(t *testing.T) {
 	unfenced := map[string]func(p *Provider) error{
 		"claude short immediate": func(p *Provider) error {
 			return p.NudgeNow(fenceModelSession, runtime.TextContent("run the tests;"))
+		},
+		"claude multi-line short": func(p *Provider) error {
+			return p.NudgeNow(fenceModelSession, runtime.TextContent(fenceMultilineMessage))
 		},
 		"claude long": func(p *Provider) error {
 			return p.NudgeNow(fenceModelSession, runtime.TextContent(strings.Repeat("long line; with $HOME and #{x} and 'quotes'\n", maxSendKeysLiteralLen/40+2)))
