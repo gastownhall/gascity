@@ -378,6 +378,7 @@ func TestFormulaCookAttachedFactsReadTheGraphFromTheBinding(t *testing.T) {
 	cityPath, work, rootID := splitRunFixture(t)
 	var stderr bytes.Buffer
 	emitAttachedFormulaCookExecutionFacts(work, nil, cityPath, rootID, &stderr)
+	assertEventsLockReleased(t, cityPath)
 	recorded, err := events.ReadAll(filepath.Join(cityPath, ".gc", "events.jsonl"))
 	if err != nil {
 		t.Fatalf("read execution events (stderr=%s): %v", stderr.String(), err)

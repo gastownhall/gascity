@@ -586,6 +586,9 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 	var eventRecorder events.Recorder
 	if !dryRun {
 		eventRecorder = openCityRecorderAt(cityPath, stderr)
+		if closer, ok := eventRecorder.(io.Closer); ok {
+			defer closer.Close() //nolint:errcheck // lifecycle events are best-effort
+		}
 	}
 	// The sling's scope stores: store as the work store, and the graph class
 	// at that scope, the binding on a city that relocates it.
