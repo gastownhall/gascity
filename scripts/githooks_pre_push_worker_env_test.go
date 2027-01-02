@@ -95,6 +95,13 @@ func (f *prePushFixture) forkOrigin(t *testing.T, w *prePushWorkerEnv) {
 // stock macOS: run_bounded falls back to perl.
 func (f *prePushFixture) withoutTimeout(t *testing.T) {
 	t.Helper()
+	f.env = append(f.env, "PATH="+f.binDir+":"+systemBinWithoutTimeout(t))
+}
+
+// systemBinWithoutTimeout returns a directory that links every system command
+// except timeout(1) and gtimeout.
+func systemBinWithoutTimeout(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	for _, sys := range []string{"/bin", "/usr/bin"} {
 		entries, err := os.ReadDir(sys)
@@ -110,7 +117,7 @@ func (f *prePushFixture) withoutTimeout(t *testing.T) {
 			}
 		}
 	}
-	f.env = append(f.env, "PATH="+f.binDir+":"+dir)
+	return dir
 }
 
 func (f *prePushFixture) gitIn(t *testing.T, dir string, args ...string) {
