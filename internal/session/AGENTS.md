@@ -49,6 +49,14 @@ evidence from tests, source, an issue, or a commit.
   is `gc session submit` while its own config does not list message and an
   API's lane host still does (a rollback before the controller restarts):
   it answers from the API's lane op as #8399 did, until OJ-21.
+- Legacy session nudges refuse new delivery or enqueue after drain acknowledgment.
+  Already queued nudges wait uncharged for a later incarnation, as for a kill
+  fence. Check the runtime ack before the controller marks stop-pending, and
+  re-read lifecycle state before queue delivery; a dispatch snapshot can be
+  older than the ack. Keep the supervisor and legacy poller gates aligned.
+  A drained row counts only while its runtime still runs: once the runtime is
+  gone nothing is stopping, so the nudge queues and wakes as for any stopped
+  session.
 - Deferred submits go through the Manager's `DeferredSubmitQueue`
   (`WithDeferredSubmitQueue`); no non-test session file touches the
   state.json nudge queue directly. Enforced by

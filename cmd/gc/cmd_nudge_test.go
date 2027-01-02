@@ -6968,6 +6968,9 @@ func TestCmdSessionNudgeQueueResolvesSessionName(t *testing.T) {
 	cityToml := `[workspace]
 name = "test-city"
 
+[session]
+provider = "fake"
+
 [[agent]]
 name = "worker"
 dir = "myrig"
