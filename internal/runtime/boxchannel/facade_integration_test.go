@@ -38,6 +38,16 @@ func newFacadeRig(t *testing.T, mutate func(*HubConfig)) *facadeRig {
 
 func newFacadeRigWithClock(t *testing.T, mutate func(*HubConfig), testClock clock.Clock, wrap ...func(net.Listener) net.Listener) *facadeRig {
 	t.Helper()
+	return newFacadeRigPrepared(t, mutate, func(hub *Hub) {
+		if testClock != nil {
+			hub.clock = testClock
+		}
+	}, wrap...)
+}
+
+// newFacadeRigPrepared hands the hub to prepare before it starts serving.
+func newFacadeRigPrepared(t *testing.T, mutate func(*HubConfig), prepare func(*Hub), wrap ...func(net.Listener) net.Listener) *facadeRig {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -55,9 +65,7 @@ func newFacadeRigWithClock(t *testing.T, mutate func(*HubConfig), testClock cloc
 	if err != nil || hub == nil {
 		t.Fatalf("constructing the approved facade: %v", err)
 	}
-	if testClock != nil {
-		hub.clock = testClock
-	}
+	prepare(hub)
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {

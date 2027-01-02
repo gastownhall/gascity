@@ -302,16 +302,26 @@ func (l oneConnListener) Accept() (net.Conn, error) { return l.conn, nil }
 // one MaxPreAuth slot and deadline as the length of a phase.
 func preAuthAccepted(t *testing.T, deadline time.Duration, raw net.Conn) (*Hub, *trackedConn) {
 	t.Helper()
+	hub, conn, _ := preAuthAcceptedTimed(t, deadline, raw)
+	return hub, conn
+}
+
+// preAuthAcceptedTimed is preAuthAccepted with the timers it armed. The fake
+// matters: raw may be a recorder that cannot be closed by a real timer.
+func preAuthAcceptedTimed(t *testing.T, deadline time.Duration, raw net.Conn) (*Hub, *trackedConn, *lifetimeTimers) {
+	t.Helper()
+	timers := &lifetimeTimers{}
 	hub := &Hub{
-		cfg:   HubConfig{HandshakeDeadline: deadline},
-		peers: &preAuthBudget{clock: clock.Real{}, deadline: deadline, helloCap: 1, maxConnections: 1},
-		conns: map[*trackedConn]struct{}{},
+		cfg:       HubConfig{HandshakeDeadline: deadline},
+		peers:     &preAuthBudget{clock: clock.Real{}, deadline: deadline, helloCap: 1, maxConnections: 1},
+		conns:     map[*trackedConn]struct{}{},
+		afterFunc: timers.arm,
 	}
 	conn, err := trackedListener{Listener: oneConnListener{conn: raw}, hub: hub}.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return hub, conn.(*trackedConn)
+	return hub, conn.(*trackedConn), timers
 }
 
 func TestHubPreAuthWriteDeadlineStaysInsideItsPhase(t *testing.T) {

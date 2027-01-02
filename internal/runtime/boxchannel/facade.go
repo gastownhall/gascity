@@ -112,15 +112,19 @@ type sessionCalls struct {
 // handler, the per-session dispatchers and the per-launch Secret writer. It
 // is safe for concurrent use and holds no package-level state.
 type Hub struct {
-	cfg      HubConfig
-	clock    clock.Clock // retention clock; real by default, replaced by tests in package
-	master   []byte
-	identity tls.Certificate
-	pin      []byte
-	settings []byte
-	metrics  *channelMetrics
-	registry *connectionRegistry
-	inner    *hub
+	cfg   HubConfig
+	clock clock.Clock // retention clock; real by default, replaced by tests in package
+	// afterFunc runs expire once after the duration unless stopped first; it
+	// times a connection's pre-authentication lifetime. Unset means
+	// time.AfterFunc, never "no lifetime". Replaced by tests in package.
+	afterFunc func(after time.Duration, expire func()) (stop func())
+	master    []byte
+	identity  tls.Certificate
+	pin       []byte
+	settings  []byte
+	metrics   *channelMetrics
+	registry  *connectionRegistry
+	inner     *hub
 	// peers holds a slot for each accepted connection until it authenticates or
 	// closes. inner.preauth times the websocket handshake from the upgrade.
 	peers *preAuthBudget
