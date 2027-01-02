@@ -31,7 +31,9 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 )
@@ -142,6 +144,9 @@ func classifyDemandTrigger(triggerID, dir string, opts hookClaimOptions, ops hoo
 	if status != "open" || !demandRowServable(bead) || !hookClaimMatchesRoute(bead, opts.RouteTargets) {
 		return status, events.DemandClaimBenign
 	}
+	if demandRowRoutedDuringQuery(bead, ops.workQueryStartedAt) {
+		return status, events.DemandClaimBenign
+	}
 	switch classifyDemandRowClaimability(bead, ops.nowOrWallClock()) {
 	case demandRowClaimable:
 		// Open, servable, route-matching, and claimable right now — the agreement
@@ -170,6 +175,21 @@ func classifyDemandTrigger(triggerID, dir string, opts hookClaimOptions, ops hoo
 		// here for the same reason.
 		return status, events.DemandClaimBenign
 	}
+}
+
+// demandRowRoutedDuringQuery reports whether the row's last route stamp may
+// have landed after the first candidate query started. gc.routed_at has only
+// second precision, so a stamp in the query's start second is treated as
+// concurrent with the query and classified conservatively as benign.
+func demandRowRoutedDuringQuery(bead beads.Bead, queryStartedAt time.Time) bool {
+	if queryStartedAt.IsZero() {
+		return false
+	}
+	routedAt, ok := beadmeta.ParseRoutedAt(bead.Metadata[beadmeta.RoutedAtMetadataKey])
+	if !ok {
+		return false
+	}
+	return !routedAt.Before(queryStartedAt.Truncate(time.Second))
 }
 
 // classifyDemandTriggerBlockedness settles a trigger row whose blockedness the
