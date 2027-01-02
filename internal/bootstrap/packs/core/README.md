@@ -145,7 +145,10 @@ cross-rig blocker chains within a city resolve correctly. The routed nudge
 runs in default scope: `gc.routed_to` is city-qualified and may name a rig
 other than the dependent bead's. Cross-city cascade is out of scope.
 
-**Idempotence.** A `(blocker, dependent)` pair is nudged at most once.
+**Idempotence.** A `(blocker, dependent)` pair is nudged once. Each pair is
+recorded as soon as it is handled, so a run killed partway (by its order
+timeout, say) leaves the next run only the rest; a run killed between a nudge
+and its record repeats that one nudge.
 
 **Dedup state.**
 `$GC_PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json` — a JSON object

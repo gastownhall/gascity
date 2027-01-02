@@ -12,7 +12,8 @@
 # its gc.routed_to target (the graph.v2 claim shape leaves the assignee empty
 # until a session claims the step). A routed target may be a pool base, which
 # nudge_routed_target resolves to its active members. Idempotent: a given
-# (blocker, dependent) pair is nudged at most once. Dedup state lives in
+# (blocker, dependent) pair is nudged once; only a run killed between a
+# nudge and its record repeats that one nudge. Dedup state lives in
 # $GC_PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json, so it is
 # both city- and pack-scoped — multi-city installs never cross-pollinate.
 #
@@ -170,6 +171,28 @@ still_held() {
         else empty end' 2>/dev/null || true
 }
 
+# write_state replaces the state file with $STATE: a temp file in the same
+# dir, then a rename, so a reader or a kill never leaves it half written.
+write_state() {
+    _tmp="$(mktemp "$PACK_STATE_DIR/.cascade-nudge-on-blocker-close-state.XXXXXX")" || return 1
+    if printf '%s\n' "$STATE" > "$_tmp" && mv -f "$_tmp" "$STATE_FILE"; then
+        return 0
+    fi
+    rm -f "$_tmp"
+    return 1
+}
+
+# record_pair marks pair $1 handled and saves it at once, so a run killed
+# partway (its order timeout, say) does not leave the next run to nudge every
+# dependent again. It runs after the nudge: a kill between the two repeats
+# that one nudge rather than losing it. A failed save here does not stop the
+# remaining nudges; the write at the end of the run saves the pair or fails
+# loud.
+record_pair() {
+    STATE="$(echo "$STATE" | jq --arg k "$1" --arg now "$NOW" '.[$k] = $now')"
+    write_state || true
+}
+
 # Pull recent bead.closed events. Best-effort: a read failure must not
 # crash the controller's order loop.
 EVENTS="$(gc events --type bead.closed --since "$LOOKBACK" 2>/dev/null)" || exit 0
@@ -231,7 +254,7 @@ while IFS= read -r blocker; do
         # (blocker, dependent) pair, and nudges.
         case "$(still_held "$dep_id" "$blocker")" in
             other)
-                STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+                record_pair "$key"
                 continue
                 ;;
             # Left unrecorded, so each later run in the lookback reads its
@@ -241,13 +264,13 @@ while IFS= read -r blocker; do
         if [ "$dep_kind" = "assignee" ]; then
             msg="blocker $blocker closed — your dependent $dep_id may be unblocked"
             if gc session nudge ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} "$target" "$msg" >/dev/null 2>&1; then
-                STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+                record_pair "$key"
                 NUDGED=$((NUDGED + 1))
             fi
         else
             msg="blocker $blocker closed — routed dependent $dep_id may be ready to claim"
             if nudge_routed_target "$target" "$msg"; then
-                STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+                record_pair "$key"
                 NUDGED=$((NUDGED + 1))
             fi
         fi
@@ -263,10 +286,7 @@ RETENTION_S="$(duration_to_seconds "$RETENTION")"
 STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
     'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
 
-# Atomic write: temp file in the same dir, then rename.
-TMP="$(mktemp "$PACK_STATE_DIR/.cascade-nudge-on-blocker-close-state.XXXXXX")"
-printf '%s\n' "$STATE" > "$TMP"
-mv -f "$TMP" "$STATE_FILE"
+write_state
 
 if [ "$NUDGED" -gt 0 ]; then
     echo "cascade-nudge-on-blocker-close: nudged $NUDGED dependent(s)"
