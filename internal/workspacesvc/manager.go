@@ -102,6 +102,8 @@ func (m *Manager) Reload() error {
 	next := make(map[string]*entry, len(cfg.Services))
 	plans := make([]servicePlan, 0, len(cfg.Services))
 	reused := make(map[string]bool, len(oldEntries))
+	failedProxyBases := make(map[string]Status)
+	closedForRetry := make(map[string]bool)
 	now := time.Now().UTC()
 	refs := m.currentPublicationRefs()
 
@@ -171,6 +173,7 @@ func (m *Manager) Reload() error {
 		case "proxy_process":
 			inst, err := newProxyProcessInstance(m.rt, svc, base)
 			if err != nil {
+				failedProxyBases[svc.Name] = base
 				base.State = "degraded"
 				base.LocalState = "config_error"
 				base.Reason = err.Error()
@@ -205,6 +208,8 @@ func (m *Manager) Reload() error {
 				if replacement, replaced := next[name]; replaced && replacement.inst != nil {
 					m.stopReplacementOfUnreaped(name, e.spec, replacement.inst, now)
 				}
+			} else if _, failed := failedProxyBases[name]; failed {
+				closedForRetry[name] = true
 			}
 			continue
 		}
@@ -222,6 +227,24 @@ func (m *Manager) Reload() error {
 				firstErr = fmt.Errorf("workspacesvc: %s: %w", name, err)
 			}
 		}
+	}
+
+	// A service listening on its own fixed port cannot overlap itself. Retry
+	// its failed replacement once after its previous instance has closed.
+	for name := range closedForRetry {
+		e := next[name]
+		base := failedProxyBases[name]
+		inst, err := newProxyProcessInstance(m.rt, e.spec, base)
+		m.mu.Lock()
+		if err != nil {
+			e.status.Reason = err.Error()
+			e.nextConstructionRetry = time.Now().UTC().Add(proxyProcessRestartBackoff)
+		} else {
+			e.inst = inst
+			e.status = mergeStatus(base, inst.Status())
+			e.nextConstructionRetry = time.Time{}
+		}
+		m.mu.Unlock()
 	}
 
 	return firstErr
