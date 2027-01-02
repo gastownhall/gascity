@@ -35,6 +35,8 @@ go_test(
         "poolkey_test.go",
         "post_open_test.go",
         "probe_cursor_reality_test.go",
+        "probe_data_auth_integration_test.go",
+        "probe_data_auth_test.go",
         "probe_session_test.go",
         "probe_test.go",
         "record_test.go",
@@ -42,7 +44,7 @@ go_test(
     ],
     data = [
         "//:go.mod",
-        "//:repo_source_tree",
+        "//:repo_go_srcs",
     ],
     embed = [":proxyendpoint"],
     deps = [
@@ -64,6 +66,25 @@ filegroup(
         ["**"],
         allow_empty = True,
         exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "bazel_go_srcs",
+    srcs = glob(
+        ["**/*.go"],
+        allow_empty = True,
+        exclude = ["**/*_test.go"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "bazel_go_test_srcs",
+    srcs = glob(
+        ["**/*_test.go"],
+        allow_empty = True,
     ),
     visibility = ["//visibility:public"],
 )

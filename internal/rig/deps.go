@@ -39,6 +39,14 @@ type Deps struct {
 	// Cfg is the city config the caller loaded for edit.
 	Cfg *config.City
 
+	// BeforeMkdir, when non-nil, runs immediately before Provision creates an
+	// absent rig directory; a non-nil error aborts the add before anything is
+	// created. It is not called when the path already exists. The HTTP rig-create
+	// path wires city-root containment here so the check sits as close to the
+	// MkdirAll as the layering allows (narrowing the check-to-create window, not
+	// closing it); the local CLI leaves it nil and registers rigs anywhere.
+	BeforeMkdir func(rigPath string) error
+
 	// InitStore initializes the rig's bead store (cmd/gc initDirIfReady). It
 	// returns deferred=true when live init is punted to the controller/startup.
 	// Required.
@@ -53,6 +61,16 @@ type Deps struct {
 	// ensureBundledRigImportsInstalled), preserving the "city.toml written last"
 	// atomicity invariant. Required.
 	ComposePacks func(cityPath string, imports []config.BoundImport) (pinned []config.BoundImport, commit func() error, err error)
+	// ResolveIncludeImports resolves a fresh add's explicit --include imports the
+	// way "gc import add" resolves an import (cmd/gc resolveRigIncludeImports):
+	// bundled sources keep their canonical pin, other version-less remote sources
+	// get gc import add's default version constraint (the constraint the city
+	// already holds for the source, else the newest release's), local paths and
+	// remote sources carrying "#ref" pass through, and the returned commit writes
+	// packs.lock for every bundled and ref-less remote include only AFTER the
+	// city.toml write. It may reach the network but must not mutate anything
+	// itself. nil = use ComposePacks (the API path never carries --include).
+	ResolveIncludeImports func(cityPath string, imports []config.BoundImport) (resolved []config.BoundImport, commit func() error, err error)
 	// WriteRoutes regenerates every rig's routes.jsonl (cmd/gc
 	// collectRigRoutes + writeAllRoutes). Required — it runs after the config
 	// write, so a nil here would panic past the topology rollback.
@@ -90,6 +108,14 @@ type Deps struct {
 	// PrepareAdopt readies provider state for --adopt (cmd/gc
 	// prepareRigAdoptProviderState). nil = skip; only consulted when req.Adopt.
 	PrepareAdopt func(cityPath, rigPath string) error
+	// ReadStorePrefix returns the issue prefix the bd store at rigPath records
+	// in its own config table (cmd/gc readAdoptedStoreIssuePrefix). bd keeps a
+	// store's prefix there and leaves .beads/config.yaml a commented template,
+	// so --adopt asks the store when config.yaml records none. It is consulted
+	// only on --adopt, only when config.yaml has no prefix and
+	// .beads/metadata.json exists. ("", nil) means the store records none. nil =
+	// config.yaml is the only source.
+	ReadStorePrefix func(rigPath string) (string, error)
 	// StoreContract reports whether the city uses the bd store contract (cmd/gc
 	// cityUsesBdStoreContract). It is a func, not a bool, because InitStore can
 	// seed provider state mid-flow and the flow re-evaluates it after init. nil =
@@ -97,6 +123,19 @@ type Deps struct {
 	StoreContract func(cityPath string) bool
 	// DoltSkip reports GC_DOLT=skip (cmd/gc gcDoltSkip). nil = false.
 	DoltSkip func() bool
+	// CheckRigStore refuses a rig whose directory the city cannot give a
+	// readable store (cmd/gc rigAddHostedCityRefusal: on a city whose work
+	// store is a hosted bd project, a rig must bring its own connected,
+	// readable project). adopt is the request's --adopt. Provision calls it
+	// before the clone and before anything is created or written; a non-nil
+	// error refuses the add. nil = skip.
+	CheckRigStore func(rigPath string, adopt bool) error
+	// CheckSharedStore asks whether another live city uses the store the rig
+	// add just initialized or attached (cmd/gc checkSharedRigStore). Provision
+	// calls it after the store init and before city.toml changes, unless the
+	// init was deferred: a non-nil error refuses the add and rolls the init
+	// back like a failed one, and each warning is a warning step. nil = skip.
+	CheckSharedStore func(rigName, rigPath string) (warnings []string, err error)
 	// PostProvision runs caller-specific side effects after the core writes
 	// succeed (CLI: hooks/formulas/.env/reload; API: the mutateAndPoke config
 	// commit + reconciler Poke). nil = skip. Its error does NOT trigger rollback
@@ -111,7 +150,9 @@ type Deps struct {
 }
 
 // ProvisionRequest is the caller's rig-add intent. It mirrors the current
-// doRigAddWithResult parameters minus the fs and the io.Writers.
+// doRigAddWithResult parameters minus the fs and the io.Writers. Includes holds
+// the --include tokens: a pack source or pack name, optionally
+// "<binding>=<source>" to choose the import binding.
 type ProvisionRequest struct {
 	Name           string
 	Path           string // resolved rig path; the caller does any CWD-relative resolution

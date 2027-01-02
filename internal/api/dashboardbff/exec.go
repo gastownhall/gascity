@@ -7,8 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/searchpath"
 )
 
 // Output caps and concurrency, mirroring the BFF's exec-core.ts contract.
@@ -158,23 +162,30 @@ func (b *cappedBuffer) markTruncated() {
 func (b *cappedBuffer) String() string { return b.buf.String() }
 
 // cleanEnv builds the minimal environment passed to every subprocess. No host
-// environment is inherited; PATH/HOME/LANG are assigned intentionally.
+// environment is inherited; PATH/HOME/LANG are assigned intentionally. PATH is
+// ADMIN_PATH when set, otherwise the deterministic searchpath order of
+// cleanEnvPath, recomputed per spawn so a user-managed dir created after
+// startup is found. That order is built from the raw HOME: the child's /tmp
+// HOME fallback never contributes search dirs.
 //
-// GITHUB_TOKEN is deliberately NOT forwarded: none of the dashboard's
-// credential-free probes (git log/diff, Beads connectivity, version probes)
-// need it, and leaking it into a git invocation whose cwd is
+// GITHUB_TOKEN is deliberately NOT forwarded: none of the dashboard's probes
+// (git log/diff, Beads connectivity, version probes) need it, and leaking it
+// into a git invocation whose cwd is
 // request-influenced would be needless credential exposure (least privilege).
 // The GIT_* settings neutralize attacker-authored repo config in a probed cwd
 // — no transport protocols and no terminal credential prompt — so a hostile
 // repo cannot drive an out-of-band helper that inherits this environment.
+//
+// The Beads connectivity probe (`bd ping`) is an authenticated request on a
+// Beads Cloud rig. It carries bd's personal-remote opt-out
+// (beads.BDPersonalRemotesOptOutEnv) like every bd gc starts: under the
+// operator's real HOME, bd would otherwise send the user's saved login for the
+// rig's URL instead of the credential ladder the city uses.
 func cleanEnv() []string {
 	home := os.Getenv("HOME")
+	path := cleanEnvPath(os.Getenv("ADMIN_PATH"), home, runtime.GOOS)
 	if home == "" {
 		home = "/tmp"
-	}
-	path := os.Getenv("ADMIN_PATH")
-	if path == "" {
-		path = home + "/.local/bin:/usr/local/bin:/usr/bin:/bin"
 	}
 	return []string{
 		"PATH=" + path,
@@ -183,7 +194,22 @@ func cleanEnv() []string {
 		"NO_COLOR=1",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_ALLOW_PROTOCOL=none",
+		beads.BDPersonalRemotesOptOutEnv + "=1",
 	}
+}
+
+// cleanEnvBasePath is the fixed system base of the subprocess search path.
+const cleanEnvBasePath = "/usr/local/bin:/usr/bin:/bin"
+
+// cleanEnvPath returns the subprocess PATH: adminPath verbatim when set
+// (operator override), otherwise a deterministic, user-aware search order
+// built from cleanEnvBasePath. An empty home adds no home-derived entries.
+// The ambient process PATH is never consulted.
+func cleanEnvPath(adminPath, home, goos string) string {
+	if adminPath != "" {
+		return adminPath
+	}
+	return searchpath.ExpandPath(home, goos, cleanEnvBasePath)
 }
 
 // Terminal-output sanitizer, ported from exec.ts. Strips OSC sequences, CSI

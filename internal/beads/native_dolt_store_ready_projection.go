@@ -2,15 +2,17 @@ package beads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	beadslib "github.com/steveyegge/beads"
 )
 
-// NativeDoltStore hands readiness to the cache — listIncludesCompleteDependencies
-// reports true, which latches depsComplete — so it must also supply the column
-// that makes the cache's answer equal its own. Losing this method silently
-// reverts readiness to the weaker dependency-derived predicate, so pin it.
+// A NativeDoltStore over the library's own engines hands readiness to the cache
+// — listIncludesCompleteDependencies reports true, which latches depsComplete —
+// so it must also supply the column that makes the cache's answer equal its
+// own. Losing this method silently reverts readiness to the weaker
+// dependency-derived predicate, so pin it.
 var _ readyProjectionEnrichmentStore = (*NativeDoltStore)(nil)
 
 // enrichReadyProjectionForCache fills bd's denormalized is_blocked column onto
@@ -18,8 +20,10 @@ var _ readyProjectionEnrichmentStore = (*NativeDoltStore)(nil)
 // the store's own Ready() uses.
 //
 // It is not an optimization; it is what makes the cache's answer EQUAL the
-// backing's. NativeDoltStore.listIncludesCompleteDependencies reports true, so
-// a CachingStore over it latches depsComplete and serves readiness itself. With
+// backing's. NativeDoltStore.listIncludesCompleteDependencies reports true over
+// the library's own engines, so a CachingStore over such a store latches
+// depsComplete and serves readiness itself. (Over a served backend it reports
+// false, and the cache's readiness reads take the store instead.) With
 // the column absent every Bead.IsBlocked is nil — beadFromNativeIssue cannot
 // set it, because beadslib's types.Issue carries no is_blocked field — and
 // cachedBeadReady then derives readiness from the bead's OWN direct
@@ -51,6 +55,18 @@ var _ readyProjectionEnrichmentStore = (*NativeDoltStore)(nil)
 // takes the backing's own Ready. Slower, and correct. The core beadslib.Storage
 // interface does not declare IsBlockedBatch (only DoltStorage composes
 // DependencyQueryStore), so this is a real branch, not a defensive one.
+//
+// IT IS ALSO NOT THE ONLY BRANCH, because the interface probe can say yes and
+// the method still refuse. A generated stub satisfies BlockedQuerier and then
+// answers *beadslib.ErrUnsupported from a client-side backstop, which is
+// exactly what the http backend does — AsBlockedQuerier succeeds, no request is
+// issued, and the refusal arrives at CALL time instead of at the probe. Both
+// arms describe the same fact about the backing, so both report the same
+// sentinel; classifying only the probe left the call-time refusal as an
+// ordinary error, which applyReadyProjection folds into primePartialErr, and
+// THAT declines every cache-only read for the life of the cache rather than
+// readiness alone (ga-2ltro.20). The classification is errors.As on the typed
+// refusal, the same way Tx routes itself to its batch fallback.
 func (s *NativeDoltStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
 	if len(items) == 0 {
 		return items, nil
@@ -84,6 +100,10 @@ func (s *NativeDoltStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, e
 		}
 		blocked, err := querier.IsBlockedBatch(ctx, ids)
 		if err != nil {
+			var unsupported *beadslib.ErrUnsupported
+			if errors.As(err, &unsupported) {
+				return fmt.Errorf("native ready projection: %w: %w", ErrReadyProjectionUnsupported, err)
+			}
 			return fmt.Errorf("native ready projection: %w", err)
 		}
 		projection = blocked
@@ -109,5 +129,21 @@ func (s *NativeDoltStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, e
 		}
 		enriched[i].IsBlocked = cloneBoolPtr(&blocked)
 	}
+	if err := vetoReadyProjectionWorkOutcomes(enriched, s.filterReadyProjectionByWorkOutcome); err != nil {
+		return items, err
+	}
 	return enriched, nil
+}
+
+// filterReadyProjectionByWorkOutcome is filterReadyByWorkOutcome in its own
+// withReadRetry. That filter must not re-enter withReadRetry, and the projection
+// read above already ran inside one, so it gets a separate one here.
+func (s *NativeDoltStore) filterReadyProjectionByWorkOutcome(candidates []Bead) ([]Bead, error) {
+	var kept []Bead
+	err := s.withReadRetry(func(ctx context.Context, storage beadslib.Storage) error {
+		var err error
+		kept, err = s.filterReadyByWorkOutcome(ctx, storage, candidates)
+		return err
+	})
+	return kept, err
 }

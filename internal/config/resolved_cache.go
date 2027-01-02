@@ -1,8 +1,10 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -31,7 +33,7 @@ func BuildResolvedProviderCache(cfg *City) error {
 	}
 	if len(cfg.Providers) == 0 {
 		cfg.ResolvedProviders = nil
-		return nil
+		return ValidateAgentPermissions(cfg)
 	}
 
 	// Build into a local map; assign atomically at the end.
@@ -52,14 +54,126 @@ func BuildResolvedProviderCache(cfg *City) error {
 	if err := ValidateCustomProviderOptions(cfg.Providers); err != nil {
 		return err
 	}
+	if err := ValidateAgentPermissions(cfg); err != nil {
+		return err
+	}
 	cfg.ResolvedProviders = next
 	return nil
+}
+
+// ValidateAgentPermissions refuses agents whose permission settings have no
+// effect, contradict each other or those of their provider, or are left out of a
+// command line that runs as written. Agents without settings and command lines of
+// their own add none to what ValidateCustomProviderOptions checked.
+func ValidateAgentPermissions(cfg *City) error {
+	holds := make(map[string]bool) // settings found to be in order: a city repeats its agents per rig
+	var errs []error
+	for i := range cfg.Agents {
+		agent := &cfg.Agents[i]
+		if cfg.Workspace.StartCommand == "" && agent.StartCommand == "" && len(agent.OptionDefaults) == 0 && len(agent.Args) == 0 && agent.ResumeCommand == "" {
+			continue
+		}
+		settings := fmt.Sprintf("%q", []any{agent.Provider, agent.InheritedProvider, agent.StartCommand, agent.OptionDefaults, agent.Args, agent.ResumeCommand})
+		if holds[settings] {
+			continue
+		}
+		// A provider the city does not have is not this check's to report.
+		if err := checkAgentPermissions(cfg, agent); err != nil && !errors.Is(err, ErrProviderNotFound) {
+			errs = append(errs, fmt.Errorf("agent %q: %w", agent.QualifiedName(), err))
+			continue
+		}
+		holds[settings] = true
+	}
+	return errors.Join(errs...)
+}
+
+// checkAgentPermissions is ValidateAgentPermissions for one agent. ResolveProvider
+// does it, except where it takes a start_command before it looks at any provider.
+// What the agent would launch without that line then says which restrictions the
+// line has to carry.
+func checkAgentPermissions(cfg *City, agent *Agent) error {
+	anyBinary := func(name string) (string, error) { return name, nil }
+	ws, layer, line := cfg.Workspace, agentLayer(agent), agent.StartCommand
+	if line == "" && agent.Provider == "" && ws.Provider == "" {
+		layer, line = workspaceLayer, ws.StartCommand
+	}
+	if line == "" {
+		_, err := ResolveProvider(agent, &ws, cfg.Providers, anyBinary)
+		return err
+	}
+
+	family := programFamily(line)
+	byDefault := slices.Contains([]string{"", cfg.AgentDefaults.Provider, agent.InheritedProvider}, agent.Provider)
+	composed, providers := besideStartCommand(agent, ws.Provider, cfg.Providers, family, byDefault)
+	lines := []string{line}
+	if agent.ResumeCommand != "" {
+		lines = append(lines, agent.ResumeCommand)
+	}
+	rp, err := resolveProvider(&composed, nil, providers, anyBinary, lines)
+	if errors.Is(err, ErrProviderNotFound) {
+		return new(ResolvedProvider).checkAgentOptions(agent.OptionDefaults, lines)
+	}
+	if err != nil {
+		return err
+	}
+	// An agent that has its provider by default may run any other program, which
+	// owes nothing to what restricts the provider's.
+	alone := byDefault && family != rp.BuiltinAncestor
+	if err := rp.checkOwnCommand("start_command", layer, line, alone); err != nil || agent.StartCommand == "" {
+		return err
+	}
+	if !alone {
+		rp.followStartCommand(line, layer)
+		start := rp.readWritten(writtenLine{field: "start_command", layer: layer, text: line})
+		resume := rp.readWritten(writtenLine{field: resumeCommandField, layer: layer, text: agent.ResumeCommand})
+		if err := rp.checkLines(new(optionDecision), []writtenLine{start, start, resume}); err != nil {
+			return err
+		}
+	}
+	return rp.checkOwnCommand(resumeCommandField, layer, agent.ResumeCommand, alone)
+}
+
+// besideStartCommand returns what says what agent's settings mean beside a
+// start_command that runs the program of family: the agent without its own command
+// lines, and the catalog to resolve it in. byDefault says that nobody chose the
+// agent's provider for it.
+func besideStartCommand(agent *Agent, wsProvider string, providers map[string]ProviderSpec, family string, byDefault bool) (Agent, map[string]ProviderSpec) {
+	composed := *agent
+	composed.StartCommand, composed.ResumeCommand = "", ""
+	composed.Provider = cmp.Or(agent.Provider, wsProvider)
+	if _, ok := providers[composed.Provider]; !ok || byDefault && family != "" && family != BuiltinFamily(composed.Provider, providers) {
+		// The program says what the agent's settings mean.
+		base := BasePrefixBuiltin + family
+		composed.Provider, providers = family, map[string]ProviderSpec{family: {Base: &base}}
+	}
+	return composed, providers
+}
+
+// startRestriction is WrittenRestriction for an agent that runs line, a
+// start_command, with no provider composed for it.
+// Where it cannot be composed there is no provider, or the load check refuses the
+// agent. An agent that has its provider from agent_defaults counts as naming it.
+func startRestriction(agent *Agent, ws *Workspace, providers map[string]ProviderSpec, line string) string {
+	wsProvider := ""
+	if ws != nil {
+		wsProvider = ws.Provider
+	}
+	family := programFamily(line)
+	byDefault := agent.Provider == "" || agent.Provider == agent.InheritedProvider
+	composed, catalog := besideStartCommand(agent, wsProvider, providers, family, byDefault)
+	anyBinary := func(name string) (string, error) { return name, nil }
+	rp, err := resolveProvider(&composed, nil, catalog, anyBinary, []string{line})
+	if err != nil {
+		return ""
+	}
+	return rp.restrictionBeside(agent, byDefault && family != rp.BuiltinAncestor)
 }
 
 // ValidateCustomProviderOptions validates provider options after applying the
 // same structural inheritance rules the runtime uses for custom providers.
 // This catches invalid schema defaults and option_defaults before they can
-// silently degrade into missing launch flags.
+// silently degrade into missing launch flags, and permission settings that
+// contradict each other before one of them can silently win.
 func ValidateCustomProviderOptions(providers map[string]ProviderSpec) error {
 	if len(providers) == 0 {
 		return nil
@@ -96,16 +210,14 @@ func resolveCustomProviderForValidation(name string, spec ProviderSpec, provider
 		return ResolveProviderChain(name, spec, providers)
 	}
 
-	builtins := BuiltinProviders()
-	if base, ok := builtins[name]; ok {
-		merged := MergeProviderOverBuiltin(base, spec)
-		return *specToResolved(name, &merged), nil
+	merged, layers, ok := legacyProviderLayers(name, spec)
+	if !ok {
+		return *specToResolved(name, &spec), nil
 	}
-	if base, ok := builtins[spec.Command]; ok {
-		merged := MergeProviderOverBuiltin(base, spec)
-		return *specToResolved(name, &merged), nil
-	}
-	return *specToResolved(name, &spec), nil
+	resolved := specToResolved(name, &merged)
+	resolved.BuiltinAncestor = layers.family
+	resolved.Provenance = layers.provenance
+	return *resolved, resolved.CheckPermissions(nil)
 }
 
 func validateResolvedProviderOptions(name string, resolved ResolvedProvider) error {
@@ -147,13 +259,20 @@ func deepCopyResolvedProvider(r ResolvedProvider) ResolvedProvider {
 	if r.ProcessNames != nil {
 		dup.ProcessNames = append([]string(nil), r.ProcessNames...)
 	}
+	if r.NotReadyMarkers != nil {
+		dup.NotReadyMarkers = append([]string(nil), r.NotReadyMarkers...)
+	}
 	if r.PrintArgs != nil {
 		dup.PrintArgs = append([]string(nil), r.PrintArgs...)
 	}
 	if r.Chain != nil {
 		dup.Chain = append([]HopIdentity(nil), r.Chain...)
 	}
+	if r.ACPOmittedArgs != nil {
+		dup.ACPOmittedArgs = append([]string(nil), r.ACPOmittedArgs...)
+	}
 	dup.Provenance = r.Provenance.clone()
+	dup.ProgramStatus = r.ProgramStatus.clone()
 	if r.Env != nil {
 		dup.Env = make(map[string]string, len(r.Env))
 		for k, v := range r.Env {
@@ -171,6 +290,17 @@ func deepCopyResolvedProvider(r ResolvedProvider) ResolvedProvider {
 		for k, v := range r.EffectiveDefaults {
 			dup.EffectiveDefaults[k] = v
 		}
+	}
+	if r.OptionFlags != nil {
+		dup.OptionFlags = make(map[string][]string, len(r.OptionFlags))
+		for k, v := range r.OptionFlags {
+			dup.OptionFlags[k] = cloneStrings(v)
+		}
+	}
+	dup.DefaultsNotApplied = nil
+	for _, def := range r.DefaultsNotApplied {
+		def.Instead = cloneStrings(def.Instead)
+		dup.DefaultsNotApplied = append(dup.DefaultsNotApplied, def)
 	}
 	if r.OptionsSchema != nil {
 		dup.OptionsSchema = make([]ProviderOption, len(r.OptionsSchema))

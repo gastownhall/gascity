@@ -7,32 +7,45 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 var responseCacheTTL = 2 * time.Second
 
 // timeBucketResponseCacheTTL bounds how long a built body is reused by the
 // endpoints that key their response-cache entry on a TIME bucket rather than
-// the event sequence: /status (gascity#3186), /formulas/feed, and bounded
-// all=true /beads reads (#3208). The shared index-keyed cache misses on every
-// poll of a busy city — the sequence advances each tick — so O(store-size)
-// bodies were rebuilt per request. These are coarse views where a few seconds
-// of staleness is acceptable (responses report X-GC-Cache-Age-S where a
-// CachingStore backs them); strict-freshness callers (blocking ?index=&wait=
-// requests) bypass the time cache at each handler.
+// the event sequence: /status (gascity#3186), /formulas/feed, bounded
+// all=true /beads reads (#3208), and the agent list (#7149). The shared
+// index-keyed cache misses on every poll of a busy city — the sequence
+// advances each tick — so O(store-size) bodies were rebuilt per request.
+// These are coarse views where a few seconds of staleness is acceptable
+// (responses report X-GC-Cache-Age-S where a CachingStore backs them);
+// strict-freshness callers (blocking ?index=&wait= requests, and /status's
+// ?fresh=true reads) bypass the time cache at each handler.
 var timeBucketResponseCacheTTL = 2 * time.Second
 
 // responseCacheTimeBucket returns a monotonically increasing generation that
 // only changes once per timeBucketResponseCacheTTL window. Passing it where
 // the shared cache expects an event index makes an entry survive across the
 // event-sequence churn of a busy city while still expiring on a wall-clock
-// TTL.
+// TTL. Callers pass the server's responseCacheNow().
 func responseCacheTimeBucket(now time.Time) uint64 {
 	ttl := timeBucketResponseCacheTTL
 	if ttl <= 0 {
 		return uint64(now.UnixNano())
 	}
 	return uint64(now.UnixNano() / int64(ttl))
+}
+
+// responseCacheNow is the time the response cache runs on: the time bucket a
+// read or a build keys on, and a saved entry's storedAt, expiry and age. It is
+// responseCacheClock's time when a test set one, else the wall clock's.
+func (s *Server) responseCacheNow() time.Time {
+	if s.responseCacheClock != nil {
+		return s.responseCacheClock.Now()
+	}
+	return time.Now()
 }
 
 // responseCacheMaxEntries caps the in-memory cache. Query-parameter
@@ -140,6 +153,23 @@ func collectCacheKeyParts(v reflect.Value, parts *[]string) {
 	}
 }
 
+// configGeneration returns a counter that advances whenever the state serves a
+// different config snapshot than the previous call saw. A config swap (an API
+// config mutation, or a reload) does not advance the event index, so caches of
+// config-derived projections must key on this as well as the index. Snapshots
+// are told apart by pointer, which relies on State.Config serving a changed
+// config as a new snapshot. Holding the last snapshot keeps its address from
+// being reused by a later one.
+func (s *Server) configGeneration(cfg *config.City) uint64 {
+	s.responseCacheMu.Lock()
+	defer s.responseCacheMu.Unlock()
+	if cfg != s.responseCacheCfg {
+		s.responseCacheCfg = cfg
+		s.responseCacheCfgGen++
+	}
+	return s.responseCacheCfgGen
+}
+
 // cachedResponse returns the cached typed value for (key, index) if present
 // and unexpired. Callers type-assert the returned any to the concrete type
 // they stored.
@@ -153,7 +183,7 @@ func (s *Server) cachedResponse(key string, index uint64) (any, bool) {
 		return nil, false
 	}
 	entry, ok := s.responseCacheEntries[key]
-	if !ok || entry.index != index || time.Now().After(entry.expires()) {
+	if !ok || entry.index != index || s.responseCacheNow().After(entry.expires()) {
 		return nil, false
 	}
 	return entry.value, true
@@ -164,6 +194,14 @@ func (s *Server) cachedResponse(key string, index uint64) (any, bool) {
 // cachedResponseAs. The map is capped at responseCacheMaxEntries with
 // TTL-based eviction on insert.
 func (s *Server) storeResponse(key string, index uint64, v any) {
+	s.storeResponseUnless(key, index, v, nil)
+}
+
+// storeResponseUnless is storeResponse that leaves the entry already cached
+// under key in place, and drops v, when keep reports true for that entry.
+// keep runs under the cache mutex, so no other store lands between its check
+// and the write; it must not block.
+func (s *Server) storeResponseUnless(key string, index uint64, v any, keep func(cached responseCacheEntry) bool) {
 	if key == "" {
 		return
 	}
@@ -172,8 +210,12 @@ func (s *Server) storeResponse(key string, index uint64, v any) {
 	if s.responseCacheEntries == nil {
 		s.responseCacheEntries = make(map[string]responseCacheEntry)
 	}
-	now := time.Now()
-	if _, exists := s.responseCacheEntries[key]; !exists && len(s.responseCacheEntries) >= responseCacheMaxEntries {
+	cached, exists := s.responseCacheEntries[key]
+	if exists && keep != nil && keep(cached) {
+		return
+	}
+	now := s.responseCacheNow()
+	if !exists && len(s.responseCacheEntries) >= responseCacheMaxEntries {
 		s.evictResponseCache(now)
 	}
 	s.responseCacheEntries[key] = responseCacheEntry{
@@ -223,7 +265,7 @@ func (s *Server) cachedResponseWithinAge(key string, maxAge time.Duration) (any,
 		return nil, false
 	}
 	entry, ok := s.responseCacheEntries[key]
-	if !ok || time.Since(entry.storedAt) > maxAge {
+	if !ok || s.responseCacheNow().Sub(entry.storedAt) > maxAge {
 		return nil, false
 	}
 	return entry.value, true
@@ -250,7 +292,7 @@ func (s *Server) staleResponse(key string) (value any, age time.Duration, ok boo
 	if !found {
 		return nil, 0, false
 	}
-	return entry.value, time.Since(entry.storedAt), true
+	return entry.value, s.responseCacheNow().Sub(entry.storedAt), true
 }
 
 // staleResponseAs is staleResponse for typed callers: deep-copies the cached
@@ -294,6 +336,16 @@ func (s *Server) endResponseRefresh(key string) {
 	s.responseCacheMu.Lock()
 	defer s.responseCacheMu.Unlock()
 	delete(s.responseRefreshing, key)
+}
+
+// indexedResponse pairs a cached body with the event index captured before
+// the body was built. A cache hit or an Idempotency-Key replay must report
+// that index, not the current head: X-GC-Index tells a client where to resume
+// or block, and a head newer than the body would skip the changes the body
+// lacks.
+type indexedResponse[T any] struct {
+	Index uint64 `json:"index"`
+	Body  T      `json:"body"`
 }
 
 // cachedResponseAs is a generic helper: retrieve the cached value and

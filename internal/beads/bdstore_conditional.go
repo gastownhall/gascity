@@ -6,9 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // This file holds BdStore's ConditionalWriter machinery that has no exit-code to
@@ -47,10 +52,13 @@ func (s *BdStore) probeConditionalWriteCapability() (bool, string) {
 	if err == nil {
 		err = s.condWriteProbeErr
 	}
+	httpScope := s.condWriteHTTPScope
 	s.condWriteMu.Unlock()
 	switch {
 	case latched:
 		return false, "conditional writes latched unsupported at runtime (bd rejected " + conditionalWriteFlag + ")"
+	case httpScope:
+		return false, bdHTTPScopeConditionalWritesReason
 	case err != nil:
 		return false, "capability probe failed: " + err.Error()
 	default:
@@ -89,6 +97,10 @@ func (s *BdStore) conditionalWritesCapable() (bool, error) {
 	if s.condWriteProbed {
 		return s.condWriteCapable, nil
 	}
+	if bdScopeNamesHTTPBackend(s.dir) {
+		s.condWriteProbed, s.condWriteCapable, s.condWriteHTTPScope = true, false, true
+		return false, nil
+	}
 	for _, verb := range conditionalWriteProbeVerbs {
 		out, err := s.runner(s.dir, "bd", verb, "--help")
 		if err != nil || !bytes.Contains(out, []byte(conditionalWriteFlag)) {
@@ -104,6 +116,47 @@ func (s *BdStore) conditionalWritesCapable() (bool, error) {
 	}
 	s.condWriteProbed, s.condWriteCapable = true, true
 	return true, nil
+}
+
+// bdHTTPScopeConditionalWritesReason is the capability veto for an http
+// (`bd connect`) scope. bd parses --if-revision there too, but the server's
+// answer cannot be trusted: a hosted gateway relays a backend's refusal of a
+// revision check (a Beads Cloud cell does not serve one) as an unknown outcome,
+// so a fenced write that was refused reads the same as one that may have
+// committed.
+const bdHTTPScopeConditionalWritesReason = "conditional writes are not offered on an http (bd connect) scope: a hosted server reports a refused revision check as an unknown outcome"
+
+// bdScopeNamesHTTPBackend reports whether the scope rooted at dir is an http
+// (`bd connect`) scope: the metadata.json of its .beads directory, or of the
+// directory a .beads/redirect names, as bd follows it, names exactly the http
+// backend. contract.ReadMetadataBackend reads only that one field, so this does
+// not depend on which backends this build's metadata contract admits; an
+// unreadable file is not http.
+func bdScopeNamesHTTPBackend(dir string) bool {
+	beadsDir := filepath.Join(dir, ".beads")
+	if data, err := os.ReadFile(filepath.Join(beadsDir, "redirect")); err == nil {
+		if target := strings.TrimSpace(string(data)); target != "" {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(dir, target)
+			}
+			beadsDir = target
+		}
+	}
+	backend, ok, err := contract.ReadMetadataBackend(fsys.OSFS{}, filepath.Join(beadsDir, "metadata.json"))
+	return err == nil && ok && backend == "http"
+}
+
+// conditionalWriteUnsupported is a conditional verb's refusal on an incapable
+// store: ErrConditionalWriteUnsupported, carrying the http scope's reason when
+// that is why.
+func (s *BdStore) conditionalWriteUnsupported() error {
+	s.condWriteMu.Lock()
+	httpScope := s.condWriteHTTPScope
+	s.condWriteMu.Unlock()
+	if httpScope {
+		return fmt.Errorf("%w: %s", ErrConditionalWriteUnsupported, bdHTTPScopeConditionalWritesReason)
+	}
+	return ErrConditionalWriteUnsupported
 }
 
 // markConditionalWritesUnsupported latches this store instance incapable after a
@@ -387,18 +440,48 @@ func conditionalWriteBackoff(attempt int) time.Duration {
 // from the stores that can. If this store cannot fence, it returns
 // ErrConditionalWriteUnsupported rather than falling through to an
 // unconditional write.
+//
+// An assignee edit carries --force, as the native store's waives its
+// assignee-transfer guard (ForceAssigneeTransfer): the revision fence already
+// proves the caller decided on the row as it stands, so bd's anti-steal
+// refusal of another actor's live in_progress claim would only turn a fenced
+// release of a dead claim into a hard error. A stale revision still refuses
+// (bd exits 13 under --force). An edit that also closes the bead does not
+// carry it: bd's --force also waives the close policy (open children, a live
+// blocker), which no assignee edit asked to override.
+//
+// The native store waives more, deliberately: each guard has a request member
+// of its own there, and its UpdateIfMatch waives the transfer guard on every
+// assignee edit and the close policy on every status edit, closing edits
+// included, as its unconditional Update does; bd's one flag cannot waive the
+// transfer guard without the close policy. The exclusion keys on "closed",
+// the done status Gas City writes: bd's close policy covers every status that
+// crosses into the workspace's done category, which this store does not read,
+// so a fenced assignee edit to another done status still carries --force, and
+// with it the close-policy waiver.
 func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error {
-	if err := validateConditionalUpdateOpts(opts); err != nil {
+	if err := refuseNonBdIDs("conditional update", id); err != nil {
+		return err
+	}
+	noteSessionKeysByID(s.Get, id, opts.Metadata)
+	if err := validateConditionalUpdateOpts(opts, false); err != nil {
 		return fmt.Errorf("conditional update %s: %w", id, err)
 	}
 	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return ErrConditionalWriteUnsupported
+		return s.conditionalWriteUnsupported()
 	}
-	args := bdUpdateArgs(id, opts)
-	if len(args) == 3 {
+	if err := bdSplitSafeUpdate(opts); err != nil {
+		return err
+	}
+	var guard []string
+	if opts.Assignee != nil && (opts.Status == nil || *opts.Status != "closed") {
+		guard = append(guard, "--force")
+	}
+	guard = append(guard, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
+	args, ok := bdUpdateArgs(id, opts, guard...)
+	if !ok {
 		return nil
 	}
-	args = append(args, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -407,19 +490,25 @@ func (s *BdStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOp
 // honesty guard: for a fenced write a precondition or gate result must surface,
 // not be masked by a status re-read.
 func (s *BdStore) CloseIfMatch(id string, expectedRevision int64) error {
-	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return ErrConditionalWriteUnsupported
+	if err := refuseNonBdIDs("conditional close", id); err != nil {
+		return err
 	}
-	args := append(bdCloseArgs("", id), conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
+	if capable, _ := s.conditionalWritesCapable(); !capable {
+		return s.conditionalWriteUnsupported()
+	}
+	args := bdCloseArgs("", []string{id}, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10))
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
 // DeleteIfMatch deletes id only if its revision still equals expectedRevision.
 func (s *BdStore) DeleteIfMatch(id string, expectedRevision int64) error {
-	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return ErrConditionalWriteUnsupported
+	if err := refuseNonBdIDs("conditional delete", id); err != nil {
+		return err
 	}
-	args := []string{"delete", "--force", "--json", id, conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}
+	if capable, _ := s.conditionalWritesCapable(); !capable {
+		return s.conditionalWriteUnsupported()
+	}
+	args := withBdIDs([]string{"delete", "--force", "--json", conditionalWriteFlag, strconv.FormatInt(expectedRevision, 10)}, id)
 	return s.runConditionalWrite(id, expectedRevision, args...)
 }
 
@@ -460,11 +549,15 @@ func (s *BdStore) runConditionalWrite(id string, expectedRevision int64, args ..
 	for attempt := 1; ; attempt++ {
 		out, err := s.runner(s.dir, "bd", prefixed...)
 		if err == nil {
+			recordWriteBudget(verb+"_if_match", id, attempt, conditionalWriteMaxAttempts, nil, false)
 			return nil
 		}
 		lastOut, lastErr = out, err
 		if isBdAmbiguousWriteError(err) {
 			break
+		}
+		if isBdTransientWriteError(err) && attempt >= conditionalWriteMaxAttempts {
+			recordWriteBudget(verb+"_if_match", id, attempt, conditionalWriteMaxAttempts, err, true)
 		}
 		if isBdTransientWriteError(err) && attempt < conditionalWriteMaxAttempts {
 			if cur, getErr := s.Get(id); getErr == nil && cur.Revision != expectedRevision {
@@ -527,8 +620,15 @@ func (s *BdStore) finalizeConditionalWrite(id, verb string, expectedRevision int
 // genuine value loss ((false,nil)) or a precondition — so consumers re-enter
 // level-triggered instead of stranding a reservation (DESIGN §8.4).
 func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
+	if err := refuseNonBdIDs("compare-and-set metadata", id); err != nil {
+		return false, err
+	}
+	if err := bdSplitSafeKeys(map[string]string{key: next}); err != nil {
+		return false, err
+	}
+	noteSessionKeysByID(s.Get, id, map[string]string{key: next})
 	if capable, _ := s.conditionalWritesCapable(); !capable {
-		return false, ErrConditionalWriteUnsupported
+		return false, s.conditionalWriteUnsupported()
 	}
 	for attempt := 1; ; attempt++ {
 		b, err := s.Get(id)
@@ -545,11 +645,12 @@ func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool
 		// the same --json envelope (and future flag handling) as the *IfMatch
 		// verbs; the classifier is body-based and a plain-text error body would
 		// misclassify a precondition into the surface-as-is default.
-		args := append(bdUpdateArgs(id, UpdateOpts{Metadata: map[string]string{key: next}}),
+		args, _ := bdUpdateArgs(id, UpdateOpts{Metadata: map[string]string{key: next}},
 			conditionalWriteFlag, strconv.FormatInt(b.Revision, 10))
 		err = s.runConditionalWrite(id, b.Revision, args...)
 		switch {
 		case err == nil:
+			recordWriteBudget("set_metadata_cas", id, attempt, casEmulationMaxAttempts, nil, false)
 			return true, nil
 		case IsPreconditionFailed(err):
 			// The revision moved under us; re-read and re-check the value next
@@ -562,9 +663,11 @@ func (s *BdStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool
 				if final, readErr := s.Get(id); readErr == nil && final.Metadata[key] != expected {
 					return false, nil
 				}
-				return false, &CASRetriesExhaustedError{
+				exhausted := &CASRetriesExhaustedError{
 					ID: id, Key: key, Attempts: attempt, LastRevision: b.Revision,
 				}
+				recordWriteBudget("set_metadata_cas", id, attempt, casEmulationMaxAttempts, exhausted, true)
+				return false, exhausted
 			}
 			conditionalWriteSleep(conditionalWriteBackoff(attempt))
 		default:

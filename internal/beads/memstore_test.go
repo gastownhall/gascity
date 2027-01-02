@@ -17,6 +17,9 @@ func TestMemStore(t *testing.T) {
 	beadstest.RunCreationOrderTests(t, factory)
 	beadstest.RunDepTests(t, factory)
 	beadstest.RunMetadataTests(t, factory)
+	beadstest.RunCloseReasonTests(t, factory)
+	beadstest.RunCloseNotificationTests(t, func(*testing.T) beads.Store { return beads.NewMemStore() })
+	beadstest.RunCloseReasonAfterReopenTests(t, factory)
 	beadstest.RunFenceConformance(t, factory)
 }
 
@@ -31,12 +34,21 @@ func TestMemStoreCreateUsesSerializableTimestamp(t *testing.T) {
 	}
 }
 
+// TestMemStoreReadyParityConformance checks cached readiness against MemStore.
+func TestMemStoreReadyParityConformance(t *testing.T) {
+	beadstest.RunReadyParityConformance(t, "MemStore", beadstest.ReadyParityHarness{
+		Open:   func(*testing.T) beads.Store { return beads.NewMemStore() },
+		Rescan: (*beads.CachingStore).ReconcileForTest,
+	})
+}
+
 func TestMemStoreConditionalWriterConformance(t *testing.T) {
 	beadstest.RunConditionalWriterConformanceWithOptions(t, "MemStore",
 		func(_ *testing.T) beads.Store { return beads.NewMemStore() },
 		beadstest.ConditionalWriterOptions{
 			RowBackedMutationFlavors: true,
 			RestrictedUpdateFields:   true,
+			LabelsGuarded:            true,
 			SuppliesCurrent:          true,
 			OpenDisabled: func(_ *testing.T) beads.Store {
 				s := beads.NewMemStore()
@@ -45,6 +57,14 @@ func TestMemStoreConditionalWriterConformance(t *testing.T) {
 			},
 		},
 	)
+}
+
+// TestAtomicCloseMemStoreAtomicCloserConformance pins the opt-in in-memory
+// atomic-close store to the shared AtomicConditionalCloser contract, the same
+// table FileStore and SQLiteStore run.
+func TestAtomicCloseMemStoreAtomicCloserConformance(t *testing.T) {
+	beadstest.RunAtomicConditionalCloserConformance(t, "AtomicCloseMemStore",
+		func(_ *testing.T) beads.Store { return beads.NewAtomicCloseMemStore() })
 }
 
 func TestMemStoreSetMetadata(t *testing.T) {
@@ -849,4 +869,8 @@ func TestMemStoreEphemeralTierPartitioning(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMemStoreGuardedBatchConformance(t *testing.T) {
+	beadstest.RunGuardedBatchConformance(t, "MemStore", func(*testing.T) beads.Store { return beads.NewMemStore() })
 }

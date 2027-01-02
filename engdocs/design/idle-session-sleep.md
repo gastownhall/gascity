@@ -120,8 +120,9 @@ The controller already has optional runtime extension points:
 
 These signals are uneven across providers. The design must tolerate:
 
-- full support (`tmux`)
-- activity-only support (`k8s`, some `exec`)
+- full support (`tmux`, `exec` packs that declare `report-activity`,
+  `report-attachment`, `idle-boundary` and either `carrier.ops` or `proc.exec`)
+- activity-only support (`k8s`, other `exec` packs)
 - no meaningful idle-boundary support (`subprocess`)
 - routed mixed capability (`auto`, `hybrid`)
 
@@ -494,20 +495,37 @@ Preferred path:
 2. verify no hard wake reason currently applies,
 3. call `WaitForIdle(name, shortProbeTimeout)` if the provider supports
    it,
-4. immediately re-check wake reasons,
-5. only then begin or continue an idle drain.
+4. when the routed leaf implements `runtime.BackgroundWorkObserver`, ask
+   it whether the agent has work running outside its turn (a shell a
+   Claude Code turn started in the background, a Codex background
+   terminal), and treat the proof as failed while it reports some: such
+   an agent shows the ready prompt and no spinner, so `WaitForIdle`
+   succeeds, but the drain would kill that work
+   (`idleProofHeldByBackgroundWork`, read in `launchIdleProbes` and in
+   the v2 effect pass's `provedIdle`),
+5. immediately re-check wake reasons,
+6. only then begin or continue an idle drain.
 
 If `work`, `wait`, `attached`, or `pending` appears during or after the
 probe, abort the idle-sleep attempt for that tick.
 
 `WaitForIdle` probes must never stall the patrol loop unboundedly:
 
-- each probe has a hard per-session timeout of `1s`
-- probes run synchronously inside the single-threaded reconciler
-- at most `3` new probes may run in one patrol tick
-- the reconciler reserves `2s` of the `5s` `defaultTickBudget` for
-  non-probe work, so no new idle probe is started once that reserve
-  would be consumed
+- each probe has a hard per-session timeout of `1s`, unless the routed
+  leaf implements `runtime.IdleProbeBudgetProvider`: then the timeout is
+  its budget clamped to [`1s`, `fenceProbeTimeout` (`5s`)]
+  (`idleSleepProbeTimeoutFor`). Remote tmux-in-box `exec` packs report
+  `5s`, because each pane capture is a full round trip to the box and two
+  of them cannot reliably fit in `1s`; a timed-out probe fails closed on
+  every tick. The v2 effect pass's `provedIdle` uses the same timeout.
+  The cap means no single idle wait exceeds the bound every other
+  effect-fence probe already has; it is not a per-pass bound, because
+  `provedIdle` runs after the other fence legs, one after another.
+- the reconciler's idle probes (`launchIdleProbes`) run asynchronously,
+  one goroutine per probe, so a probe never blocks the patrol tick; only
+  the v2 effect pass's `provedIdle` waits synchronously
+- at most `maxIdleSleepProbesPerTick` (`3`) probes are in flight at once;
+  a tick starts only as many new probes as that leaves room for
 - remaining candidates are skipped until the next tick
 - `advanceSessionDrainsWithSessionsTraced` always runs even when the tick
   admits zero new probes
@@ -523,8 +541,10 @@ Interactive safety is stricter than worker safety:
   signal or structured pending detection
 - if those conditions are not met, effective policy becomes `"off"` for
   that session, even when an agent-level override asked for sleep
-- interactive auto-sleep therefore fails closed on k8s/exec/ACP-style
-  backends today
+- interactive auto-sleep therefore fails closed on k8s/ACP-style
+  backends today, and on `exec` packs unless they declare
+  `report-activity`, `report-attachment`, `idle-boundary` and either
+  `carrier.ops` or the default carrier's `proc.exec`
 
 For tmux-like providers, `WaitForIdle` must treat a foreground process
 blocked on stdin or a visible approval prompt as not idle. A provider
@@ -603,9 +623,9 @@ Provider classes in current code:
 |---|---|---|---|---|
 | `tmux` | yes | no structured pending today | yes | strongest support |
 | `k8s` | yes | no | no | timed-only sleep |
-| `exec` | script-dependent | no | no | timed-only when activity exists, otherwise disabled |
+| `exec` | script-dependent | no | selected carrier's Peek followed by pane classification | `full` with report-activity + report-attachment + idle-boundary + either carrier.ops or proc.exec, with a 5s idle-proof budget; otherwise `timed_only` |
 | `subprocess` | no useful activity | no | no | disabled |
-| `acp` | yes (`session/update`, durably stamped) | currently unsupported | no | timed-only sleep |
+| `acp` | yes (`session/update`, durably stamped) | yes (held `session/request_permission`, seen by the owning provider) | no | timed-only sleep |
 | `auto` / `hybrid` | routed | routed | routed | decide per session, not globally |
 
 Composite providers must route `Pending(name)` the same way they already
@@ -614,8 +634,11 @@ it implements `InteractionProvider`. Type-assert failure and
 `ErrInteractionUnsupported` both map to "no pending capability for this
 session."
 
-Until a provider actually surfaces structured pending interactions,
-`pending` is a latent wake reason rather than an active production path.
+ACP surfaces each held `session/request_permission` as a structured
+pending interaction, so `pending` is an active wake reason for ACP
+sessions. Only the provider instance that owns the connection sees the
+request; any other instance answers `ErrSessionNotFound`, which the
+probe reads as "no pending interaction".
 
 ### 9) Keep asleep sessions as pool slots
 
@@ -1152,10 +1175,10 @@ sleep_after_idle = "off"
 | `timed_only` interactive | stay inherited-off unless the agent explicitly opts in |
 | `disabled` | no idle sleep; fix provider capability first |
 
-Until providers implement structured `Pending()`, `timed_only`
-non-interactive sessions have no pending-interaction guard beyond their
-activity clock. That is acceptable for initial rollout only with an
-explicitly non-zero starter window such as `30s`.
+A `timed_only` non-interactive session on a provider without structured
+`Pending()` has no pending-interaction guard beyond its activity clock.
+That is acceptable for initial rollout only with an explicitly non-zero
+starter window such as `30s`.
 
 ### Migration from `idle_timeout`
 

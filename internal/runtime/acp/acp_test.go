@@ -10,12 +10,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
@@ -151,6 +153,51 @@ func TestStart_EmptyEnvOverrideIsAbsentFromAgent(t *testing.T) {
 	}
 }
 
+// The control-socket marker is provider-authoritative: FindRuntimesBySessionID
+// decides tracking from it, so a caller must not be able to set it (pointing
+// at a live listener to look tracked) or withhold it with the empty spelling
+// that withholds inherited variables.
+func TestStart_ControlSocketMarkerOutranksEnvOverride(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		override string
+	}{
+		{name: "forged value", override: "/tmp/gc-forged-marker.sock"},
+		{name: "withheld", override: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "env.txt")
+			command := `env | sort > "$GC_ENV_MARKER"; ` + fakeACPShellCommand()
+			p := newTestProvider(t)
+			name := testName()
+			if err := p.Start(context.Background(), name, runtime.Config{
+				Command: command,
+				WorkDir: t.TempDir(),
+				Env: map[string]string{
+					controlSocketEnv: tt.override,
+					"GC_ENV_MARKER":  marker,
+				},
+			}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { _ = p.Stop(name) })
+
+			data, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(data)
+			want := controlSocketEnv + "=" + p.controlSocketMarker(name) + "\n"
+			if !strings.Contains(got, want) {
+				t.Fatalf("agent environment lacks the provider marker %q: %q", want, got)
+			}
+			if tt.override != "" && strings.Contains(got, tt.override) {
+				t.Fatalf("caller override %q reached agent: %q", tt.override, got)
+			}
+		})
+	}
+}
+
 func TestStart_StagesKiroPackOverlayBeforeLaunch(t *testing.T) {
 	p := newTestProvider(t)
 	name := testName()
@@ -235,6 +282,43 @@ func TestStart_HandshakeTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "handshake") {
 		t.Errorf("error should mention handshake, got: %v", err)
 	}
+}
+
+// TestStart_ExpiredContextErrorNamesStage pins that a start whose context
+// had already expired names the ACP start, and that a handshake timeout keeps
+// its own handshake prefix.
+func TestStart_ExpiredContextErrorNamesStage(t *testing.T) {
+	t.Run("expired before start", func(t *testing.T) {
+		p := newTestProvider(t)
+		name := testName()
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		err := p.Start(ctx, name, runtime.Config{Command: "sleep 300", WorkDir: t.TempDir()})
+		if err == nil {
+			t.Cleanup(func() { _ = p.Stop(name) })
+			t.Fatal("Start with an expired context succeeded")
+		}
+		if want := fmt.Sprintf("acp start for %q: ", name); !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("err = %q, want prefix %q", err.Error(), want)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("errors.Is(%v, context.DeadlineExceeded) = false", err)
+		}
+	})
+	t.Run("handshake timeout", func(t *testing.T) {
+		p := newTestProvider(t)
+		name := testName()
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		err := p.Start(ctx, name, runtime.Config{Command: "sleep 300", WorkDir: t.TempDir()})
+		if err == nil {
+			t.Cleanup(func() { _ = p.Stop(name) })
+			t.Fatal("Start should fail when the handshake times out")
+		}
+		if want := fmt.Sprintf("acp handshake for %q: ", name); !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("err = %q, want prefix %q", err.Error(), want)
+		}
+	})
 }
 
 func TestStart_RequiresCommand(t *testing.T) {
@@ -566,7 +650,7 @@ func TestBusyState_SetAndCleared(t *testing.T) {
 	}
 
 	// Simulate receiving a response that matches the active prompt.
-	sc.clearActivePrompt(42)
+	sc.abandonPrompt(42, errors.New("test abandon"))
 
 	if sc.isBusy() {
 		t.Error("should not be busy after clearing activePromptID")
@@ -586,7 +670,7 @@ func TestWaitIdleUnblocksPromptlyWhenBusyStateClears(t *testing.T) {
 	}()
 
 	time.Sleep(20 * time.Millisecond)
-	sc.clearActivePrompt(42)
+	sc.abandonPrompt(42, errors.New("test abandon"))
 
 	select {
 	case ok := <-done:
@@ -962,6 +1046,93 @@ func TestStartLongSocketPathUsesShortSocketName(t *testing.T) {
 	}
 }
 
+func TestStartVeryLongSocketDirFallsBackToPrivateShortDir(t *testing.T) {
+	root := shortTempDir(t)
+
+	longDir := filepath.Join(root, strings.Repeat("p", 120), "runtime", "gc", "acp", "hash")
+	if err := os.MkdirAll(longDir, 0o755); err != nil {
+		t.Fatalf("mkdir longDir: %v", err)
+	}
+
+	p := NewProviderWithDir(longDir, Config{
+		HandshakeTimeout:  5 * time.Second,
+		NudgeBusyTimeout:  2 * time.Second,
+		OutputBufferLines: 100,
+	})
+	t.Cleanup(func() { _ = os.RemoveAll(p.fallbackDir()) })
+	name := "dog-gc-112"
+	localShort := filepath.Join(longDir, p.sockKey(name)+".sock")
+	if len(localShort) <= localsocket.PathLimit {
+		t.Fatalf("test setup failed: %q does not exceed socket path limit", localShort)
+	}
+	if got, want := filepath.Dir(p.sockPath(name)), p.fallbackDir(); got != want {
+		t.Fatalf("sockPath(%q) dir = %q, want fallback %q", name, got, want)
+	}
+	if !strings.HasPrefix(p.fallbackDir(), fallbackSocketRoot()+string(filepath.Separator)) {
+		t.Fatalf("fallbackDir() = %q, want under %q", p.fallbackDir(), fallbackSocketRoot())
+	}
+	if len(p.sockPath(name)) > localsocket.PathLimit {
+		t.Fatalf("sockPath(%q) = %q exceeds limit %d", name, p.sockPath(name), localsocket.PathLimit)
+	}
+
+	if err := p.Start(context.Background(), name, runtime.Config{
+		Command: fakeACPShellCommand(),
+		WorkDir: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Stop(name) })
+	if goruntime.GOOS != "windows" {
+		for _, dir := range []string{fallbackSocketRoot(), p.fallbackDir()} {
+			info, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatalf("Lstat(%q): %v", dir, err)
+			}
+			if got := info.Mode().Perm(); got != 0o700 {
+				t.Fatalf("%q mode = %04o, want 0700", dir, got)
+			}
+		}
+	}
+
+	p2 := NewProviderWithDir(longDir, Config{
+		HandshakeTimeout:  5 * time.Second,
+		NudgeBusyTimeout:  2 * time.Second,
+		OutputBufferLines: 100,
+	})
+	if !p2.socketAlive(name) {
+		t.Fatalf("fallback socket for %q should be visible cross-process", name)
+	}
+	got, err := p2.ListRunning("")
+	if err != nil {
+		t.Fatalf("ListRunning: %v", err)
+	}
+	if len(got) != 1 || got[0] != name {
+		t.Fatalf("ListRunning = %#v, want [%q]", got, name)
+	}
+}
+
+func TestEnsureSocketDirRejectsSymlinkedFallbackRoot(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	base := shortTempDir(t)
+	p := NewProviderWithDir(filepath.Join(base, "acp"), Config{})
+	target := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	root := filepath.Join(base, "root")
+	if err := os.Symlink(target, root); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := p.ensureSocketDir(filepath.Join(root, "leaf")); err == nil {
+		t.Fatal("ensureSocketDir accepted a fallback whose root is a symlink")
+	}
+	if _, err := os.Stat(filepath.Join(target, "leaf")); !os.IsNotExist(err) {
+		t.Fatalf("ensureSocketDir created a leaf through the symlink (stat err = %v)", err)
+	}
+}
+
 func TestSendKeysAndRunLive_NoOp(t *testing.T) {
 	p := newTestProvider(t)
 	if err := p.SendKeys("any", "Enter"); err != nil {
@@ -1114,17 +1285,6 @@ func TestStop_PreservesMetadataWhenSocketRejectsStop(t *testing.T) {
 	}
 }
 
-func TestPendingAndRespondUnsupported(t *testing.T) {
-	p := newTestProvider(t)
-
-	if _, err := p.Pending("any"); !errors.Is(err, runtime.ErrInteractionUnsupported) {
-		t.Fatalf("Pending error = %v, want ErrInteractionUnsupported", err)
-	}
-	if err := p.Respond("any", runtime.InteractionResponse{Action: "approve"}); !errors.Is(err, runtime.ErrInteractionUnsupported) {
-		t.Fatalf("Respond error = %v, want ErrInteractionUnsupported", err)
-	}
-}
-
 func TestHandshakeTimeout_RespectsConfig(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "acp")
 	p := NewProviderWithDir(dir, Config{
@@ -1173,7 +1333,7 @@ func TestReadLoopDeath_ClearsBusyState(t *testing.T) {
 	}
 
 	// Simulate readLoop exit (calls drainPending).
-	sc.drainPending()
+	sc.drainPending(nil)
 
 	if sc.isBusy() {
 		t.Error("should not be busy after drainPending")
@@ -1199,8 +1359,8 @@ func TestDrainPending_Idempotent(t *testing.T) {
 	sc.mu.Unlock()
 
 	// Call twice — should not panic on double-close.
-	sc.drainPending()
-	sc.drainPending() // second call should be a no-op
+	sc.drainPending(nil)
+	sc.drainPending(nil) // second call should be a no-op
 
 	if sc.isBusy() {
 		t.Error("should not be busy after double drain")
@@ -1325,5 +1485,22 @@ func TestNudge_NonPipeErrorSurfacesImmediately(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Nudge stalled on non-pipe error — origin gate should have bypassed sc.done wait")
+	}
+}
+
+// LL6, I24: acp is already fresh-only. A held name returns ErrSessionExists
+// with FreshOnly set, and the holder is neither replaced nor stopped. Kills a
+// recycle of a held name inside Start.
+func TestAcpSubprocessAlreadyFreshOnly(t *testing.T) {
+	p := NewProviderWithDir(shortTempDir(t), Config{})
+	holder := &sessionConn{done: make(chan struct{})}
+	p.conns["held"] = holder
+
+	err := p.Start(context.Background(), "held", runtime.Config{Command: "true", FreshOnly: true})
+	if !errors.Is(err, runtime.ErrSessionExists) {
+		t.Fatalf("Start = %v, want runtime.ErrSessionExists", err)
+	}
+	if p.conns["held"] != holder || !holder.alive() {
+		t.Fatal("Start replaced or stopped the runtime holding the name")
 	}
 }

@@ -18,7 +18,7 @@ func TestTransferIfCurrentUsesTheConditionalVerb(t *testing.T) {
 	if err != nil || !moved {
 		t.Fatalf("TransferIfCurrent = (%v, %v), want (true, nil)", moved, err)
 	}
-	want := []string{"bd", "update", "bd-42", "--if-assignee", "claude-gcg-1", "--if-status", "in_progress", "--assignee", "gcg-1"}
+	want := []string{"bd", "update", "--if-assignee", "claude-gcg-1", "--if-status", "in_progress", "--assignee", "gcg-1", "--", "bd-42"}
 	calls := runner.releaseVerbArgv()
 	if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("calls = %q\nwant one %q", calls, want)
@@ -66,5 +66,10 @@ func TestTransferIfCurrentReportsAnOldBdAsUnsupported(t *testing.T) {
 	moved, err := s.TransferIfCurrent("bd-42", "claude-gcg-1", "gcg-1")
 	if moved || !errors.Is(err, beads.ErrConditionalTransferUnsupported) {
 		t.Fatalf("TransferIfCurrent = (%v, %v), want (false, ErrConditionalTransferUnsupported)", moved, err)
+	}
+	// The sentinel's own text is store-neutral; the operator still has to be
+	// told it is the bd on PATH that is too old.
+	if !strings.Contains(err.Error(), "bd on PATH") {
+		t.Errorf("TransferIfCurrent error = %q, want it to name the bd on PATH as the unsupported side", err)
 	}
 }

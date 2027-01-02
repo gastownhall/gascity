@@ -3,16 +3,16 @@
   "theme": "linden",
   "name": "Gas City Docs",
   "logo": {
-    "light": "/images/logo-wordmark.svg",
-    "dark": "/images/logo-wordmark.svg",
+    "light": "/images/logo-light.svg",
+    "dark": "/images/logo-dark.svg",
     "href": "https://docs.gascity.com"
   },
   "favicon": "/images/favicon.png",
   "navbar": {
     "links": [
       {
-        "label": "Gas City Hall",
-        "href": "https://gascityhall.com"
+        "label": "Gas City",
+        "href": "https://gascity.com"
       },
       {
         "label": "Discord",
@@ -35,27 +35,24 @@
     ]
   },
   "colors": {
-    "primary": "#c9a84c",
-    "light": "#c9a84c",
-    "dark": "#b8862d"
-  },
-  "appearance": {
-    "default": "dark",
-    "strict": true
+    "primary": "#7f5d28",
+    "light": "#cfa548",
+    "dark": "#7f5d28"
   },
   "fonts": {
     "heading": {
-      "family": "Cinzel",
+      "family": "Space Grotesk",
       "weight": 700
     },
     "body": {
-      "family": "Raleway",
+      "family": "Saira",
       "weight": 400
     }
   },
   "background": {
     "color": {
-      "dark": "#0a0a0f"
+      "light": "#f5f7fb",
+      "dark": "#0a1422"
     }
   },
   "styling": {
@@ -154,7 +151,8 @@
           "getting-started/how-gas-city-works",
           "getting-started/coming-from-gastown",
           "getting-started/faq",
-          "getting-started/troubleshooting"
+          "getting-started/troubleshooting",
+          "getting-started/upgrading"
         ]
       },
       {
@@ -179,7 +177,8 @@
             "pages": [
               "guides/capabilities-for-coding-agent-users",
               "guides/understanding-packs",
-              "guides/understanding-formulas"
+              "guides/understanding-formulas",
+              "guides/understanding-sessions"
             ]
           },
           {
@@ -191,8 +190,11 @@
               "guides/registry-showcase",
               "guides/gastown-config-recipes",
               "guides/using-json-from-gc",
+              "guides/sharing-a-rig-store",
+              "guides/beads-cloud-credentials",
               "guides/connected-clients",
-              "guides/multi-agent-engineering-environment"
+              "guides/multi-agent-engineering-environment",
+              "guides/gitignore"
             ]
           }
         ]
@@ -214,7 +216,9 @@
             "pages": [
               "runbooks/managed-city-endpoints",
               "runbooks/remote-hardened-city",
-              "runbooks/split-storage-classes"
+              "runbooks/split-storage-classes",
+              "runbooks/dolt-compact",
+              "runbooks/events-mirror"
             ]
           }
         ]
