@@ -389,21 +389,26 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		if ctx.Err() != nil {
 			return
 		}
+		if !session.IsSessionBeadOrRepairable(b) {
+			continue
+		}
 		cr.settleClosedInterval(ctx, sink, sessionsStore, b, runtimeKind, now, logf, modelSweepFactory)
 	}
 }
 
 // closedUsageListQuery lists the session rows whose usage close is pending,
-// the closedUsageListLimit oldest first. Its every predicate (the session
-// label and the marker equality, over all statuses and both tiers) is one a
-// store pushes to its backing, so the limit rides down with them: on
-// NativeDoltStore a typed or status-filtered List reads every marked row and
-// cuts the page in Go (nativeListLimitPushdown). The marked rows a reopen left
-// open come back too, and settleClosedInterval settles them as the open
-// snapshot does.
+// the closedUsageListLimit oldest first. It names no session label or type: the
+// marker is stamped only by session.UsageClosePatch, and a canonical session
+// bead that lost its gc:session label (the shape ListAllSessionBeads exists
+// for) still closes with it, so a label predicate would strand that row's last
+// interval. A type predicate would not do either: it keeps the backing from
+// carrying the limit (nativeListLimitPushdown). Every predicate left (the
+// marker equality, over all statuses and both tiers) is one a store pushes to
+// its backing, so the limit rides down with them, and the caller keeps only
+// the rows that are session beads. The marked rows a reopen left open come
+// back too, and settleClosedInterval settles them as the open snapshot does.
 func closedUsageListQuery() beads.ListQuery {
 	return beads.ListQuery{
-		Label:         session.LabelSession,
 		IncludeClosed: true,
 		TierMode:      beads.TierBoth,
 		Metadata:      map[string]string{session.MetadataKeyUsageClosePending: "true"},
