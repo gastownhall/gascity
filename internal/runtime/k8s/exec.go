@@ -112,7 +112,18 @@ type fakeK8sOps struct {
 	deleteErr  error
 	getErr     error
 	listErr    error
+
+	// stdinLimit caps what execInPod reads from stdin; zero means
+	// fakeExecStdinLimit. A test sets it to shrink the cap.
+	stdinLimit int64
 }
+
+// fakeExecStdinLimit is the largest standard input fakeK8sOps.execInPod reads
+// in one call without failing. The fake keeps the whole stream in memory, and
+// the limit is far above any stream a test of this package sends, so crossing
+// it most likely means a test handed the provider a directory it did not
+// create (a host path such as /workspace).
+const fakeExecStdinLimit = 8 << 20
 
 type fakeCall struct {
 	method    string
@@ -186,7 +197,19 @@ func (f *fakeK8sOps) listPods(_ context.Context, selector string, fieldSelector 
 func (f *fakeK8sOps) execInPod(_ context.Context, pod, container string, cmd []string, stdin io.Reader) (string, error) {
 	call := fakeCall{method: "execInPod", pod: pod, container: container, cmd: cmd}
 	if stdin != nil {
-		if data, err := io.ReadAll(stdin); err == nil {
+		limit := f.stdinLimit
+		if limit <= 0 {
+			limit = fakeExecStdinLimit
+		}
+		// Read one byte past the limit: that byte is the proof of overflow,
+		// and a reader with no end stops there.
+		data, err := io.ReadAll(io.LimitReader(stdin, limit+1))
+		if int64(len(data)) > limit {
+			call.stdin = string(data[:limit])
+			f.calls = append(f.calls, call)
+			return "", fmt.Errorf("fake exec stdin exceeds %d bytes: a test that streams a host directory it did not create (such as /workspace) hits this limit; give the provider only paths under t.TempDir()", limit)
+		}
+		if err == nil {
 			call.stdin = string(data)
 		}
 	}

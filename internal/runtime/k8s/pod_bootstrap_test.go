@@ -478,7 +478,8 @@ func TestPrebakedBeadsPatchRunsCleanly(t *testing.T) {
 	p.prebaked = true
 	var warnings bytes.Buffer
 	p.stderr = &warnings
-	cfg := runtime.Config{Command: "echo ready", WorkDir: "/workspace", Env: sessionEnv("/workspace")}
+	city := absentHostPath(t, "city")
+	cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: sessionEnv(city)}
 	if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
 		t.Fatalf("prebaked Start = %v", err)
 	}

@@ -37,11 +37,12 @@ func deletedPods(fake *fakeK8sOps) []string {
 	return out
 }
 
-func staleProbeConfig() runtime.Config {
+func staleProbeConfig(t *testing.T) runtime.Config {
+	t.Helper()
 	return runtime.Config{
 		Command:      "claude",
 		ProcessNames: []string{"claude"},
-		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": "/workspace"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": absentHostPath(t, "city")},
 	}
 }
 
@@ -72,7 +73,7 @@ func TestStartDoesNotDeleteLivePodWhenTmuxProbeCannotAnswer(t *testing.T) {
 			fake.setExecResult("gc-test-agent",
 				[]string{"tmux", "has-session", "-t", "main"}, "", transportErr)
 
-			err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig())
+			err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig(t))
 			if err == nil {
 				t.Fatal("Start succeeded on an unanswerable liveness probe; it must defer, not recreate")
 			}
@@ -121,7 +122,7 @@ func TestStartDeletesStalePodOnDefinitiveTmuxNegative(t *testing.T) {
 
 	paneShowsReadyPrompt(fake)
 
-	if err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig()); err != nil {
+	if err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig(t)); err != nil {
 		t.Fatalf("Start on a definitively stale pod: %v", err)
 	}
 	if got := deletedPods(fake); len(got) == 0 {
@@ -159,7 +160,7 @@ func TestStartRecreatesAPodWhoseAgentContainerIsNotRunning(t *testing.T) {
 	// same way TestStartDeletesOldPodWithDeadTmux does.
 	fake.createErr = errors.New("intentional: verify deletion only")
 
-	err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig())
+	err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig(t))
 	if errors.Is(err, runtime.ErrRuntimeUnavailable) {
 		t.Fatalf("Start deferred on a pod whose agent container is dead: %v — a broken pod would never be replaced", err)
 	}
@@ -188,7 +189,7 @@ func TestStartRetriesAnUnansweredLivenessProbeBeforeGivingUp(t *testing.T) {
 		return "", nil
 	}
 
-	err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig())
+	err := p.Start(context.Background(), "gc-test-agent", staleProbeConfig(t))
 	if !errors.Is(err, runtime.ErrSessionExists) {
 		t.Fatalf("Start error = %v, want ErrSessionExists — the retry answered that the session is live", err)
 	}
