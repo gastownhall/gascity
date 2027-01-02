@@ -127,6 +127,18 @@ resources `GC_K8S_CPU_REQUEST` (default `500m`), `GC_K8S_MEM_REQUEST` (`1Gi`),
 `GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS` and `GC_K8S_AFFINITY`, and
 `GC_K8S_PRIORITY_CLASS_NAME`.
 
+`GC_K8S_OWNER_REFERENCE` is an optional JSON object with the fields of a Kubernetes owner reference, for example `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"<uid>"}`.
+`apiVersion`, `kind`, `name` and `uid` are required and must not be empty; `controller` and `blockOwnerDeletion` are optional and default to false.
+The native provider sets it as `metadata.ownerReferences` on every session pod it creates, so Kubernetes garbage collection deletes the pods when the owner is deleted.
+Point it at an object that outlives the controller pod (a StatefulSet, not the controller pod itself), so session pods keep running across a controller restart.
+The owner must live in the same namespace as the session pods, or be cluster-scoped.
+Gas City does not check the owner against the cluster, and the API server accepts a reference to an owner that does not exist: the garbage collector then treats the owner as absent and deletes the session pods shortly after they are created.
+That happens with a wrong `uid` (mistyped, or the owner recreated under the same name), an owner in another namespace, or an owner that is already deleted.
+An unreadable or incomplete value makes the provider refuse to start.
+Pods created before the variable was set keep no owner, and are not given one when the controller adopts them.
+The legacy `gc-session-k8s` script does not read it.
+When `blockOwnerDeletion` is true and the `OwnerReferencesPermissionEnforcement` admission plugin is enabled, creating a pod requires the controller's service account to have the `update` permission on `<owner>/finalizers`; without it, pod creation is refused.
+
 The native provider creates agent pods with Restricted-compatible security
 settings by default and leaves UID, primary GID, and `fsGroup` unset. Kubernetes
 admission can assign an identity; otherwise the image uses numeric fallback

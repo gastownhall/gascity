@@ -245,6 +245,143 @@ func TestParseSchedulingEnvEmptyAndNullAffinitySemantics(t *testing.T) {
 	})
 }
 
+func TestParseOwnerReferenceEnvHappyPath(t *testing.T) {
+	clearSchedulingEnv(t)
+	t.Setenv("GC_K8S_OWNER_REFERENCE", `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"0b6f2c1e-1111-2222-3333-444455556666","controller":true,"blockOwnerDeletion":true}`)
+
+	refs, err := parseOwnerReferenceEnv()
+	if err != nil {
+		t.Fatalf("parseOwnerReferenceEnv: %v", err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("len(refs) = %d, want 1", len(refs))
+	}
+	ref := refs[0]
+	if ref.APIVersion != "apps/v1" || ref.Kind != "StatefulSet" || ref.Name != "gc-controller" ||
+		string(ref.UID) != "0b6f2c1e-1111-2222-3333-444455556666" {
+		t.Fatalf("ref = %+v", ref)
+	}
+	if ref.Controller == nil || !*ref.Controller {
+		t.Fatalf("Controller = %v, want true", ref.Controller)
+	}
+	if ref.BlockOwnerDeletion == nil || !*ref.BlockOwnerDeletion {
+		t.Fatalf("BlockOwnerDeletion = %v, want true", ref.BlockOwnerDeletion)
+	}
+}
+
+func TestParseOwnerReferenceEnvOptionalFieldsDefaultUnset(t *testing.T) {
+	clearSchedulingEnv(t)
+	t.Setenv("GC_K8S_OWNER_REFERENCE", `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"u-1"}`)
+
+	refs, err := parseOwnerReferenceEnv()
+	if err != nil {
+		t.Fatalf("parseOwnerReferenceEnv: %v", err)
+	}
+	if len(refs) != 1 {
+		t.Fatalf("len(refs) = %d, want 1", len(refs))
+	}
+	if refs[0].Controller != nil || refs[0].BlockOwnerDeletion != nil {
+		t.Fatalf("optional fields = %v / %v, want both unset", refs[0].Controller, refs[0].BlockOwnerDeletion)
+	}
+}
+
+func TestParseOwnerReferenceEnvUnsetIsNil(t *testing.T) {
+	clearSchedulingEnv(t)
+
+	refs, err := parseOwnerReferenceEnv()
+	if err != nil {
+		t.Fatalf("parseOwnerReferenceEnv: %v", err)
+	}
+	if refs != nil {
+		t.Fatalf("refs = %#v, want nil", refs)
+	}
+}
+
+func TestParseOwnerReferenceEnvRejectsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "malformed JSON", value: "{", want: "parsing GC_K8S_OWNER_REFERENCE"},
+		{name: "array instead of object", value: `[{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"u-1"}]`, want: "parsing GC_K8S_OWNER_REFERENCE"},
+		{name: "unknown field", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"u-1","extra":1}`, want: "unknown field"},
+		{name: "trailing data", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"u-1"} {}`, want: "unexpected data"},
+		{name: "null", value: "null", want: "apiVersion is required"},
+		{name: "empty object", value: "{}", want: "apiVersion is required"},
+		{name: "missing apiVersion", value: `{"kind":"StatefulSet","name":"gc-controller","uid":"u-1"}`, want: "apiVersion is required"},
+		{name: "empty apiVersion", value: `{"apiVersion":"","kind":"StatefulSet","name":"gc-controller","uid":"u-1"}`, want: "apiVersion is required"},
+		{name: "blank apiVersion", value: `{"apiVersion":"  ","kind":"StatefulSet","name":"gc-controller","uid":"u-1"}`, want: "apiVersion is required"},
+		{name: "missing kind", value: `{"apiVersion":"apps/v1","name":"gc-controller","uid":"u-1"}`, want: "kind is required"},
+		{name: "empty kind", value: `{"apiVersion":"apps/v1","kind":"","name":"gc-controller","uid":"u-1"}`, want: "kind is required"},
+		{name: "blank kind", value: `{"apiVersion":"apps/v1","kind":"  ","name":"gc-controller","uid":"u-1"}`, want: "kind is required"},
+		{name: "missing name", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","uid":"u-1"}`, want: "name is required"},
+		{name: "empty name", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"","uid":"u-1"}`, want: "name is required"},
+		{name: "blank name", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"  ","uid":"u-1"}`, want: "name is required"},
+		{name: "missing uid", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller"}`, want: "uid is required"},
+		{name: "empty uid", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":""}`, want: "uid is required"},
+		{name: "blank uid", value: `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"  "}`, want: "uid is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearSchedulingEnv(t)
+			t.Setenv("GC_K8S_OWNER_REFERENCE", tc.value)
+
+			refs, err := parseOwnerReferenceEnv()
+			if err == nil {
+				t.Fatalf("expected %q to fail, got %#v", tc.value, refs)
+			}
+			if !strings.Contains(err.Error(), "GC_K8S_OWNER_REFERENCE") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want to mention GC_K8S_OWNER_REFERENCE and %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewProviderWiresOwnerReferenceEnv(t *testing.T) {
+	clearSchedulingEnv(t)
+	clearDoltAndCityEnv(t)
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	t.Setenv("GC_K8S_CONTEXT", "context-a")
+	t.Setenv("GC_K8S_NAMESPACE", "test-ns")
+	kubeconfig := "apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://k8s-fixture.invalid\ncontexts:\n- name: context-a\n  context:\n    cluster: fixture\ncurrent-context: context-a\n"
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(path, []byte(kubeconfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", path)
+
+	t.Run("valid value", func(t *testing.T) {
+		clearSchedulingEnv(t)
+		t.Setenv("GC_K8S_OWNER_REFERENCE", `{"apiVersion":"apps/v1","kind":"StatefulSet","name":"gc-controller","uid":"u-1"}`)
+
+		p, err := NewProvider()
+		if err != nil {
+			t.Fatalf("NewProvider: %v", err)
+		}
+		if len(p.ownerReferences) != 1 {
+			t.Fatalf("len(ownerReferences) = %d, want 1", len(p.ownerReferences))
+		}
+		ref := p.ownerReferences[0]
+		if ref.APIVersion != "apps/v1" || ref.Kind != "StatefulSet" || ref.Name != "gc-controller" || string(ref.UID) != "u-1" {
+			t.Fatalf("ownerReferences[0] = %+v", ref)
+		}
+	})
+
+	t.Run("invalid value", func(t *testing.T) {
+		clearSchedulingEnv(t)
+		t.Setenv("GC_K8S_OWNER_REFERENCE", "{")
+
+		_, err := NewProvider()
+		if err == nil {
+			t.Fatal("NewProvider should fail on an unreadable owner reference")
+		}
+		if !strings.Contains(err.Error(), "GC_K8S_OWNER_REFERENCE") {
+			t.Fatalf("error = %q, want it to mention GC_K8S_OWNER_REFERENCE", err)
+		}
+	})
+}
+
 func clearSchedulingEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
@@ -252,6 +389,7 @@ func clearSchedulingEnv(t *testing.T) {
 		"GC_K8S_TOLERATIONS",
 		"GC_K8S_AFFINITY",
 		"GC_K8S_PRIORITY_CLASS_NAME",
+		"GC_K8S_OWNER_REFERENCE",
 		"GC_K8S_RUN_AS_USER",
 		"GC_K8S_RUN_AS_GROUP",
 		"GC_K8S_FS_GROUP",
@@ -984,6 +1122,35 @@ func TestStartRequiresImage(t *testing.T) {
 	}
 	if want := "GC_K8S_IMAGE is required"; !contains(err.Error(), want) {
 		t.Errorf("error = %q, want containing %q", err, want)
+	}
+}
+
+func TestStartSetsOwnerReferenceOnCreatedPod(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	p.prebaked = true // no staging: the fake exec does not model the tar stream
+	p.ownerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "StatefulSet", Name: "gc-controller", UID: "u-1",
+	}}
+	fake.setExecResult("gc-test-agent",
+		[]string{"tmux", "has-session", "-t", "main"}, "", nil)
+
+	cfg := runtime.Config{
+		Command:      "claude --settings .gc/settings.json",
+		ProcessNames: []string{"claude"},
+		Env:          map[string]string{"GC_AGENT": "mayor", "GC_CITY": t.TempDir()},
+	}
+	if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pod := fake.pods["gc-test-agent"]
+	if pod == nil {
+		t.Fatal("pod not created")
+	}
+	if len(pod.OwnerReferences) != 1 || pod.OwnerReferences[0].APIVersion != "apps/v1" ||
+		pod.OwnerReferences[0].Kind != "StatefulSet" || pod.OwnerReferences[0].Name != "gc-controller" ||
+		string(pod.OwnerReferences[0].UID) != "u-1" {
+		t.Fatalf("created pod OwnerReferences = %+v, want the provider's reference", pod.OwnerReferences)
 	}
 }
 
