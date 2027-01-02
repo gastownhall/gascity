@@ -152,3 +152,21 @@ func TestOrderOutcomeHealthyScalesToLargeEventLog(t *testing.T) {
 		t.Fatalf("Run took %s on a large event log, want well under 1s", elapsed)
 	}
 }
+
+func TestReadOrderEventsIncludesSkipDeclarations(t *testing.T) {
+	base := time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)
+	cityPath := t.TempDir()
+	path := writeOrderOutcomeScaleLog(t, cityPath, 40, []events.Event{
+		{Type: events.OrderCompleted, Ts: base, Subject: "a"},
+		{Type: events.OrderSkipped, Ts: base, Subject: "a", Message: "partial: x"},
+	})
+
+	got, err := readOrderOutcomeLog(nil, path)
+	if err != nil {
+		t.Fatalf("readOrderOutcomeLog: %v", err)
+	}
+	a := got.bySubject["a"]
+	if len(a) != 2 || a[0].Type != events.OrderCompleted || a[1].Type != events.OrderSkipped {
+		t.Fatalf("subject a events = %+v, want completion then its skip declaration, in one pass", a)
+	}
+}

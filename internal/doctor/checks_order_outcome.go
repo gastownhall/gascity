@@ -55,8 +55,10 @@ func nearControllerStart(ts time.Time, starts []time.Time, grace time.Duration) 
 
 // consecutiveOrderFailures counts trailing order.failed events for one order.
 //
-// outcomes must hold order.completed and order.failed events ordered by Seq
-// ascending; the walk runs newest-first and stops at the first success.
+// outcomes must hold order.completed, order.failed and order.skipped events
+// ordered by Seq ascending; the walk runs newest-first and stops at the first
+// non-failure. An order.skipped always follows its run's order.completed, so it
+// ends the streak exactly where that completion would.
 //
 // A success always ends the streak, even if it falls within the post-start grace
 // window. The grace window skips only spurious FAILURES (neither counting them nor
@@ -127,6 +129,41 @@ func classifyOrderOutcome(order orders.Order, streak int, threshold int, lastMes
 		detail = fmt.Sprintf("%s, last %q", detail, lastMessage)
 	}
 	return StatusWarning, detail
+}
+
+// latestOrderDeclaration reports whether one order's newest outcome event is an
+// order.skipped declaration, and returns that declaration's message.
+//
+// outcomes holds order.completed, order.failed and order.skipped events ordered
+// by Seq ascending. The controller records order.skipped right after the
+// order.completed of a run that exited 0 and declared skipped or partial work,
+// so a declaration is current only while no newer completion or failure exists.
+// declared is tracked apart from message: an empty or missing message is still
+// a declaration and never reads as success.
+func latestOrderDeclaration(outcomes []events.Event, subject string) (message string, declared bool) {
+	for i := len(outcomes) - 1; i >= 0; i-- {
+		event := outcomes[i]
+		if event.Subject != subject {
+			continue
+		}
+		if event.Type != events.OrderSkipped {
+			return "", false
+		}
+		return event.Message, true
+	}
+	return "", false
+}
+
+// describeOrderDeclaration names an order's current skip declaration for the
+// doctor detail. The declaration is quoted as recorded, never parsed: the order
+// itself knows which skips are expected, and the payload carries no
+// failure-versus-inapplicable distinction.
+func describeOrderDeclaration(order orders.Order, message string) string {
+	name := orderDisplayName(order)
+	if strings.TrimSpace(message) == "" {
+		return fmt.Sprintf("%s: last run declared an incomplete outcome (no declaration message recorded)", name)
+	}
+	return fmt.Sprintf("%s: last run declared an incomplete outcome %q", name, message)
 }
 
 // OrderOutcomeHealthyCheck reports scheduled orders failing repeatedly.
@@ -210,7 +247,8 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 	worst := StatusOK
 	monitored := 0
 	failing := 0
-	var firstFailingHint string
+	declaring := 0
+	var firstFailingHint, firstDeclaringHint string
 	suspendedRigs := orderFiringCurrentSuspendedRigs(c.cfg, cityPath)
 
 	for _, order := range allOrders {
@@ -226,7 +264,24 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 		monitored++
 
-		streak, lastMessage, sawOutcome, skipped := consecutiveOrderFailures(log.bySubject[order.ScopedName()], order.ScopedName(), log.starts, c.grace)
+		outcomes := log.bySubject[order.ScopedName()]
+		// A current declaration means the newest event is order.skipped,
+		// which already ends the failure walk: streak and grace skips are 0.
+		if declaration, declared := latestOrderDeclaration(outcomes, order.ScopedName()); declared {
+			// Reported, never raised above OK: many declarations recur on
+			// every run by design (an order with nothing to do on this
+			// store), and the payload cannot tell those from a failing
+			// scope. An order whose skipped work can go stale reports that
+			// staleness in its own check.
+			result.Details = append(result.Details, describeOrderDeclaration(order, declaration))
+			declaring++
+			if firstDeclaringHint == "" {
+				firstDeclaringHint = orderHistoryHintTarget(order)
+			}
+			continue
+		}
+
+		streak, lastMessage, sawOutcome, skipped := consecutiveOrderFailures(outcomes, order.ScopedName(), log.starts, c.grace)
 		status, detail := classifyOrderOutcome(order, streak, c.threshold, lastMessage, sawOutcome, skipped)
 		worst = worseStatus(worst, status)
 		result.Details = append(result.Details, detail)
@@ -250,11 +305,18 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 	}
 
 	result.Status = worst
-	if worst == StatusOK {
-		result.Message = "all scheduled orders succeeding"
-	} else {
+	switch {
+	case failing > 0:
 		result.Message = fmt.Sprintf("%d order(s) failing repeatedly", failing)
 		result.FixHint = fmt.Sprintf(orderOutcomeInspectHintFmt, firstFailingHint)
+	case declaring > 0:
+		// Declarations are not failures: they never add to the failing count,
+		// and the aggregate says only that they exist, without claiming
+		// either success or failure.
+		result.Message = "no repeated scheduled-order execution failures; declared outcomes present"
+		result.FixHint = fmt.Sprintf(orderOutcomeInspectHintFmt, firstDeclaringHint)
+	default:
+		result.Message = "all scheduled orders succeeding"
 	}
 	return result
 }
@@ -262,15 +324,15 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 // orderOutcomeLog is everything order-outcome-healthy needs from the event log,
 // gathered in a single read.
 type orderOutcomeLog struct {
-	// bySubject holds each order's order.completed and order.failed events in
-	// Seq order, keyed by the order's scoped name.
+	// bySubject holds each order's order.completed, order.failed and
+	// order.skipped events in Seq order, keyed by the order's scoped name.
 	bySubject map[string][]events.Event
 	// starts holds every controller.started timestamp — see nearControllerStart.
 	starts []time.Time
 }
 
-// readOrderOutcomeLog reads order.completed, order.failed and controller.started
-// in ONE pass over the log. The log is not rotated in practice and reached
+// readOrderOutcomeLog reads order.completed, order.failed, order.skipped and
+// controller.started in ONE pass over the log. The log is not rotated in practice and reached
 // 151MB, so each extra pass cost ~30s; the events reader screens raw lines by
 // type before decoding, which is what keeps a single pass cheap.
 //
@@ -281,7 +343,7 @@ func readOrderOutcomeLog(ctx *CheckContext, eventPath string) (orderOutcomeLog, 
 	defer cancel()
 
 	evts, err := events.ReadFilteredContext(goCtx, eventPath, events.Filter{
-		Types: []string{events.OrderCompleted, events.OrderFailed, events.ControllerStarted},
+		Types: []string{events.OrderCompleted, events.OrderFailed, events.OrderSkipped, events.ControllerStarted},
 	})
 	if err != nil {
 		return orderOutcomeLog{}, err
