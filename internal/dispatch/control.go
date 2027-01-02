@@ -454,7 +454,7 @@ func ralphIterationHardFailure(store beads.GraphStore, control, iteration beads.
 
 // iterationScopeMembers returns the members of the scope whose body carries
 // iterationRef as its gc.step_ref: the beads whose gc.scope_ref names it,
-// exactly or as the un-namespaced suffix matchesScopeRef also accepts.
+// exactly or as the un-namespaced suffix matchScopeRef also accepts.
 func iterationScopeMembers(all []beads.Bead, rootID, iterationRef string) []beads.Bead {
 	var members []beads.Bead
 	for _, bead := range all {

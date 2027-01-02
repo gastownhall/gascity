@@ -926,6 +926,40 @@ func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Op
 		}
 	})
 
+	t.Run("ReadyExcludesDependentOfVerdictlessScopeBody", func(t *testing.T) {
+		s := newStore()
+		// A scope body closed out of band ("gc bd close <body> --force"): no
+		// gc.outcome verdict, so its scope has not settled and teardown or
+		// workflow-finalize waiting on it must stay withheld (#6223).
+		got := readyAfterClosingScopeBody(t, s, map[string]string{
+			beadmeta.KindMetadataKey:      beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+			beadmeta.StepRefMetadataKey:   "mol-scoped-work.body",
+		})
+		if len(got) != 0 {
+			t.Fatalf("Ready() = %v, want empty: a scope body closed with no gc.outcome must not satisfy its dependent's blocking dependency", titlesOf(got))
+		}
+	})
+
+	t.Run("ReadyIncludesDependentOfSettledScopeBody", func(t *testing.T) {
+		// Once the body carries any gc.outcome verdict its scope has settled,
+		// so teardown runs after a pass, an abort, a skip or a cancel.
+		for _, outcome := range []string{beadmeta.OutcomePass, beadmeta.OutcomeFail, beadmeta.OutcomeSkipped, beadmeta.OutcomeCanceled} {
+			t.Run(outcome, func(t *testing.T) {
+				s := newStore()
+				got := readyAfterClosingScopeBody(t, s, map[string]string{
+					beadmeta.KindMetadataKey:      beadmeta.KindScope,
+					beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+					beadmeta.StepRefMetadataKey:   "mol-scoped-work.body",
+					beadmeta.OutcomeMetadataKey:   outcome,
+				})
+				if len(got) != 1 || got[0].Title != "dependent" {
+					t.Fatalf("Ready() = %v, want [dependent]: a scope body closed with gc.outcome=%s must satisfy its dependent", titlesOf(got), outcome)
+				}
+			})
+		}
+	})
+
 	t.Run("ReadyIncludesDependentWhenBlockerPassedDespiteWorkOutcomeBlocked", func(t *testing.T) {
 		s := newStore()
 		blocker, err := s.Create(beads.Bead{Title: "blocker", Type: "task"})
@@ -1956,4 +1990,32 @@ func hasLabel(labels []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// readyAfterClosingScopeBody creates a scope body blocking an open dependent,
+// closes the body, records bodyMeta on it, and returns Ready().
+func readyAfterClosingScopeBody(t *testing.T, s beads.Store, bodyMeta map[string]string) []beads.Bead {
+	t.Helper()
+	body, err := s.Create(beads.Bead{Title: "body", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dependent, err := s.Create(beads.Bead{Title: "dependent", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DepAdd(dependent.ID, body.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(body.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetMetadataBatch(body.ID, bodyMeta); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
