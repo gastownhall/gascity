@@ -10,7 +10,8 @@
 #
 # This order is exactly that workaround, shipped. It subscribes to
 # bead.updated events; whenever a bead carries a gc.routed_to target it
-# runs `gc session nudge <target> "<message>"`. Idempotent: a given
+# queues `gc session nudge <target> "<message>" --delivery queue` without
+# waiting for a busy session. Idempotent: a given
 # (bead, routed_to) pair is nudged at most once. Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
 # pack-scoped — multi-city installs never cross-pollinate.
@@ -74,6 +75,7 @@ duration_to_seconds() {
 # resolves a single session and cannot target a pool base. So enumerate the
 # pool's active members by template and nudge each; a target with no members
 # (a single-session agent, or an explicit slot name) is nudged directly.
+# Queue delivery never waits for a busy session to reach an idle boundary.
 # Returns 0 if at least one nudge succeeded, non-zero otherwise.
 nudge_routed_target() {
     _target="$1"
@@ -83,7 +85,7 @@ nudge_routed_target() {
         _any=1
         while IFS= read -r _m; do
             [ -n "$_m" ] || continue
-            if gc session nudge "$_m" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
+            if gc session nudge "$_m" "$NUDGE_MESSAGE" --delivery queue >/dev/null 2>&1; then
                 _any=0
             fi
         done <<MEMBERS
@@ -91,7 +93,7 @@ $_members
 MEMBERS
         return "$_any"
     fi
-    gc session nudge "$_target" "$NUDGE_MESSAGE" >/dev/null 2>&1
+    gc session nudge "$_target" "$NUDGE_MESSAGE" --delivery queue >/dev/null 2>&1
 }
 
 # Pull recent events. Best-effort: a read failure (API down) must not crash

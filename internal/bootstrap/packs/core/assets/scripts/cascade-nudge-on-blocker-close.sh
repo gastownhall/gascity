@@ -106,6 +106,7 @@ set_rig_args() {
 # resolves a single session and cannot target a pool base. So enumerate the
 # pool's active members by template and nudge each; a target with no members
 # (a single-session agent, or an explicit slot name) is nudged directly.
+# Queue delivery never waits for a busy session to reach an idle boundary.
 # Returns 0 if at least one nudge succeeded, non-zero otherwise. Mirrors
 # nudge_routed_target in nudge-on-route.sh with a per-call message. No --rig:
 # gc.routed_to is city-qualified and may name a rig other than the dependent
@@ -120,7 +121,7 @@ nudge_routed_target() {
         any=1
         while IFS= read -r member; do
             [ -n "$member" ] || continue
-            if gc session nudge "$member" "$message" >/dev/null 2>&1; then
+            if gc session nudge "$member" "$message" --delivery queue >/dev/null 2>&1; then
                 any=0
             fi
         done <<MEMBERS
@@ -128,7 +129,7 @@ $members
 MEMBERS
         return "$any"
     fi
-    gc session nudge "$target" "$message" >/dev/null 2>&1
+    gc session nudge "$target" "$message" --delivery queue >/dev/null 2>&1
 }
 
 # still_held reports what still holds dependent $1 once $2, the blocker whose
@@ -240,7 +241,7 @@ while IFS= read -r blocker; do
         esac
         if [ "$dep_kind" = "assignee" ]; then
             msg="blocker $blocker closed — your dependent $dep_id may be unblocked"
-            if gc session nudge ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} "$target" "$msg" >/dev/null 2>&1; then
+            if gc session nudge ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} "$target" "$msg" --delivery queue >/dev/null 2>&1; then
                 STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
                 NUDGED=$((NUDGED + 1))
             fi
