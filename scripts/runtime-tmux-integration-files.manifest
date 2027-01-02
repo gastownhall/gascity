@@ -6,6 +6,7 @@
 adapter_test.go
 contracts_integration_test.go
 dialog_feedback_survey_integration_test.go
+dialog_live_claude_integration_test.go
 dialog_model_switch_integration_test.go
 empty_server_liveness_integration_test.go
 exact_target_integration_test.go

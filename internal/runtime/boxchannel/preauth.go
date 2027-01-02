@@ -3,6 +3,7 @@ package boxchannel
 import (
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -67,6 +68,59 @@ func (b *preAuthBudget) release(id uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.active, id)
+}
+
+// preAuthSlotSlack is the fixed part of the hard slot limit.
+const preAuthSlotSlack = 2 * time.Second
+
+// slotLimit is the hard limit on holding one slot. It is twice the handshake
+// deadline because the pod lookup is bounded separately from the handshake's
+// reads, plus slack so the ordinary deadlines answer first.
+func (b *preAuthBudget) slotLimit() time.Duration { return 2*b.deadline + preAuthSlotSlack }
+
+// preAuthSlot is one connection's hold on an admitted slot. It is given up
+// exactly once: by release, or by the hard limit, which also closes the
+// connection whatever its handler is blocked on.
+type preAuthSlot struct {
+	budget *preAuthBudget
+	id     uint64
+
+	mu       sync.Mutex
+	released bool
+	timer    *time.Timer
+}
+
+// arm starts the hard limit on raw, the connection beneath TLS. Closing raw
+// rather than the *tls.Conn matters: tls.Conn.Close takes the output lock,
+// which a read answering a KeyUpdate can hold while the peer does not read.
+func (s *preAuthSlot) arm(raw net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released {
+		return
+	}
+	s.timer = time.AfterFunc(s.budget.slotLimit(), func() {
+		if s.release() {
+			_ = raw.Close()
+		}
+	})
+}
+
+// release returns the slot and stops the hard limit. It reports whether this
+// call was the one that released it, so a limit that fires just after the
+// handshake completed does not close the authenticated connection.
+func (s *preAuthSlot) release() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released {
+		return false
+	}
+	s.released = true
+	if s.timer != nil {
+		s.timer.Stop() // Never waits for the callback, which may be the caller.
+	}
+	s.budget.release(s.id)
+	return true
 }
 
 // checkHello refuses an oversized hello or one arriving at or after the

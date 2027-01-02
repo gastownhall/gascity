@@ -441,3 +441,57 @@ func TestHubFacadeStopDuringPodLookupClosesThePeer(t *testing.T) {
 	}
 	_ = rebound.Close()
 }
+
+func TestHubFacadeHardLimitFreesASlotItsHandlerStillHolds(t *testing.T) {
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	var reads atomic.Int32
+	rig := newFacadeRig(t, func(cfg *HubConfig) {
+		cfg.HandshakeDeadline, cfg.MaxPreAuth = 100*time.Millisecond, 1
+		cfg.VerifyPod = func(context.Context, string, string, string) (bool, error) {
+			if reads.Add(1) == 1 {
+				close(entered)
+				<-unblock // Ignores its context on purpose.
+			}
+			return true, nil
+		}
+	})
+	defer close(unblock) // Before the rig's cleanup joins the stuck handler.
+	_, message, _, _, _ := authFixture(t)
+	stuck, _, _, err := rig.dial(t, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePeerControl(stuck, controlFrame{Hello: &message}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("hello did not reach its pod lookup")
+	}
+	_, _, err = stuck.ReadMessage()
+	var timeout net.Error
+	if err == nil || errors.As(err, &timeout) && timeout.Timeout() {
+		t.Fatalf("hard limit did not disconnect the stuck peer: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		next, key, response, err := rig.dial(t, message)
+		if err == nil {
+			rig.prove(t, next, key, message)
+			rig.ready(t, message, next)
+			return
+		}
+		if response == nil || response.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("second peer failed for another reason than the held slot: %v", err)
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("stuck handler kept its pre-auth slot past the hard limit")
+		}
+	}
+}

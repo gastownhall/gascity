@@ -36,7 +36,7 @@ if [[ "$windows_builds" != "gc gc-write-mint" ]]; then
 	exit 1
 fi
 if ! grep -A3 '^    format_overrides:' "$config" | tr -d '\n' |
-	grep -Eq 'goos: windows[[:space:]]+formats: \[zip\]'; then
+	grep -E 'goos: windows[[:space:]]+formats: \[zip\]' >/dev/null; then
 	echo "$config: archives must zip windows (format_overrides goos: windows, formats: [zip])" >&2
 	exit 1
 fi

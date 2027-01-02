@@ -31,6 +31,10 @@ const hubMaxHeaderBytes = 16 << 10
 // readyPollInterval is how often WaitReady re-reads in-memory connection state.
 const readyPollInterval = 10 * time.Millisecond
 
+// hubExecSlack is the fixed part of the hub's own exec deadline: the time a
+// box that enforced its deadline still has to deliver the answer.
+const hubExecSlack = 5 * time.Second
+
 // HubConfig is the complete, explicit configuration of one city's hub.
 // NewHub defaults, infers and clamps nothing: a missing, non-positive or
 // out-of-range value is an error that names its field. Defaults live in the
@@ -178,6 +182,13 @@ func (c HubConfig) boxSettings() boxSettings {
 	}
 }
 
+// hubExecDeadline bounds the hub's wait for one exec. The box enforces
+// ExecDeadline itself and then needs at most one CancelGrace to stop the
+// process group and one more to drain its output.
+func (c HubConfig) hubExecDeadline() time.Duration {
+	return c.ExecDeadline + 2*c.CancelGrace + hubExecSlack
+}
+
 // leafPin is the SHA-256 of the served leaf's SubjectPublicKeyInfo, computed
 // from the certificate bytes.
 func leafPin(certificate tls.Certificate) ([]byte, error) {
@@ -308,6 +319,7 @@ func (h *Hub) dispatcherFor(session string) *dispatcher {
 		entry = &sessionCalls{calls: &dispatcher{metrics: h.metrics, maxInflight: h.cfg.MaxInflight}}
 		h.calls[session] = entry
 	}
+	entry.marked = false // A fetched entry is in use; restart its retention.
 	entry.hookGen, _ = entry.calls.state()
 	return entry.calls
 }
@@ -472,7 +484,8 @@ func checkExec(ctx context.Context, argv []string, stdin []byte) error {
 // Exec runs argv on the box of the launch (session, launchID) and waits for
 // its answer. It never waits for a connection, retries or replays: no
 // connection, a connection of another launch or a box that has not declared
-// proc.exec fails at once. A non-zero exit is returned as a result.
+// proc.exec fails at once. A box that never answers fails as a timeout at the
+// hub's own deadline, whatever ctx allows. A non-zero exit is returned as a result.
 func (h *Hub) Exec(ctx context.Context, session, launchID string, argv []string, stdin []byte) (ExecResult, error) {
 	if err := checkExec(ctx, argv, stdin); err != nil {
 		return ExecResult{}, err
@@ -489,14 +502,16 @@ func (h *Hub) Exec(ctx context.Context, session, launchID string, argv []string,
 	if entry == nil {
 		return ExecResult{}, &execError{class: string(failureUnavailable)}
 	}
-	result, err := entry.calls.exec(ctx, execArgs{Argv: argv, Stdin: stdin})
+	execCtx, cancel := context.WithTimeout(ctx, h.cfg.hubExecDeadline())
+	defer cancel()
+	result, err := entry.calls.exec(execCtx, execArgs{Argv: argv, Stdin: stdin})
 	if err != nil {
 		if errors.Is(err, errOutputTooLarge) {
 			// The box has no meter; the hub counts the overflow it was told of.
 			h.metrics.addOutputTooLarge()
 		}
 		failure := &execError{class: execClass(err)}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil { // The caller's own end, not the hub's deadline.
 			failure.ctx = ctx.Err()
 		}
 		return ExecResult{}, failure
@@ -631,6 +646,7 @@ func (h *Hub) Serve(ctx context.Context, listener net.Listener) error {
 		ReadHeaderTimeout: h.cfg.HandshakeDeadline,
 		MaxHeaderBytes:    hubMaxHeaderBytes,
 		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
+		ConnContext:       withAcceptedConn,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}

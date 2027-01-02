@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,35 @@ import (
 )
 
 var errTestStoreTimeout = errors.New("store timed out")
+
+// TestAppendRigHookStoresExcludesSuspendedRig pins that the store set behind
+// "gc hook" work_query excludes a suspended rig, as the demand pass's active
+// stores do: otherwise a hook could claim work in a rig whose work never
+// raises demand.
+func TestAppendRigHookStoresExcludesSuspendedRig(t *testing.T) {
+	cityPath := t.TempDir()
+	cfg := &config.City{
+		Rigs: []config.Rig{
+			{Name: "riga", Path: filepath.Join(cityPath, "riga")},
+			{Name: "rigb", Path: filepath.Join(cityPath, "rigb"), SuspendedOnStart: true},
+		},
+	}
+	a := &config.Agent{Name: "worker"}
+	base := []hookStore{{dir: "own"}}
+
+	got := appendRigHookStores(base, cityPath, cfg, a, nil, map[string]bool{"rigb": true})
+
+	if len(got) != len(base)+1 {
+		t.Fatalf("len(got) = %d, want %d: a suspended rig's store must be excluded from the "+
+			"hook work_query store set, the same way activeStores already excludes it from "+
+			"scale_check (got=%+v)", len(got), len(base)+1, got)
+	}
+	for _, s := range got {
+		if strings.Contains(s.dir, "rigb") {
+			t.Fatalf("appendRigHookStores included a store for suspended rig rigb: %+v", got)
+		}
+	}
+}
 
 // TestRigScopedHookRig is the core of the rig-scope hook fix: a rig-scoped agent
 // ("<rig>/<name>") must resolve to its own rig so the hook also queries that

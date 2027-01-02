@@ -3,6 +3,7 @@
 package boxchannel
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -23,6 +24,13 @@ func signalProcessGroup(target int, sig os.Signal) error {
 		return syscall.EINVAL
 	}
 	return syscall.Kill(target, number)
+}
+
+// processGroupAlive reports whether the group led by pid still has a member.
+// An unreaped zombie counts as one.
+func processGroupAlive(pid int) bool {
+	err := syscall.Kill(-pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // exitStatus maps a finished process to a shell-style status: a signaled

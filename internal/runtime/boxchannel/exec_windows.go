@@ -22,4 +22,7 @@ func signalProcessGroup(_ int, _ os.Signal) error {
 	return errors.New("process-group signals are not supported on this platform")
 }
 
+// processGroupAlive is always false on Windows, which has no process groups here.
+func processGroupAlive(_ int) bool { return false }
+
 func exitStatus(state *os.ProcessState) int { return state.ExitCode() }

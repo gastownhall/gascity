@@ -250,11 +250,13 @@ func serveBoxFrames(ctx context.Context, conn *websocket.Conn, options boxLoopOp
 		options.metrics.addFrame(frameKind(frame))
 		switch {
 		case frame.Request != nil:
-			message := *frame.Request
+			id := frame.Request.ID
+			// Admit on the read loop: a cancel read next must find the exec.
+			work := dispatch.start(connCtx, *frame.Request)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				answerRequest(connCtx, dispatch, writer, options.metrics, message)
+				answerRequest(connCtx, work, writer, options.metrics, id)
 			}()
 		case frame.Cancel != nil:
 			dispatch.cancel(frame.Cancel.ID)
@@ -265,21 +267,22 @@ func serveBoxFrames(ctx context.Context, conn *websocket.Conn, options boxLoopOp
 	}
 }
 
-// answerRequest runs one request and queues exactly one response or failure.
-func answerRequest(ctx context.Context, dispatch *boxDispatcher, writer *frameWriter, metrics *channelMetrics, message request) {
-	answer, err := dispatch.handle(ctx, message)
+// answerRequest runs one admitted request's work and queues exactly one
+// response or failure for id.
+func answerRequest(ctx context.Context, work func() (response, error), writer *frameWriter, metrics *channelMetrics, id uint64) {
+	answer, err := work()
 	if ctx.Err() != nil {
 		return // The connection is gone; the hub already failed this call.
 	}
 	frame := controlFrame{Response: &answer}
 	if err != nil {
-		frame = controlFrame{Failure: &failureFrame{ID: message.ID, Code: failureCodeFor(err)}}
+		frame = controlFrame{Failure: &failureFrame{ID: id, Code: failureCodeFor(err)}}
 	}
 	wire, encodeErr := encodeControl(frame)
 	if encodeErr != nil {
 		// The encoded answer outgrew the control limit (base64 inflation).
 		metrics.addOutputTooLarge()
-		wire, encodeErr = encodeControl(controlFrame{Failure: &failureFrame{ID: message.ID, Code: failureOutputTooLarge}})
+		wire, encodeErr = encodeControl(controlFrame{Failure: &failureFrame{ID: id, Code: failureOutputTooLarge}})
 		if encodeErr != nil {
 			return
 		}

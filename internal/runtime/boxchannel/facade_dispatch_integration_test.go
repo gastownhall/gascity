@@ -4,6 +4,7 @@ package boxchannel
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -168,5 +169,43 @@ func TestHubFacadeAppliesConfiguredInflightLimit(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("completed exec did not release its in-flight slot")
+	}
+}
+
+func TestHubFacadeExecTimesOutOnALiveBoxThatNeverAnswers(t *testing.T) {
+	rig := newFacadeRig(t, func(cfg *HubConfig) {
+		cfg.ExecDeadline, cfg.CancelGrace = 50*time.Millisecond, 10*time.Millisecond
+	})
+	_, message, _, _, _ := authFixture(t)
+	peer := rig.handshake(t, message)
+	rig.ready(t, message, peer)
+	limit := rig.config.hubExecDeadline()
+	if err := peer.SetReadDeadline(time.Now().Add(limit + testutil.GoroutineRaceTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := rig.hub.Exec(t.Context(), message.Session, message.LaunchID, []string{"never-answered"}, nil)
+		done <- err
+	}()
+	sent, err := readPeerControl(peer)
+	if err != nil || sent.Request == nil {
+		t.Fatalf("exec did not reach the box: %+v, %v", sent, err)
+	}
+	// Reading on keeps the peer answering pings, so the connection stays live.
+	canceled, err := readPeerControl(peer)
+	if err != nil || canceled.Cancel == nil || canceled.Cancel.ID != sent.Request.ID {
+		t.Fatalf("hub deadline did not cancel the exec on the box: %+v, %v", canceled, err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), string(failureTimeout)) {
+			t.Fatalf("unanswered exec = %v, want class timeout", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("hub deadline was reported as the caller's own end: %v", err)
+		}
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("unanswered exec never returned on a long-lived context")
 	}
 }

@@ -305,9 +305,9 @@ tools() {
     || die "cannot read the bd and dolt versions from $GASCITY_SRC/deps.env"
   pinned_tool bd install-bd-archive.sh "$bd_version"
   pinned_tool dolt install-dolt-archive.sh "$dolt_version"
-  record_version kind "$(kind version 2>/dev/null | head -1 || true)"
-  record_version kubectl "$(kubectl version --client 2>/dev/null | head -1 || true)"
-  record_version engine "$ENGINE $("$ENGINE" --version 2>/dev/null | head -1 || true)"
+  record_version kind "$(kind version 2>/dev/null | sed -n '1p' || true)"
+  record_version kubectl "$(kubectl version --client 2>/dev/null | sed -n '1p' || true)"
+  record_version engine "$ENGINE $("$ENGINE" --version 2>/dev/null | sed -n '1p' || true)"
   record_version node_image "$NODE_IMAGE"
 }
 
@@ -525,10 +525,10 @@ chan_image() {
   # no digest is the fallback below, not a failed command.
   out=$(bounded "$T_QUERY" "$ENGINE" image inspect --format '{{.Id}}' "$local_ref" 2>/dev/null) || rc_cfg=$?
   chan_rec "$rc_cfg" "$ENGINE" image inspect --format '{{.Id}}' "$local_ref"
-  cfg=$(printf '%s\n' "$out" | grep -oE '[0-9a-f]{64}' | head -1) || cfg=""
+  cfg=$(printf '%s\n' "$out" | grep -oE '[0-9a-f]{64}' | sed -n '1p') || cfg=""
   out=$(bounded "$T_QUERY" "$ENGINE" image inspect --format "$fmt" "$reg_ref" 2>/dev/null) || rc_man=$?
   chan_rec "$rc_man" "$ENGINE" image inspect --format "$fmt" "$reg_ref"
-  man=$(printf '%s\n' "$out" | grep -oE 'sha256:[0-9a-f]{64}' | head -1 | cut -d: -f2) || man=""
+  man=$(printf '%s\n' "$out" | grep -oE 'sha256:[0-9a-f]{64}' | sed -n '1p' | cut -d: -f2) || man=""
   if [ -z "$cfg" ] || [ -z "$man" ]; then
     sum=$(bounded "$T_BUILD" "$ENGINE" save "$local_ref" 2>/dev/null | sha256sum | awk '{print $1}') || rc=$?
     chan_rec "$rc" "$ENGINE" save "$local_ref"
@@ -608,7 +608,7 @@ chan_window_close() {
   end=$(chan_now)
   : > "$CH/census.stop"
   wait_for "$CH/census.env" cadence_ms 10 || die "channel: the process census did not finish (see $LOGS/channel-census.log)"
-  node=$(bounded "$T_QUERY" kind get nodes --name "$HARNESS_NAME" 2>/dev/null | head -1) || node=""
+  node=$(bounded "$T_QUERY" kind get nodes --name "$HARNESS_NAME" 2>/dev/null | sed -n '1p') || node=""
   chan_rec 0 kind get nodes --name "$HARNESS_NAME"
   bounded "$T_QUERY" "$ENGINE" exec "$node" cat "$CH_AUDIT_LOG" > "$CH/audit.jsonl" 2>"$LOGS/channel-audit.err" || rc=$?
   chan_rec "$rc" "$ENGINE" exec "$node" cat "$CH_AUDIT_LOG"
@@ -645,7 +645,7 @@ up() {
   wa_on pullalways && use_registry=1
   # Refuse anything that existed before this run: the harness only ever deletes
   # what it created, so it must also never adopt what it did not.
-  if bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -qxF "$HARNESS_NAME"; then
+  if bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -xF "$HARNESS_NAME" >/dev/null; then
     die "cluster $HARNESS_NAME already exists; refusing to reuse a cluster this run does not own"
   fi
   if [ "$use_registry" = 1 ] && bounded "$T_QUERY" "$ENGINE" inspect "$REGISTRY_NAME" >/dev/null 2>&1; then
@@ -990,7 +990,7 @@ smoke_sling() {
   local title="k8s harness smoke: claim this bead with gc hook and close it." out body
   if ! chan_active; then
     out=$(cd "$CITY" && GCX_CAP=$T_GC gcx gc sling "$1" "$title") || die "gc sling failed: $out"
-    SMOKE_ID=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | head -1)
+    SMOKE_ID=$(printf '%s\n' "$out" | sed -n 's/^Created \([^ ]*\) .*/\1/p' | sed -n '1p')
     [ -n "$SMOKE_ID" ] || die "sling printed no bead id: $out"
     return 0
   fi
@@ -1118,7 +1118,7 @@ down() {
   done < <(grep '^image ' "$CREATED" 2>/dev/null | cut -d' ' -f2- | tac)
   was_made "city $CITY" && rm -rf "$CITY" "$GCHOME" "$GCUSERHOME"
   # Verify, do not assume: nothing owned may remain.
-  if was_made "cluster $HARNESS_NAME" && bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -qxF "$HARNESS_NAME"; then
+  if was_made "cluster $HARNESS_NAME" && bounded "$T_QUERY" kind get clusters 2>/dev/null | grep -xF "$HARNESS_NAME" >/dev/null; then
     failed=1; grep -qxF "cluster $HARNESS_NAME" "$RUN/cleanup.leftovers" || echo "cluster $HARNESS_NAME" >> "$RUN/cleanup.leftovers"
   fi
   if [ -n "$(scoped_pids "start --foreground ${CITY}\$")" ]; then

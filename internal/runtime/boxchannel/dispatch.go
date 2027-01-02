@@ -163,12 +163,38 @@ func failureError(code failureCode) error {
 // connection.
 func (d *dispatcher) disconnected() {
 	d.mu.Lock()
+	pending := d.dropLocked()
+	d.mu.Unlock()
+	failUnavailable(pending)
+}
+
+// disconnectedOn is disconnected for the connection gen. It does nothing when
+// gen is no longer installed, so a late cleanup cannot disconnect a
+// replacement.
+func (d *dispatcher) disconnectedOn(gen uint64) {
+	d.mu.Lock()
+	if d.generation != gen {
+		d.mu.Unlock()
+		return
+	}
+	pending := d.dropLocked()
+	d.mu.Unlock()
+	failUnavailable(pending)
+}
+
+// dropLocked clears the installed connection and returns the calls that were
+// pending on it. The caller holds d.mu and answers them after releasing it.
+func (d *dispatcher) dropLocked() map[uint64]*pendingExec {
 	pending := d.pending
 	d.pending, d.send, d.lost = nil, nil, true
 	d.capabilities = nil
 	d.generation++
-	d.mu.Unlock()
-	for _, call := range pending {
+	return pending
+}
+
+// failUnavailable answers every call with errUnavailable.
+func failUnavailable(calls map[uint64]*pendingExec) {
+	for _, call := range calls {
 		call.done <- execOutcome{err: errUnavailable}
 	}
 }
@@ -191,9 +217,7 @@ func (d *dispatcher) connected(send func(controlFrame) error) uint64 {
 	d.generation++
 	gen := d.generation
 	d.mu.Unlock()
-	for _, call := range orphaned {
-		call.done <- execOutcome{err: errUnavailable}
-	}
+	failUnavailable(orphaned)
 	if reconnect {
 		d.metrics.addReconnect()
 	}
@@ -211,40 +235,58 @@ type boxDispatcher struct {
 	running map[uint64]context.CancelFunc
 }
 
-// handle answers one request. An error means the operation failed and the
-// caller should send a failure frame; the connection stays up.
-func (b *boxDispatcher) handle(ctx context.Context, message request) (answer response, err error) {
-	switch message.Op {
-	case "protocol":
-		out, err := json.Marshal(protocolDeclaration{Version: 0, Capabilities: []string{capExec}, Locality: "remote"})
-		if err != nil {
-			return response{}, fmt.Errorf("encoding protocol declaration: %w", err)
-		}
-		return response{ID: message.ID, Out: out}, nil
-	case "exec":
-		return b.handleExec(ctx, message)
-	}
-	return response{ID: message.ID, Exit: 2}, nil
+// handle answers one request: start and its work in one call.
+func (b *boxDispatcher) handle(ctx context.Context, message request) (response, error) {
+	return b.start(ctx, message)()
 }
 
-func (b *boxDispatcher) handleExec(parent context.Context, message request) (answer response, err error) {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+// start admits one request without blocking and returns the work that answers
+// it, which the caller must run exactly once. An exec is registered before
+// start returns, so a cancel handled next always finds it. An error from the
+// work means the operation failed and the caller should send a failure frame;
+// the connection stays up.
+func (b *boxDispatcher) start(ctx context.Context, message request) func() (response, error) {
+	switch message.Op {
+	case "protocol":
+		return func() (response, error) { return declareProtocol(message.ID) }
+	case "exec":
+		return b.startExec(ctx, message)
+	}
+	return func() (response, error) { return response{ID: message.ID, Exit: 2}, nil }
+}
+
+func declareProtocol(id uint64) (response, error) {
+	out, err := json.Marshal(protocolDeclaration{Version: 0, Capabilities: []string{capExec}, Locality: "remote"})
+	if err != nil {
+		return response{}, fmt.Errorf("encoding protocol declaration: %w", err)
+	}
+	return response{ID: id, Out: out}, nil
+}
+
+func (b *boxDispatcher) startExec(parent context.Context, message request) func() (response, error) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if len(b.running) >= b.maxInflight {
-		b.mu.Unlock()
-		return response{}, errOverloaded
+		return func() (response, error) { return response{}, errOverloaded }
 	}
 	if b.running == nil {
 		b.running = make(map[uint64]context.CancelFunc)
 	}
+	ctx, cancel := context.WithCancel(parent)
 	b.running[message.ID] = cancel
-	b.mu.Unlock()
-	defer func() {
-		b.mu.Lock()
-		delete(b.running, message.ID)
-		b.mu.Unlock()
-	}()
+	return func() (response, error) {
+		defer func() {
+			cancel()
+			b.mu.Lock()
+			delete(b.running, message.ID)
+			b.mu.Unlock()
+		}()
+		return b.perform(ctx, message)
+	}
+}
+
+// perform runs an admitted exec and turns a panic into a redacted error.
+func (b *boxDispatcher) perform(ctx context.Context, message request) (answer response, err error) {
 	started := time.Now()
 	defer func() {
 		b.metrics.observeExec(time.Since(started).Seconds())

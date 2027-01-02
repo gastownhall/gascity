@@ -371,3 +371,51 @@ func TestDispatcherIgnoresAnswersFromASupersededConnection(t *testing.T) {
 		t.Fatalf("the current connection's answer was lost: %+v", answer)
 	}
 }
+
+func TestBoxCancelRightAfterStartReachesTheExec(t *testing.T) {
+	ran := make(chan error, 1)
+	box := &boxDispatcher{maxInflight: 1, run: func(ctx context.Context, _ execArgs) (execResult, error) {
+		ran <- ctx.Err()
+		return execResult{}, errExecTimeout
+	}}
+	work := box.start(t.Context(), request{ID: 7, Op: "exec", Args: execArgs{Argv: []string{"canceled-before-it-ran"}}})
+	if _, err := box.start(t.Context(), request{ID: 8, Op: "exec"})(); !errors.Is(err, errOverloaded) {
+		t.Fatalf("a started exec did not hold its in-flight slot: %v", err)
+	}
+	box.cancel(7)
+	if _, err := work(); !errors.Is(err, errExecTimeout) {
+		t.Fatalf("canceled exec = %v, want the runner's typed timeout", err)
+	}
+	if err := <-ran; !errors.Is(err, context.Canceled) {
+		t.Fatalf("runner context = %v, want it already canceled", err)
+	}
+	if len(box.running) != 0 {
+		t.Fatal("finished exec kept its in-flight slot")
+	}
+}
+
+func TestDispatcherLateDisconnectKeepsTheReplacement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	dispatcher := &dispatcher{maxInflight: 2}
+	first := dispatcher.connected(func(controlFrame) error { return nil })
+	requests := make(chan request, 1)
+	second := dispatcher.connected(func(frame controlFrame) error {
+		if frame.Request != nil {
+			requests <- *frame.Request
+		}
+		return nil
+	})
+	dispatcher.setCapabilitiesOn(second, []string{capExec})
+	dispatcher.disconnectedOn(first)
+	done := startDispatchedExec(ctx, dispatcher, "on-replacement")
+	message := awaitDispatchedRequest(t, requests, done)
+	dispatcher.completeOn(second, response{ID: message.ID, Out: []byte("replacement")})
+	if answer := awaitDispatchedAnswer(t, done); answer.err != nil || string(answer.result.Out) != "replacement" {
+		t.Fatalf("late disconnect broke the replacement: %+v", answer)
+	}
+	dispatcher.disconnectedOn(second)
+	if _, err := dispatcher.exec(ctx, execArgs{Argv: []string{"must-not-send"}}); !errors.Is(err, errUnavailable) {
+		t.Fatalf("disconnecting the current connection = %v, want unavailable", err)
+	}
+}

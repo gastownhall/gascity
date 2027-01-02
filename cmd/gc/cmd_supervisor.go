@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -2047,16 +2048,133 @@ const staleCityDirAbsentThreshold = 3
 // trigger (#4484).
 const structuralInitFailureBackoff = time.Hour
 
+// migrationPendingRetryInterval is how often the supervisor re-checks a city
+// whose init bd refused for a database that waits for an operator: a pending
+// migration (initFailureMigrationPending) or a database ahead of the city's
+// bd (initFailureStoreAhead). It is short because the fix is an operator
+// action outside the city that gc cannot observe, so the city starts about a
+// minute after the last database is migrated instead of an hour later
+// (#9890, #9897, #10461).
+const migrationPendingRetryInterval = 60 * time.Second
+
+// initFailureClass is how the supervisor retries a failed city init.
+type initFailureClass int
+
+const (
+	// initFailureTransient retries with capped exponential backoff.
+	initFailureTransient initFailureClass = iota
+	// initFailureStructural waits structuralInitFailureBackoff.
+	initFailureStructural
+	// initFailureMigrationPending is bd refusing a database until an operator
+	// migrates it (isMigrationPendingRefusal). gc never migrates, and cannot
+	// see the operator do it, so it re-checks every
+	// migrationPendingRetryInterval.
+	initFailureMigrationPending
+	// initFailureStoreAhead is a database already migrated past the schema
+	// the city's bd knows, to one the beads series gc links knows
+	// (isStoreAheadRefusal). Installing or pinning a bd of that series fixes
+	// it, which a changed bd binary notices at once; until then it re-checks
+	// every migrationPendingRetryInterval, never the structural hour.
+	initFailureStoreAhead
+)
+
+// classifyInitFailureMessage classifies an init failure message. Mirrors
+// runtime.IsSessionGone's message-substring classification style for
+// external-subprocess errors with no typed sentinel available: the
+// supervisor classifies the message it records, and re-classifies it later.
+func classifyInitFailureMessage(msg string) initFailureClass {
+	switch {
+	case isBDOutOfRangeMessage(msg):
+		// An out-of-range bd (supervisorCheckBDRange): only installing or
+		// pinning another bd (or GC_BD_VERSION_GUARD=warn) fixes it, and a
+		// changed bd binary clears the backoff at once.
+		return initFailureStructural
+	case isMigrationPendingRefusal(msg):
+		return initFailureMigrationPending
+	case isStoreAheadRefusal(msg):
+		return initFailureStoreAhead
+	case strings.Contains(msg, "schema version mismatch"):
+		// Any other bd schema-version gate: a database past the schema of
+		// the beads library linked into gc, an older skew (#4484), or one
+		// whose server owns its schema.
+		return initFailureStructural
+	}
+	return initFailureTransient
+}
+
+// isMigrationPendingRefusal reports whether msg carries bd's refusal of a
+// database that waits for an operator's migration, one bd applies only with
+// explicit consent. bd 1.4 and bd 1.5 word it the same way
+// (bdSchemaRefusalMarkers): the read refusal "schema version mismatch:
+// database is at v66, binary expects v75; bd does not migrate a database
+// without explicit consent — …", the consent gate's "… bd no longer migrates
+// a database without explicit consent" and "bd no longer upgrades a database
+// automatically", and the remote-migrate gate's refusal to auto-apply a
+// migration to a shared server or a remote-backed database, whose body quotes
+// "schema version mismatch" too. The operator answers each with
+// `bd migrate schema` (with --force where bd names it). A database whose
+// server owns its schema is not pending here: only that server's operator
+// migrates it. Neither is a remote-migrate gate stop (adopt, pull first,
+// forked schema), which no migration answers.
+func isMigrationPendingRefusal(msg string) bool {
+	switch kind, _ := classifyBdSchemaOutput(msg); kind {
+	case bdRefusalMigrate, bdRefusalShared, bdRefusalRemote:
+		return true
+	}
+	return false
+}
+
+// bdSchemaAheadRE matches bd's refusal of a database ahead of it, worded the
+// same by bd 1.4 and bd 1.5 (beads internal/storage/schema SchemaSkewError):
+// "schema version mismatch: database is at v75, binary knows up to v74 (1
+// migration ahead)".
+var bdSchemaAheadRE = regexp.MustCompile(`schema version mismatch: database is at v(\d+), binary knows up to v(\d+)`)
+
+// isStoreAheadRefusal reports whether msg is bd refusing a database that a bd
+// of the beads series gc links has already migrated past the schema the
+// city's own bd knows: a bd 1.4 over a database bd 1.5 migrated to v75, as gc
+// 1.5.x re-checked a bd 1.3 over a database bd 1.4 migrated (#9897).
+// Installing or pinning a bd of that series fixes it. A database past the
+// linked library's schema, and an older skew below the linked series
+// (#4484's v53 against a bd that knows up to v49), are not this case.
+func isStoreAheadRefusal(msg string) bool {
+	_, ok := storeAheadSchema(msg)
+	return ok
+}
+
+// storeAheadSchema is the schema of the database in a store-ahead refusal
+// (isStoreAheadRefusal), the one a bd must know to open it.
+func storeAheadSchema(msg string) (int, bool) {
+	m := bdSchemaAheadRE.FindStringSubmatch(msg)
+	if m == nil {
+		return 0, false
+	}
+	database, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	knows, err := strconv.Atoi(m[2])
+	if err != nil {
+		return 0, false
+	}
+	linked, _ := beads.PinnedSchemaCursors()
+	if knows >= database || database < beads.SchemaCursorSeriesFloor || database > linked {
+		return 0, false
+	}
+	return database, true
+}
+
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
-// resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade, or an
-// out-of-range bd (supervisorCheckBDRange), which only installing or pinning
-// another bd (or GC_BD_VERSION_GUARD=warn) fixes.
-// Mirrors runtime.IsSessionGone's message-substring classification style
-// for external-subprocess errors with no typed sentinel available.
+// resolve: a bd schema-version gate that needs an out-of-band fix (a
+// database past the linked library's schema, #4484's older skew, a schema a
+// gateway server owns), or an out-of-range bd (supervisorCheckBDRange),
+// which only installing or pinning another bd (or GC_BD_VERSION_GUARD=warn)
+// fixes. A pending migration the operator runs (isMigrationPendingRefusal)
+// and a database ahead of the city's bd that a bd of the linked series
+// opens (isStoreAheadRefusal) are not structural.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg)
+	return classifyInitFailureMessage(msg) == initFailureStructural
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -2064,10 +2182,14 @@ func isStructuralInitFailureMessage(msg string) bool {
 // backoff (10s doubling to a 5-minute ceiling, unchanged from before
 // #4484); structural failures (see isStructuralInitFailureMessage) back
 // off to structuralInitFailureBackoff immediately, since the standard
-// escalation cannot help a failure retrying will never resolve.
+// escalation cannot help a failure retrying will never resolve. A database
+// that waits for an operator re-checks every migrationPendingRetryInterval.
 func initFailureBackoffDelay(count int, msg string) time.Duration {
-	if isStructuralInitFailureMessage(msg) {
+	switch classifyInitFailureMessage(msg) {
+	case initFailureStructural:
 		return structuralInitFailureBackoff
+	case initFailureMigrationPending, initFailureStoreAhead:
+		return migrationPendingRetryInterval
 	}
 	exp := count - 1
 	if exp > 5 {
@@ -2342,6 +2464,10 @@ func startOneCity(
 	tomlPath := filepath.Join(path, "city.toml")
 	var skipInit bool
 	var ifr *initFailRecord
+	// retriedFailure is the failure whose backoff a config or bd change cut
+	// short. The retry's own failure is logged as a new class only when its
+	// class differs from that one's.
+	retriedFailure := ""
 	cr.ReadCallback(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2371,6 +2497,7 @@ func startOneCity(
 		if bdChanged {
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
 		}
+		retriedFailure = ifr.lastError
 		// Config or bd changed — reset backoff and retry.
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
@@ -2406,6 +2533,15 @@ func startOneCity(
 			configMod = info.ModTime()
 		}
 		bd := supervisorBDFingerprint(path)
+		class := classifyInitFailureMessage(msg)
+		cityBD, aheadSchema := "", 0
+		if class == initFailureStoreAhead {
+			cityBD = bd.path
+			if cityBD == "" {
+				cityBD = cityBDBinary(path)
+			}
+			aheadSchema, _ = storeAheadSchema(msg)
+		}
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2415,8 +2551,22 @@ func startOneCity(
 			delete(initStatus, path)
 			ifrec := initFailures[path]
 			if ifrec == nil {
-				ifrec = &initFailRecord{}
+				ifrec = &initFailRecord{lastError: retriedFailure}
 				initFailures[path] = ifrec
+			}
+			// The previous failure's class: a database that waits for an
+			// operator gets its remedy logged once per transition into its
+			// class, then only when the next check is.
+			prevClass := initFailureTransient
+			if ifrec.lastError != "" {
+				prevClass = classifyInitFailureMessage(ifrec.lastError)
+			}
+			// The count escalates the transient backoff, so a run of another
+			// class does not carry into it: a transient failure right after a
+			// migration's minute re-checks starts again at 10s, not at the
+			// 5-minute ceiling those re-checks counted up to.
+			if class != prevClass {
+				ifrec.count = 0
 			}
 			ifrec.count++
 			ifrec.dirAbsent = 0
@@ -2426,9 +2576,17 @@ func startOneCity(
 			ifrec.lastError = msg
 			ifrec.bd = bd
 			switch {
+			case class == initFailureMigrationPending && prevClass != initFailureMigrationPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a database until an operator migrates it, and gc never migrates. Run `gc start %s` for the steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, shellQuotePath(path), delay) //nolint:errcheck
+			case class == initFailureMigrationPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated a database to schema v%d, past the schema the city's bd (%s) knows; install or pin a bd that knows schema v%d. Re-checking every %s, and at once when the bd binary changes.\n", cityName, aheadSchema, cityBD, aheadSchema, delay) //nolint:errcheck
+			case class == initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case isBDOutOfRangeMessage(msg):
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the city's bd is outside the supported range; install or pin a supported bd, or set %s in the supervisor's environment, next check in %s\n", cityName, bdVersionGuardOverrideText(), delay) //nolint:errcheck
-			case isStructuralInitFailureMessage(msg):
+			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix; a changed bd binary retries at once), next check in %s\n", cityName, delay) //nolint:errcheck
 			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck

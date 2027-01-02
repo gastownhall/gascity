@@ -225,6 +225,17 @@ values (handshake deadline, hello cap, pre-auth limit, first-connection
 timeout, listen address, TLS files, master-key path) stay in the orchestrator
 and never go to a pod.
 
+### Limits on one operation
+
+- **A box that never answers.** The box enforces `channel_exec_deadline`. If its
+  answer does not arrive, the orchestrator gives up on its own after
+  `channel_exec_deadline`, plus twice `channel_cancel_grace`, plus 5 seconds (39
+  seconds with the defaults). It tells the box to cancel and reports `timeout`,
+  even when the caller set no time limit.
+- **Large output.** Output travels base64-encoded in one message of at most
+  1 MiB, so stdout and stderr together above roughly 780 KB fail as
+  `output_too_large` whatever `channel_output_cap_bytes` allows.
+
 ### When a change takes effect
 
 - The channel settings are read **once, when the city starts**. A valid edit to
@@ -313,9 +324,9 @@ in a cluster log collector. Without one, you will not find it in the cluster
 afterward. Nothing degrades: there is no fallback to `pods/exec` and no
 retry.
 
-> **Not yet measured.** Whether the real agent image's default identity can
-> read the mount, with the channel on and no `fs_group` set, has not been
-> recorded. Until it is, set `fs_group` if a launch fails this way.
+> **The default agent image needs `fs_group`.** Its identity is uid and gid
+> 1001 with no fsGroup, and measurement showed that it cannot read the 0440
+> files: Start fails closed as described above. Setting `fs_group` fixes it.
 
 ## 8. Operating notes
 

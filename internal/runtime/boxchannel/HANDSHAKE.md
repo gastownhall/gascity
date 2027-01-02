@@ -4,8 +4,9 @@ This is the review packet for the runtime-channel handshake (DESIGN-1 section
 8.6, option B). It sits beside the code it covers: `handshake.go` (key
 derivation and proofs), `auth.go` (hub state machine and box proof check),
 `tls.go` (trust modes), `preauth.go` (pre-authentication limits), `hub.go` and
-`box.go` (the two ends). A named reviewer's `CRYPTO-REVIEW-SIGNOFF` covers an
-exact merge head; a later change to these files needs a restatement.
+`box.go` (the two ends). A recorded handshake review of the exact merge head is
+a merge requirement: the pull request names the reviewer or model and the
+commit, and a later change to these files needs a new reading of the difference.
 
 Nothing here is a sign-off. Every vector below comes from
 `testdata/handshake-vectors.json`, which an independent Python implementation
@@ -162,9 +163,10 @@ Each edge names the layer that ends it and what an observer sees.
 | Entropy failure, proof computation failure, registration refused | websocket | Close code 1008. Counted as `entropy_failure`, `exporter_unavailable` and `register_failed`, respectively. |
 | TLS exporter unavailable | HTTP | 500 before the upgrade and before a slot is taken. Counted as `exporter_unavailable`. |
 | Whole-handshake deadline (silent after upgrade, or stalled after the hub proof) | websocket | Close code 1008 at the deadline, no data processed. Counted as `handshake_timeout`. |
+| Hard slot limit (a handler still holds its slot `2 * deadline + 2 s` after admission, for example in a pod lookup that ignores its context, or in a read blocked on the TLS output lock by a peer that stopped reading) | transport | The hub closes the TCP connection beneath TLS and returns the slot, whatever the handler is blocked on. No close frame reaches the peer. The handler counts the failure it meets when it resumes, usually `read_failed`. `TestHubFacadeHardLimitFreesASlotItsHandlerStillHolds`. |
 | Hello over the cap (cap + 1 bytes) | websocket | Close code **1009**, sent by the websocket library itself when the read limit trips. The hub's own 1008 follows on a connection that already holds a close and is not delivered. A hello of exactly the cap is read. No verifier call. Counted as `hello_too_large`. |
 | Peer vanishes or resets before authentication | transport | No close frame reaches the peer. Counted as `read_failed`. |
-| Slot release | HTTP and websocket | The slot is returned on every exit: success, refusal, deadline, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath`. |
+| Slot release | HTTP and websocket | The slot is returned on every exit: success, refusal, deadline, hard slot limit, over-cap hello, vanished peer, and supersede of a session's earlier connection (which receives close code 1000). `TestHubPreAuthSlotIsReleasedOnEveryExitPath`. |
 | Bad `proof_h` (box side) | websocket | Box closes with 1008 and sends no proof. |
 
 The generic close code is **1008** (`authCloseCode`). Every websocket-state
@@ -234,7 +236,11 @@ session: a peer that completes TLS can hold every slot until the handshake
 deadline and so deny new boxes a connection. This is denial of service, not an
 authentication bypass: no held slot is a registered connection, and an
 authenticated connection is not counted against the cap. It is bounded by the
-deadline, and rate limiting by source belongs to the network layer.
+handshake deadline in the ordinary case, and by the hard slot limit of
+`2 * deadline + 2 s` in every case: the doubling covers the separately bounded
+pod lookup, and the limit closes the raw connection, so a peer that blocks the
+handler or the TLS close cannot hold a slot longer. Rate limiting by source
+belongs to the network layer.
 
 DESIGN-1 section 8.6 accepts this: the box agent process can read its own
 derived key `K` from its mounted Secret, so a compromised agent can

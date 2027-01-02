@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -29,6 +32,9 @@ func TestExecSignalChildFixture(_ *testing.T) {
 		mode, dir := os.Args[i+1], os.Args[i+2]
 		terms := make(chan os.Signal, 1)
 		signal.Notify(terms, syscall.SIGTERM)
+		if mode == "abandon" {
+			startExecSignalDescendant(filepath.Join(dir, "descendant"))
+		}
 		if err := os.WriteFile(filepath.Join(dir, "ready"), []byte("TERM handler installed"), 0o600); err != nil {
 			os.Exit(90)
 		}
@@ -36,10 +42,22 @@ func TestExecSignalChildFixture(_ *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "term"), []byte("TERM received"), 0o600); err != nil {
 				os.Exit(91)
 			}
-			if mode == "respect" {
+			if mode != "ignore" {
 				os.Exit(0)
 			}
 		}
+	}
+}
+
+// startExecSignalDescendant starts a TERM-ignoring fixture in this process's
+// group, with no inherited output, and records its pid for the test.
+func startExecSignalDescendant(dir string) {
+	descendant := exec.Command(os.Args[0], "-test.run=^TestExecSignalChildFixture$", "--", execSignalMarker, "ignore", dir)
+	if err := descendant.Start(); err != nil {
+		os.Exit(92)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(descendant.Process.Pid)), 0o600); err != nil {
+		os.Exit(93)
 	}
 }
 
@@ -223,4 +241,101 @@ func TestExecCancellationSignalsOwnedGroupThenKillsAfterControlledGrace(t *testi
 			}
 		})
 	}
+}
+
+// processEnded reports whether pid is gone or an unreaped zombie.
+func processEnded(t *testing.T, pid int) bool {
+	t.Helper()
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The state follows the parenthesized command name.
+	return strings.HasPrefix(string(stat[strings.LastIndexByte(string(stat), ')')+1:]), " Z")
+}
+
+func awaitExecSignalFact(ctx context.Context, t *testing.T, what string, fact func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for !fact() {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("%s: %v", what, ctx.Err())
+		}
+	}
+}
+
+func TestExecCancellationKillsADescendantThatOutlivesItsParent(t *testing.T) {
+	dir := t.TempDir()
+	descendantDir := filepath.Join(dir, "descendant")
+	if err := os.Mkdir(descendantDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watcher.Close() }()
+	for _, path := range []string{dir, descendantDir} {
+		if err := watcher.Add(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, stop := context.WithTimeout(t.Context(), 2*testutil.ExecRaceTimeout)
+	defer stop()
+	ctx, cancel := context.WithCancel(life)
+	defer cancel()
+	grace := make(chan time.Time, 1)
+	var parent atomic.Int64
+	options := execTestOptions()
+	options.started = func(pid int) { parent.Store(int64(pid)) }
+	options.graceTimer = func(time.Duration) (<-chan time.Time, func()) { return grace, func() {} }
+	finished := make(chan struct{})
+	done := make(chan dispatchAnswer, 1)
+	go func() {
+		defer close(finished)
+		result, err := runExec(ctx, []string{executable, "-test.run=^TestExecSignalChildFixture$", "--", execSignalMarker, "abandon", dir}, nil, options)
+		done <- dispatchAnswer{result, err}
+	}()
+	awaitExecSignalFile(life, t, watcher, dir, "ready", finished)
+	recorded, err := os.ReadFile(filepath.Join(descendantDir, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(string(recorded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The handle names this process even if its pid is reused later.
+	descendant, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = descendant.Kill()
+		_ = descendant.Release()
+	})
+	awaitExecSignalFile(life, t, watcher, descendantDir, "ready", finished)
+	cancel()
+	awaitExecSignalFact(life, t, "parent was not reaped after TERM", func() bool {
+		_, err := syscall.Getpgid(int(parent.Load()))
+		return errors.Is(err, syscall.ESRCH)
+	})
+	if processEnded(t, pid) {
+		t.Fatal("descendant was killed before the cancellation grace expired")
+	}
+	grace <- time.Time{}
+	if answer := awaitDispatchedAnswer(t, done); !errors.Is(answer.err, errExecTimeout) {
+		t.Fatalf("canceled exec = %v, want timeout", answer.err)
+	}
+	awaitExecSignalFact(life, t, "TERM-ignoring descendant survived cancellation", func() bool { return processEnded(t, pid) })
 }

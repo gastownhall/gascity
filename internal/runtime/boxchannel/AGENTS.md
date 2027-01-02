@@ -69,7 +69,10 @@ Keep these boundaries when implementing the tests:
   overflow. Keep protocol size limits independent of operator tunables.
 - Execute each request at most once. Bound in-flight work on both peers, preserve
   arbitrary stdin, stdout and stderr bytes, report start failures separately
-  from exits, and use process-group TERM/KILL cancellation. Argv is any valid
+  from exits, and use process-group TERM/KILL cancellation that also covers
+  descendants outliving the child. Admit an exec on the read loop, so a cancel
+  read next finds it. The hub bounds every exec itself, whatever the caller's
+  context allows. Argv is any valid
   UTF-8: the codec carries it as JSON strings, which replace invalid UTF-8, so
   the facade refuses a non-UTF-8 argv locally, before the size probe and with
   nothing sent (A6 argv wire ruling, 2026-12-11T12:36Z on ga-38jje5k2). An operation error or recovered
@@ -82,8 +85,10 @@ Keep these boundaries when implementing the tests:
   child arguments/status/signals, and uses the selected tini PID-1 arrangement.
 - Keep a review packet beside the handshake source with exact bytes, literal
   vectors, failure edges, threat rows 1–7, residual risk and review questions.
-  Named crypto sign-off is an exact-head merge requirement. Tests and ordinary
-  review proceed before that sign-off; they do not authorize deployment.
+  A recorded handshake review of the exact merge head is a merge requirement:
+  the pull request names the reviewer or model and the commit it read, and a
+  later change to these files needs a new reading of the difference. Tests and
+  ordinary review proceed before that review; they do not authorize deployment.
 
 Go tests use Bazel. Real process proofs are integration-tagged. Regenerate
 `testdata/*-schema.json` with `bazel run` and the schema tests' shared

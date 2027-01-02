@@ -115,8 +115,13 @@ func runExec(ctx context.Context, argv []string, stdin []byte, options execOptio
 	return result, nil
 }
 
+// groupPollInterval is how often terminateGroup looks for descendants that
+// outlived the child.
+const groupPollInterval = 10 * time.Millisecond
+
 // terminateGroup asks the owned process group to stop, escalates to KILL when
-// the grace elapses, and returns once the child has been reaped.
+// the grace elapses, and returns once the child has been reaped and the rest
+// of its group is gone or has been sent KILL.
 func terminateGroup(pid int, waited <-chan error, options execOptions) error {
 	signal := options.signalGroup
 	if signal == nil {
@@ -131,11 +136,34 @@ func terminateGroup(pid int, waited <-chan error, options execOptions) error {
 	defer stop()
 	select {
 	case err := <-waited:
+		if !groupExits(pid, expired) {
+			_ = signal(-pid, killSignal)
+		}
 		return err
 	case <-expired:
 	}
 	_ = signal(-pid, killSignal)
 	return <-waited
+}
+
+// groupExits reports whether the process group led by the reaped child pid
+// empties before expired.
+func groupExits(pid int, expired <-chan time.Time) bool {
+	if !processGroupAlive(pid) {
+		return true
+	}
+	ticker := time.NewTicker(groupPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-expired:
+			return !processGroupAlive(pid)
+		case <-ticker.C:
+			if !processGroupAlive(pid) {
+				return true
+			}
+		}
+	}
 }
 
 func realGraceTimer(delay time.Duration) (<-chan time.Time, func()) {

@@ -51,6 +51,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reuses the first one's good read when the repairs between them wrote nothing,
   and reads live again after any write.
 
+## [1.6.2] - 2027-01-01
+
+Gas City 1.6.2 is a patch release on 1.6.1. Its main fix is for Claude Code
+2.1.340 and later: gc took an open permission prompt, question or plan
+approval for an idle session and typed its next message into it, so a
+permission prompt could run the command it was holding back. gc now
+detects those dialogs, shows them as pending and does not type into them
+(see Security). It also fixes a Linux Homebrew upgrade refusal, a wait of up
+to an hour after a schema migration, a `gc start` that left a rig unserved
+without saying so, and build workflows that closed as skipped right after
+their drain (see Fixed). The store schema is unchanged, and bd 1.5.1 stays
+the pinned bd.
+
+### Upgrading Notes
+
+- **Linux Homebrew: run `gc supervisor install --force` once after this
+  upgrade.** If the supervisor service was written by gc 1.6.1 or earlier,
+  the first `gc start` after upgrading to 1.6.2 still refuses with "refusing
+  to hand the city to a supervisor running a different gc installation",
+  because the service names the old keg. Run `gc supervisor install --force`,
+  then `gc start`. The service then runs Homebrew's `opt/gascity/bin/gc` link,
+  and later upgrades need no extra step (see Fixed).
+
+### Fixed
+
+- **On Linux the supervisor service runs a Homebrew gc through Homebrew's
+  stable link, so `gc start` no longer refuses after `brew upgrade gascity`.**
+  On Linux gc sees the resolved path of the binary it runs, so the service
+  recorded a Homebrew gc's versioned keg,
+  `<prefix>/Cellar/gascity/<version>/bin/gc`, and after every upgrade
+  `gc start` refused with "refusing to hand the city to a supervisor running
+  a different gc installation" until you ran `gc supervisor install --force`.
+  After `~/.local/bin/gc` and `$GOPATH/bin/gc`, as before, the service now
+  records the formula's `<prefix>/opt/gascity/bin/gc` link, or else the
+  prefix's `bin/gc` link, when it leads to the running gc. A gc that runs
+  from outside every `PATH` directory, reached through some other link, is
+  recorded as the first `gc` on `PATH` that leads to it; the resolved path
+  is kept only when nothing does. After an upgrade the recorded link leads to
+  the new gc, so `gc start` restarts the supervisor on it, as for any
+  in-place upgrade. A service written by an earlier gc still names the old
+  keg, so the first `gc start` after upgrading refuses once more: the fix it
+  names (`gc supervisor install --force`, or `gc supervisor stop --wait` then
+  `gc start` when the upgrade removed the old keg) rewrites the service with
+  the stable link (#10488).
+
+- **`gc hook --claim` no longer retires a workflow as skipped right after the
+  workflow's own drain.** A drain works the members of the convoy its
+  workflow root's `gc.input_convoy_id` names, so after a successful drain
+  every member of that convoy is closed. The claim-time check added in 1.6.0
+  (#6475) read that as input work finished elsewhere: the next claim closed
+  the root and its open steps with `gc.outcome=skipped` and the close reason
+  "hook --claim: input convoy work already terminal; nothing to do" before the
+  stages after the drain ran, and the source bead stayed open. Every
+  `build-basic` run stopped this way after its implementation drain, as did
+  the other builds that extend `build-base`, whose decompose stage points
+  `gc.input_convoy_id` at the implementation convoy it creates, and
+  `implement`, which drains the convoy it was launched on. A convoy that one
+  of the workflow's own drains took no longer counts as finished input, nor as
+  purged input (#8954) when the city later deletes it or its members. A drain
+  takes its convoy when it starts expanding it, and still counts if it then
+  fails or finds every member already closed. Input that none of the
+  workflow's drains took still retires the workflow: input another workflow
+  drained, and input already terminal at a claim made before the workflow's
+  own drain started.
+
+- **`gc start` and `gc doctor` name a rig whose database bd refuses.** After
+  an upgrade, a rig behind bd's proxy (the default) whose database the pinned
+  bd refused to open (one that bd 1.3 left at v66, under bd 1.5) was left
+  unserved while the city started, as documented, but `gc start` exited 0 with
+  no `bd schema:` line for it, and the `bd-schema` check of `gc doctor` warned
+  that the pinned bd had reported nothing about the database. Only the
+  supervisor log said that the rig was left unserved, with its steps. bd's
+  refusal is now recorded as its warnings are, so `gc start`, `gc reload` and
+  the `bd-schema` check of `gc doctor` print the rig's `bd schema:` line with
+  the steps that migrate it. The start still succeeds and leaves the rig
+  unserved until it is migrated. The upgrade page says so (#10456).
+
+- **The supervisor re-checks a city every minute again while bd refuses a
+  database that waits for a migration.** After `bd migrate schema`, a
+  server-mode city whose start bd had refused kept failing with the old
+  `schema version mismatch` error for up to an hour: since 1.6.0 the
+  supervisor parked every such failure as a structural init failure, because
+  the 60-second re-check of gc 1.5.2 (#9890, #9897) was never carried into
+  1.6. It is back, and reads bd 1.5's words as well as bd 1.4's: a city whose
+  database bd refuses until an operator migrates it (the read refusal, the
+  consent refusal, and the remote-migrate gate's refusal to auto-apply a
+  migration to a shared server or remote-backed database), or whose bd 1.4
+  refuses a database a bd 1.5 migrated, is re-checked every 60 seconds, so a
+  migrated city starts at the first check after its migration. The supervisor
+  log names the pending migration once, then each next check. A schema a
+  gateway server owns, a database past the beads library gc links, and an
+  older skew still wait an hour, and a changed bd binary still retries the
+  city at once. The server-mode steps in "Upgrading an Existing City" say so
+  (#10461).
+
+### Security
+
+- **Text gc sends to a session on Claude Code 2.1.340 or later no longer
+  answers its permission prompt, question or plan approval.** Claude Code
+  2.1.340 reordered the key hints in its dialog footers, later releases draw
+  them in lower case, and a narrow pane wraps them or cuts them down to "esc
+  to cancel". gc no longer recognized these dialogs, so it took the session
+  for idle and typed the next message into the open dialog: a permission
+  prompt took the Enter as "1. Yes" and ran the command it was holding back,
+  and a question took the message as its answer. The session showed no
+  pending interaction, and gc reported the message as delivered. gc now reads
+  the new footers and question pages whose options have scrolled out of view.
+  A plan approval, and any other dialog gc still cannot read whose footer
+  offers "esc to cancel", is reported as a question to answer in the
+  terminal; dialogs that offer "enter to confirm" are left to gc's
+  dismissers, as before. The dialog shows as the session's pending
+  interaction again, an immediate nudge is refused, and a wait-idle nudge
+  waits until the dialog is answered. A permission prompt too tall for its
+  pane can only be denied, and a question whose free-text field has focus
+  must be answered in the terminal (#10190, #10425).
+
 ## [1.6.1] - 2026-12-30
 
 Gas City 1.6.1 is a patch release on 1.6.0. It fixes the root-password race
@@ -1436,6 +1552,17 @@ as in 1.6.0, and the store schema is unchanged.
   been ignoring every override listed after that entry; this build applies
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
+
+- **`gc dolt sync` needs a second opt-in to push to a non-local remote through
+  `GC_DOLT_REMOTE_<DB>`.** Naming a non-`file://` remote in
+  `GC_DOLT_REMOTE_<DB>` used to be enough on its own; `gc dolt pull` has
+  always also required `GC_DOLT_PULL_ALLOW_REMOTE_<DB>=1` for the same remote,
+  so the write direction was gated more weakly than the read. Sync now fails
+  that database with an error naming `GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1`, and
+  pushes nothing, unless it is set to exactly `1`. A `file://` remote named in
+  `GC_DOLT_REMOTE_<DB>` is unaffected. If you push to a network remote this
+  way, add `GC_DOLT_SYNC_ALLOW_REMOTE_<DB>=1` next to the existing
+  `GC_DOLT_REMOTE_<DB>`.
 
 - **A Kubernetes agent image whose `USER` is a name now fails to start until
   you rebuild it or set `run_as_user`.** Agent pods now run with

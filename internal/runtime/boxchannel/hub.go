@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -78,14 +79,17 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusInternalServerError)
 		return
 	}
-	slot, err := h.preauth.admit()
+	id, err := h.preauth.admit()
 	if err != nil {
 		http.Error(w, "too many connections", http.StatusServiceUnavailable)
 		return
 	}
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { h.preauth.release(slot) }) }
-	defer release()
+	slot := &preAuthSlot{budget: h.preauth, id: id}
+	defer slot.release()
+	accepted, known := r.Context().Value(acceptedConnKey{}).(net.Conn)
+	if known {
+		slot.arm(rawConn(accepted))
+	}
 
 	upgrader := websocket.Upgrader{Subprotocols: []string{subprotocol}}
 	conn, err := upgrader.Upgrade(w, r, nil)
@@ -93,12 +97,32 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return // Upgrade has already answered the request.
 	}
 	defer func() { _ = conn.Close() }()
+	if !known {
+		slot.arm(rawConn(conn.NetConn()))
+	}
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	session := &hubConnection{hub: h, conn: conn, ctx: ctx, cancel: cancel, slot: slot, auth: h.auth}
+	session := &hubConnection{hub: h, conn: conn, ctx: ctx, cancel: cancel, slot: id, auth: h.auth}
 	session.auth.exporter = exporter
-	session.serve(release)
+	session.serve(func() { slot.release() })
+}
+
+// acceptedConnKey is the request-context key of the accepted connection, which
+// withAcceptedConn stores so the hub can reach it before the upgrade.
+type acceptedConnKey struct{}
+
+// withAcceptedConn is the http.Server.ConnContext hook of a serving hub.
+func withAcceptedConn(ctx context.Context, conn net.Conn) context.Context {
+	return context.WithValue(ctx, acceptedConnKey{}, conn)
+}
+
+// rawConn returns the connection beneath TLS, or conn when it is not TLS.
+func rawConn(conn net.Conn) net.Conn {
+	if secure, ok := conn.(*tls.Conn); ok {
+		return secure.NetConn()
+	}
+	return conn
 }
 
 // hubConnection is one box connection on the hub.
@@ -242,7 +266,7 @@ func (c *hubConnection) unregister() {
 		return
 	}
 	if c.calls != nil {
-		c.calls.disconnected()
+		c.calls.disconnectedOn(c.generation)
 	}
 }
 

@@ -271,3 +271,18 @@ func TestHubFacadeSystemTrustDoesNotPublishAPinOrPrivateCA(t *testing.T) {
 		})
 	}
 }
+
+func TestHubFacadeRefetchedIdleDispatcherSurvivesTheNextSweep(t *testing.T) {
+	fake := &clock.Fake{Time: time.Unix(1000, 0)}
+	hub := &Hub{cfg: HubConfig{ReconnectMax: time.Second, MaxInflight: 1}, clock: fake, calls: map[string]*sessionCalls{}}
+	kept := hub.dispatcherFor("reconnecting")
+	hub.dispatcherFor("marks-it-idle")
+	fake.Advance(2 * time.Second)
+	if hub.dispatcherFor("reconnecting") != kept {
+		t.Fatal("fetching an idle entry replaced its dispatcher")
+	}
+	hub.dispatcherFor("sweeps-again")
+	if entry := hub.calls["reconnecting"]; entry == nil || entry.calls != kept {
+		t.Fatal("sweep deleted a dispatcher that was just fetched for a reconnect")
+	}
+}

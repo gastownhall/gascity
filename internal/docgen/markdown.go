@@ -242,6 +242,7 @@ func formatDescription(prop *jsonschema.Schema) string {
 	// text instead of MDX expressions.
 	desc = strings.ReplaceAll(desc, "{", "&#123;")
 	desc = strings.ReplaceAll(desc, "}", "&#125;")
+	desc = escapeDollars(desc)
 	// Escape pipe characters for markdown tables.
 	desc = strings.ReplaceAll(desc, "|", "\\|")
 	return desc
