@@ -673,7 +673,7 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 	defer close(done)
 
 	eventCh := make(chan workflowWatchResult, 1)
-	go pumpWorkflowEvents(done, watcher, eventCh)
+	go pumpWorkflowEvents(done, watcher, eventCh, workflowServeForeignEvent(agentCfg, cityPath, storePath))
 
 	idleSweeps := 0
 	deepIdleRecheckAt := 0
@@ -744,9 +744,43 @@ type workflowWatchResult struct {
 	err error
 }
 
-func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult) {
+// workflowServeForeignEvent identifies foreign bead events using the startup configuration.
+// A nil predicate preserves all wakes. Timer sweeps still retry cross-store work.
+func workflowServeForeignEvent(agentCfg config.Agent, cityPath, storePath string) func(events.Event) bool {
+	if agentCfg.WorkQuery != "" || !isWorkflowServeControlDispatcherAgent(agentCfg) {
+		return nil
+	}
+	scopeRoot := resolveStoreScopeRoot(cityPath, storePath)
+	if controlGraphRelocated(cityPath, scopeRoot) || !scopeUsesManagedBdStoreContract(cityPath, scopeRoot) {
+		return nil
+	}
+	cfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		return nil
+	}
+	own := strings.ToLower(strings.TrimSpace(issuePrefixForScope(scopeRoot, cityPath, cfg)))
+	if own == "" {
+		return nil
+	}
+	cityTarget := bdCityScopeTarget(cityPath, cfg)
+	workflowTracef("serve wake-scope agent=%s prefix=%s", agentCfg.QualifiedName(), own)
+	return func(evt events.Event) bool {
+		if !workflowEventRelevant(evt) || strings.HasPrefix(strings.ToLower(evt.Subject), own+"-") {
+			return false
+		}
+		owner, ok := bdPrefixOwner(cfg, cityTarget, cityPath, evt.Subject)
+		return ok && !samePath(owner.ScopeRoot, scopeRoot)
+	}
+}
+
+// pumpWorkflowEvents forwards watcher's events to eventCh until done closes or
+// the watcher fails, leaving out the events foreign reports (nil: none).
+func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult, foreign func(events.Event) bool) {
 	for {
 		evt, err := watcher.Next()
+		if err == nil && foreign != nil && foreign(evt) {
+			continue
+		}
 		select {
 		case eventCh <- workflowWatchResult{evt: evt, err: err}:
 		case <-done:

@@ -345,6 +345,10 @@ accepts a city route, and a city dispatcher never stands in for a rig route.
 This keeps `gc.routed_to`, physical storage, demand, and the eventual executor
 in agreement.
 
+A bead event of another configured store does not wake a dispatcher's serve
+loop, unless the dispatcher reads the graph-class binding or a store whose ids a
+prefix cannot place.
+
 ## Interactions
 
 | Depends on | How |
