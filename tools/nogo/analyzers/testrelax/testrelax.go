@@ -62,9 +62,12 @@ func (r *relaxes) String() string { return "relaxes " + r.Guard }
 // New builds the analyzer for cfg.
 func New(cfg Config) *analysis.Analyzer {
 	return &analysis.Analyzer{
-		Name:      "testrelax",
-		Doc:       "reports package-global test relaxations of production guards (R11b)",
-		Run:       func(pass *analysis.Pass) (any, error) { return nil, run(pass, cfg) },
+		Name: "testrelax",
+		Doc:  "reports package-global test relaxations of production guards (R11b)",
+		Run: func(pass *analysis.Pass) (any, error) {
+			run(pass, cfg)
+			return nil, nil
+		},
 		FactTypes: []analysis.Fact{new(relaxes)},
 	}
 }
@@ -72,7 +75,7 @@ func New(cfg Config) *analysis.Analyzer {
 // envSetters are the functions that set a process environment variable.
 var envSetters = []string{"os.Setenv", "syscall.Setenv"}
 
-func run(pass *analysis.Pass, cfg Config) error {
+func run(pass *analysis.Pass, cfg Config) {
 	isTest := func(n ast.Node) bool {
 		return strings.HasSuffix(pass.Fset.Position(n.Pos()).Filename, "_test.go")
 	}
@@ -347,7 +350,6 @@ func run(pass *analysis.Pass, cfg Config) error {
 			pass.Reportf(pass.Files[0].Package, "testrelax: allowlisted %s is not relaxed there any more: drop it", s)
 		}
 	}
-	return nil
 }
 
 // funcIdent is the identifier naming a called function, or nil.

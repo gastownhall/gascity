@@ -45,13 +45,16 @@ func New(cfg Config) *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "runtimelease",
 		Doc:  "reports runtime starts and stops outside the runtime lease (I-LEASE)",
-		Run:  func(pass *analysis.Pass) (any, error) { return nil, run(pass, cfg) },
+		Run: func(pass *analysis.Pass) (any, error) {
+			run(pass, cfg)
+			return nil, nil
+		},
 	}
 }
 
-func run(pass *analysis.Pass, cfg Config) error {
+func run(pass *analysis.Pass, cfg Config) {
 	if !slices.Contains(cfg.Packages, pass.Pkg.Path()) {
-		return nil
+		return
 	}
 	refs, stopForCleanup := runtimeObjects(pass.Pkg, cfg.RuntimePkg)
 	allowed := func(fn string) (Allowance, bool) {
@@ -118,7 +121,6 @@ func run(pass *analysis.Pass, cfg Config) error {
 			pass.Reportf(source.Package, "runtime lease: allowlisted %s calls no provider Start, Stop or process kill: drop it", fn)
 		}
 	}
-	return nil
 }
 
 // verbs are the runtime verbs the lint enforces, each by the runtime

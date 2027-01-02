@@ -175,3 +175,25 @@ func TestReviveExclusionsParse(t *testing.T) {
 		t.Fatal("config.json revive exclude is empty")
 	}
 }
+
+// TestAnalyzerScopesKeepBaseExclusions pins that an analyzer with its own
+// exclude_files still excludes everything _base does: rules_go replaces
+// _base's list with the entry's. storeclass narrows the scope on purpose.
+func TestAnalyzerScopesKeepBaseExclusions(t *testing.T) {
+	var cfg map[string]struct {
+		ExcludeFiles map[string]string `json:"exclude_files"`
+	}
+	if err := json.Unmarshal([]byte(readFile(t, "config.json")), &cfg); err != nil {
+		t.Fatalf("parsing config.json: %v", err)
+	}
+	for name, entry := range cfg {
+		if name == "storeclass" || entry.ExcludeFiles == nil {
+			continue
+		}
+		for pattern := range cfg["_base"].ExcludeFiles {
+			if _, ok := entry.ExcludeFiles[pattern]; !ok {
+				t.Errorf("config.json %q exclude_files lacks _base's %q", name, pattern)
+			}
+		}
+	}
+}

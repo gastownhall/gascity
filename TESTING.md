@@ -2212,9 +2212,14 @@ golangci-lint; staticcheck findings are suppressed by check name
 `tools/nogo/config.json` scopes the analyzers the way golangci-lint saw the
 tree (no external repos, generated `_gen.go` files, testdata) and carries the
 path/text exclusions from `.golangci.yml`; keep the two in step while the
-macOS job still runs golangci-lint. `unused` and `unparam` report only from
-compile units that include test files, because golangci-lint analyzes a tested
-package together with its tests; see `tools/nogo/analyzers/internal/testunit`.
+macOS job still runs golangci-lint. `unused` and `unparam` report from compile
+units that include test files, because golangci-lint analyzes a tested package
+together with its tests. A package without an internal test file (no `_test.go`
+file, or only `package foo_test` ones) has no such unit, so they report from its
+library unit; those packages are listed in
+`tools/nogo/analyzers/internal/testunit/untested.go`. When you add or remove a
+package's first internal test, or add a package without one, update the list:
+`//tools/nogo/analyzers/internal/testunit:testunit_test` names the package.
 
 The analyzer modules in `tools/nogo/go.mod` equal what the golangci-lint
 release pinned in the Makefile (`GOLANGCI_LINT_VERSION`) compiles in. The

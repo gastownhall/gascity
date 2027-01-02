@@ -512,6 +512,7 @@ go_darwin_check_test(
         "//tools/nogo/analyzers/errorlint:errorlint_test",
         "//tools/nogo/analyzers/gocritic:gocritic",
         "//tools/nogo/analyzers/gocritic:gocritic_test",
+        "//tools/nogo/analyzers/internal/testunit:testunit_test",
         "//tools/nogo/analyzers/misspell:misspell",
         "//tools/nogo/analyzers/misspell:misspell_test",
         "//tools/nogo/analyzers/revive:revive",
