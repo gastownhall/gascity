@@ -379,10 +379,15 @@ func (s *NativeDoltStore) fullScanOneRead() nativeListOneRead {
 // raw-open listing, or a full scan its caller named as one (fullScan), unless
 // the kill switch is off or that listing is in its cool-down. A full scan that
 // leaves closed rows out also asks the server to leave them out
-// (native_list_remote_active_scan.go), cool-down or not. one is the
-// one-request read it bounded the plan with, if any.
+// (native_list_remote_active_scan.go), cool-down or not. A store this process
+// reads itself leaves them out of such a scan too, named by its caller or not:
+// its own library runs the query, so there is no server vocabulary to ask
+// about. one is the one-request read it bounded the plan with, if any.
 func (s *NativeDoltStore) listPlan(query ListQuery, pushableTypes map[string]bool, fullScan bool) (plan []issueops.ListRequest, one nativeListOneRead) {
 	plan = nativeListPlan(query, pushableTypes)
+	if !s.libraryExtension && nativeListRemoteActiveScanShape(query) {
+		plan[0].ExcludeStatus = []string{nativeListActiveScanExcludedStatus}
+	}
 	if !s.libraryExtension || len(plan) != 1 || !nativeListRemoteOneReadEnabled() {
 		return plan, nativeListOneRead{}
 	}

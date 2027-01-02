@@ -5,8 +5,10 @@ package beads
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -239,5 +241,128 @@ func TestNativeDoltStoreListPushdownHonorsTheScopeInfraTypes(t *testing.T) {
 				t.Errorf("List(%+v)\n got  %v\n want %v", query, gotIDs, wantIDs)
 			}
 		}
+	}
+}
+
+// On a real Dolt server, a full scan that does not want closed rows answers the
+// rows of the same scan with them, in the same order and field for field,
+// without the closed ones: for every stored status, in each tier.
+func TestNativeDoltStoreFullScanLeavesOnlyClosedRowsOut(t *testing.T) {
+	store, db := openServerNativeStoreForTest(t)
+	for table, ephemeral := range map[string]bool{"issues": false, "wisps": true} {
+		for _, status := range []string{"open", "in_progress", "blocked", "deferred", "closed"} {
+			made, err := store.Create(Bead{Title: status, Labels: []string{"area:one"}, Ephemeral: ephemeral})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if status == "closed" {
+				err = store.Close(made.ID)
+			} else {
+				_, err = db.Exec("UPDATE "+table+" SET status = ? WHERE id = ?", status, made.ID)
+			}
+			if err != nil {
+				t.Fatalf("make %s %s: %v", made.ID, status, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		query        ListQuery
+		rows, closed int
+	}{
+		{"the cache's scan", cacheFullScanQuery(), 8, 2},
+		{"the issues tier", ListQuery{AllowScan: true}, 4, 1},
+		{"the wisps tier", ListQuery{AllowScan: true, TierMode: TierWisps}, 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withClosed := tc.query
+			withClosed.IncludeClosed = true
+			all, err := store.List(withClosed)
+			if err != nil {
+				t.Fatalf("List with closed rows: %v", err)
+			}
+			want := slices.DeleteFunc(slices.Clone(all), func(b Bead) bool { return b.Status == "closed" })
+			if len(want) != tc.rows || len(all)-len(want) != tc.closed {
+				t.Fatalf("the ledger holds %d active and %d closed rows for this scan, want %d and %d", len(want), len(all)-len(want), tc.rows, tc.closed)
+			}
+			got, err := store.List(tc.query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("List = %+v\nwant %+v", got, want)
+			}
+		})
+	}
+}
+
+// plantBeadCopies copies the issues row of the bead id n times, as id-0, id-1
+// and so on: a ledger that has been in use for a while, without a create for
+// every bead.
+func plantBeadCopies(tb testing.TB, db *sql.DB, id string, n int) {
+	tb.Helper()
+	rows, err := db.Query("SELECT column_name, extra FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'issues' ORDER BY ordinal_position")
+	if err != nil {
+		tb.Fatalf("read the columns of issues: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var into, from []string
+	for rows.Next() {
+		var name string
+		var extra sql.NullString
+		if err := rows.Scan(&name, &extra); err != nil {
+			tb.Fatalf("scan a column: %v", err)
+		}
+		if kind := strings.ReplaceAll(strings.ToUpper(extra.String), "DEFAULT_GENERATED", ""); strings.Contains(kind, "GENERATED") {
+			continue
+		}
+		value := "t.`" + name + "`"
+		if name == "id" {
+			value = "CONCAT(t.id, '-', n.i)"
+		}
+		into, from = append(into, "`"+name+"`"), append(from, value)
+	}
+	if err := rows.Err(); err != nil {
+		tb.Fatalf("read the columns of issues: %v", err)
+	}
+	const digit = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)"
+	numbers := "(SELECT a.d + 10*b.d + 100*c.d + 1000*e.d + 10000*f.d AS i FROM " + digit + " a, " + digit + " b, " + digit + " c, " + digit + " e, " + digit + " f) n"
+	res, err := db.Exec("INSERT INTO issues ("+strings.Join(into, ", ")+") SELECT "+strings.Join(from, ", ")+" FROM issues t, "+numbers+" WHERE t.id = ? AND n.i < ?", id, n)
+	if err != nil {
+		tb.Fatalf("copy %s: %v", id, err)
+	}
+	if got, err := res.RowsAffected(); err != nil || got != int64(n) {
+		tb.Fatalf("copied %d rows (%v), want %d", got, err, n)
+	}
+}
+
+// BenchmarkNativeDoltStoreFullScan measures the cache's scan on a real Dolt
+// server: active beads beside a closed history, each with about 1 KiB of text.
+func BenchmarkNativeDoltStoreFullScan(b *testing.B) {
+	text := strings.Repeat("What was asked for, and what came of it. ", 25)
+	for _, ledger := range []struct{ active, closed int }{{500, 0}, {500, 2000}, {500, 8000}, {500, 16000}, {5000, 0}, {5000, 16000}} {
+		b.Run(fmt.Sprintf("active=%d/closed=%d", ledger.active, ledger.closed), func(b *testing.B) {
+			store, db := openServerNativeStoreForTest(b)
+			for i, n := range []int{ledger.active, ledger.closed} {
+				if n == 0 {
+					continue
+				}
+				made, err := store.Create(Bead{Title: "work", Description: text})
+				if err == nil && i == 1 {
+					err = store.Close(made.ID)
+				}
+				if err != nil {
+					b.Fatalf("make the bead to copy: %v", err)
+				}
+				plantBeadCopies(b, db, made.ID, n-1)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := ListFullScan(store, cacheFullScanQuery())
+				if err != nil || len(rows) != ledger.active {
+					b.Fatalf("list = (%d beads, %v), want %d", len(rows), err, ledger.active)
+				}
+			}
+		})
 	}
 }
