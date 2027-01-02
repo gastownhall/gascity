@@ -438,3 +438,24 @@ func TestHookClaimWorktreeFailureReleasesClaim(t *testing.T) {
 		})
 	}
 }
+
+func TestHookClaimReuseUnownedConflictingWorkDirs(t *testing.T) {
+	for _, branch := range []bool{false, true} {
+		metadata := map[string]string{
+			beadmeta.WorkDirMetadataKey:       "/seat",
+			beadmeta.LegacyWorkDirMetadataKey: "/seat/.worktrees/work",
+		}
+		if branch {
+			metadata[beadmeta.WorkBranchMetadataKey] = "work/example"
+		}
+		bead := beads.Bead{ID: "work", Metadata: metadata}
+		p := hookClaimWorktreeProvisioner{}
+		_, updated, reused, err := p.reusePublishedEvidence(bead, "city", io.Discard)
+		if err != nil || reused {
+			t.Fatalf("branch=%v: reuse = %v, err = %v; want unmanaged work to proceed", branch, reused, err)
+		}
+		if !maps.Equal(updated.Metadata, metadata) {
+			t.Fatalf("claim changed metadata: %+v", updated.Metadata)
+		}
+	}
+}

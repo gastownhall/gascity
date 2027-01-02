@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"io"
+	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -435,5 +437,135 @@ func TestWorktreeSpecForBeadPrefersCanonicalStoreRef(t *testing.T) {
 	}
 	if fallback.StoreRef != "city" {
 		t.Fatalf("fallback StoreRef = %q, want the caller's %q", fallback.StoreRef, "city")
+	}
+}
+
+// TestPoolDemandWorkDirConflicts exercises the routed-demand path through
+// session placement. Old, unowned path pairs recover on the first tick without
+// rewriting the row; managed evidence still fails closed.
+func TestPoolDemandWorkDirConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name                                   string
+		branch, equal, partial, managed, stale bool
+		wantSpawn                              bool
+	}{
+		{name: "unowned conflict", wantSpawn: true},
+		{name: "unowned conflict with branch", branch: true, wantSpawn: true},
+		{name: "unowned equal", equal: true, wantSpawn: true},
+		{name: "unowned stale", stale: true, wantSpawn: true},
+		{name: "partial conflict", partial: true},
+		{name: "managed conflict", managed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			seatHome := filepath.Join(cityPath, "seat")
+			legacy := filepath.Join(seatHome, ".worktrees", "work")
+			if tc.equal {
+				legacy = seatHome
+			}
+			if !tc.stale {
+				if err := os.MkdirAll(legacy, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			metadata := map[string]string{
+				beadmeta.RoutedToMetadataKey:      "worker",
+				beadmeta.WorkDirMetadataKey:       seatHome,
+				beadmeta.LegacyWorkDirMetadataKey: legacy,
+			}
+			if tc.branch || tc.managed {
+				metadata[beadmeta.WorkBranchMetadataKey] = "work/test"
+			}
+			if tc.partial || tc.managed {
+				metadata[beadmeta.WorktreeRepoMetadataKey] = cityPath
+			}
+			if tc.managed {
+				metadata[beadmeta.WorktreeRootMetadataKey] = cityPath
+				metadata[beadmeta.WorktreeBaseRefMetadataKey] = "main"
+				metadata[beadmeta.WorktreeBaseSHAMetadataKey] = strings.Repeat("a", 40)
+				metadata[beadmeta.WorktreeCreatorMetadataKey] = "provisioner"
+				metadata[beadmeta.WorktreeOwnerMetadataKey] = "provisioner"
+				metadata[beadmeta.WorktreeGenerationMetadataKey] = "1"
+				metadata[beadmeta.WorktreeLifecycleMetadataKey] = worktree.LifecycleActive
+			}
+			store := beads.NewMemStore()
+			row, err := store.Create(beads.Bead{Title: "ready work", Type: "task", Status: "open", Metadata: metadata})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{{
+				Name: "worker", StartCommand: "true", WorkDir: seatHome,
+				MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
+			}}}
+			var stderr bytes.Buffer
+			got := buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), store, nil, newSessionBeadSnapshot(nil), nil, &stderr)
+			if got.ScaleCheckCounts["worker"] != 1 {
+				t.Fatalf("demand = %v; want one ready row", got.ScaleCheckCounts)
+			}
+			spawned := false
+			for _, desired := range got.State {
+				if desired.TemplateName == "worker" {
+					spawned = true
+				}
+			}
+			if spawned != tc.wantSpawn {
+				t.Fatalf("spawned = %v, want %v; state=%v stderr=%s", spawned, tc.wantSpawn, mapKeys(got.State), stderr.String())
+			}
+			if !tc.wantSpawn && !tc.stale && (!strings.Contains(stderr.String(), beadmeta.WorkDirMetadataKey) || !strings.Contains(stderr.String(), beadmeta.LegacyWorkDirMetadataKey)) {
+				t.Fatalf("refusal must name both path keys: %s", stderr.String())
+			}
+			after, err := store.Get(row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(after.Metadata, metadata) {
+				t.Fatalf("planning rewrote work metadata: got %+v, want %+v", after.Metadata, metadata)
+			}
+		})
+	}
+}
+
+func TestPoolDemandRejectsRemovedManagedWorktree(t *testing.T) {
+	repo, base := worktreeTestRepo(t)
+	root := t.TempDir()
+	spec := worktree.Spec{
+		RepoDir: repo, Root: root, Path: filepath.Join(root, "gc-work"),
+		Branch: "work/gc-work", Base: base, BeadID: "gc-work", StoreRef: "city",
+		Creator: "provisioner", Owner: "provisioner", Generation: "1", Lifecycle: worktree.LifecycleActive,
+	}
+	report, err := worktree.Ensure(spec)
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	spec.BaseSHA = report.Provenance.BaseSHA
+	if _, err := worktree.Verify(spec); err != nil {
+		t.Fatalf("fixture Verify: %v", err)
+	}
+	metadata, err := hookWorktreeMetadataPatch(spec, report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata[beadmeta.RoutedToMetadataKey] = "worker"
+	store := beads.NewMemStoreFrom(1, []beads.Bead{{ID: spec.BeadID, Title: "ready work", Type: "task", Status: "open", Metadata: metadata}}, nil)
+	if err := os.RemoveAll(spec.Path); err != nil {
+		t.Fatal(err)
+	}
+	cityPath := t.TempDir()
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{{
+		Name: "worker", StartCommand: "true", WorkDir: cityPath,
+		MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
+	}}}
+	var stderr bytes.Buffer
+	got := buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), store, nil, newSessionBeadSnapshot(nil), nil, &stderr)
+	if got.ScaleCheckCounts["worker"] != 1 {
+		t.Fatalf("demand = %v; want one ready row", got.ScaleCheckCounts)
+	}
+	for _, desired := range got.State {
+		if desired.TemplateName == "worker" {
+			t.Fatalf("started with removed managed worktree: %v", mapKeys(got.State))
+		}
+	}
+	if !strings.Contains(stderr.String(), "worktree") || !strings.Contains(stderr.String(), spec.Path) {
+		t.Fatalf("expected removed worktree verification error: %s", stderr.String())
 	}
 }
