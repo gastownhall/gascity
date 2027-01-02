@@ -33,6 +33,7 @@ const (
 	KindTrigger      Kind = iota + 1 // an open, unclaimed trigger bead routed to the seat
 	KindContinuation                 // one ready graph.v2 successor pinned to the seat
 	KindClaim                        // an in_progress bead the seat holds
+	KindRouted                       // an open, unassigned bead routed to a configured named seat's identity
 )
 
 // Rung is how far an entry has come; it only rises while the entry lives.
@@ -206,6 +207,7 @@ const (
 	RestartHoldNone          RestartHold = iota
 	RestartHoldAttached                  // a person is attached to the seat
 	RestartHoldAwaitingHuman             // work of the seat awaits a person
+	RestartHoldNamedSession              // the seat is a configured named session's, whose conversation the ladder does not replace
 )
 
 // Policy is the ladder's pacing. DefaultPolicy is OD7's.
@@ -314,6 +316,11 @@ const (
 	AlertReleaseUnfinished      = "release_unfinished"
 	AlertReleaseRacedStart      = "release_raced_start"
 	AlertNudgeRefused           = "nudge_refused"
+
+	// AlertRoutedUnanswered: work routed to a configured named seat is still
+	// unclaimed past its threshold. Raised once per entry; the work is
+	// nudged hourly after it and never released or recycled.
+	AlertRoutedUnanswered = "routed_unanswered"
 
 	// AlertRateLimitedFreshRefused: the seat's fresh restart did not get it
 	// served (its new conversation was refused too, or the restart did not
