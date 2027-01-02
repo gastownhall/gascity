@@ -97,7 +97,7 @@ func TestNudgeOnRoutePassesOverMembersHoldingWork(t *testing.T) {
 		{"holder recorded by session id", []string{quiet, later}, held("s-1"), []string{"a"}, []string{"later"}},
 		{"holder recorded by session name", []string{quiet, later}, held("workers-s-1"), []string{"a"}, []string{"later"}},
 		{"holder recorded by alias", []string{quiet, later}, held("city/quiet"), []string{"a"}, []string{"later"}},
-		{"several beads cycle through the free members", []string{quiet, later, latest}, held("quiet"), []string{"a", "b", "c"}, []string{"later", "latest", "later"}},
+		{"each free member is nudged once", []string{quiet, later, latest}, held("quiet"), []string{"a", "b", "c"}, []string{"later", "latest"}},
 		{"every member holds a bead", []string{quiet, later}, held("quiet", "later"), []string{"a"}, []string{"quiet"}},
 		{"nobody in this pool holds a bead", []string{quiet, later}, held("other"), []string{"a"}, []string{"quiet"}},
 		{"shared agent name is not a holder", []string{quiet, later}, held(target), []string{"a"}, []string{"quiet"}},
@@ -186,7 +186,7 @@ func TestNudgeOnRouteAcceptsCRLFFromJQ(t *testing.T) {
 		claims:   `[]`,
 		crlf:     true,
 	})
-	if want := []string{"m1", "m2", "m1"}; !slices.Equal(nudged, want) {
+	if want := []string{"m1", "m2"}; !slices.Equal(nudged, want) {
 		t.Fatalf("nudged %q, want %q; gc calls:\n%q", nudged, want, calls)
 	}
 	if strings.Contains(state, `\r`) {

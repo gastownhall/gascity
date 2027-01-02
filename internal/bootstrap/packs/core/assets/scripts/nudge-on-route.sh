@@ -82,11 +82,24 @@ duration_to_seconds() {
 # (unknown last activity last) and name. Members that hold an in-progress bead
 # are left out while another member is free: a holder does not take a second
 # bead, and the routing counts as handled once one member was told. Each new
-# routing picks the next member cyclically. wait-idle requests a safe boundary;
-# a queued nudge also counts as handled. If no member can be resolved, try the
-# target directly. A failed nudge is not recorded, and no second member is tried
-# for that pair.
+# routing picks the next member not yet nudged successfully in this run. Once
+# all members have been reached, extra routings are handled without another
+# nudge. wait-idle requests a safe boundary; a queued nudge also counts as
+# handled. If no member can be resolved, try the target directly. A failed
+# nudge is not recorded, and no second member is tried for that pair.
 TARGET_LOOKUPS='{}'
+FULL_TARGETS=$'\n'
+
+is_full_target() {
+    case "$FULL_TARGETS" in
+        *$'\n'"$1"$'\n'*) return 0 ;;
+    esac
+    return 1
+}
+
+mark_target_full() {
+    FULL_TARGETS="${FULL_TARGETS}$1"$'\n'
+}
 
 # Assignees of every in-progress bead in the city, read at most once per run
 # and only when a target has more than one member to choose from. `gc ready`
@@ -123,24 +136,43 @@ lookup_target() {
     _members="$(printf '%s\n' "$_members" | jq -c --arg t "$_target" --argjson held "${HELD_BY:-[]}" '
         map(select((.ids - [$t]) - $held == (.ids - [$t]))) as $free
         | (if ($free | length) > 0 then $free else . end) | map(.name)')"
+    _members="$(printf '%s\n' "$_members" | jq -c --arg t "$_target" 'if length == 0 then [$t] else . end')"
     TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
-        --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0}')"
+        --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0, nudged:[]}')"
 }
 
 nudge_routed_target() {
     _target="$1"
     _NUDGE_SENT=0
     lookup_target "$_target"
-    _member="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" \
-        '.[$t] | if (.members | length) == 0 then empty else .members[.next] end')"
-    if [ -n "$_member" ]; then
-        TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c --arg t "$_target" \
-            '.[$t].next = ((.[$t].next + 1) % (.[$t].members | length))')"
-    else
-        _member="$_target"
+    if is_full_target "$_target"; then
+        return 0
     fi
+
+    _pick="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" '
+        .[$t] as $entry
+        | ($entry.members | length) as $len
+        | [range(0; $len) as $offset
+           | (($entry.next + $offset) % $len) as $index
+           | select(($entry.nudged | index($entry.members[$index])) == null)
+           | {member:$entry.members[$index], index:$index,
+              last:(($entry.nudged | length) + 1 >= $len)}][0]
+        | if . == null then empty else [.member, .index, .last] | @tsv end')"
+    if [ -z "$_pick" ]; then
+        mark_target_full "$_target"
+        return 0
+    fi
+    IFS="$(printf '\t')" read -r _member _index _last <<< "$_pick"
+    TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
+        --arg t "$_target" --argjson next "$((_index + 1))" \
+        '.[$t].next = ($next % (.[$t].members | length))')"
     if gc session nudge "$_member" "$NUDGE_MESSAGE" --delivery=wait-idle >/dev/null 2>&1; then
         _NUDGE_SENT=1
+        TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
+            --arg t "$_target" --arg member "$_member" '.[$t].nudged += [$member]')"
+        if [ "$_last" = true ]; then
+            mark_target_full "$_target"
+        fi
         return 0
     fi
     return 1
@@ -213,21 +245,53 @@ fi
 # A missing or corrupt file resets to an empty object rather than failing.
 STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
 echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
+KNOWN_KEYS="$(printf '%s\n' "$STATE" | jq -r 'keys[]')"
+KNOWN_KEYS=$'\n'"$KNOWN_KEYS"$'\n'
+PENDING_KEYS=""
+PENDING_COUNT=0
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
+
+key_is_known() {
+    case "$KNOWN_KEYS" in
+        *$'\n'"$1"$'\n'*) return 0 ;;
+    esac
+    return 1
+}
+
+flush_state() {
+    [ -n "$PENDING_KEYS" ] || return 0
+    _keys="$(printf '%s' "$PENDING_KEYS" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+    STATE="$(printf '%s\n' "$STATE" | jq -c --argjson keys "$_keys" --arg now "$NOW" \
+        'reduce $keys[] as $k (. ; .[$k] = $now)')"
+    PENDING_KEYS=""
+    PENDING_COUNT=0
+}
+
+remember_key() {
+    _key="$1"
+    KNOWN_KEYS="${KNOWN_KEYS}${_key}"$'\n'
+    PENDING_KEYS="${PENDING_KEYS}${_key}"$'\n'
+    PENDING_COUNT=$((PENDING_COUNT + 1))
+    if [ "$PENDING_COUNT" -ge 50 ]; then
+        flush_state
+    fi
+}
+
 while IFS="$(printf '\t')" read -r bead_id routed_to; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
-    if echo "$STATE" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1; then
-        # Already nudged. Refresh last-seen so this still-active routing is
+    if key_is_known "$key"; then
+        # Already handled. Refresh last-seen so this still-active routing is
         # not pruned and re-nudged while it keeps re-emitting.
-        STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+        remember_key "$key"
         continue
     fi
-    # Record only a successful delivery or queue operation.
+    # Record a successful delivery, or mark excess routings handled after
+    # every member of this target has already been nudged successfully.
     if nudge_routed_target "$routed_to"; then
-        STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+        remember_key "$key"
         if [ "$_NUDGE_SENT" -eq 1 ]; then
             NUDGED=$((NUDGED + 1))
         fi
@@ -235,6 +299,7 @@ while IFS="$(printf '\t')" read -r bead_id routed_to; do
 done <<EOF
 $PAIRS
 EOF
+flush_state
 advance_seq
 
 # Prune entries older than RETENTION so the state file stays bounded.
