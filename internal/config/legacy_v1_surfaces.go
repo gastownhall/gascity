@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -192,9 +193,56 @@ func LegacyInlineAgentSurfaceErrors(cfg *City, source string, data ...[]byte) []
 		return nil
 	}
 	locator := optionalConfigDiagnosticLocator(data)
-	return []string{fmt.Sprintf(
-		"%s: unsupported PackV1 [[agent]] tables; move each agent to agents/<name>/agent.toml",
-		sourceWithDiagnosticLine(source, locator.lineForTable("agent")))}
+
+	// Collect agent names for the error message
+	var names []string
+	for _, a := range cfg.Agents {
+		if a.Name != "" {
+			names = append(names, a.Name)
+		}
+	}
+	sort.Strings(names)
+
+	var msg string
+	switch len(names) {
+	case 0:
+		msg = fmt.Sprintf(
+			"%s: unsupported PackV1 [[agent]] tables; move each agent to agents/<name>/agent.toml (drop the `name` key; the directory name becomes the agent name). `gc doctor --fix` can do this automatically.",
+			sourceWithDiagnosticLine(source, locator.lineForTable("agent")))
+	case 1:
+		msg = fmt.Sprintf(
+			"%s: unsupported PackV1 [[agent]] table for %q; move it to agents/%s/agent.toml (drop the `name` key; the directory name becomes the agent name). `gc doctor --fix` can do this automatically.",
+			sourceWithDiagnosticLine(source, locator.lineForTable("agent")), names[0], names[0])
+	default:
+		msg = fmt.Sprintf(
+			"%s: unsupported PackV1 [[agent]] tables for %s; move each to agents/<name>/agent.toml (drop the `name` key; the directory name becomes the agent name). `gc doctor --fix` can do this automatically.",
+			sourceWithDiagnosticLine(source, locator.lineForTable("agent")), formatAgentNames(names))
+	}
+
+	return []string{msg}
+}
+
+// formatAgentNames formats a sorted list of agent names for error messages.
+// Returns "foo", "foo and bar", or "foo, bar, and baz" depending on count.
+func formatAgentNames(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprintf("%q", names[0])
+	case 2:
+		return fmt.Sprintf("%q and %q", names[0], names[1])
+	default:
+		var parts []string
+		for i, n := range names {
+			if i == len(names)-1 {
+				parts = append(parts, fmt.Sprintf("and %q", n))
+			} else {
+				parts = append(parts, fmt.Sprintf("%q", n))
+			}
+		}
+		return strings.Join(parts, ", ")
+	}
 }
 
 // LegacyInlineAgentSurfaceError aggregates unsupported inline [[agent]]
