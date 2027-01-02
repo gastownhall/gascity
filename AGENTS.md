@@ -113,9 +113,8 @@ name appears in Go. (A single agent running a formula's steps in sequence in
 the user's own session — formula v1 — is still supported as a peer shape,
 but graph orchestration is why Gas City exists.)
 
-The code-layering view — how sessions, the bead store, the event bus,
-config, prompt templates, and the dispatch/health machinery implement the
-six primitives, plus the progressive capability levels — is
+Code layering (sessions, beads, events, config, prompts and dispatch/health),
+the six primitives, capability levels and claimant-exclusion contract:
 `engdocs/architecture/nine-concepts.md`.
 
 ### Layering invariants

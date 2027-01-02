@@ -250,6 +250,36 @@ These hold across every layer of the substrate:
 6. **The controller drives all SDK infrastructure operations.**
    No SDK mechanism may require a specific user-configured agent role.
 
+## Claimant Exclusions
+
+`gc.exclude_claimants` names the identities that must not claim a bead, and
+the restriction never shrinks as work is materialized. Every bead created
+under a workflow root carries at least the root's set. `gc sling` and
+`gc formula cook --attach` stamp on a graph workflow's root the union of the
+formula root's own value, the input convoy's, and that of every member the
+convoy tracks, closed members included. The input is read only when a root is
+created: a launch that finds its workflow live returns that root as it is. A
+`gc formula cook --meta gc.exclude_claimants` value joins the root's set as
+the cook creates its beads, so it reaches every one of them; a repeat cook
+joins it with the live root's set, which only beads created from then on
+inherit. A drain's item workflow carries its run root's set plus its own
+member's.
+
+The member `*` excludes every claimant: every claim tier passes such a bead
+over, and pool demand does not count it, since no seat could be served it. The
+bd, DoltLite and native read edges read a stored value that is not a JSON
+string (an array, a number, a boolean) as `*`, so a malformed value keeps
+everyone off the bead rather than no one, and the row stays readable to every
+list, cache and demand read; a stored null reads as no value. A launch whose
+input carries `*` fails and names the bead to repair, and a bead created under
+one that carries it inherits it like any other member. The exec store refuses
+such a row instead (`internal/beads/exec`).
+
+The union is coarse on purpose: a drain over members that exclude different
+identities excludes all of them from every item, so a pool made up only of
+those identities can claim none of the drain's items. Give such a pool a
+claimant that no member excludes, or sling the members separately.
+
 ## Progressive Capability Model
 
 Capabilities activate based on config section presence:

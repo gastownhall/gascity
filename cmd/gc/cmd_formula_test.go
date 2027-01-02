@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/formulatest"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
@@ -1572,6 +1574,234 @@ title = "Do work for {{convoy_id}}"
 	}
 	if sourceAfter.Metadata["workflow_id"] != "" || sourceAfter.Metadata["molecule_id"] != "" {
 		t.Fatalf("source metadata = %#v, want graph.v2 cook attach to leave source unmodified", sourceAfter.Metadata)
+	}
+}
+
+// A graph.v2 formula cooked onto a bead with --attach hands the bead's
+// gc.exclude_claimants to the workflow root and to every bead created under
+// it, as `gc sling --on` does, so the excluded identity can claim none of them.
+func TestFormulaCookAttachGraphV2StampsAttachBeadExclusion(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("GC_SESSION", "fake")
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_DOLT", "skip")
+
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(withBuiltinProviderAliasesTOMLForTest(`
+[workspace]
+name = "my-city"
+provider = "claude"
+
+[daemon]
+formula_v2 = true
+`, "claude")+testControlDispatcherAgentTOML("")), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	writeFormulaTestFile(t, filepath.Join(cityDir, "formulas"), "graph-work", `
+formula = "graph-work"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "step"
+title = "Do work for {{convoy_id}}"
+`)
+	t.Chdir(cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	store, err := openStoreAtForCity(cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	source, err := store.Create(beads.Bead{
+		Title:    "target",
+		Type:     "task",
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+	})
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd := newFormulaCookCmd(&stdout, &stderr)
+	cmd.SetArgs([]string{"graph-work", "--attach", source.ID, "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("formula cook: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	var result formulaCookJSONResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &result); err != nil {
+		t.Fatalf("decode cook result %q: %v", stdout.String(), err)
+	}
+	root, err := store.Get(result.RootID)
+	if err != nil {
+		t.Fatalf("get workflow root %q: %v", result.RootID, err)
+	}
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	workflow := []beads.Bead{root}
+	for _, b := range all {
+		if b.ID != root.ID && b.Metadata[beadmeta.RootBeadIDMetadataKey] == root.ID {
+			workflow = append(workflow, b)
+		}
+	}
+	if len(workflow) < 3 {
+		t.Fatalf("workflow %s has %d beads, want the root, the step and workflow-finalize", root.ID, len(workflow))
+	}
+	for _, b := range workflow {
+		if !beadmeta.ExcludesClaimant(b.Metadata, "alice") {
+			t.Errorf("bead %s (kind %q, title %q) %s = %q, want it to exclude alice",
+				b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title, beadmeta.ExcludeClaimantsMetadataKey, b.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+		}
+	}
+}
+
+// A --meta gc.exclude_claimants joins the exclusions the cooked beads inherit
+// instead of replacing them, on every arm of `gc formula cook`: the root and
+// every bead the cook creates carry the attach bead's identity and the --meta
+// one, and a fragment created under a graph.v2 workflow root afterwards, which
+// inherits the root's set, carries both too.
+func TestFormulaCookMetaExclusionJoinsInheritedExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		formula string
+		attach  bool
+		want    string
+	}{
+		{name: "graph.v2 attach", formula: "graph-work", attach: true, want: "alice,bob"},
+		{name: "graph.v2 standalone", formula: "graph-work", want: "bob"},
+		{name: "v1 attach", formula: "legacy-work", attach: true, want: "alice,bob"},
+		{name: "v1 standalone", formula: "legacy-work", want: "bob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir := oneShotCookCity(t)
+			seedCLIStorageRoutes(t, cityDir, nil)
+			work, err := openStoreAtForCity(cityDir, cityDir)
+			if err != nil {
+				t.Fatalf("open work store: %v", err)
+			}
+			args := []string{"--meta", beadmeta.ExcludeClaimantsMetadataKey + "=bob"}
+			if tc.attach {
+				target, err := work.Create(beads.Bead{
+					Title:    "attach target",
+					Type:     "task",
+					Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+				})
+				if err != nil {
+					t.Fatalf("create attach bead: %v", err)
+				}
+				args = append(args, "--attach", target.ID)
+			}
+			before := beadIDs(listAllCookBeads(t, work))
+
+			res := cookFormula(t, tc.formula, args...)
+
+			root, err := work.Get(res.RootID)
+			if err != nil {
+				t.Fatalf("cooked root %s: %v", res.RootID, err)
+			}
+			var cooked []beads.Bead
+			for _, b := range listAllCookBeads(t, work) {
+				// The synthetic input convoy a graph.v2 attach mints is the
+				// workflow's input, not one of its beads.
+				if !slices.Contains(before, b.ID) && b.ID != root.Metadata[beadmeta.InputConvoyIDMetadataKey] {
+					cooked = append(cooked, b)
+				}
+			}
+			if len(cooked) < 2 {
+				t.Fatalf("the cook created %d beads, want the root and its step", len(cooked))
+			}
+			requireCookExclusions(t, "cooked", cooked, tc.want)
+			if root.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindWorkflow {
+				requireCookExclusions(t, "fragment", instantiateCookFragment(t, work, root.ID), tc.want)
+			}
+		})
+	}
+}
+
+// A repeat cook that adopts a live graph.v2 workflow unites its --meta
+// gc.exclude_claimants with the members the live root already carries, so
+// neither the input's identity nor an earlier cook's drops off the root, and
+// a fragment created under the root afterwards excludes every one of them.
+func TestFormulaCookAttachGraphV2RepeatMetaExclusionKeepsTheLiveRootsMembers(t *testing.T) {
+	cityDir := oneShotCookCity(t)
+	seedCLIStorageRoutes(t, cityDir, nil)
+	work, err := openStoreAtForCity(cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("open work store: %v", err)
+	}
+	// A convoy target keeps the graph root key stable, so the second cook
+	// adopts the live workflow instead of instantiating a new one.
+	target, err := work.Create(beads.Bead{
+		Title:    "attach target",
+		Type:     "convoy",
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+	})
+	if err != nil {
+		t.Fatalf("create attach bead: %v", err)
+	}
+
+	first := cookFormula(t, "graph-work", "--attach", target.ID, "--meta", beadmeta.ExcludeClaimantsMetadataKey+"=bob")
+	second := cookFormula(t, "graph-work", "--attach", target.ID, "--meta", beadmeta.ExcludeClaimantsMetadataKey+"=carol")
+
+	if first.RootID != second.RootID {
+		t.Fatalf("re-cook minted a second workflow root (%s then %s), want it to adopt the live one", first.RootID, second.RootID)
+	}
+	root, err := work.Get(second.RootID)
+	if err != nil {
+		t.Fatalf("workflow root %s: %v", second.RootID, err)
+	}
+	requireCookExclusions(t, "adopted root", []beads.Bead{root}, "alice,bob,carol")
+	requireCookExclusions(t, "fragment", instantiateCookFragment(t, work, root.ID), "alice,bob,carol")
+}
+
+// listAllCookBeads lists every bead in store, closed and wisp-tier ones
+// included.
+func listAllCookBeads(t *testing.T, store beads.Store) []beads.Bead {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	return all
+}
+
+// instantiateCookFragment creates a one-step fragment under the workflow root
+// rootID, as the control dispatcher's fan-out does, and returns its beads.
+func instantiateCookFragment(t *testing.T, store beads.Store, rootID string) []beads.Bead {
+	t.Helper()
+	result, err := molecule.InstantiateFragment(context.Background(), beads.GraphMolecule(beads.GraphStore{Store: store}), &formula.FragmentRecipe{
+		Name:  "fragment",
+		Steps: []formula.RecipeStep{{ID: "fragment.work", Title: "Fragment work", Type: "task"}},
+	}, molecule.FragmentOptions{RootID: rootID})
+	if err != nil {
+		t.Fatalf("instantiate a fragment under %s: %v", rootID, err)
+	}
+	var out []beads.Bead
+	for stepID, id := range result.IDMapping {
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("fragment bead %s (%s): %v", stepID, id, err)
+		}
+		out = append(out, b)
+	}
+	if len(out) == 0 {
+		t.Fatalf("fragment under %s created no bead", rootID)
+	}
+	return out
+}
+
+// requireCookExclusions fails unless every bead's gc.exclude_claimants is
+// exactly want.
+func requireCookExclusions(t *testing.T, what string, got []beads.Bead, want string) {
+	t.Helper()
+	for _, b := range got {
+		if v := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; v != want {
+			t.Errorf("%s bead %s (kind %q, title %q) %s = %q, want %q",
+				what, b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title, beadmeta.ExcludeClaimantsMetadataKey, v, want)
+		}
 	}
 }
 

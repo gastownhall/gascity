@@ -109,6 +109,14 @@ func demandRowServable(b beads.Bead) bool {
 	if rules.RequireUnassigned && strings.TrimSpace(b.Assignee) != "" {
 		return false
 	}
+	// EXCLUSION: a gc.exclude_claimants holding beadmeta.ExcludeEveryClaimant
+	// (how the store read edges render a stored value that is not a string) is
+	// refused by every claim tier whichever seat asks, and the generated
+	// pool-demand count drops it too. One naming identities stays demand:
+	// another seat of the pool can claim it.
+	if beadmeta.ExcludesEveryClaimant(b.Metadata) {
+		return false
+	}
 	// Each dimension matches whichever filter has the LAST WORD on what the
 	// worker is served. They are not the same comparison, and pretending they
 	// were is how the controller ends up counting a row no worker will take (or
