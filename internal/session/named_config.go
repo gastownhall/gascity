@@ -1167,6 +1167,14 @@ func closedNamedSessionReopenEligible(b beads.Bead) bool {
 // property ga-0t7qjl exists to fix, so it was replaced with the two-query
 // union below before being considered done.
 //
+// Both legs also carry HasMetadataKey: NamedSessionIdentityMetadata, so the
+// store returns only the closed session rows that carry the identity key at all
+// rather than the whole closed history (on this city ~219 of ~4,282 rows per
+// leg). The filter is an existence check, so it admits rows whose identity
+// value is empty; it is a superset of the predicate, and the NamedSessionIdentity
+// check in the scan below still decides. A store that cannot push the field
+// returns a superset and builds the same index.
+//
 // Unlike ListAllSessionBeads, the union here is deliberately NOT filtered
 // through IsSessionBeadOrRepairable afterward. That filter accepts only
 // Type == BeadType or (Type == "" AND carrying LabelSession); it rejects a
@@ -1239,13 +1247,13 @@ func BuildClosedNamedSessionBeadIndex(store beads.SessionStore) (ClosedNamedSess
 		return ClosedNamedSessionBeadIndex{}, nil
 	}
 
-	byTypeQuery := beads.ListQuery{Type: BeadType, IncludeClosed: true, Sort: beads.SortCreatedDesc}
+	byTypeQuery := beads.ListQuery{Type: BeadType, HasMetadataKey: NamedSessionIdentityMetadata, IncludeClosed: true, Sort: beads.SortCreatedDesc}
 	byType, typeErr := store.List(byTypeQuery)
 	if typeErr != nil && !beads.IsPartialResult(typeErr) {
 		return ClosedNamedSessionBeadIndex{}, fmt.Errorf("listing closed named session beads by type: %w", typeErr)
 	}
 
-	byLabelQuery := beads.ListQuery{Label: LabelSession, IncludeClosed: true, Sort: beads.SortCreatedDesc}
+	byLabelQuery := beads.ListQuery{Label: LabelSession, HasMetadataKey: NamedSessionIdentityMetadata, IncludeClosed: true, Sort: beads.SortCreatedDesc}
 	byLabel, labelErr := store.List(byLabelQuery)
 	if labelErr != nil && !beads.IsPartialResult(labelErr) {
 		return ClosedNamedSessionBeadIndex{}, fmt.Errorf("listing closed named session beads by label: %w", labelErr)
