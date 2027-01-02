@@ -44,27 +44,76 @@ type slingInheritSources struct {
 	// stores are searched in order for claims and run roots: the relocated
 	// graph binding first (when there is one), then the city and rig stores.
 	stores []slingInheritReader
+	// suspendedRigs are intentionally omitted stores, named on missing roots.
+	suspendedRigs []string
 }
 
-// slingClaimStores opens the stores a session's claims and their run roots can
-// live in: the relocated graph binding first, then the city and rig stores.
-// skipped lists every candidate store that did not open.
-type slingClaimStores func() (stores []sling.SourceWorkflowStore, skipped []sourceWorkflowStoreSkip, err error)
+// slingClaimStores opens the relevant stores and names intentionally omitted rigs.
+type slingClaimStores func(callerRig, currentClaim string) (stores []sling.SourceWorkflowStore, skipped []sourceWorkflowStoreSkip, suspended []string, err error)
 
-// slingClaimStoresFor turns openViews, the opener of a local sling's own
-// source-workflow stores, into its claim stores: the relocated graph binding
-// first, then the city and rig stores that opened. The singleton scan over the
-// same stores tolerates one that did not open; this opener hands every such
-// store on, because a claim in it could name another run.
-func slingClaimStoresFor(cfg *config.City, cityPath, cityName string, openViews func() ([]convoyStoreView, []sourceWorkflowStoreSkip, error)) slingClaimStores {
-	return func() ([]sling.SourceWorkflowStore, []sourceWorkflowStoreSkip, error) {
-		views, skipped, err := openViews()
+// slingClaimStoresFor opens only claim stores. The source-workflow singleton
+// scan uses openSlingSingletonViews, which has its own exclusion set.
+func slingClaimStoresFor(cfg *config.City, cityPath, cityName, storeDir string, openViews func(map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error)) slingClaimStores {
+	return func(callerRig, currentClaim string) ([]sling.SourceWorkflowStore, []sourceWorkflowStoreSkip, []string, error) {
+		views, skipped, suspended, err := openSlingClaimViews(cfg, cityPath, storeDir, callerRig, currentClaim, openViews)
 		if err != nil {
-			return nil, skipped, err
+			return nil, skipped, suspended, err
 		}
 		stores, err := sourceWorkflowStoresFromViews(cfg, cityPath, cityName, views)
-		return stores, skipped, err
+		return stores, skipped, suspended, err
 	}
+}
+
+// openSlingClaimViews deliberately leaves suspended rigs out: their claims are
+// parked work, not the session's current run, and opening them restarts the
+// provider the controller retired. Explicit caller, target and current-claim
+// stores remain visible. An awake rig sharing a root keeps it visible too.
+func openSlingClaimViews(cfg *config.City, cityPath, storeDir, callerRig, currentClaim string, openViews func(map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, []string, error) {
+	asleep := suspendedRigStoreRoots(cfg, cityPath)
+	for _, rig := range cfg.Rigs {
+		if rig.Name == callerRig && strings.TrimSpace(callerRig) != "" {
+			delete(asleep, normalizePathForCompare(resolveStoreScopeRoot(cityPath, rig.Path)))
+		}
+	}
+	if strings.TrimSpace(storeDir) != "" {
+		delete(asleep, normalizePathForCompare(resolveStoreScopeRoot(cityPath, storeDir)))
+	}
+	if dir := rigDirForBead(cfg, currentClaim); dir != "" {
+		delete(asleep, normalizePathForCompare(resolveStoreScopeRoot(cityPath, dir)))
+	}
+	var omitted []string
+	for _, names := range asleep {
+		omitted = append(omitted, names...)
+	}
+	sort.Strings(omitted)
+	views, skipped, err := openViews(asleep)
+	return views, skipped, omitted, err
+}
+
+// openSlingSingletonViews opens the stores the source-workflow singleton scan
+// reads. A live root for this sling is created in the city's graph binding,
+// which sourceWorkflowStoresFromViews federates in and which is not a rig
+// directory, or in the scope store: the source bead's rig when the id names
+// one, otherwise the target agent's rig. A suspended rig stays open when it
+// is that scope store, the source bead's rig, or the target agent's rig, so
+// a rig suspended with a run in flight still answers. Every other suspended
+// rig stays closed. Opening it would restart a provider the controller
+// retired, and that store cannot hold a root for this sling. An awake rig
+// that shares a store root keeps the store visible.
+func openSlingSingletonViews(cfg *config.City, cityPath, storeDir, sourceBeadID string, target config.Agent, openViews func(map[string][]string) ([]convoyStoreView, []sourceWorkflowStoreSkip, error)) ([]convoyStoreView, []sourceWorkflowStoreSkip, error) {
+	asleep := suspendedRigStoreRoots(cfg, cityPath)
+	keep := func(dir string) {
+		if strings.TrimSpace(dir) == "" {
+			return
+		}
+		delete(asleep, normalizePathForCompare(resolveStoreScopeRoot(cityPath, dir)))
+	}
+	keep(storeDir)
+	if sourceBeadID != "" && !looksLikeInlineText(cfg, sourceBeadID) {
+		keep(rigDirForBead(cfg, sourceBeadID))
+	}
+	keep(rigDirForAgent(cfg, target))
+	return openViews(asleep)
 }
 
 // inheritSlingInitiator gives a local `gc sling` run from inside a session the
@@ -87,7 +136,17 @@ func inheritSlingInitiator(opts *slingOpts, claimStores slingClaimStores, getenv
 	if sessionID == "" && strings.TrimSpace(getenv("GC_SESSION_NAME")) == "" {
 		return
 	}
-	src := slingInheritSources{sessionID: sessionID, currentClaim: slingSessionCurrentClaim(sessionID)}
+	src := slingInheritSources{sessionID: sessionID}
+	var current string
+	if readCurrent := slingSessionCurrentClaim(sessionID); readCurrent != nil {
+		var err error
+		current, err = readCurrent()
+		if err != nil {
+			warnSlingInitiatorNotInherited(stderr, fmt.Sprintf("reading the session's current claim: %v", err))
+			return
+		}
+		src.currentClaim = func() (string, error) { return current, nil }
+	}
 	for _, k := range slingCallerIdentityEnv {
 		if v := strings.TrimSpace(getenv(k)); v != "" {
 			src.identities = append(src.identities, v)
@@ -97,7 +156,7 @@ func inheritSlingInitiator(opts *slingOpts, claimStores slingClaimStores, getenv
 		warnSlingInitiatorNotInherited(stderr, "no claim stores are available")
 		return
 	}
-	stores, skipped, err := claimStores()
+	stores, skipped, suspended, err := claimStores(strings.TrimSpace(getenv("GC_RIG")), current)
 	if err != nil {
 		warnSlingInitiatorNotInherited(stderr, fmt.Sprintf("opening the claim stores: %v", err))
 		return
@@ -106,6 +165,7 @@ func inheritSlingInitiator(opts *slingOpts, claimStores slingClaimStores, getenv
 		warnSlingInitiatorNotInherited(stderr, slingClaimStoreSkipsReason(skipped))
 		return
 	}
+	src.suspendedRigs = suspended
 	for _, s := range stores {
 		src.stores = append(src.stores, s.Store)
 	}
@@ -170,7 +230,12 @@ func resolveInheritedInitiator(src slingInheritSources, stderr io.Writer) string
 	}
 	resolved, err := resolveSlingInheritRoots(src.stores, claims)
 	if err != nil {
-		warnSlingInitiatorNotInherited(stderr, err.Error())
+		reason := err.Error()
+		var missing *slingInheritMissingRootError
+		if errors.As(err, &missing) && len(src.suspendedRigs) > 0 {
+			reason += "; suspended rigs were not read: " + strings.Join(src.suspendedRigs, ", ")
+		}
+		warnSlingInitiatorNotInherited(stderr, reason)
 		return ""
 	}
 	rootsByInitiator := map[string][]string{}
@@ -347,12 +412,18 @@ func slingInheritRunRoot(stores []slingInheritReader, c slingInheritClaim) (stri
 		return "", beads.Bead{}, err
 	}
 	if !found {
-		return "", beads.Bead{}, fmt.Errorf("run root %s of claim %s was not found", rootID, c.bead.ID)
+		return "", beads.Bead{}, &slingInheritMissingRootError{rootID: rootID, claimID: c.bead.ID}
 	}
 	if root.Status == "closed" {
 		return c.bead.ID, c.bead, nil
 	}
 	return rootID, root, nil
+}
+
+type slingInheritMissingRootError struct{ rootID, claimID string }
+
+func (e *slingInheritMissingRootError) Error() string {
+	return fmt.Sprintf("run root %s of claim %s was not found", e.rootID, e.claimID)
 }
 
 // getSlingInheritBead reads id from home first, then from each store in order,
