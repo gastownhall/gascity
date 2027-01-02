@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Run golangci-lint on persistent caches that stay warm across checkouts.
+
+LINT_CACHE_ROOT names the cache root as an absolute path. Without it, lint
+runs directly with the caller's caches. LINT_CACHE_MAX_BYTES bounds everything
+under the root (default 16 GiB).
+
+A slot, <root>/slots/<key>/<n>/{go,lint}, is used in place and never copied:
+golangci-lint hashes the absolute path of the cgo files Go generates inside
+GOCACHE, so a moved cache misses for every package that imports "net". One run
+holds one slot exclusively through a kernel lock on the slot directory; a
+concurrent run takes the next slot.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+# An earlier version of this script copied its seeds to runs/gate-* and held no
+# lock on the copy, so only its age tells a leftover from a copy in use.
+UNLOCKED_COPY_MAX_AGE_SECONDS = 6 * 60 * 60
+
+
+class InterruptedBySignal(BaseException):
+    """Unwind and release kernel locks when terminated outside lint."""
+
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def log(message):
+    print(f"lint-cache: {message}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def store_lock(root):
+    """Serialize claiming, releasing and evicting slots.
+
+    The lock is on the open directory, so no PID, lockfile or stale-owner
+    state exists.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def try_lock(path):
+    """Return a descriptor holding path's lock, or None when a run holds it."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def lint_goflags(goflags):
+    """Add -trimpath, so Go does not key builds by the checkout's path."""
+    names = [flag.lstrip("-").partition("=")[0] for flag in goflags.split()]
+    return goflags if "trimpath" in names else f"{goflags} -trimpath".strip()
+
+
+def cache_identity(lint, args, env, cwd):
+    """Fingerprint effective tools, module resolution, config and arguments."""
+    version = subprocess.check_output([lint, "version"], env=env, text=True).strip()
+    goenv = json.loads(subprocess.check_output(["go", "env", "-json"], env=env, text=True))
+    goflags = goenv.get("GOFLAGS", "")
+    module = Path(goenv.get("GOMOD") or cwd / "go.mod")
+    # GOGCCFLAGS includes a new go-build scratch prefix on every query;
+    # its compiler/target inputs (CC, CGO_*FLAGS, GOOS, GOARCH) remain keyed.
+    for name in ("GOCACHE", "GOTMPDIR", "GOMOD", "GOGCCFLAGS"):
+        goenv.pop(name, None)
+    digest = hashlib.sha256()
+
+    def add(value):
+        digest.update(value)
+        digest.update(b"\0")
+
+    add(b"gascity-lint-slot-v1")
+    add(version.encode())
+    add(Path(lint).read_bytes())
+    add(json.dumps(goenv, sort_keys=True).encode())
+    add(json.dumps(args).encode())
+    for name, path in (("go.mod", module), ("go.sum", module.with_suffix(".sum"))):
+        add(name.encode())
+        add(path.read_bytes() if path.exists() else b"missing")
+    workspace = goenv.get("GOWORK", "")
+    if workspace and workspace != "off":
+        for path in (Path(workspace), Path(workspace + ".sum")):
+            add(path.read_bytes() if path.exists() else b"missing")
+
+    config_args = []
+    for index, arg in enumerate(args):
+        if arg in ("-c", "--config"):
+            config_args.extend((arg, args[index + 1]))
+        elif arg == "--no-config" or arg.startswith(("--config=", "-c=")):
+            config_args.append(arg)
+    if "--no-config" not in config_args:
+        config = subprocess.check_output(
+            [lint, "config", "path", *config_args], env=env, text=True,
+            stderr=subprocess.STDOUT,
+        ).strip()
+        add((cwd / config).read_bytes())
+    else:
+        add(b"no-config")
+
+    # v2.14.0 stores module-relative positions (runners_cache.go), unlike
+    # v2.12.0. Keep this an audited allowlist: an unknown binary version can
+    # reuse Go build objects but never another checkout's lint issue paths.
+    share_results = re.search(r"\bversion 2\.14\.0\s", version) is not None
+    return digest.hexdigest(), share_results, goflags
+
+
+def tree_size(path):
+    """Sum file sizes, tolerating files a running lint removes meanwhile."""
+    total = 0
+    for directory, _, files in os.walk(path):
+        for name in files:
+            with contextlib.suppress(FileNotFoundError):
+                total += os.lstat(os.path.join(directory, name)).st_size
+    return total
+
+
+def evict(path):
+    """Delete one unlocked cache and return the bytes freed."""
+    fd = try_lock(path)
+    if fd is None:
+        return 0
+    try:
+        size = tree_size(path)
+        shutil.rmtree(path)
+    finally:
+        os.close(fd)
+    if path.parent.parent.name == "slots":
+        with contextlib.suppress(OSError):
+            path.parent.rmdir()  # only succeeds for the key's last slot
+    return size
+
+
+def trim(root, max_bytes):
+    """Evict least recently used caches until the whole root fits.
+
+    Call under the store lock. seeds/ and runs/gate-* are the layout of an
+    earlier version of this script.
+    """
+    total = tree_size(root)
+    if total <= max_bytes:
+        return
+    unlocked_copy_cutoff = time.time() - UNLOCKED_COPY_MAX_AGE_SECONDS
+    candidates = [*root.glob("slots/*/*"), *root.glob("seeds/*")]
+    candidates += [copy for copy in root.glob("runs/gate-*")
+                   if copy.stat().st_mtime < unlocked_copy_cutoff]
+    for path in sorted(candidates, key=lambda path: path.stat().st_mtime_ns):
+        total -= evict(path)
+        if total <= max_bytes:
+            return
+    log(f"{total} bytes remain, over the {max_bytes} limit: the rest is in use or not a cache")
+
+
+def claim_slot(root, key, share_results, max_bytes):
+    """Return the lowest free slot of key, its lock and whether it is warm."""
+    with store_lock(root):
+        for number in itertools.count():
+            slot = root / "slots" / key / str(number)
+            slot.mkdir(parents=True, exist_ok=True)
+            fd = try_lock(slot)
+            if fd is not None:
+                break
+        try:
+            warm = (slot / "go").is_dir()
+            if not share_results and (slot / "lint").exists():
+                shutil.rmtree(slot / "lint")
+            (slot / "go").mkdir(exist_ok=True)
+            (slot / "lint").mkdir(exist_ok=True)
+            os.utime(slot)
+            trim(root, max_bytes)
+        except BaseException:
+            os.close(fd)
+            raise
+    return slot, fd, warm
+
+
+def release_slot(root, slot, fd, max_bytes):
+    """Free the slot and trim in one store-lock section.
+
+    A run that trimmed first and freed its slot later would hide that slot
+    from a concurrent run's trim, and the two could leave the root oversized.
+    """
+    try:
+        with store_lock(root):
+            os.utime(slot)
+            os.close(fd)
+            fd = None
+            trim(root, max_bytes)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def run_cached(root, key, share_results, goflags, command, env, run, max_bytes):
+    """Run lint on an exclusively held slot; cache trouble never sets the verdict."""
+    try:
+        slot, fd, warm = claim_slot(root, key, share_results, max_bytes)
+    except OSError as error:
+        log(f"cannot claim a slot; running directly: {error}")
+        return run(command, env)
+    log(f"{'warm' if warm else 'cold'} slot={slot} "
+        f"results={'portable' if share_results else 'discarded'}")
+    child_env = dict(env, GOCACHE=str(slot / "go"), GOLANGCI_LINT_CACHE=str(slot / "lint"),
+                     GOCACHEPROG="", GOFLAGS=lint_goflags(goflags))
+    try:
+        # The child inherits the lock: if this process is killed, the slot
+        # stays held until the lint that writes to it is gone too.
+        return run(command, child_env, pass_fds=(fd,))
+    finally:
+        try:
+            release_slot(root, slot, fd, max_bytes)
+        except OSError as error:
+            log(f"cannot trim {root}: {error}")
+
+
+def run_command(command, env, pass_fds=()):
+    """Forward termination to the complete lint process group, then reap it."""
+    with subprocess.Popen(command, env=env, start_new_session=True, pass_fds=pass_fds) as child:
+        def interrupted(signum, frame):
+            os.killpg(child.pid, signum)
+
+        previous = {}
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, interrupted)
+        try:
+            code = child.wait()
+            return code if code >= 0 else 128 - code
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+
+
+def main():
+    if len(sys.argv) < 3:
+        print("usage: lint-with-cache <golangci-lint> run [args...]", file=sys.stderr)
+        return 2
+    lint = shutil.which(sys.argv[1]) or sys.argv[1]
+    args = sys.argv[2:]
+    command = [lint, *args]
+    env = dict(os.environ)
+    configured = env.get("LINT_CACHE_ROOT", "")
+    if not os.path.isabs(configured):
+        if configured:
+            log(f"LINT_CACHE_ROOT={configured} is not an absolute path; running directly")
+        return run_command(command, env)
+    try:
+        max_bytes = int(env.get("LINT_CACHE_MAX_BYTES", str(16 * 1024**3)))
+        if max_bytes <= 0:
+            raise ValueError("LINT_CACHE_MAX_BYTES must be positive")
+        key, share_results, goflags = cache_identity(lint, args, env, Path.cwd())
+    except (OSError, ValueError, IndexError, subprocess.CalledProcessError) as error:
+        # Cache identity must be complete; an uncached real lint still owns
+        # its verdict and reports its own config/tool errors as usual.
+        log(f"cannot fingerprint; running directly: {error}")
+        return run_command(command, env)
+    started = time.monotonic()
+    code = run_cached(Path(configured).resolve(), key, share_results, goflags,
+                      command, env, run_command, max_bytes)
+    log(f"wall={time.monotonic() - started:.3f}s exit={code}")
+    return code
+
+
+if __name__ == "__main__":
+    def interrupt(signum, frame):
+        raise InterruptedBySignal(signum)
+
+    for termination in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(termination, interrupt)
+    try:
+        sys.exit(main())
+    except InterruptedBySignal as error:
+        sys.exit(128 + error.signum)
