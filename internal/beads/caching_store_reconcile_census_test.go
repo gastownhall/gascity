@@ -92,6 +92,7 @@ func TestMergeOracleFieldCoverage(t *testing.T) {
 		"retainedAt":          true, // compared as mergeEndState.retainedIDs
 		"announcedCloses":     true, // compared as mergeEndState.announcedCloseIDs
 		"silentCloses":        true, // compared as mergeEndState.silentCloseIDs
+		"evictedOpen":         true, // compared as mergeEndState.evictedOpenIDs
 		"fenceFloor":          true, // compared; only a pruned retention raises it
 		"lastFreshAt":         true, "mutationSeq": true, "primePartialErr": true,
 		"syncFailures": true, "circuitTripped": true,

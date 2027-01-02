@@ -69,11 +69,52 @@ func TestCachingStoreConditionalWriteQueuesTheCloseOfARowHeldOpen(t *testing.T) 
 	}
 }
 
-// A stale conditional write fails and evicts the held open row; the caller's
-// re-read installs the closed row over no cached row, and its retry evicts and
-// refetches it again. No install there saw the open row, so the close is left
-// to the ledger feed's refresh (silentCloses), which announces it once.
-func TestCachingStoreStaleConditionalRetryLeavesTheCloseToTheRefresh(t *testing.T) {
+// A stale conditional write fails and evicts the held open row, keeping it as
+// the id's close baseline; the caller's re-read installs the closed row over
+// that baseline and announces the close itself, through the drain of its
+// queued close. The retry and the ledger feed's refresh add nothing: exactly
+// one bead.closed in all (gastownhall/gascity#5370).
+func TestCachingStoreStaleConditionalRetryAnnouncesTheCloseOnce(t *testing.T) {
+	t.Parallel()
+
+	backing := &casBackingStore{Store: NewMemStore()}
+	cache, rec := newReportCacheForTest(t, backing)
+	row := mustCreateCached(t, cache)
+	id := row.ID
+	rec.take()
+	if err := backing.Close(id); err != nil {
+		t.Fatalf("backing Close: %v", err)
+	}
+	err := cache.UpdateIfMatch(id, row.Revision, UpdateOpts{Metadata: map[string]string{"gc.note": "x"}})
+	if !IsPreconditionFailed(err) {
+		t.Fatalf("UpdateIfMatch on the stale revision = %v, want a precondition failure", err)
+	}
+	// The re-read installs the closed row over the eviction baseline and
+	// announces the close; no feed is needed for it.
+	reread, err := cache.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if n := closedCount(rec.take(), id); n != 1 {
+		t.Errorf("bead.closed for %s after the re-read = %d, want 1", id, n)
+	}
+	if err := cache.UpdateIfMatch(id, reread.Revision, UpdateOpts{Metadata: map[string]string{"gc.note": "x"}}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, err := cache.RefreshRowReport(id, feedRefreshOpts); err != nil {
+		t.Fatalf("RefreshRowReport: %v", err)
+	}
+	cache.ReconcileNowForTest()
+	if n := closedCount(rec.take(), id); n != 0 {
+		t.Errorf("bead.closed for %s after the retry, refresh and re-scan = %d, want 0", id, n)
+	}
+}
+
+// The same shape with no feed refresh at all: a bd-backed city has no ledger
+// feed, so the read path alone must announce the close a rejected conditional
+// write stopped tracking. The re-read announces it; the retry and the
+// reconcile passes add nothing (gastownhall/gascity#5370).
+func TestCachingStoreStaleConditionalWriteThenReadAnnouncesTheCloseWithoutAFeed(t *testing.T) {
 	t.Parallel()
 
 	backing := &casBackingStore{Store: NewMemStore()}
@@ -92,15 +133,16 @@ func TestCachingStoreStaleConditionalRetryLeavesTheCloseToTheRefresh(t *testing.
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
+	if n := closedCount(rec.take(), id); n != 1 {
+		t.Fatalf("bead.closed for %s after the re-read = %d, want 1", id, n)
+	}
 	if err := cache.UpdateIfMatch(id, reread.Revision, UpdateOpts{Metadata: map[string]string{"gc.note": "x"}}); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if _, err := cache.RefreshRowReport(id, feedRefreshOpts); err != nil {
-		t.Fatalf("RefreshRowReport: %v", err)
-	}
 	cache.ReconcileNowForTest()
-	if n := closedCount(rec.take(), id); n != 1 {
-		t.Errorf("bead.closed for %s = %d, want 1", id, n)
+	cache.ReconcileNowForTest()
+	if n := closedCount(rec.take(), id); n != 0 {
+		t.Errorf("bead.closed for %s after the retry and re-scans = %d, want 0", id, n)
 	}
 }
 

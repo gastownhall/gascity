@@ -244,7 +244,39 @@ func buildExpectedNewEnd(st storeState, in snapshotInputs, postPreserveFresh map
 	exp.announcedPruneNext = 2 * len(exp.announcedCloseIDs)
 	exp.announcedPrunedAt = in.now
 	exp.silentCloseIDs = expectedSilentCloseIDs(st, exp)
+	exp.evictedOpenIDs = expectedEvictedOpenIDs(st, in, exp)
 	return exp
+}
+
+// step2bKeeps reports whether the baseline step's decision cell skips id: a
+// fence newer than the snapshot, or the local-write recency window. It feeds
+// the same pure helpers the decision function reads (pinned separately).
+func step2bKeeps(st storeState, in snapshotInputs, id string) bool {
+	return st.deletedSeq[id] > in.startSeq || st.beadSeq[id] > in.startSeq || st.writeSeq[id] > in.startSeq ||
+		recentLocalMutation(st.localBeadAt[id], in.now)
+}
+
+// expectedEvictedOpenIDs is every seeded baseline the merge leaves: one whose
+// id is held again is dropped by the pre-merge drop or by the install that
+// made it held; one the pass resolved and did not skip is announced and
+// dropped by the baseline step; the rest — unresolved, or resolved but fenced
+// or inside the local-write hold — survive. The frozen branches predate
+// baselines, so the reference end state cannot supply them.
+func expectedEvictedOpenIDs(st storeState, in snapshotInputs, exp mergeEndState) map[string]struct{} {
+	out := map[string]struct{}{}
+	for id := range st.evictedOpen {
+		if _, held := st.beads[id]; held {
+			continue // the pre-merge drop: a held row is its own baseline
+		}
+		if _, endHeld := exp.beads[id]; endHeld {
+			continue // an install deleted it: the held row is the baseline now
+		}
+		if _, resolved := in.resolvedBaselines[id]; resolved && !step2bKeeps(st, in, id) {
+			continue // the baseline step announced the close and dropped it
+		}
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 // expectedSilentCloseIDs is every row the merge leaves closed that the cache
@@ -278,6 +310,23 @@ func expectedAnnouncedCloseIDs(st storeState, in snapshotInputs, exp mergeEndSta
 		if cached.Status != "closed" && !fresh && !held && confirmed {
 			out[id] = struct{}{}
 		}
+	}
+	// The baseline step records the closes it announces from a confirmed
+	// closed row (a gone id has no row to record, matching the held path).
+	for id, baseline := range st.evictedOpen {
+		if _, held := st.beads[id]; held {
+			continue // the pre-merge drop took it
+		}
+		if _, confirmed := in.confirmedClosed[id]; !confirmed || baseline.Status == "closed" {
+			continue
+		}
+		if _, resolved := in.resolvedBaselines[id]; !resolved {
+			continue
+		}
+		if _, endHeld := exp.beads[id]; endHeld || step2bKeeps(st, in, id) {
+			continue
+		}
+		out[id] = struct{}{}
 	}
 	return out
 }
@@ -570,6 +619,14 @@ func assertNewEndInvariants(t *testing.T, name string, end mergeEndState, in sna
 			t.Fatalf("%s: INV3 violated — deletedSeq[%q]==0", name, id)
 		}
 	}
+	// INV4: a held row is its own close baseline; a surviving baseline names
+	// an id the merge left unheld (an install or the pre-merge drop removed
+	// every held id's baseline).
+	for id := range end.evictedOpenIDs {
+		if _, hasBead := end.beads[id]; hasBead {
+			t.Fatalf("%s: INV4 violated — %q is held and still carries an eviction baseline", name, id)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -624,9 +681,13 @@ func assertDifferential(t *testing.T, name string, st storeState, in snapshotInp
 	}
 
 	// Notifications and counters must be EXACTLY equal, except that the
-	// reference's work on write-fenced ids (which NEW skips) is discounted.
+	// reference's work on write-fenced ids (which NEW skips) is discounted,
+	// and NEW's baseline-step closes (which no frozen branch could emit —
+	// they predate eviction baselines) are discounted after their payloads
+	// are verified.
 	refNotifications, adjust := discountWriteFenced(st, in, ref)
-	assertNotificationsEqual(t, name, refNotifications, newRes.notifications)
+	newNotifications := discountStep2bAnnouncements(t, name, st, in, newRes.notifications)
+	assertNotificationsEqual(t, name, refNotifications, newNotifications)
 
 	// Six-map + depsComplete: build the full expected NEW end-state from the
 	// reference and assert exact equality (scalars/counters copied ⇒ asserted
@@ -676,6 +737,37 @@ func discountWriteFenced(st storeState, in snapshotInputs, ref mergeImplResult) 
 		}
 	}
 	return kept, adjust
+}
+
+// discountStep2bAnnouncements drops NEW's bead.closed notifications for the
+// ids the baseline step announces — closes of rows a conditional write
+// evicted, which no frozen branch ever held — after verifying each payload:
+// the confirmed closed row when the pass read one, else the baseline with its
+// status closed. Step 2b bumps no counter, so nothing else is adjusted.
+func discountStep2bAnnouncements(t *testing.T, name string, st storeState, in snapshotInputs, ns []cacheNotification) []cacheNotification {
+	t.Helper()
+	kept := make([]cacheNotification, 0, len(ns))
+	for _, n := range ns {
+		baseline, isBaseline := st.evictedOpen[n.bead.ID]
+		_, held := st.beads[n.bead.ID]
+		_, resolved := in.resolvedBaselines[n.bead.ID]
+		if n.eventType != "bead.closed" || !isBaseline || held || !resolved {
+			kept = append(kept, n)
+			continue
+		}
+		if freshClosed, ok := in.confirmedClosed[n.bead.ID]; ok {
+			if !beadsIdentical(n.bead, freshClosed) {
+				t.Fatalf("%s: baseline close for %s carried a row other than the confirmed closed one", name, n.bead.ID)
+			}
+		} else {
+			want := cloneBead(baseline)
+			setBeadStatus(&want, "closed")
+			if !beadsIdentical(n.bead, want) {
+				t.Fatalf("%s: baseline close for %s is not the baseline row closed", name, n.bead.ID)
+			}
+		}
+	}
+	return kept
 }
 
 func assertSelfDeterministic(t *testing.T, name string, a, b mergeImplResult) {
