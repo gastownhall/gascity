@@ -381,6 +381,12 @@ type CityRuntime struct {
 	forceStopShutdown *atomic.Bool
 	logPrefix         string // "gc start" or "gc supervisor"
 	stdout, stderr    io.Writer
+
+	// providerUnresolvedAlerted latches the once-per-episode alert for a
+	// provider whose command is not on PATH, keyed by provider+command.
+	// Mutated by one goroutine only: the legacy reconcile tick, or the v2
+	// planner, under which that tick is unreachable.
+	providerUnresolvedAlerted map[string]bool
 }
 
 // runtimeDemandSnapshotBackstopMaxAge bounds how long an EVENT-BACKED demand
@@ -3422,6 +3428,9 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		return
 	}
 	desiredState := result.State
+	// Ahead of the store guard: a storeless city that cannot resolve its
+	// provider has to say so too.
+	cr.reportUnresolvedProviders(result)
 	store := cr.cityBeadStore()
 	if store == nil {
 		return
@@ -3877,6 +3886,11 @@ func (cr *CityRuntime) recordReconcileTraceInputs(
 		"named_scale_check_partial_templates": sortedBoolMapKeys(result.NamedScaleCheckPartialTemplates),
 		"session_query_partial":               result.SessionQueryPartial,
 		"snapshot_query_partial":              result.snapshotQueryPartial(),
+		// Carried in the same record as desired_session_count so the two
+		// are read together: a zero desired count with a non-zero
+		// unresolved count is a broken host, not an idle city.
+		"provider_unresolved_count":     len(result.ProviderUnresolved),
+		"provider_unresolved_providers": providerUnresolvedProviderNames(result.ProviderUnresolved),
 	})
 	for _, agent := range cr.cfg.Agents {
 		template := agent.QualifiedName()

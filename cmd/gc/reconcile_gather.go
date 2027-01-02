@@ -68,7 +68,11 @@ type gatherEnv struct {
 	// LookPath is the transport check's provider binary lookup; nil checks
 	// nothing, as validateAgentSessionTransport does.
 	LookPath config.LookPathFunc
-	Stderr   io.Writer
+	// ReportUnresolved takes each decided pass's providers whose command is not on
+	// PATH (v2UnresolvedProviders), an empty slice included, so the
+	// controller can tell a recovery. Nil reports nothing.
+	ReportUnresolved func([]ProviderUnresolvedGroup)
+	Stderr           io.Writer
 }
 
 // World is one pass's inputs (architecture §1.2), immutable once gathered:

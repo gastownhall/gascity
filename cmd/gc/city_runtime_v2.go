@@ -97,6 +97,9 @@ func (cr *CityRuntime) newPlannerHost() plannerHost {
 				return newTemplateResolver(newAgentBuildParams(cr.cityName, cr.cityPath, env.Cfg, env.SP, now.UTC(), cr.v2SessionsStore(), cr.stderr))
 			},
 			LookPath: exec.LookPath,
+			ReportUnresolved: func(groups []ProviderUnresolvedGroup) {
+				cr.alertUnresolvedProviders(groups, nil)
+			},
 		},
 		snapshotEnv: cr.serviceEnvSnapshot,
 		setInventoryHook: func(fn func(prev, next *ObservationSnapshot)) {

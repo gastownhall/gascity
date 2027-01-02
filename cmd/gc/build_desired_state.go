@@ -165,6 +165,11 @@ type DesiredStateResult struct {
 	SessionSnapshotComplete bool
 	SessionOccupancyInfos   []session.Info
 	BeaconTime              time.Time
+	// ProviderUnresolved names every provider whose command did not resolve
+	// on PATH during this build, with the templates it cost. Non-empty means
+	// State is smaller than the config asked for by those templates, which
+	// State alone cannot say.
+	ProviderUnresolved []ProviderUnresolvedGroup
 	// ControlDispatcherScopeGaps summarizes, one entry per scope, the open
 	// control work this build suppressed from the demand snapshot because the
 	// scope that owns it configures no control-dispatcher. It is the
@@ -1058,6 +1063,23 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		"partial":    continuationClaimQueryPartial,
 	})
 
+	// Trace the failures at the build site: without them a zero
+	// desired_session_count reads as no demand.
+	providerUnresolved := bp.providerUnresolved.snapshot()
+	for _, group := range providerUnresolved {
+		trace.RecordControllerDecision(
+			TraceSiteDesiredStateProviderUnresolved,
+			TraceReasonProviderNotInPath,
+			TraceOutcomeSkipped,
+			map[string]any{
+				"provider":          group.Provider,
+				"command":           group.Command,
+				"dropped_templates": group.DroppedTemplates,
+				"templates":         group.Templates,
+			},
+		)
+	}
+
 	sessionSnapshotComplete := bp.hasCompleteSessionSnapshot()
 	sessionOccupancyInfos := make([]session.Info, len(allOpenSessionInfos))
 	copy(sessionOccupancyInfos, allOpenSessionInfos)
@@ -1085,6 +1107,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		SessionSnapshotComplete:            sessionSnapshotComplete,
 		SessionOccupancyInfos:              sessionOccupancyInfos,
 		BeaconTime:                         beaconTime,
+		ProviderUnresolved:                 providerUnresolved,
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
 	}
 }
@@ -8425,6 +8448,9 @@ func resolveTemplatePrepared(bp *agentBuildParams, cfgAgent *config.Agent, quali
 		return TemplateParams{}, errPlanOnlyEffect
 	}
 	if err := validateAgentSessionTransportForBuild(bp, cfgAgent, qualifiedName); err != nil {
+		// Every path that drops a template from the desired set resolves it
+		// through here, so recording here means no drop site can forget to.
+		bp.recordProviderUnresolved(qualifiedName, err)
 		return TemplateParams{}, err
 	}
 	if !bp.readOnly {

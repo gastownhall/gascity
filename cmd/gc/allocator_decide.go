@@ -162,6 +162,10 @@ type allocDecision struct {
 	// Alerts are the pass's operator alerts: each configured named identity
 	// with more than one open row (C2.13). OBS1 surfaces them.
 	Alerts []string
+	// TransportRefused names the templates that had demand and were refused
+	// for their session transport. No row is written for them, so this is all
+	// that reports the refusal (v2UnresolvedProviders).
+	TransportRefused []string
 }
 
 // decidePass is one decide's working state.
@@ -208,6 +212,8 @@ type decidePass struct {
 	plans    []allocPlan
 	trace    []allocTraceRecord
 	alerts   []string
+	// transportRefused is allocDecision.TransportRefused.
+	transportRefused []string
 
 	// index is the realization index (allocator_index.go); nil realizes
 	// over the pass's own params, the index's oracle.
@@ -726,6 +732,8 @@ func (p *decidePass) decision() allocDecision {
 		ReadyRoutedRefs: p.merged.ReadyUnassignedRoutedRefs,
 		Trace:           p.trace,
 		Alerts:          p.alerts,
+
+		TransportRefused: p.transportRefused,
 	}
 }
 

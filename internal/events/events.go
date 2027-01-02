@@ -607,6 +607,16 @@ const (
 	// the next episode fires independently. (ADR-0013 A1 M3a)
 	ProviderHealthGateAlert = "provider.health_gate_alert"
 
+	// ProviderUnresolved fires once per episode when the session reconciler
+	// cannot start one or more templates because a referenced provider's
+	// command is not on PATH. Carries the provider reference, the command
+	// that failed, the affected template count and sample, and, from the
+	// legacy reconciler, the desired_session_count the drop produced.
+	//
+	// Latched by the emitter (CityRuntime.alertUnresolvedProviders) because
+	// the underlying failure re-derives on every pass.
+	ProviderUnresolved = "provider.unresolved"
+
 	// ReconcilerAlert is the v2 session reconciler's operator alert: a
 	// condition that should never happen, or that needs an operator. The
 	// payload's "alert" names it (cmd/gc reconcile_observe_v2.go).
@@ -818,8 +828,8 @@ var KnownEventTypes = []string{
 	StorageBindingUnconverged, StorageBindingUncheckable,
 	StorageBindingNotConfigured, StorageBindingStranded,
 	StorageRigImport, StorageRigResidue,
-	// ProviderHealthGateAlert, ReconcilerAlert and SessionStartupHealthAlert
-	// are intentionally omitted from KnownEventTypes. Each is emitted by the
+	// ProviderHealthGateAlert, ProviderUnresolved, ReconcilerAlert and
+	// SessionStartupHealthAlert are intentionally omitted from KnownEventTypes. Each is emitted by the
 	// reconciler but its typed SSE payload is not yet registered in
 	// internal/api (the payload registration lives in a
 	// follow-up that adds the full SSE projection). Until then, subscribers

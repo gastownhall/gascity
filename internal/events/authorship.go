@@ -210,6 +210,7 @@ var builtinAuthorship = map[string]Authorship{
 	SessionPendingCleared:                 AuthorController,
 	ReconcilerAlert:                       AuthorController,
 	ProviderHealthGateAlert:               AuthorController,
+	ProviderUnresolved:                    AuthorController,
 	SessionStartupHealthAlert:             AuthorController,
 	ProviderSwapped:                       AuthorController,
 

@@ -364,6 +364,9 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 		register(doctor.NewConfigSemanticsCheck(cfg, filepath.Join(cityPath, "city.toml")))
 		register(doctor.NewDurationRangeCheck(cfg))
 		register(doctor.NewProviderParityCheck(cfg))
+		// The one provider check that looks at the host, so it takes the real
+		// exec.LookPath.
+		register(doctor.NewProviderPathCheck(cfg, exec.LookPath))
 		register(doctor.NewFormulaRequirementsCheck(cfg, cityPath))
 		register(doctor.NewNamedAlwaysMinConflictCheck(cfg))
 		register(doctor.NewScaleCheckWorkQueryCorrespondenceCheck(cfg))

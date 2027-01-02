@@ -23,6 +23,34 @@ var (
 	ErrContradictoryPermissions = errors.New("contradictory permission settings")
 )
 
+// ProviderNotInPATHError is the structured form of an ErrProviderNotInPATH
+// failure: it names the provider reference and the command that did not
+// resolve, so callers can act on the two identifiers instead of scraping them
+// back out of a formatted string.
+//
+// The doctor check and the reconciler's report need both as data.
+//
+// Error() reproduces the previous fmt.Errorf layout byte for byte and Unwrap
+// returns ErrProviderNotInPATH, so every existing errors.Is check and every
+// message assertion keeps working.
+type ProviderNotInPATHError struct {
+	// Provider is the provider reference as configured (the [providers.X]
+	// key or a built-in preset name), not the resolved binary.
+	Provider string
+	// Command is the binary that lookPath failed on — pathCheckBinary(),
+	// which is the first word of a multi-word command.
+	Command string
+}
+
+// Error renders the same text the sentinel-wrapping fmt.Errorf produced.
+func (e *ProviderNotInPATHError) Error() string {
+	return fmt.Sprintf("%s: provider %q command %q", ErrProviderNotInPATH.Error(), e.Provider, e.Command)
+}
+
+// Unwrap keeps errors.Is(err, ErrProviderNotInPATH) true for every caller
+// that predates the typed form.
+func (e *ProviderNotInPATHError) Unwrap() error { return ErrProviderNotInPATH }
+
 // LookPathFunc is the signature for exec.LookPath (or a test fake).
 type LookPathFunc func(string) (string, error)
 
@@ -235,7 +263,7 @@ func lookupProviderLayers(name string, cityProviders map[string]ProviderSpec, lo
 		if spec, ok := cityProviders[name]; ok {
 			if spec.Command != "" {
 				if _, err := lookPath(spec.pathCheckBinary()); err != nil {
-					return nil, providerLayers{}, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, spec.pathCheckBinary())
+					return nil, providerLayers{}, &ProviderNotInPATHError{Provider: name, Command: spec.pathCheckBinary()}
 				}
 			}
 			// Phase 2+: if the spec has explicit Base declared,
@@ -256,7 +284,7 @@ func lookupProviderLayers(name string, cityProviders map[string]ProviderSpec, lo
 				merged := resolvedChainToSpec(resolved, spec)
 				if merged.Command != "" {
 					if _, err := lookPath(merged.pathCheckBinary()); err != nil {
-						return nil, providerLayers{}, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, merged.pathCheckBinary())
+						return nil, providerLayers{}, &ProviderNotInPATHError{Provider: name, Command: merged.pathCheckBinary()}
 					}
 				}
 				return &merged, providerLayers{
@@ -279,7 +307,7 @@ func lookupProviderLayers(name string, cityProviders map[string]ProviderSpec, lo
 	builtins := BuiltinProviders()
 	if spec, ok := builtins[name]; ok {
 		if _, err := lookPath(spec.pathCheckBinary()); err != nil {
-			return nil, providerLayers{}, fmt.Errorf("%w: provider %q command %q", ErrProviderNotInPATH, name, spec.pathCheckBinary())
+			return nil, providerLayers{}, &ProviderNotInPATHError{Provider: name, Command: spec.pathCheckBinary()}
 		}
 		return &spec, providerLayers{}, nil
 	}
