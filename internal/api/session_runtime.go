@@ -612,7 +612,8 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 			ResumeCommand: resumeCommand,
 			SessionIDFlag: resolved.SessionIDFlag,
 		},
-		StartRefusal: startRefusal,
+		TranscriptProbeCommand: resolved.TranscriptProbeCommand,
+		StartRefusal:           startRefusal,
 	})
 	if err != nil {
 		return nil, err

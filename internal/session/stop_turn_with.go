@@ -87,6 +87,10 @@ type StopTurnRestart struct {
 	By            Actor
 	ResumeCommand string
 	Hints         runtime.Config
+	// KeyAnswer is the caller's answer about the stored key ResumeCommand
+	// was composed from (WithKeyAnswer), nil for a provider that is not
+	// asked.
+	KeyAnswer *KeyAnswer
 }
 
 // StopTurnReport says what one stop did beyond its error.
@@ -397,6 +401,9 @@ func (m *Manager) restartAfterFailedInterruptLocked(ctx context.Context, by Acto
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTurnRestartBound)
 	defer cancel()
+	if r.KeyAnswer != nil {
+		rctx = WithKeyAnswer(rctx, *r.KeyAnswer)
+	}
 	if err := runtime.StopForCleanup(m.sp, sessName); err != nil {
 		return TurnNotEndedError(what+": stopping it", err)
 	}

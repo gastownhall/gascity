@@ -289,6 +289,13 @@ func (m *Manager) interruptAndSubmitLocked(ctx context.Context, by Actor, id str
 		// hide this reason behind ErrSessionStarting.
 		return false, fmt.Errorf("%w: %s", ErrTurnInterruptUnsupported, sessName)
 	}
+	if mode != runtime.TurnInterruptProtocol {
+		// The restart must not find its stored key unanswered once the
+		// runtime is stopped.
+		if err := keyAnswered(ctx, b); err != nil {
+			return false, err
+		}
+	}
 	// Every interrupt may end in a stop and a restart: take the runtime lease
 	// before sending anything, and carry it to the restart (D8D-5).
 	by, release, err := m.leaseForRestartLocked(ctx, by, id, sessName)

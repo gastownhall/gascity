@@ -503,6 +503,7 @@ func TestProviderFieldSync(t *testing.T) {
 		"ResumeFlag":             "internal resume config, not patched directly (use ResumeCommand)",
 		"ResumeStyle":            "internal resume config, not patched directly (use ResumeCommand)",
 		"ResumeCommand":          "already patchable at agent level via AgentPatch.ResumeCommand",
+		"TranscriptProbeCommand": "set on the provider beside the wrapper command it answers for, not patched",
 		"SessionIDFlag":          "internal session-id config, not patched",
 		"ForkFlag":               "internal fork-launch config (claude-only), not patched",
 		"PrintArgs":              "internal print-mode args, not patched",

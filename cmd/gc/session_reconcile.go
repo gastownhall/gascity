@@ -617,7 +617,9 @@ func healExpiredTimersInfo(info sessionpkg.Info, sessFront *sessionpkg.Store, cl
 // transcriptRoots is the wake failure's conversation probe roots:
 // launchTranscriptRoots of the row's template.
 // rec records a committed manual conversation's resume-failed reset.
-func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, cityPath string, clk clock.Clock, peek func(lines int) (string, error), transcriptRoots []string, rec events.Recorder) (sessionpkg.Info, bool) {
+// asks reports a template whose provider names each start's transcript root
+// (asksTranscriptRoot).
+func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, cityPath string, clk clock.Clock, peek func(lines int) (string, error), transcriptRoots []string, rec events.Recorder, asks bool) (sessionpkg.Info, bool) {
 	if next, handled, err := checkRateLimitStability(info, cfg, alive, dt, sessFront, clk, peek); handled || err != nil {
 		return next, true
 	}
@@ -630,7 +632,7 @@ func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drai
 	}
 	defer release()
 	// A rapid crash of a resume launch is resume-shaped.
-	info = recordWakeFailure(info, transcriptRoots, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), resumeFailure{counted: info.ResumeLaunch == "true"}, rec)
+	info = recordWakeFailure(info, transcriptRoots, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), resumeFailure{counted: info.ResumeLaunch == "true", asks: asks}, rec)
 	info = clearLastWokeAt(info, sessFront)
 	return info, true
 }
@@ -832,6 +834,11 @@ type resumeFailure struct {
 	// maxResumeFailuresBeforeReset. A capacity refusal, a deadline, a name
 	// collision and a spawn error are not.
 	counted bool
+	// asks: the provider names each start's transcript root itself
+	// (asksTranscriptRoot). The roots gc knows cannot say its transcript is
+	// gone, so the key is kept, short of the backstop, and the next start
+	// asks again.
+	asks bool
 }
 
 // startResumeFailure classifies a start that did not commit: resumed, its
@@ -918,7 +925,7 @@ func recordWakeFailure(info sessionpkg.Info, transcriptRoots []string, sessFront
 	if info.SessionKey != "" || info.StartedConfigHash != "" {
 		failures, _ := strconv.Atoi(info.ResumeFailures)
 		manual := sessionpkg.HasStartedManualConversation(info)
-		kept := manual || wakeFailureKeepsConversation(info, transcriptRoots)
+		kept := manual || rf.asks || wakeFailureKeepsConversation(info, transcriptRoots)
 		backstop, count := resumeBackstop(failures, kept, rf)
 		patch := resumeFailuresPatch(info, count)
 		if !kept || backstop {

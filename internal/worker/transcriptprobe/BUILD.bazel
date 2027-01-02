@@ -1,0 +1,55 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "transcriptprobe",
+    srcs = ["probe.go"],
+    importpath = "github.com/gastownhall/gascity/internal/worker/transcriptprobe",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/pathutil",
+        "//internal/processenv",
+        "//internal/runtime/setupcmd",
+        "//internal/worker/transcript",
+    ],
+)
+
+go_test(
+    name = "transcriptprobe_test",
+    srcs = [
+        "probe_test.go",
+        "testenv_import_test.go",
+    ],
+    embed = [":transcriptprobe"],
+    deps = ["//internal/testenv"],
+)
+
+# --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
+
+filegroup(
+    name = "bazel_repo_srcs",
+    srcs = glob(
+        ["**"],
+        allow_empty = True,
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "bazel_go_srcs",
+    srcs = glob(
+        ["**/*.go"],
+        allow_empty = True,
+        exclude = ["**/*_test.go"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "bazel_go_test_srcs",
+    srcs = glob(
+        ["**/*_test.go"],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

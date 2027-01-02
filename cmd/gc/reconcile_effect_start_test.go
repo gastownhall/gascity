@@ -334,7 +334,7 @@ func TestPrepareNilTranscriptOptionIsLegacy(t *testing.T) {
 		if legacy {
 			_, _, err = buildPreparedStartWithWorkDirResolver(candidate, "", &config.City{}, store, nil, dispatchOptionSources{})
 		} else {
-			_, _, err = buildPreparedStartWithTranscript(candidate, "", &config.City{}, store, nil, dispatchOptionSources{}, new(sessTranscriptState))
+			_, _, err = buildPreparedStartWithTranscript(candidate, "", &config.City{}, store, nil, dispatchOptionSources{}, launchTranscript{known: true})
 		}
 		if err != nil {
 			t.Fatal(err)

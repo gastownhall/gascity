@@ -76,6 +76,40 @@ prepare required startup state in that directory too. Verify a fresh interactive
 launch as well as resume: a non-interactive prompt can skip first-run screens
 that would block an interactive agent.
 
+A wrapper that picks that directory at launch must also say which one it
+picked. Otherwise a session can resume a conversation the new directory does not
+hold. Set `transcript_probe_command` to a command that makes the same choice:
+
+```toml
+# city.toml
+[providers.wrapped]
+base                     = "builtin:claude"
+command                  = "launch-agent"
+resume_command           = "launch-agent --resume {{.SessionKey}}"
+transcript_probe_command = "launch-agent --print-transcript-root"
+```
+
+Before each start that could resume, Gas City runs the command with the launch's
+environment and working directory, plus the stored key in
+`GC_PROBE_SESSION_KEY`. It has 5 seconds to exit 0 and print:
+
+```json
+{
+  "transcript_root": "/home/me/.agent-b/projects",
+  "transcript_path": "/home/me/.agent-a/projects/app/3f2c.jsonl",
+  "env": {"AGENT_HOME": "/home/me/.agent-b"}
+}
+```
+
+| Field | Effect |
+|---|---|
+| `transcript_root` | Absolute path, and the only place searched. The session resumes if its transcript is there and starts fresh if not. |
+| `transcript_path` | Optional. A fresh start tells the agent this path, as read only. |
+| `env` | Optional. Added to the launch, so the wrapper keeps its choice. `GC_` names are ignored, and a change here never restarts a session as config drift. |
+
+If the command fails, times out or prints anything else, Gas City logs the cause
+and starts the session fresh.
+
 Keep wrapper diagnostics out of the interactive terminal so they cannot overwrite
 startup menu options. Match `process_names` to the executable actually running
 inside the wrapper, and verify that Gas City still reports the agent alive after

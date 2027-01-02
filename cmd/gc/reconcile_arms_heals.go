@@ -341,7 +341,8 @@ func deadRuntimePatch(r *rowFacts, heal bool) (patch session.MetadataPatch, clas
 		attempts, _ := strconv.Atoi(info.WakeAttemptsMetadata)
 		if folded := foldInfo(info, patch); strings.TrimSpace(folded.SessionKey) != "" || strings.TrimSpace(folded.StartedConfigHash) != "" {
 			manual := session.HasStartedManualConversation(folded)
-			kept := manual || transcript.ProviderHasKeyedTranscript(sessionTranscriptProvider(nil, info))
+			resolved, _ := r.w.Templates.lookup(info)
+			kept := manual || asksTranscriptRoot(resolved.TP.ResolvedProvider) || transcript.ProviderHasKeyedTranscript(sessionTranscriptProvider(nil, info))
 			failures, _ := strconv.Atoi(folded.ResumeFailures)
 			backstop, count := resumeBackstop(failures, kept, resumeFailure{counted: folded.ResumeLaunch == "true"})
 			if !kept || backstop {

@@ -525,12 +525,13 @@ func (s *Server) materializeNamedSessionWithContext(ctx context.Context, store b
 			// hard-fails NormalizeResolvedRuntime ("command is required") where
 			// the old direct path minted a (doomed) session — the backfill keeps
 			// the create succeeding and converges this path with the adhoc one.
-			Command:    firstNonEmptyString(launchCommand.Command, resolved.Name),
-			WorkDir:    workDir,
-			Provider:   resolved.Name,
-			SessionEnv: sessionEnv,
-			Resume:     resume,
-			Hints:      hints,
+			Command:                firstNonEmptyString(launchCommand.Command, resolved.Name),
+			WorkDir:                workDir,
+			TranscriptProbeCommand: resolved.TranscriptProbeCommand,
+			Provider:               resolved.Name,
+			SessionEnv:             sessionEnv,
+			Resume:                 resume,
+			Hints:                  hints,
 		},
 	}
 	var info session.Info

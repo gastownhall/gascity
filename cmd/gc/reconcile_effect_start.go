@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker/transcriptprobe"
 )
 
 // The start effect (CONTRACT v5 S1, S2): bringUp, which may launch and costs
@@ -41,13 +42,16 @@ const (
 var adoptSections = []section{called(0, probed(prepareAdoption, verbStep(true)), verbCall)}
 
 // verbPass is what the verb section hands its Call: the row a Launch acts
-// on, or the row an adoption committed.
+// on, or the row an adoption committed. view is the Launch's section, from
+// which its Call derives the row the PreWake will write (askStart).
 type verbPass struct {
 	launch, adopted *launchRow
+	view            txView
 }
 
-// verbCall is the verb section's Call: a Launch's endpoint ticket and the options
-// of its work (admitTicket), or, once an adoption's commit landed, the side effects a
+// verbCall is the verb section's Call: a Launch's endpoint ticket and work
+// options (admitTicket), and its provider's answer about the row's session
+// key (askStart), or, once an adoption's commit landed, the side effects a
 // launch installs (plan C5a3): the agent's hooks and its ACP route
 // (installAgentSideEffects), as legacy's tick installs them for every
 // desired agent. Legacy's adoption (recoverRunningPendingCreate) runs no
@@ -56,7 +60,14 @@ type verbPass struct {
 func verbCall(ctx context.Context, c txCaps, in verbPass) (*startTicket, error) {
 	switch {
 	case in.launch != nil:
-		return admitTicket(ctx, c, *in.launch)
+		ticket, err := admitTicket(ctx, c, *in.launch)
+		if err != nil {
+			return nil, err
+		}
+		if ticket.asked, err = askStart(ctx, c.reads, in.view, ticket); err != nil {
+			return nil, err
+		}
+		return ticket, nil
 	case in.adopted != nil:
 		in.adopted.w.Templates.installSideEffects(in.adopted.agent, in.adopted.tp)
 	}
@@ -80,15 +91,16 @@ func prepareAdoption(_ context.Context, r effectReads, v txView) (*preparedStart
 	repaired := foldInfo(v.Row, concretePoolWorkDirRepairPatch(startCandidate{info: v.Row, tp: res.TP}, v.World.CityPath, v.World.Env.Cfg)) // the dir prepare launches in
 	sources := rowOptionSources(r, v.World, v.Row)
 	sources.adopts = true
-	return prepareRowWith(r, v.World, v.Row, res.TP, transcriptOf(r, v.World, repaired, res.TP), sources)
+	return prepareRowWith(r, v.World, v.Row, res.TP, transcriptOf(r, v.World, repaired, res.TP), sources, nil)
 }
 
 // transcriptOf is the state of row's session key's transcript in the work
 // dir its launch runs in (S-1), read-only: unknown with no key, no work dir
-// or no probe.
+// or no probe, and for a provider that names each launch's root itself, which
+// a launch asks (askRow).
 func transcriptOf(r effectReads, w *World, row session.Info, tp TemplateParams) sessTranscriptState {
 	sk := strings.TrimSpace(row.SessionKey)
-	if sk == "" {
+	if sk == "" || asksTranscriptRoot(tp.ResolvedProvider) {
 		return sessTranscriptUnknown
 	}
 	dir := launchWorkDir(r, w, row, tp)
@@ -123,7 +135,16 @@ var errTemplateUnresolved = errors.New("v2 start: the row's template is unresolv
 // transcript state (S-1) through the read-only stores, with legacy's task
 // work dir resolver over the pass's assigned work: it writes nothing.
 func prepareRow(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState) (*preparedStart, error) {
-	return prepareRowWith(r, w, row, tp, transcript, rowOptionSources(r, w, row))
+	return prepareRowWith(r, w, row, tp, transcript, rowOptionSources(r, w, row), nil)
+}
+
+// prepareAnsweredRow is prepareRow for a launch whose provider answered with
+// answer, nil when it was not asked.
+func prepareAnsweredRow(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState, answer *transcriptprobe.Answer) (*preparedStart, error) {
+	if answer == nil {
+		return prepareRow(r, w, row, tp, transcript)
+	}
+	return prepareRowWith(r, w, row, tp, transcript, rowOptionSources(r, w, row), answer)
 }
 
 // rowOptionSources is what a launch of row reads a work bead's options from.
@@ -139,8 +160,8 @@ func rowOptionSources(r effectReads, w *World, row session.Info) dispatchOptionS
 	}
 }
 
-func prepareRowWith(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState, sources dispatchOptionSources) (*preparedStart, error) {
-	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp}, w.CityPath, w.Env.Cfg, r.city, taskWorkDirs(w), sources, &transcript)
+func prepareRowWith(r effectReads, w *World, row session.Info, tp TemplateParams, transcript sessTranscriptState, sources dispatchOptionSources, answer *transcriptprobe.Answer) (*preparedStart, error) {
+	prepared, _, err := buildPreparedStartWithTranscript(startCandidate{info: row, tp: tp}, w.CityPath, w.Env.Cfg, r.city, taskWorkDirs(w), sources, launchTranscript{known: true, state: transcript, answer: answer})
 	return prepared, err
 }
 
@@ -165,7 +186,7 @@ func verbStep(adopt bool) func(txView, *preparedStart, error) txStep {
 		case !ok || res.Err != nil:
 			return healInstead(v, txStep{Refuse: causeTemplate, Err: res.Err})
 		case cause == causeNotPresent && !adopt:
-			return txStep{Pass: verbPass{launch: &launchRow{w: v.World, row: v.Row, bound: boundRow(v), tp: res.TP, agent: res.Agent}}}
+			return txStep{Pass: verbPass{launch: &launchRow{w: v.World, row: v.Row, bound: boundRow(v), tp: res.TP, agent: res.Agent}, view: v}}
 		case cause != "":
 			return txStep{Refuse: cause}
 		}
