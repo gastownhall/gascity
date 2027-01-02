@@ -318,7 +318,7 @@ func closeClaudeBackgroundShells(ops claudeBackgroundStopOps) (claudeBackgroundS
 // logged. Only the caller's context ending is returned. It holds the session's
 // nudge lock so a nudge cannot type into the pane between the view's keys.
 func (t *Tmux) stopClaudeBackgroundShells(ctx context.Context, session string) error {
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	if !acquireNudgeLock(session, t.limits().NudgeLockTimeout) {
 		log.Printf("tmux: left any Claude background shells of %q running after its interrupt: nudge lock timeout", session)
 		return nil
 	}

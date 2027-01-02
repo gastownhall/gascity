@@ -233,6 +233,35 @@ type Config struct {
 	ComparisonWork func() (done func())
 }
 
+// SessionLimits is the reloadable subset of Config. Socket identity and the
+// runtime directory remain bound to the original server.
+type SessionLimits struct {
+	SetupTimeout, SetupMaxTimeout                           time.Duration
+	NudgeReadyTimeout, NudgeRetryInterval, NudgeLockTimeout time.Duration
+	DebounceMs, DisplayMs                                   int
+}
+
+// Limits extracts the initial limits and the values to publish on reload.
+func (c Config) Limits() SessionLimits {
+	return SessionLimits{
+		SetupTimeout: c.SetupTimeout, SetupMaxTimeout: c.SetupMaxTimeout,
+		NudgeReadyTimeout: c.NudgeReadyTimeout, NudgeRetryInterval: c.NudgeRetryInterval,
+		NudgeLockTimeout: c.NudgeLockTimeout, DebounceMs: c.DebounceMs, DisplayMs: c.DisplayMs,
+	}
+}
+
+func (t *Tmux) limits() SessionLimits {
+	if l := t.liveLimits.Load(); l != nil {
+		return *l
+	}
+	return t.cfg.Limits()
+}
+
+// SetSessionLimits atomically replaces the deadlines used by future operations.
+func (p *Provider) SetSessionLimits(l SessionLimits) {
+	p.tm.liveLimits.Store(&l)
+}
+
 // DefaultConfig returns a Config with the original hardcoded values.
 func DefaultConfig() Config {
 	return Config{
@@ -505,6 +534,7 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 
 // Tmux wraps tmux operations.
 type Tmux struct {
+	liveLimits           atomic.Pointer[SessionLimits]
 	cfg                  Config
 	exec                 executor
 	interactionDedup     *approvalDedup
@@ -2178,7 +2208,7 @@ func (t *Tmux) cancelCopyModeIfParked(ctx context.Context, target string) {
 // Always sends Enter as a separate command for reliability.
 // Uses a debounce delay between paste and Enter to ensure paste completes.
 func (t *Tmux) SendKeys(session, keys string) error {
-	return t.SendKeysDebounced(session, keys, t.cfg.DebounceMs)
+	return t.SendKeysDebounced(session, keys, t.limits().DebounceMs)
 }
 
 // SendKeysDebounced sends keystrokes with a configurable delay before Enter.
@@ -2258,7 +2288,7 @@ func (t *Tmux) SendKeysReplace(session, keys string, clearDelayMs int) error {
 
 	// Now send the actual message. The poke is keyed by session; the keys
 	// go to the resolved pane.
-	return t.sendKeysDebouncedTo(session, target, keys, t.cfg.DebounceMs)
+	return t.sendKeysDebouncedTo(session, target, keys, t.limits().DebounceMs)
 }
 
 // SendKeysDelayed sends keystrokes after a delay (in milliseconds).
@@ -2805,8 +2835,8 @@ func (t *Tmux) sendHiddenAttachedText(ctx context.Context, target, text string) 
 	if err := t.writeHiddenAttached(ctx, client, []byte(text), true); err != nil {
 		return true, err
 	}
-	if t.cfg.DebounceMs > 0 {
-		time.Sleep(time.Duration(t.cfg.DebounceMs) * time.Millisecond)
+	if ms := t.limits().DebounceMs; ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 	if err := look(target); err != nil {
 		return true, err
@@ -2992,7 +3022,7 @@ func (t *Tmux) sendStartupKeysLiteralWithRetry(ctx context.Context, target, text
 
 func (t *Tmux) sendTextWithRetry(ctx context.Context, target, text string, timeout time.Duration, send func(context.Context, string, string) error) error {
 	deadline := time.Now().Add(timeout)
-	interval := t.cfg.NudgeRetryInterval
+	interval := t.nudgeLimits(ctx).NudgeRetryInterval
 	var lastErr error
 
 	for time.Now().Before(deadline) {
@@ -3540,8 +3570,23 @@ func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
 // nudgeStartupSession sends the initial startup prompt. Copilot startup
 // prompts use provider-safe paste chunks so its TUI keeps the text inline.
 func (t *Tmux) nudgeStartupSession(session, message string) error {
+	return t.nudgeStartupSessionWithLimits(session, message, t.limits())
+}
+
+type startupLimitsKey struct{}
+
+// The initial prompt shares the launch budget, including retries of each
+// paste chunk. Independent nudges read the latest published limits.
+func (t *Tmux) nudgeLimits(ctx context.Context) SessionLimits {
+	if limits, ok := ctx.Value(startupLimitsKey{}).(SessionLimits); ok {
+		return limits
+	}
+	return t.limits()
+}
+
+func (t *Tmux) nudgeStartupSessionWithLimits(session, message string, limits SessionLimits) error {
 	return t.nudgeSession(
-		context.Background(),
+		context.WithValue(context.Background(), startupLimitsKey{}, limits),
 		session,
 		message,
 		func(ctx context.Context, target, text string, timeout time.Duration) error {
@@ -3635,7 +3680,8 @@ func (t *Tmux) nudgeSession(
 ) error {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	limits := t.nudgeLimits(ctx)
+	if !acquireNudgeLock(session, limits.NudgeLockTimeout) {
 		return fmt.Errorf("%w: nudge lock timeout for session %q: previous nudge may be hung", runtime.ErrNudgeNotSent, session)
 	}
 	defer releaseNudgeLock(session)
@@ -3775,7 +3821,7 @@ func (t *Tmux) nudgeSession(
 	// The provider's own record of this delivery is read from here on (see
 	// unobservedSubmitVerdict).
 	typedAt := time.Now()
-	if err := sendText(ctx, target, message, t.cfg.NudgeReadyTimeout); err != nil {
+	if err := sendText(ctx, target, message, limits.NudgeReadyTimeout); err != nil {
 		return err
 	}
 
@@ -4008,7 +4054,7 @@ func (t *Tmux) recordUnconfirmedSubmit(session, message string) {
 func (t *Tmux) NudgePane(pane, message string) error {
 	// Serialize nudges to this pane to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
-	if !acquireNudgeLock(pane, t.cfg.NudgeLockTimeout) {
+	if !acquireNudgeLock(pane, t.limits().NudgeLockTimeout) {
 		return fmt.Errorf("nudge lock timeout for pane %q: previous nudge may be hung", pane)
 	}
 	defer releaseNudgeLock(pane)
@@ -4025,7 +4071,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 	}()
 
 	// 1. Send text in literal mode with retry on transient errors
-	if err := t.sendKeysLiteralWithRetry(context.Background(), pane, message, t.cfg.NudgeReadyTimeout); err != nil {
+	if err := t.sendKeysLiteralWithRetry(context.Background(), pane, message, t.limits().NudgeReadyTimeout); err != nil {
 		return err
 	}
 
@@ -4281,7 +4327,7 @@ func (t *Tmux) dismissMidSessionDialogLocked(ctx context.Context, session string
 	if err != nil {
 		return false, err
 	}
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	if !acquireNudgeLock(session, t.limits().NudgeLockTimeout) {
 		return false, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
 	defer releaseNudgeLock(session)
@@ -5347,7 +5393,7 @@ func (t *Tmux) DisplayMessage(session, message string, durationMs int) error {
 
 // DisplayMessageDefault shows a message with default duration (5 seconds).
 func (t *Tmux) DisplayMessageDefault(session, message string) error {
-	return t.DisplayMessage(session, message, t.cfg.DisplayMs)
+	return t.DisplayMessage(session, message, t.limits().DisplayMs)
 }
 
 // SendNotificationBanner sends a visible notification banner to a tmux session.

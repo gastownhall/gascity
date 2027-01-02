@@ -484,7 +484,7 @@ func (t *Tmux) noClientAttached(session string) error {
 // runtime.ErrInputClearSkipped; it checks before every key it sends. Other
 // providers return runtime.ErrInteractionUnsupported.
 func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow time.Duration) error {
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	if !acquireNudgeLock(session, t.limits().NudgeLockTimeout) {
 		return fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
 	defer releaseNudgeLock(session)

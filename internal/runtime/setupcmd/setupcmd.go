@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/execenv"
@@ -34,6 +35,40 @@ const (
 	// activity-aware budget.
 	cancelGrace = 10 * time.Second
 )
+
+// Timeouts holds a provider's latest accepted setup budget. The zero value
+// leaves the provider's construction defaults in effect.
+type Timeouts struct {
+	current atomic.Pointer[budget]
+}
+
+type budget struct{ timeout, maximum time.Duration }
+
+// Store publishes both deadlines as one immutable snapshot.
+func (t *Timeouts) Store(timeout, maximum time.Duration) {
+	t.current.Store(&budget{timeout, maximum})
+}
+
+// Pin carries the same budget through provisioning, launch and setup, even
+// when a relaunch falls back to Start. Key by provider to isolate nested calls.
+func (t *Timeouts) Pin(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(t).(*budget); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, t, t.current.Load())
+}
+
+// Options applies the start's pinned budget, or the latest for a standalone command.
+func (t *Timeouts) Options(ctx context.Context, defaults Options) Options {
+	b, ok := ctx.Value(t).(*budget)
+	if !ok {
+		b = t.current.Load()
+	}
+	if b != nil {
+		defaults.Timeout, defaults.MaxTimeout = b.timeout, b.maximum
+	}
+	return defaults
+}
 
 // Options is the budget and working-directory policy for one [Run].
 type Options struct {
