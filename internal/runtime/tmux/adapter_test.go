@@ -1106,12 +1106,29 @@ func TestProvider_NudgeResolvesDeadPane(t *testing.T) {
 	name := "gc-test-dead-pane-nudge"
 	_ = p.Stop(name)
 	defer func() { _ = p.Stop(name) }()
+	releaseFile := filepath.Join(t.TempDir(), "release-agent")
+	command := fmt.Sprintf(
+		"i=0; while [ ! -f %s ] && [ \"$i\" -lt 3000 ]; do "+
+			"i=$((i + 1)); sleep 0.01; done; [ -f %s ]",
+		shellquote.Quote(releaseFile),
+		shellquote.Quote(releaseFile),
+	)
 
 	if err := p.Start(context.Background(), name, runtime.Config{
-		Command: "sleep 0.1",
+		Command: command,
 		WorkDir: t.TempDir(),
 	}); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	remainOnExit, err := p.tm.run("show-options", "-w", "-v", "-t", name, "remain-on-exit")
+	if err != nil {
+		t.Fatalf("read remain-on-exit after Start: %v", err)
+	}
+	if strings.TrimSpace(remainOnExit) != "on" {
+		t.Fatalf("remain-on-exit after Start = %q, want on", strings.TrimSpace(remainOnExit))
+	}
+	if err := os.WriteFile(releaseFile, []byte("release"), 0o600); err != nil {
+		t.Fatalf("release agent command: %v", err)
 	}
 
 	waitForValue(t, "session state", "dead", func() string {
