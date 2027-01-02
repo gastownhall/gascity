@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,5 +201,209 @@ func TestMarkCityStopSessionSleepReasonLeavesTheBookkeepingNoticeToItsCaller(t *
 	}
 	if !markCityStopSessionSleepReason(sessionFrontDoor(nil), &stderr) {
 		t.Fatal("markCityStopSessionSleepReason() = false with no store, want true")
+	}
+}
+
+type countingStopStore struct {
+	beads.Store
+	reads atomic.Int32
+}
+
+func (s *countingStopStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.reads.Add(1)
+	return s.Store.List(q)
+}
+
+func (s *countingStopStore) ListByMetadata(m map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	s.reads.Add(1)
+	return s.Store.ListByMetadata(m, limit, opts...)
+}
+
+func (s *countingStopStore) ListByLabel(label string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	s.reads.Add(1)
+	return s.Store.ListByLabel(label, limit, opts...)
+}
+
+func (s *countingStopStore) Get(id string) (beads.Bead, error) {
+	s.reads.Add(1)
+	return s.Store.Get(id)
+}
+
+func TestStopConfiguredSessionReadsDoNotGrowWithAgents(t *testing.T) {
+	var baseline int32
+	for _, count := range []int{1, 100} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			cityDir, cfg := alreadyStoppedTestCity(t)
+			cfg.Agents = nil
+			for i := 0; i < count; i++ {
+				cfg.Agents = append(cfg.Agents, config.Agent{Name: fmt.Sprintf("worker-%d", i), StartCommand: "sleep 1"})
+			}
+			store := &countingStopStore{Store: beads.NewMemStore()}
+			oldOpen, oldProvider := openCityStoreForStop, sessionProviderForStopCity
+			t.Cleanup(func() { openCityStoreForStop, sessionProviderForStopCity = oldOpen, oldProvider })
+			openCityStoreForStop = func(string) (beads.Store, error) { return store, nil }
+			sp := runtime.NewFake()
+			startStopTestSessions(t, sp, "unconfigured-live-session")
+			sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
+			stubAlreadyStoppedSeams(t, false)
+			var stdout, stderr lockedBuffer
+			if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code != 0 {
+				t.Fatalf("stop = %d: %s", code, stderr.String())
+			}
+			got := store.reads.Load()
+			if count == 1 {
+				baseline = got
+			} else if got != baseline {
+				t.Fatalf("%d configured agents caused %d store reads, want %d (the one-agent count)", count, got, baseline)
+			}
+			if sp.IsRunning("unconfigured-live-session") {
+				t.Fatal("live orphan survived")
+			}
+		})
+	}
+}
+
+func TestStopEmptyAttestedRuntimeSkipsConfiguredProbes(t *testing.T) {
+	cityDir, cfg := alreadyStoppedTestCity(t)
+	cfg.Agents = nil
+	one := 1
+	for i := 0; i < 100; i++ {
+		a := config.Agent{Name: fmt.Sprintf("worker-%d", i), StartCommand: "sleep 1"}
+		if i%2 == 0 {
+			a.MaxActiveSessions = &one
+		}
+		cfg.Agents = append(cfg.Agents, a)
+	}
+	_, providerStops := stubAlreadyStoppedSeams(t, false)
+	sp := runtime.NewFake()
+	oldProvider := sessionProviderForStopCity
+	t.Cleanup(func() { sessionProviderForStopCity = oldProvider })
+	sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("stop = %d: %s", code, stderr.String())
+	}
+	if *providerStops != 1 {
+		t.Fatalf("provider stops = %d, want 1", *providerStops)
+	}
+	if got := sp.CountCalls("ListRunning", ""); got > 4 {
+		t.Fatalf("empty runtime was listed %d times, want at most 4", got)
+	}
+	for _, call := range sp.SnapshotCalls() {
+		if strings.Contains(call.Name, "worker-") {
+			t.Fatalf("empty runtime triggered a per-agent probe: %+v", call)
+		}
+	}
+}
+
+// appearingStopRuntime starts a session after the initial empty inventory.
+type appearingStopRuntime struct {
+	*runtime.Fake
+	listings int
+}
+
+func (p *appearingStopRuntime) ListRunning(prefix string) ([]string, error) {
+	p.listings++
+	if p.listings == 2 {
+		if err := p.Start(context.Background(), "worker-new", runtime.Config{}); err != nil {
+			return nil, err
+		}
+	}
+	return p.Fake.ListRunning(prefix)
+}
+
+func TestStopEmptyRuntimeDoesNotConfirmNewSession(t *testing.T) {
+	cityDir, cfg := alreadyStoppedTestCity(t)
+	stubAlreadyStoppedSeams(t, false)
+	sp := &appearingStopRuntime{Fake: runtime.NewFake()}
+	oldProvider := sessionProviderForStopCity
+	t.Cleanup(func() { sessionProviderForStopCity = oldProvider })
+	sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code == 0 {
+		t.Fatalf("stop confirmed a session that appeared during shutdown; stderr=%s", stderr.String())
+	}
+	if !sp.IsRunning("worker-new") {
+		t.Fatal("stop killed a session that appeared after the initial inventory")
+	}
+}
+
+type snapshotRefusingStopStore struct{ beads.Store }
+
+func (s snapshotRefusingStopStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Type != "" {
+		return nil, errors.New("snapshot unavailable")
+	}
+	return s.Store.List(q)
+}
+
+func TestStopSnapshotFailureIsNotConfirmed(t *testing.T) {
+	cityDir, cfg := alreadyStoppedTestCity(t)
+	stubAlreadyStoppedSeams(t, false)
+	oldOpen, oldProvider := openCityStoreForStop, sessionProviderForStopCity
+	t.Cleanup(func() { openCityStoreForStop, sessionProviderForStopCity = oldOpen, oldProvider })
+	openCityStoreForStop = func(string) (beads.Store, error) {
+		return snapshotRefusingStopStore{Store: beads.NewMemStore()}, nil
+	}
+	sp := runtime.NewFake()
+	startStopTestSessions(t, sp, "orphan-live")
+	sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return sp, nil }
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code == 0 {
+		t.Fatal("stop confirmed a failed session snapshot")
+	}
+	if !strings.Contains(stderr.String(), "snapshot unavailable") {
+		t.Fatalf("snapshot failure missing from stderr: %s", stderr.String())
+	}
+	if sp.IsRunning("orphan-live") {
+		t.Fatal("live orphan survived the failed snapshot")
+	}
+}
+
+func TestStopEmptyRuntimeRetiresEveryOwnedScope(t *testing.T) {
+	cityDir, cfg := alreadyStoppedTestCity(t)
+	rigDir := filepath.Join(cityDir, "rigs", "one")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(cityDir, "provider.log")
+	script := filepath.Join(cityDir, "provider.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$BEADS_DIR\" >> \"$GC_STOP_SCOPE_LOG\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_STOP_SCOPE_LOG", logPath)
+	cfg.Beads.Provider = "exec:" + script
+	cfg.Rigs = []config.Rig{{Name: "one", Path: rigDir}}
+	writeStopLifecycleCityConfig(t, cityDir, cfg)
+	for _, root := range []string{cityDir, rigDir} {
+		writeScopeBeadsMetadata(t, root, `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"scope"}`)
+		if err := persistProviderScopeOwnership(cityDir, root, providerScopeIntent{Transport: "proxied", Target: "local"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := markProviderScopeOwnershipReady(cityDir, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldRetired, oldOpen, oldProvider, oldShutdown := stopCityStoreRetired, openCityStoreForStop, sessionProviderForStopCity, shutdownBeadsProviderForStop
+	t.Cleanup(func() {
+		stopCityStoreRetired, openCityStoreForStop, sessionProviderForStopCity, shutdownBeadsProviderForStop = oldRetired, oldOpen, oldProvider, oldShutdown
+	})
+	stopCityStoreRetired = func(string) bool { return false }
+	openCityStoreForStop = func(string) (beads.Store, error) { return beads.NewMemStore(), nil }
+	sessionProviderForStopCity = func(*config.City, string) (runtime.Provider, error) { return runtime.NewFake(), nil }
+	shutdownBeadsProviderForStop = shutdownBeadsProvider
+	var stdout, stderr lockedBuffer
+	if code := cmdStopBodyWithoutSuccess(cityDir, cfg, false, &stdout, &stderr); code != 0 {
+		t.Fatalf("stop = %d: %s", code, stderr.String())
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{cityDir, rigDir} {
+		want := "stop " + filepath.Join(root, ".beads")
+		if !strings.Contains(string(data), want+"\n") {
+			t.Errorf("provider log %q does not contain %q", data, want)
+		}
 	}
 }
