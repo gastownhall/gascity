@@ -253,7 +253,7 @@ func ApplyGraphRouteBinding(step *formula.RecipeStep, binding GraphRouteBinding)
 		}
 		if group != "" {
 			step.Metadata[beadmeta.ContinuationGroupMetadataKey] = group
-			step.Metadata[beadmeta.SessionAffinityMetadataKey] = "require"
+			step.Metadata[beadmeta.SessionAffinityMetadataKey] = beadmeta.SessionAffinityRequire
 		} else {
 			for _, key := range beadmeta.SessionAffinityMetadataKeys {
 				delete(step.Metadata, key)

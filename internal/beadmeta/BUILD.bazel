@@ -4,6 +4,7 @@ go_library(
     name = "beadmeta",
     srcs = [
         "attempt.go",
+        "continuation_pin.go",
         "control_close.go",
         "exclude_claimants.go",
         "hold_labels.go",
@@ -24,6 +25,7 @@ go_test(
     name = "beadmeta_test",
     srcs = [
         "attempt_test.go",
+        "continuation_pin_test.go",
         "control_close_test.go",
         "exclude_claimants_test.go",
         "guard_test.go",

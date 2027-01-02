@@ -411,9 +411,10 @@ func ClearRelease(r Record, key ClaimKey, gen int64) (Record, bool) {
 }
 
 // ReleaseUnfinished is r after a release of key at gen ran to an outcome
-// that did not release the claim (kept: no lane serves its route, or no
-// single live hit; or failed): the release cleared, and the entry marked so
-// it is nudged at Cap, with one alert, and the release retried at Cap.
+// that did not release the claim (kept: no lane serves its route, its
+// formula pinned it to the seat, or no single live hit; or failed): the
+// release cleared, and the entry marked so it is nudged at Cap, with one
+// alert, and the release retried at Cap.
 func ReleaseUnfinished(r Record, key ClaimKey, gen int64, now time.Time) (Record, bool) {
 	r, ok := ClearRelease(r, key, gen)
 	if !ok {

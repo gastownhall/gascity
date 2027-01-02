@@ -272,11 +272,12 @@ func TestReconcileSessionBeads_KilledIdleOneShotSeatClosesInTheSameTick(t *testi
 // empty) resolves to a configured agent. The release reads the store live, so
 // it also gives back the workflow bead the tick snapshot does not carry (it
 // has no route of its own yet), and the released workflow bead is demanded.
-// Kept, each stranded by a release: a directly assigned plain task, a bead
-// routed to an unserved lane, and an expanded workflow root (whose run_target
-// is no demand or claim route). The close finds them and refuses; the seat
-// holds its slot with no stranded branch, and the assigned-work wake restarts
-// it when that work is ready.
+// A lane-visible claim its formula pinned to the seat goes back like any
+// other, its group and affinity cleared. Kept, each stranded by a release: a
+// directly assigned plain task, a bead routed to an unserved lane, and an
+// expanded workflow root (whose run_target is no demand or claim route). The
+// close finds them and refuses; the seat holds its slot with no stranded
+// branch, and the assigned-work wake restarts it when that work is ready.
 func TestReconcileSessionBeads_KilledPoolSeatReleasesOnlyLaneVisibleWork(t *testing.T) {
 	agent := persistentWorker()
 	agent.Dir = "" // a city-scoped pool, so the released bead's store is the probe's
@@ -289,8 +290,9 @@ func TestReconcileSessionBeads_KilledPoolSeatReleasesOnlyLaneVisibleWork(t *test
 	expanded := e.addWork(t, "open", e.seat.ID, map[string]string{
 		beadmeta.KindMetadataKey: beadmeta.KindWorkflow, beadmeta.WorkflowExpandedMetadataKey: "true",
 	})
+	pinned := e.addWork(t, "open", e.seat.ID, pinnedClaimMeta("repo/other"))
 
-	e.tick(t, claims(routed, unserved))
+	e.tick(t, claims(routed, unserved, pinned))
 
 	if got := e.reload(t, routed.ID); got.Assignee != "" || got.Metadata[beadmeta.RunTargetMetadataKey] != "" {
 		t.Fatalf("routed work: assignee=%q run_target=%q, want released and its own routing kept", got.Assignee, got.Metadata[beadmeta.RunTargetMetadataKey])
@@ -299,6 +301,11 @@ func TestReconcileSessionBeads_KilledPoolSeatReleasesOnlyLaneVisibleWork(t *test
 	if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.RunTargetMetadataKey] != "worker" {
 		t.Fatalf("workflow work: status=%q assignee=%q %s=%q, want open, unassigned, routed to the seat's template worker",
 			got.Status, got.Assignee, beadmeta.RunTargetMetadataKey, got.Metadata[beadmeta.RunTargetMetadataKey])
+	}
+	if got := e.reload(t, pinned.ID); got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.RunTargetMetadataKey] != "" ||
+		got.Metadata[beadmeta.ContinuationGroupMetadataKey] != "" || got.Metadata[beadmeta.SessionAffinityMetadataKey] != "" {
+		t.Fatalf("pinned work: status=%q assignee=%q run_target=%q group=%q affinity=%q, want released, its own routing kept and its group and affinity cleared",
+			got.Status, got.Assignee, got.Metadata[beadmeta.RunTargetMetadataKey], got.Metadata[beadmeta.ContinuationGroupMetadataKey], got.Metadata[beadmeta.SessionAffinityMetadataKey])
 	}
 	for _, kept := range []beads.Bead{plain, unserved, expanded} {
 		e.assertAssigned(t, kept, "open", e.seat.ID)
