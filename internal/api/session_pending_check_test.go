@@ -111,7 +111,9 @@ func TestSessionSubmitAndMessageRefuseALookThatCannotAnswer(t *testing.T) {
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, req)
 				wantPendingCheckRefusal(t, rec, row.detail)
-				for _, call := range fs.sp.Calls {
+				// SnapshotCalls: a look that does not answer is still
+				// running in checkPending's goroutine and calling the fake.
+				for _, call := range fs.sp.SnapshotCalls() {
 					if (call.Method == "Nudge" || call.Method == "NudgeNow" || call.Method == "SendKeys") && call.Name == info.SessionName {
 						t.Fatalf("session received %s though its look did not answer", call.Method)
 					}
