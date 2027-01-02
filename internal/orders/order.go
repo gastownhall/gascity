@@ -50,7 +50,9 @@ type Order struct {
 	TZ string `toml:"tz,omitempty"`
 	// Check is a shell command that returns exit 0 when the formula should run (for condition triggers).
 	Check string `toml:"check,omitempty"`
-	// On is the event type to match (for event triggers). E.g., "bead.closed".
+	// On is the event type an event trigger matches, e.g. "bead.closed", or
+	// a comma-separated list of event types any of which matches, e.g.
+	// "bead.created,bead.updated". EventTypes parses it.
 	On string `toml:"on,omitempty"`
 	// Pool is the target agent/pool for dispatching the wisp.
 	Pool string `toml:"pool,omitempty"`
@@ -221,6 +223,22 @@ func (a *Order) IsEnabled() bool {
 // rather than formula (wisp) dispatch.
 func (a *Order) IsExec() bool {
 	return a.Exec != ""
+}
+
+// EventTypes returns the event types an event trigger matches, parsed from
+// On: the comma-separated elements in declared order, each trimmed of
+// surrounding whitespace. It returns nil when On is empty. Validate rejects
+// an On with an empty or duplicate element.
+func (a *Order) EventTypes() []string {
+	if a.On == "" {
+		return nil
+	}
+	parts := strings.Split(a.On, ",")
+	types := make([]string, len(parts))
+	for i, p := range parts {
+		types[i] = strings.TrimSpace(p)
+	}
+	return types
 }
 
 // IsCityScoped reports whether the order is city-scoped, i.e. instantiated
@@ -398,6 +416,16 @@ func Validate(a Order) error {
 	case "event":
 		if a.On == "" {
 			return fmt.Errorf("order %q: event trigger requires on (event type)", a.Name)
+		}
+		seen := make(map[string]struct{})
+		for _, t := range a.EventTypes() {
+			if t == "" {
+				return fmt.Errorf("order %q: on %q lists an empty event type", a.Name, a.On)
+			}
+			if _, dup := seen[t]; dup {
+				return fmt.Errorf("order %q: on %q lists event type %q twice", a.Name, a.On, t)
+			}
+			seen[t] = struct{}{}
 		}
 	case "manual":
 		// No additional fields required.

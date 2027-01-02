@@ -279,7 +279,9 @@ Violations indicate bugs.
 - **Trigger type requires matching parameters**: A `cooldown` trigger requires
   `interval`, a `cron` trigger requires `schedule`, a `condition` trigger
   requires `check`, an `event` trigger requires `on`. `Validate()` enforces
-  these per-trigger-type constraints.
+  these per-trigger-type constraints. An `event` trigger's `on` may list
+  several comma-separated event types; `Validate()` rejects a list with an
+  empty element or a type listed twice.
 
 - **Tracking beads are created before dispatch goroutines**: The tracking
   bead (labeled `order-run:<scopedName>`) is created synchronously
@@ -389,7 +391,7 @@ trigger = "cooldown"                # cooldown | cron | condition | event | manu
 interval = "5m"                  # required for cooldown trigger
 # schedule = "0 3 * * *"         # required for cron trigger (5-field)
 # check = "test -f /tmp/flag"    # required for condition trigger
-# on = "bead.closed"             # required for event trigger
+# on = "bead.closed"             # required for event trigger; may list several comma-separated types
 pool = "worker"                  # target pool for formula dispatch (optional)
 timeout = "90s"                  # per-order timeout (optional)
 enabled = true                   # default: true
