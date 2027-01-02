@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
@@ -834,7 +836,8 @@ func canInferSlingDefaultTargetFromBead(cfg *config.City, beadOrFormula string) 
 // resolves the caller's identity and config template from the session
 // environment (empty when unset, which matches no gc.routed_to).
 // stderr receives the direct-session resolver's report of a named session it
-// materialized for the reconciler to start (cliDirectSessionResolver).
+// materialized for the reconciler to start (cliDirectSessionResolver), and the
+// work_query probe's template diagnostics (cliWorkQueryProbe).
 func populateSlingDepsCallbacks(deps *slingDeps, stderr io.Writer) {
 	deps.CallerIdentity = defaultSessionDisplayIdentity()
 	deps.CallerTemplate = strings.TrimSpace(os.Getenv("GC_TEMPLATE"))
@@ -843,6 +846,144 @@ func populateSlingDepsCallbacks(deps *slingDeps, stderr io.Writer) {
 	deps.Notify = &cliNotifier{}
 	deps.DirectSessionResolver = cliDirectSessionResolver(stderr)
 	deps.Router = cliBeadRouter{deps: deps}
+	deps.WorkQueryProbe = cliWorkQueryProbe(deps.CityPath, deps.CityName, deps.StoreRef, deps.Cfg, stderr)
+}
+
+// cliWorkQueryProbe implements sling.SlingDeps.WorkQueryProbe the way `gc hook`
+// polls an explicit target: the same query, env, dir and timeout resolution
+// (hookStoreQueryEnv + shellWorkQueryWithEnv), run across the store legs the
+// hook selects (workQueryProbeStores + bestStoreWithWork), so the probe answers
+// with the output a hook poll for that agent would act on. It departs from the
+// hook in two cases that leave a no-work answer unproven, and returns an error
+// for each: a leg that could not be built or read (missingHookStoreLeg,
+// probeWorkQueryStores), and a bead in storeRef, the routed bead's store, when
+// that is a suspended rig the target's fan-out skips (suspendedBeadRigError).
+func cliWorkQueryProbe(cityPath, cityName, storeRef string, cfg *config.City, stderr io.Writer) func(a config.Agent) (string, error) {
+	return func(a config.Agent) (string, error) {
+		if err := suspendedBeadRigError(cityPath, storeRef, cfg, &a); err != nil {
+			return "", err
+		}
+		topo := cityQueryTopology(cityPath, cfg)
+		workQuery := a.EffectiveWorkQueryFor(topo)
+		workQuery = expandAgentCommandTemplate(cityPath, cityName, &a, cfg.Rigs, "work_query", workQuery, stderr)
+		workDir := agentCommandDir(cityPath, &a, cfg.Rigs)
+		overrides, err := hookStoreQueryEnv(cityPath, cfg, &a)
+		if err != nil {
+			return "", err
+		}
+		resolvedAgentName := a.QualifiedName()
+		overrides["GC_AGENT"] = resolvedAgentName
+		overrides["GC_ALIAS"] = resolvedAgentName
+		overrides["GC_SESSION_NAME"] = cliSessionName(cityPath, cityName, resolvedAgentName, cfg.Workspace.SessionTemplate)
+		overrides["GC_SESSION_ID"] = ""
+		overrides["GC_SESSION_ORIGIN"] = ""
+		overrides["GC_TEMPLATE"] = ""
+		queryEnv := mergeRuntimeEnv(os.Environ(), overrides)
+		singleStore := singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr)
+		stores, err := workQueryProbeStores(cityPath, cfg, &a, workQuery, singleStore, workDir, queryEnv, overrides)
+		if err != nil {
+			return "", err
+		}
+		return probeWorkQueryStores(workQuery, stores, shellWorkQueryWithEnv)
+	}
+}
+
+// suspendedBeadRigError returns an error when storeRef names a suspended rig and
+// a is city-scoped: the hook fan-out skips that rig until it resumes, so no
+// query answer can say whether the bead is visible. A rig-scoped agent's fan-out
+// keeps its own rig, so it is never affected.
+func suspendedBeadRigError(cityPath, storeRef string, cfg *config.City, a *config.Agent) error {
+	rig, ok := strings.CutPrefix(storeRef, "rig:")
+	if !ok || rig == "" || !agentIsCrossStoreEligible(a) {
+		return nil
+	}
+	st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
+	if err != nil {
+		return fmt.Errorf("loading suspension state: %w", err)
+	}
+	if buildEffectiveSuspendedRigNames(cfg, st)[rig] {
+		return fmt.Errorf("rig %s is suspended; its work is served after gc rig resume %s", rig, rig)
+	}
+	return nil
+}
+
+// workQueryProbeStores selects the store legs `gc hook` would query for a: the
+// primary entry alone when the federated query already covers the city
+// (hookStoresScopeToPrimary), else the whole fan-out. The hook skips a leg it
+// cannot build and polls again; the probe answers once, so a fan-out missing a
+// leg is an error.
+func workQueryProbeStores(cityPath string, cfg *config.City, a *config.Agent, workQuery, singleStoreQuery, workDir string, queryEnv []string, overrides map[string]string) ([]hookStore, error) {
+	agentName := a.QualifiedName()
+	if hookStoresScopeToPrimary(workQuery, singleStoreQuery) {
+		return []hookStore{hookWorkQueryPrimaryStore(cityPath, cfg, a, agentName, workDir, queryEnv, overrides)}, nil
+	}
+	st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
+	if err != nil {
+		return nil, fmt.Errorf("loading suspension state: %w", err)
+	}
+	suspendedRigs := buildEffectiveSuspendedRigNames(cfg, st)
+	stores := hookWorkQueryStores(cityPath, cfg, a, agentName, workDir, queryEnv, overrides, suspendedRigs)
+	if leg := missingHookStoreLeg(stores, cityPath, cfg, a, suspendedRigs); leg != "" {
+		return nil, fmt.Errorf("work_query fan-out incomplete: %s leg not built", leg)
+	}
+	return stores, nil
+}
+
+// missingHookStoreLeg names the first leg hookWorkQueryStores should have built
+// for a but did not ("rig <name>" or "city"), or "" when the fan-out is
+// complete. It expects the legs hookWorkQueryStoreFanOut enumerates: every
+// serving rig that has a store for a city-scoped agent, and the agent's own rig
+// plus the city for a rig-scoped one.
+func missingHookStoreLeg(stores []hookStore, cityPath string, cfg *config.City, a *config.Agent, suspendedRigs map[string]bool) string {
+	built := func(rig string) bool {
+		return slices.ContainsFunc(stores, func(st hookStore) bool { return st.rig == rig })
+	}
+	if !agentIsCrossStoreEligible(a) {
+		rig := rigScopedHookRig(cfg, a.QualifiedName())
+		switch {
+		case rig == "":
+			return ""
+		case !built(rig):
+			return "rig " + rig
+		case !slices.ContainsFunc(stores, func(st hookStore) bool { return strings.HasPrefix(st.storeRef, "city:") }):
+			return "city"
+		}
+		return ""
+	}
+	for i := range cfg.Rigs {
+		name := strings.TrimSpace(cfg.Rigs[i].Name)
+		if name == "" || suspendedRigs[cfg.Rigs[i].Name] || rigScopeProvablyStoreless(cityPath, cfg, cfg.Rigs[i].Name) {
+			continue
+		}
+		if !built(name) {
+			return "rig " + name
+		}
+	}
+	return ""
+}
+
+// probeWorkQueryStores runs the probe's query across the federated legs with
+// bestStoreWithWork, which skips a failed secondary leg so one flaky store
+// cannot wedge the hook; the hook polls again. The probe answers once, so a
+// no-work answer is unproven while any leg failed: the leg errors replace it,
+// and sling records them rather than failing on them.
+func probeWorkQueryStores(command string, stores []hookStore, run hookStoreRunner) (string, error) {
+	if len(stores) == 0 {
+		return "", errors.New("work_query probe: no store to query")
+	}
+	var legErrs []error
+	recordLegErrors := func(query, dir string, env []string) (string, error) {
+		out, err := run(query, dir, env)
+		if err != nil {
+			legErrs = append(legErrs, fmt.Errorf("store %s: %w", dir, err))
+		}
+		return out, err
+	}
+	out, _, err := bestStoreWithWork(command, stores, stores[0], recordLegErrors)
+	if len(legErrs) > 0 && !workQueryHasReadyWork(strings.TrimSpace(out)) {
+		return out, errors.Join(legErrs...)
+	}
+	return out, err
 }
 
 // cliDirectSessionResolver returns the resolver that binds a direct graph

@@ -550,6 +550,250 @@ func TestDoSlingPinnedDefaultSlingQueryUsesBuiltInRouting(t *testing.T) {
 	}
 }
 
+// TestDoSlingChecksRoutedBeadAgainstCustomWorkQuery runs the real
+// cliWorkQueryProbe: the target's own work_query executes through the hook's
+// shell path after the route is written. Only output that proves the ready bead
+// invisible fails the sling; the route stays in place either way.
+func TestDoSlingChecksRoutedBeadAgainstCustomWorkQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		workQuery  string
+		wantCode   int
+		wantStderr string
+	}{
+		{name: "query lists the bead", workQuery: `printf '[{"id":"BL-42"}]'`, wantCode: 0},
+		{
+			name:       "query returns no work",
+			workQuery:  `printf '[]'`,
+			wantCode:   1,
+			wantStderr: "bead BL-42 was routed to worker, but worker's work_query returns no work",
+		},
+		{
+			name:       "query lists other work",
+			workQuery:  `printf '[{"id":"BL-7"}]'`,
+			wantCode:   0,
+			wantStderr: `warning: bead BL-42 routed to "worker", but worker's work_query output does not list it`,
+		},
+		{
+			name:       "query fails",
+			workQuery:  `echo query broke >&2; exit 3`,
+			wantCode:   0,
+			wantStderr: "gc sling: checking bead BL-42 against worker's work_query:",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A file store keeps the hook's query-env resolution off the managed
+			// bd/Dolt discovery scripts; the work_query still runs through sh.
+			t.Setenv("GC_BEADS", "file")
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+			a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), WorkQuery: tc.workQuery}
+			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = beadstest.Work(seededStore("BL-42"))
+
+			code := doSling(testOpts(a, "BL-42"), deps, nil, stdout, stderr)
+
+			if code != tc.wantCode {
+				t.Fatalf("doSling returned %d, want %d; stderr: %s", code, tc.wantCode, stderr.String())
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Errorf("stderr = %q, want to contain %q", stderr.String(), tc.wantStderr)
+			}
+			bead, err := deps.Store.Get("BL-42")
+			if err != nil {
+				t.Fatalf("store.Get(BL-42): %v", err)
+			}
+			if bead.Metadata["gc.routed_to"] != "worker" {
+				t.Errorf("gc.routed_to = %q, want worker", bead.Metadata["gc.routed_to"])
+			}
+		})
+	}
+}
+
+// TestDoSlingChecksEveryFederatedLegOfACityScopedTarget runs the real probe over
+// two legs: a city-scoped target's work_query runs against the city store and
+// then the rig store, as `gc hook` federates it. A bead listed only by the rig
+// leg is visible, and a failed rig leg leaves the city leg's empty answer
+// unproven, so the sling records the failure instead of reporting a strand.
+func TestDoSlingChecksEveryFederatedLegOfACityScopedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rigLeg     string
+		wantCode   int
+		wantStderr []string
+	}{
+		{name: "only the rig leg lists the bead", rigLeg: `printf '[{"id":"BL-42"}]'`, wantCode: 0},
+		{
+			name:       "rig leg fails",
+			rigLeg:     `echo rig store down >&2; exit 3`,
+			wantCode:   0,
+			wantStderr: []string{"gc sling: checking bead BL-42 against worker's work_query:", "rig store down"},
+		},
+		{
+			name:       "every leg returns no work",
+			rigLeg:     `printf '[]'`,
+			wantCode:   1,
+			wantStderr: []string{"bead BL-42 was routed to worker, but worker's work_query returns no work"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "file")
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Rigs:      []config.Rig{{Name: "riga", Path: t.TempDir()}},
+			}
+			// The city leg runs with GC_RIG empty, the rig leg with GC_RIG=riga.
+			workQuery := `if [ "$GC_RIG" = riga ]; then ` + tc.rigLeg + `; else printf '[]'; fi`
+			a := config.Agent{Name: "worker", Scope: "city", MaxActiveSessions: intPtr(1), WorkQuery: workQuery}
+			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = beadstest.Work(seededStore("BL-42"))
+
+			code := doSling(testOpts(a, "BL-42"), deps, nil, stdout, stderr)
+
+			if code != tc.wantCode {
+				t.Fatalf("doSling returned %d, want %d; stderr: %s", code, tc.wantCode, stderr.String())
+			}
+			if len(tc.wantStderr) == 0 && strings.Contains(stderr.String(), "work_query") {
+				t.Errorf("stderr = %q, want no work_query diagnostic", stderr.String())
+			}
+			for _, want := range tc.wantStderr {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr = %q, want to contain %q", stderr.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestDoSlingDoesNotReportAStrandForABeadInASuspendedRig covers a bead whose
+// store the hook fan-out skips on purpose: a city-scoped target never queries a
+// suspended rig, so an empty answer says nothing about the query's filters and
+// the sling records the suspension instead of reporting a strand.
+func TestDoSlingDoesNotReportAStrandForABeadInASuspendedRig(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Rigs:      []config.Rig{{Name: "riga", Path: t.TempDir(), Prefix: "BL", SuspendedOnStart: true}},
+	}
+	a := config.Agent{Name: "worker", Scope: "city", MaxActiveSessions: intPtr(1), WorkQuery: `printf '[]'`}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.Store = beadstest.Work(seededStore("BL-42"))
+	deps.StoreRef = "rig:riga"
+
+	if code := doSling(testOpts(a, "BL-42"), deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if want := "rig riga is suspended"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want to contain %q", stderr.String(), want)
+	}
+	if unwanted := "returns no work while the bead is ready"; strings.Contains(stderr.String(), unwanted) {
+		t.Errorf("stderr = %q, want it not to contain %q", stderr.String(), unwanted)
+	}
+}
+
+// TestCliWorkQueryProbeReportsAFanOutLegThatFailedToBuild covers a leg the hook
+// fan-out drops because its environment cannot be built: it never runs, so the
+// city leg's empty answer proves nothing and the sling records the missing leg
+// instead of reporting a strand.
+func TestCliWorkQueryProbeReportsAFanOutLegThatFailedToBuild(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		agent   config.Agent
+		failDir string // the leg's agent view Dir whose env build fails
+		target  string
+		wantLeg string
+	}{
+		{name: "city-scoped agent, rig leg", agent: config.Agent{Name: "worker", Scope: "city"}, failDir: "riga", target: "worker", wantLeg: "rig riga"},
+		{name: "rig-scoped agent, city leg", agent: config.Agent{Name: "worker", Dir: "riga"}, failDir: "", target: "riga/worker", wantLeg: "city"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "file")
+			prev := hookStoreQueryEnv
+			hookStoreQueryEnv = func(cityPath string, cfg *config.City, a *config.Agent) (map[string]string, error) {
+				// The probe's own env is built for the agent itself, whose Dir is
+				// never failDir; only the extra leg's view matches.
+				if a.Dir == tc.failDir {
+					return nil, errors.New("leg env unavailable")
+				}
+				return prev(cityPath, cfg, a)
+			}
+			t.Cleanup(func() { hookStoreQueryEnv = prev })
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Rigs:      []config.Rig{{Name: "riga", Path: t.TempDir(), Prefix: "BL"}},
+			}
+			a := tc.agent
+			a.MaxActiveSessions = intPtr(1)
+			a.WorkQuery = `printf '[]'`
+			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = beadstest.Work(seededStore("BL-42"))
+			if a.Dir != "" {
+				deps.StoreRef = "rig:" + a.Dir
+			}
+
+			if code := doSling(testOpts(a, "BL-42"), deps, nil, stdout, stderr); code != 0 {
+				t.Fatalf("doSling returned %d, want 0; stderr: %s", code, stderr.String())
+			}
+			for _, want := range []string{
+				"checking bead BL-42 against " + tc.target + "'s work_query:",
+				"work_query fan-out incomplete: " + tc.wantLeg + " leg not built",
+			} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr = %q, want to contain %q", stderr.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestProbeWorkQueryStoresReplacesUnprovenNoWorkWithLegErrors pins the probe's
+// one departure from the hook's leg selection: a failed leg turns an empty
+// answer into an error, and only an empty answer.
+func TestProbeWorkQueryStoresReplacesUnprovenNoWorkWithLegErrors(t *testing.T) {
+	bothLegs := []hookStore{{dir: "city"}, {dir: "riga"}}
+	for _, tc := range []struct {
+		name    string
+		stores  []hookStore
+		legs    map[string]string // output per store dir; a dir with no entry fails
+		wantOut string
+		wantErr string
+	}{
+		{name: "secondary fails behind an empty primary", stores: bothLegs, legs: map[string]string{"city": `[]`}, wantErr: "store riga: store timed out"},
+		{name: "only the secondary lists work", stores: bothLegs, legs: map[string]string{"city": `[]`, "riga": `[{"id":"BL-42"}]`}, wantOut: `[{"id":"BL-42"}]`},
+		{name: "secondary fails behind primary work", stores: bothLegs, legs: map[string]string{"city": `[{"id":"BL-7"}]`}, wantOut: `[{"id":"BL-7"}]`},
+		{name: "every leg answers no work", stores: bothLegs, legs: map[string]string{"city": `[]`, "riga": `[]`}, wantOut: `[]`},
+		{name: "primary fails", stores: bothLegs, legs: map[string]string{"riga": `[]`}, wantErr: "store city: store timed out"},
+		{name: "no stores", wantErr: "no store to query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(_, dir string, _ []string) (string, error) {
+				out, ok := tc.legs[dir]
+				if !ok {
+					return "", errTestStoreTimeout
+				}
+				return out, nil
+			}
+
+			out, err := probeWorkQueryStores("q", tc.stores, run)
+
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				if len(tc.stores) > 0 && !errors.Is(err, errTestStoreTimeout) {
+					t.Fatalf("err = %v, want it to wrap errTestStoreTimeout", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if out != tc.wantOut {
+				t.Fatalf("out = %q, want %q", out, tc.wantOut)
+			}
+		})
+	}
+}
+
 func TestDoSlingEnvPassthrough(t *testing.T) {
 	// Fixed agent (max=1): env should contain GC_SLING_TARGET with resolved session name.
 	t.Run("fixed agent", func(t *testing.T) {

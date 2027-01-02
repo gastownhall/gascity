@@ -83,6 +83,34 @@ func TestSlingFormulaRoutesTheWispRootThroughTheStoreThatMintedIt(t *testing.T) 
 	}
 }
 
+// TestSlingFormulaFailsWhenWorkQueryMissesAGraphResidentRoot pins which store
+// the work_query postcondition reads readiness from: on a split city a wisp
+// root lives only in the graph store, so reading the work store would call the
+// stranded root "not ready" and hide the strand.
+func TestSlingFormulaFailsWhenWorkQueryMissesAGraphResidentRoot(t *testing.T) {
+	cfg := &config.City{
+		Workspace:     config.Workspace{Name: "test-city"},
+		FormulaLayers: config.FormulaLayers{City: []string{splitAttachFormulaDir(t)}},
+	}
+	deps, work, graph := splitSlingDeps(t, cfg)
+	deps.Router = &storeStampingRouter{fallback: work}
+	deps.WorkQueryProbe = func(config.Agent) (string, error) { return "[]", nil }
+
+	a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), WorkQuery: testCustomWorkQuery}
+	_, err := DoSling(SlingOpts{Target: a, BeadOrFormula: splitAttachVaporA, IsFormula: true}, deps, nil)
+
+	var invisible *WorkQueryInvisibleError
+	if !errors.As(err, &invisible) {
+		t.Fatalf("DoSling error = %v, want *WorkQueryInvisibleError for the stranded wisp root", err)
+	}
+	if _, err := graph.Get(invisible.BeadID); err != nil {
+		t.Errorf("stranded root %s is not in the graph store: %v", invisible.BeadID, err)
+	}
+	if _, err := work.Get(invisible.BeadID); !errors.Is(err, beads.ErrNotFound) {
+		t.Errorf("stranded root %s resolves in the work store (err=%v); the fixture no longer separates the legs", invisible.BeadID, err)
+	}
+}
+
 // TestSlingFormulaRouteStoreIsTheWorkStoreOnASingleStoreCity pins the
 // single-store collapse: with the graph store collapsed onto the work store
 // the root is minted in, and routed through, the one store the sling was
