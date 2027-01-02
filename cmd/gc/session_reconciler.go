@@ -1446,7 +1446,7 @@ func pendingCreateSessionStillLeasedInfo(i sessionpkg.Info, cfg *config.City, cl
 	if clk != nil {
 		now = clk.Now()
 	}
-	return pendingCreateSessionStillLeased(i, cfg, pendingCreateLeaseActiveInfo(i, clk, startupTimeout), sessionStartRequestedInfo(i, clk), manualCreateStartInFlightAt(i, now, startupTimeout))
+	return pendingCreateSessionStillLeased(i, cfg, pendingCreateLeaseActiveInfo(i, clk, startupTimeout, cfg), sessionStartRequestedInfo(i, clk), manualCreateStartInFlightAt(i, now, startupTimeout))
 }
 
 // pendingCreateSessionStillLeasedAt is pendingCreateSessionStillLeasedInfo at
@@ -1456,7 +1456,7 @@ func pendingCreateSessionStillLeasedAt(i sessionpkg.Info, cfg *config.City, now 
 	if cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
-	return pendingCreateSessionStillLeased(i, cfg, pendingCreateLeaseActiveAt(i, now, startupTimeout), sessionStartRequestedAt(i, now), manualCreateStartInFlightAt(i, now, startupTimeout))
+	return pendingCreateSessionStillLeased(i, cfg, pendingCreateLeaseActiveAt(i, now, startupTimeout, cfg), sessionStartRequestedAt(i, now), manualCreateStartInFlightAt(i, now, startupTimeout))
 }
 
 // manualCreateStartInFlightAt reports whether i is a client-created session
@@ -1546,15 +1546,15 @@ func pendingCreateStartInFlightAt(i sessionpkg.Info, now time.Time, startupTimeo
 
 // pendingCreateLeaseActiveInfo reports whether a pending-create claim still
 // holds a live lease.
-func pendingCreateLeaseActiveInfo(i sessionpkg.Info, clk clock.Clock, startupTimeout time.Duration) bool {
+func pendingCreateLeaseActiveInfo(i sessionpkg.Info, clk clock.Clock, startupTimeout time.Duration, cfg ...*config.City) bool {
 	return pendingCreateLeaseActive(i, pendingCreateStartInFlightInfo(i, clk, startupTimeout),
-		pendingCreateNeverStartedLeaseExpiredInfo(i, clk), pendingCreateAttemptStaleInfo(i, clk))
+		pendingCreateNeverStartedLeaseExpiredInfo(i, clk, cfg...), pendingCreateAttemptStaleInfo(i, clk))
 }
 
 // pendingCreateLeaseActiveAt is pendingCreateLeaseActiveInfo at now.
-func pendingCreateLeaseActiveAt(i sessionpkg.Info, now time.Time, startupTimeout time.Duration) bool {
+func pendingCreateLeaseActiveAt(i sessionpkg.Info, now time.Time, startupTimeout time.Duration, cfg ...*config.City) bool {
 	return pendingCreateLeaseActive(i, pendingCreateStartInFlightAt(i, now, startupTimeout),
-		pendingCreateNeverStartedLeaseExpiredAt(i, now), pendingCreateAttemptStaleAt(i, now))
+		pendingCreateNeverStartedLeaseExpiredAt(i, now, cfg...), pendingCreateAttemptStaleAt(i, now))
 }
 
 // pendingCreateLeaseActive composes the lease leaves' answers.
@@ -1664,44 +1664,75 @@ func wakeGracePreservesUndesiredRow(info sessionpkg.Info, now time.Time) bool {
 // pendingCreateNeverStartedExpiredInfo reports whether a never-started
 // pending-create lease in a rollback state has expired. Info.MetadataState is the
 // RAW state metadata handed to pendingCreateRollbackState (which trims internally).
-func pendingCreateNeverStartedExpiredInfo(i sessionpkg.Info, clk clock.Clock) bool {
+func pendingCreateNeverStartedExpiredInfo(i sessionpkg.Info, clk clock.Clock, cfg ...*config.City) bool {
 	now := time.Now()
 	if clk != nil {
 		now = clk.Now()
 	}
-	return pendingCreateNeverStartedExpiredAt(i, now)
+	return pendingCreateNeverStartedExpiredAt(i, now, cfg...)
 }
 
 // pendingCreateNeverStartedExpiredAt is pendingCreateNeverStartedExpiredInfo at
 // now.
-func pendingCreateNeverStartedExpiredAt(i sessionpkg.Info, now time.Time) bool {
+func pendingCreateNeverStartedExpiredAt(i sessionpkg.Info, now time.Time, cfg ...*config.City) bool {
 	if !i.PendingCreateClaim {
 		return false
 	}
 	if !pendingCreateRollbackState(i.MetadataState) {
 		return false
 	}
-	return pendingCreateNeverStartedLeaseExpiredAt(i, now)
+	return pendingCreateNeverStartedLeaseExpiredAt(i, now, cfg...)
 }
 
 // pendingCreateNeverStartedLeaseExpiredInfo reports whether a pending-create
 // claim that never recorded a start (no last_woke_at) has aged past the
 // never-started timeout.
-func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Clock) bool {
+func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Clock, cfg ...*config.City) bool {
 	now := time.Now()
 	if clk != nil {
 		now = clk.Now()
 	}
-	return pendingCreateNeverStartedLeaseExpiredAt(i, now)
+	return pendingCreateNeverStartedLeaseExpiredAt(i, now, cfg...)
+}
+
+// pendingCreateWakeProtected retains a queued wake unless the named session is
+// known to have been removed. A missing config, identity, or backing agent is
+// inconclusive and must not turn a wake into a destructive rollback.
+func pendingCreateWakeProtected(i sessionpkg.Info, cfg *config.City) bool {
+	if !sessionpkg.LeaseFromInfo(i).QueuedWake {
+		return false
+	}
+	if cfg == nil || namedSessionIdentityInfo(i) == "" {
+		return true
+	}
+	if configuredNamedSessionBeadHasSpecInfo(i, cfg, config.EffectiveCityName(cfg, "")) {
+		return true
+	}
+	identity := namedSessionIdentityInfo(i)
+	return config.FindNamedSession(cfg, identity) != nil || len(config.NamedSessionBareCandidates(cfg, identity)) > 0
 }
 
 // pendingCreateNeverStartedLeaseExpiredAt is
-// pendingCreateNeverStartedLeaseExpiredInfo at now.
-func pendingCreateNeverStartedLeaseExpiredAt(i sessionpkg.Info, now time.Time) bool {
+// pendingCreateNeverStartedLeaseExpiredInfo at now. A caller that closes or
+// rolls back the row must pass cfg, here and through the predicates built on
+// this one: without it a queued wake counts as protected, and the row of a
+// removed named session would hold its alias forever. A caller that only keeps
+// the row for the reconciler to decide may leave cfg out.
+func pendingCreateNeverStartedLeaseExpiredAt(i sessionpkg.Info, now time.Time, cfg ...*config.City) bool {
 	if !i.PendingCreateClaim {
 		return false
 	}
 	if strings.TrimSpace(i.LastWokeAt) != "" {
+		return false
+	}
+	// A queued wake is durable demand even after the controller loses its
+	// in-memory start deferrals. PreWake consumes it and records last_woke_at.
+	// Keep the lease active for both rollback and orphan cleanup.
+	var city *config.City
+	if len(cfg) > 0 {
+		city = cfg[0]
+	}
+	if pendingCreateRollbackState(i.MetadataState) && pendingCreateWakeProtected(i, city) {
 		return false
 	}
 	anchor := pendingCreateLeaseAnchor(i)
@@ -1715,17 +1746,17 @@ func pendingCreateNeverStartedLeaseExpiredAt(i sessionpkg.Info, now time.Time) b
 // lease has expired such that the reconciler should roll it back. Each sub-leaf
 // it composes (pendingCreateStartInFlightInfo, pendingCreateNeverStartedExpiredInfo,
 // pendingCreateAttemptStaleInfo) is equivalence-proven.
-func pendingCreateLeaseExpiredForRollbackInfo(i sessionpkg.Info, clk clock.Clock, startupTimeout time.Duration) bool {
+func pendingCreateLeaseExpiredForRollbackInfo(i sessionpkg.Info, clk clock.Clock, startupTimeout time.Duration, cfg ...*config.City) bool {
 	return pendingCreateLeaseExpiredForRollback(i, pendingCreateStartInFlightInfo(i, clk, startupTimeout),
-		pendingCreateNeverStartedExpiredInfo(i, clk), pendingCreateAttemptStaleInfo(i, clk))
+		pendingCreateNeverStartedExpiredInfo(i, clk, cfg...), pendingCreateAttemptStaleInfo(i, clk))
 }
 
 // pendingCreateLeaseExpiredForRollbackAt is
 // pendingCreateLeaseExpiredForRollbackInfo at now, which the decide passes so
 // it reads no clock.
-func pendingCreateLeaseExpiredForRollbackAt(i sessionpkg.Info, now time.Time, startupTimeout time.Duration) bool {
+func pendingCreateLeaseExpiredForRollbackAt(i sessionpkg.Info, now time.Time, startupTimeout time.Duration, cfg ...*config.City) bool {
 	return pendingCreateLeaseExpiredForRollback(i, pendingCreateStartInFlightAt(i, now, startupTimeout),
-		pendingCreateNeverStartedExpiredAt(i, now), pendingCreateAttemptStaleAt(i, now))
+		pendingCreateNeverStartedExpiredAt(i, now, cfg...), pendingCreateAttemptStaleAt(i, now))
 }
 
 // pendingCreateLeaseExpiredForRollback composes the lease leaves' answers; the
@@ -2387,7 +2418,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				if cfg != nil {
 					startupTimeout = cfg.Session.StartupTimeoutDuration()
 				}
-				if pendingCreateLeaseExpiredForRollbackInfo(info, clk, startupTimeout) {
+				if pendingCreateLeaseExpiredForRollbackInfo(info, clk, startupTimeout, cfg) {
 					template := normalizedSessionTemplateInfo(info, cfg)
 					if template == "" {
 						template = info.Template
@@ -3263,7 +3294,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if cfg != nil {
 				startupTimeout = cfg.Session.StartupTimeoutDuration()
 			}
-			expired := pendingCreateLeaseExpiredForRollbackInfo(infoPostZombie, clk, startupTimeout)
+			expired := pendingCreateLeaseExpiredForRollbackInfo(infoPostZombie, clk, startupTimeout, cfg)
 			// A never-started (or capacity-refused) row waits in the queue
 			// while its endpoint refuses starts, and for a fresh window after
 			// it recovers, instead of rolling back and being recreated.

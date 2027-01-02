@@ -379,6 +379,9 @@ func rollbackClose(v txView) txStep {
 		return txStep{Fail: causeCallError, Err: err}
 	case !rollbackable(v.Row):
 		return txStep{Refuse: causeRedecided}
+	case v.It.Kind == intentRollback && !v.It.Occupant && pendingCreateWakeProtected(v.Row, launchCityConfig(v.World)):
+		// The wake may have arrived after allocation selected this row for expiry.
+		return txStep{Refuse: causeRedecided}
 	case td.stop == nil && !td.corpse.found() && occupantLeft(v):
 		return txStep{Refuse: causeRedecided} // F1 again: an occupant the Call left alone may have left since
 	case cause != "":

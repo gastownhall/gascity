@@ -1028,7 +1028,7 @@ func poolSessionWithinPendingCreateLease(info sessionpkg.Info, cfg *config.City,
 	if cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
-	return !pendingCreateLeaseExpiredForRollbackAt(info, decisionTime, startupTimeout)
+	return !pendingCreateLeaseExpiredForRollbackAt(info, decisionTime, startupTimeout, cfg)
 }
 
 // poolSessionConsumesNewDemandInfo reports whether a pool session already

@@ -154,7 +154,8 @@ func doSessionWake(target string, stdout, stderr io.Writer, asJSON bool, deps se
 
 	sessFront := sessionFrontDoor(sessStore)
 	suspendPending := wakeCancelsPendingSuspend(sessFront, deps.sp, id)
-	res, err := sessFront.WakeSession(id, deps.now().UTC(), session.WakeOpts{})
+	wakeAt := deps.now().UTC()
+	res, err := sessFront.WakeSession(id, wakeAt, session.WakeOpts{})
 	if err != nil {
 		if state, conflict := session.WakeConflictState(err); conflict {
 			op.finishOutcome(cliOpRefusedOutcome(cliOpWakeConflictReason(state)))
@@ -179,7 +180,13 @@ func doSessionWake(target string, stdout, stderr io.Writer, asJSON bool, deps se
 	if deps.cfg != nil {
 		startupTimeout = deps.cfg.Session.StartupTimeoutDuration()
 	}
-	createAbandoned := sessionWakeCreateAbandonedInfo(res.Info, startupTimeout)
+	// WakeSession returns the pre-wake snapshot. Fold in the request it just
+	// recorded before judging whether a never-started named create is leased.
+	wakeInfo := res.Info
+	wakePatch := session.RequestExplicitWakePatch(string(session.WakeCauseExplicit), wakeAt)
+	wakeInfo.WakeRequest = wakePatch["wake_request"]
+	wakeInfo.WakeRequestedAt = wakePatch["wake_requested_at"]
+	createAbandoned := sessionWakeCreateAbandonedInfo(wakeInfo, startupTimeout, deps.cfg)
 	rejectStuck := false
 	switch {
 	case !hasRunnableTemplate && (sessionWakeRequestedCreateInfo(res.Info) || createAbandoned):
@@ -450,9 +457,9 @@ func sessionWakeStuckInFlightInfo(info session.Info) bool {
 // staleness rejects a create the reconciler still protects, because
 // pendingCreateNeverStartedTimeout (10m) is deliberately longer than
 // staleCreatingStateTimeout (1m).
-func sessionWakeCreateAbandonedInfo(info session.Info, startupTimeout time.Duration) bool {
+func sessionWakeCreateAbandonedInfo(info session.Info, startupTimeout time.Duration, cfg *config.City) bool {
 	return sessionWakeStuckInFlightInfo(info) &&
-		!pendingCreateClaimStillLeasedForSweepInfo(info, startupTimeout) &&
+		!pendingCreateClaimStillLeasedForSweepInfo(info, startupTimeout, cfg) &&
 		isStaleCreatingInfo(info)
 }
 

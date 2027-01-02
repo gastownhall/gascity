@@ -20,6 +20,9 @@ type PendingCreateLease struct {
 	// Claim is the boolean the protocol keys on.
 	Claim bool // Info.PendingCreateClaim (pending_create_claim == "true")
 
+	// QueuedWake holds an unserved operator request until the first PreWake.
+	QueuedWake bool
+
 	// State is the trimmed typed state every gate uses.
 	State State
 }
@@ -36,6 +39,7 @@ func LeaseFromInfo(i Info) PendingCreateLease {
 		InstanceToken: strings.TrimSpace(i.InstanceToken),
 		Generation:    strings.TrimSpace(i.Generation),
 		Claim:         i.PendingCreateClaim,
+		QueuedWake:    i.PendingCreateClaim && IsNamedSessionInfo(i) && strings.TrimSpace(i.LastWokeAt) == "" && ExplicitWakeUnserved(i),
 		State:         State(strings.TrimSpace(i.MetadataState)),
 	}
 }
@@ -93,6 +97,11 @@ func (l PendingCreateLease) SameIdentity(current PendingCreateLease) bool {
 // failed-create close may be retried after its claim was cleared.
 // Awake is advisory: heal can project it while the claimed Start is in flight.
 func (l PendingCreateLease) CanRollback(current PendingCreateLease) bool {
+	// A wake can land between the expiry decision and the close without
+	// changing either identity field. Let the next pass see that request.
+	if current.QueuedWake && !l.QueuedWake {
+		return false
+	}
 	return !current.Closed && l.Generation == current.Generation && l.InstanceToken == current.InstanceToken &&
 		current.State != StateActive &&
 		(current.Claim || current.State == StateFailedCreate)

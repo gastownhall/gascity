@@ -4316,8 +4316,8 @@ func poolSessionBeadRuntimeRunningInfo(info sessionpkg.Info, sp runtime.Provider
 // for the provider-start lease, never-started creates get the longer queue
 // lease, and stale claims stop blocking pool-slot recovery. It reads the typed
 // session.Info via pendingCreateLeaseActiveInfo.
-func pendingCreateClaimStillLeasedForSweepInfo(info sessionpkg.Info, startupTimeout time.Duration) bool {
-	return pendingCreateLeaseActiveInfo(info, nil, startupTimeout)
+func pendingCreateClaimStillLeasedForSweepInfo(info sessionpkg.Info, startupTimeout time.Duration, cfg *config.City) bool {
+	return pendingCreateLeaseActiveInfo(info, nil, startupTimeout, cfg)
 }
 
 // isStaleCreating mirrors staleCreatingState in session_reconcile.go without
