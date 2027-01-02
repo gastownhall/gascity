@@ -752,14 +752,12 @@ func ApplyGraphRouting(recipe *formula.Recipe, a *config.Agent, routedTo string,
 	// Resolve agent if not provided (order dispatch path).
 	if a == nil {
 		rigContext := GraphRouteRigContext(routedTo)
-		baseName := routedTo
-		if i := strings.LastIndex(routedTo, "/"); i >= 0 {
-			baseName = routedTo[i+1:]
-		}
 		if deps.Resolver == nil {
 			return nil
 		}
-		resolved, ok := deps.Resolver.ResolveAgent(cfg, baseName, rigContext)
+		// Pass the qualified routedTo so resolvers need not reconstruct the
+		// rig prefix from rigContext.
+		resolved, ok := deps.Resolver.ResolveAgent(cfg, routedTo, rigContext)
 		if !ok {
 			return nil
 		}
