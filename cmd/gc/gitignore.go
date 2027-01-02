@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/materialize"
 )
 
 // cityGitignoreEntries are the paths that gc init writes into .gitignore.
@@ -13,6 +14,21 @@ var cityGitignoreEntries = []string{".gc/", ".beads/*", "!.beads/identity.toml",
 // rigGitignoreEntries are the paths that gc rig add writes into
 // the rig-scoped .gitignore.
 var rigGitignoreEntries = []string{".beads/*", "!.beads/identity.toml"}
+
+// gcWrittenGitignoreEntries lists every line ensureGitignoreEntries may write
+// inside a "# Gas City" section: the city and rig entries, and each MCP
+// target's entry both anchored (mcpGitignoreEntry) and in the unanchored form
+// an earlier gc wrote. A disposal gate strips gc's sections by these lines
+// alone, so anything else found under the marker is treated as someone
+// else's edit.
+func gcWrittenGitignoreEntries() []string {
+	entries := append([]string(nil), cityGitignoreEntries...)
+	entries = append(entries, rigGitignoreEntries...)
+	for _, rel := range materialize.MCPTargetRelPaths() {
+		entries = append(entries, "/"+rel, rel)
+	}
+	return entries
+}
 
 func usesCanonicalBeadsEntries(entries []string) bool {
 	for _, entry := range entries {

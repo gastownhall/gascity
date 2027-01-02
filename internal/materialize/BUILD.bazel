@@ -4,6 +4,7 @@ go_library(
     name = "materialize",
     srcs = [
         "mcp.go",
+        "mcp_managed.go",
         "mcp_project.go",
         "mcp_project_adopt.go",
         "mcp_project_lock.go",
