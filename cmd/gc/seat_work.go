@@ -288,6 +288,11 @@ func (sw *SeatWork) search(q seatWorkQuery, first, recheck bool) ([]seatWorkHit,
 					continue
 				}
 				seen[row.ID] = true
+				if sessionpkg.IsSessionBeadOrRepairable(row) || beadmail.IsMessageBead(row) {
+					// accepts rejects these rows by type even after a live read, and
+					// a message or session bead never becomes work.
+					continue
+				}
 				if recheck {
 					live, err := liveBeadRead(leg.store, row.ID)
 					if errors.Is(err, beads.ErrNotFound) {

@@ -96,6 +96,73 @@ func TestSeatWorkSeatReadRefusesAnUnreadIdentity(t *testing.T) {
 	}
 }
 
+func TestSeatWorkSkipsMessagesBeforeLiveRecheck(t *testing.T) {
+	const messageCount = 24
+	query := seatWorkQuery{scope: ReleaseScope{ids: []string{"worker-1"}}, statuses: seatWorkStatuses}
+
+	t.Run("messages only", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		seedSeatWorkMessages(t, mem, messageCount)
+		counted := &countingGetStore{Store: mem}
+		sw := newSeatWork(workLegsFromCensus(t.TempDir(), nil, cityWorkLeg{store: counted}, nil))
+
+		has, err := sw.has(query)
+		if err != nil || has {
+			t.Fatalf("has = %v, %v; want no work", has, err)
+		}
+		if counted.gets != 0 {
+			t.Fatalf("message-only read made %d live Gets, want 0", counted.gets)
+		}
+	})
+
+	t.Run("messages and open task", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		seedSeatWorkMessages(t, mem, messageCount)
+		if _, err := mem.Create(beads.Bead{Title: "task", Type: "task", Status: "open", Assignee: "worker-1"}); err != nil {
+			t.Fatal(err)
+		}
+		counted := &countingGetStore{Store: mem}
+		sw := newSeatWork(workLegsFromCensus(t.TempDir(), nil, cityWorkLeg{store: counted}, nil))
+
+		has, err := sw.has(query)
+		if err != nil || !has {
+			t.Fatalf("has = %v, %v; want open task", has, err)
+		}
+		if counted.gets != 1 {
+			t.Fatalf("messages plus task made %d live Gets, want only the task's 1 Get", counted.gets)
+		}
+	})
+
+	t.Run("task closed after snapshot", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		seedSeatWorkMessages(t, mem, messageCount)
+		task, err := mem.Create(beads.Bead{Title: "task", Type: "task", Status: "open", Assignee: "worker-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		counted := &countingGetStore{Store: mem}
+		sw := newSeatWork(workLegsFromCensus(t.TempDir(), nil, cityWorkLeg{store: counted}, nil))
+		sw.once.Do(sw.load)
+		if err := mem.Close(task.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		has, err := sw.has(query)
+		if err != nil || has {
+			t.Fatalf("has = %v, %v; want the live closed task ignored", has, err)
+		}
+	})
+}
+
+func seedSeatWorkMessages(t *testing.T, store beads.Store, count int) {
+	t.Helper()
+	for i := 0; i < count; i++ {
+		if _, err := store.Create(beads.Bead{Title: "message", Type: "message", Status: "open", Assignee: "worker-1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // One read serves concurrent questions: the starts' claimed-work probes ask
 // from parallel goroutines.
 func TestSeatWorkConcurrentQuestionsShareOneRead(t *testing.T) {
