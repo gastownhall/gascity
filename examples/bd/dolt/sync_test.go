@@ -2311,3 +2311,272 @@ func TestSyncCLIPushAcceptsLocalAdvanceAfterPush(t *testing.T) {
 		t.Fatalf("landed CLI push must not report an error:\n%s", out)
 	}
 }
+
+// syncGCFixture is a managed city with one rig outside the city directory, laid
+// out the way gc writes it: every scope's routes.jsonl lists every prefix, the
+// city's file is read first, and only .beads/metadata.json says which database
+// a scope holds.
+type syncGCFixture struct {
+	cityPath  string
+	cityBeads string
+	rigBeads  string
+	binDir    string
+	bdLog     string
+	port      int
+}
+
+// writeSyncGCBeadScope writes the .beads directory of one bead scope and returns
+// its canonical path.
+func writeSyncGCBeadScope(t *testing.T, scopePath, database, routes string) string {
+	t.Helper()
+	beadsDir := filepath.Join(scopePath, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatalf("mkdir beads dir: %v", err)
+	}
+	meta := `{"backend":"dolt","database":"dolt","dolt_mode":"server","dolt_database":"` + database + `"}` + "\n"
+	for name, body := range map[string]string{"metadata.json": meta, "routes.jsonl": routes} {
+		if err := os.WriteFile(filepath.Join(beadsDir, name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	canonical, err := filepath.EvalSymlinks(beadsDir)
+	if err != nil {
+		t.Fatalf("resolve beads dir: %v", err)
+	}
+	return canonical
+}
+
+// writeSyncGCFixture builds the city ("hq"), the rig ("web"), any extra rigs
+// gc should report (by declared database), a fake dolt, a fake gc, and a fake
+// bd that records each call as "BEADS_DIR=<dir> <args>" and answers in bd's
+// wording. The fake bd fails for the store named by FAKE_BD_FAIL.
+func writeSyncGCFixture(t *testing.T, extraRigDatabases ...string) syncGCFixture {
+	t.Helper()
+
+	port, cleanup := startReachableTCPListener(t)
+	t.Cleanup(cleanup)
+
+	f := syncGCFixture{cityPath: t.TempDir(), binDir: t.TempDir(), port: port}
+	for _, db := range []string{"hq", "web"} {
+		if err := os.MkdirAll(filepath.Join(f.cityPath, "data", db, ".dolt"), 0o755); err != nil {
+			t.Fatalf("mkdir db: %v", err)
+		}
+	}
+	routes := `{"prefix":"ci","path":"."}` + "\n" + `{"prefix":"web","path":"../proj/web"}` + "\n"
+	rigPath := t.TempDir()
+	f.cityBeads = writeSyncGCBeadScope(t, f.cityPath, "hq", routes)
+	f.rigBeads = writeSyncGCBeadScope(t, rigPath, "web", routes)
+
+	rigs := []string{f.cityPath, rigPath}
+	for _, db := range extraRigDatabases {
+		extra := t.TempDir()
+		writeSyncGCBeadScope(t, extra, db, routes)
+		rigs = append(rigs, extra)
+	}
+	gcScript := "#!/bin/sh\ncat <<'JSON'\n{\"rigs\": [\n"
+	for i, path := range rigs {
+		if i > 0 {
+			gcScript += ",\n"
+		}
+		gcScript += "{\n\"path\": \"" + path + "\"\n}"
+	}
+	gcScript += "\n]}\nJSON\n"
+	if err := os.WriteFile(filepath.Join(f.binDir, "gc"), []byte(gcScript), 0o755); err != nil {
+		t.Fatalf("write fake gc: %v", err)
+	}
+
+	_ = writeSyncFakeDolt(t, f.binDir)
+	f.bdLog = filepath.Join(f.binDir, "bd.log")
+	fakeBD := `#!/bin/sh
+printf 'BEADS_DIR=%s %s%s\n' "$BEADS_DIR" "$*" "${BEADS_DOLT_SERVER_DATABASE:+ database-override=$BEADS_DOLT_SERVER_DATABASE}" >> "` + f.bdLog + `"
+if [ "$BEADS_DIR" = "$FAKE_BD_FAIL" ]; then
+  echo 'Error: failed to open database' >&2
+  exit 1
+fi
+case " $* " in
+  *" --dry-run "*) printf 'Would purge 3 closed ephemeral bead(s)\n  Events:       6\n\n(Dry-run mode — no changes made)\n' ;;
+  *" --force "*) printf '✓ Purged 3 closed ephemeral bead(s)\n  Events removed:       6\n' ;;
+  *) printf 'Would purge 3 closed ephemeral bead(s)\n\nUse --force to confirm.\n' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(f.binDir, "bd"), []byte(fakeBD), 0o755); err != nil {
+		t.Fatalf("write fake bd: %v", err)
+	}
+	return f
+}
+
+// run runs sync against the fixture and returns its output, the recorded bd
+// calls, and the script's error.
+func (f syncGCFixture) run(t *testing.T, extraEnv []string, args ...string) (string, string, error) {
+	t.Helper()
+	// runSync defaults GC_DOLT_PORT to 1; the later entry wins, so the script
+	// sees the reachable listener and takes the live-SQL path.
+	env := append([]string{fmt.Sprintf("GC_DOLT_PORT=%d", f.port)}, extraEnv...)
+	out, runErr := runSync(t, f.binDir, f.cityPath, env, args...)
+	calls, err := os.ReadFile(f.bdLog)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read bd log: %v", err)
+	}
+	return out, string(calls), runErr
+}
+
+// TestSyncGCPurgesOnlyTheDeclaringStore pins that --gc purges the store whose
+// metadata.json declares the database, with --force and the age limit, and
+// reports bd's own count.
+func TestSyncGCPurgesOnlyTheDeclaringStore(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		city, rig bool
+	}{
+		{name: "rig database", args: []string{"--gc", "--db", "web"}, rig: true},
+		{name: "city database", args: []string{"--gc", "--db", "hq"}, city: true},
+		{name: "every database", args: []string{"--gc"}, city: true, rig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := writeSyncGCFixture(t)
+
+			// An inherited database override must not redirect the purge away
+			// from the store BEADS_DIR names.
+			out, calls, err := f.run(t, []string{"BEADS_DOLT_SERVER_DATABASE=other"}, tc.args...)
+			if err != nil {
+				t.Fatalf("sync %v: %v\n%s", tc.args, err, out)
+			}
+			want := ""
+			if tc.city {
+				want += "BEADS_DIR=" + f.cityBeads + " purge --older-than 168h --force\n"
+			}
+			if tc.rig {
+				want += "BEADS_DIR=" + f.rigBeads + " purge --older-than 168h --force\n"
+			}
+			if calls != want {
+				t.Fatalf("bd calls = %q, want %q\noutput:\n%s", calls, want, out)
+			}
+			for db, purged := range map[string]bool{"hq": tc.city, "web": tc.rig} {
+				if got := strings.Contains(out, "Purged 3 ephemeral bead(s) from "+db+"\n"); got != purged {
+					t.Fatalf("purge report for %s = %v, want %v:\n%s", db, got, purged, out)
+				}
+			}
+		})
+	}
+}
+
+// TestSyncGCDryRunPreviewsWithoutForce pins that --gc --dry-run never deletes
+// and previews with the same age limit.
+func TestSyncGCDryRunPreviewsWithoutForce(t *testing.T) {
+	f := writeSyncGCFixture(t)
+
+	out, calls, err := f.run(t, nil, "--gc", "--dry-run", "--db", "web")
+	if err != nil {
+		t.Fatalf("sync: %v\n%s", err, out)
+	}
+	if want := "BEADS_DIR=" + f.rigBeads + " purge --older-than 168h --dry-run\n"; calls != want {
+		t.Fatalf("bd calls = %q, want %q\noutput:\n%s", calls, want, out)
+	}
+	if !strings.Contains(out, "Would purge 3 ephemeral bead(s) from web\n") {
+		t.Fatalf("output missing the preview:\n%s", out)
+	}
+}
+
+// TestSyncGCRefusesANameWithoutExactlyOneStore pins that a database no scope or
+// several scopes declare is never purged, and that the run fails saying so.
+func TestSyncGCRefusesANameWithoutExactlyOneStore(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		extraRigs []string
+		db        string
+		want      string
+	}{
+		{name: "unknown", db: "nope", want: "no scope declares database nope"},
+		{name: "not a pattern", db: "w.b", want: "no scope declares database w.b"},
+		{name: "ambiguous", extraRigs: []string{"web"}, db: "web", want: "more than one bead store declares database web"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := writeSyncGCFixture(t, tc.extraRigs...)
+
+			out, calls, err := f.run(t, nil, "--gc", "--db", tc.db)
+			if err == nil {
+				t.Fatalf("sync must fail:\n%s", out)
+			}
+			if calls != "" {
+				t.Fatalf("bd calls = %q, want none\noutput:\n%s", calls, out)
+			}
+			if !strings.Contains(out, tc.want) || !strings.Contains(out, "sync: purge failed: "+tc.db) {
+				t.Fatalf("output missing %q and the summary:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+// TestSyncGCHandlesUndeclaredDatabaseBesideDeclaredStores pins that an
+// undeclared leftover fails the purge phase without preventing declared
+// databases from being purged and synced.
+func TestSyncGCHandlesUndeclaredDatabaseBesideDeclaredStores(t *testing.T) {
+	f := writeSyncGCFixture(t)
+	leftover := filepath.Join(f.cityPath, "data", "orphan", ".dolt")
+	if err := os.MkdirAll(leftover, 0o755); err != nil {
+		t.Fatalf("mkdir leftover database: %v", err)
+	}
+
+	out, calls, err := f.run(t, nil, "--gc")
+	if err == nil {
+		t.Fatalf("sync must fail for an undeclared database:\n%s", out)
+	}
+	wantCalls := "BEADS_DIR=" + f.cityBeads + " purge --older-than 168h --force\n" +
+		"BEADS_DIR=" + f.rigBeads + " purge --older-than 168h --force\n"
+	if calls != wantCalls {
+		t.Fatalf("bd calls = %q, want only declared stores %q\noutput:\n%s", calls, wantCalls, out)
+	}
+	for _, want := range []string{
+		"orphan: ERROR: no scope declares database orphan",
+		"nothing purged; the sync continues",
+		"'gc dolt cleanup' lists leftover databases; with --force it deletes all of them",
+		"Purged 3 ephemeral bead(s) from hq\n",
+		"Purged 3 ephemeral bead(s) from web\n",
+		"hq: pushed main -> origin:main",
+		"web: pushed main -> origin:main",
+		"sync: purge failed: orphan\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+
+	help, err := runSync(t, f.binDir, f.cityPath, nil, "--help")
+	if err != nil {
+		t.Fatalf("sync help: %v\n%s", err, help)
+	}
+	for _, want := range []string{
+		"A database that no scope declares is not purged",
+		"'gc dolt cleanup' lists such",
+		"with --force it deletes all of them",
+	} {
+		if !strings.Contains(help, want) {
+			t.Fatalf("help missing %q:\n%s", want, help)
+		}
+	}
+}
+
+// TestSyncGCReportsAPurgeFailure pins that a failing bd purge is visible in the
+// output and the exit code, and does not stop the other stores.
+func TestSyncGCReportsAPurgeFailure(t *testing.T) {
+	f := writeSyncGCFixture(t)
+
+	out, calls, err := f.run(t, []string{"FAKE_BD_FAIL=" + f.cityBeads}, "--gc")
+	if err == nil {
+		t.Fatalf("sync must fail:\n%s", out)
+	}
+	for _, want := range []string{
+		"hq: Error: failed to open database\n",
+		"hq: ERROR: the purge failed (exit 1)",
+		"Purged 3 ephemeral bead(s) from web\n",
+		"sync: purge failed: hq",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(calls, "BEADS_DIR="+f.rigBeads+" ") {
+		t.Fatalf("a failed purge must not stop the next one: %q", calls)
+	}
+}
