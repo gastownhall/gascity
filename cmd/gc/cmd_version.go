@@ -169,6 +169,13 @@ func normalizeVersion(v string) string {
 	return v
 }
 
+func formatVersionFlagOutput(ver, rev, built string) string {
+	if rev != "" && rev != "unknown" || built != "" && built != "unknown" {
+		return fmt.Sprintf("gc version %s (commit: %s, built: %s)", ver, rev, built)
+	}
+	return fmt.Sprintf("gc version %s", ver)
+}
+
 func newVersionCmd(stdout, stderr io.Writer) *cobra.Command {
 	var longOutput bool
 	var jsonOut bool
