@@ -385,6 +385,9 @@ func suspensionTimesForConfig(cityPath string, cfg *config.City) map[string]time
 	}
 	out := make(map[string]time.Time)
 	for i := range cfg.Rigs {
+		if !suspensionstate.EffectiveRigSuspended(st, cfg.Rigs[i].Name, cfg.Rigs[i].EffectiveSuspendedOnStart()) {
+			continue
+		}
 		at, ok := suspensionstate.RigSuspendedAt(st, cfg.Rigs[i].Name)
 		if !ok {
 			continue

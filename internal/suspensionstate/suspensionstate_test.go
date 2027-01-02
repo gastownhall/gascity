@@ -564,3 +564,103 @@ func TestSuspendedRigNames(t *testing.T) {
 		t.Error("delta should not be in suspended names (no preference)")
 	}
 }
+
+func TestRigSuspendedAtStartupDefault(t *testing.T) {
+	at := time.Date(2026, 10, 30, 22, 28, 14, 0, time.UTC)
+	st := State{Rigs: map[string]Override{"cold": {SuspendedAt: &at}}}
+	got, ok := RigSuspendedAt(st, "cold")
+	if !ok || !got.Equal(at) {
+		t.Fatalf("RigSuspendedAt = %v, %v; want %v, true", got, ok, at)
+	}
+}
+
+func TestStampStartupRigSuspensions(t *testing.T) {
+	city := t.TempDir()
+	fs := fsys.OSFS{}
+	resumed := false
+	if err := SetRigSuspended(fs, city, "resumed", &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if err := StampStartupRigSuspensions(fs, city, map[string]bool{"cold": true, "resumed": true}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(fs, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok := RigSuspendedAt(st, "cold")
+	if !ok || st.Rigs["cold"].Suspended != nil {
+		t.Fatalf("cold = %+v, want timestamp with no preference", st.Rigs["cold"])
+	}
+	if _, ok := RigSuspendedAt(st, "resumed"); ok {
+		t.Fatal("explicitly resumed rig was stamped")
+	}
+	updated := st.UpdatedAt
+	if err := StampStartupRigSuspensions(fs, city, map[string]bool{"cold": true, "resumed": true}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Load(fs, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, ok := RigSuspendedAt(st, "cold")
+	if !ok || !again.Equal(first) || !st.UpdatedAt.Equal(updated) {
+		t.Fatalf("second start changed stamp or wrote state: %+v", st)
+	}
+	if err := SetRigSuspended(fs, city, "cold", &resumed); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Load(fs, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := RigSuspendedAt(st, "cold"); ok || st.Rigs["cold"].SuspendedAt != nil {
+		t.Fatal("resume did not clear startup stamp")
+	}
+}
+
+func TestStartupDefaultChangeClearsOldStamp(t *testing.T) {
+	city := t.TempDir()
+	fs := fsys.OSFS{}
+	if err := StampStartupRigSuspensions(fs, city, map[string]bool{"cold": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := StampStartupRigSuspensions(fs, city, map[string]bool{"cold": false}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(fs, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := RigSuspendedAt(st, "cold"); ok {
+		t.Fatal("active default retained a suspension timestamp")
+	}
+	if err := StampStartupRigSuspensions(fs, city, map[string]bool{"cold": true}); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Load(fs, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := RigSuspendedAt(st, "cold"); !ok {
+		t.Fatal("new suspension has no timestamp")
+	}
+}
+
+func TestRemovedStartupRigClearsStamp(t *testing.T) {
+	city := t.TempDir()
+	fs := fsys.OSFS{}
+	if err := StampStartupRigSuspensions(fs, city, map[string]bool{"cold": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := StampStartupRigSuspensions(fs, city, nil); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(fs, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := RigSuspendedAt(st, "cold"); ok {
+		t.Fatal("removed rig retained a suspension timestamp")
+	}
+}

@@ -2133,6 +2133,49 @@ func TestCityRuntimeRunDispatchesOrdersBeforeStartupReconcile(t *testing.T) {
 	}
 }
 
+func TestCityRuntimeRunContinuesWhenStartupSuspensionStampFails(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	cfg, err := config.Load(osFS{}, tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(cityPath, ".gc", "runtime")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "suspension-state.json"), []byte("invalid json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp := runtime.NewFake()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr bytes.Buffer
+	var started atomic.Bool
+	cr, err := newCityRuntime(CityRuntimeParams{
+		CityPath: cityPath, CityName: "test-city", TomlPath: tomlPath, Cfg: cfg, SP: sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops: newDrainOps(sp), Rec: events.Discard,
+		OnStarted: func() { started.Store(true); cancel() }, Stdout: io.Discard, Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
+	cs.cityBeadStore = beads.NewMemStore()
+	cr.setControllerState(cs)
+	cr.run(ctx)
+	if !started.Load() {
+		t.Fatal("startup stopped after suspension stamp failure")
+	}
+	if !strings.Contains(stderr.String(), "record startup rig suspensions:") {
+		t.Fatalf("missing warning: %s", stderr.String())
+	}
+}
+
 func TestCityRuntimeRunStartupOrderDispatchPanicIsRecovered(t *testing.T) {
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")

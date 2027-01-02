@@ -890,6 +890,11 @@ func (cr *CityRuntime) run(ctx context.Context) {
 		return
 	}
 
+	// Record startup suspensions before dispatching backup orders.
+	if err := stampStartupRigSuspensions(cityRoot, cr.cfg); err != nil {
+		fmt.Fprintf(cr.stderr, "%s: record startup rig suspensions: %v\n", cr.logPrefix, err) //nolint:errcheck
+	}
+
 	// The runtime inventory lane starts after the startup reload, which can
 	// swap the provider, with one synchronous pass so startup reconciliation
 	// finds a published inventory: the runtime reapers take their candidates
@@ -3089,6 +3094,9 @@ func (cr *CityRuntime) reloadConfigTraced(
 	cr.refreshProcessTableScan(nextSp, cr.cfg, nextCfg)
 	if !cr.publishRuntimeConfig(nextCfg, nextSp, nextDops, result.Revision) {
 		return rejectSuperseded("during runtime publication")
+	}
+	if err := stampStartupRigSuspensions(cityRoot, nextCfg); err != nil {
+		appendWarning(fmt.Sprintf("config reload: record rig suspensions: %v", err))
 	}
 	if providerChanged {
 		cr.rec.Record(events.Event{

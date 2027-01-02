@@ -1303,6 +1303,76 @@ func TestDoRigListJSONReportsSuspendedAt(t *testing.T) {
 	t.Fatalf("rig my-frontend not found in JSON:\n%s", stdout.String())
 }
 
+func TestDoRigListJSONStartupSuspensionTimestamp(t *testing.T) {
+	cityPath := t.TempDir()
+	cityToml := "[workspace]\nname = \"test-city\"\n\n[[rigs]]\nname = \"cold\"\npath = \"" + filepath.Join(cityPath, "cold") + "\"\nsuspended_on_start = true\n\n[[rigs]]\nname = \"running\"\npath = \"" + filepath.Join(cityPath, "running") + "\"\n"
+	for _, name := range []string{"cold", "running"} {
+		if err := os.MkdirAll(filepath.Join(cityPath, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(osFS{}, filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stampStartupRigSuspensions(cityPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	st, err := suspensionstate.Load(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at, ok := suspensionstate.RigSuspendedAt(st, "cold")
+	if !ok {
+		t.Fatal("missing startup stamp")
+	}
+	orig := rigListSessionProvider
+	rigListSessionProvider = func() (runtime.Provider, error) { return &fakeAdoptionProvider{}, nil }
+	t.Cleanup(func() { rigListSessionProvider = orig })
+	check := func(wantCold bool) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := doRigList(fsys.OSFS{}, cityPath, true, &stdout, &stderr); code != 0 {
+			t.Fatalf("doRigList = %d: %s", code, stderr.String())
+		}
+		var got struct {
+			Rigs []struct {
+				Name        string     `json:"name"`
+				Suspended   bool       `json:"suspended"`
+				SuspendedAt *time.Time `json:"suspended_at"`
+			} `json:"rigs"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		rigs := make(map[string]bool)
+		for _, rig := range got.Rigs {
+			if rig.Name != "cold" && rig.Name != "running" {
+				continue
+			}
+			rigs[rig.Name] = true
+			if rig.Name == "cold" && wantCold {
+				if !rig.Suspended || rig.SuspendedAt == nil || !rig.SuspendedAt.Equal(at) {
+					t.Errorf("cold = %+v, want suspended at %v", rig, at)
+				}
+			} else if rig.Suspended || rig.SuspendedAt != nil {
+				t.Errorf("%s = %+v, want running with no timestamp", rig.Name, rig)
+			}
+		}
+		if len(rigs) != 2 {
+			t.Fatalf("missing rigs: %s", stdout.String())
+		}
+	}
+	check(true)
+	if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, cityPath, "cold", boolPtr(false)); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
 // TestDoRigListJSONBuildsSessionProviderOnce guards against the rig-list --json
 // N+1: the running-status probe must build a single session provider and reuse
 // it across all rigs, not reconstruct one per rig.

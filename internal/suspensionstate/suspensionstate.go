@@ -2,9 +2,8 @@
 // state file (.gc/runtime/suspension-state.json). It is the single
 // source of truth for **live** city, rig, and (eventually) agent
 // suspension preferences. Authored startup defaults live in
-// city.toml's suspended_on_start fields; this package holds only the
-// transient runtime overrides recorded by `gc suspend` / `gc resume`
-// and their rig/agent counterparts.
+// city.toml's suspended_on_start fields; this package holds runtime
+// preferences and the recorded instants of effective rig suspensions.
 //
 // The file is intentionally per-clone and gitignored: it never leaks
 // into committed config, so each developer's personal "mute this
@@ -63,7 +62,7 @@ import (
 type Override struct {
 	Suspended *bool `json:"suspended,omitempty"`
 	// SuspendedAt is the UTC instant this scope last transitioned to an
-	// explicit suspend. Resume clears it. A file written before the field
+	// effective suspend. Resume clears it. A file written before the field
 	// existed leaves it empty; [RigSuspendedAt] then falls back to the
 	// document's UpdatedAt.
 	SuspendedAt *time.Time `json:"suspended_at,omitempty"`
@@ -309,24 +308,61 @@ func SetRig(st *State, name string, suspended *bool) {
 	st.Rigs[name] = r
 }
 
-// RigSuspendedAt reports when an explicitly suspended rig was suspended.
+// RigSuspendedAt reports the recorded suspension instant for a rig.
 // The per-rig SuspendedAt stamp wins. A legacy explicit suspend that has
 // no stamp falls back to the document UpdatedAt, which is at least as new
-// as the write that recorded the suspend. A rig that is not explicitly
-// suspended — including one that is cold only because of suspended_on_start
-// — has no instant and returns false.
+// as the write that recorded the suspend. Callers must check the effective
+// suspension state against configuration before using a startup-default stamp.
 func RigSuspendedAt(st State, name string) (time.Time, bool) {
 	ov, ok := st.Rigs[name]
-	if !ok || ov.Suspended == nil || !*ov.Suspended {
+	if !ok || (ov.Suspended != nil && !*ov.Suspended) {
 		return time.Time{}, false
 	}
 	if ov.SuspendedAt != nil && !ov.SuspendedAt.IsZero() {
 		return ov.SuspendedAt.UTC(), true
 	}
-	if !st.UpdatedAt.IsZero() {
+	if ov.Suspended != nil && *ov.Suspended && !st.UpdatedAt.IsZero() {
 		return st.UpdatedAt.UTC(), true
 	}
 	return time.Time{}, false
+}
+
+// StampStartupRigSuspensions reconciles configured rig defaults without changing
+// explicit preferences. Existing suspension stamps survive repeated starts.
+func StampStartupRigSuspensions(fs fsys.FS, cityPath string, defaults map[string]bool) error {
+	return Update(fs, cityPath, func(st *State) bool {
+		changed := false
+		for name, ov := range st.Rigs {
+			if _, configured := defaults[name]; !configured && ov.Suspended == nil && ov.SuspendedAt != nil {
+				delete(st.Rigs, name)
+				changed = true
+			}
+		}
+		for name, suspended := range defaults {
+			ov := st.Rigs[name]
+			if ov.Suspended != nil {
+				continue
+			}
+			if !suspended {
+				if ov.SuspendedAt != nil {
+					delete(st.Rigs, name)
+					changed = true
+				}
+				continue
+			}
+			if ov.SuspendedAt != nil && !ov.SuspendedAt.IsZero() {
+				continue
+			}
+			if st.Rigs == nil {
+				st.Rigs = make(map[string]Override)
+			}
+			now := time.Now().UTC()
+			ov.SuspendedAt = &now
+			st.Rigs[name] = ov
+			changed = true
+		}
+		return changed
+	})
 }
 
 // SetRigSuspended is a convenience that records an explicit rig
