@@ -2870,6 +2870,8 @@ func (cs *controllerState) UpdateAgent(name string, patch api.AgentUpdate) error
 			Provider:  patch.Provider,
 			Scope:     patch.Scope,
 			Suspended: patch.Suspended,
+
+			DefaultSlingFormula: patch.DefaultSlingFormula,
 		})
 	})
 }

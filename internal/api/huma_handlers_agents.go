@@ -245,19 +245,20 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 			}
 
 			resp := agentResponse{
-				Name:              ea.qualifiedName,
-				Description:       ea.description,
-				Running:           effectiveRunning,
-				Suspended:         suspended,
-				Rig:               ea.rig,
-				Pool:              ea.pool,
-				Provider:          provider,
-				DisplayName:       displayName,
-				Available:         available,
-				UnavailableReason: unavailableReason,
-				PackDerived:       packDerived,
-				Pack:              pack,
-				PoolLimits:        limits,
+				Name:                ea.qualifiedName,
+				Description:         ea.description,
+				Running:             effectiveRunning,
+				Suspended:           suspended,
+				Rig:                 ea.rig,
+				Pool:                ea.pool,
+				Provider:            provider,
+				DisplayName:         displayName,
+				Available:           available,
+				UnavailableReason:   unavailableReason,
+				PackDerived:         packDerived,
+				Pack:                pack,
+				PoolLimits:          limits,
+				DefaultSlingFormula: a.EffectiveDefaultSlingFormula(),
 			}
 
 			var lastActivity *time.Time
@@ -406,18 +407,19 @@ func (s *Server) agentByName(ctx context.Context, name string) (*IndexOutput[age
 	pack, packDerived := agentPackProvenance(agentCfg, s.rawConfig(), cfg)
 
 	resp := agentResponse{
-		Name:              name,
-		Description:       agentCfg.Description,
-		Running:           effectiveRunning,
-		Suspended:         suspended,
-		Rig:               agentCfg.Dir,
-		Provider:          provider,
-		DisplayName:       displayName,
-		Available:         available,
-		UnavailableReason: unavailableReason,
-		PackDerived:       packDerived,
-		Pack:              pack,
-		PoolLimits:        agentPoolLimits(agentCfg),
+		Name:                name,
+		Description:         agentCfg.Description,
+		Running:             effectiveRunning,
+		Suspended:           suspended,
+		Rig:                 agentCfg.Dir,
+		Provider:            provider,
+		DisplayName:         displayName,
+		Available:           available,
+		UnavailableReason:   unavailableReason,
+		PackDerived:         packDerived,
+		Pack:                pack,
+		PoolLimits:          agentPoolLimits(agentCfg),
+		DefaultSlingFormula: agentCfg.EffectiveDefaultSlingFormula(),
 	}
 	if isMultiSessionAgent(agentCfg) {
 		resp.Pool = agentCfg.QualifiedName()
@@ -543,16 +545,26 @@ func agentVisibilityRetryableError(err error) error {
 // humaHandleAgentUpdate is the Huma-typed handler for
 // PATCH /v0/city/{cityName}/agent/{base}.
 func (s *Server) humaHandleAgentUpdate(_ context.Context, input *AgentUpdateInput) (*OKResponse, error) {
-	return s.updateAgentByName(input.Name, input.Body.Provider, input.Body.Scope, input.Body.Suspended)
+	return s.updateAgentByName(input.Name, AgentUpdate{
+		Provider:            input.Body.Provider,
+		Scope:               input.Body.Scope,
+		Suspended:           input.Body.Suspended,
+		DefaultSlingFormula: input.Body.DefaultSlingFormula.update(),
+	})
 }
 
 // humaHandleAgentUpdateQualified is the Huma-typed handler for
 // PATCH /v0/city/{cityName}/agent/{dir}/{base}.
 func (s *Server) humaHandleAgentUpdateQualified(_ context.Context, input *AgentUpdateQualifiedInput) (*OKResponse, error) {
-	return s.updateAgentByName(input.QualifiedName(), input.Body.Provider, input.Body.Scope, input.Body.Suspended)
+	return s.updateAgentByName(input.QualifiedName(), AgentUpdate{
+		Provider:            input.Body.Provider,
+		Scope:               input.Body.Scope,
+		Suspended:           input.Body.Suspended,
+		DefaultSlingFormula: input.Body.DefaultSlingFormula.update(),
+	})
 }
 
-func (s *Server) updateAgentByName(name, provider, scope string, suspended *bool) (*OKResponse, error) {
+func (s *Server) updateAgentByName(name string, patch AgentUpdate) (*OKResponse, error) {
 	sm, ok := s.state.(StateMutator)
 	if !ok {
 		return nil, errMutationsNotSupported
@@ -560,7 +572,6 @@ func (s *Server) updateAgentByName(name, provider, scope string, suspended *bool
 	if err := rigTemplateInstanceConflict(s.state.Config(), name, "update"); err != nil {
 		return nil, err
 	}
-	patch := AgentUpdate{Provider: provider, Scope: scope, Suspended: suspended}
 	if err := sm.UpdateAgent(name, patch); err != nil {
 		return nil, mutationError(err)
 	}

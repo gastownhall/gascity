@@ -1546,6 +1546,122 @@ func TestUpdateAgentSchema2LocalConventionAgentWritesAgentTOML(t *testing.T) {
 	}
 }
 
+// slingFormulaUpdate builds the update for one default_sling_formula value;
+// nil removes the agent's own value.
+func slingFormulaUpdate(value *string) configedit.AgentUpdate {
+	return configedit.AgentUpdate{DefaultSlingFormula: &value}
+}
+
+func formulaPtr(s string) *string { return &s }
+
+func TestUpdateAgentDefaultSlingFormulaInline(t *testing.T) {
+	path := writeTOML(t, t.TempDir(), `[workspace]
+
+[agent_defaults]
+default_sling_formula = "city-default"
+
+[[agent]]
+name = "coder"
+provider = "claude"
+`)
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	for _, tc := range []struct {
+		name          string
+		update        configedit.AgentUpdate
+		own           *string
+		wantEffective string
+	}{
+		{"set", slingFormulaUpdate(formulaPtr("mol-review")), formulaPtr("mol-review"), "mol-review"},
+		{"other field leaves it", configedit.AgentUpdate{Suspended: boolPtrTest(true)}, formulaPtr("mol-review"), "mol-review"},
+		{"empty means none", slingFormulaUpdate(formulaPtr("")), formulaPtr(""), ""},
+		{"null inherits again", slingFormulaUpdate(nil), nil, "city-default"},
+	} {
+		if err := ed.UpdateAgent("coder", tc.update); err != nil {
+			t.Fatalf("%s: UpdateAgent: %v", tc.name, err)
+		}
+		own := readTOML(t, path).Agents[0].DefaultSlingFormula
+		if (own == nil) != (tc.own == nil) || (own != nil && *own != *tc.own) {
+			t.Fatalf("%s: own default_sling_formula = %v, want %v", tc.name, own, tc.own)
+		}
+		agent := findAgent(t, readExpandedTOML(t, path), "coder")
+		if got := agent.EffectiveDefaultSlingFormula(); got != tc.wantEffective {
+			t.Fatalf("%s: effective formula = %q, want %q", tc.name, got, tc.wantEffective)
+		}
+	}
+}
+
+func TestUpdateAgentDefaultSlingFormulaConventionAgent(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTOML(t, dir, `[workspace]
+
+[[patches.agent]]
+name = "coder"
+default_sling_formula = "from-patch"
+idle_timeout = "1h"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "pack.toml"), []byte("[pack]\nname = \"test-city\"\nschema = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentDir := filepath.Join(dir, "agents", "coder")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentTomlPath := filepath.Join(agentDir, "agent.toml")
+	if err := os.WriteFile(agentTomlPath, []byte("nudge = \"look around\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	if err := ed.UpdateAgent("coder", slingFormulaUpdate(formulaPtr("mol-review"))); err != nil {
+		t.Fatalf("UpdateAgent: %v", err)
+	}
+	// The patch would win over agent.toml, so its value goes; the rest stays.
+	patches := readTOML(t, path).Patches.Agents
+	if len(patches) != 1 || patches[0].DefaultSlingFormula != nil || patches[0].IdleTimeout == nil {
+		t.Fatalf("patches = %+v, want only the formula removed", patches)
+	}
+	agent := findAgent(t, readExpandedTOML(t, path), "coder")
+	if got := agent.EffectiveDefaultSlingFormula(); got != "mol-review" {
+		t.Fatalf("effective formula = %q, want mol-review", got)
+	}
+	if agent.Nudge != "look around" {
+		t.Fatalf("nudge = %q, want it kept", agent.Nudge)
+	}
+
+	if err := ed.UpdateAgent("coder", slingFormulaUpdate(formulaPtr(""))); err != nil {
+		t.Fatalf("UpdateAgent empty: %v", err)
+	}
+	if data := string(mustReadFile(t, agentTomlPath)); !strings.Contains(data, `default_sling_formula = ""`) {
+		t.Fatalf("agent.toml = %q, want an explicit empty formula", data)
+	}
+
+	if err := ed.UpdateAgent("coder", slingFormulaUpdate(nil)); err != nil {
+		t.Fatalf("UpdateAgent null: %v", err)
+	}
+	if data := string(mustReadFile(t, agentTomlPath)); strings.Contains(data, "default_sling_formula") {
+		t.Fatalf("agent.toml = %q, want the formula removed", data)
+	}
+}
+
+func TestDefaultSlingFormulaRejectsWhitespace(t *testing.T) {
+	path := writeTOML(t, t.TempDir(), "[workspace]\n\n[[agent]]\nname = \"coder\"\nprovider = \"claude\"\n")
+	before := string(mustReadFile(t, path))
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	for _, formula := range []string{" ", "mol review", "mol-review\n"} {
+		if err := ed.UpdateAgent("coder", slingFormulaUpdate(&formula)); !errors.Is(err, configedit.ErrValidation) {
+			t.Errorf("UpdateAgent(%q) error = %v, want ErrValidation", formula, err)
+		}
+		if err := ed.SetAgentPatch(config.AgentPatch{Name: "coder", DefaultSlingFormula: &formula}); !errors.Is(err, configedit.ErrValidation) {
+			t.Errorf("SetAgentPatch(%q) error = %v, want ErrValidation", formula, err)
+		}
+	}
+	if got := string(mustReadFile(t, path)); got != before {
+		t.Errorf("city.toml changed after rejected writes:\n%s", got)
+	}
+}
+
 func TestUpdateAgentSchema2RejectsRigScopeConventionAgentBeforeWrite(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTOML(t, dir, "[workspace]\n")

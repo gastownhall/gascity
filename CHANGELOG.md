@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The HTTP API reads and changes an agent's `default_sling_formula`.**
+  `PATCH /v0/city/{cityName}/agent/{base}` takes the field for the city's own
+  agents: a name sets it, an empty string means no formula, and `null` removes
+  the agent's own value so that the pack or `[agent_defaults]` value applies
+  again. `PUT /v0/city/{cityName}/patches/agents` takes it for agents that come
+  from a pack. The agent list and the single agent now report the formula in
+  effect. A name with whitespace is refused with 400; whether the formula
+  exists is checked by sling, as for a value written by hand. Before, the field
+  could be changed only by editing the config files.
+
 ### Fixed
 
 - **gc commands keep using the controller's storage containment check while a

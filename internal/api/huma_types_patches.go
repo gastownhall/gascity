@@ -37,15 +37,16 @@ func (i *AgentPatchGetQualifiedInput) QualifiedName() string {
 type AgentPatchSetInput struct {
 	CityScope
 	Body struct {
-		Dir       string            `json:"dir,omitempty" doc:"Agent directory scope (legacy targeting key; prefer rig)."`
-		Rig       string            `json:"rig,omitempty" doc:"Rig targeting key. \"*\" matches the agent name across all rigs and city. Mutually exclusive with dir."`
-		Name      string            `json:"name,omitempty" doc:"Agent name."`
-		Provider  *string           `json:"provider,omitempty" doc:"Override the agent's provider."`
-		WorkDir   *string           `json:"work_dir,omitempty" doc:"Override session working directory."`
-		TmuxAlias *string           `json:"tmux_alias,omitempty" doc:"Override tmux session name template."`
-		Scope     *string           `json:"scope,omitempty" doc:"Override agent scope."`
-		Suspended *bool             `json:"suspended,omitempty" doc:"Override suspended state."`
-		Env       map[string]string `json:"env,omitempty" doc:"Override environment variables."`
+		Dir                 string            `json:"dir,omitempty" doc:"Agent directory scope (legacy targeting key; prefer rig)."`
+		Rig                 string            `json:"rig,omitempty" doc:"Rig targeting key. \"*\" matches the agent name across all rigs and city. Mutually exclusive with dir."`
+		Name                string            `json:"name,omitempty" doc:"Agent name."`
+		Provider            *string           `json:"provider,omitempty" doc:"Override the agent's provider."`
+		WorkDir             *string           `json:"work_dir,omitempty" doc:"Override session working directory."`
+		TmuxAlias           *string           `json:"tmux_alias,omitempty" doc:"Override tmux session name template."`
+		Scope               *string           `json:"scope,omitempty" doc:"Override agent scope."`
+		Suspended           *bool             `json:"suspended,omitempty" doc:"Override suspended state."`
+		DefaultSlingFormula *string           `json:"default_sling_formula,omitempty" doc:"Override the formula that sling applies to beads routed to the agent. An empty string means no formula."`
+		Env                 map[string]string `json:"env,omitempty" doc:"Override environment variables."`
 	}
 }
 

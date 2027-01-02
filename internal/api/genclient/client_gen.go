@@ -2236,6 +2236,9 @@ type AgentPatch struct {
 
 // AgentPatchSetInputBody defines model for AgentPatchSetInputBody.
 type AgentPatchSetInputBody struct {
+	// DefaultSlingFormula Override the formula that sling applies to beads routed to the agent. An empty string means no formula.
+	DefaultSlingFormula *string `json:"default_sling_formula,omitempty"`
+
 	// Dir Agent directory scope (legacy targeting key; prefer rig).
 	Dir *string `json:"dir,omitempty"`
 
@@ -2274,13 +2277,16 @@ type AgentResponse struct {
 	Available      bool                         `json:"available"`
 	ContextPct     *int64                       `json:"context_pct,omitempty"`
 	ContextWindow  *int64                       `json:"context_window,omitempty"`
-	Description    *string                      `json:"description,omitempty"`
-	DisplayName    *string                      `json:"display_name,omitempty"`
-	LastOutput     *string                      `json:"last_output,omitempty"`
-	Model          *string                      `json:"model,omitempty"`
-	Name           string                       `json:"name"`
-	Pack           *string                      `json:"pack,omitempty"`
-	PackDerived    bool                         `json:"pack_derived"`
+
+	// DefaultSlingFormula Formula in effect that sling applies to beads routed to this agent, whether set on the agent or inherited. Absent when none applies.
+	DefaultSlingFormula *string `json:"default_sling_formula,omitempty"`
+	Description         *string `json:"description,omitempty"`
+	DisplayName         *string `json:"display_name,omitempty"`
+	LastOutput          *string `json:"last_output,omitempty"`
+	Model               *string `json:"model,omitempty"`
+	Name                string  `json:"name"`
+	Pack                *string `json:"pack,omitempty"`
+	PackDerived         bool    `json:"pack_derived"`
 
 	// Pool Qualified name of the configured pool this row belongs to. Equals name on the row for an on-demand pool that has no live session.
 	Pool          *string               `json:"pool,omitempty"`
@@ -2302,6 +2308,9 @@ type AgentResponseActivitySource string
 
 // AgentUpdateInputBody defines model for AgentUpdateInputBody.
 type AgentUpdateInputBody struct {
+	// DefaultSlingFormula Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one.
+	DefaultSlingFormula *string `json:"default_sling_formula,omitempty"`
+
 	// Provider Provider name.
 	Provider *string `json:"provider,omitempty"`
 
@@ -2314,6 +2323,9 @@ type AgentUpdateInputBody struct {
 
 // AgentUpdateQualifiedInputBody defines model for AgentUpdateQualifiedInputBody.
 type AgentUpdateQualifiedInputBody struct {
+	// DefaultSlingFormula Formula that sling applies to beads routed to this agent. Omit to leave it unchanged; null removes the agent's own value so that an inherited default applies again; an empty string means no formula. The formula is not looked up here: sling reports a missing one.
+	DefaultSlingFormula *string `json:"default_sling_formula,omitempty"`
+
 	// Provider Provider name.
 	Provider *string `json:"provider,omitempty"`
 

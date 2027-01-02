@@ -540,6 +540,9 @@ func (f *fakeMutatorState) UpdateAgent(name string, patch AgentUpdate) error {
 			if patch.Suspended != nil {
 				f.cfg.Agents[i].Suspended = *patch.Suspended
 			}
+			if patch.DefaultSlingFormula != nil {
+				f.cfg.Agents[i].DefaultSlingFormula = *patch.DefaultSlingFormula
+			}
 			return nil
 		}
 	}

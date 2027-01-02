@@ -156,6 +156,36 @@ func TestHandleAgentPatchSet_Provider(t *testing.T) {
 	}
 }
 
+// TestHandleAgentPatchSet_DefaultSlingFormula verifies that the override is
+// stored, and that an empty formula ("none") stays apart from an omitted one.
+func TestHandleAgentPatchSet_DefaultSlingFormula(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"name", `{"name":"worker","default_sling_formula":"mol-review"}`, "mol-review"},
+		{"empty", `{"name":"worker","default_sling_formula":""}`, ""},
+		{"omitted", `{"name":"worker","suspended":true}`, "<nil>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFakeMutatorState(t)
+			h := newTestCityHandler(t, fs)
+
+			req := httptest.NewRequest("PUT", cityURL(fs, "/patches/agents"), strings.NewReader(tc.body))
+			req.Header.Set("X-GC-Request", "true")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
+			}
+			got := "<nil>"
+			if formula := fs.cfg.Patches.Agents[0].DefaultSlingFormula; formula != nil {
+				got = *formula
+			}
+			if got != tc.want {
+				t.Errorf("default_sling_formula = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestHandleAgentPatchSet_Rig verifies PUT /patches/agents wires the new rig
 // targeting key (including the "*" wildcard) through to the stored patch, and
 // that such a patch round-trips through GET and DELETE addressed by its

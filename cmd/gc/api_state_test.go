@@ -3429,12 +3429,16 @@ func TestControllerStateMutationsPokeController(t *testing.T) {
 		{
 			name: "update agent",
 			mutate: func(cs *controllerState) error {
-				return cs.UpdateAgent("rig1/worker", api.AgentUpdate{Provider: "codex", Scope: "rig", Suspended: boolPtr(true)})
+				formula := stringPtr("mol-review")
+				return cs.UpdateAgent("rig1/worker", api.AgentUpdate{Provider: "codex", Scope: "rig", Suspended: boolPtr(true), DefaultSlingFormula: &formula})
 			},
 			verify: func(t *testing.T, cfg *config.City, _ string) {
 				t.Helper()
 				if cfg.Agents[0].Provider != "codex" || cfg.Agents[0].Scope != "rig" || !cfg.Agents[0].Suspended {
 					t.Fatalf("updated agent = %+v, want provider/scope/suspended", cfg.Agents[0])
+				}
+				if got := cfg.Agents[0].EffectiveDefaultSlingFormula(); got != "mol-review" {
+					t.Fatalf("default sling formula = %q, want mol-review", got)
 				}
 			},
 		},

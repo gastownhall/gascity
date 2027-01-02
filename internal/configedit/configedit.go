@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/config"
@@ -618,6 +619,10 @@ func stripAgentPatchUpdate(cfg *config.City, name string, patch AgentUpdate) boo
 				p.Suspended = nil
 				patchModified = true
 			}
+			if patch.DefaultSlingFormula != nil && p.DefaultSlingFormula != nil {
+				p.DefaultSlingFormula = nil
+				patchModified = true
+			}
 		}
 		if patchModified {
 			modified = true
@@ -1018,6 +1023,13 @@ func writeLocalDiscoveredAgentUpdate(fs fsys.FS, cityRoot string, agent config.A
 	if patch.Suspended != nil {
 		values["suspended"] = *patch.Suspended
 	}
+	if patch.DefaultSlingFormula != nil {
+		if formula := *patch.DefaultSlingFormula; formula != nil {
+			values["default_sling_formula"] = *formula
+		} else {
+			delete(values, "default_sling_formula")
+		}
+	}
 
 	// An empty merged convention config means there is no durable agent.toml
 	// content to preserve; the prompt scaffold still defines the agent.
@@ -1096,6 +1108,21 @@ type AgentUpdate struct {
 	Provider  string
 	Scope     string
 	Suspended *bool
+	// DefaultSlingFormula has the same shape as ProviderUpdate.Base. Outer
+	// non-nil: the update touches the field. Inner may be nil (remove the
+	// agent's own value, so the pack or [agent_defaults] value applies again)
+	// or a pointer to a string ("" for no formula, or a formula name).
+	DefaultSlingFormula **string
+}
+
+// validateDefaultSlingFormula rejects names that no formula file can have. It
+// does not check that the formula exists: like a hand-written config, the value
+// may name a formula that is added later, and sling reports a missing one.
+func validateDefaultSlingFormula(formula *string) error {
+	if formula != nil && strings.ContainsFunc(*formula, unicode.IsSpace) {
+		return fmt.Errorf("%w: default_sling_formula %q must not contain whitespace", ErrValidation, *formula)
+	}
+	return nil
 }
 
 func (e *Editor) loadExpandedForEdit() (*config.City, *config.City, error) {
@@ -1146,6 +1173,12 @@ func (e *Editor) commitLocalDiscoveredAgentUpdate(cityRoot string, agent config.
 // UpdateAgent partially updates an existing agent. It loads raw and expanded
 // config for provenance detection; pack-derived agents return a clear error.
 func (e *Editor) UpdateAgent(name string, patch AgentUpdate) error {
+	if patch.DefaultSlingFormula != nil {
+		if err := validateDefaultSlingFormula(*patch.DefaultSlingFormula); err != nil {
+			return err
+		}
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -1205,6 +1238,9 @@ func applyAgentUpdate(agent *config.Agent, patch AgentUpdate) {
 	}
 	if patch.Suspended != nil {
 		agent.Suspended = *patch.Suspended
+	}
+	if patch.DefaultSlingFormula != nil {
+		agent.DefaultSlingFormula = *patch.DefaultSlingFormula
 	}
 }
 
@@ -1481,6 +1517,9 @@ func (e *Editor) DeleteProvider(name string) error {
 func (e *Editor) SetAgentPatch(patch config.AgentPatch) error {
 	return e.Edit(func(cfg *config.City) error {
 		if err := patch.Validate(); err != nil {
+			return err
+		}
+		if err := validateDefaultSlingFormula(patch.DefaultSlingFormula); err != nil {
 			return err
 		}
 		target := patch.TargetQualifiedName()
