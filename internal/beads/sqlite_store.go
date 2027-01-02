@@ -1619,6 +1619,12 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 		where = append(where, "b.id IN (SELECT m.bead_id FROM metadata m WHERE m.meta_key=? AND m.meta_value=?)")
 		args = append(args, k, v)
 	}
+	if q.HasMetadataKey != "" {
+		// In SQL like every other filter, so a pushed LIMIT stays exact
+		// (sqliteListCanPushLimit). It reads the same index by its key prefix.
+		where = append(where, "b.id IN (SELECT m.bead_id FROM metadata m WHERE m.meta_key=?)")
+		args = append(args, q.HasMetadataKey)
+	}
 	sqlText := "SELECT " + projection + " FROM beads b"
 	if len(where) > 0 {
 		sqlText += " WHERE " + strings.Join(where, " AND ")

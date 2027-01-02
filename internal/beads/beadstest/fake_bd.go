@@ -262,6 +262,9 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 	if v, ok := lastFlag(flags, "--parent"); ok {
 		query.ParentID = v
 	}
+	if v, ok := lastFlag(flags, "--has-metadata-key"); ok {
+		query.HasMetadataKey = v
+	}
 	for _, kv := range flags["--metadata-field"] {
 		k, v, _ := strings.Cut(kv, "=")
 		if query.Metadata == nil {

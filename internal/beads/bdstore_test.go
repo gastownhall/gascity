@@ -6910,3 +6910,18 @@ func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
 		})
 	}
 }
+
+func TestBdStoreListPushesMetadataKey(t *testing.T) {
+	var got []string
+	store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) { got = args; return []byte(`[]`), nil })
+	if _, err := store.List(beads.ListQuery{HasMetadataKey: "provider_terminal_error", IncludeClosed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(got, " "), "--has-metadata-key provider_terminal_error") {
+		t.Fatalf("args = %q", got)
+	}
+}
+
+func TestBdStoreMetadataKeyConformance(t *testing.T) {
+	beadstest.RunListHasMetadataKey(t, func() beads.Store { return beadstest.NewFakeBd().NewBdStore() })
+}

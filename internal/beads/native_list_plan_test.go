@@ -15,7 +15,7 @@ func TestNativeDoltStoreListSendsItsPlan(t *testing.T) {
 		{Label: "gc:session"},
 		{Assignee: "worker", Status: "open"},
 		{Type: "message", Assignees: []string{"worker", "gc-1"}},
-		{Metadata: map[string]string{"alias": "worker"}, IncludeClosed: true, TierMode: TierBoth},
+		{Metadata: map[string]string{"alias": "worker"}, HasMetadataKey: "terminal", IncludeClosed: true, TierMode: TierBoth},
 		{Status: "in_progress", Assignees: []string{"worker"}},
 	}
 	for _, query := range queries {
@@ -54,6 +54,7 @@ func TestNativeListRequestKeyed(t *testing.T) {
 		{"assignee", issueops.ListRequest{Assignee: "worker"}, true},
 		{"label", issueops.ListRequest{Labels: []string{"gc:session"}}, true},
 		{"metadata", issueops.ListRequest{MetadataFields: map[string]string{"alias": "worker"}}, true},
+		{"metadata key", issueops.ListRequest{HasMetadataKey: "terminal"}, true},
 		{"created before", issueops.ListRequest{CreatedBefore: &created}, true},
 		{"status", issueops.ListRequest{Status: "in_progress"}, true},
 		{"type", issueops.ListRequest{IssueType: "session"}, true},
@@ -94,7 +95,7 @@ func TestNativeDoltStoreCountsListRequests(t *testing.T) {
 
 func nativeListRequestsEqual(a, b issueops.ListRequest) bool {
 	if a.Status != b.Status || a.IssueType != b.IssueType || a.Assignee != b.Assignee ||
-		a.ParentID != b.ParentID || a.SortBy != b.SortBy || a.Reverse != b.Reverse ||
+		a.ParentID != b.ParentID || a.HasMetadataKey != b.HasMetadataKey || a.SortBy != b.SortBy || a.Reverse != b.Reverse ||
 		a.AllFlag != b.AllFlag || a.IncludeEphemeral != b.IncludeEphemeral || a.IncludeInfra != b.IncludeInfra ||
 		a.IncludeGates != b.IncludeGates || a.IncludeTemplates != b.IncludeTemplates {
 		return false

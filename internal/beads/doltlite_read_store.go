@@ -949,7 +949,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		// this fetch; a SQL LIMIT cut before that filter would silently drop
 		// page rows, so seeked reads fetch unbounded and let the Go
 		// filter+sort+limit below cut the exact page.
-		if query.SeekAfter != nil {
+		if query.SeekAfter != nil || query.HasMetadataKey != "" {
 			tableLimit = 0
 		}
 		// A before-filter admits NULL-julianday rows into the SQL result (see
@@ -977,6 +977,15 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 	if len(query.Metadata) > 0 {
 		merged = filterDoltliteMetadata(merged, query.Metadata)
 	}
+	if query.HasMetadataKey != "" {
+		filtered := merged[:0]
+		for _, row := range merged {
+			if _, ok := row.Metadata[query.HasMetadataKey]; ok {
+				filtered = append(filtered, row)
+			}
+		}
+		merged = filtered
+	}
 	merged = filterDoltliteBeforeTimes(merged, query)
 	if orderBy == "" {
 		sortBeadsForQuery(merged, doltliteSortOrder(query.Sort))
@@ -1002,6 +1011,7 @@ func doltliteCanSelectBoundedTopN(query ListQuery, sets []doltliteTableSet, extr
 		extraWhere == "" &&
 		query.ParentID == "" &&
 		len(query.Metadata) == 0 &&
+		query.HasMetadataKey == "" &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
 		query.SeekAfter == nil
