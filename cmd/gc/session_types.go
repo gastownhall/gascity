@@ -356,7 +356,15 @@ const (
 	// longer than crash-loop quarantine because immediate retries cannot help;
 	// 30m limits noisy respawn cycles for common minute-scale provider limits
 	// while still re-detecting and re-quarantining during longer windows.
+	// It is the floor of the hold: rateLimitQuarantineUntil adds a
+	// per-session offset in [0, rateLimitQuarantineJitter).
 	defaultRateLimitQuarantineDuration = 30 * time.Minute
+
+	// rateLimitQuarantineJitter spreads the wake instants of sessions
+	// rate-limited on the same tick, so they do not respawn in lockstep
+	// into the provider limit they just hit (#3279). No hold is longer than
+	// twice the floor.
+	rateLimitQuarantineJitter = 30 * time.Minute
 
 	// defaultMaxWakeAttempts is how many consecutive wake failures before
 	// quarantine.
