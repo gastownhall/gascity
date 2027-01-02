@@ -6945,6 +6945,32 @@ func TestResolveStableSupervisorBinaryPath(t *testing.T) {
 	}
 }
 
+func TestHomebrewStableBinaryCandidates(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX paths")
+	}
+	for _, tc := range []struct {
+		exe  string
+		want []string
+	}{
+		{"/home/linuxbrew/.linuxbrew/Cellar/gascity/1.6.2/bin/gc", []string{"/home/linuxbrew/.linuxbrew/opt/gascity/bin/gc", "/home/linuxbrew/.linuxbrew/bin/gc"}},
+		{"/opt/homebrew/Cellar/gascity/1.6.2_1/bin/gc", []string{"/opt/homebrew/opt/gascity/bin/gc", "/opt/homebrew/bin/gc"}},
+		{"/home/u/.linuxbrew/Cellar/gascity/1.6.2/bin/../bin/gc", []string{"/home/u/.linuxbrew/opt/gascity/bin/gc", "/home/u/.linuxbrew/bin/gc"}},
+		// Not a keg's bin directory, no version directory, not under a
+		// Cellar, or relative: no candidates.
+		{"/home/linuxbrew/.linuxbrew/Cellar/gascity/1.6.2/libexec/gc", nil},
+		{"/home/linuxbrew/.linuxbrew/Cellar/gascity/bin/gc", nil},
+		{"/nix/store/abc-gascity-1.6.2/bin/gc", nil},
+		{"/usr/local/bin/gc", nil},
+		{"/bin/gc", nil},
+		{"Cellar/gascity/1.6.2/bin/gc", nil},
+	} {
+		if got := homebrewStableBinaryCandidates(tc.exe); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+			t.Errorf("homebrewStableBinaryCandidates(%q) = %q, want %q", tc.exe, got, tc.want)
+		}
+	}
+}
+
 func TestBuildSupervisorServiceDataPrefersUserLocalBinExecPath(t *testing.T) {
 	if goruntime.GOOS == "windows" {
 		t.Skip("symlink behavior not exercised on windows here")
