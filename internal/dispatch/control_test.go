@@ -488,6 +488,229 @@ func TestProcessRetryControlHardFail(t *testing.T) {
 	}
 }
 
+// TestProcessControlClosesRetryCanceledWhenAttemptCanceled pins that a retry
+// control whose latest attempt closed gc.outcome=canceled settles as canceled:
+// no error, no further attempt and no failure recorded, whatever attempts are
+// left and whatever gc.on_exhausted says.
+func TestProcessControlClosesRetryCanceledWhenAttemptCanceled(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name            string
+		maxAttempts     string
+		onExhausted     string
+		failedAttempts  int
+		attemptMetadata map[string]string
+		wantLog         string
+	}{
+		{
+			name:        "first attempt",
+			maxAttempts: "3",
+			onExhausted: "hard_fail",
+			wantLog:     `[{"action":"canceled","attempt":"1","outcome":"canceled"}]`,
+		},
+		{
+			name:           "attempt after a transient failure",
+			maxAttempts:    "3",
+			onExhausted:    "hard_fail",
+			failedAttempts: 1,
+			wantLog:        `[{"action":"retry","attempt":"1","outcome":"transient","reason":"rate_limited"},{"action":"canceled","attempt":"2","outcome":"canceled"}]`,
+		},
+		{
+			name:        "only attempt",
+			maxAttempts: "1",
+			onExhausted: "hard_fail",
+			wantLog:     `[{"action":"canceled","attempt":"1","outcome":"canceled"}]`,
+		},
+		{
+			name:        "only attempt with soft_fail",
+			maxAttempts: "1",
+			onExhausted: "soft_fail",
+			wantLog:     `[{"action":"canceled","attempt":"1","outcome":"canceled"}]`,
+		},
+		{
+			name:        "required artifact never written",
+			maxAttempts: "3",
+			onExhausted: "hard_fail",
+			attemptMetadata: map[string]string{
+				"gc.required_artifact": filepath.Join(t.TempDir(), "never-written.md"),
+			},
+			wantLog: `[{"action":"canceled","attempt":"1","outcome":"canceled"}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := beads.NewMemStore()
+			graph := beadstest.Graph(store)
+			opts := ProcessOptions{Work: beadstest.Work(store)}
+
+			root := mustCreate(t, store, beads.Bead{
+				Title:    "workflow",
+				Metadata: map[string]string{"gc.kind": "workflow"},
+			})
+			control := mustCreate(t, store, beads.Bead{
+				Title: "review",
+				Metadata: map[string]string{
+					"gc.kind":                   "retry",
+					"gc.root_bead_id":           root.ID,
+					"gc.step_ref":               "mol-test.review",
+					"gc.step_id":                "review",
+					"gc.max_attempts":           tc.maxAttempts,
+					"gc.on_exhausted":           tc.onExhausted,
+					"gc.source_step_spec":       `{"id":"review","title":"Review","type":"task","retry":{"max_attempts":3}}`,
+					"gc.control_epoch":          "1",
+					"gc.controller_error":       "previous invalid connection: i/o timeout",
+					"gc.controller_error_class": "transient",
+					"gc.controller_retryable":   "true",
+				},
+			})
+			attemptMetadata := map[string]string{
+				"gc.root_bead_id": root.ID,
+				"gc.step_ref":     "mol-test.review.attempt.1",
+				"gc.attempt":      "1",
+			}
+			for key, value := range tc.attemptMetadata {
+				attemptMetadata[key] = value
+			}
+			attempt := mustCreate(t, store, beads.Bead{Title: "review attempt 1", Metadata: attemptMetadata})
+			mustDep(t, store, control.ID, attempt.ID, "blocks")
+
+			for i := 0; i < tc.failedAttempts; i++ {
+				if _, err := store.CloseAll([]string{attempt.ID}, map[string]string{
+					"gc.outcome":        "fail",
+					"gc.failure_class":  "transient",
+					"gc.failure_reason": "rate_limited",
+				}); err != nil {
+					t.Fatalf("close failed attempt: %v", err)
+				}
+				if result, err := ProcessControl(graph, mustGet(t, store, control.ID), opts); err != nil || result.Action != "retry" {
+					t.Fatalf("ProcessControl(failed attempt) = %+v, %v, want retry", result, err)
+				}
+				next, err := findLatestAttempt(graph, mustGet(t, store, control.ID))
+				if err != nil || next.ID == attempt.ID {
+					t.Fatalf("latest attempt = %q, %v, want a new attempt", next.ID, err)
+				}
+				attempt = next
+			}
+
+			if _, err := store.CloseAll([]string{attempt.ID}, map[string]string{"gc.outcome": "canceled"}); err != nil {
+				t.Fatalf("close canceled attempt: %v", err)
+			}
+			before := mustGet(t, store, control.ID)
+
+			result, err := ProcessControl(graph, before, opts)
+			if err != nil {
+				t.Fatalf("ProcessControl: %v", err)
+			}
+			if !result.Processed || result.Action != "canceled" || result.Created != 0 {
+				t.Fatalf("result = %+v, want processed canceled with nothing created", result)
+			}
+
+			after := mustGet(t, store, control.ID)
+			if after.Status != "closed" || after.Metadata["gc.outcome"] != "canceled" {
+				t.Fatalf("control = status %q outcome %q, want closed/canceled", after.Status, after.Metadata["gc.outcome"])
+			}
+			if got := after.Metadata["gc.attempt_log"]; got != tc.wantLog {
+				t.Errorf("gc.attempt_log = %s, want %s", got, tc.wantLog)
+			}
+			for _, key := range []string{
+				"gc.failure_class",
+				"gc.failure_reason",
+				"gc.failed_attempt",
+				"gc.final_disposition",
+				"gc.controller_error",
+				"gc.controller_error_class",
+				"gc.controller_retryable",
+			} {
+				if got := after.Metadata[key]; got != "" {
+					t.Errorf("%s = %q, want empty on a canceled control", key, got)
+				}
+			}
+			if got, want := after.Metadata["gc.control_epoch"], before.Metadata["gc.control_epoch"]; got != want {
+				t.Errorf("gc.control_epoch = %q, want %q", got, want)
+			}
+			latest, err := findLatestAttempt(graph, after)
+			if err != nil || latest.ID != attempt.ID {
+				t.Errorf("latest attempt = %q, %v, want the canceled attempt %q", latest.ID, err, attempt.ID)
+			}
+
+			again, err := ProcessControl(graph, after, opts)
+			if err != nil || again.Processed {
+				t.Fatalf("second ProcessControl = %+v, %v, want no change", again, err)
+			}
+		})
+	}
+}
+
+// TestProcessControlCanceledRetryDoesNotAbortScope pins that a retry control
+// closed as canceled settles its scope like any other member that did not fail:
+// open siblings keep running, and the last member to close closes the body.
+func TestProcessControlCanceledRetryDoesNotAbortScope(t *testing.T) {
+	t.Parallel()
+	store := beads.NewMemStore()
+
+	root := mustCreate(t, store, beads.Bead{
+		Title:    "workflow",
+		Metadata: map[string]string{"gc.kind": "workflow"},
+	})
+	scopeBody := mustCreate(t, store, beads.Bead{
+		Title: "review iteration",
+		Metadata: map[string]string{
+			"gc.kind":         "scope",
+			"gc.root_bead_id": root.ID,
+			"gc.step_ref":     "mol-test.review-loop.iteration.1",
+			"gc.scope_role":   "body",
+		},
+	})
+	var controls []string
+	for _, step := range []string{"apply-fixes", "update-docs"} {
+		ref := "mol-test.review-loop.iteration.1." + step
+		control := mustCreate(t, store, beads.Bead{
+			Title: step,
+			Metadata: map[string]string{
+				"gc.kind":             "retry",
+				"gc.root_bead_id":     root.ID,
+				"gc.step_ref":         ref,
+				"gc.step_id":          step,
+				"gc.scope_ref":        "mol-test.review-loop.iteration.1",
+				"gc.scope_role":       "member",
+				"gc.on_fail":          "abort_scope",
+				"gc.max_attempts":     "3",
+				"gc.on_exhausted":     "hard_fail",
+				"gc.source_step_spec": fmt.Sprintf(`{"id":%q,"title":%q,"type":"task","retry":{"max_attempts":3}}`, step, step),
+				"gc.control_epoch":    "1",
+			},
+		})
+		attempt := mustCreate(t, store, beads.Bead{
+			Title: step + " attempt 1",
+			Metadata: map[string]string{
+				"gc.root_bead_id": root.ID,
+				"gc.step_ref":     ref + ".attempt.1",
+				"gc.attempt":      "1",
+				"gc.outcome":      "canceled",
+			},
+		})
+		mustClose(t, store, attempt.ID)
+		mustDep(t, store, control.ID, attempt.ID, "blocks")
+		mustDep(t, store, scopeBody.ID, control.ID, "blocks")
+		controls = append(controls, control.ID)
+	}
+
+	for i, wantBody := range []string{"open", "closed"} {
+		result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, controls[i]), ProcessOptions{Work: beadstest.Work(store)})
+		if err != nil {
+			t.Fatalf("ProcessControl(control %d): %v", i, err)
+		}
+		if result.Action != "canceled" || result.Skipped != 0 {
+			t.Fatalf("result = %+v, want canceled with no sibling skipped", result)
+		}
+		body := mustGet(t, store, scopeBody.ID)
+		if body.Status != wantBody || body.Metadata["gc.outcome"] == "fail" {
+			t.Fatalf("scope body after control %d = status %q outcome %q, want %s and not failed", i, body.Status, body.Metadata["gc.outcome"], wantBody)
+		}
+	}
+}
+
 func TestProcessRetryControlTransientRetry(t *testing.T) {
 	t.Parallel()
 	store := beads.NewMemStore()
