@@ -25,6 +25,7 @@ go_library(
         "reader_context.go",
         "reader_each.go",
         "reader_history_tail.go",
+        "reader_history_walk.go",
         "reader_since.go",
         "recorder.go",
         "rename_linux.go",

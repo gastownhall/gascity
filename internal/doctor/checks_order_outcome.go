@@ -1,7 +1,6 @@
 package doctor
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -199,8 +198,35 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 		return result
 	}
 
+	// Exclude unmonitored orders before reading so they cannot prolong the walk.
+	suspendedRigs := orderFiringCurrentSuspendedRigs(c.cfg, cityPath)
+	floor, _, _ := orderDispatchFloor(c.cfg, len(orderDispatchRing(allOrders, suspendedRigs)))
+	var monitoredOrders []orders.Order
+	horizons := make(map[string]time.Duration)
+	cronIntervals := make(map[string]time.Duration)
+	for _, order := range allOrders {
+		if (order.Trigger != "cron" && order.Trigger != "cooldown") ||
+			orderFiringCurrentOrderSuspended(suspendedRigs, order) {
+			continue
+		}
+		monitoredOrders = append(monitoredOrders, order)
+		// An invalid cadence is order-firing-current's finding. It must not
+		// prevent outcome inspection; the minimum horizon still applies.
+		expected, err := expectedIntervalForOrder(order, cronIntervals)
+		horizon := orderOutcomeMinHorizon
+		if err == nil {
+			horizon = max(horizon, time.Duration(c.threshold+1)*max(expected, floor))
+		}
+		horizons[order.ScopedName()] = horizon
+	}
+	if len(monitoredOrders) == 0 {
+		result.Status = StatusOK
+		result.Message = "no cron or cooldown orders"
+		return result
+	}
+
 	eventPath := filepath.Join(cityPath, citylayout.RuntimeRoot, "events.jsonl")
-	log, err := readOrderOutcomeLog(ctx, eventPath)
+	log, err := readOrderOutcomeLog(ctx, eventPath, horizons, c.threshold, c.grace)
 	if err != nil {
 		result.Status = StatusError
 		result.Message = fmt.Sprintf("read order outcome events: %v", err)
@@ -208,26 +234,24 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 	}
 
 	worst := StatusOK
-	monitored := 0
 	failing := 0
 	var firstFailingHint string
-	suspendedRigs := orderFiringCurrentSuspendedRigs(c.cfg, cityPath)
 
-	for _, order := range allOrders {
-		// Manual and event-triggered orders are out of scope by construction,
-		// matching the sibling check. This is what keeps a manual order that was
-		// abandoned mid-failure from alarming forever, with no recency heuristic
-		// needed: it simply is not in the monitored set.
-		if order.Trigger != "cron" && order.Trigger != "cooldown" {
-			continue
-		}
-		if orderFiringCurrentOrderSuspended(suspendedRigs, order) {
-			continue
-		}
-		monitored++
-
+	for _, order := range monitoredOrders {
 		streak, lastMessage, sawOutcome, skipped := consecutiveOrderFailures(log.bySubject[order.ScopedName()], order.ScopedName(), log.starts, c.grace)
 		status, detail := classifyOrderOutcome(order, streak, c.threshold, lastMessage, sawOutcome, skipped)
+		if log.bounded[order.ScopedName()] {
+			since := log.since[order.ScopedName()].UTC().Format(time.RFC3339)
+			switch {
+			case !sawOutcome:
+				detail = fmt.Sprintf("%s: no outcomes since %s", orderDisplayName(order), since)
+			case streak >= c.threshold:
+				detail = strings.Replace(detail, fmt.Sprintf(": %d consecutive failures", streak),
+					fmt.Sprintf(": at least %d consecutive failures", streak), 1)
+			default:
+				detail += "; read back to " + since
+			}
+		}
 		worst = worseStatus(worst, status)
 		result.Details = append(result.Details, detail)
 		if status != StatusOK {
@@ -243,12 +267,6 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 	}
 
-	if monitored == 0 {
-		result.Status = StatusOK
-		result.Message = "no cron or cooldown orders"
-		return result
-	}
-
 	result.Status = worst
 	if worst == StatusOK {
 		result.Message = "all scheduled orders succeeding"
@@ -259,53 +277,175 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 	return result
 }
 
-// orderOutcomeLog is everything order-outcome-healthy needs from the event log,
-// gathered in a single read.
+// The floor tolerates dispatch delays under load. Weekly and monthly orders
+// have longer horizons and can legitimately require many archives.
+const orderOutcomeMinHorizon = 24 * time.Hour
+
+// orderOutcomeLog holds the inspected trailing outcomes in ascending Seq order.
+// bounded distinguishes a partial streak from one whose preceding success (or
+// the beginning of retained history) was reached.
 type orderOutcomeLog struct {
-	// bySubject holds each order's order.completed and order.failed events in
-	// Seq order, keyed by the order's scoped name.
 	bySubject map[string][]events.Event
-	// starts holds every controller.started timestamp — see nearControllerStart.
-	starts []time.Time
+	starts    []time.Time
+	bounded   map[string]bool
+	since     map[string]time.Time
 }
 
-// readOrderOutcomeLog reads order.completed, order.failed and controller.started
-// in ONE pass over the log. The log is not rotated in practice and reached
-// 151MB, so each extra pass cost ~30s; the events reader screens raw lines by
-// type before decoding, which is what keeps a single pass cheap.
+type orderOutcomeScan struct {
+	newestFirst   []events.Event
+	horizon       time.Duration
+	cutoff        time.Time
+	oldestFailure time.Time
+	success       bool
+	horizonClosed bool
+	done          bool
+	bounded       bool
+}
+
+// readOrderOutcomeLog walks rotated history newest-first, screening raw event
+// types before decoding. A success decides an order; a threshold of failures
+// decides it only after their controller-start grace windows have been read.
+// An order without enough evidence stops at its own cadence-derived horizon.
 //
-// The read stops early, returning an error, once ctx reports the check
-// abandoned. A nil ctx is never abandoned.
-func readOrderOutcomeLog(ctx *CheckContext, eventPath string) (orderOutcomeLog, error) {
+// Horizons are anchored at the newest outcome of ANY order, preserving the
+// pre-stop results when only startup events follow a long city stop. Until an
+// outcome is found, the newest retained event supplies a bounded fallback:
+// the first long gap is excluded once, allowing the walk into pre-stop history.
+// Absence of outcomes inside that window does not prove absence in all history.
+func readOrderOutcomeLog(ctx *CheckContext, eventPath string, horizons map[string]time.Duration, threshold int, grace time.Duration) (orderOutcomeLog, error) {
 	goCtx, cancel := checkGoContext(ctx)
 	defer cancel()
 
-	evts, err := events.ReadFilteredContext(goCtx, eventPath, events.Filter{
+	log := orderOutcomeLog{
+		bySubject: make(map[string][]events.Event),
+		bounded:   make(map[string]bool),
+		since:     make(map[string]time.Time),
+	}
+	scans := make(map[string]*orderOutcomeScan, len(horizons))
+	for subject, horizon := range horizons {
+		scans[subject] = &orderOutcomeScan{horizon: horizon}
+	}
+	var fallback, anchor, previousOldest time.Time
+	fallbackShifted := false
+	err := events.WalkFilteredHistoryNewest(goCtx, eventPath, events.Filter{
 		Types: []string{events.OrderCompleted, events.OrderFailed, events.ControllerStarted},
+	}, func(batch events.HistoryBatch) bool {
+		if fallback.IsZero() {
+			fallback = batch.Newest
+		}
+		if anchor.IsZero() && !fallbackShifted {
+			// Do not charge a long stop against the fallback window. A gap
+			// between batches gives its first pre-stop timestamp; a gap
+			// inside a batch conservatively uses that batch's oldest edge.
+			// Shift at most once, so an outcome-free history still terminates.
+			switch {
+			case !previousOldest.IsZero() && !batch.Newest.IsZero() &&
+				previousOldest.Sub(batch.Newest) > orderOutcomeMinHorizon:
+				fallback, fallbackShifted = batch.Newest, true
+			case !batch.Newest.IsZero() && !batch.Oldest.IsZero() &&
+				batch.Newest.Sub(batch.Oldest) > orderOutcomeMinHorizon:
+				fallback, fallbackShifted = batch.Oldest, true
+			}
+		}
+		previousOldest = batch.Oldest
+		if anchor.IsZero() {
+			for _, event := range batch.Events {
+				if event.Type == events.OrderCompleted || event.Type == events.OrderFailed {
+					anchor = event.Ts
+					// Before this first outcome, only fallback horizon decisions
+					// were possible. Re-evaluate them against the outcome anchor.
+					for _, scan := range scans {
+						scan.done, scan.horizonClosed = false, false
+					}
+					break
+				}
+			}
+		}
+		reference := anchor
+		if reference.IsZero() {
+			reference = fallback
+		}
+		for _, scan := range scans {
+			if !reference.IsZero() {
+				scan.cutoff = reference.Add(-scan.horizon)
+			}
+		}
+		for _, event := range batch.Events {
+			if event.Type == events.ControllerStarted {
+				log.starts = append(log.starts, event.Ts)
+				continue
+			}
+			scan := scans[event.Subject]
+			if scan == nil || scan.done || scan.success || scan.horizonClosed {
+				continue
+			}
+			if !scan.cutoff.IsZero() && !event.Ts.IsZero() && event.Ts.Before(scan.cutoff) {
+				continue
+			}
+			scan.newestFirst = append(scan.newestFirst, event)
+			if event.Type == events.OrderCompleted {
+				scan.success = true
+			} else if !event.Ts.IsZero() && (scan.oldestFailure.IsZero() || event.Ts.Before(scan.oldestFailure)) {
+				scan.oldestFailure = event.Ts
+			}
+		}
+
+		allDone := true
+		for _, scan := range scans {
+			if !scan.done {
+				scan.advance(batch.Oldest, log.starts, threshold, grace)
+			}
+			allDone = allDone && scan.done
+		}
+		return !allDone
 	})
 	if err != nil {
 		return orderOutcomeLog{}, err
 	}
-	// Seq, not Ts: the log is append-only and seq-ordered, and two events in the
-	// same second would otherwise sort arbitrarily. The reader already yields Seq
-	// order (archives oldest-first, then the active log), so this is a guard, not
-	// a per-call cost.
-	if !slices.IsSortedFunc(evts, compareEventSeq) {
-		slices.SortStableFunc(evts, compareEventSeq)
-	}
-
-	log := orderOutcomeLog{bySubject: make(map[string][]events.Event)}
-	for _, event := range evts {
-		if event.Type == events.ControllerStarted {
-			log.starts = append(log.starts, event.Ts)
-			continue
-		}
-		log.bySubject[event.Subject] = append(log.bySubject[event.Subject], event)
+	slices.Reverse(log.starts)
+	for subject, scan := range scans {
+		slices.Reverse(scan.newestFirst)
+		log.bySubject[subject] = scan.newestFirst
+		log.bounded[subject] = scan.bounded
+		log.since[subject] = scan.cutoff
 	}
 	return log, nil
 }
 
-func compareEventSeq(a, b events.Event) int { return cmp.Compare(a.Seq, b.Seq) }
+// advance decides only from failures whose possible excusing starts have
+// already been passed. Merely reaching threshold raw failures is insufficient.
+func (s *orderOutcomeScan) advance(oldest time.Time, starts []time.Time, threshold int, grace time.Duration) {
+	if !oldest.IsZero() && !s.cutoff.IsZero() && !oldest.After(s.cutoff) {
+		s.horizonClosed = true
+	}
+	if s.success || s.horizonClosed {
+		// The deciding success or horizon freezes the trailing failures, but
+		// their excusing starts can still be older. Finish that finite lookback.
+		s.done = grace <= 0 || s.oldestFailure.IsZero() ||
+			(!oldest.IsZero() && !oldest.After(s.oldestFailure.Add(-grace)))
+		s.bounded = !s.success
+		return
+	}
+
+	mature := 0
+	for i, event := range s.newestFirst {
+		if nearControllerStart(event.Ts, starts, grace) {
+			continue
+		}
+		if grace > 0 && !event.Ts.IsZero() &&
+			(oldest.IsZero() || oldest.After(event.Ts.Add(-grace))) {
+			return // a prefix with unresolved grace is not yet a proven count
+		}
+		mature++
+		if mature >= threshold {
+			// Older, still-unresolved failures must not move the grace
+			// boundary forever. This prefix already proves the warning.
+			s.newestFirst = s.newestFirst[:i+1]
+			s.done, s.bounded = true, true
+			return
+		}
+	}
+}
 
 // checkGoContext adapts the runner's Done channel to a context.Context so the
 // events reader can stop when the check is abandoned. The returned cancel must
