@@ -407,7 +407,7 @@ func TestPrepareStartCandidateDoesNotRotateIdentityForLiveRuntime(t *testing.T) 
 			Hints:        agent.StartupHints{ProcessNames: []string{"codex"}},
 		},
 	}
-	prepared, err := prepareStartCandidateForCity(candidate, env.city, "test-city", env.cfg, env.sp, env.store, env.clk, io.Discard, nil, dispatchOptionSources{})
+	prepared, _, err := prepareStartCandidateForCity(candidate, env.city, "test-city", env.cfg, env.sp, env.store, env.clk, io.Discard, nil, dispatchOptionSources{})
 	if err != nil || prepared == nil || !prepared.candidate.reuseExistingRuntime {
 		t.Fatalf("prepareStartCandidateForCity = (%v, %v), want an attributed warm-reuse candidate", prepared, err)
 	}
@@ -711,7 +711,7 @@ func TestExecutePlannedStartsRestoresPriorIdentityFromSessionLayerReuseWitness(t
 func prepareIdentityTestStart(t *testing.T, env *reconcilerTestEnv, candidate startCandidate, sp runtime.Provider) (*preparedStart, func()) {
 	t.Helper()
 	leased, release := leasedStart(t, env.city, preparedStart{candidate: candidate})
-	prepared, err := prepareStartCandidateForCity(leased.candidate, env.city, "test-city", env.cfg, sp, env.store, env.clk, io.Discard, nil, dispatchOptionSources{})
+	prepared, _, err := prepareStartCandidateForCity(leased.candidate, env.city, "test-city", env.cfg, sp, env.store, env.clk, io.Discard, nil, dispatchOptionSources{})
 	if err != nil {
 		release()
 		t.Fatalf("preparing start: %v", err)
@@ -1418,11 +1418,20 @@ func TestExecutePlannedStartsCancellationBeforeLaunchCleansPreparedStarts(t *tes
 				limiter = newAsyncStartLimiter(1)
 				options = append(options, withAsyncStartExecution(), withAsyncStartTracker(tracker), withAsyncStartLimiter(limiter))
 			}
-			if got := executePlannedStartsTraced(
+			wakes := executePlannedStartsTraced(
 				ctx, candidates, env.cfg, map[string]TemplateParams{tp.SessionName: tp, siblingTP.SessionName: siblingTP}, env.sp, env.store,
 				"test-city", env.city, env.clk, events.Discard, 5*time.Second, io.Discard, &env.stderr, nil, options...,
-			); got != 0 {
-				t.Fatalf("wake count = %d, want 0 for cancellation before launch", got)
+			)
+			wantWakes := 0
+			if async {
+				// Async admissions spend their wake before the resolver runs.
+				wantWakes = 1
+				if !tracker.wait(hangBudget) {
+					t.Fatal("canceled async preparation did not drain")
+				}
+			}
+			if wakes != wantWakes {
+				t.Fatalf("wake count = %d, want %d", wakes, wantWakes)
 			}
 			if resolverName == "" {
 				t.Fatal("task work-dir resolver was not reached after PreWake")

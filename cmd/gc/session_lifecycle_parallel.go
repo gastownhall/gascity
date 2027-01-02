@@ -40,9 +40,10 @@ const (
 	// preparation stays chunked so flapping dependencies are observed between batches.
 	defaultStartDependencyRecheckBatchSize = 3
 
-	// defaultStartPrepareBudget bounds the time one planner call spends in
-	// prepareStartCandidateForCity, summed over its candidates. The controller
-	// reconcile sites opt in with withPrepareBudget.
+	// defaultStartPrepareBudget bounds the time the control dispatcher's
+	// synchronous planner call spends in prepareStartCandidateForCity, summed
+	// over its candidates. The main tick's async pass prepares on its start
+	// goroutines and opts out with withPrepareBudget unset.
 	defaultStartPrepareBudget = 60 * time.Second
 
 	// Stops and interrupts are teardown paths, so their parallelism is not
@@ -336,6 +337,109 @@ type preparedStart struct {
 	// the session in, read once the start succeeded (startedRuntimeBinding);
 	// the start commit applies it.
 	runtimeBinding sessionpkg.MetadataPatch
+	// prepare times the preparation that built this start, phase by phase.
+	prepare prepareTimings
+}
+
+// prepareTimings breaks a start's preparation (prepareStartCandidateForCity)
+// into its phases, on the reconciler clock, through a failure as well as a
+// success. ran records which phases ran (record), so a phase that ran in
+// under a millisecond is still reported, and one that did not run is absent.
+// Total is the whole preparation up to its result or error.
+type prepareTimings struct {
+	LockGet       time.Duration // mutation lock and session row re-read
+	PreWake       time.Duration // PreWake commit on the re-read row
+	NamedSnapshot time.Duration // configured named session's template refresh
+	Build         time.Duration // launch environment and config hash build
+	Total         time.Duration
+	ran           preparePhase
+}
+
+// preparePhase is one measured phase of prepareStartCandidateForCity, as a
+// bit of prepareTimings.ran.
+type preparePhase uint8
+
+const (
+	preparePhaseLockGet preparePhase = 1 << iota
+	preparePhasePreWake
+	preparePhaseNamedSnapshot
+	preparePhaseBuild
+)
+
+// record sets phase's duration and marks it as run.
+func (t *prepareTimings) record(phase preparePhase, d time.Duration) {
+	switch phase {
+	case preparePhaseLockGet:
+		t.LockGet = d
+	case preparePhasePreWake:
+		t.PreWake = d
+	case preparePhaseNamedSnapshot:
+		t.NamedSnapshot = d
+	case preparePhaseBuild:
+		t.Build = d
+	}
+	t.ran |= phase
+}
+
+// addPrepareTimingFields puts a preparation's timings on fields, the payload
+// of a record of the start's final outcome. A phase that ran is on the
+// record, as 0 when it took under half a millisecond; a phase that did not
+// run stays off it. prepare_ms is the whole preparation. spent, when a
+// prepare budget is configured, is the pass's cumulative charge, as on the
+// budget's deferral record.
+func addPrepareTimingFields(fields traceRecordPayload, timings prepareTimings, spent *time.Duration) {
+	for _, phase := range []struct {
+		field    string
+		phase    preparePhase
+		duration time.Duration
+	}{
+		{traceFieldLockGetMS, preparePhaseLockGet, timings.LockGet},
+		{traceFieldPreWakeMS, preparePhasePreWake, timings.PreWake},
+		{traceFieldNamedSnapshotMS, preparePhaseNamedSnapshot, timings.NamedSnapshot},
+		{traceFieldBuildMS, preparePhaseBuild, timings.Build},
+	} {
+		if timings.ran&phase.phase != 0 {
+			fields[phase.field] = phase.duration.Round(time.Millisecond).Milliseconds()
+		}
+	}
+	fields[traceFieldPrepareMS] = timings.Total.Round(time.Millisecond).Milliseconds()
+	if spent != nil {
+		fields[traceFieldSpentMS] = spent.Milliseconds()
+	}
+}
+
+// withPrepareTimings returns fields carrying the start's preparation timings.
+func (r startResult) withPrepareTimings(fields traceRecordPayload) traceRecordPayload {
+	addPrepareTimingFields(fields, r.phases.Prepare, nil)
+	return fields
+}
+
+// recordStartOutcome traces a start's final outcome at
+// reconciler.start.execute with its preparation's timings and, when a prepare
+// budget is configured, the pass's cumulative charge.
+func recordStartOutcome(trace *sessionReconcilerTraceCycle, result startResult, spent *time.Duration) {
+	if trace == nil {
+		return
+	}
+	elapsed := result.finished.Sub(result.started)
+	fields := traceRecordPayload{
+		"rollback_pending": result.rollbackPending,
+		"duration_ms":      elapsed.Milliseconds(),
+	}
+	addPrepareTimingFields(fields, result.phases.Prepare, spent)
+	trace.RecordOperation(TraceSiteLifecycleStartRun, TraceReasonStart, result.outcome, "", result.prepared.candidate.tp.TemplateName, result.prepared.candidate.name(), elapsed, fields)
+}
+
+// recordStartPrepareFailure traces a start whose preparation failed at
+// reconciler.start.execute: its outcome and error, the preparation's timings
+// and, when a prepare budget is configured, the pass's cumulative charge.
+func recordStartPrepareFailure(trace *sessionReconcilerTraceCycle, outcome TraceOutcomeCode, err error, template, session string, duration time.Duration, timings prepareTimings, spent *time.Duration) {
+	if trace == nil {
+		return
+	}
+	fields := traceRecordPayload{"error": formatLifecycleError(err)}
+	addPrepareTimingFields(fields, timings, spent)
+	trace.RecordOperation(TraceSiteLifecycleStartRun, TraceReasonStart, outcome, "", template, session, duration, fields)
 }
 
 type startResult struct {
@@ -430,8 +534,10 @@ type startResult struct {
 // sub-phases visible from runPreparedStartCandidate +
 // commitAsyncStartResultWithContext. Each duration is wall-clock; zero
 // means the phase did not execute (e.g. PostStartObserve only runs when
-// session_key is set, CommitRefresh only on the async path).
+// session_key is set, CommitRefresh only on the async path). Prepare holds
+// the preparation that ran before the start, on the reconciler clock.
 type startPhaseTimings struct {
+	Prepare           prepareTimings
 	StartCall         time.Duration // startPreparedStartCandidate total (provider Start + any ErrStateSync recovery)
 	ZombieRecycle     time.Duration // provider Stop of a running session whose agent process died (subset of StartCall; ga-yms)
 	StateSyncRecovery time.Duration // workerSessionTargetRunningWithConfig branch when provider Start returned ErrStateSync (subset of StartCall; gc-9ha)
@@ -450,24 +556,25 @@ type startPhaseTimings struct {
 // 0.5ms doesn't print as "...=0s" (which would be misleading and
 // defeat the elision intent). Sub-ms durations are dropped entirely.
 func (p startPhaseTimings) formatLog() string {
-	if p.StartCall == 0 && p.ZombieRecycle == 0 && p.StateSyncRecovery == 0 && p.PostStartObserve == 0 && p.CommitRefresh == 0 {
-		return ""
+	phases := []struct {
+		name     string
+		duration time.Duration
+	}{
+		{"lock_get", p.Prepare.LockGet},
+		{"prewake", p.Prepare.PreWake},
+		{"named_snapshot", p.Prepare.NamedSnapshot},
+		{"build", p.Prepare.Build},
+		{"start_call", p.StartCall},
+		{"zombie_recycle", p.ZombieRecycle},
+		{"state_sync_recovery", p.StateSyncRecovery},
+		{"post_start_observe", p.PostStartObserve},
+		{"commit_refresh", p.CommitRefresh},
 	}
 	var parts []string
-	if r := p.StartCall.Round(time.Millisecond); r > 0 {
-		parts = append(parts, fmt.Sprintf("start_call=%s", r))
-	}
-	if r := p.ZombieRecycle.Round(time.Millisecond); r > 0 {
-		parts = append(parts, fmt.Sprintf("zombie_recycle=%s", r))
-	}
-	if r := p.StateSyncRecovery.Round(time.Millisecond); r > 0 {
-		parts = append(parts, fmt.Sprintf("state_sync_recovery=%s", r))
-	}
-	if r := p.PostStartObserve.Round(time.Millisecond); r > 0 {
-		parts = append(parts, fmt.Sprintf("post_start_observe=%s", r))
-	}
-	if r := p.CommitRefresh.Round(time.Millisecond); r > 0 {
-		parts = append(parts, fmt.Sprintf("commit_refresh=%s", r))
+	for _, phase := range phases {
+		if r := phase.duration.Round(time.Millisecond); r > 0 {
+			parts = append(parts, fmt.Sprintf("%s=%s", phase.name, r))
+		}
 	}
 	if len(parts) == 0 {
 		return ""
@@ -535,6 +642,10 @@ type startExecutionOptions struct {
 	// onDeathGate holds names whose on_death hook is queued or running;
 	// their starts wait. Nil holds nothing.
 	onDeathGate *onDeathGate
+	// admittedStartLookup reads the in-process admitted-start registry for
+	// dependency liveness (a synchronous caller passes it read-only). Nil on
+	// an async pass derives it from asyncTracker.
+	admittedStartLookup admittedStartLookup
 }
 
 type startExecutionOption func(*startExecutionOptions)
@@ -562,6 +673,16 @@ func withAsyncStartLimiter(limiter *asyncStartLimiter) startExecutionOption {
 func withAsyncStartTracker(tracker *asyncStartTracker) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.asyncTracker = tracker
+	}
+}
+
+// withAdmittedStartLookup passes the in-process admitted-start registry to a
+// synchronous pass, whose own prepares run on its tick: its dependency checks
+// still see the async starts the controller's tracker admitted. An async pass
+// derives the lookup from its tracker when this is not given.
+func withAdmittedStartLookup(lookup admittedStartLookup) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.admittedStartLookup = lookup
 	}
 }
 
@@ -675,8 +796,10 @@ func withOnDeathGate(gate *onDeathGate) startExecutionOption {
 }
 
 // withPrepareBudget caps the cumulative time one planner call spends in
-// prepareStartCandidateForCity. Zero or negative (or the option omitted)
-// leaves prepare unbounded.
+// prepareStartCandidateForCity on the planner goroutine itself: its
+// synchronous preparation. An async pass prepares on its start goroutines and
+// neither charges nor consults the budget. Zero or negative (or the option
+// omitted) leaves prepare unbounded.
 func withPrepareBudget(d time.Duration) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.prepareBudget = d
@@ -736,9 +859,20 @@ type asyncStartTracker struct {
 	// a provider swap's wait (waitLaunchedStarts).
 	launched         int
 	drainAckStopKeys sync.Map
+	// startNames maps the runtime name of each admitted start that has not
+	// finished to its admission's token (markStartInFlight): an admitted
+	// async start may not have PreWoken yet, so dependency liveness reads
+	// this registry until its in-flight marker exists (startInFlight).
+	startNames sync.Map
 	// admitted counts the starts handed out by start and not yet finished, for
 	// busy. It is read without mu, from the controller's tick.
 	admitted atomic.Int64
+	// holdMu guards preparationHolds, which maps the bead ID of each session
+	// whose async preparation failed to the time its hold ends
+	// (holdFailedPreparation): until then an async pass does not admit it
+	// (preparationHeldUntil).
+	holdMu           sync.Mutex
+	preparationHolds map[string]time.Time
 }
 
 func (t *asyncStartTracker) start() (func(), bool) {
@@ -765,6 +899,124 @@ func (t *asyncStartTracker) start() (func(), bool) {
 // or drain-ack stop) has not finished. It is a non-blocking read, unlike wait.
 func (t *asyncStartTracker) busy() bool {
 	return t != nil && t.admitted.Load() > 0
+}
+
+// markStartInFlight records that an admitted start is preparing or running
+// under name, so dependency liveness (startInFlight) can see a start that has
+// not PreWoken yet — its in-flight marker does not exist until PreWake. The
+// returned func removes this admission's record and nothing else: a start
+// unmarks late (a start that ran once its commit returns or its bound gives
+// up on it, before its follow-up pass; any other when it counts done), so a
+// later admission of the same name may already have replaced the record, and
+// that admission's record must survive the earlier start's unmark. The
+// returned func is idempotent.
+func (t *asyncStartTracker) markStartInFlight(name string) func() {
+	if t == nil {
+		return func() {}
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return func() {}
+	}
+	token := new(admittedStartToken)
+	t.startNames.Store(name, token)
+	return func() { t.startNames.CompareAndDelete(name, token) }
+}
+
+// admittedStartToken identifies one admission's record in
+// asyncStartTracker.startNames. Each admission allocates its own, so pointer
+// identity tells the admissions of one name apart.
+type admittedStartToken struct{ _ byte }
+
+// startInFlight reports whether an admitted start is preparing or running
+// under name. A nil tracker holds nothing.
+func (t *asyncStartTracker) startInFlight(name string) bool {
+	if t == nil {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	_, ok := t.startNames.Load(name)
+	return ok
+}
+
+// asyncPrepareFailureHold is how long a session whose async preparation
+// failed is held out of async admission: one patrol interval, the cadence the
+// patrol retries a start at. The failure requests a follow-up pass, which the
+// controller runs at once; the hold keeps that pass from admitting the failed
+// start again, so it runs the candidates behind it instead.
+func asyncPrepareFailureHold(cfg *config.City) time.Duration {
+	if cfg == nil {
+		var daemon config.DaemonConfig
+		return daemon.PatrolIntervalDuration()
+	}
+	return cfg.Daemon.PatrolIntervalDuration()
+}
+
+// holdFailedPreparation holds the session with bead ID id out of async
+// admission until until, because its async preparation failed, and forgets
+// the holds that ended by now. It reports whether it recorded the hold: a nil
+// tracker or an empty id records none.
+func (t *asyncStartTracker) holdFailedPreparation(id string, now, until time.Time) bool {
+	id = strings.TrimSpace(id)
+	if t == nil || id == "" {
+		return false
+	}
+	t.holdMu.Lock()
+	defer t.holdMu.Unlock()
+	for heldID, end := range t.preparationHolds {
+		if !now.Before(end) {
+			delete(t.preparationHolds, heldID)
+		}
+	}
+	if t.preparationHolds == nil {
+		t.preparationHolds = make(map[string]time.Time)
+	}
+	t.preparationHolds[id] = until
+	return true
+}
+
+// preparationHeldUntil reports whether the session with bead ID id is held out
+// of async admission at now (holdFailedPreparation), and when the hold ends. A
+// hold that has ended is forgotten. A nil tracker holds nothing.
+func (t *asyncStartTracker) preparationHeldUntil(id string, now time.Time) (time.Time, bool) {
+	if t == nil {
+		return time.Time{}, false
+	}
+	id = strings.TrimSpace(id)
+	t.holdMu.Lock()
+	defer t.holdMu.Unlock()
+	until, ok := t.preparationHolds[id]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !now.Before(until) {
+		delete(t.preparationHolds, id)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+// deferHeldAsyncStart defers candidate when its session is held out of async
+// admission because its last async preparation failed less than a hold ago
+// (asyncPrepareFailureHold): it logs and traces the deferral and reports
+// true. The deferral happens before any slot, lease, ticket, wake, breaker
+// accounting or write, and records no start-gate deferral: the hold is the
+// candidate's own state.
+func deferHeldAsyncStart(tracker *asyncStartTracker, candidate startCandidate, now time.Time, wave int, cfg *config.City, stderr io.Writer, trace *sessionReconcilerTraceCycle) bool {
+	until, held := tracker.preparationHeldUntil(candidate.info.ID, now)
+	if !held {
+		return false
+	}
+	logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), string(TraceOutcomeDeferredByPrepareFailure), time.Time{}, time.Time{}, nil)
+	if trace != nil {
+		trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonPrepareFailureHold, TraceOutcomeDeferredByPrepareFailure, candidate.tp.TemplateName, candidate.name(), traceRecordPayload{
+			"held_until": until.UTC().Format(time.RFC3339Nano),
+		})
+	}
+	return true
 }
 
 func (t *asyncStartTracker) startDrainAckStop(key string) (func(), bool) {
@@ -858,11 +1110,52 @@ func (t *asyncStartTracker) waitUntil(timeout time.Duration, shouldStop func() b
 	}
 }
 
-type asyncPreparedStart struct {
-	item preparedStart
+// admittedStartLookup reports whether an admitted async start is preparing or
+// running under the session name. Dependency liveness consults it before the
+// runtime liveness probe, so a dependent waits for a dependency whose start
+// was admitted but has not PreWoken yet (its in-flight marker does not exist
+// until PreWake). The registry is in-process: a start another host admitted
+// stays visible only through its marker.
+type admittedStartLookup func(sessionName string) bool
+
+// inFlight is admittedStartLookup's nil-safe read.
+func (l admittedStartLookup) inFlight(name string) bool {
+	return l != nil && l(name)
+}
+
+// asyncAdmittedStart is one async start the pass has admitted — slot
+// reserved, runtime lease taken, capacity ticket held, restart recorded — and
+// handed to its own goroutine before preparation: the goroutine prepares it
+// off the reconciler tick and runs it to its commit.
+type asyncAdmittedStart struct {
+	// candidate carries the admission's runtime lease (candidate.lease) and
+	// the row identity preparation re-reads.
+	candidate startCandidate
+	// ticket is the endpoint capacity admission; preparation hands it to the
+	// prepared start, and undoPrepared returns it when preparation fails.
+	ticket *capacityTicket
+	// finishPreparation transfers the breaker record to the prepared start.
+	finishPreparation func(*preparedStart)
+	undoRestart       func()
+	// undoPrepared settles a skipped, deferred or failed preparation and
+	// releases this admission. Call it at most once.
+	undoPrepared func(err error, phases ...startPhaseTimings)
+	// drop releases the admission — ticket, lease, slot, done count — logging
+	// outcome ("" logs nothing) with the phases it is given, and writing
+	// nothing else. undoPrepared ends by calling it; the pass calls it for
+	// starts whose goroutine never launched. The slot release is shared with
+	// the goroutine's own release through a once, so no path can double-free
+	// the slot.
+	drop func(outcome string, err error, phases ...startPhaseTimings)
 	// release gives back the start's async slot. It does no store I/O, so the
 	// start goroutine can run it whatever state the store is in.
 	release func()
+	// unmark removes the admission from the tracker's admitted-start registry
+	// (markStartInFlight); nil when the admission took no runtime lease. done
+	// removes it as well, for a start that ends before provider Start; a start
+	// that ran calls unmark before it requests its follow-up pass, so that
+	// pass reads the committed start, not an admitted one.
+	unmark  func()
 	done    func()
 	tracker *asyncStartTracker // counts the start's goroutine; nil counts nothing
 }
@@ -1048,7 +1341,7 @@ func dependencyTemplateAlive(
 			if tp.TemplateName != template {
 				continue
 			}
-			if dependencySessionStartInFlight(store, name, cfg, clk, pass) {
+			if pass.admitted.inFlight(name) || dependencySessionStartInFlight(store, name, cfg, clk, pass) {
 				continue
 			}
 			if probeAlive(name, tp.Hints.ProcessNames) {
@@ -1057,7 +1350,7 @@ func dependencyTemplateAlive(
 		}
 	}
 	sessionName := lookupSessionNameOrLegacy(store, cityName, template, cfg.Workspace.SessionTemplate)
-	if dependencySessionStartInFlight(store, sessionName, cfg, clk, pass) {
+	if pass.admitted.inFlight(sessionName) || dependencySessionStartInFlight(store, sessionName, cfg, clk, pass) {
 		return false
 	}
 	depTP := desiredState[sessionName]
@@ -1154,7 +1447,8 @@ func prepareStartCandidate(
 	store beads.Store,
 	clk clock.Clock,
 ) (*preparedStart, error) {
-	return prepareStartCandidateForCity(candidate, "", "", cfg, nil, store, clk, io.Discard, nil, dispatchOptionSources{})
+	prepared, _, err := prepareStartCandidateForCity(candidate, "", "", cfg, nil, store, clk, io.Discard, nil, dispatchOptionSources{})
+	return prepared, err
 }
 
 // tickSessionLockWait bounds how long the tick goroutine waits for one
@@ -1191,10 +1485,6 @@ func startSessionLockBusy(ctx context.Context, candidate startCandidate, sessFro
 	return errors.Is(err, sessionpkg.ErrSessionMutationBusy)
 }
 
-// prepareStartCandidateForCity prepares a start for candidate within the city at
-// cityPath. workDirResolver resolves the task work dir; dispatchSources read the
-// session's trigger bead for opt_* pins when it holds no claimed work, and the
-// zero value reads the session store only, for a same-store trigger stamp.
 // errStartUserHeld refuses a legacy start whose locked re-read shows an
 // operator's user hold (sleep_intent=user-hold).
 var errStartUserHeld = errors.New("an operator holds the session (user-hold); start skipped")
@@ -1211,10 +1501,9 @@ var errStartCandidateReusePriorIdentity = errors.New("live runtime retains prior
 
 var errStartRuntimeIdentityUnavailable = errors.New("start runtime identity unavailable")
 
-// plannerStartProbeBound caps liveness and identity reads on the serialized
-// preparation path. A slow runtime must not hold a candidate's mutation lock
-// for the full post-start observation window before an async start is queued.
-const plannerStartProbeBound = 3 * time.Second
+// plannerStartProbeBound caps pre-wake liveness and identity reads so a slow
+// runtime cannot hold the mutation lock for the full observation window.
+var plannerStartProbeBound = 3 * time.Second
 
 // unansweredBoundedObservation reports that a bounded observation produced no
 // answer, either because its context ended or the same key was already
@@ -1237,6 +1526,11 @@ func startRuntimeIdentityUnavailable(reason string, identity pendingCreateIdenti
 	return err
 }
 
+// prepareStartCandidateForCity prepares a start for candidate within the city at
+// cityPath, timing its phases on clk for the start's trace record and lifecycle
+// line. workDirResolver resolves the task work dir; dispatchSources read the
+// session's trigger bead for opt_* pins when it holds no claimed work, and the
+// zero value reads the session store only, for a same-store trigger stamp.
 func prepareStartCandidateForCity(
 	candidate startCandidate,
 	cityPath string,
@@ -1248,7 +1542,14 @@ func prepareStartCandidateForCity(
 	stderr io.Writer,
 	workDirResolver taskWorkDirResolver,
 	dispatchSources dispatchOptionSources,
-) (*preparedStart, error) {
+) (prepared *preparedStart, timings prepareTimings, err error) {
+	entered := prepareClockNow(clk)
+	defer func() {
+		timings.Total = prepareElapsed(clk, entered)
+		if prepared != nil {
+			prepared.prepare = timings
+		}
+	}()
 	var undo preWakeUndo
 	runtimeAlreadyAlive := false
 	preWakeLivenessUnanswered := false
@@ -1258,7 +1559,7 @@ func prepareStartCandidateForCity(
 		running, alive, err := observeRuntimeProviderLivenessBounded(ctx, cityPath, sp, candidate.name(), startCandidateProcessNames(candidate, cfg))
 		cancel()
 		if err != nil && !unansweredBoundedObservation(err) {
-			return nil, fmt.Errorf("%w: observing runtime %q before pre-wake: %w", errStartCandidateDeferred, candidate.name(), err)
+			return nil, timings, fmt.Errorf("%w: observing runtime %q before pre-wake: %w", errStartCandidateDeferred, candidate.name(), err)
 		}
 		preWakeLivenessUnanswered = unansweredBoundedObservation(err)
 		if preWakeLivenessUnanswered {
@@ -1267,7 +1568,7 @@ func prepareStartCandidateForCity(
 		runtimeAlreadyAlive = err == nil && running && alive
 	}
 	if id := strings.TrimSpace(candidate.info.ID); id != "" && store != nil {
-		// The tick runs this, so the wait for the lock is bounded; a busy lock
+		// Bound the mutation lock wait on both paths. A busy lock
 		// returns an error wrapping ErrSessionMutationBusy with nothing written.
 		lockCtx, cancelLock := tickSessionLockContext(context.Background())
 		defer cancelLock()
@@ -1283,6 +1584,8 @@ func prepareStartCandidateForCity(
 			// documented front-door-Get delta from the former raw store.Get. This is
 			// the SANCTIONED cross-goroutine freshness re-read, not a per-patch re-Get.
 			current, persisted, err := sessFront.GetPersistedResponse(id)
+			// The lock's wait is part of the re-read's cost.
+			timings.record(preparePhaseLockGet, prepareElapsed(clk, entered))
 			if err != nil {
 				return err
 			}
@@ -1326,7 +1629,9 @@ func prepareStartCandidateForCity(
 			// byte-coherent with the persisted state without a second Get. It shares
 			// preWakeCommit's error contract: a failed re-read already returned above,
 			// so the twin is never folded from a stale/rejected bead.
+			preWakeBegin := prepareClockNow(clk)
 			inc, fold, err := preWakeCommitUnder(current, sessFront, clk, candidate.lease)
+			timings.record(preparePhasePreWake, prepareElapsed(clk, preWakeBegin))
 			if err != nil {
 				return err
 			}
@@ -1335,14 +1640,22 @@ func prepareStartCandidateForCity(
 			candidate.info = current.ApplyPatch(fold)
 			return nil
 		}); err != nil {
-			return nil, err
+			return nil, timings, err
 		}
-	} else if _, _, fold, err := preWakeCommit(candidate.info, sessionFrontDoor(store), clk); err != nil {
-		return nil, err
 	} else {
+		preWakeBegin := prepareClockNow(clk)
+		_, _, fold, err := preWakeCommit(candidate.info, sessionFrontDoor(store), clk)
+		timings.record(preparePhasePreWake, prepareElapsed(clk, preWakeBegin))
+		if err != nil {
+			return nil, timings, err
+		}
 		candidate.info = candidate.info.ApplyPatch(fold)
 	}
-	candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, dispatchSources.namedStamp, clk, stderr)
+	if store != nil && refreshesNamedStartCandidate(candidate, cfg) {
+		namedSnapshotBegin := prepareClockNow(clk)
+		candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, dispatchSources.namedStamp, clk, stderr)
+		timings.record(preparePhaseNamedSnapshot, prepareElapsed(clk, namedSnapshotBegin))
+	}
 	// buildPreparedStart folds its own post-append mutations (stale-resume clears,
 	// session_key / instance_token mints) onto candidate.info at their write sites, so
 	// the returned prepared.candidate.info stays coherent with the store WITHOUT a
@@ -1350,7 +1663,9 @@ func prepareStartCandidateForCity(
 	// recordWakeFailure's session_key/started_config_hash) read that folded twin. The
 	// partial-Info second return is only load-bearing for recoverRunningPendingCreate's
 	// abort residue; here the prepared already carries it, so it is discarded.
-	prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, cityPath, cfg, store, workDirResolver, dispatchSources)
+	buildBegin := prepareClockNow(clk)
+	prepared, _, err = buildPreparedStartWithWorkDirResolver(candidate, cityPath, cfg, store, workDirResolver, dispatchSources)
+	timings.record(preparePhaseBuild, prepareElapsed(clk, buildBegin))
 	if prepared != nil {
 		prepared.preWakeLivenessUnanswered = preWakeLivenessUnanswered
 		prepared.preWakeLivenessUnansweredErr = preWakeLivenessUnansweredErr
@@ -1359,7 +1674,29 @@ func prepareStartCandidateForCity(
 			prepared.preWakeUndo = undo
 		}
 	}
-	return prepared, err
+	return prepared, timings, err
+}
+
+// prepareElapsed is the time since from on the preparation clock. A clock
+// that moved backwards reads as no time.
+func prepareElapsed(clk clock.Clock, from time.Time) time.Duration {
+	return max(0, prepareClockNow(clk).Sub(from))
+}
+
+// prepareClockNow reads the clock a preparation is timed and charged on: the
+// reconciler clock, or the wall clock when none is configured.
+func prepareClockNow(clk clock.Clock) time.Time {
+	if clk == nil {
+		return time.Now()
+	}
+	return clk.Now()
+}
+
+// refreshesNamedStartCandidate reports whether
+// refreshConfiguredNamedStartCandidate, given a store, re-resolves candidate
+// from a session snapshot: a persisted configured named session with a config.
+func refreshesNamedStartCandidate(candidate startCandidate, cfg *config.City) bool {
+	return strings.TrimSpace(candidate.info.ID) != "" && cfg != nil && isNamedSessionInfo(candidate.info)
 }
 
 func refreshConfiguredNamedStartCandidate(
@@ -1373,7 +1710,7 @@ func refreshConfiguredNamedStartCandidate(
 	clk clock.Clock,
 	stderr io.Writer,
 ) startCandidate {
-	if strings.TrimSpace(candidate.info.ID) == "" || cfg == nil || store == nil || !isNamedSessionInfo(candidate.info) {
+	if store == nil || !refreshesNamedStartCandidate(candidate, cfg) {
 		return candidate
 	}
 	if cityName == "" {
@@ -2273,6 +2610,7 @@ collect:
 			providerStartMayHaveBeenCalled:      i < launched,
 			restorePreWakeIdentity:              restoreUnlaunchedIdentity,
 			restorePreWakeIdentityRequiresFence: restoreUnlaunchedIdentity,
+			phases:                              startPhaseTimings{Prepare: prepared[i].prepare},
 		}
 	}
 	return out
@@ -2315,12 +2653,15 @@ func runPreparedStartCandidate(
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			stack := debug.Stack()
+			// The preparation's phases are known before the start runs, so
+			// they survive a panic that loses the start's own.
 			result = startResult{
 				prepared: item,
 				err:      fmt.Errorf("panic during start: %v\n%s", recovered, stack),
 				outcome:  TraceOutcomePanicRecovered,
 				started:  started,
 				finished: time.Now(),
+				phases:   startPhaseTimings{Prepare: item.prepare},
 			}
 		}
 		result.finished = time.Now()
@@ -2336,7 +2677,7 @@ func runPreparedStartCandidate(
 		startCtx, cancel = context.WithTimeout(ctx, startupTimeout)
 	}
 	defer cancel()
-	var phases startPhaseTimings
+	phases := startPhaseTimings{Prepare: item.prepare}
 	startCallBegin := time.Now()
 	startWitness, err := startPreparedStartCandidate(ctx, startCtx, item, cityPath, store, sp, cfg, &phases, sessionStaleKeyDetectionWaiter, warmClaim)
 	startedFresh := startWitness == sessionpkg.StartRuntimeWitnessProviderStart
@@ -2847,15 +3188,39 @@ func postStartDeathPane(
 	return runtime.RedactSecrets(pane, runtime.SetupCommandSecrets(item.cfg.Env))
 }
 
+// errPreparePanicked wraps a panic recovered from an admitted async start's
+// preparation.
+var errPreparePanicked = errors.New("panic during async start preparation")
+
+// prepareAsyncStart runs an admitted async start's preparation and turns a
+// panic inside it into an error wrapping errPreparePanicked. The start
+// goroutine has no tick-level recover, so an unrecovered panic there would
+// take the controller down instead of failing one start. A panicking
+// preparation reports no phase: it stopped between its own writes.
+func prepareAsyncStart(prepare func(startCandidate) (*preparedStart, prepareTimings, error), candidate startCandidate) (item *preparedStart, timings prepareTimings, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			item = nil
+			timings = prepareTimings{}
+			err = fmt.Errorf("%w: %v\n%s", errPreparePanicked, recovered, debug.Stack())
+		}
+	}()
+	return prepare(candidate)
+}
+
 func enqueuePreparedStartWaveForCity(
 	ctx context.Context,
-	prepared []asyncPreparedStart,
+	admitted []asyncAdmittedStart,
 	cityPath string,
 	sp runtime.Provider,
 	store beads.Store,
 	cfg *config.City,
 	clk clock.Clock,
 	rec events.Recorder,
+	// prepare builds the admitted candidate's prepared start. It runs on the
+	// start goroutine, off the reconciler tick, so one slow prepare holds
+	// only this start's slot and lease, never the tick.
+	prepare func(startCandidate) (*preparedStart, prepareTimings, error),
 	startupTimeout time.Duration,
 	wave int,
 	stdout, stderr io.Writer,
@@ -2865,17 +3230,15 @@ func enqueuePreparedStartWaveForCity(
 	sessionStaleKeyDetectionWaiter sessionpkg.StaleKeyDetectionWaiter,
 	warmClaim warmClaimTriggerProbe,
 ) []startResult {
-	if len(prepared) == 0 {
+	if len(admitted) == 0 {
 		return nil
 	}
 	stabilityWaiter = resolveStartStabilityWaiter(stabilityWaiter)
-	results := make([]startResult, len(prepared))
-	for i, reserved := range prepared {
-		item := clonePreparedStartForAsync(reserved.item)
-		release := reserved.release
+	results := make([]startResult, len(admitted))
+	for i, reserved := range admitted {
 		now := time.Now()
 		results[i] = startResult{
-			prepared: item,
+			prepared: preparedStart{candidate: reserved.candidate},
 			outcome:  TraceOutcomeStartEnqueued,
 			started:  now,
 			finished: now,
@@ -2887,26 +3250,121 @@ func enqueuePreparedStartWaveForCity(
 			}
 			var releaseOnce sync.Once
 			releaseStart := func() {
-				if release != nil {
-					releaseOnce.Do(release)
+				if reserved.release != nil {
+					releaseOnce.Do(reserved.release)
 				}
 			}
 			defer releaseStart()
-			// The start holds the item's runtime lease (nil when it holds none)
-			// until the commit phase takes it over; a panic before then
+			// The start holds the candidate's runtime lease (nil when it holds
+			// none) until the commit phase takes it over; a panic before then
 			// abandons it, a flock-only drop that makes no store call.
-			lease := item.candidate.lease
+			lease := reserved.candidate.lease
 			leaseHandedOff := false
 			defer func() {
 				if !leaseHandedOff {
 					lease.Abandon()
 				}
 			}()
-			watched, unwatch := watchStartLease(ctx, item)
-			result := runPreparedStartCandidate(watched, item, cityPath, sp, store, cfg, startupTimeout, stabilityWaiter, sessionStaleKeyDetectionWaiter, warmClaim)
+			// Preparation runs here, off the tick. Its failures run the same
+			// undo the pass once ran inline: restore or clear, then release.
+			// Every failure exit also leaves one reconciler.start.execute
+			// record — the planner already reported start_enqueued, so the
+			// final outcome must be traced here — flushed durably like the
+			// commit does.
+			begin := time.Now()
+			recordFailure := func(outcome TraceOutcomeCode, err error, phases startPhaseTimings) {
+				recordStartPrepareFailure(trace, outcome, err, reserved.candidate.tp.TemplateName, reserved.candidate.name(), time.Since(begin), phases.Prepare, nil)
+				if trace != nil {
+					_ = trace.flushCurrentBatch(TraceDurabilityDurable)
+				}
+			}
+			var sessFront *sessionpkg.Store
+			if store != nil {
+				sessFront = sessionFrontDoor(store)
+			}
+			var item *preparedStart
+			held := false
+			if ctx != nil && ctx.Err() != nil {
+				// The record and its durable flush precede the undo: the
+				// undo's done count is what waits on this start, so every
+				// failure exit leaves the record observable before it
+				// releases.
+				recordFailure(TraceOutcomeContextCanceled, ctx.Err(), startPhaseTimings{})
+				if reserved.undoRestart != nil {
+					reserved.undoRestart()
+				}
+				reserved.drop("context_canceled", ctx.Err())
+			} else if prepared, timings, err := prepareAsyncStart(prepare, reserved.candidate); err != nil {
+				// The hold lands before the undo gives back the lease, slot
+				// and registry entry, so a pass that can admit the session
+				// again finds it held.
+				// Refusals park the offending work or use startup health backoff.
+				// A session-wide hold would also block corrected or unrelated work.
+				var refusal *startRefusal
+				if !errors.As(err, &refusal) && !errors.Is(err, sessionpkg.ErrSessionMutationBusy) && !errors.Is(err, errStartCandidateDeferred) {
+					failedAt := prepareClockNow(clk)
+					held = reserved.tracker.holdFailedPreparation(reserved.candidate.info.ID, failedAt, failedAt.Add(asyncPrepareFailureHold(cfg)))
+				}
+				if errors.Is(err, errPreparePanicked) {
+					// Preparation stopped between its own writes, so its
+					// row gets the marker clear a failed prepare gets (a
+					// no-op when PreWake never ran) and the start counts as
+					// panic_recovered, as a panicking commit does.
+					recordFailure(TraceOutcomePanicRecovered, err, startPhaseTimings{})
+					clearPendingStartInFlightLease(reserved.candidate.info.ID, sessFront, stderr)
+					reserved.drop("panic_recovered", err)
+				} else {
+					phases := startPhaseTimings{Prepare: timings}
+					recordFailure(TraceOutcomeFailed, err, phases)
+					reserved.undoPrepared(err, phases)
+				}
+			} else if ctx != nil && ctx.Err() != nil {
+				// Canceled between a successful prepare and provider Start:
+				// nothing launched, so undo PreWake while the lease is still
+				// held (the restore also clears the in-flight marker), then
+				// release with context_canceled.
+				phases := startPhaseTimings{Prepare: timings}
+				recordFailure(TraceOutcomeContextCanceled, ctx.Err(), phases)
+				if reserved.finishPreparation != nil {
+					reserved.finishPreparation(prepared)
+				}
+				cleanupNeverLaunchedPreparedStarts([]preparedStart{*prepared}, sessFront, clk, rec, wave, stdout, stderr, trace)
+				reserved.drop("context_canceled", ctx.Err(), phases)
+			} else {
+				item = prepared
+				if reserved.finishPreparation != nil {
+					reserved.finishPreparation(item)
+				}
+			}
+			if item == nil {
+				// Nothing launched: the undo restored or cleared the row and
+				// released the admission. A failed preparation then requests
+				// the follow-up pass that runs what its admission held back:
+				// the rest of a dependency-sensitive batch's wave, which
+				// yielded on it, and the starts its wake or slot deferred.
+				// The hold keeps that pass from admitting this session again,
+				// so a preparation that fails every time is retried once a
+				// patrol interval, never by a pass it asked for. A canceled
+				// start requests none.
+				if held && asyncFollowUp != nil {
+					asyncFollowUp()
+				}
+				return
+			}
+			if item.conversationReset && rec != nil {
+				rec.Record(staleKeyConversationResetEvent(item.candidate.info, item.candidate.tp))
+			}
+			item.capacityTicket = reserved.ticket
+			watched, unwatch := watchStartLease(ctx, *item)
+			result := runPreparedStartCandidate(watched, *item, cityPath, sp, store, cfg, startupTimeout, stabilityWaiter, sessionStaleKeyDetectionWaiter, warmClaim)
 			// Resolve before the commit so a stale, refused, or panicking
 			// commit cannot lose the endpoint verdict.
 			result = resolveStartCapacity(result, rec, stderr)
+			// The start's outcome as it ran: the same record the synchronous
+			// pass writes for its starts, so an async start that reached
+			// provider Start leaves one whatever its commit then decides. An
+			// async preparation charges no prepare budget.
+			recordStartOutcome(trace, result, nil)
 			// Bounded: a commit that wedges on the store or the runtime must not
 			// hold the slot (SESSION-RUNTIME-035). Resolving the endpoint
 			// verdict above stays outside the bound. The lease and the watch
@@ -2919,8 +3377,14 @@ func enqueuePreparedStartWaveForCity(
 				})
 			// The commit is done or abandoned: the lease is released, or its
 			// flock abandoned, or held by the commit that is still running, so
-			// give the slot back before the follow-up.
+			// give the slot back before the follow-up. The registry entry goes
+			// too: the pass the follow-up runs reads the committed start, and
+			// an entry left until done would keep this session's dependents
+			// blocked in it.
 			releaseStart()
+			if reserved.unmark != nil {
+				reserved.unmark()
+			}
 			if asyncFollowUp != nil {
 				asyncFollowUp()
 			}
@@ -3272,18 +3736,6 @@ func asyncStartStaleRuntimeCleanupAllowedInfo(prepared, current sessionpkg.Info)
 // fallback.
 func asyncStartIdentityMatchesInfo(prepared, current sessionpkg.Info) bool {
 	return sessionpkg.LeaseFromInfo(prepared).SameIdentity(sessionpkg.LeaseFromInfo(current))
-}
-
-// clonePreparedStartForAsync returns an independent copy of the prepared start so
-// a concurrent async enqueue works against its own value. Since WI-6 R4 deleted the
-// raw session bead pointer, the only session state is item.candidate.info, a value
-// type: passing item by value already copies it. Its Labels/AliasHistory slices
-// share backing with the original, but the async start path never mutates them
-// (Info.ApplyPatch returns a fresh Info without touching the receiver's slices —
-// TestInfoApplyPatchDoesNotMutateReceiver), so the value copy is sufficient and the
-// former raw-bead deep copy collapses away.
-func clonePreparedStartForAsync(item preparedStart) preparedStart {
-	return item
 }
 
 func startPreparedStartCandidate(
@@ -4362,10 +4814,10 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			fmt.Fprintf(stderr, "session reconciler: marking terminal provider error for %s: %v\n", name, markErr) //nolint:errcheck
 		}
 		if trace != nil {
-			trace.RecordOperation(TraceSiteLifecycleStartTerminalProviderError, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
+			trace.RecordOperation(TraceSiteLifecycleStartTerminalProviderError, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, result.withPrepareTimings(traceRecordPayload{
 				"error":  formatLifecycleError(result.err),
 				"reason": reason,
-			})
+			}))
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
@@ -4376,18 +4828,18 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		if _, rlErr := recordRateLimitQuarantine(result.prepared.candidate.info, sessFront, clk); rlErr != nil {
 			fmt.Fprintf(stderr, "session reconciler: recording startup rate-limit hold for %s: %v\n", name, rlErr) //nolint:errcheck
 			if trace != nil {
-				trace.RecordOperation(TraceSiteLifecycleStartRateLimitHold, TraceReasonStart, TraceOutcomeHoldDeferred, "", tp.TemplateName, name, 0, traceRecordPayload{
+				trace.RecordOperation(TraceSiteLifecycleStartRateLimitHold, TraceReasonStart, TraceOutcomeHoldDeferred, "", tp.TemplateName, name, 0, result.withPrepareTimings(traceRecordPayload{
 					"error": formatLifecycleError(result.err),
 					"cause": rlErr.Error(),
-				})
+				}))
 			}
 			logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 			return
 		}
 		if trace != nil {
-			trace.RecordOperation(TraceSiteLifecycleStartRateLimitHold, TraceReasonStart, TraceOutcomeHeld, "", tp.TemplateName, name, 0, traceRecordPayload{
+			trace.RecordOperation(TraceSiteLifecycleStartRateLimitHold, TraceReasonStart, TraceOutcomeHeld, "", tp.TemplateName, name, 0, result.withPrepareTimings(traceRecordPayload{
 				"error": formatLifecycleError(result.err),
-			})
+			}))
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
@@ -4412,9 +4864,9 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		// pending-create bead's replacement so a session name that never
 		// gets past pending-create still quarantines (ga-o04bfr.1.1).
 		if trace != nil {
-			trace.RecordOperation(TraceSiteLifecycleStartRollback, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
+			trace.RecordOperation(TraceSiteLifecycleStartRollback, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, result.withPrepareTimings(traceRecordPayload{
 				"error": formatLifecycleError(result.err),
-			})
+			}))
 		}
 		recordStartupHealthFailure(info, name, tp.TemplateName, result.err, sessFront, clk, rec, stderr)
 		if !result.prepared.candidate.configured || result.diedDuringStartup {
@@ -4474,9 +4926,9 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	rf := startResumeFailure(result.prepared.resumed, result.diedDuringStartup, result.prepared.candidate.info.SessionKey, result.err, result.diedPane)
 	_ = recordWakeFailure(result.prepared.candidate.info, result.prepared.transcriptRoots, sessFront, clk, tp.DisplayName(), rf, rec)
 	if trace != nil {
-		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
+		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, result.withPrepareTimings(traceRecordPayload{
 			"error": formatLifecycleError(result.err),
-		})
+		}))
 	}
 	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 }
@@ -5639,8 +6091,9 @@ func rollbackPendingCreateClearingClaim(ctx context.Context, info sessionpkg.Inf
 }
 
 // prepareMeter charges the time one planner call spends in
-// prepareStartCandidateForCity against the call's prepare budget. A limit of
-// zero or less never defers.
+// prepareStartCandidateForCity on its own goroutine, its synchronous
+// preparation, against the call's prepare budget. Starts prepared on their
+// own goroutines are not charged. A limit of zero or less never defers.
 type prepareMeter struct {
 	limit   time.Duration
 	clk     clock.Clock
@@ -5651,10 +6104,17 @@ type prepareMeter struct {
 
 // now reads the meter's clock, falling back to the wall clock when it has none.
 func (m *prepareMeter) now() time.Time {
-	if m.clk == nil {
-		return time.Now()
+	return prepareClockNow(m.clk)
+}
+
+// charge reports the pass's cumulative prepare time when a budget is
+// configured, and nil otherwise: without a budget nothing is charged.
+func (m *prepareMeter) charge() *time.Duration {
+	if m == nil || m.limit <= 0 {
+		return nil
 	}
-	return m.clk.Now()
+	spent := m.spent
+	return &spent
 }
 
 // begin starts timing one prepare.
@@ -5687,8 +6147,8 @@ func (m *prepareMeter) deferIfSpent(stderr io.Writer, trace *sessionReconcilerTr
 	logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), string(TraceOutcomeDeferredByPrepareBudget), time.Time{}, time.Time{}, nil)
 	if trace != nil {
 		trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonPrepareBudgetSpent, TraceOutcomeDeferredByPrepareBudget, candidate.tp.TemplateName, candidate.name(), traceRecordPayload{
-			"spent_ms":  m.spent.Milliseconds(),
-			"budget_ms": m.limit.Milliseconds(),
+			traceFieldSpentMS:  m.spent.Milliseconds(),
+			traceFieldBudgetMS: m.limit.Milliseconds(),
 		})
 	}
 	return true
@@ -5699,12 +6159,9 @@ func (m *prepareMeter) deferIfSpent(stderr io.Writer, trace *sessionReconcilerTr
 // enqueued. The ordinary store-only commit removes each candidate's breaker
 // delta and restores its PreWake state without making provider calls. An
 // unanswered pre-PreWake liveness probe also asks for a fenced T1 restore;
-// stores without conditional writes keep the attempted identity. Async
-// reservations are still owned by this planner, so release their slots and
-// tracker entries exactly once after the store cleanup.
+// stores without conditional writes keep the attempted identity.
 func cleanupNeverLaunchedPreparedStarts(
 	prepared []preparedStart,
-	asyncPrepared []asyncPreparedStart,
 	sessFront *sessionpkg.Store,
 	clk clock.Clock,
 	rec events.Recorder,
@@ -5728,15 +6185,6 @@ func cleanupNeverLaunchedPreparedStarts(
 	}
 	for _, item := range prepared {
 		cleanup(item)
-	}
-	for _, reserved := range asyncPrepared {
-		cleanup(reserved.item)
-		if reserved.release != nil {
-			reserved.release()
-		}
-		if reserved.done != nil {
-			reserved.done()
-		}
 	}
 }
 
@@ -5828,7 +6276,21 @@ func executePlannedStartsTraced(
 	if startOpts.async && asyncLimiter == nil {
 		asyncLimiter = newAsyncStartLimiter(maxWakes)
 	}
-	waveByCandidate, ok := candidateWaveOrder(candidates, cfg, desiredState, sp, cityName, store, clk, newDependencyProbePass(ctx, cityPath, stderr))
+	// Dependency liveness consults the async tracker's admitted-start
+	// registry: an admitted start may not have PreWoken yet, so its marker is
+	// the only other witness, and it does not exist until PreWake. A
+	// caller's explicit lookup (a synchronous pass holding the registry
+	// read-only) wins; a synchronous caller without one sees none.
+	admittedLookup := startOpts.admittedStartLookup
+	if admittedLookup == nil && startOpts.async {
+		admittedLookup = startOpts.asyncTracker.startInFlight
+	}
+	newPass := func() *dependencyProbePass {
+		pass := newDependencyProbePass(ctx, cityPath, stderr)
+		pass.admitted = admittedLookup
+		return pass
+	}
+	waveByCandidate, ok := candidateWaveOrder(candidates, cfg, desiredState, sp, cityName, store, clk, newPass())
 	if !ok {
 		fmt.Fprintln(stderr, "session reconciler: dependency graph fallback to serial start order") //nolint:errcheck
 	}
@@ -5863,6 +6325,18 @@ func executePlannedStartsTraced(
 			release()
 		}
 	}()
+	// asyncAdmitted holds this batch's async admissions whose start
+	// goroutines have not launched yet (cleared once the enqueue launched
+	// them). Their slot and tracker count are owned by the entry, so every
+	// early return between admission and enqueue drops them: the ticket and
+	// lease defers above release those two, but not the slot or the count.
+	var asyncAdmitted []asyncAdmittedStart
+	defer func() {
+		for i := range asyncAdmitted {
+			asyncAdmitted[i].undoRestart()
+			asyncAdmitted[i].drop("", nil)
+		}
+	}()
 	wakeCount := 0
 	prepareSpend := &prepareMeter{limit: startOpts.prepareBudget, clk: clk}
 	for wave := 0; wave <= maxWave; wave++ {
@@ -5888,10 +6362,15 @@ func executePlannedStartsTraced(
 			continue
 		}
 		var ready []startCandidate
-		firstFilter := newDependencyProbePass(ctx, cityPath, stderr)
+		firstFilter := newPass()
 		for _, candidate := range waveCandidates {
 			if ctx != nil && ctx.Err() != nil {
 				return wakeCount
+			}
+			// A session whose async preparation failed sits out its hold, so
+			// the follow-up pass its failure requested runs the rest instead.
+			if startOpts.async && deferHeldAsyncStart(startOpts.asyncTracker, candidate, clk.Now(), wave, cfg, stderr, trace) {
+				continue
 			}
 			if !allDependenciesAliveForTemplateWithClock(candidate.logicalTemplate(cfg), cfg, desiredState, sp, cityName, store, clk, firstFilter) {
 				logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "blocked_on_dependencies", time.Time{}, time.Time{}, nil)
@@ -5921,11 +6400,10 @@ func executePlannedStartsTraced(
 			end := min(offset+batchSize, len(ready))
 			batchCandidates := ready[offset:end]
 			var prepared []preparedStart
-			var asyncPrepared []asyncPreparedStart
-			recheck := newDependencyProbePass(ctx, cityPath, stderr)
+			recheck := newPass()
 			for _, candidate := range batchCandidates {
 				if ctx != nil && ctx.Err() != nil {
-					cleanupNeverLaunchedPreparedStarts(prepared, asyncPrepared, sessFront, clk, rec, wave, stdout, stderr, trace)
+					cleanupNeverLaunchedPreparedStarts(prepared, sessFront, clk, rec, wave, stdout, stderr, trace)
 					return wakeCount
 				}
 				if !allDependenciesAliveForTemplateWithClock(candidate.logicalTemplate(cfg), cfg, desiredState, sp, cityName, store, clk, recheck) {
@@ -5966,14 +6444,20 @@ func executePlannedStartsTraced(
 					}
 					var reserved bool
 					var outcome string
-					release, reserved, outcome = reserveAsyncStartSlot(ctx, asyncLimiter)
-					slotRelease = release
+					slot, reserved, outcome := reserveAsyncStartSlot(ctx, asyncLimiter)
 					if !reserved {
 						done()
 						logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), outcome, time.Time{}, time.Time{}, nil)
 						deferrals.noteStartOutcome(outcome, candidate.info.ID)
 						continue
 					}
+					// The slot release is not idempotent — a second call frees
+					// a slot another start reserved — and the admission's drop
+					// shares it with the start goroutine's own release, so
+					// guard it with a once.
+					var slotOnce sync.Once
+					slotRelease = func() { slotOnce.Do(slot) }
+					release = slotRelease
 				}
 				// The start holds the runtime name's flock from here through its
 				// commit (I-LEASE), and takes the row's record just before PreWake,
@@ -6002,6 +6486,23 @@ func executePlannedStartsTraced(
 						release = func() { releaseLease(); slot() }
 					} else {
 						release = releaseLease
+					}
+				}
+				var unmark func()
+				if startOpts.async && leased {
+					// The admission is visible to dependency liveness from
+					// here until the start ends: a dependent must wait for a
+					// dependency whose start was admitted but has not PreWoken
+					// (its marker does not exist until PreWake). done removes
+					// the entry for a start that ends before provider Start; a
+					// start that ran removes it before its follow-up pass.
+					unmark = startOpts.asyncTracker.markStartInFlight(startLeaseName(candidate))
+					countDone := done
+					done = func() {
+						unmark()
+						if countDone != nil {
+							countDone()
+						}
 					}
 				}
 				// Endpoint capacity admission comes before the identity
@@ -6035,16 +6536,19 @@ func executePlannedStartsTraced(
 				if ticket != nil {
 					admitted = append(admitted, ticket)
 				}
-				drop := func(outcome string, err error) {
+				drop := func(outcome string, err error, phases ...startPhaseTimings) {
 					abandonCapacityTicket(ticket, rec, stderr)
 					if release != nil {
 						release()
 					}
+					if outcome != "" {
+						logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), outcome, time.Time{}, time.Time{}, err, phases...)
+					}
+					// Last, so the tracker's done count (which the tick's
+					// async-drain wait gates on) means the whole drop — the
+					// releases and the lifecycle log line — has finished.
 					if done != nil {
 						done()
-					}
-					if outcome != "" {
-						logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), outcome, time.Time{}, time.Time{}, err)
 					}
 				}
 				identity, cbNow := "", clk.Now().UTC()
@@ -6098,25 +6602,30 @@ func executePlannedStartsTraced(
 						continue
 					}
 				}
-				prepareSpend.begin()
-				item, err := prepareStartCandidateForCity(candidate, cityPath, cityName, cfg, sp, store, clk, stderr, startOpts.workDirResolver, startOpts.dispatchOptionSources)
-				prepareSpend.end()
-				if err != nil {
-					// The session's lock was taken between the gate and prepare's
-					// own acquire: prepare wrote nothing, so there is no
-					// in-flight marker to clear and no wake failure to record. The
-					// breaker restart counted above stays counted (a rare, stated
-					// limit); the next pass retries.
+				undoRestart := func() {
+					if cbRecorded {
+						cb.restoreEntrySnapshot(sessFront, candidate.lease, candidate.info.ID, identity, cbBefore, cbNow, stderr)
+					}
+				}
+				finishPreparation := func(item *preparedStart) {
+					if item.candidate.reuseExistingRuntime {
+						undoRestart()
+					} else if cbRecorded {
+						item.circuitBreaker = cb
+						item.circuitBreakerIdentity = identity
+						item.circuitBreakerBefore = cbBefore
+						item.circuitBreakerRecordedAt = cbNow
+					}
+				}
+				undoPrepared := func(err error, phases ...startPhaseTimings) {
 					if errors.Is(err, sessionpkg.ErrSessionMutationBusy) {
 						fmt.Fprintf(stderr, "session reconciler: pre-wake %s: skipped: session mutation lock busy\n", candidate.name()) //nolint:errcheck
-						drop("skipped_session_busy", nil)
+						drop("skipped_session_busy", nil, phases...)
 						trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonSessionLockBusy, TraceOutcomeSkipped, candidate.tp.TemplateName, candidate.name(), nil)
-						continue
+						return
 					}
 					if errors.Is(err, errStartCandidateDeferred) {
-						if cbRecorded {
-							cb.restoreEntrySnapshot(sessFront, candidate.lease, candidate.info.ID, identity, cbBefore, cbNow, stderr)
-						}
+						undoRestart()
 						if trace != nil {
 							trace.RecordDecision(TraceSiteLifecycleStartRun, TraceReasonWake, TraceOutcomeDeferred, candidate.tp.TemplateName, candidate.name(), traceRecordPayload{
 								"preparation_error": err.Error(),
@@ -6129,27 +6638,44 @@ func executePlannedStartsTraced(
 									wave, candidate.name(), candidate.info.ID, formatLifecycleError(err))
 							}
 						} else {
-							drop(string(TraceOutcomeDeferred), err)
+							drop(string(TraceOutcomeDeferred), err, phases...)
 						}
-						continue
+						return
 					}
 					fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
 					settlePrepareFailure(err, candidate, cbRecorded, cb, identity, cbBefore, cbNow, startOpts.parkRefusedWork, sessFront, clk, rec, stderr)
-					drop("failed", err)
+					drop("failed", err, phases...)
+				}
+				if startOpts.async {
+					// The probe is handed to the start goroutine here, at
+					// admission: it owns the ticket from now on.
+					if ticket != nil && ticket.probe {
+						probed[endpoint] = true
+					}
+					asyncAdmitted = append(asyncAdmitted, asyncAdmittedStart{
+						candidate:         candidate,
+						ticket:            ticket,
+						undoPrepared:      undoPrepared,
+						finishPreparation: finishPreparation,
+						undoRestart:       undoRestart,
+						drop:              drop,
+						release:           slotRelease,
+						unmark:            unmark,
+						done:              done,
+						tracker:           startOpts.asyncTracker,
+					})
 					continue
 				}
-				if item.candidate.reuseExistingRuntime && cbRecorded {
-					// No restart was attempted; restore the breaker snapshot just as
-					// the former live-snapshot skip did, while still committing the
-					// warm reuse's lifecycle and configuration state.
-					cb.restoreEntrySnapshot(sessFront, candidate.lease, candidate.info.ID, identity, cbBefore, cbNow, stderr)
+				prepareSpend.begin()
+				item, timings, err := prepareStartCandidateForCity(candidate, cityPath, cityName, cfg, sp, store, clk, stderr, startOpts.workDirResolver, startOpts.dispatchOptionSources)
+				prepareSpend.end()
+				if err != nil {
+					phases := startPhaseTimings{Prepare: timings}
+					recordStartPrepareFailure(trace, TraceOutcomeFailed, err, candidate.tp.TemplateName, candidate.name(), timings.Total, timings, prepareSpend.charge())
+					undoPrepared(err, phases)
+					continue
 				}
-				if cbRecorded && !item.candidate.reuseExistingRuntime {
-					item.circuitBreaker = cb
-					item.circuitBreakerIdentity = identity
-					item.circuitBreakerBefore = cbBefore
-					item.circuitBreakerRecordedAt = cbNow
-				}
+				finishPreparation(item)
 				if item.conversationReset && rec != nil {
 					rec.Record(staleKeyConversationResetEvent(item.candidate.info, item.candidate.tp))
 				}
@@ -6157,23 +6683,24 @@ func executePlannedStartsTraced(
 				if ticket != nil && ticket.probe {
 					probed[endpoint] = true
 				}
-				if startOpts.async {
-					asyncPrepared = append(asyncPrepared, asyncPreparedStart{item: *item, release: slotRelease, done: done, tracker: startOpts.asyncTracker})
-				} else {
-					prepared = append(prepared, *item)
-				}
+				prepared = append(prepared, *item)
 			}
 			offset = end
 			var results []startResult
 			if ctx != nil && ctx.Err() != nil {
-				cleanupNeverLaunchedPreparedStarts(prepared, asyncPrepared, sessFront, clk, rec, wave, stdout, stderr, trace)
+				cleanupNeverLaunchedPreparedStarts(prepared, sessFront, clk, rec, wave, stdout, stderr, trace)
 				return wakeCount
 			}
 			if startOpts.async {
-				results = enqueuePreparedStartWaveForCity(ctx, asyncPrepared, cityPath, sp, store, cfg, clk, rec, startupTimeout, wave, stdout, stderr, trace, startOpts.asyncFollowUp, stabilityWaiter, sessionStaleKeyDetectionWaiter, startOpts.warmClaimProbe)
-				// The start goroutines own these tickets and leases now.
+				results = enqueuePreparedStartWaveForCity(ctx, asyncAdmitted, cityPath, sp, store, cfg, clk, rec,
+					func(candidate startCandidate) (*preparedStart, prepareTimings, error) {
+						return prepareStartCandidateForCity(candidate, cityPath, cityName, cfg, sp, store, clk, stderr, startOpts.workDirResolver, startOpts.dispatchOptionSources)
+					},
+					startupTimeout, wave, stdout, stderr, trace, startOpts.asyncFollowUp, stabilityWaiter, sessionStaleKeyDetectionWaiter, startOpts.warmClaimProbe)
+				// The start goroutines own these tickets, leases and drops now.
 				admitted = admitted[:0]
 				leases = leases[:0]
+				asyncAdmitted = nil
 				if len(results) > 0 && asyncStartBatchNeedsFollowUp(batchCandidates, cfg) {
 					asyncFollowUpRequired = true
 				}
@@ -6196,7 +6723,11 @@ func executePlannedStartsTraced(
 				if !startOpts.async {
 					result = resolveStartCapacity(result, rec, stderr)
 				}
-				if trace != nil {
+				if trace != nil && result.outcome != TraceOutcomeStartEnqueued {
+					recordStartOutcome(trace, result, prepareSpend.charge())
+				} else if trace != nil {
+					// An enqueued start has not prepared: its goroutine traces
+					// the final outcome, with the preparation's timings.
 					trace.RecordOperation(TraceSiteLifecycleStartRun, TraceReasonStart, result.outcome, "", result.prepared.candidate.tp.TemplateName, result.prepared.candidate.name(), result.finished.Sub(result.started), traceRecordPayload{
 						"rollback_pending": result.rollbackPending,
 						"duration_ms":      result.finished.Sub(result.started).Milliseconds(),
@@ -6248,7 +6779,11 @@ func executePlannedStartsTraced(
 		logLifecycleWave(stderr, "start", wave, waveStarted, len(waveCandidates))
 		if startOpts.async && asyncFollowUpRequired {
 			// Dependency-sensitive async batches yield after enqueueing so the
-			// next batch observes committed dependency and pending-create state.
+			// next batch observes committed dependency and pending-create
+			// state. Each start of the batch requests the follow-up pass that
+			// runs the rest: a start that reached provider Start once its
+			// commit returns, a failed preparation once its session is held
+			// (SESSION-RUNTIME-042); a canceled start requests none.
 			return wakeCount
 		}
 	}

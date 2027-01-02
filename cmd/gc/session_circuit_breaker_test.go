@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -819,6 +820,86 @@ func TestPersistSessionCircuitBreakerMetadataWritesAutoResetClosedState(t *testi
 	}
 	if got := updated.Metadata[sessionCircuitOpenedAtMetadata]; got != "" {
 		t.Fatalf("persisted opened_at = %q, want cleared", got)
+	}
+}
+
+// sessionCircuitTestRow creates a session row for identity and returns its
+// front door and id, for the breaker helpers that persist to the row.
+func sessionCircuitTestRow(t *testing.T, identity string) (*sessionpkg.Store, string, *sessionpkg.RuntimeLease) {
+	t.Helper()
+	store := beads.NewMemStore()
+	row, err := store.Create(beads.Bead{
+		Title:    "session-a",
+		Type:     sessionBeadType,
+		Metadata: map[string]string{namedSessionIdentityMetadata: identity, "session_name": "session-a", "session_name_explicit": "true"},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	lease, release, err := tryRuntimeLease(store, t.TempDir(), "session-a", row.ID, sessionpkg.RuntimeLeaseTTL(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	return sessionFrontDoor(store), row.ID, lease
+}
+
+func TestSessionCircuitBreakerUndoRestartKeepsALaterRestart(t *testing.T) {
+	const identity = "rig-a/session-a"
+	t0 := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	sessFront, id, lease := sessionCircuitTestRow(t, identity)
+	cb := breakerAt(30*time.Minute, 5)
+	_, before, recorded, err := recordSessionCircuitBreakerRestart(sessFront, id, cb, identity, t0)
+	if err != nil || !recorded {
+		t.Fatalf("recording the restart: %v", err)
+	}
+	if _, _, ok, err := recordSessionCircuitBreakerRestart(sessFront, id, cb, identity, t0.Add(time.Second)); err != nil || !ok {
+		t.Fatalf("recording later restart: %v", err)
+	}
+	cb.restoreEntrySnapshot(sessFront, lease, id, identity, before, t0, io.Discard)
+	if snap := cb.Snapshot(t0.Add(2 * time.Second)); len(snap) != 1 || snap[0].RestartCount != 1 {
+		t.Fatalf("breaker = %+v, want only the later restart", snap)
+	}
+	state, err := sessFront.CircuitState(id)
+	if err != nil {
+		t.Fatalf("reading the row's circuit state: %v", err)
+	}
+	if strings.Contains(state.Restarts, formatCircuitTime(t0)) || !strings.Contains(state.Restarts, formatCircuitTime(t0.Add(time.Second))) {
+		t.Fatalf("persisted restart history = %q, want only the later restart", state.Restarts)
+	}
+}
+
+// TestSessionCircuitBreakerUndoRestartAfterResetRestoresTheResetEntry: the
+// record snapshots the entry it undoes to in its own hold of the breaker's
+// lock, so a manual Reset that lands before the record is in that snapshot,
+// and undoing the restart restores the reset entry, never the history the
+// Reset cleared. (The undo compares and restores in one hold, so a Reset
+// lands before the record, between the record and the undo, which the undo
+// sees as a new reset generation and leaves standing, or after the undo.)
+func TestSessionCircuitBreakerUndoRestartAfterResetRestoresTheResetEntry(t *testing.T) {
+	const identity = "rig-a/session-a"
+	t0 := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	sessFront, id, lease := sessionCircuitTestRow(t, identity)
+	cb := breakerAt(30*time.Minute, 5)
+	cb.RecordRestart(identity, t0.Add(-time.Minute))
+	generation := cb.Reset(identity)
+	_, before, recorded, err := recordSessionCircuitBreakerRestart(sessFront, id, cb, identity, t0)
+	if err != nil || !recorded {
+		t.Fatalf("recording the restart: %v", err)
+	}
+	if before.existed || before.resetGeneration != generation {
+		t.Fatalf("snapshot = %+v, want empty under generation %d", before, generation)
+	}
+	cb.restoreEntrySnapshot(sessFront, lease, id, identity, before, t0, io.Discard)
+	if snap := cb.Snapshot(t0); len(snap) != 0 {
+		t.Fatalf("breaker = %+v after the undo, want no entry: the Reset cleared the history before the record", snap)
+	}
+	state, err := sessFront.CircuitState(id)
+	if err != nil {
+		t.Fatalf("reading the row's circuit state: %v", err)
+	}
+	if state.Restarts != "" || state.LastRestart != "" {
+		t.Fatalf("persisted circuit state = restarts %q, last restart %q; want none", state.Restarts, state.LastRestart)
 	}
 }
 

@@ -635,6 +635,9 @@ func TestExecutePlannedStartsPreWakeSupersededPreservesMoverMarkerWithoutBreaker
 }
 
 func TestExecutePlannedStartsCanceledBeforeLaunchRestoresUnansweredPreWakeT1(t *testing.T) {
+	oldBound := plannerStartProbeBound
+	plannerStartProbeBound = 500 * time.Millisecond
+	t.Cleanup(func() { plannerStartProbeBound = oldBound })
 	for _, tc := range []struct {
 		name  string
 		async bool
@@ -704,14 +707,18 @@ func TestExecutePlannedStartsCanceledBeforeLaunchRestoresUnansweredPreWakeT1(t *
 			cancel()
 			select {
 			case got := <-planned:
-				if got != 0 {
-					t.Fatalf("wake count = %d, want 0 after cancellation before start launch", got)
+				want := 0
+				if tc.async {
+					want = 1
+				} // Admission spends the wake before preparation.
+				if got != want {
+					t.Fatalf("wake count = %d, want %d after cancellation before start launch", got, want)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("planner did not finish after cancellation during the wedged pre-PreWake probe")
 			}
 			if tc.async && !tracker.wait(10*time.Second) {
-				t.Fatal("async reservation was not released for the never-enqueued start")
+				t.Fatal("async reservation was not released for the never-launched start")
 			}
 
 			if probes := sp.probeCount(candidate.name()); probes != 1 {

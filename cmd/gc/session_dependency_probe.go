@@ -51,6 +51,7 @@ func (b *abandonBudget) answered() { b.abandoned = 0 }
 // filter, so an answer must not outlive the pass that probed for it. A pass
 // belongs to one goroutine.
 type dependencyProbePass struct {
+	admitted admittedStartLookup
 	ctx      context.Context
 	cityPath string
 	stderr   io.Writer
