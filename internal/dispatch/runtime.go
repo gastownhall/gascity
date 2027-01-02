@@ -265,6 +265,8 @@ func ProcessControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions
 		return processScopeCheck(store, bead, opts)
 	case beadmeta.KindWorkflowFinalize:
 		return processWorkflowFinalize(store, bead, opts)
+	case beadmeta.KindReviewQuorumFinalize:
+		return processReviewQuorumFinalize(store, bead, opts)
 	default:
 		return ControlResult{}, fmt.Errorf("%s: unsupported control bead kind %q", bead.ID, bead.Metadata[beadmeta.KindMetadataKey])
 	}
