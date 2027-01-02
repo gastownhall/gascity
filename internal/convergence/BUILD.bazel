@@ -57,6 +57,7 @@ go_test(
         "condition_telemetry_test.go",
         "condition_test.go",
         "condition_unlaunchable_test.go",
+        "condition_windows_test.go",
         "create_test.go",
         "depfilter_test.go",
         "evaluate_test.go",

@@ -1,3 +1,4 @@
+./internal/convergence
 ./internal/doctor
 ./internal/fsys
 ./internal/mail/exec
