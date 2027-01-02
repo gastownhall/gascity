@@ -342,43 +342,317 @@ func TestReloadResultSchemaTypesWarnings(t *testing.T) {
 }
 
 func TestCmdReloadSoftPrintsAcceptedDriftCount(t *testing.T) {
-	dir := shortSocketTempDir(t, "gc-reload-soft-cli-")
-	writeCityTOML(t, dir, "test", "mayor")
+	runReload := reloadWarningsCLIFixture(t)
+	zero, positive := 0, 2
+	for _, tc := range []struct {
+		name  string
+		soft  bool
+		count *int
+		line  string
+	}{
+		{"zero", true, &zero, "soft reload: accepted config drift on 0 session(s)\n"},
+		{"positive", true, &positive, "soft reload: accepted config drift on 2 session(s)\n"},
+		{"not_evaluated", true, nil, ""},
+		{"non_soft_zero", false, &zero, ""},
+		{"non_soft_positive", false, &positive, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runReload(reloadControlReply{
+				Outcome: reloadOutcomeApplied, Message: "Config reloaded",
+				AcceptedDriftCount: tc.count, Warnings: []string{"config warning", "provider retained"},
+			}, false, tc.soft, false)
+			if code != 0 {
+				t.Fatalf("cmdReload = %d; stderr=%q, want exit 0", code, stderr)
+			}
+			if got, want := string(stdout), "Config reloaded\n"+tc.line; got != want {
+				t.Errorf("stdout = %q, want %q", got, want)
+			}
+			if want := "gc reload: warning: config warning\ngc reload: warning: provider retained\n"; stderr != want {
+				t.Errorf("stderr = %q, want %q", stderr, want)
+			}
+		})
+	}
+}
 
+func TestCmdReloadSoftJSONCarriesAcceptedDriftCount(t *testing.T) {
+	runReload := reloadWarningsCLIFixture(t)
+	for _, tc := range []struct {
+		name    string
+		outcome reloadOutcome
+		async   bool
+		count   int
+	}{
+		{"applied_zero", reloadOutcomeApplied, false, 0},
+		{"applied_positive", reloadOutcomeApplied, false, 7},
+		{"no_change_zero", reloadOutcomeNoChange, false, 0},
+		{"no_change_positive", reloadOutcomeNoChange, false, 3},
+		{"accepted_async_zero", reloadOutcomeAccepted, true, 0},
+		{"accepted_async_positive", reloadOutcomeAccepted, true, 2},
+		{"exact_max_int", reloadOutcomeApplied, false, int(^uint(0) >> 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := reloadControlReply{
+				Outcome: tc.outcome, Message: "Reload result", Revision: "abc123def4567890",
+				Warnings:           []string{"  config warning  ", "provider retained: α", "repeat", "repeat"},
+				AcceptedDriftCount: &tc.count,
+			}
+			code, stdout, stderr := runReload(reply, tc.async, true, true)
+			if code != 0 || stderr != "" {
+				t.Fatalf("cmdReload = %d; stderr = %q, want exit 0 and empty stderr", code, stderr)
+			}
+			// Keep the raw integer spelling: float64 decoding would lose large counts.
+			payload := decodeReloadWarningsJSON(t, stdout)
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(stdout, &raw); err != nil {
+				t.Fatalf("decode reload JSON: %v", err)
+			}
+			if got, want := string(raw["accepted_drift_count"]), fmt.Sprint(tc.count); got != want {
+				t.Errorf("accepted_drift_count = %q, want exact integer %s", got, want)
+			}
+			if payload["schema_version"] != "1" || payload["ok"] != true || payload["async"] != tc.async || payload["soft"] != true || payload["outcome"] != string(tc.outcome) || payload["revision"] != reply.Revision || payload["message"] != reply.Message {
+				t.Errorf("existing reload envelope changed: %#v", payload)
+			}
+			if err := validateJSONAgainstResultSchemaE([]string{"reload"}, stdout); err != nil {
+				t.Errorf("counted soft reload JSON does not validate: %v", err)
+			}
+
+			reply.AcceptedDriftCount = nil
+			code, absentStdout, stderr := runReload(reply, tc.async, true, true)
+			if code != 0 || stderr != "" {
+				t.Fatalf("absent-count cmdReload = %d; stderr = %q", code, stderr)
+			}
+			delete(raw, "accepted_drift_count")
+			withoutCount, err := json.Marshal(raw)
+			if err != nil {
+				t.Fatalf("marshal payload without count: %v", err)
+			}
+			absentPayload := decodeReloadWarningsJSON(t, absentStdout)
+			absentJSON, err := json.Marshal(absentPayload)
+			if err != nil {
+				t.Fatalf("marshal absent-count payload: %v", err)
+			}
+			if !bytes.Equal(withoutCount, absentJSON) {
+				t.Errorf("removing count changed other fields: %s, want %s", withoutCount, absentJSON)
+			}
+		})
+	}
+}
+
+func TestCmdReloadSoftJSONOmitsUnevaluatedDriftCount(t *testing.T) {
+	runReload := reloadWarningsCLIFixture(t)
+	for _, tc := range []struct {
+		name     string
+		outcome  reloadOutcome
+		async    bool
+		warnings []string
+	}{
+		{"waited_applied", reloadOutcomeApplied, false, nil},
+		{"waited_no_change", reloadOutcomeNoChange, false, nil},
+		{"accepted_async", reloadOutcomeAccepted, true, nil},
+		{"v2_unsupported_soft", reloadOutcomeApplied, false, []string{v2SoftReloadUnavailableWarning, "provider retained"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runReload(reloadControlReply{
+				Outcome: tc.outcome, Message: "Reload result", Warnings: tc.warnings,
+			}, tc.async, true, true)
+			if code != 0 || stderr != "" {
+				t.Fatalf("cmdReload = %d; stderr = %q, want exit 0 and empty stderr", code, stderr)
+			}
+			payload := decodeReloadWarningsJSON(t, stdout)
+			if count, present := payload["accepted_drift_count"]; present {
+				t.Errorf("accepted_drift_count = %#v, want key absent when not evaluated", count)
+			}
+			if len(tc.warnings) > 0 {
+				got, err := json.Marshal(payload["warnings"])
+				if err != nil {
+					t.Fatalf("marshal warnings: %v", err)
+				}
+				want, err := json.Marshal(tc.warnings)
+				if err != nil {
+					t.Fatalf("marshal expected warnings: %v", err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("warnings = %s, want %s", got, want)
+				}
+			}
+			if err := validateJSONAgainstResultSchemaE([]string{"reload"}, stdout); err != nil {
+				t.Errorf("unevaluated soft reload JSON does not validate: %v", err)
+			}
+		})
+	}
+}
+
+func TestCmdReloadJSONNonSoftOmitsAcceptedDriftCount(t *testing.T) {
+	runReload := reloadWarningsCLIFixture(t)
+	for _, outcome := range []reloadOutcome{reloadOutcomeApplied, reloadOutcomeNoChange, reloadOutcomeAccepted} {
+		for _, count := range []int{0, 4} {
+			t.Run(fmt.Sprintf("%s_%d", outcome, count), func(t *testing.T) {
+				reply := reloadControlReply{
+					Outcome: outcome, Message: "Reload result", Warnings: []string{"provider retained"},
+					AcceptedDriftCount: &count,
+				}
+				async := outcome == reloadOutcomeAccepted
+				code, stdout, stderr := runReload(reply, async, false, true)
+				if code != 0 || stderr != "" {
+					t.Fatalf("cmdReload = %d; stderr = %q", code, stderr)
+				}
+				payload := decodeReloadWarningsJSON(t, stdout)
+				if value, present := payload["accepted_drift_count"]; present {
+					t.Errorf("non-soft accepted_drift_count = %#v, want key absent", value)
+				}
+				reply.AcceptedDriftCount = nil
+				code, absentStdout, stderr := runReload(reply, async, false, true)
+				if code != 0 || stderr != "" || !bytes.Equal(stdout, absentStdout) {
+					t.Errorf("synthetic non-soft count changed output: code=%d stderr=%q stdout=%s want=%s", code, stderr, stdout, absentStdout)
+				}
+			})
+		}
+	}
+}
+
+func TestLifecycleJSONOmitsReloadDriftCount(t *testing.T) {
+	for _, command := range []string{"stop", "suspend", "supervisor reload"} {
+		t.Run(command, func(t *testing.T) {
+			var stdout bytes.Buffer
+			if err := writeLifecycleActionJSON(&stdout, lifecycleActionJSON{Command: command, Action: "done"}); err != nil {
+				t.Fatalf("write lifecycle JSON: %v", err)
+			}
+			payload := decodeReloadWarningsJSON(t, stdout.Bytes())
+			if count, present := payload["accepted_drift_count"]; present {
+				t.Errorf("%s accepted_drift_count = %#v, want key absent", command, count)
+			}
+		})
+	}
+}
+
+func TestReloadResultSchemaAcceptedDriftCount(t *testing.T) {
+	runReload := reloadWarningsCLIFixture(t)
+	code, stdout, stderr := runReload(reloadControlReply{Outcome: reloadOutcomeApplied}, false, true, true)
+	if code != 0 || stderr != "" {
+		t.Fatalf("cmdReload = %d; stderr = %q", code, stderr)
+	}
+	payload := decodeReloadWarningsJSON(t, stdout)
+	if payload["schema_version"] != "1" {
+		t.Errorf("schema_version = %#v, want 1", payload["schema_version"])
+	}
+	for _, tc := range []struct {
+		name    string
+		value   any
+		present bool
+		valid   bool
+	}{
+		{"absent", nil, false, true},
+		{"zero", 0, true, true},
+		{"positive", 5, true, true},
+		{"negative", -1, true, false},
+		{"fractional", 0.5, true, false},
+		{"string", "5", true, false},
+		{"boolean", true, true, false},
+		{"null", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delete(payload, "accepted_drift_count")
+			if tc.present {
+				payload["accepted_drift_count"] = tc.value
+			}
+			data, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("marshal reload payload: %v", err)
+			}
+			err = validateJSONAgainstResultSchemaE([]string{"reload"}, data)
+			if tc.valid && err != nil {
+				t.Errorf("schema rejected accepted_drift_count %s: %v", tc.name, err)
+			} else if !tc.valid && err == nil {
+				t.Errorf("schema accepted accepted_drift_count=%#v, want rejection", tc.value)
+			}
+		})
+	}
+}
+
+func TestReloadResultSchemaDescribesAcceptedDriftCount(t *testing.T) {
+	raw, err := readBuiltinSchema([]string{"reload"}, jsonSchemaResultRole)
+	if err != nil {
+		t.Fatalf("read reload result schema: %v", err)
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Type        string `json:"type"`
+			Minimum     *int   `json:"minimum"`
+			Description string `json:"description"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("decode reload result schema: %v", err)
+	}
+	field, present := schema.Properties["accepted_drift_count"]
+	if !present {
+		t.Fatal("reload result schema must declare optional accepted_drift_count")
+	}
+	if field.Type != "integer" || field.Minimum == nil || *field.Minimum != 0 {
+		t.Errorf("accepted_drift_count schema = %+v, want integer with minimum 0", field)
+	}
+	for _, required := range schema.Required {
+		if required == "accepted_drift_count" {
+			t.Error("accepted_drift_count must remain optional")
+		}
+	}
+	description := strings.ToLower(field.Description)
+	if !strings.Contains(description, "not evaluated") || !strings.Contains(description, "async") || !strings.Contains(description, "accepted") {
+		t.Errorf("description = %q, want absent/not evaluated and async accepted semantics", field.Description)
+	}
+}
+
+func TestCmdReloadSoftCountFailureOutputUnchanged(t *testing.T) {
+	runReload := reloadWarningsCLIFixture(t)
+	count := 2
+	for _, tc := range []struct {
+		name   string
+		reply  reloadControlReply
+		stderr string
+	}{
+		{"failed", reloadControlReply{Outcome: reloadOutcomeFailed, Warnings: []string{"w"}, Error: "boom"}, "gc reload: warning: w\nboom\n"},
+		{"busy", reloadControlReply{Outcome: reloadOutcomeBusy, Message: "controller is busy"}, "controller is busy\n"},
+		{"timeout", reloadControlReply{Outcome: reloadOutcomeTimeout}, "gc reload: timeout\n"},
+	} {
+		for _, jsonOut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_json=%t", tc.name, jsonOut), func(t *testing.T) {
+				tc.reply.AcceptedDriftCount = &count
+				code, stdout, stderr := runReload(tc.reply, false, true, jsonOut)
+				if code != 1 || len(stdout) != 0 || stderr != tc.stderr {
+					t.Errorf("cmdReload = %d stdout=%q stderr=%q, want exit 1, empty stdout, stderr=%q", code, stdout, stderr, tc.stderr)
+				}
+			})
+		}
+	}
+}
+
+func TestReloadCommandSoftJSONAcceptedDriftCount(t *testing.T) {
+	dir := shortSocketTempDir(t, "gc-reload-count-")
+	writeCityTOML(t, dir, "test", "test-agent")
 	oldSend := sendReloadControlRequestHook
-	oldUnavailable := reloadUnavailableMessageHook
-	t.Cleanup(func() {
-		sendReloadControlRequestHook = oldSend
-		reloadUnavailableMessageHook = oldUnavailable
-	})
-
-	accepted := 2
+	t.Cleanup(func() { sendReloadControlRequestHook = oldSend })
+	count := 0
+	called := false
 	sendReloadControlRequestHook = func(cityPath string, req reloadControlRequest) (reloadControlReply, error) {
-		if !samePath(cityPath, dir) {
-			t.Fatalf("cityPath = %q, want %q", cityPath, canonicalTestPath(dir))
+		called = true
+		if !samePath(cityPath, dir) || !req.Soft || !req.Wait {
+			t.Fatalf("request = %s %+v, want selected city, soft and waited", cityPath, req)
 		}
-		if !req.Soft {
-			t.Fatalf("req.Soft = false, want true")
-		}
-		return reloadControlReply{
-			Outcome:            reloadOutcomeApplied,
-			Message:            "Config reloaded: 1 agents, 0 rigs (rev abc123def456)",
-			Revision:           "abc123def4567890",
-			AcceptedDriftCount: &accepted,
-		}, nil
+		return reloadControlReply{Outcome: reloadOutcomeApplied, AcceptedDriftCount: &count}, nil
 	}
-	reloadUnavailableMessageHook = func(string) string { return "" }
-
 	var stdout, stderr bytes.Buffer
-	if code := cmdReload([]string{dir}, false, true, false, "30s", true, &stdout, &stderr); code != 0 {
-		t.Fatalf("cmdReload = %d; stderr=%s", code, stderr.String())
+	cmd := newReloadCmd(&stdout, &stderr)
+	cmd.SetArgs([]string{dir, "--soft", "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("reload --soft --json: %v; stderr=%q", err, stderr.String())
 	}
-	wantStdout := "Config reloaded: 1 agents, 0 rigs (rev abc123def456)\nsoft reload: accepted config drift on 2 session(s)"
-	if got := strings.TrimSpace(stdout.String()); got != wantStdout {
-		t.Fatalf("stdout = %q, want %q", got, wantStdout)
+	if !called || stderr.Len() != 0 {
+		t.Fatalf("hook called=%t stderr=%q, want called with empty stderr", called, stderr.String())
 	}
-	if got := strings.TrimSpace(stderr.String()); got != "" {
-		t.Fatalf("stderr = %q", got)
+	payload := decodeReloadWarningsJSON(t, stdout.Bytes())
+	if value, present := payload["accepted_drift_count"]; !present || value != float64(0) {
+		t.Errorf("accepted_drift_count = %#v (present=%t), want explicit zero", value, present)
 	}
 }
 
