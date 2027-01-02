@@ -1,6 +1,9 @@
 package runproj
 
 import (
+	"maps"
+	"slices"
+
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 )
@@ -38,19 +41,24 @@ func NewProjector() *Projector {
 	return &Projector{beads: make(map[string]beads.Bead)}
 }
 
-// ColdLoad folds the entire event log at path into the projector. It reads via
-// events.ReadFilteredWithInFlight so the replay spans rotated .gz archives AND
-// any in-flight events.jsonl.rotating-* file the recorder has not yet gzipped —
-// otherwise a cold start that lands in a rotation's compression window would
-// miss those pre-rotation events until the next rotation's catch-up. Safe to
-// call once on a fresh projector before the incremental tail begins; Apply is
-// seq-idempotent so the transient .gz/rotating overlap folds cleanly.
+// ColdLoad folds the entire event log at path into the projector, one event at
+// a time, so a load costs about the beads it folds and not every event they ever
+// had. It reads via events.ReadEachWithInFlight so the replay spans rotated .gz
+// archives AND any in-flight events.jsonl.rotating-* file the recorder has not
+// yet gzipped — otherwise a cold start that lands in a rotation's compression
+// window would miss those pre-rotation events until the next rotation's
+// catch-up. Safe to call once on a fresh projector before the incremental tail
+// begins. On an error the projector is left as it was.
 func (p *Projector) ColdLoad(path string) error {
-	evts, err := events.ReadFilteredWithInFlight(path, events.Filter{})
+	var next Projector
+	err := events.ReadEachWithInFlight(path, func() {
+		next = *p
+		next.beads, next.order = maps.Clone(p.beads), slices.Clone(p.order)
+	}, func(e events.Event) { next.applyEvent(&e) })
 	if err != nil {
 		return err
 	}
-	p.Apply(evts)
+	*p = next
 	return nil
 }
 
@@ -62,33 +70,39 @@ func (p *Projector) ColdLoad(path string) error {
 // than swallowed, so a silent projection starve is observable to the caller.
 func (p *Projector) Apply(evts []events.Event) (changed bool) {
 	for i := range evts {
-		e := &evts[i]
-		if e.Seq > p.lastSeq {
-			p.lastSeq = e.Seq
+		if p.applyEvent(&evts[i]) {
+			changed = true
 		}
-		if !beadEventTypes[e.Type] {
-			continue
-		}
-		b, ok := decodeBead(*e)
-		if !ok {
-			p.decodeMisses++
-			continue
-		}
-		if e.Type == events.BeadDeleted {
-			if _, exists := p.beads[b.ID]; exists {
-				delete(p.beads, b.ID)
-				p.removeOrder(b.ID)
-				changed = true
-			}
-			continue
-		}
-		if _, exists := p.beads[b.ID]; !exists {
-			p.order = append(p.order, b.ID)
-		}
-		p.beads[b.ID] = b
-		changed = true
 	}
 	return changed
+}
+
+// applyEvent folds one event and reports whether it changed any bead.
+func (p *Projector) applyEvent(e *events.Event) (changed bool) {
+	if e.Seq > p.lastSeq {
+		p.lastSeq = e.Seq
+	}
+	if !beadEventTypes[e.Type] {
+		return false
+	}
+	b, ok := decodeBead(*e)
+	if !ok {
+		p.decodeMisses++
+		return false
+	}
+	_, exists := p.beads[b.ID]
+	if e.Type == events.BeadDeleted {
+		if exists {
+			delete(p.beads, b.ID)
+			p.removeOrder(b.ID)
+		}
+		return exists
+	}
+	if !exists {
+		p.order = append(p.order, b.ID)
+	}
+	p.beads[b.ID] = b
+	return true
 }
 
 // Beads returns the folded beads in first-seen order — the deterministic input

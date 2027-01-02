@@ -513,3 +513,365 @@ func TestReadFilteredIgnoresUnrelatedFiles(t *testing.T) {
 		t.Fatalf("ReadFiltered returned %d events, want 6 (3 pre + 1 anchor + 2 post)", len(got))
 	}
 }
+
+// readEach collects what ReadEachWithInFlight hands out after its last begin.
+func readEach(path string) (seqs []uint64, begins int, err error) {
+	err = ReadEachWithInFlight(path, func() {
+		begins++
+		seqs = []uint64{}
+	}, func(e Event) { seqs = append(seqs, e.Seq) })
+	return seqs, begins, err
+}
+
+func writeArchiveEvents(t *testing.T, dir string, first, last uint64, seqs ...uint64) {
+	t.Helper()
+	plain := filepath.Join(dir, "plain")
+	writeJSONLEvents(t, plain, seqs...)
+	var stderr bytes.Buffer
+	dest := filepath.Join(dir, formatArchiveBasename(time.Date(2026, 5, 7, 12, 0, 0, 0, time.UTC), first, last))
+	if err := gzipAndArchive(plain, dest, &stderr); err != nil {
+		t.Fatalf("archive %s: %v (stderr %q)", dest, err, stderr.String())
+	}
+}
+
+// copyArchive adds a second archive of the seq window 1 to last, one hour younger.
+func copyArchive(t *testing.T, dir string, last uint64) {
+	t.Helper()
+	stamp := time.Date(2026, 5, 7, 12, 0, 0, 0, time.UTC)
+	data, err := os.ReadFile(filepath.Join(dir, formatArchiveBasename(stamp, 1, last)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, formatArchiveBasename(stamp.Add(time.Hour), 1, last)), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReadEachWithInFlightMatchesCollectedRead holds the streamed read to the
+// events and the order of the collected one, for every kind of segment.
+func TestReadEachWithInFlightMatchesCollectedRead(t *testing.T) {
+	const rotatingStamp = "events.jsonl.rotating-20260507T120000Z-seq-"
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, dir, active string)
+		want  []uint64
+	}{
+		{"no log", func(*testing.T, string, string) {}, []uint64{}},
+		{"active only", func(t *testing.T, _, active string) {
+			writeJSONLEvents(t, active, 1, 2)
+		}, []uint64{1, 2}},
+		{"archive, rotating file and active", func(t *testing.T, dir, active string) {
+			writeArchiveEvents(t, dir, 1, 2, 1, 2)
+			writeJSONLEvents(t, filepath.Join(dir, rotatingStamp+"3-4"), 3, 4)
+			writeJSONLEvents(t, active, 5)
+		}, []uint64{1, 2, 3, 4, 5}},
+		{"rotating file and no active", func(t *testing.T, dir, _ string) {
+			writeJSONLEvents(t, filepath.Join(dir, rotatingStamp+"1-2"), 1, 2)
+		}, []uint64{1, 2}},
+		{"archive and its rotating twin", func(t *testing.T, dir, active string) {
+			writeArchiveEvents(t, dir, 1, 2, 1, 2)
+			writeJSONLEvents(t, filepath.Join(dir, rotatingStamp+"1-2"), 1, 2)
+			writeJSONLEvents(t, active, 3)
+		}, []uint64{1, 2, 3}},
+		{"archive overlapping an older rotating file", func(t *testing.T, dir, active string) {
+			writeJSONLEvents(t, filepath.Join(dir, rotatingStamp+"1-3"), 1, 2, 3)
+			writeArchiveEvents(t, dir, 2, 4, 2, 3, 4)
+			writeJSONLEvents(t, active, 5)
+		}, []uint64{1, 2, 3, 4, 5}},
+		{"two archives of one window", func(t *testing.T, dir, active string) {
+			writeArchiveEvents(t, dir, 1, 2, 1, 2)
+			copyArchive(t, dir, 2)
+			writeJSONLEvents(t, active, 3)
+		}, []uint64{1, 2, 1, 2, 3}},
+		{"two archives of one event", func(t *testing.T, dir, active string) {
+			writeArchiveEvents(t, dir, 1, 1, 1)
+			copyArchive(t, dir, 1)
+			writeJSONLEvents(t, active, 2)
+		}, []uint64{1, 1, 2}},
+		{"two archives of one event and a rotating file", func(t *testing.T, dir, active string) {
+			writeArchiveEvents(t, dir, 1, 1, 1)
+			copyArchive(t, dir, 1)
+			writeJSONLEvents(t, filepath.Join(dir, rotatingStamp+"2-3"), 2, 3)
+			writeJSONLEvents(t, active, 4)
+		}, []uint64{1, 2, 3, 4}},
+		{"rotating file older than an archive", func(t *testing.T, dir, active string) {
+			writeJSONLEvents(t, filepath.Join(dir, rotatingStamp+"1-3"), 1, 3)
+			writeArchiveEvents(t, dir, 2, 5, 2, 4, 5)
+			writeJSONLEvents(t, active, 6)
+		}, []uint64{1, 2, 3, 4, 5, 6}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "events.jsonl")
+			tt.setup(t, dir, path)
+
+			collected, err := ReadFilteredWithInFlight(path, Filter{})
+			if err != nil {
+				t.Fatalf("ReadFilteredWithInFlight: %v", err)
+			}
+			got, _, err := readEach(path)
+			if err != nil {
+				t.Fatalf("ReadEachWithInFlight: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) || !reflect.DeepEqual(got, seqsOf(collected)) {
+				t.Fatalf("seqs = %v, want %v (collected read: %v)", got, tt.want, seqsOf(collected))
+			}
+		})
+	}
+}
+
+// TestReadEachWithInFlightSurvivesRotation rotates, promotes or adds a segment
+// around one directory listing. Every event must be handed out once, in order.
+func TestReadEachWithInFlightSurvivesRotation(t *testing.T) {
+	tests := []struct {
+		name       string
+		listing    int  // the listing at which change runs
+		after      bool // run change after that listing instead of before it
+		change     func(t *testing.T, dir, active string)
+		want       []uint64
+		wantBegins int
+	}{
+		{"rotation before the listing", 1, false, func(t *testing.T, _, active string) {
+			renameWithoutAnchor(t, active, 5, 6, false)
+			writeJSONLEvents(t, active, 7)
+		}, []uint64{3, 4, 5, 6}, 1}, // 7 is the tail's, as after a collected read
+		{"rotation after the last listing", 2, true, func(t *testing.T, _, active string) {
+			renameWithoutAnchor(t, active, 5, 6, true)
+		}, []uint64{3, 4, 5, 6}, 1},
+		{"rotation with no new active file yet", 2, false, func(t *testing.T, _, active string) {
+			renameWithoutAnchor(t, active, 5, 6, false)
+		}, []uint64{3, 4, 5, 6}, 1},
+		{"promotion between listing and open", 1, true, promoteRotating34, []uint64{3, 4, 5, 6}, 1},
+		{"promotion after the segment was read", 2, false, promoteRotating34, []uint64{3, 4, 5, 6}, 1},
+		{"append and rotation after the end was read", 2, false, func(t *testing.T, _, active string) {
+			writeJSONLEvents(t, active, 5, 6, 7)
+			renameWithoutAnchor(t, active, 5, 7, false)
+		}, []uint64{3, 4, 5, 6, 7}, 1},
+		{"append and rotation under a seq window already read", 2, false, func(t *testing.T, _, active string) {
+			writeJSONLEvents(t, active, 5, 6, 7)
+			renameWithoutAnchor(t, active, 3, 4, false)
+		}, []uint64{3, 4, 5, 6, 7}, 2},
+		{"older segment with a large record before the listing", 1, false, writeLargeArchive12, []uint64{1, 2, 3, 4, 5, 6}, 1},
+		{"older segment with a large record appears late", 2, false, writeLargeArchive12, []uint64{1, 2, 3, 4, 5, 6}, 2},
+		{"older segment appears late", 2, false, func(t *testing.T, dir, _ string) {
+			writeArchiveEvents(t, dir, 1, 2, 1, 2)
+		}, []uint64{1, 2, 3, 4, 5, 6}, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "events.jsonl")
+			writeJSONLEvents(t, filepath.Join(dir, "events.jsonl.rotating-20260507T200000Z-seq-3-4"), 3, 4)
+			writeJSONLEvents(t, path, 5, 6)
+
+			listings := 0
+			previous := readRotationDir
+			t.Cleanup(func() { readRotationDir = previous })
+			readRotationDir = func(name string) ([]os.DirEntry, error) {
+				listings++
+				if listings != tt.listing {
+					return os.ReadDir(name)
+				}
+				if !tt.after {
+					tt.change(t, dir, path)
+				}
+				entries, err := os.ReadDir(name)
+				if tt.after {
+					tt.change(t, dir, path)
+				}
+				return entries, err
+			}
+
+			got, begins, err := readEach(path)
+			if err != nil {
+				t.Fatalf("ReadEachWithInFlight: %v", err)
+			}
+			if listings < tt.listing {
+				t.Fatalf("directory listed %d times, the change at listing %d never ran", listings, tt.listing)
+			}
+			if !reflect.DeepEqual(got, tt.want) || begins != tt.wantBegins {
+				t.Fatalf("seqs = %v after %d begins, want %v after %d", got, begins, tt.want, tt.wantBegins)
+			}
+		})
+	}
+}
+
+// TestReadEachWithInFlightDropsRepeatsOnLateRotation has one seq window in two
+// archives. A collected read hands out both copies, but drops the second one if
+// it finds a segment in flight, and that must not depend on when the active log
+// is rotated.
+func TestReadEachWithInFlightDropsRepeatsOnLateRotation(t *testing.T) {
+	appendAndRotate := func(t *testing.T, _, active string) {
+		writeJSONLEvents(t, active, 2, 3)
+		renameWithoutAnchor(t, active, 2, 3, false)
+	}
+	tests := []struct {
+		name       string
+		copied     bool
+		change     func(t *testing.T, dir, active string)
+		want       []uint64
+		wantBegins int
+	}{
+		{"no rotation", true, nil, []uint64{1, 1, 2}, 1},
+		{"append and rotation", true, appendAndRotate, []uint64{1, 2, 3}, 2},
+		{"rotation without an append", true, func(t *testing.T, _, active string) {
+			renameWithoutAnchor(t, active, 2, 2, false)
+		}, []uint64{1, 2}, 2},
+		{"segment without events", true, func(t *testing.T, dir, _ string) {
+			writeJSONLEvents(t, filepath.Join(dir, "events.jsonl.rotating-20260507T200000Z-seq-3-4"))
+		}, []uint64{1, 1, 2}, 2},
+		{"nothing repeated", false, appendAndRotate, []uint64{1, 2, 3}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// read runs change before the given listing of the directory.
+			read := func(listing int, reader func(path string) ([]uint64, int, error)) ([]uint64, int) {
+				t.Helper()
+				dir := t.TempDir()
+				path := filepath.Join(dir, "events.jsonl")
+				writeArchiveEvents(t, dir, 1, 1, 1)
+				if tt.copied {
+					copyArchive(t, dir, 1)
+				}
+				writeJSONLEvents(t, path, 2)
+
+				listings := 0
+				previous := readRotationDir
+				defer func() { readRotationDir = previous }()
+				readRotationDir = func(name string) ([]os.DirEntry, error) {
+					if listings++; listings == listing && tt.change != nil {
+						tt.change(t, dir, path)
+					}
+					return os.ReadDir(name)
+				}
+				seqs, begins, err := reader(path)
+				if err != nil {
+					t.Fatalf("read with the change at listing %d: %v", listing, err)
+				}
+				if listings < listing {
+					t.Fatalf("directory listed %d times, want at least %d", listings, listing)
+				}
+				return seqs, begins
+			}
+
+			got, begins := read(2, readEach)
+			if !reflect.DeepEqual(got, tt.want) || begins != tt.wantBegins {
+				t.Errorf("seqs = %v after %d begins, want %v after %d", got, begins, tt.want, tt.wantBegins)
+			}
+			collected, _ := read(1, func(path string) ([]uint64, int, error) {
+				evts, err := ReadFilteredWithInFlight(path, Filter{})
+				return seqsOf(evts), 1, err
+			})
+			if !reflect.DeepEqual(collected, tt.want) {
+				t.Errorf("collected seqs = %v, want %v", collected, tt.want)
+			}
+		})
+	}
+}
+
+// TestReadEachWithInFlightKeepsEventsOutOfOrderOnLateRotation repeats an event
+// and rotates an active log whose seqs go back. Starting over would drop the
+// repeat, but also seq 3, which a rotated segment does not yield after seq 4.
+func TestReadEachWithInFlightKeepsEventsOutOfOrderOnLateRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	writeArchiveEvents(t, dir, 1, 1, 1)
+	copyArchive(t, dir, 1)
+	writeJSONLEvents(t, path, 2, 4, 3, 5)
+
+	listings := 0
+	previous := readRotationDir
+	t.Cleanup(func() { readRotationDir = previous })
+	readRotationDir = func(name string) ([]os.DirEntry, error) {
+		if listings++; listings == 2 {
+			writeJSONLEvents(t, path, 2, 4, 3, 5, 6)
+			renameWithoutAnchor(t, path, 2, 6, false)
+		}
+		return os.ReadDir(name)
+	}
+
+	got, begins, err := readEach(path)
+	if err != nil {
+		t.Fatalf("ReadEachWithInFlight: %v", err)
+	}
+	if want := []uint64{1, 1, 2, 4, 3, 5, 6}; !reflect.DeepEqual(got, want) || begins != 1 {
+		t.Fatalf("seqs = %v after %d begins, want %v after 1", got, begins, want)
+	}
+}
+
+// writeLargeArchive12 adds an archive of seqs 1 and 2 with a record above the
+// 1 MiB line limit, which only the archives of the first listing have.
+func writeLargeArchive12(t *testing.T, dir, _ string) {
+	t.Helper()
+	plain := filepath.Join(dir, "plain")
+	large := fmt.Sprintf("{\"seq\":1,\"message\":%q}\n{\"seq\":2}\n", strings.Repeat("x", 1<<20))
+	if err := os.WriteFile(plain, []byte(large), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	dest := filepath.Join(dir, formatArchiveBasename(time.Date(2026, 5, 7, 12, 0, 0, 0, time.UTC), 1, 2))
+	if err := gzipAndArchive(plain, dest, &stderr); err != nil {
+		t.Fatalf("archive %s: %v (stderr %q)", dest, err, stderr.String())
+	}
+}
+
+func promoteRotating34(t *testing.T, dir, _ string) {
+	t.Helper()
+	var stderr bytes.Buffer
+	rotating := filepath.Join(dir, "events.jsonl.rotating-20260507T200000Z-seq-3-4")
+	archive := filepath.Join(dir, "events.jsonl.archive-20260507T200000Z-seq-3-4.gz")
+	if err := gzipAndArchive(rotating, archive, &stderr); err != nil {
+		t.Fatalf("promote rotating file: %v (stderr %q)", err, stderr.String())
+	}
+}
+
+// TestReadEachWithInFlightStreamsAndReportsErrors proves that a segment's events
+// are handed out before the next segment is read, and that a damaged segment
+// fails the read whenever it appears.
+func TestReadEachWithInFlightStreamsAndReportsErrors(t *testing.T) {
+	const stamp = "events.jsonl.archive-20260507T120100Z-seq-"
+	tests := []struct {
+		name    string
+		listing int // the listing before which the damaged archive appears, 0 for from the start
+		damaged string
+		want    []uint64 // the seqs handed out before the error
+	}{
+		{"there from the start", 0, stamp + "3-4.gz", []uint64{1, 2}},
+		{"appears before the listing", 1, stamp + "3-4.gz", []uint64{1, 2, 5}},
+		{"appears after the end was read", 2, stamp + "6-7.gz", []uint64{1, 2, 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "events.jsonl")
+			writeArchiveEvents(t, dir, 1, 2, 1, 2)
+			writeJSONLEvents(t, path, 5)
+			damage := func() {
+				if err := os.WriteFile(filepath.Join(dir, tt.damaged), []byte("not gzip"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.listing == 0 {
+				damage()
+			}
+			listings := 0
+			previous := readRotationDir
+			t.Cleanup(func() { readRotationDir = previous })
+			readRotationDir = func(name string) ([]os.DirEntry, error) {
+				if listings++; listings == tt.listing {
+					damage()
+				}
+				return os.ReadDir(name)
+			}
+
+			got, _, err := readEach(path)
+			if err == nil || !strings.Contains(err.Error(), tt.damaged) {
+				t.Fatalf("err = %v, want one that names %s", err, tt.damaged)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("seqs before the error = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
