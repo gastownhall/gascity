@@ -31,14 +31,24 @@ type ContextUsage struct {
 	ContextWindow int `json:"context_window"`
 }
 
-// tailChunkSize is how many bytes we read from the end of the file.
+// tailChunkSize is the initial window for tail reads.
 const tailChunkSize = 64 * 1024
 
-// ExtractTailMeta reads the last portion of a session file to extract
-// model and context usage without full DAG resolution. Returns nil (no
-// error) if the file has no usable data. A gc ACP capture (IsACPCapturePath)
-// yields only activity, derived from its JSON-RPC prompt/response pairing.
+// maxMetaScanBytes allows room for multi-megabyte request blobs after the
+// last message while bounding synchronous work per session on each list poll.
+const maxMetaScanBytes = 4 * 1024 * 1024
+
+// ExtractTailMeta reads activity, model and context usage from a session
+// tail without full DAG resolution. The JSONL window doubles from tailChunkSize
+// until it finds activity, covers the file or reaches maxMetaScanBytes.
+// It returns the metadata in that window, or nil if there is none.
+// A gc ACP capture yields only activity from its JSON-RPC prompt/response pairing.
 func ExtractTailMeta(path string) (*TailMeta, error) {
+	return extractTailMeta(path, maxMetaScanBytes)
+}
+
+// extractTailMeta takes a scan cap so tests can exercise it with small files.
+func extractTailMeta(path string, maxScanBytes int64) (*TailMeta, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -49,16 +59,25 @@ func ExtractTailMeta(path string) (*TailMeta, error) {
 		return extractACPCaptureTailMeta(f)
 	}
 
-	data, startsMidLine, err := readTail(f)
+	// Anchor every window to the same end even as the writer appends.
+	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, err
 	}
-
-	lines, err := splitLines(data)
-	if err != nil {
-		return nil, err
+	for window := min(tailChunkSize, maxScanBytes); ; window = min(2*window, maxScanBytes) {
+		data, startsMidLine, truncated, err := readTailWindowAt(f, size, window)
+		if err != nil {
+			return nil, err
+		}
+		lines, err := splitLines(data)
+		if err != nil {
+			return nil, err
+		}
+		meta := extractFromLines(lines, startsMidLine)
+		if !truncated || window >= maxScanBytes || (meta != nil && meta.Activity != "") {
+			return meta, nil
+		}
 	}
-	return extractFromLines(lines, startsMidLine), nil
 }
 
 // ExtractTailMetaFromSearchPaths reads tail metadata only after verifying
@@ -156,13 +175,10 @@ func readTailWindowAt(r io.ReadSeeker, size, n int64) ([]byte, bool, bool, error
 // so the tail path uses the same 50MB ceiling the full-file reader adopted for
 // exactly that reason (parseFileDetailed).
 //
-// No current caller can reach this ceiling. The fixed-window paths scan
-// tailChunkSize (64KB), and ExtractTailUsageSince's growth loop stops at
-// maxUsageScanBytes (16MB), so the widest window any caller hands to splitLines
-// is three times below this bound and cannot hold a token that exceeds it. The
-// error return below is defense-in-depth against a future cap change, not a
-// live path — maxUsageScanBytes documents what raising the growth cap past this
-// constant would cost.
+// The fixed windows passed to splitLines are tailChunkSize (64KB).
+// ExtractTailMeta grows to at most maxMetaScanBytes (4MB) and
+// ExtractTailUsageSince to maxUsageScanBytes (16MB). Keep both caps below
+// this ceiling so a single oversized line cannot trigger bufio.ErrTooLong.
 const maxTailTokenBytes = 50 * 1024 * 1024
 
 // splitLines splits data into JSONL lines. Partial lines from a mid-file
