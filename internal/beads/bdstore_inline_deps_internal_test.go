@@ -82,7 +82,10 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	case isBlockerLookup(append([]string{name}, args...)) && f.closedReadRefusal != "":
 		return nil, errors.New(f.closedReadRefusal)
 	case args[0] == "list":
-		return f.renderRows(func(r bdLedgerRow) bool { return !r.ephemeral && (all || !r.closed) && !r.offscope })
+		includeEphemeral := slices.Contains(args, "--include-ephemeral")
+		return f.renderRows(func(r bdLedgerRow) bool {
+			return (includeEphemeral || !r.ephemeral) && (all || !r.closed) && !r.offscope
+		})
 	case args[0] == "query" && len(args) > 2 && strings.HasPrefix(args[2], `ephemeral=true AND id="`):
 		// The wisp-tier exact-ID clause BdStore.blockerStatuses confirms a
 		// blocker with when the unqualified form returned nothing.
@@ -399,9 +402,8 @@ func (f *fakeBdLedger) callsNamed(sub ...string) [][]string {
 // is_blocked=1 through the parent-child edge. xstore carries one, but its target
 // is not resident in this scope's cache, and cachedBeadReady treats a dep as
 // blocking only when statusByID holds the target — so that edge is invisible to
-// it too. wisp-gate is the wisp tier's blocking edge, so the tier bd serves
-// through `bd query` rather than `bd list` also has a row that can prove — and
-// disprove — the projection. unrelated is the control both models call ready.
+// it too. wisp-gate provides a blocking edge on the ephemeral tier to test
+// the projection. unrelated is the control both models call ready.
 //
 // Two rows exist so the projection can be disproved in BOTH directions.
 //
@@ -938,9 +940,8 @@ func TestBdCachedDepListMatchesTheLiveDepList(t *testing.T) {
 // projection is short — and one such row disqualifies the whole ledger, forever,
 // because a cache that believed a short projection would read a blocked bead as
 // ready.
-// The two tiers arrive through different bd subcommands — `bd list` for issues,
-// `bd query` for wisps — so each is checked with the other left whole, and
-// neither call site can be dropped without a test noticing.
+// Check each tier with the other left whole so a missing edge in either
+// tier disqualifies the ledger.
 func TestBdRefusesCompletenessWhenBdContradictsItsOwnProjection(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -981,9 +982,8 @@ func TestBdRefusesCompletenessWhenBdContradictsItsOwnProjection(t *testing.T) {
 }
 
 // TestBdWitnessesTheProjectionOnEitherTier pins that both tiers are observed.
-// bd serves issues through `bd list` and wisps through `bd query`, and wisps are
-// where molecule steps live — a ledger whose only edges are on the wisp tier
-// must still be able to prove its projection, and vice versa.
+// A ledger whose only edges are on the wisp tier must still be able to prove
+// its projection, and vice versa.
 func TestBdWitnessesTheProjectionOnEitherTier(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

@@ -37,13 +37,13 @@ func TestBdStoreListWispsQuotedPredicatesAgainstRealBd(t *testing.T) {
 		queryCmd string
 		queryOut []byte
 	)
-	store := beads.NewBdStore(dir, func(d, name string, args ...string) ([]byte, error) {
+	store := beads.NewBdStore(dir, legacyListRunner(func(d, name string, args ...string) ([]byte, error) {
 		out, err := realBd(d, name, args...)
 		if len(args) > 0 && args[0] == "query" {
 			queryCmd, queryOut = strings.Join(args, " "), out
 		}
 		return out, err
-	})
+	}))
 
 	cases := []struct {
 		name   string
@@ -98,12 +98,12 @@ func TestBdStoreListWispsCreatedDescLimitAgainstRealBd(t *testing.T) {
 
 	realBd := newConditionalIntegrationRunner(t, dir)
 	var queryCmd string
-	store := beads.NewBdStore(dir, func(d, name string, args ...string) ([]byte, error) {
+	store := beads.NewBdStore(dir, legacyListRunner(func(d, name string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "query" {
 			queryCmd = strings.Join(args, " ")
 		}
 		return realBd(d, name, args...)
-	})
+	}))
 
 	cases := []struct {
 		name   string
@@ -160,12 +160,12 @@ func TestBdStoreListWispsMetadataPushdownAgainstRealBd(t *testing.T) {
 	}
 
 	var queryCmd string
-	store := beads.NewBdStore(dir, func(d, name string, args ...string) ([]byte, error) {
+	store := beads.NewBdStore(dir, legacyListRunner(func(d, name string, args ...string) ([]byte, error) {
 		if len(args) > 0 && args[0] == "query" {
 			queryCmd = strings.Join(args, " ")
 		}
 		return realBd(d, name, args...)
-	})
+	}))
 	all, err := store.List(beads.ListQuery{TierMode: beads.TierWisps, AllowScan: true})
 	if err != nil {
 		t.Fatalf("unfiltered List: %v", err)
@@ -213,5 +213,37 @@ func TestBdStoreListWispsMetadataPushdownAgainstRealBd(t *testing.T) {
 				t.Fatalf("pushed List ids = %v, unfiltered List narrowed in Go = %v", gotIDs, want)
 			}
 		})
+	}
+}
+
+func TestBdStoreCombinedListAgainstRealBd(t *testing.T) {
+	store, dir := newConditionalIntegrationBdStore(t)
+	for _, row := range []beads.Bead{
+		{Title: "issue", Type: "task"},
+		{Title: "no history", Type: "task", NoHistory: true},
+		{Title: "ephemeral", Type: "task", Ephemeral: true},
+	} {
+		if _, err := store.Create(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := beads.NewBdStore(dir, legacyListRunner(newConditionalIntegrationRunner(t, dir)))
+	// Read the reference set once. Both the wisp filter and the explicit
+	// created order are applied locally to the same unbounded candidates.
+	reference, err := old.List(beads.ListQuery{TierMode: beads.TierBoth, Type: "task"})
+	if err != nil || len(reference) != 3 {
+		t.Fatalf("pair: %v %v", reference, err)
+	}
+	for _, q := range []beads.ListQuery{
+		{TierMode: beads.TierBoth, Type: "task"},
+		{TierMode: beads.TierWisps, Type: "task", Sort: beads.SortCreatedDesc, Limit: 2},
+	} {
+		want := beads.ApplyListQuery(reference, q)
+		got, err := store.List(q)
+		if err != nil || !slices.EqualFunc(got, want, func(a, b beads.Bead) bool {
+			return a.ID == b.ID && a.Ephemeral == b.Ephemeral && a.NoHistory == b.NoHistory
+		}) {
+			t.Errorf("%+v: got %v, %v; want %v", q, got, err, want)
+		}
 	}
 }

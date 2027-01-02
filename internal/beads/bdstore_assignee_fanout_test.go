@@ -127,7 +127,7 @@ func TestBdStoreListWispsEscapesQuotedQueryValue(t *testing.T) {
 		{ID: "w1", Assignee: odd, Priority: 2, Created: "2026-09-25T08:00:00Z"},
 		{ID: "w2", Assignee: "someone-else", Priority: 2, Created: "2026-09-25T09:00:00Z"},
 	}}
-	s := beads.NewBdStore("/city", fake.runner)
+	s := legacyListStore(fake.runner)
 
 	got, err := s.List(beads.ListQuery{Assignee: odd, TierMode: beads.TierWisps})
 	if err != nil {
@@ -146,7 +146,7 @@ func TestBdStoreListWispsEscapesQuotedQueryValue(t *testing.T) {
 // predicate for a route literally named that; it stays a client-side filter.
 func TestBdStoreListWispsKeepsNoneValueClientSide(t *testing.T) {
 	fake := &predicatedBd{t: t}
-	s := beads.NewBdStore("/city", fake.runner)
+	s := legacyListStore(fake.runner)
 
 	if _, err := s.List(beads.ListQuery{Assignee: "None", TierMode: beads.TierWisps}); err != nil {
 		t.Fatalf("List: %v", err)
@@ -163,7 +163,7 @@ func TestBdStoreListWispsDefaultSortKeepsServerLimit(t *testing.T) {
 		{ID: "w-old", Assignee: "rig/a", Priority: 0, Created: "2026-09-25T08:00:00Z"},
 		{ID: "w-new", Assignee: "rig/a", Priority: 2, Created: "2026-09-25T10:00:00Z"},
 	}}
-	s := beads.NewBdStore("/city", fake.runner)
+	s := legacyListStore(fake.runner)
 
 	got, err := s.List(beads.ListQuery{Assignee: "rig/a", TierMode: beads.TierWisps, Limit: 1})
 	if err != nil {
@@ -205,7 +205,7 @@ func TestBdStoreListWispsCreatedDescReadsUnlimited(t *testing.T) {
 					rows[i].Assignee = assignee
 				}
 				fake := &predicatedBd{t: t, rows: rows}
-				s := beads.NewBdStore("/city", fake.runner)
+				s := legacyListStore(fake.runner)
 
 				got, err := s.List(beads.ListQuery{
 					Assignee: assignee, TierMode: beads.TierBoth, Sort: beads.SortCreatedDesc, Limit: 1,
@@ -233,7 +233,7 @@ func TestBdStoreListWispsIDsReadsUnlimitedBeforeIDsFilter(t *testing.T) {
 		{ID: "w-other", Assignee: "rig-a", Priority: 0, Created: "2026-09-25T08:00:00Z"},
 		{ID: "w-wanted", Assignee: "rig-a", Priority: 2, Created: "2026-09-25T08:00:00Z"},
 	}}
-	s := beads.NewBdStore("/city", fake.runner)
+	s := legacyListStore(fake.runner)
 
 	got, err := s.List(beads.ListQuery{Assignee: "rig-a", IDs: []string{"w-wanted"}, TierMode: beads.TierWisps, Limit: 1})
 	if err != nil {
@@ -252,7 +252,7 @@ func TestBdStoreListWispsKeepsNonASCIIValueClientSide(t *testing.T) {
 		{ID: "w1", Assignee: "größe", Priority: 2, Created: "2026-09-25T08:00:00Z"},
 		{ID: "w2", Assignee: "grosse", Priority: 2, Created: "2026-09-25T09:00:00Z"},
 	}}
-	s := beads.NewBdStore("/city", fake.runner)
+	s := legacyListStore(fake.runner)
 
 	got, err := s.List(beads.ListQuery{Assignee: "größe", TierMode: beads.TierWisps})
 	if err != nil {

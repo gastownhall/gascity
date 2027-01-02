@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -518,7 +519,8 @@ type BdStore struct {
 	purgeRunner PurgeRunnerFunc // injectable for testing; nil uses exec default
 	idPrefix    string          // bead ID prefix owned by this store, without trailing "-"
 
-	listSkipLabelsEnabled bool // whether bd list may receive --skip-labels
+	listEphemeralUnsupported atomic.Bool
+	listSkipLabelsEnabled    bool // whether bd list may receive --skip-labels
 
 	// beforeTx runs as each Tx begins; see WithBdStoreBeforeTx.
 	beforeTx func()
@@ -2381,7 +2383,7 @@ func (s *BdStore) WaitForParentProjection(ctx context.Context, id, oldParentID, 
 func (s *BdStore) parentProjectionMatches(ctx context.Context, id, oldParentID, newParentID string, ephemeral bool) (bool, error) {
 	tier := TierIssues
 	if ephemeral {
-		// An ephemeral child lives in the wisp tier, which bd list never returns.
+		// An ephemeral child requires a list that includes wisps.
 		tier = TierBoth
 	}
 	if oldParentID != "" {
@@ -3314,7 +3316,7 @@ func (s *BdStore) DeleteBatch(ids []string) error {
 	return nil
 }
 
-// List returns beads matching the query via bd list and bd query.
+// List returns beads matching the query via bd list, with a bd query fallback for older versions.
 func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("bd list: %w", ErrQueryRequiresScan)
@@ -3335,16 +3337,25 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
-	switch query.TierMode {
-	case TierWisps:
-		return s.listWispsTier(query)
-	case TierBoth:
-		return s.listBothTiers(query)
+	if query.TierMode != TierBoth && query.TierMode != TierWisps {
+		return s.listViaBDList(query, false)
 	}
-	return s.listViaBDList(query)
+	if !s.listEphemeralUnsupported.Load() {
+		rows, err := s.listViaBDList(query, true)
+		if !errors.Is(err, errIncludeEphemeralUnsupported) {
+			return rows, err
+		}
+		s.listEphemeralUnsupported.Store(true)
+	}
+	if query.TierMode == TierWisps {
+		return s.listWispsTier(query)
+	}
+	return s.listBothTiers(query)
 }
 
-func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
+var errIncludeEphemeralUnsupported = errors.New("bd list does not support --include-ephemeral")
+
+func (s *BdStore) listViaBDList(query ListQuery, includeEphemeral bool) ([]Bead, error) {
 	// Two or more Assignees has no single bd-list flag to carry it (--assignee
 	// takes one value): bdServerQueryForAssignees falls back to an unpredicated
 	// scan of every row of the type for bdListRequiresClientLimit to force
@@ -3354,22 +3365,20 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	// for NativeDoltStore's plan, where an empty entry ("unassigned", which
 	// --assignee cannot say) keeps the scan.
 	//
-	// That narrows this bd list leg only. TierWisps and TierBoth also read
-	// listEphemeral's bd query leg, which has no assignee clause for two or
-	// more assignees and still reads every ephemeral row the query's other
-	// filters match. GH#7794 stays open for that leg, and mail is ephemeral,
-	// so a multi-route inbox read still pays it. TierWisps keeps the scan on
-	// this leg too; that is a conservative scope choice, not a necessity, as
-	// its bd list leg could fan out the same way.
+	// TierWisps keeps its single scan and filters multiple assignees locally.
 	if query.TierMode != TierWisps && len(query.Assignees) >= 2 {
 		if assignees := nativeListFanOutAssignees(query); assignees != nil {
-			return s.listViaBDListFannedOutByAssignee(query, assignees)
+			return s.listViaBDListFannedOutByAssignee(query, assignees, includeEphemeral)
 		}
 	}
-	result, partialErr, err := s.fetchViaBDList(query)
+	result, partialErr, err := s.fetchViaBDList(query, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
+	return finishBDList(result, query, partialErr)
+}
+
+func finishBDList(result []Bead, query ListQuery, partialErr *PartialResultError) ([]Bead, error) {
 	filtered := applyListQuery(result, query)
 	if partialErr != nil {
 		if len(filtered) == 0 {
@@ -3431,7 +3440,7 @@ const bdListAssigneeFanOutLimit = 4
 // assignees' order whatever order they finish in, so the copy a union keeps,
 // the error a failed List reports and the partial-result error stay those of
 // the first read in that order.
-func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []string) ([]Bead, error) {
+func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []string, includeEphemeral bool) ([]Bead, error) {
 	type assigneeRead struct {
 		rows    []Bead
 		partial *PartialResultError
@@ -3450,7 +3459,7 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 		go func(read *assigneeRead) {
 			defer wg.Done()
 			defer func() { <-slots }()
-			read.rows, read.partial, read.err = s.fetchViaBDList(single)
+			read.rows, read.partial, read.err = s.fetchViaBDList(single, includeEphemeral)
 		}(&reads[i])
 	}
 	wg.Wait()
@@ -3459,6 +3468,12 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 		partial *PartialResultError
 	)
 	seen := make(map[string]bool)
+	for _, read := range reads {
+		// An unrelated failure on any leg must win over a flag rejection.
+		if read.err != nil && !errors.Is(read.err, errIncludeEphemeralUnsupported) {
+			return nil, read.err
+		}
+	}
 	for _, read := range reads {
 		if read.err != nil {
 			return nil, read.err
@@ -3477,14 +3492,7 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 	if query.Sort == SortDefault {
 		sortBeadsNativeListDefaultOrder(merged)
 	}
-	filtered := applyListQuery(merged, query)
-	if partial != nil {
-		if len(filtered) == 0 {
-			return nil, fmt.Errorf("bd list: %w", partial.Err)
-		}
-		return filtered, partial
-	}
-	return filtered, nil
+	return finishBDList(merged, query, partial)
 }
 
 // fetchViaBDList runs `bd list` for query and returns the raw rows (before
@@ -3493,7 +3501,7 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 // assignee fan-out above can combine several independently-predicated reads'
 // raw rows before a single applyListQuery pass runs over all of them,
 // instead of each read sorting and limiting on its own.
-func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, error) {
+func (s *BdStore) fetchViaBDList(query ListQuery, includeEphemeral bool) ([]Bead, *PartialResultError, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
 	if bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
@@ -3519,6 +3527,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		args = append(args, "--created-before", serverQuery.CreatedBefore.Format(time.RFC3339Nano))
 	}
 	args = append(args, "--include-infra", "--include-gates")
+	if includeEphemeral {
+		args = append(args, "--include-ephemeral")
+	}
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
 	}
@@ -3543,6 +3554,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
+		if includeEphemeral && isBdUnknownFlagError(err.Error()+"\n"+string(out), "--include-ephemeral") {
+			return nil, nil, errIncludeEphemeralUnsupported
+		}
 		return nil, nil, fmt.Errorf("bd list: %w", err)
 	}
 	issues, parseErr := parseIssuesTolerant(extractJSON(out))
@@ -3578,11 +3592,7 @@ func bdListSortArgs(serverQuery ListQuery, limit int) []string {
 }
 
 func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssignees bool) bool {
-	// TierWisps always merges two independently-fetched legs (this bd-list
-	// leg plus the ephemeral leg in listWispsTier) and needs full candidates
-	// from both to union/dedupe/sort/limit correctly; TierIssues is the only
-	// tier reaching this function that reads a single, self-contained result
-	// set, so only it is eligible for a bd-side limit below.
+	// TierWisps must filter out ordinary issues before limiting.
 	if query.TierMode == TierWisps {
 		return true
 	}
@@ -3669,14 +3679,13 @@ func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 		defer close(done)
 		r.ephemeral, r.ephemeralErr = s.listEphemeral(ephemeralQ)
 	}()
-	r.list, r.listErr = s.listViaBDList(listQ)
+	r.list, r.listErr = s.listViaBDList(listQ, false)
 	<-done
 	return r
 }
 
-// listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
-// <filters>"`. The installed bd list surface does not expose ephemeral rows, so
-// TierWisps and TierBoth must union this path with bd list results.
+// listEphemeral supplies ephemeral rows for older bd versions that reject
+// bd list --include-ephemeral.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}

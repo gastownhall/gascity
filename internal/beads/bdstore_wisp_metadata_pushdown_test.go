@@ -38,7 +38,7 @@ func recordingEmptyRunner(calls *[][]string) beads.CommandRunner {
 func TestBdStoreListEphemeralPushesMetadataIntoBdQuery(t *testing.T) {
 	for _, tier := range []beads.TierMode{beads.TierBoth, beads.TierWisps} {
 		var calls [][]string
-		s := beads.NewBdStore("/city", recordingEmptyRunner(&calls))
+		s := legacyListStore(recordingEmptyRunner(&calls))
 		_, err := s.List(beads.ListQuery{
 			Status:   "open",
 			TierMode: tier,
@@ -59,7 +59,7 @@ func TestBdStoreListEphemeralPushesMetadataIntoBdQuery(t *testing.T) {
 
 func TestBdStoreListEphemeralQuotesMetadataValues(t *testing.T) {
 	var calls [][]string
-	s := beads.NewBdStore("/city", recordingEmptyRunner(&calls))
+	s := legacyListStore(recordingEmptyRunner(&calls))
 	_, err := s.List(beads.ListQuery{
 		Status:   "open",
 		TierMode: beads.TierBoth,
@@ -93,7 +93,7 @@ func TestBdStoreListEphemeralLeavesUnpushableMetadataClientSide(t *testing.T) {
 	for name, md := range cases {
 		t.Run(name, func(t *testing.T) {
 			var calls [][]string
-			s := beads.NewBdStore("/city", recordingEmptyRunner(&calls))
+			s := legacyListStore(recordingEmptyRunner(&calls))
 			if _, err := s.List(beads.ListQuery{Status: "open", TierMode: beads.TierBoth, Metadata: md}); err != nil {
 				t.Fatal(err)
 			}
@@ -104,7 +104,7 @@ func TestBdStoreListEphemeralLeavesUnpushableMetadataClientSide(t *testing.T) {
 	}
 	t.Run("mixed with pushable", func(t *testing.T) {
 		var calls [][]string
-		s := beads.NewBdStore("/city", recordingEmptyRunner(&calls))
+		s := legacyListStore(recordingEmptyRunner(&calls))
 		md := map[string]string{"alias": "", "session_name": "s"}
 		if _, err := s.List(beads.ListQuery{Status: "open", TierMode: beads.TierBoth, Metadata: md}); err != nil {
 			t.Fatal(err)
@@ -257,11 +257,11 @@ func TestBdStoreListEphemeralMetadataPushdownMatchesClientFilter(t *testing.T) {
 	}
 	for _, md := range filters {
 		q := beads.ListQuery{Status: "open", TierMode: beads.TierBoth, Metadata: md}
-		pushed, err := beads.NewBdStore("/city", fakeWispQueryBd{rows: rows, evalMetadata: true}.run).List(q)
+		pushed, err := legacyListStore(fakeWispQueryBd{rows: rows, evalMetadata: true}.run).List(q)
 		if err != nil {
 			t.Fatalf("%v: pushdown List: %v", md, err)
 		}
-		unpushed, err := beads.NewBdStore("/city", fakeWispQueryBd{rows: rows}.run).List(q)
+		unpushed, err := legacyListStore(fakeWispQueryBd{rows: rows}.run).List(q)
 		if err != nil {
 			t.Fatalf("%v: unfiltered List: %v", md, err)
 		}
