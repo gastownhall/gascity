@@ -82,23 +82,24 @@ duration_to_seconds() {
 # (unknown last activity last) and name. Members that hold an in-progress bead
 # are left out while another member is free: a holder does not take a second
 # bead, and the routing counts as handled once one member was told. Each new
-# routing picks the next member not yet nudged successfully in this run. Once
-# all members have been reached, extra routings are handled without another
-# nudge. wait-idle requests a safe boundary; a queued nudge also counts as
-# handled. If no member can be resolved, try the target directly. A failed
-# nudge is not recorded, and no second member is tried for that pair.
+# routing picks the next member, and each member is tried once per run: after
+# that, further routings count as handled if at least one member was told.
+# wait-idle requests a safe boundary; a queued nudge also counts as handled. If
+# no member can be resolved, try the target directly. A failed nudge is not
+# recorded, no second member is tried for that pair, and when nobody could be
+# reached the target's other routings of this run are left unrecorded too.
 TARGET_LOOKUPS='{}'
-FULL_TARGETS=$'\n'
+# Targets with no member left to try, one per line: somebody was told, or nobody
+# could be reached.
+TOLD_TARGETS=$'\n'
+UNREACHED_TARGETS=$'\n'
 
-is_full_target() {
-    case "$FULL_TARGETS" in
-        *$'\n'"$1"$'\n'*) return 0 ;;
+# True when the line-separated list $1 contains the line $2.
+has_line() {
+    case "$1" in
+        *$'\n'"$2"$'\n'*) return 0 ;;
     esac
     return 1
-}
-
-mark_target_full() {
-    FULL_TARGETS="${FULL_TARGETS}$1"$'\n'
 }
 
 # Assignees of every in-progress bead in the city, read at most once per run
@@ -138,44 +139,31 @@ lookup_target() {
         | (if ($free | length) > 0 then $free else . end) | map(.name)')"
     _members="$(printf '%s\n' "$_members" | jq -c --arg t "$_target" 'if length == 0 then [$t] else . end')"
     TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
-        --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0, nudged:[]}')"
+        --arg t "$_target" --argjson members "$_members" '.[$t] = {members:$members, next:0, told:false}')"
 }
 
 nudge_routed_target() {
     _target="$1"
     _NUDGE_SENT=0
-    lookup_target "$_target"
-    if is_full_target "$_target"; then
-        return 0
-    fi
+    if has_line "$TOLD_TARGETS" "$_target"; then return 0; fi
+    if has_line "$UNREACHED_TARGETS" "$_target"; then return 1; fi
 
-    _pick="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" '
-        .[$t] as $entry
-        | ($entry.members | length) as $len
-        | [range(0; $len) as $offset
-           | (($entry.next + $offset) % $len) as $index
-           | select(($entry.nudged | index($entry.members[$index])) == null)
-           | {member:$entry.members[$index], index:$index,
-              last:(($entry.nudged | length) + 1 >= $len)}][0]
-        | if . == null then empty else [.member, .index, .last] | @tsv end')"
-    if [ -z "$_pick" ]; then
-        mark_target_full "$_target"
-        return 0
-    fi
-    IFS="$(printf '\t')" read -r _member _index _last <<< "$_pick"
-    TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
-        --arg t "$_target" --argjson next "$((_index + 1))" \
-        '.[$t].next = ($next % (.[$t].members | length))')"
+    lookup_target "$_target"
+    IFS="$(printf '\t')" read -r _member _last _told <<< "$(printf '%s\n' "$TARGET_LOOKUPS" | jq -r --arg t "$_target" \
+        '.[$t] | [.members[.next], .next + 1 >= (.members | length), .told] | @tsv')"
     if gc session nudge "$_member" "$NUDGE_MESSAGE" --delivery=wait-idle >/dev/null 2>&1; then
         _NUDGE_SENT=1
-        TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c \
-            --arg t "$_target" --arg member "$_member" '.[$t].nudged += [$member]')"
-        if [ "$_last" = true ]; then
-            mark_target_full "$_target"
-        fi
-        return 0
+        _told=true
     fi
-    return 1
+    if [ "$_last" != true ]; then
+        TARGET_LOOKUPS="$(printf '%s\n' "$TARGET_LOOKUPS" | jq -c --arg t "$_target" --argjson told "$_told" \
+            '.[$t] |= (.next += 1 | .told = $told)')"
+    elif [ "$_told" = true ]; then
+        TOLD_TARGETS="${TOLD_TARGETS}${_target}"$'\n'
+    else
+        UNREACHED_TARGETS="${UNREACHED_TARGETS}${_target}"$'\n'
+    fi
+    [ "$_NUDGE_SENT" -eq 1 ]
 }
 
 # Pull recent events. Best-effort: a read failure (API down) must not crash
@@ -253,13 +241,6 @@ PENDING_COUNT=0
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
 
-key_is_known() {
-    case "$KNOWN_KEYS" in
-        *$'\n'"$1"$'\n'*) return 0 ;;
-    esac
-    return 1
-}
-
 flush_state() {
     [ -n "$PENDING_KEYS" ] || return 0
     _keys="$(printf '%s' "$PENDING_KEYS" | jq -Rsc 'split("\n") | map(select(length > 0))')"
@@ -282,14 +263,14 @@ remember_key() {
 while IFS="$(printf '\t')" read -r bead_id routed_to; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
-    if key_is_known "$key"; then
+    if has_line "$KNOWN_KEYS" "$key"; then
         # Already handled. Refresh last-seen so this still-active routing is
         # not pruned and re-nudged while it keeps re-emitting.
         remember_key "$key"
         continue
     fi
-    # Record a successful delivery, or mark excess routings handled after
-    # every member of this target has already been nudged successfully.
+    # Record a successful delivery or queue operation, and routings beyond the
+    # number of members once somebody was told.
     if nudge_routed_target "$routed_to"; then
         remember_key "$key"
         if [ "$_NUDGE_SENT" -eq 1 ]; then

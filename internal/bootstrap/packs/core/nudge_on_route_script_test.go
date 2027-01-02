@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -623,5 +624,62 @@ func TestNudgeOnRouteFailedNudgeIsRetriedNextRun(t *testing.T) {
 	seq, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-seq"))
 	if err != nil || strings.TrimSpace(string(seq)) != "2" {
 		t.Fatalf("seq mark after retry = %q, %v; want 2", strings.TrimSpace(string(seq)), err)
+	}
+}
+
+// TestNudgeOnRouteFailedMemberIsNotTriedAgainInTheSameRun covers a burst of
+// routings to a pool nobody can be reached in, for example because its sessions
+// are still starting: one failed nudge per member, not one per routing.
+func TestNudgeOnRouteFailedMemberIsNotTriedAgainInTheSameRun(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+
+	const target = "city/workers"
+	for _, tc := range []struct {
+		name     string
+		sessions string
+		attempts []string
+		handled  []string
+	}{
+		{"target without members", `{"sessions":[]}`, []string{target}, nil},
+		{"one member fails, the other is told", sessionsJSON("broken", "works"), []string{"broken", "works"}, []string{"b", "c", "d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			eventsPath := filepath.Join(dir, "events")
+			var events []string
+			for i, bead := range []string{"a", "b", "c", "d"} {
+				events = append(events, routeEvent(i+1, bead, target))
+			}
+			if err := os.WriteFile(eventsPath, []byte(strings.Join(events, "\n")+"\n"), 0o644); err != nil {
+				t.Fatalf("write events: %v", err)
+			}
+			body := "case \"$1 $2\" in\nevents*) cat '" + eventsPath + "' ;;\n'session list') printf '%s\\n' '" + tc.sessions + "' ;;\n'session nudge') [ \"$3\" = works ] || exit 1 ;;\nesac\nexit 0\n"
+			binDir, logPath := fakeGCBin(t, body)
+			stateDir := filepath.Join(dir, "state")
+			if out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
+				[]string{"GC_PACK_STATE_DIR=" + stateDir}); err != nil {
+				t.Fatalf("nudge-on-route.sh failed: %v\n%s", err, out)
+			}
+
+			if got, logged := countNudges(t, logPath); got != len(tc.attempts) {
+				t.Fatalf("nudge attempts = %d, want %d; gc calls:\n%s", got, len(tc.attempts), logged)
+			}
+			for _, member := range tc.attempts {
+				if got := countNudgesTo(t, logPath, member); got != 1 {
+					t.Errorf("nudge attempts to %s = %d, want 1", member, got)
+				}
+			}
+			state, err := os.ReadFile(filepath.Join(stateDir, "nudge-on-route-state.json"))
+			if err != nil {
+				t.Fatalf("read dedup state: %v", err)
+			}
+			for _, bead := range []string{"a", "b", "c", "d"} {
+				if got, want := strings.Contains(string(state), `"`+bead+"|"+target+`"`), slices.Contains(tc.handled, bead); got != want {
+					t.Errorf("routing %s recorded = %v, want %v", bead, got, want)
+				}
+			}
+		})
 	}
 }
