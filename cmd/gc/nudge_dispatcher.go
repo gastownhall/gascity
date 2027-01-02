@@ -222,8 +222,30 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 			continue
 		}
 		if !obs.Running {
+			// A dormant session holding a due queued nudge is asked to wake,
+			// or the item strands until something else starts it (#1543). The
+			// wake only records an explicit wake request on the session bead;
+			// this dispatcher runs inside the controller's tick, so the
+			// session reconciler serves it on a following tick without a
+			// poke (a poke from here would re-arm the tick that runs this
+			// pass and spin while the session cannot start). The wake never
+			// overrides an operator hold, coalesces onto a wake already
+			// pending, and is refused for a closed or closing session. The
+			// item stays queued: the woken session's drain or a later pass
+			// claims it, and a wake is not counted as a delivery.
+			detail := ""
+			var sessFront *sessionpkg.Store
+			if sessStore != nil {
+				sessFront = sessionFrontDoor(sessStore)
+			}
+			if wErr := requestDispatcherNudgeWake(target, sessFront, now); wErr != nil {
+				detail = "wake: " + wErr.Error()
+				if _, conflict := sessionpkg.WakeConflictState(wErr); !conflict && firstErr == nil {
+					firstErr = wErr
+				}
+			}
 			skipCounts["not-running"]++
-			logNudgeDispatchSkip(debugOut, "not-running", target.agentKey(), target.sessionName, "")
+			logNudgeDispatchSkip(debugOut, "not-running", target.agentKey(), target.sessionName, detail)
 			continue
 		}
 		// The pass's snapshot census only lets the target skip: when, judged
@@ -305,6 +327,23 @@ func nudgeTargetMayClaimPerSnapshot(queue nudgeQueueHandle, target nudgeTarget, 
 	target.fenceCensus = snapshotCensus
 	would, err := queue.Probe.WouldClaimBatch(target.claimTarget(target.cityPath, launch), now)
 	return err != nil || would
+}
+
+// requestDispatcherNudgeWake records an explicit wake request on the session
+// bead of a dormant target that has a due queued nudge, never over an
+// operator's hold. It writes nothing for a target without a session bead or
+// when no session store backs the pass.
+func requestDispatcherNudgeWake(target nudgeTarget, sessFront *sessionpkg.Store, now time.Time) error {
+	if sessFront == nil || target.sessionID == "" {
+		return nil
+	}
+	if !sessFront.Backed() {
+		return nil
+	}
+	if _, err := sessFront.RequestWakeUnlessHeld(target.sessionID, false, now.UTC()); err != nil {
+		return fmt.Errorf("requesting wake for session %q with queued nudges: %w", target.sessionID, err)
+	}
+	return nil
 }
 
 // logNudgeDispatchSkip emits a single GC_DEBUG-gated line documenting one
