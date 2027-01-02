@@ -162,6 +162,8 @@ func nudgeStalledPoolClaims(
 	// The shared engine keys work by bead ID alone, which cannot tell two
 	// same-ID beads in different stores apart, so this predicate carries its own
 	// store-scoped snapshot and leaves the engine's ID map empty.
+	// The predicate and engine must serialize diagnostics on the same lock.
+	stdout = lockedStderr(stdout)
 	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, idleClaimNudgeLabel, poolClaimBackstop{
 		cfg:    cfg,
 		work:   newIdleClaimWorkSnapshot(claimWork, claimWorkStoreRefs),
@@ -218,6 +220,8 @@ func nudgeStalledPoolContinuations(
 	if beads.IsNilStore(store) {
 		return
 	}
+	// The predicate and engine must serialize diagnostics on the same lock.
+	stdout = lockedStderr(stdout)
 	runNudgeBackstop(
 		sp,
 		store,
