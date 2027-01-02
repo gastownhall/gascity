@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -454,11 +455,17 @@ interval = "24h"
 		t.Fatalf("scanAllOrders: %v; stderr: %s", err, stderr.String())
 	}
 
-	assertOwnLayerHighestPriority := func(paths []string, order orders.Order) {
+	// The order's own layer is part of the configured layers here, so the search
+	// paths are exactly the configured precedence (lowest -> highest). The order's
+	// layer must not be moved to the end: that would let a pack's own copy of a
+	// formula beat a same-named override in a higher configured layer.
+	assertConfiguredPrecedence := func(paths []string, order orders.Order) {
 		t.Helper()
-		if len(paths) == 0 || paths[len(paths)-1] != order.FormulaLayer {
-			t.Fatalf("order %q search paths = %#v, want own layer %q last (highest priority)", order.ScopedName(), paths, order.FormulaLayer)
+		want := cfg.FormulaLayers.SearchPaths(order.Rig)
+		if !slices.Equal(paths, want) {
+			t.Fatalf("order %q search paths = %#v, want the configured layers %#v in configured order", order.ScopedName(), paths, want)
 		}
+		assertContainsString(t, paths, order.FormulaLayer)
 	}
 
 	frontendOrder, ok := findOrder(discovered, "fe-order", "frontend")
@@ -469,7 +476,7 @@ interval = "24h"
 	assertContainsString(t, frontendPaths, opsFormulaDir)
 	assertContainsString(t, frontendPaths, frontendFormulaDir)
 	assertNotContainsString(t, frontendPaths, backendFormulaDir)
-	assertOwnLayerHighestPriority(frontendPaths, frontendOrder)
+	assertConfiguredPrecedence(frontendPaths, frontendOrder)
 
 	backendOrder, ok := findOrder(discovered, "be-order", "backend")
 	if !ok {
@@ -479,7 +486,7 @@ interval = "24h"
 	assertContainsString(t, backendPaths, opsFormulaDir)
 	assertContainsString(t, backendPaths, backendFormulaDir)
 	assertNotContainsString(t, backendPaths, frontendFormulaDir)
-	assertOwnLayerHighestPriority(backendPaths, backendOrder)
+	assertConfiguredPrecedence(backendPaths, backendOrder)
 
 	cityOrder, ok := findOrder(discovered, "city-order", "")
 	if !ok {
@@ -489,7 +496,7 @@ interval = "24h"
 	assertContainsString(t, cityPaths, opsFormulaDir)
 	assertNotContainsString(t, cityPaths, frontendFormulaDir)
 	assertNotContainsString(t, cityPaths, backendFormulaDir)
-	assertOwnLayerHighestPriority(cityPaths, cityOrder)
+	assertConfiguredPrecedence(cityPaths, cityOrder)
 }
 
 func assertContainsString(t *testing.T, got []string, want string) {
