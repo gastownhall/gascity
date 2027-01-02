@@ -305,6 +305,7 @@ func reapClosedBeadWorktrees(
 			// Git safety gates, only if not already protected. A probe error
 			// protects the tree: an errored probe proves nothing, and treating
 			// it as a clean answer would fail open.
+			var submodules git.SubmoduleState
 			if reason == "" {
 				wg := git.New(worktreePath)
 				hasUncommitted := wg.HasUncommittedWork()
@@ -314,6 +315,19 @@ func reapClosedBeadWorktrees(
 					reason = fmt.Sprintf("git probe failed (failing closed): %v", unreachableErr)
 				case hasUncommitted || hasUnreachable:
 					reason = fmt.Sprintf("unsafe git state: uncommitted=%v unreachable=%v", hasUncommitted, hasUnreachable)
+				}
+				// Removing the worktree deletes its submodule repositories
+				// whole, refs and stash included, so work in them is safe
+				// only once a remote holds it.
+				if reason == "" {
+					var submoduleErr error
+					submodules, submoduleErr = wg.SubmoduleStateResult()
+					switch {
+					case submoduleErr != nil:
+						reason = fmt.Sprintf("git probe failed (failing closed): %v", submoduleErr)
+					case len(submodules.AtRisk) > 0:
+						reason = fmt.Sprintf("unsafe submodule state: work no remote reaches in %s", strings.Join(submodules.AtRisk, ", "))
+					}
 				}
 			}
 
@@ -350,8 +364,11 @@ func reapClosedBeadWorktrees(
 
 			// Remove the worktree from the OWNING rig repository. git worktree
 			// remove must be run from the main repo root, not from within the
-			// worktree being removed.
-			if err := git.New(rigRoot).WorktreeRemove(worktreePath, false); err != nil {
+			// worktree being removed. git refuses to remove a worktree that
+			// owns submodule repositories without --force; the submodule gate
+			// above has proven nothing in them is at risk, so force exactly
+			// then and let git's own clean-tree refusal stand otherwise.
+			if err := git.New(rigRoot).WorktreeRemove(worktreePath, submodules.Present); err != nil {
 				fmt.Fprintf(stderr, "reapClosedBeadWorktrees: removing %s: %v\n", worktreePath, err) //nolint:errcheck
 				continue
 			}
