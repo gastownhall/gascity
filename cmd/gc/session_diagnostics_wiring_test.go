@@ -1,15 +1,18 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // TestTmuxConfigRuntimeDirReachesDoctorSessionDiagnostics runs the real
@@ -49,6 +52,71 @@ func TestTmuxConfigRuntimeDirReachesDoctorSessionDiagnostics(t *testing.T) {
 		t.Fatalf("doctor did not see a diagnostic written through the production runtime dir:\n"+
 			"  artifact  = %s\n  status    = %v (%s)\n"+
 			"the writers and the check are resolving different directories again", artifact, r.Status, r.Message)
+	}
+}
+
+func TestStartupTranscriptHasActivityAfterRequiresLaterAssistantOrTool(t *testing.T) {
+	after := time.Date(2026, time.December, 27, 18, 0, 0, 0, time.UTC)
+	entry := func(kind string, at time.Time, message string) *worker.TranscriptEntry {
+		return &worker.TranscriptEntry{Type: kind, Timestamp: at, Message: json.RawMessage(message)}
+	}
+	for _, tc := range []struct {
+		name    string
+		entries []*worker.TranscriptEntry
+		want    bool
+	}{
+		{name: "later assistant response", entries: []*worker.TranscriptEntry{entry("assistant", after.Add(time.Second), `{"role":"assistant","content":"started"}`)}, want: true},
+		{name: "later tool call", entries: []*worker.TranscriptEntry{entry("tool_call", after.Add(time.Second), `{}`)}, want: true},
+		{name: "later user prompt is not activity", entries: []*worker.TranscriptEntry{entry("user", after.Add(time.Second), `{"role":"user","content":"work"}`)}},
+		{name: "assistant response before diagnostic", entries: []*worker.TranscriptEntry{entry("assistant", after.Add(-time.Second), `{"role":"assistant","content":"old"}`)}},
+		{name: "untimed assistant response", entries: []*worker.TranscriptEntry{entry("assistant", time.Time{}, `{"role":"assistant","content":"unknown time"}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := startupTranscriptHasActivityAfter(tc.entries, after); got != tc.want {
+				t.Fatalf("startupTranscriptHasActivityAfter() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDoctorStartupNudgeActivityLookupReadsLiveSessionTranscript(t *testing.T) {
+	city := t.TempDir()
+	workDir := t.TempDir()
+	searchBase := t.TempDir()
+	recordedAt := time.Date(2026, time.December, 27, 18, 0, 0, 0, time.UTC)
+	writeNamedTestSession(t, searchBase, workDir, "startup.jsonl",
+		`{"uuid":"1","parentUuid":"","type":"assistant","message":{"role":"assistant","content":"started"},"timestamp":"2026-12-27T18:00:01Z"}`)
+
+	store := beads.NewMemStore()
+	if _, err := store.Create(beads.Bead{
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"alias":        "gc-live-1",
+			"provider":     "claude",
+			"session_name": "gc-live-1",
+			"state":        "awake",
+			"work_dir":     workDir,
+		},
+	}); err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	oldOpen := openSessionProviderStore
+	t.Cleanup(func() { openSessionProviderStore = oldOpen })
+	openSessionProviderStore = func(string) (beads.Store, error) { return store, nil }
+	for _, key := range []string{"GC_SESSION", "GC_CITY", "GC_CITY_PATH", "GC_CITY_ROOT", "GC_DIR", "GC_RIG", "GC_RIG_ROOT"} {
+		t.Setenv(key, "")
+	}
+
+	cfg := &config.City{}
+	cfg.Daemon.ObservePaths = []string{searchBase}
+	results := doctorStartupNudgeActivityLookup(city, cfg)([]doctor.StartupNudgeObservation{{SessionName: "gc-live-1", RecordedAt: recordedAt}})
+	result, ok := results["gc-live-1"]
+	if !ok || result.Err != nil {
+		t.Fatalf("startup activity result = %+v, want readable transcript; map = %+v", result, results)
+	}
+	if !result.Observed {
+		t.Fatal("startup activity result = false, want a later assistant entry from the live session transcript")
 	}
 }
 

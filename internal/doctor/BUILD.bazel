@@ -156,6 +156,7 @@ go_test(
         "handoff_ownership_test.go",
         "implicit_import_cache_check_test.go",
         "migrated_proxied_city_test.go",
+        "nudge_delivery_test.go",
         "pack_checks_test.go",
         "pack_checks_unix_test.go",
         "pre_start_scripts_check_test.go",

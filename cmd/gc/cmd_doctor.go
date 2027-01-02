@@ -298,12 +298,23 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// will not start for a stopped city; there it counts every session
 	// directory and says so.
 	liveSessionNames := doctorLiveSessionNames(cityPath, cfg)
+	startupNudgeActivity := doctorStartupNudgeActivityLookup(cityPath, cfg)
 	if cityStoreStopped {
 		liveSessionNames = func() (map[string]struct{}, error) {
 			return nil, errors.New("city store is not running")
 		}
+		startupNudgeActivity = func(observations []doctor.StartupNudgeObservation) map[string]doctor.StartupNudgeActivity {
+			results := make(map[string]doctor.StartupNudgeActivity, len(observations))
+			for _, observation := range observations {
+				results[observation.SessionName] = doctor.StartupNudgeActivity{Err: errors.New("city store is not running")}
+			}
+			return results
+		}
 	}
-	register(doctor.NewNudgeUnconfirmedCheck(doctor.WithLiveSessionNames(liveSessionNames)))
+	register(doctor.NewNudgeUnconfirmedCheck(
+		doctor.WithLiveSessionNames(liveSessionNames),
+		doctor.WithStartupNudgeActivity(startupNudgeActivity),
+	))
 
 	// Config-dependent checks run only when city.toml loaded cleanly. If it
 	// fails, the core config check above reports the parse error.
