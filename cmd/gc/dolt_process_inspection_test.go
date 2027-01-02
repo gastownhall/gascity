@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -77,12 +78,105 @@ func TestProcessCWDFromLsofParsesNameRecord(t *testing.T) {
 	}
 	t.Setenv("PATH", strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)))
 
-	cwd, ok := processCWDFromLsof(123)
-	if !ok {
-		t.Fatal("processCWDFromLsof did not find cwd")
+	cwd, ok, err := processCWDFromLsof(123)
+	if err != nil || !ok {
+		t.Fatalf("processCWDFromLsof did not find cwd: found=%t err=%v", ok, err)
 	}
 	if !samePath(cwd, "/var/folders/example/.beads/dolt") {
 		t.Fatalf("processCWDFromLsof = %q, want path equivalent to /var/folders/example/.beads/dolt", cwd)
+	}
+}
+
+// TestProcessCWDFromLsofTellsNoMatchFromNoAnswer pins that only lsof's
+// own "no match" exit is a checked answer that pid has no cwd to report.
+// Every way lsof can fail to answer (deadline, a real error, a signal, output
+// with no cwd record, no lsof at all) must come back as an error, because the
+// darwin ownership check reads a missing cwd as "not ours" and stop then
+// clears the state of a live server.
+func TestProcessCWDFromLsofTellsNoMatchFromNoAnswer(t *testing.T) {
+	// goneOrForeignPID is a pid this test can never signal: far above any
+	// pid_max, so lsof's "no match" for it is a checked answer.
+	const goneOrForeignPID = 99999999
+	cases := []struct {
+		name      string
+		script    string
+		pid       int
+		timeout   time.Duration
+		wantErr   bool
+		wantFound bool
+		wantCWD   string
+	}{
+		{name: "no match for a pid this user cannot signal", script: "exit 1\n", pid: goneOrForeignPID},
+		{name: "no match for a live pid this user can signal", script: "exit 1\n", pid: os.Getpid(), wantErr: true},
+		{name: "formatted cwd", script: "printf 'p123\\nfcwd\\nn/tmp/city/.beads/dolt\\n'\n", pid: goneOrForeignPID, wantFound: true, wantCWD: "/tmp/city/.beads/dolt"},
+		{name: "darwin in-band read error", script: "printf 'p123\\nfcwd\\nncwd info error: Operation not permitted\\n'\n", pid: goneOrForeignPID, wantErr: true},
+		{name: "linux in-band read error", script: "printf 'p123\\nfcwd\\nn/proc/123/cwd (readlink: Permission denied)\\n'\n", pid: goneOrForeignPID, wantErr: true},
+		{name: "deadline", script: "exec sleep 10\n", pid: goneOrForeignPID, timeout: 200 * time.Millisecond, wantErr: true},
+		{name: "error on stderr", script: "echo 'lsof: cannot read kernel memory' >&2; exit 1\n", pid: goneOrForeignPID, wantErr: true},
+		{name: "killed by a signal", script: "kill -9 $$\n", pid: goneOrForeignPID, wantErr: true},
+		{name: "no cwd record", script: "exit 0\n", pid: goneOrForeignPID, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(binDir, "lsof"), []byte("#!/bin/sh\n"+tc.script), 0o755); err != nil {
+				t.Fatalf("WriteFile(lsof): %v", err)
+			}
+			t.Setenv("PATH", strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)))
+
+			// Only the deadline case runs under a short deadline; the others
+			// get the production budget, so a slow fork on a loaded host is
+			// not mistaken for the answer under test.
+			timeout := tc.timeout
+			if timeout == 0 {
+				timeout = processCWDLsofTimeout
+			}
+			start := time.Now()
+			cwd, found, err := processCWDFromLsofWithTimeout(timeout, tc.pid)
+			if elapsed := time.Since(start); tc.timeout > 0 && elapsed > 5*time.Second {
+				t.Fatalf("processCWDFromLsofWithTimeout took %s; the deadline did not bound it", elapsed)
+			}
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("processCWDFromLsofWithTimeout err = %v, want error %t", err, tc.wantErr)
+			}
+			if found != tc.wantFound {
+				t.Fatalf("processCWDFromLsofWithTimeout found = %t, want %t", found, tc.wantFound)
+			}
+			if tc.wantFound && !samePath(cwd, tc.wantCWD) {
+				t.Fatalf("processCWDFromLsofWithTimeout cwd = %q, want %q", cwd, tc.wantCWD)
+			}
+		})
+	}
+
+	t.Run("lsof missing", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if _, found, err := processCWDFromLsofWithTimeout(processCWDLsofTimeout, goneOrForeignPID); err == nil || found {
+			t.Fatalf("processCWDFromLsofWithTimeout without lsof = found %t, err %v; want an error", found, err)
+		}
+	})
+}
+
+// TestProcessCWDReadsThisProcessesRealCWD checks the cwd reads against a live
+// process whose cwd is known: this test binary's own. processCWD answers for
+// its own pid directly, so the lsof reader is also run on it here; the
+// ownership tests stub the read, so this is what catches a broken lsof
+// invocation or a path-normalization slip.
+func TestProcessCWDReadsThisProcessesRealCWD(t *testing.T) {
+	want, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	cwd, found, err := processCWD(os.Getpid())
+	if err != nil || !found || !samePath(cwd, want) {
+		t.Fatalf("processCWD(self) = (%q, %t, %v), want a path equivalent to %q", cwd, found, err, want)
+	}
+
+	if _, err := exec.LookPath("lsof"); err != nil {
+		t.Skipf("lsof not installed: %v", err)
+	}
+	cwd, found, err = processCWDFromLsof(os.Getpid())
+	if err != nil || !found || !samePath(cwd, want) {
+		t.Fatalf("processCWDFromLsof(self) = (%q, %t, %v), want a path equivalent to %q", cwd, found, err, want)
 	}
 }
 
