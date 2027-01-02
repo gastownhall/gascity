@@ -1,0 +1,8 @@
+# pnpm view of this package for rules_js (MODULE.bazel npm_gc_mcp).
+# npm (package-lock.json) drives local use; pnpm-lock.yaml is its
+# `pnpm import` translation.
+
+# No install scripts under Bazel. The only one in the tree is fsevents
+# (an optional macOS file watcher vitest never loads in `vitest run`).
+allowBuilds:
+  fsevents: false
