@@ -74,7 +74,7 @@ func TestPhantomReplacementSessionKeyRepro(t *testing.T) {
 	liveAnchor.Status = "open"
 	reproCreate(t, env.store, liveAnchor)
 
-	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
+	reconcileFreshCycleDeferred(env, []beads.Bead{session}, []beads.Bead{workBead})
 
 	if env.sp.IsRunning(sessionName) {
 		t.Fatal("session should have been killed by the fresh-cycle handoff")

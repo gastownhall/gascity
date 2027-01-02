@@ -64,7 +64,7 @@ func TestReconcileSessionBeads_AliveFreshModeReassignCyclesConversation(t *testi
 	liveAnchor.Status = "open"
 	reproCreate(t, env.store, liveAnchor)
 
-	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
+	reconcileFreshCycleDeferred(env, []beads.Bead{session}, []beads.Bead{workBead})
 
 	if env.sp.IsRunning(sessionName) {
 		t.Fatal("session should have been killed by fresh-cycle")
@@ -339,7 +339,7 @@ func TestReconcileSessionBeads_FreshCycleFires_WhenPreviousBeadClosedWithNoTimin
 	liveAnchor.Status = "open"
 	reproCreate(t, env.store, liveAnchor)
 
-	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
+	reconcileFreshCycleDeferred(env, []beads.Bead{session}, []beads.Bead{workBead})
 
 	if env.sp.IsRunning(sessionName) {
 		t.Fatal("session should have been killed by fresh-cycle — previous bead is closed and no timing signal defers it")
@@ -466,7 +466,7 @@ func TestReconcileSessionBeads_FreshCycleFires_WhenIncarnationPredatesPreviousCl
 	liveAnchor.Status = "open"
 	reproCreate(t, env.store, liveAnchor)
 
-	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
+	reconcileFreshCycleDeferred(env, []beads.Bead{session}, []beads.Bead{workBead})
 
 	if env.sp.IsRunning(sessionName) {
 		t.Fatal("session should have been killed by fresh-cycle — this incarnation predates the previous bead's close")
@@ -599,7 +599,7 @@ func TestReconcileSessionBeads_FreshCycleFires_WhenSelfClaimMismatchesAnchor(t *
 	liveAnchor.Status = "open"
 	reproCreate(t, env.store, liveAnchor)
 
-	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
+	reconcileFreshCycleDeferred(env, []beads.Bead{session}, []beads.Bead{workBead})
 
 	if env.sp.IsRunning(sessionName) {
 		t.Fatal("session should have been killed by fresh-cycle — current_claim_bead_id does not match the anchor")
@@ -836,7 +836,7 @@ func TestReconcileSessionBeads_FreshCycleWakesReliablyNextTick(t *testing.T) {
 
 	// Tick 1: the assignee/current-bead divergence fires the fresh-cycle
 	// kill + mint.
-	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
+	reconcileFreshCycleDeferred(env, []beads.Bead{session}, []beads.Bead{workBead})
 
 	if env.sp.IsRunning(sessionName) {
 		t.Fatal("session should have been killed by the fresh-cycle handoff")
