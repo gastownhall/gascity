@@ -348,6 +348,80 @@ func TestPoolTerminalCreateCooldownLogsSuppression(t *testing.T) {
 	}
 }
 
+// TestPoolTerminalCreateCooldownReadsHistoryOnceAcrossPools proves a desired-
+// state pass shares one closed-history read across distinct pool templates.
+// The matching terminal failure suppresses worker-a, while worker-b's history
+// in another work dir and worker-c's lack of history still allow their creates.
+func TestPoolTerminalCreateCooldownReadsHistoryOnceAcrossPools(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	cityPath := t.TempDir()
+	sharedDir := sameTerminalCooldownDir(cityPath)
+	otherDir := oldTerminalCooldownDir(cityPath)
+	base := beads.NewMemStore()
+	recent := now.Add(-30 * time.Second)
+	terminalCooldownSeedHistory(t, base, "worker-a-history", "worker-a", "ephemeral",
+		sharedDir, sharedDir, terminalCooldownCollisionReason, &recent, true)
+	terminalCooldownSeedHistory(t, base, "worker-b-history", "worker-b", "ephemeral",
+		otherDir, otherDir, terminalCooldownCollisionReason, &recent, true)
+	store := &terminalCooldownHistoryCountStore{Store: base}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "cooldown-city"},
+		Session:   config.SessionConfig{Provider: "fake"},
+		Agents: []config.Agent{
+			terminalCooldownAgent("worker-a", sharedDir),
+			terminalCooldownAgent("worker-b", sharedDir),
+			terminalCooldownAgent("worker-c", sharedDir),
+		},
+	}
+
+	created := terminalCooldownBuild(t, cityPath, now, cfg, store, io.Discard)
+	if len(created) != 2 {
+		t.Fatalf("created %d sessions, want only worker-b and worker-c after worker-a is suppressed", len(created))
+	}
+	createdTemplates := make(map[string]bool, len(created))
+	for _, row := range created {
+		createdTemplates[row.Metadata["template"]] = true
+	}
+	if !createdTemplates["worker-b"] || !createdTemplates["worker-c"] || createdTemplates["worker-a"] {
+		t.Fatalf("created templates = %v, want worker-b and worker-c", createdTemplates)
+	}
+	if reads := store.historyListCalls.Load(); reads != 2 {
+		t.Fatalf("closed ephemeral history used %d store list calls, want one two-leg history read (2 calls)", reads)
+	}
+}
+
+// TestPoolTerminalCreateCooldownHistoryFailureLogsOnceAcrossPools keeps a
+// failed history read fail-open for every fresh create, while one pass makes
+// the read and emits its diagnostic only once.
+func TestPoolTerminalCreateCooldownHistoryFailureLogsOnceAcrossPools(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	cityPath := t.TempDir()
+	sentinel := errors.New("terminal create history unavailable")
+	store := &terminalCooldownHistoryErrorStore{Store: beads.NewMemStore(), err: sentinel}
+	workDir := sameTerminalCooldownDir(cityPath)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "cooldown-city"},
+		Session:   config.SessionConfig{Provider: "fake"},
+		Agents: []config.Agent{
+			terminalCooldownAgent("worker-a", workDir),
+			terminalCooldownAgent("worker-b", workDir),
+			terminalCooldownAgent("worker-c", workDir),
+		},
+	}
+
+	var stderr bytes.Buffer
+	created := terminalCooldownBuild(t, cityPath, now, cfg, store, &stderr)
+	if len(created) != len(cfg.Agents) {
+		t.Fatalf("history read failure created %d sessions, want all %d fresh creates", len(created), len(cfg.Agents))
+	}
+	if reads := store.closedHistoryReads.Load(); reads != 1 {
+		t.Fatalf("closed ephemeral history used %d store list calls after failure, want the first failed leg only (1 call)", reads)
+	}
+	if lines := strings.Count(stderr.String(), "terminal-cooldown history query failed"); lines != 1 {
+		t.Fatalf("history failure diagnostic appeared %d times, want once; stderr: %q", lines, stderr.String())
+	}
+}
+
 func TestPoolTerminalCreateCooldownDoesNotSuppressDistinctOrIneligibleHistory(t *testing.T) {
 	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
 	recent := now.Add(-30 * time.Second)
@@ -554,6 +628,18 @@ type terminalCooldownHistoryErrorStore struct {
 	closedHistoryReads atomic.Int64
 }
 
+type terminalCooldownHistoryCountStore struct {
+	beads.Store
+	historyListCalls atomic.Int64
+}
+
+func (s *terminalCooldownHistoryCountStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.IncludeClosed && query.Metadata["session_origin"] == "ephemeral" {
+		s.historyListCalls.Add(1)
+	}
+	return s.Store.List(query)
+}
+
 func (s *terminalCooldownHistoryErrorStore) historyError() error {
 	s.closedHistoryReads.Add(1)
 	return s.err
@@ -696,6 +782,28 @@ func TestPoolTerminalCreateCooldownPlanOnlyReadsNothing(t *testing.T) {
 	}
 	if reads := fault.closedHistoryReads.Load(); reads != 0 {
 		t.Fatalf("plan-only gate performed %d closed-history reads, want 0", reads)
+	}
+}
+
+func TestPoolTerminalCreateCooldownDoesNotReadHistoryWithoutFreshPlan(t *testing.T) {
+	now := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	cityPath := t.TempDir()
+	workDir := sameTerminalCooldownDir(cityPath)
+	base := beads.NewMemStore()
+	recent := now.Add(-30 * time.Second)
+	terminalCooldownSeedHistory(t, base, "history", "worker", "ephemeral",
+		workDir, workDir, terminalCooldownCollisionReason, &recent, true)
+	store := &terminalCooldownHistoryCountStore{Store: base}
+	agent := terminalCooldownAgent("worker", workDir)
+	agent.ScaleCheck = "printf 0"
+	cfg := terminalCooldownCity(agent)
+
+	created := terminalCooldownBuild(t, cityPath, now, cfg, store, io.Discard)
+	if len(created) != 0 {
+		t.Fatalf("build with zero pool demand created %d sessions, want none", len(created))
+	}
+	if reads := store.historyListCalls.Load(); reads != 0 {
+		t.Fatalf("build without a fresh-create plan read closed ephemeral history %d times, want 0", reads)
 	}
 }
 

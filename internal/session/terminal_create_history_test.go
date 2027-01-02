@@ -2,7 +2,7 @@ package session
 
 import (
 	"errors"
-	"strings"
+	"reflect"
 	"testing"
 	"time"
 
@@ -53,7 +53,7 @@ func seedTerminalHistory(t *testing.T, store beads.Store, r terminalHistoryRow) 
 	}
 }
 
-func TestLatestEphemeralTerminalFailure(t *testing.T) {
+func TestLatestEphemeralTerminalFailuresSelectsRows(t *testing.T) {
 	base := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
 	at := func(d time.Duration) string { return base.Add(d).Format(time.RFC3339) }
 	const dir = "/work/a"
@@ -134,10 +134,11 @@ func TestLatestEphemeralTerminalFailure(t *testing.T) {
 			if notAfter.IsZero() {
 				notAfter = base.Add(time.Hour)
 			}
-			got, ok, err := NewStore(beads.SessionStore{Store: store}).LatestEphemeralTerminalFailure("worker", dir, notAfter)
+			latest, err := NewStore(beads.SessionStore{Store: store}).LatestEphemeralTerminalFailures(notAfter)
 			if err != nil {
-				t.Fatalf("LatestEphemeralTerminalFailure: %v", err)
+				t.Fatalf("LatestEphemeralTerminalFailures: %v", err)
 			}
+			got, ok := latest["worker"][dir]
 			if ok != tt.wantOK || !got.Equal(tt.want) {
 				t.Fatalf("got (%v, %v), want (%v, %v)", got, ok, tt.want, tt.wantOK)
 			}
@@ -145,10 +146,39 @@ func TestLatestEphemeralTerminalFailure(t *testing.T) {
 	}
 }
 
-func TestLatestEphemeralTerminalFailureNilStore(t *testing.T) {
+func TestLatestEphemeralTerminalFailuresGroupsByTemplateAndWorkDir(t *testing.T) {
+	base := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return base.Add(d).Format(time.RFC3339) }
+	store := beads.NewMemStore()
+	for _, row := range []terminalHistoryRow{
+		{name: "worker-a-old", template: "worker-a", origin: "ephemeral", workerDir: "/work/a", reason: "terminal", at: at(-10 * time.Minute), closed: true},
+		{name: "worker-a-recent", template: "worker-a", origin: "ephemeral", workerDir: "/work/a", reason: "terminal", at: at(-30 * time.Second), closed: true},
+		{name: "worker-a-other-dir", template: "worker-a", origin: "ephemeral", workerDir: "/work/b", reason: "terminal", at: at(-time.Minute), closed: false},
+		{name: "worker-b", template: "worker-b", origin: "ephemeral", workerDir: "/work/a", reason: "terminal", at: at(-2 * time.Minute), closed: false},
+		{name: "worker-a-future", template: "worker-a", origin: "ephemeral", workerDir: "/work/a", reason: "terminal", at: at(time.Hour), closed: true},
+		{name: "worker-a-manual", template: "worker-a", origin: "manual", workerDir: "/work/a", reason: "terminal", at: at(-time.Second), closed: true},
+	} {
+		seedTerminalHistory(t, store, row)
+	}
+
+	got, err := NewStore(beads.SessionStore{Store: store}).LatestEphemeralTerminalFailures(base)
+	if err != nil {
+		t.Fatalf("LatestEphemeralTerminalFailures: %v", err)
+	}
+	want := map[string]map[string]time.Time{
+		"worker-a": {"/work/a": base.Add(-30 * time.Second), "/work/b": base.Add(-time.Minute)},
+		"worker-b": {"/work/a": base.Add(-2 * time.Minute)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LatestEphemeralTerminalFailures = %#v, want %#v", got, want)
+	}
+}
+
+func TestLatestEphemeralTerminalFailuresNilStore(t *testing.T) {
 	var s *Store
-	if _, ok, err := s.LatestEphemeralTerminalFailure("worker", "/work/a", time.Now()); ok || err != nil {
-		t.Fatalf("nil store = (ok %v, err %v), want (false, nil)", ok, err)
+	got, err := s.LatestEphemeralTerminalFailures(time.Now())
+	if err != nil || len(got) != 0 {
+		t.Fatalf("nil store = (%v, %v), want (empty, nil)", got, err)
 	}
 }
 
@@ -166,14 +196,11 @@ func (s terminalHistoryFailStore) ListByMetadata(map[string]string, int, ...bead
 	return nil, s.err
 }
 
-func TestLatestEphemeralTerminalFailureSurfacesStoreError(t *testing.T) {
+func TestLatestEphemeralTerminalFailuresSurfacesStoreError(t *testing.T) {
 	sentinel := errors.New("history unavailable")
 	store := terminalHistoryFailStore{Store: beads.NewMemStore(), err: sentinel}
-	_, ok, err := NewStore(beads.SessionStore{Store: store}).LatestEphemeralTerminalFailure("worker", "/work/a", time.Now())
-	if ok {
-		t.Fatal("ok = true on a failed read")
-	}
-	if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "worker") {
-		t.Fatalf("err = %v, want wrapped sentinel naming the template", err)
+	_, err := NewStore(beads.SessionStore{Store: store}).LatestEphemeralTerminalFailures(time.Now())
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want wrapped sentinel", err)
 	}
 }
