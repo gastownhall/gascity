@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"io/fs"
+	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -326,6 +327,24 @@ func promptSection(t *testing.T, body, heading string) string {
 		section = section[:end+1]
 	}
 	return section
+}
+
+// TestCoreWorkerPromptsDoNotDenyStepBeadMaterialization pins that core worker
+// prompts never tell a worker that formula steps are not materialized as
+// beads. Graph workflows materialize every step as a claimable bead; a worker
+// following the contrary paragraph runs steps inline and leaves the step beads
+// open for a second claimant (gastownhall/gascity#8446).
+func TestCoreWorkerPromptsDoNotDenyStepBeadMaterialization(t *testing.T) {
+	denial := regexp.MustCompile(`(?i)steps\s+are\s+not\s+materialized`)
+	for _, path := range coreWorkerPrompts {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		if loc := denial.FindIndex(data); loc != nil {
+			t.Errorf("%s says formula steps are not materialized as beads at offset %d, contradicting graph.v2 step beads", path, loc[0])
+		}
+	}
 }
 
 // singleBashBlock returns the contents of the only fenced bash block in a
