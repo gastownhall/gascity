@@ -14,15 +14,15 @@ import (
 // revised). A close that keeps a claim no lane serves stamps it with the
 // closed seat (strand); on D6's cadence the detector lists the stamped claims
 // on every work leg (beadmeta.StrandedMetadataKey, one cached query per
-// leg), keeps those still assigned as they were kept, to a seat not open
-// again, held by no other open session and released by
-// no sweep (the dead-assignee sweep's rule, laneDirect), and raises
-// session.stranded_claims for each seat; a seat it no longer finds (its
-// claims rerouted, released or closed: a release clears the stamp) ends its
-// episode. The stamp covers what a seat's identities cannot find: a claim
-// under an alias, on an archived row, or with no route of its own. A leg it
-// cannot read ends no episode. A seat is read once per process, on first
-// sight (sessions).
+// leg), keeps those still open, in progress or store-blocked (storeBlocked)
+// and assigned as they were kept, to a seat not open again, held by no other
+// open session and released by no sweep (the dead-assignee sweep's rule,
+// laneDirect), and raises session.stranded_claims for each seat; a seat it
+// no longer finds (its claims rerouted, released or closed: a release clears
+// the stamp) ends its episode. The stamp covers what a seat's identities
+// cannot find: a claim under an alias, on an archived row, or with no route
+// of its own. A leg it cannot read ends no episode. A seat is read once per
+// process, on first sight (sessions).
 func detectStrandedClaims(legs WorkLegs, sessions beads.Store, open []session.Info, alerts *strandedClaimAlerts, now time.Time) {
 	if alerts == nil || legs.unusable() != nil || !alerts.scanDue(now) {
 		return
@@ -55,7 +55,7 @@ func detectStrandedClaims(legs WorkLegs, sessions beads.Store, open []session.In
 			assignee := strings.TrimSpace(b.Assignee)
 			seat := strings.TrimSpace(b.Metadata[beadmeta.StrandedSessionMetadataKey])
 			switch {
-			case b.Status != "open" && b.Status != "in_progress":
+			case b.Status != "open" && b.Status != "in_progress" && !storeBlocked(b):
 				continue
 			case seat == "" || assignee == "" || assignee != strings.TrimSpace(b.Metadata[beadmeta.StrandedAssigneeMetadataKey]) || live[seat]:
 				// Taken by hand, or the seat is open again: the stamp is stale.

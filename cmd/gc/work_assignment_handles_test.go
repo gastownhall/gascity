@@ -52,7 +52,7 @@ func TestReleaseAssignmentFencedThroughAHandleReadsPastTheCache(t *testing.T) {
 	}
 
 	open, none := "open", ""
-	outcome, err := releaseAssignmentFenced(beadstest.Work(cache), snapshot, beads.UpdateOpts{Status: &open, Assignee: &none})
+	outcome, err := releaseAssignmentFenced(beadstest.Work(cache), snapshot, beads.UpdateOpts{Status: &open, Assignee: &none}, beadStatus)
 	if err != nil || outcome != fencedReleaseChanged {
 		t.Fatalf("release through a handle over a stale cache = %v, %v; want changed, no error", outcome, err)
 	}
