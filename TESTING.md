@@ -2134,9 +2134,11 @@ wins:
 LOCAL_TEST_JOBS=48 CMD_GC_PROCESS_TOTAL=12 make test-local-full-parallel
 ```
 
-Both `go test` jobs in `make test-fast-parallel` — the `unit-core` package sweep
-and the `cmd/gc` shards — share one 20m per-package budget. A package's wall
-time under the fan-out is well above its runtime in isolation, so with Go's
+The `unit-core` package sweep and `cmd/gc` shards in `make test-fast-parallel`
+share one 20m per-package budget. The unit sweep distributes sorted packages
+round-robin across four jobs by default; set `UNIT_CORE_TOTAL` to change the
+shard count. The existing `LOCAL_TEST_JOBS` concurrency limit still applies.
+A package's wall time under the fan-out is well above its runtime in isolation, so with Go's
 built-in 10m default (which the unit sweep alone used to inherit) contention
 panicked six packages with `test timed out after 10m0s` while they were still
 working through their test lists. The unit sweep and the shards contend for the

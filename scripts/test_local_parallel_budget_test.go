@@ -17,7 +17,7 @@ import (
 const goDefaultTestTimeout = 10 * time.Minute
 
 // TestLocalParallelUnitCoreNeverInheritsGoDefaultTimeout guards ga-9au: the
-// unit-core job sweeps every non-cmd/gc package in one `go test` invocation
+// unit-core shards sweep every non-cmd/gc package in `go test` invocations
 // while LOCAL_TEST_JOBS-1 sibling shards compete for the same box. It must
 // carry an explicit per-package budget rather than falling back to Go's 10m
 // default, which fired on six packages (examples/bd/dolt, examples/gastown,
@@ -80,12 +80,15 @@ func TestFastParallelForwardsTimeoutOverridePastEnvScrub(t *testing.T) {
 	const override = "37m"
 	cmd := makeCommand("-n", "test-fast-parallel")
 	cmd.Dir = repoRoot(t)
-	cmd.Env = append(os.Environ(), "GO_TEST_TIMEOUT="+override)
+	cmd.Env = append(os.Environ(), "GO_TEST_TIMEOUT="+override, "UNIT_CORE_TOTAL=7")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("make -n test-fast-parallel failed: %v\n%s", err, out)
 	}
 	recipe := string(out)
+	if !strings.Contains(recipe, "UNIT_CORE_TOTAL=7 ") {
+		t.Fatalf("test-fast-parallel drops UNIT_CORE_TOTAL=7 before invoking the runner:\n%s", recipe)
+	}
 	if !strings.Contains(recipe, "GO_TEST_TIMEOUT="+override+" ") {
 		t.Fatalf("test-fast-parallel drops GO_TEST_TIMEOUT=%s before invoking the runner:\n%s", override, recipe)
 	}
@@ -143,8 +146,8 @@ func unitCoreJobCommand(t *testing.T) string {
 	t.Helper()
 	script := localParallelScript(t)
 	body := shellFunctionBody(t, script, "add_unit_core_job")
-	if !strings.Contains(body, `add_job "unit-core"`) {
-		t.Fatalf("add_unit_core_job no longer registers a \"unit-core\" jobspec:\n%s", body)
+	if !strings.Contains(body, `add_job "unit-core-${i}-of-${unit_core_total}"`) {
+		t.Fatalf("add_unit_core_job no longer registers unit-core shard jobspecs:\n%s", body)
 	}
 	return resolveShellVars(t, script, body)
 }

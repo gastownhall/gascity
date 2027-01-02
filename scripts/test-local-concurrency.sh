@@ -177,6 +177,67 @@ else
     record_fail "wiring.full_case_calls_selftest" "could not locate the full) case block in $LOCAL_PARALLEL"
 fi
 
+# Exercise the actual jobspecs with a shell function in place of go. No Go
+# test process or additional os/exec call is needed for these contract checks.
+core_body="$(sed -n '/^add_unit_core_job() {/,/^}/p' "$LOCAL_PARALLEL")"
+eval "$core_body"
+test_core_shards() (
+    set -euo pipefail
+    local tmp i spec label command
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    go() {
+        case "$1" in
+            list) [[ "${LIST_FAIL:-0}" != 1 ]] || return 1; printf '%s' "${LIST_OUTPUT:-}" ;;
+            test) [[ "${GC_FAST_UNIT:-}" == 1 ]] || return 1; shift; printf '%s\n' "$@" >> "$tmp/test-args"; [[ "${TEST_FAIL:-0}" != 1 ]] ;;
+            *) return 1 ;;
+        esac
+    }
+    jobspecs=()
+    add_job() { jobspecs+=("$1::$2"); }
+    go_test_timeout=20m
+    unit_core_total=4
+    LIST_OUTPUT=$'pkg/d\npkg/a\ngithub.com/gastownhall/gascity/cmd/gc\npkg/c\npkg/b\npkg/e\n'
+    add_unit_core_job
+    [[ ${#jobspecs[@]} == 4 ]] || return 1
+    for spec in "${jobspecs[@]}"; do
+        label="${spec%%::*}"; command="${spec#*::}"
+        [[ "$label" == unit-core-*-of-4 ]] || return 1
+        eval "$command" || return 1
+    done
+    grep '^pkg/' "$tmp/test-args" | LC_ALL=C sort > "$tmp/actual"
+    printf '%s\n' pkg/a pkg/b pkg/c pkg/d pkg/e > "$tmp/expected"
+    cmp "$tmp/actual" "$tmp/expected" || return 1
+    # Sorted round robin: the first shard gets a and e, the second gets b.
+    : > "$tmp/test-args"
+    eval "${jobspecs[0]#*::}" || return 1
+    [[ "$(grep '^pkg/' "$tmp/test-args")" == $'pkg/a\npkg/e' ]] || return 1
+    # A list failure, an empty list, or only the excluded package fails.
+    for LIST_OUTPUT in '' $'github.com/gastownhall/gascity/cmd/gc\n'; do
+        if ( eval "${jobspecs[0]#*::}" ) 2>/dev/null; then return 1; fi
+    done
+    LIST_FAIL=1 LIST_OUTPUT=$'pkg/a\n'
+    if ( eval "${jobspecs[0]#*::}" ) 2>/dev/null; then return 1; fi
+    unset LIST_FAIL
+    TEST_FAIL=1 LIST_OUTPUT=$'pkg/a\n'
+    if ( eval "${jobspecs[0]#*::}" ) 2>/dev/null; then return 1; fi
+    unset TEST_FAIL
+    # More shards than packages: the empty shard must not invoke go test.
+    unit_core_total=7; jobspecs=(); add_unit_core_job
+    [[ ${#jobspecs[@]} == 7 && "${jobspecs[6]%%::*}" == unit-core-7-of-7 ]] || return 1
+    : > "$tmp/test-args"
+    eval "${jobspecs[6]#*::}" || return 1
+    [[ ! -s "$tmp/test-args" ]]
+)
+assert_true "unit_core.shard_contract" test_core_shards
+assert_true "unit_core.override_forwarded" grep -q 'UNIT_CORE_TOTAL=$(UNIT_CORE_TOTAL)' "$TEST_DIR/../Makefile"
+validation="$(sed -n '/^if ! \[\[ "\$unit_core_total" =~ /,/^fi/p' "$LOCAL_PARALLEL")"
+for unit_core_total in 0 invalid; do
+    if ( eval "$validation" ) 2>/dev/null; then record_fail "unit_core.invalid_$unit_core_total" "accepted invalid total"
+    else record_pass "unit_core.invalid_$unit_core_total"; fi
+done
+assert_true "unit_core.override_validated" grep -q 'UNIT_CORE_TOTAL must be a positive integer' "$LOCAL_PARALLEL"
+
 echo
 echo "local-concurrency tests: $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]
