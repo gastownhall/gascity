@@ -355,6 +355,30 @@ func awaitLifetimeStall(t *testing.T, frames []string) {
 	}
 }
 
+// awaitLifetimeHandshakeSlot returns once no handler holds a handshake slot. An
+// upgraded peer's is freed when its handler returns, which can be after the
+// accept slot is free.
+func awaitLifetimeHandshakeSlot(t *testing.T, hub *Hub) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.GoroutineRaceTimeout)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		hub.inner.preauth.mu.Lock()
+		held := len(hub.inner.preauth.active)
+		hub.inner.preauth.mu.Unlock()
+		if held == 0 {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("handlers still hold %d handshake slots", held)
+		}
+	}
+}
+
 func assertLifetimeRefusesAtAccept(t *testing.T, rig lifetimeRig) {
 	t.Helper()
 	conn, err := (&net.Dialer{Timeout: testutil.GoroutineRaceTimeout}).DialContext(t.Context(), "tcp", rig.listener.Addr().String())
@@ -401,6 +425,7 @@ func TestHubLifetimeFreesTheSlotOfEveryStalledPeer(t *testing.T) {
 			awaitLifetimeSignal(t, expired, "the expiry returning")
 			awaitPreAuthTransportSocketsClosed(t, rig.facadeRig)
 			assertPreAuthPhaseSlot(t, rig.facadeRig, 0)
+			awaitLifetimeHandshakeSlot(t, rig.hub)
 			_, message, _, _, _ := authFixture(t)
 			if _, _, _, err := rig.dial(t, message); err != nil {
 				t.Fatalf("fresh peer after the expiry: %v", err)
