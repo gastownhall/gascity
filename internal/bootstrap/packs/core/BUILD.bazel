@@ -96,6 +96,7 @@ go_test(
         "pack_scripts_unix_test.go",
         "scope_bd_script_test.go",
         "testenv_import_test.go",
+        "worker_authority_guard_test.go",
     ],
     data = glob(
         ["**"],
