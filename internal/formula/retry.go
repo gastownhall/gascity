@@ -77,6 +77,11 @@ func expandRetry(step *Step) ([]*Step, error) {
 	if kind := step.Metadata[beadmeta.KindMetadataKey]; kind != "" {
 		control.Metadata[beadmeta.OriginalKindMetadataKey] = kind
 	}
+	// gc.on_hard_fail is stamped only when the formula sets it, so a control
+	// that does not opt in compiles exactly as before the key existed.
+	if onHardFail := step.Retry.OnHardFail; onHardFail != "" {
+		control.Metadata[beadmeta.OnHardFailMetadataKey] = onHardFail
+	}
 	control.Needs = appendUniqueCopy(control.Needs, attemptID)
 	control.WaitsFor = ""
 

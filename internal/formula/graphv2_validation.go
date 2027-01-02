@@ -518,6 +518,7 @@ func collectGraphV2ReservedRefsInStepsWithVisitor(prefix string, steps []*Step, 
 		}
 		if step.Retry != nil {
 			collectGraphV2ReservedRefsInStringWithVisitor(stepPrefix+".retry.on_exhausted", step.Retry.OnExhausted, allowConvoyReference, errs, visit)
+			collectGraphV2ReservedRefsInStringWithVisitor(stepPrefix+".retry.on_hard_fail", step.Retry.OnHardFail, allowConvoyReference, errs, visit)
 		}
 	}
 }

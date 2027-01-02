@@ -512,6 +512,30 @@ var (
 	}
 )
 
+// heldRepeatSweepBudget is the ceiling for every sweep of a retry control
+// already held for an operator (on_hard_fail = "hold"): gate Get(root) and
+// List(root members), and nothing written. The sweep repeats on every
+// dispatcher pass for as long as the hold lasts, and it ends pending, which
+// runCallBudgetMolecule does not record, so it is pinned here.
+var heldRepeatSweepBudget = callBudget{reads: 2, writes: 0}
+
+func TestControlCallBudgetHeldRepeatSweep(t *testing.T) {
+	run := cookHeldRun(t)
+	pending := serveHeldRun(t, run)
+	control := heldRunBead(t, run, ".approve")
+	requireHeldRefusal(t, pending[control.ID], control.ID, "plan_sha_mismatch")
+
+	counting := &callCountingStore{Store: run.store}
+	opts := run.opts
+	opts.Work = beadstest.Work(counting)
+	_, err := ProcessControl(beadstest.Graph(counting), mustGetBead(t, run.store, control.ID), opts)
+	requireHeldRefusal(t, err, control.ID, "plan_sha_mismatch")
+	if counting.reads > heldRepeatSweepBudget.reads || counting.writes > heldRepeatSweepBudget.writes {
+		t.Fatalf("held repeat sweep made %d reads and %d writes, budget %d reads and %d writes:\n  %s",
+			counting.reads, counting.writes, heldRepeatSweepBudget.reads, heldRepeatSweepBudget.writes, strings.Join(counting.ops, "\n  "))
+	}
+}
+
 // TestCrashInjectionCallBudgetMolecule runs the crash-at-every-write harness
 // over the call-budget molecule: two members of one scope (a scope-check that
 // continues and one that closes the scope), an unscoped step and a teardown

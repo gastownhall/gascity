@@ -1,6 +1,7 @@
 package beadmeta
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -104,6 +105,24 @@ func TestInitiatorKeyIsKnown(t *testing.T) {
 		}
 	}
 	t.Fatalf("KnownMetadataKeys does not declare %q", InitiatorMetadataKey)
+}
+
+// TestHoldReleaseMetadataKey pins the per-attempt release key of a held retry
+// control: one key for each attempt number, under a declared prefix, in a
+// shape every bead-metadata write route accepts.
+func TestHoldReleaseMetadataKey(t *testing.T) {
+	if !slices.Contains(KnownMetadataPrefixes, HoldReleasePrefix) {
+		t.Fatalf("KnownMetadataPrefixes does not declare %q", HoldReleasePrefix)
+	}
+	for attempt, want := range map[int]string{1: "gc.hold_release.1", 12: "gc.hold_release.12"} {
+		got := HoldReleaseMetadataKey(attempt)
+		if got != want {
+			t.Errorf("HoldReleaseMetadataKey(%d) = %q, want %q", attempt, got, want)
+		}
+		if !ValidKey(got) {
+			t.Errorf("HoldReleaseMetadataKey(%d) = %q, which bead-metadata writes refuse", attempt, got)
+		}
+	}
 }
 
 // TestValidLabel: a label is valid only when bd's CSV parse (pflag's string
